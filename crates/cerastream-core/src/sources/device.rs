@@ -222,13 +222,23 @@ impl DiscoveredDevice {
     /// A video device on `path` (test convenience).
     #[must_use]
     pub fn video(display_name: &str, path: &str) -> Self {
-        Self::new(DeviceKind::Video, display_name, Some(path.to_string()), None)
+        Self::new(
+            DeviceKind::Video,
+            display_name,
+            Some(path.to_string()),
+            None,
+        )
     }
 
     /// An audio device on `path` (test convenience).
     #[must_use]
     pub fn audio(display_name: &str, path: &str) -> Self {
-        Self::new(DeviceKind::Audio, display_name, Some(path.to_string()), None)
+        Self::new(
+            DeviceKind::Audio,
+            display_name,
+            Some(path.to_string()),
+            None,
+        )
     }
 
     #[must_use]
@@ -264,8 +274,7 @@ mod tests {
         );
         assert_eq!(by_path.id, "/dev/video0");
 
-        let by_serial =
-            DiscoveredDevice::new(DeviceKind::Video, "Cam", None, Some("SN123".into()));
+        let by_serial = DiscoveredDevice::new(DeviceKind::Video, "Cam", None, Some("SN123".into()));
         assert_eq!(by_serial.id, "SN123");
 
         let by_name = DiscoveredDevice::new(DeviceKind::Audio, "Mic", None, None);

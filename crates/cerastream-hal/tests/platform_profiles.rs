@@ -7,7 +7,7 @@
 //! pure string/property assertions against the profile data.
 
 use cerastream_hal::{
-    profile, BitrateUnit, Codec, Generic, HardwareKind, Jetson, N100, PlatformProfile, Rk3588,
+    profile, BitrateUnit, Codec, Generic, HardwareKind, Jetson, PlatformProfile, Rk3588, N100,
 };
 
 #[test]
@@ -64,7 +64,10 @@ fn n100_profile_matches_fixtures() {
     assert_eq!(p.h264_encoder().element, "qsvh264enc");
 
     assert_eq!(p.h265_encoder().bitrate.element_name, "venc_kbps");
-    assert_eq!(p.h265_encoder().bitrate.unit, BitrateUnit::KilobitsPerSecond);
+    assert_eq!(
+        p.h265_encoder().bitrate.unit,
+        BitrateUnit::KilobitsPerSecond
+    );
 
     // Fixture: tests/fixtures/pipelines/n100/h265_libuvc_h264_1080
     //   qsvh265enc gop-size=60 rate-control=1 target-usage=7 low-latency=true name=venc_kbps
@@ -87,7 +90,10 @@ fn generic_profile_matches_fixtures() {
     assert_eq!(p.h265_encoder().element, "x265enc");
 
     assert_eq!(p.h264_encoder().bitrate.element_name, "venc_kbps");
-    assert_eq!(p.h264_encoder().bitrate.unit, BitrateUnit::KilobitsPerSecond);
+    assert_eq!(
+        p.h264_encoder().bitrate.unit,
+        BitrateUnit::KilobitsPerSecond
+    );
 
     // Three platform-specific properties — fixture:
     // tests/fixtures/pipelines/generic/x264_superfast_camlink

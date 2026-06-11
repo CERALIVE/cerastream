@@ -15,11 +15,17 @@ JSON-RPC/UDS control plane. **Private repo** (`CERALIVE/cerastream`), canonical 
 **Consumed by:** CeraUI backend via the npm package `@ceralive/cerastream` — **NOT** a
 sibling `link:` (deliberate break from the ceracoder/srtla pattern; ARCHITECTURE §7).
 
-> **Status:** scaffold (Task 16), with two crates filled in: `cerastream-core`'s
-> graph builder (126-fixture equivalence), `cerastream-bitrate`'s balancers, and the
-> `cerastream-ipc` **control server** (Task 22 — ADR-0002 JSON-RPC/NDJSON over UDS,
-> all 8 methods, event fan-out, cross-language conformance fixtures). The remaining
-> crates are empty-but-compiling. No GStreamer/FFI engine code yet.
+> **Status:** first boot (Task 29). All six crates are filled in and wired: the
+> `cerastream` bin now implements `cerastream-ipc::EngineControl` (`src/engine.rs`),
+> composing the live program graph — `videotestsrc` legs → `fallbackswitch` →
+> HAL-selected encoder → `mpegtsmux` → `appsink` → `dyn Transport` (libsrt FFI) — with
+> the 20 ms bitrate loop and the JSON-RPC control plane. The end-to-end lifecycle test
+> (`tests/e2e_stream.rs`) streams real SRT into `srt-live-transmit` for 60 s with a live
+> bitrate change and an A→B input switch, then exits clean with an ffprobe-clean file; a
+> companion crash-restart test (`tests/crash_restart.rs`) proves a `kill -9` stale socket
+> is cleared on restart. Generic (x264enc) profile is the validated path; hardware
+> encoders + real capture sources plug
+> in behind the same HAL / `SwitchEngine` / `fallbackswitch` seams.
 
 ## STRUCTURE
 
@@ -35,7 +41,9 @@ cerastream/
 │   ├── cerastream-bitrate/          # 20 ms control loop (adaptive/AIMD/fixed)
 │   ├── cerastream-ipc/              # JSON-RPC/NDJSON control plane (ADR-0002)
 │   └── cerastream/                  # bin: wires crates → cerastream.service
-│       └── src/{notify,watchdog,supervise}.rs  # sd_notify + watchdog gating + run loop
+│       ├── src/engine.rs            # EngineControl impl: live program graph + bitrate loop + events
+│       ├── src/run.rs              # `run --config`: control plane + engine + shutdown ordering
+│       └── src/{notify,watchdog,supervise}.rs  # sd_notify + watchdog gating + simulated run loop
 ├── packaging/systemd/cerastream.service  # Type=notify unit (WatchdogSec=90)
 ├── bindings/typescript/            # @ceralive/cerastream (Bun + Zod, npm-published)
 ├── docs/                            # ARCHITECTURE, CRATES, adr/, boot-parity, notes/
@@ -70,7 +78,9 @@ cd bindings/typescript && bun install && bun test
 | GStreamer element availability gate (feeds Task 37 `.deb` Depends) | `crates/cerastream-transport/tests/check-gst-plugins.sh` (fail-closed on the required RTMP-egress chain) |
 | Control-IPC wire format | [`docs/adr/ADR-0002-control-ipc.md`](docs/adr/ADR-0002-control-ipc.md) |
 | Control-IPC server (JSON-RPC/UDS, dispatch, event fan-out) | `crates/cerastream-ipc/src/` (`server` → `dispatch` → `EngineControl`; `bus` fans out events) |
-| Engine seam the IPC server drives | `crates/cerastream-ipc/src/engine.rs` (`EngineControl` trait — core implements it, Task 29) |
+| Engine seam the IPC server drives | `crates/cerastream-ipc/src/engine.rs` (`EngineControl` trait — the **bin** implements it in `crates/cerastream/src/engine.rs`, Task 29) |
+| Engine assembly (`EngineControl` impl, live program graph, 20 ms bitrate loop, event publishing) | `crates/cerastream/src/engine.rs` |
+| `run --config` lifecycle (control plane + engine + shutdown ordering) + e2e/crash-restart tests | `crates/cerastream/src/run.rs`; `crates/cerastream/tests/{e2e_stream,crash_restart}.rs` |
 | Cross-language IPC conformance fixtures | `crates/cerastream-ipc/tests/conformance.rs` emits → `bindings/typescript/fixtures/ipc/` ← `tests/ipc-conformance.test.ts` parses |
 | v1 IPC message inventory (Zod) | [`docs/adr/schema.md`](docs/adr/schema.md) |
 | Cutover gate | [`docs/boot-parity-gate.md`](docs/boot-parity-gate.md) + [`tests/boot-parity.sh`](tests/boot-parity.sh) |
@@ -106,9 +116,12 @@ cd bindings/typescript && bun install && bun test
   scratch dir is gitignored and must appear in no other tracked file (Rule D).
 - **Don't hand-bump per-crate versions** — they share the workspace CalVer version.
 - **Don't add an internal dep to `cerastream-ipc`** — it is the standalone public-
-  contract crate. The engine implements `cerastream-ipc::EngineControl` (core → ipc);
-  adding `ipc → core` reintroduces a dependency cycle. Put business logic behind the
-  trait, never in the IPC crate (dispatch only).
+  contract crate. The engine adapter (the `cerastream` **bin**) implements
+  `cerastream-ipc::EngineControl`; the edge points bin → ipc. It lives in the bin, not
+  `cerastream-core`, because the impl wires `cerastream-hal`/`cerastream-transport`,
+  which depend on core — a core-side impl would be a dependency cycle (ADR-0002 sanctions
+  a bin-side adapter). Adding `ipc → core` is still forbidden; keep business logic behind
+  the trait, never in the IPC crate (dispatch only).
 - **Don't hand-edit `bindings/typescript/fixtures/ipc/`** — they are generated by
   `crates/cerastream-ipc/tests/conformance.rs` (deterministic). Change a message
   shape in `messages.rs`/`events.rs` + `schema.md` + the Zod schema together, then

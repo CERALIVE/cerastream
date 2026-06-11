@@ -26,3 +26,18 @@ clap.workspace = true
 sd-notify = "0.5"
 # Async-signal-safe SIGTERM flag for clean shutdown of the supervised run loop.
 signal-hook = "0.4"
+# The engine assembly (Task 29) lives in the bin because it must wire `cerastream-hal`
+# and `cerastream-transport`, both of which depend on `cerastream-core` — putting the
+# `EngineControl` impl in core would form a dependency cycle, so it is the "bin-side
+# adapter" ADR-0002/engine.rs explicitly permits. The bin therefore builds the live
+# program graph directly (the same gstreamer-rs 0.25 the core graph builder uses).
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+# The IPC server is async (Tokio); the bin owns the runtime that serves control.sock.
+tokio = { workspace = true }
+async-trait = "0.1"
+
+[dev-dependencies]
+# E2E lifecycle test drives the real binary over control.sock with a small blocking
+# JSON-RPC client and validates the received SRT stream with ffprobe.
+serde_json = { workspace = true }

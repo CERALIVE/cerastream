@@ -1,0 +1,22 @@
+error[E0308]: mismatched types
+ --> tests/ui/rist_construct.rs:8:17
+  |
+8 | fn produce() -> cerastream_transport::Rist {}
+  |    -------      ^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Rist`, found `()`
+  |    |
+  |    implicitly returns `()` as its body has no tail or `return` expression
+
+warning: unreachable definition
+  --> tests/ui/rist_construct.rs:11:9
+   |
+11 |     let _rist = produce();
+   |         ^^^^^   --------- any code following this expression is unreachable
+   |         |
+   |         unreachable definition
+   |
+note: this expression has type `cerastream_transport::Rist`, which is uninhabited
+  --> tests/ui/rist_construct.rs:11:17
+   |
+11 |     let _rist = produce();
+   |                 ^^^^^^^^^
+   = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default

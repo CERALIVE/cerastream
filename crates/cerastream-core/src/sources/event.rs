@@ -83,7 +83,12 @@ mod test_sink {
         }
 
         pub(crate) fn tags(&self) -> Vec<&'static str> {
-            self.events.lock().unwrap().iter().map(DeviceEvent::tag).collect()
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(DeviceEvent::tag)
+                .collect()
         }
     }
 

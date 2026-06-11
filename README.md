@@ -5,10 +5,13 @@ encodes it, and ships an MPEG-TS stream off the device over a bonded SRT path. I
 runs as a long-lived `systemd` service (`cerastream.service`) and is driven by
 CeraUI's backend over a structured JSON-RPC control plane.
 
-> **Status:** scaffold (Wave 3, Task 16) with the graph builder, the bitrate
-> balancers, and the **control-IPC server** (`cerastream-ipc`, Task 22) implemented;
-> the remaining crates are empty-but-compiling. Architecture and the two load-bearing
-> decisions are already settled — see the docs below.
+> **Status:** first boot (Task 29). All six crates are wired: the `cerastream` bin
+> implements `cerastream-ipc::EngineControl` (`src/engine.rs`), composing the live
+> program graph (`videotestsrc` legs → `fallbackswitch` → HAL encoder → `mpegtsmux` →
+> `appsink` → `dyn Transport`/libsrt FFI) with the 20 ms bitrate loop and the JSON-RPC
+> control plane. An end-to-end lifecycle test streams real SRT into `srt-live-transmit`
+> for 60 s with a live bitrate change and an A→B input switch, exiting clean with an
+> ffprobe-clean file. See `crates/cerastream/src/engine.rs` and `tests/e2e_stream.rs`.
 
 ## Workspace
 
@@ -52,16 +55,27 @@ tracks the IPC schema version separately (ADR-0002 §4).
 
 cerastream runs as `cerastream.service`, a systemd `Type=notify` unit
 ([`packaging/systemd/cerastream.service`](packaging/systemd/cerastream.service),
-`WatchdogSec=90`, `Restart=on-failure`). The `cerastream run` subcommand drives the
-supervised lifecycle (ADR-0005): it sends `READY=1` once the pipeline is PLAYING and
-the transport is connected, pets `WATCHDOG=1` on a fixed cadence **gated on frame
-liveness** (the zombie-encode detector in
+`WatchdogSec=90`, `Restart=on-failure`). `cerastream run --config <toml>` brings up the
+JSON-RPC control plane (`control.sock`) and the engine behind it, sends `READY=1` once
+the control plane is up, and pets `WATCHDOG=1` on a fixed cadence **gated on frame
+liveness** while streaming (the zombie-encode detector in
 [`crates/cerastream-core/src/liveness.rs`](crates/cerastream-core/src/liveness.rs),
-ported from `ceracoder/src/gst/frame_liveness.c`), and sends `STOPPING=1` then exits 0
-on `SIGTERM`. When frame production stalls the ping is withheld, so systemd — the sole
-restart authority — kills and respawns the process. The supervision wiring lives in
-`crates/cerastream/src/{notify,watchdog,supervise}.rs`; the engine pipeline it
-supervises lands in later waves.
+ported from `ceracoder/src/gst/frame_liveness.c`) — always healthy while idle. On
+`SIGTERM` it tears down in order (IPC stop → pipeline NULL → transport close →
+`STOPPING=1`) and exits 0. When frame production stalls mid-stream the ping is withheld,
+so systemd — the sole restart authority — kills and respawns the process; a `kill -9`
+leaves a stale `control.sock` the restart clears on bind. The engine assembly lives in
+`crates/cerastream/src/engine.rs`, the run lifecycle in `src/run.rs`, and the supervision
+primitives in `src/{notify,watchdog,supervise}.rs`.
+
+### CLI
+
+```bash
+cerastream run --config <toml>     # serve the control plane + engine (the systemd unit)
+cerastream check-config <path>     # validate a config (TOML or legacy INI); exit 0/1
+cerastream migrate-config --in <ini> --out <toml>   # legacy ceracoder INI → native TOML
+cerastream --version               # CalVer + git short SHA (e.g. 2026.6.0+7d8eae1)
+```
 
 ## License
 

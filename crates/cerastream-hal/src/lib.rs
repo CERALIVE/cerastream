@@ -16,7 +16,7 @@
 mod profiles;
 mod types;
 
-pub use profiles::{profile, profile_for, Generic, Jetson, N100, Rk3588};
+pub use profiles::{profile, profile_for, Generic, Jetson, Rk3588, N100};
 pub use types::{
     BitrateProperty, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
     Resolution, UnknownPlatform,

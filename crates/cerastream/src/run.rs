@@ -1,0 +1,138 @@
+//! The `run --config` lifecycle (ADR-0002 / ADR-0005).
+//!
+//! Loads the engine config, brings up the JSON-RPC control plane on `control.sock`
+//! and the engine behind it, sends `READY=1` once the control plane is up, and pets
+//! `WATCHDOG=1` on cadence — gated on frame liveness while a stream is live, always
+//! healthy while idle (an idle control plane produces no frames). On `SIGTERM` it
+//! tears down in the mandated order: IPC stop → pipeline NULL → transport close →
+//! `STOPPING=1`.
+//!
+//! `run` *without* `--config` stays in [`crate::supervise`] (the simulated
+//! supervision contract the systemd smokes and `notify_integration` drive); this is
+//! the real-engine path the e2e lifecycle test exercises.
+
+use std::env;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cerastream_core::config::Config;
+use cerastream_ipc::engine::EngineControl;
+use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
+
+use crate::engine::Engine;
+use crate::notify::{self, Notifier, State};
+use crate::watchdog;
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Run the engine + control plane until `SIGTERM`. Generic over [`Notifier`] so the
+/// e2e test can drive the real binary against a fake `$NOTIFY_SOCKET`.
+pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
+    let cfg = match Config::load(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "error: failed to load config {}: {e}",
+                config_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(e) = gstreamer::init() {
+        eprintln!("error: GStreamer init failed: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let engine = Arc::new(Engine::new(cfg));
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: failed to build Tokio runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let path = control_socket_path();
+    let serve = {
+        let engine = Arc::clone(&engine);
+        let path = path.clone();
+        runtime.block_on(async move {
+            let listener = bind_at(&path)?;
+            let server =
+                IpcServer::with_default_handshake(engine.clone() as Arc<dyn EngineControl>);
+            engine.set_bus(server.event_bus());
+            Ok::<_, std::io::Error>(tokio::spawn(server.serve(listener)))
+        })
+    };
+    let serve = match serve {
+        Ok(handle) => handle,
+        Err(e) => {
+            eprintln!(
+                "error: failed to bind control socket {}: {e}",
+                path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!("control plane listening at {}", path.display());
+
+    let term = Arc::new(AtomicBool::new(false));
+    install_signals(&term);
+
+    let _ = notifier.notify(State::Ready);
+    eprintln!("READY=1 (control plane up)");
+
+    let ping_default = env_u64(
+        "CERASTREAM_WATCHDOG_PING_MS",
+        watchdog::DEFAULT_PING_INTERVAL_MS,
+    );
+    let loop_tick = env_u64("CERASTREAM_RUN_TICK_MS", 200);
+    let ping_interval = Duration::from_millis(watchdog::ping_interval_ms(
+        ping_default,
+        notify::watchdog_usec(),
+    ));
+
+    let mut last_ping: Option<Instant> = None;
+    while !term.load(Ordering::Relaxed) {
+        let due = last_ping.is_none_or(|t| t.elapsed() >= ping_interval);
+        if due {
+            if engine.watchdog_healthy() {
+                let _ = notifier.notify(State::Watchdog);
+            } else {
+                eprintln!("WATCHDOG withheld: frames-not-advancing (streaming stalled)");
+            }
+            last_ping = Some(Instant::now());
+        }
+        thread::sleep(Duration::from_millis(loop_tick));
+    }
+
+    // Shutdown ordering (ADR-0005): IPC stop → pipeline NULL → transport close → notify.
+    serve.abort();
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    engine.shutdown();
+    let _ = std::fs::remove_file(&path);
+
+    let _ = notifier.notify(State::Stopping);
+    eprintln!("STOPPING=1 (SIGTERM received, shut down cleanly)");
+    ExitCode::SUCCESS
+}
+
+fn install_signals(term: &Arc<AtomicBool>) {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let _ = signal_hook::flag::register(SIGTERM, Arc::clone(term));
+    let _ = signal_hook::flag::register(SIGINT, Arc::clone(term));
+}

@@ -14,9 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cerastream_core::sources::{
-    DeviceEvent, DeviceMonitor, DeviceRegistry, MonitorConfig,
-};
+use cerastream_core::sources::{DeviceEvent, DeviceMonitor, DeviceRegistry, MonitorConfig};
 
 const VIDEO_NR: u32 = 33;
 const CARD_LABEL: &str = "QA-Cam";
@@ -52,7 +50,9 @@ fn module_available() -> bool {
 
 fn matches_loopback(ev: &DeviceEvent) -> bool {
     let d = ev.device();
-    d.path.as_deref().is_some_and(|p| p.contains(&format!("video{VIDEO_NR}")))
+    d.path
+        .as_deref()
+        .is_some_and(|p| p.contains(&format!("video{VIDEO_NR}")))
         || d.id.contains(&format!("video{VIDEO_NR}"))
         || d.display_name.contains(CARD_LABEL)
 }
@@ -107,12 +107,10 @@ fn v4l2loopback_add_and_remove_detected_within_2s() {
         added.is_some(),
         "expected DeviceAdded for /dev/video{VIDEO_NR} within {BUDGET:?}"
     );
-    assert!(registry
-        .lock()
-        .unwrap()
-        .list()
-        .iter()
-        .any(|d| d.path.as_deref().is_some_and(|p| p.contains(&format!("video{VIDEO_NR}")))));
+    assert!(registry.lock().unwrap().list().iter().any(|d| d
+        .path
+        .as_deref()
+        .is_some_and(|p| p.contains(&format!("video{VIDEO_NR}")))));
 
     // Yank it.
     assert!(modprobe(&["-r", "v4l2loopback"]), "unload v4l2loopback");
