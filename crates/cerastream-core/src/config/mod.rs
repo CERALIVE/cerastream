@@ -157,11 +157,24 @@ impl Default for IpcConfig {
     }
 }
 
+/// Default STUN server for the remote (webrtc) preview tier. Mirrors
+/// `preview::webrtc::DEFAULT_STUN_SERVER` (the value the consumer applies); kept as
+/// a literal here so the always-compiled config does not depend on the
+/// feature-gated preview module. **TURN is out of v1** — no TURN field exists.
+pub const DEF_PREVIEW_STUN_SERVER: &str = "stun://stun.l.google.com:19302";
+
+/// Default cap on concurrent remote (webrtc) preview sessions.
+pub const DEF_MAX_REMOTE_PREVIEWS: usize = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PreviewConfig {
     pub enabled: bool,
     pub tier: PreviewTier,
+    /// STUN URI for the remote (webrtc) tier; `None` is host-candidate-only.
+    pub stun_server: Option<String>,
+    /// Concurrent remote-preview cap; a request past it is a typed rejection.
+    pub max_remote_sessions: usize,
 }
 
 impl Default for PreviewConfig {
@@ -169,6 +182,8 @@ impl Default for PreviewConfig {
         Self {
             enabled: true,
             tier: PreviewTier::default(),
+            stun_server: Some(DEF_PREVIEW_STUN_SERVER.to_string()),
+            max_remote_sessions: DEF_MAX_REMOTE_PREVIEWS,
         }
     }
 }

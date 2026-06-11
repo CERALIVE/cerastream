@@ -36,6 +36,8 @@ gstreamer-app = "0.25"
 # The IPC server is async (Tokio); the bin owns the runtime that serves control.sock.
 tokio = { workspace = true }
 async-trait = "0.1"
+# Parse the browser `RTCIceCandidateInit` carried in `preview-session` `signal`.
+serde_json = { workspace = true }
 
 [dev-dependencies]
 # E2E lifecycle test drives the real binary over control.sock with a small blocking

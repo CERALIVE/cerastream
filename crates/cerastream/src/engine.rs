@@ -33,6 +33,10 @@ use cerastream_bitrate::{
 };
 use cerastream_core::config::Config;
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
+use cerastream_core::preview::{
+    IceCandidate, RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput,
+    StunConfig,
+};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy, DEFAULT_FAILOVER_TIMEOUT_MS};
 use cerastream_hal::{BitrateUnit, EncoderSpec, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
@@ -40,9 +44,10 @@ use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
     AppliedBitrate, BalancerAlgorithm, CaptureCap, CaptureDevice, ListDevicesParams,
-    ListDevicesResult, MediaClass, PreviewSessionParams, PreviewSessionResult, ReloadConfigParams,
-    ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
-    StopResult, StreamState, SwitchInputParams, SwitchInputResult,
+    ListDevicesResult, MediaClass, PreviewSessionParams, PreviewSessionResult, PreviewTier,
+    PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
+    StartParams, StartResult, StopParams, StopResult, StreamState, SwitchInputParams,
+    SwitchInputResult,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::{SrtTransport, Transport, TransportConfig, PAYLOAD_FULL};
@@ -156,6 +161,11 @@ pub struct Engine {
     inner: Mutex<Inner>,
     bus: OnceLock<EventBus>,
     origin: Instant,
+    /// On-demand WebRTC remote-preview sessions: the concurrent cap, signaling
+    /// state, and per-session ICE-failure deadline (Task 30, ADR-0002 §5).
+    remote_preview: Mutex<RemoteSessionManager>,
+    /// STUN config the remote tier hands to `webrtcbin` (from the unified config).
+    stun: StunConfig,
 }
 
 impl Engine {
@@ -163,6 +173,11 @@ impl Engine {
     /// drives the first-boot test-pattern path.
     #[must_use]
     pub fn new(cfg: Config) -> Self {
+        let stun = match cfg.preview.stun_server.clone() {
+            Some(uri) => StunConfig::new(uri),
+            None => StunConfig::disabled(),
+        };
+        let max_remote = cfg.preview.max_remote_sessions.max(1);
         Self {
             cfg: Mutex::new(cfg),
             platform: HardwareKind::Generic,
@@ -173,6 +188,8 @@ impl Engine {
             }),
             bus: OnceLock::new(),
             origin: Instant::now(),
+            remote_preview: Mutex::new(RemoteSessionManager::with_capacity(max_remote)),
+            stun,
         }
     }
 
@@ -338,6 +355,95 @@ impl Engine {
             session.bus_thread = Some(thread::spawn(move || {
                 bus_loop(gst_bus, bus, stop);
             }));
+        }
+    }
+
+    fn preview_start(&self, tier: PreviewTier) -> Result<PreviewSessionResult, EngineError> {
+        match tier {
+            PreviewTier::Webrtc => {
+                let session_id = {
+                    let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
+                    mgr.open(self.stun.clone(), self.now_ms())
+                        .map_err(map_remote_error)?
+                };
+                self.publish_preview(&session_id, "starting");
+                Ok(PreviewSessionResult {
+                    session_id,
+                    tier: PreviewTier::Webrtc,
+                    transport: PreviewTransport::Webrtc { sdp: None },
+                })
+            }
+            PreviewTier::Webcodecs => Err(EngineError::PreviewUnsupportedTier(
+                "webcodecs preview is bridged by CeraUI over the preview UDS (ADR-0002 §5), \
+                 not the engine control plane"
+                    .to_string(),
+            )),
+        }
+    }
+
+    fn preview_signal(
+        &self,
+        session_id: String,
+        sdp: Option<String>,
+        ice: Option<serde_json::Value>,
+    ) -> Result<PreviewSessionResult, EngineError> {
+        {
+            let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
+            if let Some(sdp) = sdp {
+                mgr.signal(&session_id, SignalingInput::RemoteAnswer(sdp))
+                    .map_err(map_remote_error)?;
+            }
+            if let Some(candidate) = ice.as_ref().and_then(parse_ice_candidate) {
+                mgr.signal(&session_id, SignalingInput::RemoteCandidate(candidate))
+                    .map_err(map_remote_error)?;
+            }
+        }
+        Ok(PreviewSessionResult {
+            session_id,
+            tier: PreviewTier::Webrtc,
+            transport: PreviewTransport::Webrtc { sdp: None },
+        })
+    }
+
+    fn preview_stop(&self, session_id: String) -> Result<PreviewSessionResult, EngineError> {
+        {
+            let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
+            let _ = mgr.signal(&session_id, SignalingInput::Close);
+            mgr.close(&session_id);
+        }
+        self.publish_preview(&session_id, "stopped");
+        Ok(PreviewSessionResult {
+            session_id,
+            tier: PreviewTier::Webrtc,
+            transport: PreviewTransport::Webrtc { sdp: None },
+        })
+    }
+
+    fn publish_preview(&self, session_id: &str, phase: &str) {
+        self.publish(Event::Preview {
+            seq: 0,
+            session_id: session_id.to_string(),
+            phase: phase.to_string(),
+        });
+    }
+
+    /// Sweep remote-preview ICE deadlines: any session that has not reached
+    /// connected within the 30 s budget is failed with a typed
+    /// `PreviewSessionFailed`, its `webrtcbin` resources released, and its slot
+    /// freed. Driven from the `run` supervision loop (no extra thread).
+    pub fn sweep_preview_timeouts(&self) {
+        let failed: Vec<RemoteSessionEvent> = {
+            let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
+            let events = mgr.poll_ice_timeouts(self.now_ms());
+            for event in &events {
+                if let RemoteSessionEvent::Failed { session_id, .. } = event {
+                    mgr.close(session_id);
+                }
+            }
+            events
+        };
+        for event in failed {
+            self.publish_preview(event.session_id(), event.phase());
         }
     }
 }
@@ -568,12 +674,51 @@ impl EngineControl for Engine {
 
     async fn preview_session(
         &self,
-        _params: PreviewSessionParams,
+        params: PreviewSessionParams,
     ) -> Result<PreviewSessionResult, EngineError> {
-        Err(EngineError::PreviewUnsupportedTier(
-            "preview is not wired in the first-boot engine".to_string(),
-        ))
+        match params {
+            PreviewSessionParams::Start { tier } => self.preview_start(tier),
+            PreviewSessionParams::Signal {
+                session_id,
+                sdp,
+                ice,
+            } => self.preview_signal(session_id, sdp, ice),
+            PreviewSessionParams::Stop { session_id } => self.preview_stop(session_id),
+        }
     }
+}
+
+/// Map a typed remote-session error onto the IPC Tier-1 surface. The frozen
+/// eight-member `RpcErrorCode` enum has no limit/session code, so the typed
+/// `RejectedLimit` is carried as an internal error whose message is machine-stable
+/// (`preview.rejected_limit:`); the authoritative typed value stays in
+/// `cerastream-core` (ADR-0002 keeps the application enum frozen within the major).
+fn map_remote_error(err: RemoteSessionError) -> EngineError {
+    match err {
+        RemoteSessionError::RejectedLimit { max } => EngineError::Internal(format!(
+            "preview.rejected_limit: remote preview session limit reached (max {max})"
+        )),
+        RemoteSessionError::UnknownSession(id) => {
+            EngineError::Internal(format!("preview.unknown_session: {id}"))
+        }
+        RemoteSessionError::Signaling(e) => {
+            EngineError::Internal(format!("preview.signaling: {e}"))
+        }
+    }
+}
+
+/// Parse a browser `RTCIceCandidateInit` (`{ candidate, sdpMLineIndex }`) carried
+/// in `preview-session` `signal`. Returns `None` for an absent/empty candidate.
+fn parse_ice_candidate(ice: &serde_json::Value) -> Option<IceCandidate> {
+    let candidate = ice.get("candidate")?.as_str()?;
+    if candidate.is_empty() {
+        return None;
+    }
+    let m_line = ice
+        .get("sdpMLineIndex")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32;
+    Some(IceCandidate::new(m_line, candidate))
 }
 
 fn build_leg(

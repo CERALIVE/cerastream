@@ -19,12 +19,22 @@ pub mod leg;
 pub mod levels;
 pub mod server;
 pub mod session;
+pub mod webrtc;
 
 pub use framing::{AccessUnit, CodecConfig};
 pub use leg::{splice_preview, PreviewEncode, PreviewLegSpec, PREVIEW_HEIGHT, PREVIEW_WIDTH};
 pub use levels::{AudioLevel, LevelThrottle};
 pub use server::{LegControl, NoopLeg, PreviewEvent, PreviewServer};
 pub use session::{LegState, PreviewTier, SessionId, SessionRegistry};
+pub use webrtc::{
+    IceCandidate, PreviewFailureReason, RemoteSessionError, RemoteSessionEvent,
+    RemoteSessionManager, SignalingAction, SignalingError, SignalingInput, SignalingMachine,
+    SignalingState, StunConfig, DEFAULT_MAX_REMOTE_SESSIONS, DEFAULT_STUN_SERVER,
+    ICE_FAILURE_TIMEOUT_MS,
+};
 
 #[cfg(feature = "gst")]
 pub use leg::PreviewLeg;
+
+#[cfg(feature = "webrtc")]
+pub use webrtc::{WebrtcConsumer, WebrtcConsumerError, WEBRTC_ELEMENT_NAMES};
