@@ -157,6 +157,20 @@ jobs:
         run: |
           mkdir -p dist
 
+          # Protocol-major virtual package: the .deb Provides cerastream-ipc-<major>
+          # so CeraUI's .deb can Depends on it and apt refuses a cross-major skew
+          # on-device (ADR-0002 §4: additive-only within a major). Derived from the
+          # single source of truth so the package name can never drift from the wire.
+          PROTOCOL=$(grep -oP 'PROTOCOL_VERSION:\s*&str\s*=\s*"\K[^"]+' \
+            crates/cerastream-ipc/src/constants.rs)
+          IPC_MAJOR="${PROTOCOL##*/}"
+          if ! printf '%s' "${IPC_MAJOR}" | grep -qE '^[0-9]+$'; then
+            echo "::error::could not derive protocol major from PROTOCOL_VERSION='${PROTOCOL}'"
+            exit 1
+          fi
+          IPC_VPKG="cerastream-ipc-${IPC_MAJOR}"
+          echo "Protocol ${PROTOCOL} → Provides ${IPC_VPKG}"
+
           # The fallbackswitch .so lands on the default GST_PLUGIN_SYSTEM_PATH, so the
           # engine finds it with no GST_PLUGIN_PATH override in cerastream.service.
           # Depends mirror ceracoder (srtla/gstlibuvch264src/core GStreamer) plus the
@@ -180,6 +194,7 @@ jobs:
             --depends "gstreamer1.0-plugins-good" \
             --depends "gstreamer1.0-plugins-bad" \
             --depends "gstreamer1.0-plugins-ugly" \
+            --provides "${IPC_VPKG}" \
             --after-install packaging/postinst \
             -p "dist/cerastream_${VERSION}_${ARCH}.deb" \
             build-output/usr/=/usr/ \

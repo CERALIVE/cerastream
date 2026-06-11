@@ -116,3 +116,24 @@ jobs:
           else
             npm publish --access public --tag "${{ steps.tag.outputs.dist_tag }}"
           fi
+
+      - name: Notify CeraUI to refresh its vendored bindings
+        # Only on a real tag publish (not a workflow_dispatch dry-run). Fires a
+        # repository_dispatch so CeraUI opens a PR bumping vendor/ceralive-cerastream.tgz
+        # to this version — kills the manual-vendoring lag. No-ops without the token.
+        if: ${{ github.event_name == 'push' }}
+        env:
+          DISPATCH_TOKEN: ${{ secrets.CERAUI_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "${DISPATCH_TOKEN}" ]; then
+            echo "::notice::CERAUI_DISPATCH_TOKEN not set — skipping CeraUI vendor-refresh dispatch."
+            exit 0
+          fi
+          PKG="$(bun -e 'console.log(require("./package.json").version)')"
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/CERALIVE/CeraUI/dispatches \
+            -d "{\"event_type\":\"cerastream-bindings-published\",\"client_payload\":{\"version\":\"${PKG}\"}}"
+          echo "Dispatched cerastream-bindings-published (version ${PKG}) to CERALIVE/CeraUI."
