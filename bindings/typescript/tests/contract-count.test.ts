@@ -1,0 +1,103 @@
+import { describe, expect, test } from "bun:test";
+import { z } from "zod";
+
+// Count-assertion guard: every ADR-0002 message and event MUST be represented by
+// a Zod schema + inferred type. If schema.md grows a method/event and this
+// package forgets to type it, these counts break loudly — the contract can never
+// silently fall behind the ADR.
+
+import {
+	EVENT_TOPICS,
+	eventParamsSchema,
+	eventSchemas,
+} from "../src/events.js";
+import {
+	processErrorCodeSchema,
+	RPC_ERROR_NUMERIC,
+	rpcErrorCodeSchema,
+} from "../src/errors.js";
+import {
+	eventTopicSchema,
+	requestSchemas,
+	V1_METHODS,
+} from "../src/messages.js";
+
+// The seven Tier-2 codes CeraUI's PROCESS_ERROR_CODES exposes today. Hardcoded
+// here (NOT imported from CeraUI) because this package is built/tested standalone
+// in CI — Rule D: a repo never reads above its own checkout root.
+const CERAUI_PROCESS_ERROR_CODES = [
+	"srtla_initial_connect_failed",
+	"srtla_no_connections",
+	"capture_audio_error",
+	"capture_video_error",
+	"pipeline_stall",
+	"srt_connect_failed",
+	"srt_connection_lost",
+] as const;
+
+describe("ADR-0002 message inventory count", () => {
+	test("exactly the eight v1 control methods are declared", () => {
+		expect(V1_METHODS.length).toBe(8);
+		expect([...V1_METHODS]).toEqual([
+			"start",
+			"stop",
+			"reload-config",
+			"set-bitrate",
+			"switch-input",
+			"list-devices",
+			"subscribe-events",
+			"preview-session",
+		]);
+	});
+
+	test("every v1 method has a params + result Zod schema", () => {
+		for (const method of V1_METHODS) {
+			const pair = requestSchemas[method];
+			expect(pair).toBeDefined();
+			expect(pair.params).toBeInstanceOf(z.ZodType);
+			expect(pair.result).toBeInstanceOf(z.ZodType);
+		}
+	});
+
+	test("requestSchemas covers hello + the eight methods (nine pairs)", () => {
+		const keys = Object.keys(requestSchemas);
+		expect(keys.length).toBe(9);
+		expect(keys).toContain("hello");
+		for (const method of V1_METHODS) expect(keys).toContain(method);
+	});
+});
+
+describe("ADR-0002 event inventory count", () => {
+	test("exactly the seven event topics are declared", () => {
+		expect(EVENT_TOPICS.length).toBe(7);
+		expect(eventTopicSchema.options.length).toBe(7);
+		expect([...eventTopicSchema.options]).toEqual([...EVENT_TOPICS]);
+	});
+
+	test("every event topic has a payload Zod schema", () => {
+		for (const topic of EVENT_TOPICS) {
+			const schema = eventSchemas[topic];
+			expect(schema).toBeInstanceOf(z.ZodType);
+		}
+	});
+
+	test("the event discriminated union has one member per topic", () => {
+		expect(eventParamsSchema.options.length).toBe(7);
+	});
+});
+
+describe("error-code inventory", () => {
+	test("eight Tier-1 RPC error codes, each with a numeric mapping", () => {
+		expect(rpcErrorCodeSchema.options.length).toBe(8);
+		for (const code of rpcErrorCodeSchema.options) {
+			expect(typeof RPC_ERROR_NUMERIC[code]).toBe("number");
+		}
+	});
+
+	test("Tier-2 codes map 1:1 onto CeraUI PROCESS_ERROR_CODES", () => {
+		expect(processErrorCodeSchema.options.length).toBe(7);
+		expect([...processErrorCodeSchema.options].sort()).toEqual(
+			[...CERAUI_PROCESS_ERROR_CODES].sort(),
+		);
+	});
+});

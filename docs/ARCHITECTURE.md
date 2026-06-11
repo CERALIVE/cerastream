@@ -1,0 +1,334 @@
+# cerastream Architecture
+
+cerastream is the Rust streaming engine that replaces the C `ceracoder` binary. It
+captures video, encodes it, and ships an MPEG-TS stream off the device over a bonded
+SRT path. It runs as a long-lived `systemd` service (`cerastream.service`) and is
+controlled by CeraUI's backend over a structured IPC channel.
+
+This document covers crate responsibilities, the threading model, the pipeline data
+flow, input-switching behaviour, and the transition plan from ceracoder. For the two
+load-bearing boundary decisions, see the ADRs directly:
+
+- **[ADR-0001](adr/ADR-0001-transport-boundary.md)** — encoder ↔ transport boundary
+  (`appsink → libsrt FFI`, `Transport` trait, rejection of `srtsink`)
+- **[ADR-0002](adr/ADR-0002-control-ipc.md)** — control-IPC wire format
+  (JSON-RPC 2.0 / NDJSON over Unix domain socket, preview binary socket)
+
+---
+
+## 1. Crate Map
+
+The workspace contains at most six crates. Each owns a single, named concern.
+
+| Crate | Kind | Responsibility |
+|-------|------|----------------|
+| `cerastream-core` | lib | Pipeline orchestration: builds the GStreamer graph programmatically (no `gst_parse_launch`), owns the `fallbackswitch` input switcher, drives the appsink callback, and wires the other crates together. |
+| `cerastream-hal` | lib | Hardware abstraction: selects the encoder element at startup (`nvv4l2h265enc`, `v4l2h264enc`, `x264enc`, …) via a `match`-only dispatch table. No dynamic plugin loading. |
+| `cerastream-transport` | lib | The `Transport` trait and its concrete impls (`SrtDirect`, `SrtlaFeed`, `Rtmp`, uninhabited `Rist` seam). Owns the hand-rolled `bindgen` libsrt FFI layer. See ADR-0001. |
+| `cerastream-bitrate` | lib | The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder. Reads `TransportStats` from `dyn Transport`; writes `bitrate` back to the encoder element. |
+| `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON server over `/run/cerastream/control.sock` and the binary preview socket at `/run/cerastream/preview.sock`. Tokio async runtime lives here. See ADR-0002. |
+| `cerastream` | bin | Entry point: parses config, wires crates, starts `cerastream.service`. |
+
+### Public contract vs private core
+
+`cerastream-ipc` is the **public boundary**. Its JSON-RPC schema ships as the npm
+package `@ceralive/cerastream` (pure-JS + Zod, no native addon). Everything else is
+private Rust — CeraUI never names a crate other than `cerastream-ipc`'s schema types.
+
+The `Transport` trait in `cerastream-transport` is the **internal boundary** between
+the encoder and the egress path (ADR-0001). The appsink callback and the 20 ms bitrate
+loop are the only two call sites; both speak `dyn Transport` and are transport-blind.
+
+---
+
+## 2. System Architecture
+
+```mermaid
+graph TD
+    subgraph Device["Device (cerastream.service)"]
+        subgraph Core["cerastream-core"]
+            GST["GStreamer pipeline\n(programmatic, no gst_parse_launch)"]
+            SW["fallbackswitch\n(input switcher)"]
+            SINK["appsink callback"]
+        end
+
+        subgraph HAL["cerastream-hal"]
+            ENC["HAL-selected encoder\n(nvv4l2h265enc / v4l2h264enc / x264enc)"]
+        end
+
+        subgraph Transport["cerastream-transport  [ADR-0001]"]
+            TR["dyn Transport"]
+            SrtlaFeed["SrtlaFeed\n(SRT → 127.0.0.1:srtla_send)"]
+            SrtDirect["SrtDirect\n(SRT → ingest)"]
+            Rtmp["Rtmp  (Task 26)"]
+            Rist["Rist  (uninhabited seam)"]
+        end
+
+        subgraph Bitrate["cerastream-bitrate"]
+            CTRL["20 ms bitrate loop\nadaptive / AIMD / fixed"]
+        end
+
+        subgraph IPC["cerastream-ipc  [ADR-0002]"]
+            CTRL_SOCK["control.sock\nJSON-RPC 2.0 / NDJSON"]
+            PREV_SOCK["preview.sock\nbinary frames"]
+        end
+    end
+
+    subgraph Neighbors["Neighbors (separate processes)"]
+        SRTLA["srtla_send\n(frozen CLI + SIGHUP + --stats-file)"]
+        SYSTEMD["systemd\n(sole restart authority)"]
+    end
+
+    subgraph CeraUI["CeraUI backend (Bun)"]
+        BACKEND["@ceralive/cerastream\n(npm, Zod schema — public contract)"]
+        WS["WebSocket bridge\n(preview → browser)"]
+    end
+
+    GST --> SW --> ENC --> SINK
+    SINK -->|"send(payload)"| TR
+    TR --> SrtlaFeed & SrtDirect & Rtmp & Rist
+    SrtlaFeed -->|"SRT loopback"| SRTLA
+    TR -->|"stats() every 20 ms"| CTRL
+    CTRL -->|"set bitrate property"| ENC
+
+    CTRL_SOCK <-->|"Bun.connect unix"| BACKEND
+    PREV_SOCK -->|"binary frames"| WS
+    BACKEND -.->|"npm package\n(public contract)"| CTRL_SOCK
+
+    SYSTEMD -->|"SIGTERM / restart"| SRTLA
+    SYSTEMD -->|"SIGTERM / restart"| IPC
+```
+
+---
+
+## 3. Pipeline Data Flow
+
+The GStreamer graph is built programmatically in `cerastream-core`. There is no
+pipeline file and no `gst_parse_launch`. `cerastream-hal` selects the encoder element
+at startup; the rest of the graph is fixed.
+
+Two legs branch at a `tee` after the encoder:
+
+- **Program leg** — the full-quality MPEG-TS stream handed to `cerastream-transport`
+  via the appsink callback, then on to `srtla_send` (or a direct SRT ingest).
+- **Preview leg** — a lower-bitrate or keyframe-only branch fed to
+  `cerastream-ipc`'s preview socket, which CeraUI bridges to the browser.
+
+```mermaid
+flowchart LR
+    subgraph Sources
+        SRC_A["Source A\n(primary — HDMI/UVC)"]
+        SRC_B["Source B\n(standby / failover)"]
+    end
+
+    subgraph Core["cerastream-core"]
+        SW["fallbackswitch\n(≤2-frame switch)"]
+        ENC["HAL-selected encoder\n(cerastream-hal)"]
+        TEE["tee"]
+    end
+
+    subgraph ProgramLeg["Program leg"]
+        APPSINK["appsink callback"]
+        TX["dyn Transport\n(cerastream-transport)"]
+        SRTLA["srtla_send\n(loopback SRT)"]
+    end
+
+    subgraph PreviewLeg["Preview leg"]
+        PREV_Q["preview queue\n(drop-on-full)"]
+        PREV_SINK["preview appsink"]
+        PREV_SOCK["preview.sock\n(cerastream-ipc)"]
+        BRIDGE["CeraUI Bun bridge\n→ browser WebSocket"]
+    end
+
+    subgraph BitrateLoop["cerastream-bitrate"]
+        STATS["stats() every 20 ms\n(non-blocking)"]
+        BALANCER["adaptive / AIMD / fixed\nbalancer"]
+    end
+
+    SRC_A --> SW
+    SRC_B --> SW
+    SW --> ENC --> TEE
+
+    TEE --> APPSINK --> TX --> SRTLA
+    TX -->|"TransportStats"| STATS --> BALANCER -->|"set bitrate"| ENC
+
+    TEE --> PREV_Q --> PREV_SINK --> PREV_SOCK --> BRIDGE
+```
+
+The `stats()` call on `dyn Transport` is strictly non-blocking (ADR-0001 Oracle
+caution 1): a slow tick skips the balancer update rather than stalling the appsink
+send thread that shares the libsrt socket.
+
+---
+
+## 4. Input-Switching State Machine
+
+`cerastream-core` manages per-source health states through `fallbackswitch`. The
+switcher guarantees a gap of **at most 2 frames** between the last frame of the
+outgoing source and the first frame of the incoming source — the same contract
+`fallbackswitch` provides by design.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PRE_ROLL : source added / device detected
+
+    PRE_ROLL : PRE_ROLL\n(buffering, not yet eligible)
+    STANDBY  : STANDBY\n(healthy, ready to take over)
+    ACTIVE   : ACTIVE\n(on-air — program leg feeds this source)
+    FAILING  : FAILING\n(health check missed, grace period)
+    DEAD     : DEAD\n(grace exhausted or device removed)
+
+    PRE_ROLL --> STANDBY  : pre-roll complete\n(keyframe received)
+    PRE_ROLL --> DEAD     : device removed during pre-roll
+
+    STANDBY  --> ACTIVE   : manual switch (switch-input IPC)\nor failover (ACTIVE source enters FAILING)
+    STANDBY  --> FAILING  : health check missed
+    STANDBY  --> DEAD     : device removed
+
+    ACTIVE   --> FAILING  : health check missed\n(no frame within deadline)
+    ACTIVE   --> STANDBY  : manual switch to another source\n(≤2-frame switch contract)
+
+    FAILING  --> ACTIVE   : health restored within grace period\n(no switch occurred)
+    FAILING  --> STANDBY  : health restored after failover\n(another source took ACTIVE)
+    FAILING  --> DEAD     : grace period exhausted\nor device removed
+
+    DEAD     --> PRE_ROLL : device re-attached\n(GstDeviceMonitor hotplug)
+
+    note right of ACTIVE
+        Switch contract: fallbackswitch
+        guarantees ≤2 frames gap
+        between outgoing and incoming
+        source on any transition out
+        of ACTIVE.
+    end note
+```
+
+Manual switches (`switch-input` IPC request) and automatic failover both go through
+`fallbackswitch`. The switcher holds a pre-rolled buffer from the standby source so
+the transition is seamless. `GstDeviceMonitor` drives the `DEAD → PRE_ROLL`
+re-attach path without restarting the pipeline.
+
+---
+
+## 5. Threading Model
+
+cerastream runs three concurrent execution contexts. The decision to avoid a GLib
+main loop is load-bearing: it lets the Rust threads that drive `send` and `stats`
+compose cleanly without GLib's event-loop ownership constraints (PoC A evidence,
+ADR-0001 §Context).
+
+| Thread / task | Runtime | Responsibility |
+|---------------|---------|----------------|
+| GStreamer streaming thread | GStreamer internal | Drives the pipeline; calls the appsink callback on each encoded buffer. |
+| appsink callback | GStreamer streaming thread | Calls `tx.send(payload)` — the only path bytes leave the encoder. Transport-blind. |
+| 20 ms bitrate loop | Rust `std::thread` | Absolute-deadline loop: calls `tx.stats()` (non-blocking), feeds `TransportStats` to the balancer, writes `bitrate` back to the encoder element. Shares the libsrt socket with the appsink thread; libsrt locks internally. |
+| IPC server | Tokio async runtime (in `cerastream-ipc`) | Accepts JSON-RPC connections on `control.sock`, dispatches commands to `cerastream-core` via channels, streams events back. Owns the preview socket relay. |
+
+The GStreamer bus is polled on a dedicated worker thread (no GLib main loop). This
+is the pattern PoC A validated: `gstreamer-rs` bus polling on a worker thread
+composes cleanly with the Rust threads that own `send` and `stats`.
+
+---
+
+## 6. Error Flow
+
+Runtime errors travel two paths, replacing ceracoder's stderr scraping (ADR-0002):
+
+**Synchronous errors** (a command is rejected) return a JSON-RPC error response with
+a numeric code and a stable string `error.data.code` in the `cerastream.<domain>.<reason>`
+namespace. The client correlates by `id` and surfaces the typed error to the UI.
+
+**Asynchronous runtime errors** (pipeline stall, SRT connection lost, capture device
+error) are delivered as `method: "event"` notifications after the client calls
+`subscribe-events`. Each event carries a `code` that maps 1:1 onto CeraUI's existing
+`PROCESS_ERROR_CODES` table, so Task 32 is a table swap, not a rewrite.
+
+The full error-code inventory is in [ADR-0002](adr/ADR-0002-control-ipc.md) §Error-Code
+Namespace and the concrete message catalogue in
+[adr/schema.md](adr/schema.md).
+
+On a dropped control socket, CeraUI reconnects with capped exponential backoff,
+re-runs `hello`, and re-issues `subscribe-events`. It must never respawn the engine:
+`systemd` is the sole restart authority (ADR-0002 §Reconnect semantics).
+
+---
+
+## 7. Transition Plan: ceracoder → cerastream
+
+ceracoder and cerastream are separate processes with independent `srt_startup`
+refcounts. They can run side-by-side against one device libsrt `.deb` during the
+cutover window (ADR-0001 §Dual-encoder ABI coexistence).
+
+```mermaid
+flowchart TD
+    subgraph Wave3["Wave 3 — scaffold + stubs"]
+        T16["Task 16: cerastream/ Rust workspace\n(absorbs docs/adr/ seed)"]
+        T17["Task 17: @ceralive/cerastream npm stub\n(schema frozen from this point)"]
+        T22["Task 22: IPC server skeleton\n(control.sock + preview.sock)"]
+    end
+
+    subgraph Wave4["Wave 4 — engine features"]
+        T24["Task 24: SrtDirect + SrtlaFeed\n(Transport trait impl + reconnect)"]
+        T25["Task 25: HAL encoder selection"]
+        T26["Task 26: Rtmp transport"]
+    end
+
+    subgraph Wave5["Wave 5 — bindings + UI cutover"]
+        T31["Task 31: @ceralive/cerastream bindings impl\n(Zod schema + IPC client)"]
+        T32["Task 32: CeraUI backend cutover\n(ceracoder → cerastream IPC)"]
+    end
+
+    subgraph Wave6["Wave 6 — hardware + cutover gate"]
+        T35["Task 35/36: Jetson hardware QA\n(20 ms jitter probe on target)"]
+        PARITY["boot-parity gate\nboot-parity.sh passes\n+ CeraUI on reload-config IPC\n+ no SIGHUP call site remaining"]
+        REPOS["REPOS cutover\nremove ceracoder from image-build REPOS\nadd cerastream"]
+        SIGHUP["SIGHUP shim removed\n(next cerastream release)"]
+    end
+
+    T16 --> T17 --> T22
+    T22 --> T24 & T25 & T26
+    T24 & T25 & T26 --> T31 --> T32
+    T32 --> T35 --> PARITY
+    PARITY -->|"all three conditions met"| REPOS
+    REPOS --> SIGHUP
+
+    style PARITY fill:#f5a623,color:#000
+```
+
+The **boot-parity gate** (`boot-parity.sh`) is the hard prerequisite for removing
+ceracoder from `REPOS`. All three conditions must hold simultaneously before the
+cutover proceeds:
+
+1. `boot-parity.sh` passes (cerastream boots and streams on target hardware).
+2. The CeraUI backend (Task 32) is confirmed on the `reload-config` IPC path with
+   no remaining `SIGHUP` call site.
+3. `ceracoder` is removed from the image-build `REPOS`.
+
+Until the gate is green, both encoders coexist in the image. After it passes,
+ceracoder is removed from `REPOS` and the SIGHUP shim is dropped in the next
+cerastream release (ADR-0002 §SIGHUP Disposition).
+
+The npm package `@ceralive/cerastream` is **not** a sibling `link:` dependency.
+It is a CI-published package consumed by CeraUI's backend the same way any other
+npm package is. This is a deliberate break from the `@ceralive/ceracoder` and
+`@ceralive/srtla` sibling-link pattern.
+
+---
+
+## 8. Key Constraints (summary)
+
+These are the non-negotiable constraints that downstream tasks implement against.
+Each links to its authoritative source.
+
+| Constraint | Source |
+|------------|--------|
+| `stats()` must be strictly non-blocking | ADR-0001 Oracle caution 1 |
+| `SrtlaFeed` stays a named variant (not collapsed into `SrtDirect`) | ADR-0001 Oracle caution 2 |
+| `Rist` stays uninhabited until `rist-support` openspec change | ADR-0001 §Decision |
+| No GStreamer `srtsink` | ADR-0001 §Decision (a) |
+| `srtla_send` CLI, SIGHUP, and `--stats-file` are frozen | ADR-0001 §Decision (b) |
+| IPC schema is additive-only within a protocol major | ADR-0002 §Versioning rule |
+| CeraUI must never respawn the engine | ADR-0002 §Reconnect semantics |
+| Boot-parity gate must pass before ceracoder leaves `REPOS` | learnings.md + ADR-0002 §SIGHUP Disposition |
+| No dynamic plugin loading in HAL (trait objects + match only) | learnings.md |
+| No path above repo root in any tracked file | AGENTS.md Rule D |

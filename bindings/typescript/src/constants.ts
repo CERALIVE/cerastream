@@ -1,0 +1,43 @@
+// Protocol, socket, and version constants for the cerastream control IPC.
+// These are CONTRACT values (ADR-0002 / schema.md), not implementation logic —
+// they are the stable wire/runtime literals every consumer derives from.
+
+/** JSON-RPC handshake protocol major. Bumped only on a breaking schema change. */
+export const PROTOCOL_VERSION = "cerastream-ipc/1" as const;
+
+/**
+ * `@ceralive/cerastream` schema version (npm semver = schema source of truth,
+ * ADR-0002 §4). Tracks `package.json`. `-stub` marks the Task 17 contract stub:
+ * the schema is real and frozen; the client/transport is not yet implemented.
+ */
+export const SCHEMA_VERSION = "0.1.0-stub" as const;
+
+/** Runtime dir holding both control + preview sockets. systemd `RuntimeDirectory=cerastream`. */
+export const DEFAULT_IPC_DIR = "/run/cerastream" as const;
+
+/** Env override for the IPC dir (tests/dev). Defaults to {@link DEFAULT_IPC_DIR}. */
+export const IPC_DIR_ENV = "CERASTREAM_IPC_DIR" as const;
+
+/** Control-plane socket basename (JSON-RPC 2.0 / NDJSON). */
+export const CONTROL_SOCKET_NAME = "control.sock" as const;
+
+/** Preview socket basename (length-prefixed binary frames). */
+export const PREVIEW_SOCKET_NAME = "preview.sock" as const;
+
+/** Default control-plane socket path. */
+export const CONTROL_SOCKET_PATH = "/run/cerastream/control.sock" as const;
+
+/** Default binary preview socket path. */
+export const PREVIEW_SOCKET_PATH = "/run/cerastream/preview.sock" as const;
+
+/** Per-line framing cap (ADR-0002 §1): an oversized line is a fatal protocol error. */
+export const MAX_LINE_BYTES = 1024 * 1024; // 1 MiB
+
+/** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */
+export const CERASTREAM_BIN = "cerastream" as const;
+
+// ---- config defaults (mirror ceracoder, the engine being replaced) ----
+export const DEFAULT_MIN_BITRATE = 300; // kbps
+export const DEFAULT_MAX_BITRATE = 6000; // kbps
+export const DEFAULT_SRT_LATENCY = 2000; // ms
+export const DEFAULT_BALANCER = "adaptive" as const;

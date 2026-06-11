@@ -1,0 +1,12 @@
+[package]
+name = "cerastream-ipc"
+description = "JSON-RPC 2.0 / NDJSON control server over /run/cerastream/control.sock plus the binary preview socket. Public contract = @ceralive/cerastream. See ADR-0002."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+cerastream-core.workspace = true

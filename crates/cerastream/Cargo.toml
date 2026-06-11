@@ -1,0 +1,22 @@
+[package]
+name = "cerastream"
+description = "cerastream engine entry point: parses config, wires the crates, runs as cerastream.service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+default-run = "cerastream"
+
+[[bin]]
+name = "cerastream"
+path = "src/main.rs"
+
+[dependencies]
+cerastream-core.workspace = true
+cerastream-hal.workspace = true
+cerastream-transport.workspace = true
+cerastream-bitrate.workspace = true
+cerastream-ipc.workspace = true
+clap.workspace = true

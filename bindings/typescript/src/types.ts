@@ -1,0 +1,101 @@
+import { z } from "zod";
+import {
+	DEFAULT_BALANCER,
+	DEFAULT_MAX_BITRATE,
+	DEFAULT_MIN_BITRATE,
+	DEFAULT_SRT_LATENCY,
+} from "./constants.js";
+
+// Shared domain enums + the unified engine config. Field names are domain-level
+// (snake_case, matching the ceracoder config convention) — never engine
+// internals (schema.md "Conventions").
+
+export const streamStateSchema = z.enum([
+	"idle",
+	"starting",
+	"streaming",
+	"stopping",
+]);
+export type StreamState = z.infer<typeof streamStateSchema>;
+
+export const inputModeSchema = z.enum(["manual", "auto"]);
+export type InputMode = z.infer<typeof inputModeSchema>;
+
+// re-used from ceracoder (schema.md §"v1 messages" shared fragments)
+export const balancerAlgorithmSchema = z.enum(["adaptive", "fixed", "aimd"]);
+export type BalancerAlgorithm = z.infer<typeof balancerAlgorithmSchema>;
+
+export const mediaClassSchema = z.enum(["video", "audio"]);
+export type MediaClass = z.infer<typeof mediaClassSchema>;
+
+export const previewTierSchema = z.enum(["webcodecs", "webrtc"]);
+export type PreviewTier = z.infer<typeof previewTierSchema>;
+
+// ---- config sub-schemas (canonical; reused by `start` + the unified config) ----
+
+/** SRT transport config. Mirrors schema.md `start.srt` exactly. */
+export const srtConfigSchema = z.object({
+	host: z.string(),
+	port: z.number().int().min(1).max(65535),
+	streamid: z.string().optional(),
+	latency_ms: z.number().int().min(100).max(10_000),
+	reduced_packet_size: z.boolean().optional(),
+});
+export type SrtConfig = z.infer<typeof srtConfigSchema>;
+
+/** Bitrate / balancer config. Mirrors schema.md `start.bitrate` exactly. */
+export const bitrateConfigSchema = z.object({
+	min_bitrate: z.number().int().min(1),
+	max_bitrate: z.number().int().min(1),
+	balancer: balancerAlgorithmSchema.default(DEFAULT_BALANCER),
+});
+export type BitrateConfig = z.infer<typeof bitrateConfigSchema>;
+
+/**
+ * Unified cerastream engine config — the complete shape needed to `start` a
+ * stream and the canonical persisted profile. `start` params ARE this config
+ * (messages.ts re-exports it), so the wire contract and the stored config can
+ * never drift.
+ */
+export const cerastreamConfigSchema = z.object({
+	pipeline: z.string(), // pipeline id / profile name (NOT a Rust graph)
+	srt: srtConfigSchema,
+	bitrate: bitrateConfigSchema,
+	input_id: z.string().optional(), // initial active input; defaults to primary
+});
+export type CerastreamConfig = z.infer<typeof cerastreamConfigSchema>;
+export type PartialCerastreamConfig = z.input<typeof cerastreamConfigSchema>;
+
+// convenience defaults for building a config client-side
+export const DEFAULT_BITRATE_CONFIG = {
+	min_bitrate: DEFAULT_MIN_BITRATE,
+	max_bitrate: DEFAULT_MAX_BITRATE,
+	balancer: DEFAULT_BALANCER,
+} as const;
+
+export const DEFAULT_SRT_LATENCY_MS = DEFAULT_SRT_LATENCY;
+
+// ---- capture device (list-devices result + device event) ----
+export const captureCapSchema = z.object({
+	width: z.number().int().optional(),
+	height: z.number().int().optional(),
+	framerate: z.string().optional(), // e.g. "30/1"
+});
+export type CaptureCap = z.infer<typeof captureCapSchema>;
+
+export const captureDeviceSchema = z.object({
+	input_id: z.string(), // stable id used by switch-input
+	device_path: z.string(), // e.g. /dev/video0 (dedup key)
+	display_name: z.string(),
+	media_class: mediaClassSchema,
+	caps: z.array(captureCapSchema).optional(),
+});
+export type CaptureDevice = z.infer<typeof captureDeviceSchema>;
+
+// ---- transport telemetry (srt-stats event payload) ----
+export const srtStatsSchema = z.object({
+	rtt_ms: z.number(),
+	send_buffer: z.number().int(),
+	pkt_loss: z.number(),
+});
+export type SrtStats = z.infer<typeof srtStatsSchema>;

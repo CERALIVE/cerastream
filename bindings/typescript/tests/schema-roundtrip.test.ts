@@ -1,0 +1,254 @@
+import { describe, expect, test } from "bun:test";
+
+// Schema round-trip guard: a representative valid sample for every envelope,
+// message (params + result), and event MUST parse, and re-parsing the parsed
+// value MUST be stable. This proves the Zod contract is actually constructible
+// and self-consistent — the wire JSON shape is the contract (ADR-0002 §2).
+
+import {
+	helloParamsSchema,
+	helloResultSchema,
+	rpcErrorSchema,
+	rpcEventSchema,
+	rpcRequestSchema,
+	rpcResponseSchema,
+} from "../src/envelope.js";
+import { cerastreamEventSchema, eventParamsSchema } from "../src/events.js";
+import { PROTOCOL_VERSION, PREVIEW_SOCKET_PATH } from "../src/constants.js";
+import {
+	listDevicesParamsSchema,
+	listDevicesResultSchema,
+	previewSessionParamsSchema,
+	previewSessionResultSchema,
+	reloadConfigParamsSchema,
+	reloadConfigResultSchema,
+	setBitrateParamsSchema,
+	setBitrateResultSchema,
+	startParamsSchema,
+	startResultSchema,
+	stopParamsSchema,
+	stopResultSchema,
+	subscribeEventsParamsSchema,
+	subscribeEventsResultSchema,
+	switchInputParamsSchema,
+	switchInputResultSchema,
+} from "../src/messages.js";
+import type { z } from "zod";
+
+const log: string[] = [];
+
+function roundTrip<S extends z.ZodTypeAny>(
+	name: string,
+	schema: S,
+	sample: z.input<S>,
+): void {
+	const parsed = schema.parse(sample);
+	const reparsed = schema.parse(parsed as z.input<S>);
+	expect(reparsed).toEqual(parsed);
+	log.push(`ok  ${name}`);
+}
+
+describe("envelope round-trip", () => {
+	test("request / response / error / event / hello parse and re-parse", () => {
+		roundTrip("rpcRequest", rpcRequestSchema, {
+			jsonrpc: "2.0",
+			id: 7,
+			method: "set-bitrate",
+			params: { max_bitrate: 6000 },
+		});
+		roundTrip("rpcResponse", rpcResponseSchema, {
+			jsonrpc: "2.0",
+			id: 7,
+			result: { applied: { max_bitrate: 6000 } },
+		});
+		roundTrip("rpcError", rpcErrorSchema, {
+			jsonrpc: "2.0",
+			id: 7,
+			error: {
+				code: -32004,
+				message: "bitrate out of range",
+				data: { code: "cerastream.bitrate.out_of_range" },
+			},
+		});
+		roundTrip("rpcEvent", rpcEventSchema, {
+			jsonrpc: "2.0",
+			method: "event",
+			params: { type: "status", seq: 42, streaming: true },
+		});
+		roundTrip("helloParams", helloParamsSchema, {
+			protocol: PROTOCOL_VERSION,
+			client: "ceraui-backend/2026.6.0",
+		});
+		roundTrip("helloResult", helloResultSchema, {
+			protocol: PROTOCOL_VERSION,
+			schema_version: "0.1.0-stub",
+			engine_version: "2026.06.0",
+		});
+	});
+});
+
+describe("v1 message round-trip", () => {
+	test("start params + result", () => {
+		roundTrip("start.params", startParamsSchema, {
+			pipeline: "h264_camlink_1080p",
+			srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+			bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+		});
+		roundTrip("start.result", startResultSchema, {
+			session_id: "sess-1",
+			state: "starting",
+		});
+	});
+
+	test("stop params + result", () => {
+		roundTrip("stop.params", stopParamsSchema, { reason: "user" });
+		roundTrip("stop.params(undefined)", stopParamsSchema, undefined);
+		roundTrip("stop.result", stopResultSchema, { state: "idle" });
+	});
+
+	test("reload-config params + result", () => {
+		roundTrip("reload-config.params", reloadConfigParamsSchema, {
+			bitrate: { max_bitrate: 8000 },
+			srt: { latency_ms: 1500 },
+		});
+		roundTrip("reload-config.result", reloadConfigResultSchema, {
+			applied: { bitrate: { max_bitrate: 8000 } },
+		});
+	});
+
+	test("set-bitrate params + result", () => {
+		roundTrip("set-bitrate.params", setBitrateParamsSchema, {
+			max_bitrate: 6000,
+		});
+		roundTrip("set-bitrate.result", setBitrateResultSchema, {
+			applied: { max_bitrate: 6000 },
+		});
+	});
+
+	test("switch-input params + result", () => {
+		roundTrip("switch-input.params", switchInputParamsSchema, {
+			input_id: "video0",
+		});
+		roundTrip("switch-input.result", switchInputResultSchema, {
+			active_input: "video0",
+			mode: "manual",
+		});
+	});
+
+	test("list-devices params + result", () => {
+		roundTrip("list-devices.params", listDevicesParamsSchema, {
+			media_class: "video",
+		});
+		roundTrip("list-devices.result", listDevicesResultSchema, {
+			devices: [
+				{
+					input_id: "video0",
+					device_path: "/dev/video0",
+					display_name: "Cam Link 4K",
+					media_class: "video",
+					caps: [{ width: 1920, height: 1080, framerate: "30/1" }],
+				},
+			],
+		});
+	});
+
+	test("subscribe-events params + result", () => {
+		roundTrip("subscribe-events.params", subscribeEventsParamsSchema, {
+			topics: ["status", "error"],
+		});
+		roundTrip("subscribe-events.result", subscribeEventsResultSchema, {
+			subscribed: ["status", "error"],
+		});
+	});
+
+	test("preview-session params (all actions) + result", () => {
+		roundTrip("preview-session.params(start)", previewSessionParamsSchema, {
+			action: "start",
+			tier: "webcodecs",
+		});
+		roundTrip("preview-session.params(stop)", previewSessionParamsSchema, {
+			action: "stop",
+			session_id: "sess-1",
+		});
+		roundTrip("preview-session.params(signal)", previewSessionParamsSchema, {
+			action: "signal",
+			session_id: "sess-1",
+			sdp: "v=0...",
+		});
+		roundTrip("preview-session.result", previewSessionResultSchema, {
+			session_id: "sess-1",
+			tier: "webcodecs",
+			transport: { kind: "uds-binary", socket: PREVIEW_SOCKET_PATH },
+		});
+	});
+});
+
+describe("event payload round-trip", () => {
+	test("every topic payload parses via the discriminated union", () => {
+		roundTrip("event.status", eventParamsSchema, {
+			type: "status",
+			seq: 1,
+			state: "streaming",
+			streaming: true,
+			active_input: "video0",
+		});
+		roundTrip("event.switch", eventParamsSchema, {
+			type: "switch",
+			seq: 2,
+			active_input: "video1",
+			mode: "auto",
+		});
+		roundTrip("event.device", eventParamsSchema, {
+			type: "device",
+			seq: 3,
+			change: "added",
+			device: {
+				input_id: "video1",
+				device_path: "/dev/video1",
+				display_name: "USB Capture",
+				media_class: "video",
+			},
+		});
+		roundTrip("event.bitrate", eventParamsSchema, {
+			type: "bitrate",
+			seq: 4,
+			current_bitrate: 4200,
+			max_bitrate: 6000,
+		});
+		roundTrip("event.srt-stats", eventParamsSchema, {
+			type: "srt-stats",
+			seq: 5,
+			rtt_ms: 38.5,
+			send_buffer: 1200,
+			pkt_loss: 0.01,
+		});
+		roundTrip("event.error", eventParamsSchema, {
+			type: "error",
+			seq: 6,
+			code: "srt_connect_failed",
+			source: "engine",
+			reason: "connection timed out",
+		});
+		roundTrip("event.preview", eventParamsSchema, {
+			type: "preview",
+			seq: 7,
+			session_id: "sess-1",
+			phase: "active",
+		});
+	});
+
+	test("full event envelope round-trips", () => {
+		roundTrip("cerastreamEvent", cerastreamEventSchema, {
+			jsonrpc: "2.0",
+			method: "event",
+			params: { type: "status", seq: 9, state: "idle", streaming: false },
+		});
+	});
+
+	test("emit round-trip log for evidence capture", () => {
+		// Surfaced in `bun test` output for evidence capture (task-17 schema-roundtrip).
+		console.log(`[schema-roundtrip] ${log.length} schemas verified`);
+		for (const line of log) console.log(`[schema-roundtrip] ${line}`);
+		expect(log.length).toBeGreaterThanOrEqual(30);
+	});
+});

@@ -1,0 +1,15 @@
+[package]
+name = "cerastream-bitrate"
+description = "The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder. Reads transport stats, writes encoder bitrate. Decoupled from libsrt."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# No runtime deps by design: bit-for-bit port; must not pull in libsrt (ADR-0001).
+[dependencies]
+
+[dev-dependencies]
+proptest = "1"

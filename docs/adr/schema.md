@@ -1,0 +1,391 @@
+# cerastream control-IPC — v1 schema
+
+Companion to [ADR-0002](./ADR-0002-control-ipc.md). This is the **v1 message
+inventory** for the cerastream control plane: the envelope, the eight v1
+methods, the event stream, the error-code tables, and the binary preview record
+format.
+
+## Conventions
+
+- **Transport / framing:** JSON-RPC 2.0, newline-delimited (NDJSON), over the
+  Unix domain socket `/run/cerastream/control.sock`. See ADR-0002 for socket
+  paths, permissions, versioning, and reconnect semantics.
+- **Schema language: Zod-first.** These schemas are the source of truth in the
+  `@ceralive/cerastream` npm package (Task 17 stub → Task 31 impl), continuing the
+  existing bindings convention (`z.object` / `z.enum` / `z.infer`). The Rust
+  server's `serde` types mirror these; the **JSON shape on the wire is the
+  contract**, not any Rust type.
+- **Public contract.** Field names are domain-level (`max_bitrate`, `input_id`,
+  `device_path`), never engine internals. snake_case, matching the ceracoder
+  config convention.
+- **Method names** are the literal JSON-RPC `method` strings, kebab-case.
+- **Additive-only** within protocol major `cerastream-ipc/1`: new optional fields
+  / methods / events are minor; any removal or semantic change bumps the major
+  (ADR-0002 §4).
+
+## Envelope
+
+```ts
+import { z } from "zod";
+
+// ---- shared ----
+export const jsonrpcVersion = z.literal("2.0");
+export const requestId = z.union([z.number().int(), z.string()]);
+
+// ---- request: client → server ----
+export const rpcRequestSchema = z.object({
+  jsonrpc: jsonrpcVersion,
+  id: requestId,
+  method: z.string(),
+  params: z.unknown().optional(),
+});
+
+// ---- success response: server → client ----
+export const rpcResponseSchema = z.object({
+  jsonrpc: jsonrpcVersion,
+  id: requestId,
+  result: z.unknown(),
+});
+
+// ---- error response: server → client ----
+export const rpcErrorSchema = z.object({
+  jsonrpc: jsonrpcVersion,
+  id: requestId.nullable(),
+  error: z.object({
+    code: z.number().int(),               // JSON-RPC numeric (see Error Codes)
+    message: z.string(),
+    data: z.object({ code: z.string() }).passthrough().optional(), // stable string code
+  }),
+});
+
+// ---- event: server → client, no id ----
+export const rpcEventSchema = z.object({
+  jsonrpc: jsonrpcVersion,
+  method: z.literal("event"),
+  params: z.object({
+    type: z.string(),                     // event type (see Events)
+    seq: z.number().int().nonnegative(),  // per-type monotonic counter
+  }).passthrough(),
+});
+```
+
+## Handshake — `hello` (mandatory, first call)
+
+Direction: **client → server** (request/response). Negotiates protocol major and
+reports schema version. A client presenting an unsupported major is rejected with
+`cerastream.protocol.unsupported_version`.
+
+```ts
+export const helloParamsSchema = z.object({
+  protocol: z.literal("cerastream-ipc/1"),
+  client: z.string(),                     // e.g. "ceraui-backend/2026.6.0"
+});
+
+export const helloResultSchema = z.object({
+  protocol: z.literal("cerastream-ipc/1"),
+  schema_version: z.string(),             // @ceralive/cerastream semver
+  engine_version: z.string(),             // cerastream CalVer build
+});
+```
+
+---
+
+## v1 messages (the eight)
+
+Each message: **direction**, **params** sketch, **result** sketch. Shared
+fragments:
+
+```ts
+export const streamStateSchema = z.enum(["idle", "starting", "streaming", "stopping"]);
+export const inputModeSchema = z.enum(["manual", "auto"]);
+export const balancerAlgorithmSchema = z.enum(["adaptive", "fixed", "aimd"]); // re-used from ceracoder
+```
+
+### 1. `start` — client → server (request/response)
+
+Start the streaming pipeline (encode → bond → SRT). Replaces process-spawn+argv.
+
+```ts
+export const startParamsSchema = z.object({
+  pipeline: z.string(),                   // pipeline id / profile name (NOT a Rust graph)
+  srt: z.object({
+    host: z.string(),
+    port: z.number().int().min(1).max(65535),
+    streamid: z.string().optional(),
+    latency_ms: z.number().int().min(100).max(10_000),
+    reduced_packet_size: z.boolean().optional(),
+  }),
+  bitrate: z.object({
+    min_bitrate: z.number().int().min(1),
+    max_bitrate: z.number().int().min(1),
+    balancer: balancerAlgorithmSchema.default("adaptive"),
+  }),
+  input_id: z.string().optional(),        // initial active input; defaults to primary
+});
+
+export const startResultSchema = z.object({
+  session_id: z.string(),
+  state: streamStateSchema,               // "starting" | "streaming"
+});
+```
+
+### 2. `stop` — client → server (request/response)
+
+Stop the streaming pipeline. Idempotent (stopping while idle succeeds). Stops the
+*pipeline*, NOT the OS process (SIGTERM/systemd own the process — ADR-0002).
+
+```ts
+export const stopParamsSchema = z.object({
+  reason: z.string().optional(),
+}).optional();
+
+export const stopResultSchema = z.object({
+  state: streamStateSchema,               // "idle"
+});
+```
+
+### 3. `reload-config` — client → server (request/response)
+
+Hot-reload engine config. **Replaces `SIGHUP`** (ADR-0002 "SIGHUP Disposition").
+Returns the applied config or a typed error — neither possible with a signal.
+
+```ts
+export const reloadConfigParamsSchema = z.object({
+  bitrate: z.object({
+    min_bitrate: z.number().int().min(1).optional(),
+    max_bitrate: z.number().int().min(1).optional(),
+    balancer: balancerAlgorithmSchema.optional(),
+  }).optional(),
+  srt: z.object({
+    latency_ms: z.number().int().min(100).max(10_000).optional(),
+  }).optional(),
+});
+
+export const reloadConfigResultSchema = z.object({
+  applied: reloadConfigParamsSchema,      // post-clamp values actually applied
+});
+```
+
+### 4. `set-bitrate` — client → server (request/response)
+
+Hot-adjust max bitrate while streaming. Returns the post-clamp applied value
+(mirrors CeraUI's `{ success, applied }` setter convention).
+
+```ts
+export const setBitrateParamsSchema = z.object({
+  max_bitrate: z.number().int().min(1),   // kbps
+});
+
+export const setBitrateResultSchema = z.object({
+  applied: z.object({ max_bitrate: z.number().int() }),
+});
+```
+
+### 5. `switch-input` — client → server (request/response)
+
+Switch the active capture source (wraps `fallbackswitch` `active-pad` in manual
+mode; `mode:"auto"` hands selection to priority-based failover). New cerastream
+capability — no ceracoder equivalent.
+
+```ts
+export const switchInputParamsSchema = z.object({
+  input_id: z.string(),                   // device/input identifier from list-devices
+  mode: inputModeSchema.default("manual"),
+});
+
+export const switchInputResultSchema = z.object({
+  active_input: z.string(),
+  mode: inputModeSchema,
+});
+```
+
+### 6. `list-devices` — client → server (request/response)
+
+Enumerate capture devices (wraps `GstDeviceMonitor`, `show_all`, de-duped by
+device path — Task 2 PoC §3). New cerastream capability.
+
+```ts
+export const captureDeviceSchema = z.object({
+  input_id: z.string(),                   // stable id used by switch-input
+  device_path: z.string(),                // e.g. /dev/video0  (dedup key)
+  display_name: z.string(),
+  media_class: z.enum(["video", "audio"]),
+  caps: z.array(z.object({
+    width: z.number().int().optional(),
+    height: z.number().int().optional(),
+    framerate: z.string().optional(),     // e.g. "30/1"
+  })).optional(),
+});
+
+export const listDevicesParamsSchema = z.object({
+  media_class: z.enum(["video", "audio"]).optional(),
+}).optional();
+
+export const listDevicesResultSchema = z.object({
+  devices: z.array(captureDeviceSchema),
+});
+```
+
+### 7. `subscribe-events` — client → server (request) → server → client (notification stream)
+
+Subscribe to the live event stream. The request returns the subscribed topics;
+the server then pushes `event` notifications (below). **Replaces stderr scraping**
+— runtime errors arrive as typed `error` events, not log text. Re-issued after
+every reconnect (subscriptions are per-connection — ADR-0002 §6).
+
+```ts
+export const eventTopicSchema = z.enum([
+  "status", "switch", "device", "bitrate", "srt-stats", "error", "preview",
+]);
+
+export const subscribeEventsParamsSchema = z.object({
+  topics: z.array(eventTopicSchema).optional(),  // default: all topics
+});
+
+export const subscribeEventsResultSchema = z.object({
+  subscribed: z.array(eventTopicSchema),
+});
+```
+
+### 8. `preview-session` — client → server (request/response, incl. signaling)
+
+Control a local preview session. The WebCodecs (device/LAN) tier streams binary
+frames on `/run/cerastream/preview.sock`, bridged to the browser WS by CeraUI
+(ADR-0002 §5). The WebRTC (remote) tier carries SDP/ICE here. New capability.
+
+```ts
+export const previewSessionParamsSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("start"),
+    tier: z.enum(["webcodecs", "webrtc"]),
+  }),
+  z.object({ action: z.literal("stop"), session_id: z.string() }),
+  z.object({
+    action: z.literal("signal"),          // webrtc only
+    session_id: z.string(),
+    sdp: z.string().optional(),
+    ice: z.unknown().optional(),
+  }),
+]);
+
+export const previewSessionResultSchema = z.object({
+  session_id: z.string(),
+  tier: z.enum(["webcodecs", "webrtc"]),
+  transport: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("uds-binary"), socket: z.literal("/run/cerastream/preview.sock") }),
+    z.object({ kind: z.literal("webrtc"), sdp: z.string().optional() }),
+  ]),
+});
+```
+
+---
+
+## Events (server → client notifications, after `subscribe-events`)
+
+All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
+
+| `type` | Trigger | Key fields |
+|--------|---------|-----------|
+| `status` | stream state change + heartbeat | `state`, `streaming`, `active_input` |
+| `switch` | active input changed (manual or failover) | `active_input`, `mode`, `reason` |
+| `device` | `GstDeviceMonitor` hotplug | `change: "added"\|"removed"`, `device` |
+| `bitrate` | adaptive controller adjusted encode bitrate | `current_bitrate`, `max_bitrate` |
+| `srt-stats` | periodic transport stats | `rtt_ms`, `send_buffer`, `pkt_loss` |
+| `error` | runtime error (replaces stderr scraping) | `code` (Tier 2), `reason?`, `source` |
+| `preview` | preview session lifecycle | `session_id`, `phase` |
+
+```ts
+export const runtimeErrorEventSchema = z.object({
+  type: z.literal("error"),
+  seq: z.number().int().nonnegative(),
+  code: processErrorCodeSchema,           // Tier 2, below
+  source: z.enum(["srtla", "engine"]),
+  reason: z.string().optional(),          // structured replacement for the stderr `<reason>`
+});
+```
+
+---
+
+## Error codes
+
+### Tier 1 — synchronous RPC errors (`error` response)
+
+Numeric JSON-RPC `code` + stable string `data.code`.
+
+| `data.code` | numeric | meaning |
+|-------------|--------:|---------|
+| `cerastream.protocol.unsupported_version` | -32000 | `hello` major not supported |
+| `cerastream.params.invalid` | -32602 | params failed schema validation |
+| `cerastream.state.not_streaming` | -32001 | command needs an active stream |
+| `cerastream.state.already_streaming` | -32002 | `start` while already streaming |
+| `cerastream.device.not_found` | -32003 | `switch-input` unknown `input_id` |
+| `cerastream.bitrate.out_of_range` | -32004 | bitrate outside `[min,max]` |
+| `cerastream.preview.unsupported_tier` | -32005 | preview tier not available |
+| `cerastream.internal` | -32603 | engine-internal failure |
+
+### Tier 2 — asynchronous runtime `error` events
+
+Maps **1:1** onto CeraUI's `PROCESS_ERROR_CODES` (the *TRANSITIONAL* stderr table)
+so Task 32 is a table swap: a typed wire `code` → the existing `{ code, message }`
+row. The engine emits facts; the `suppressIfSrtlaNotified` dedupe stays a client
+policy.
+
+```ts
+export const processErrorCodeSchema = z.enum([
+  "srtla_initial_connect_failed",
+  "srtla_no_connections",
+  "capture_audio_error",
+  "capture_video_error",
+  "pipeline_stall",
+  "srt_connect_failed",
+  "srt_connection_lost",
+]);
+```
+
+| Tier 2 `code` | source | replaces stderr pattern | CeraUI message (today) |
+|---------------|--------|-------------------------|------------------------|
+| `srtla_initial_connect_failed` | srtla | `/Failed to establish any initial connections/` | "Failed to connect to the SRTLA server. Retrying..." |
+| `srtla_no_connections` | srtla | `/no available connections/` | "All SRTLA connections failed. Trying to reconnect..." |
+| `capture_audio_error` | engine | `/gstreamer error from alsasrc0/` | "Capture card error (audio). Trying to restart..." |
+| `capture_video_error` | engine | `/gstreamer error from v4l2src0/` | "Capture card error (video). Trying to restart..." |
+| `pipeline_stall` | engine | `/Pipeline stall detected/` | "The input source has stalled. Trying to restart..." |
+| `srt_connect_failed` | engine | `/Failed to establish an SRT connection/` | "Failed to connect to the SRT server[ (reason)]. Retrying..." |
+| `srt_connection_lost` | engine | `/The SRT connection.+, exiting/` | "The SRT connection failed. Trying to reconnect..." |
+
+---
+
+## Binary preview record format (`/run/cerastream/preview.sock`)
+
+NOT JSON-RPC. The connection opens with a single newline-delimited attach line
+`{ "session_id": "…" }\n`, after which the server streams length-prefixed binary
+records (big-endian):
+
+```
+┌────────────┬───────────┬──────────────────┬──────────────┐
+│ u32 length │ u8 type   │ u64 pts_us       │ payload      │
+│ (of block) │ 0=desc    │ presentation ts  │ codec bytes  │
+│            │ 1=key     │ (microseconds)   │              │
+│            │ 2=delta   │                  │              │
+└────────────┴───────────┴──────────────────┴──────────────┘
+```
+
+`length` covers `type + pts_us + payload`. The **first** record of a session is
+`type=0` (the WebCodecs `VideoDecoder` `description`); subsequent records are key
+(`1`) / delta (`2`) access units. CeraUI relays each record's payload to the
+browser as a binary WebSocket frame (ADR-0002 §5). Exact codec-payload bytes are
+pinned by the bindings impl (Task 31).
+
+---
+
+## v1 method ↔ legacy mapping
+
+| v1 method | Legacy mechanism it replaces / adds |
+|-----------|--------------------------------------|
+| `start` | process spawn + argv |
+| `stop` | pipeline stop (process SIGTERM stays systemd-owned) |
+| `reload-config` | `SIGHUP` config reload |
+| `set-bitrate` | config rewrite + `SIGHUP` |
+| `switch-input` | new (multi-input) |
+| `list-devices` | new (`GstDeviceMonitor`) |
+| `subscribe-events` | stderr regex scraping → typed events |
+| `preview-session` | new (local preview, Decision 12) |

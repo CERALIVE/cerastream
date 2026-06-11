@@ -1,0 +1,202 @@
+import { z } from "zod";
+import {
+	helloParamsSchema,
+	helloResultSchema,
+} from "./envelope.js";
+import {
+	balancerAlgorithmSchema,
+	captureDeviceSchema,
+	cerastreamConfigSchema,
+	inputModeSchema,
+	mediaClassSchema,
+	previewTierSchema,
+	streamStateSchema,
+} from "./types.js";
+
+// The eight v1 control methods (schema.md "v1 messages"). Each is matched
+// byte-for-byte to schema.md: the JSON shape on the wire is the contract.
+
+// ---- 1. start ----
+// `start` params ARE the unified engine config, so the wire shape and the
+// persisted profile can never drift (see types.cerastreamConfigSchema).
+export const startParamsSchema = cerastreamConfigSchema;
+export type StartParams = z.infer<typeof startParamsSchema>;
+
+export const startResultSchema = z.object({
+	session_id: z.string(),
+	state: streamStateSchema, // "starting" | "streaming"
+});
+export type StartResult = z.infer<typeof startResultSchema>;
+
+// ---- 2. stop ----
+export const stopParamsSchema = z
+	.object({
+		reason: z.string().optional(),
+	})
+	.optional();
+export type StopParams = z.infer<typeof stopParamsSchema>;
+
+export const stopResultSchema = z.object({
+	state: streamStateSchema, // "idle"
+});
+export type StopResult = z.infer<typeof stopResultSchema>;
+
+// ---- 3. reload-config (replaces SIGHUP) ----
+export const reloadConfigParamsSchema = z.object({
+	bitrate: z
+		.object({
+			min_bitrate: z.number().int().min(1).optional(),
+			max_bitrate: z.number().int().min(1).optional(),
+			balancer: balancerAlgorithmSchema.optional(),
+		})
+		.optional(),
+	srt: z
+		.object({
+			latency_ms: z.number().int().min(100).max(10_000).optional(),
+		})
+		.optional(),
+});
+export type ReloadConfigParams = z.infer<typeof reloadConfigParamsSchema>;
+
+export const reloadConfigResultSchema = z.object({
+	applied: reloadConfigParamsSchema, // post-clamp values actually applied
+});
+export type ReloadConfigResult = z.infer<typeof reloadConfigResultSchema>;
+
+// ---- 4. set-bitrate ----
+export const setBitrateParamsSchema = z.object({
+	max_bitrate: z.number().int().min(1), // kbps
+});
+export type SetBitrateParams = z.infer<typeof setBitrateParamsSchema>;
+
+export const setBitrateResultSchema = z.object({
+	applied: z.object({ max_bitrate: z.number().int() }),
+});
+export type SetBitrateResult = z.infer<typeof setBitrateResultSchema>;
+
+// ---- 5. switch-input ----
+export const switchInputParamsSchema = z.object({
+	input_id: z.string(), // device/input identifier from list-devices
+	mode: inputModeSchema.default("manual"),
+});
+export type SwitchInputParams = z.infer<typeof switchInputParamsSchema>;
+
+export const switchInputResultSchema = z.object({
+	active_input: z.string(),
+	mode: inputModeSchema,
+});
+export type SwitchInputResult = z.infer<typeof switchInputResultSchema>;
+
+// ---- 6. list-devices ----
+export const listDevicesParamsSchema = z
+	.object({
+		media_class: mediaClassSchema.optional(),
+	})
+	.optional();
+export type ListDevicesParams = z.infer<typeof listDevicesParamsSchema>;
+
+export const listDevicesResultSchema = z.object({
+	devices: z.array(captureDeviceSchema),
+});
+export type ListDevicesResult = z.infer<typeof listDevicesResultSchema>;
+
+// ---- 7. subscribe-events ----
+export const eventTopicSchema = z.enum([
+	"status",
+	"switch",
+	"device",
+	"bitrate",
+	"srt-stats",
+	"error",
+	"preview",
+]);
+export type EventTopic = z.infer<typeof eventTopicSchema>;
+
+export const subscribeEventsParamsSchema = z.object({
+	topics: z.array(eventTopicSchema).optional(), // default: all topics
+});
+export type SubscribeEventsParams = z.infer<typeof subscribeEventsParamsSchema>;
+
+export const subscribeEventsResultSchema = z.object({
+	subscribed: z.array(eventTopicSchema),
+});
+export type SubscribeEventsResult = z.infer<typeof subscribeEventsResultSchema>;
+
+// ---- 8. preview-session ----
+export const previewSessionParamsSchema = z.discriminatedUnion("action", [
+	z.object({
+		action: z.literal("start"),
+		tier: previewTierSchema,
+	}),
+	z.object({ action: z.literal("stop"), session_id: z.string() }),
+	z.object({
+		action: z.literal("signal"), // webrtc only
+		session_id: z.string(),
+		sdp: z.string().optional(),
+		ice: z.unknown().optional(),
+	}),
+]);
+export type PreviewSessionParams = z.infer<typeof previewSessionParamsSchema>;
+
+export const previewSessionResultSchema = z.object({
+	session_id: z.string(),
+	tier: previewTierSchema,
+	transport: z.discriminatedUnion("kind", [
+		z.object({
+			kind: z.literal("uds-binary"),
+			socket: z.literal("/run/cerastream/preview.sock"),
+		}),
+		z.object({ kind: z.literal("webrtc"), sdp: z.string().optional() }),
+	]),
+});
+export type PreviewSessionResult = z.infer<typeof previewSessionResultSchema>;
+
+// ---- method registry (count-assertion source of truth) ----
+
+/** The eight v1 control methods (the literal JSON-RPC `method` strings). */
+export const V1_METHODS = [
+	"start",
+	"stop",
+	"reload-config",
+	"set-bitrate",
+	"switch-input",
+	"list-devices",
+	"subscribe-events",
+	"preview-session",
+] as const;
+export type V1Method = (typeof V1_METHODS)[number];
+
+/**
+ * method → { params, result } Zod schema pair. `hello` is the handshake; the
+ * eight in {@link V1_METHODS} are the v1 control surface. Tests assert every
+ * ADR-0002 message is represented here.
+ */
+export const requestSchemas = {
+	hello: { params: helloParamsSchema, result: helloResultSchema },
+	start: { params: startParamsSchema, result: startResultSchema },
+	stop: { params: stopParamsSchema, result: stopResultSchema },
+	"reload-config": {
+		params: reloadConfigParamsSchema,
+		result: reloadConfigResultSchema,
+	},
+	"set-bitrate": {
+		params: setBitrateParamsSchema,
+		result: setBitrateResultSchema,
+	},
+	"switch-input": {
+		params: switchInputParamsSchema,
+		result: switchInputResultSchema,
+	},
+	"list-devices": {
+		params: listDevicesParamsSchema,
+		result: listDevicesResultSchema,
+	},
+	"subscribe-events": {
+		params: subscribeEventsParamsSchema,
+		result: subscribeEventsResultSchema,
+	},
+	"preview-session": {
+		params: previewSessionParamsSchema,
+		result: previewSessionResultSchema,
+	},
+} as const;

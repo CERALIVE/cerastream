@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cerastream-core",
+    "crates/cerastream-hal",
+    "crates/cerastream-transport",
+    "crates/cerastream-ipc",
+    "crates/cerastream-bitrate",
+    "crates/cerastream",
+]
+
+# CalVer (YYYY.MINOR.PATCH) mirroring the CeraUI Debian package convention
+# (CeraUI/docs/APT_VERSION_CONTROL.md). Every workspace crate shares this version.
+[workspace.package]
+version = "2026.6.0"
+edition = "2021"
+rust-version = "1.85"
+license = "LicenseRef-Proprietary"
+repository = "https://github.com/CERALIVE/cerastream"
+authors = ["CeraLive"]
+
+# Internal crate cross-references resolve through the workspace, never sibling paths.
+[workspace.dependencies]
+cerastream-core = { path = "crates/cerastream-core", version = "2026.6.0" }
+cerastream-hal = { path = "crates/cerastream-hal", version = "2026.6.0" }
+cerastream-transport = { path = "crates/cerastream-transport", version = "2026.6.0" }
+cerastream-ipc = { path = "crates/cerastream-ipc", version = "2026.6.0" }
+cerastream-bitrate = { path = "crates/cerastream-bitrate", version = "2026.6.0" }
+
+# TOML is the single native config format (no YAML/JSON); legacy INI is migrate-only.
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }

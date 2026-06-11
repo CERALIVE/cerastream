@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# The scaffold crates are dependency-free (no GStreamer / libsrt yet — Task 16),
+# so the gate stays toolchain-only. When the FFI lands (Task 24) add the
+# `pkg-config srt` + GStreamer apt step here.
+jobs:
+  rust:
+    name: Rust gate (test + clippy + fmt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: fmt --check
+        run: cargo fmt --all --check
+
+      - name: clippy -D warnings
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: test (incl. golden-fixture integrity guard)
+        run: cargo test --all
+
+  bindings:
+    name: Bindings gate (@ceralive/cerastream)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bindings/typescript
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run lint
+
+      - name: Test
+        run: bun test
+
+  cross-aarch64:
+    name: Cross-build aarch64 (stub — device target)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust + aarch64 target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-unknown-linux-gnu
+
+      # STUB: the device image targets Jetson/RK aarch64. Today the crates are
+      # dependency-free so a plain `cargo check --target` proves the workspace
+      # cross-compiles. When the GStreamer/libsrt FFI lands (Task 24/35) this job
+      # gains the aarch64 cross-sysroot (`cross` / cargo-zigbuild) + pkg-config.
+      - name: cargo check --target aarch64-unknown-linux-gnu
+        run: cargo check --workspace --target aarch64-unknown-linux-gnu
+
+  npm-publish:
+    name: Publish @ceralive/cerastream (stub — tags only)
+    runs-on: ubuntu-latest
+    needs: [rust, bindings]
+    # STUB: real publish wires NODE_AUTH_TOKEN + `bun publish` on a release tag.
+    # Disabled until Task 17/31 freeze the schema and a release tag is cut.
+    if: false
+    defaults:
+      run:
+        working-directory: bindings/typescript
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+          registry-url: https://registry.npmjs.org/
+
+      - name: Install + build
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: bun publish --access public
