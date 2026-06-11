@@ -12,8 +12,8 @@ from the Task 2 PoC crate-boundary analysis — recorded permanently in
 
 | Crate | Kind | One-line justification |
 |-------|------|------------------------|
-| `cerastream-core` | lib | Owns the programmatic GStreamer graph, the `fallbackswitch` input switcher, and the appsink callback — the engine other crates wire into. |
-| `cerastream-hal` | lib | Isolates hardware variance: `match`-only encoder selection + `GstDeviceMonitor` discovery, so no dynamic plugin loading leaks into the engine. |
+| `cerastream-core` | lib | Owns the programmatic GStreamer graph, the `fallbackswitch` input switcher, the `sources` module (source-leg builders + `GstDeviceMonitor` hotplug discovery), and the appsink callback — the engine other crates wire into. |
+| `cerastream-hal` | lib | Isolates hardware variance: `match`-only encoder selection, so no dynamic plugin loading leaks into the engine. |
 | `cerastream-transport` | lib | The `Transport` trait + libsrt FFI boundary (ADR-0001); the single seam every egress (`SrtDirect`/`SrtlaFeed`/`Rtmp`/`Rist`) lands behind. |
 | `cerastream-bitrate` | lib | The 20 ms control loop + ported balancers; separated so the bitrate invariant (≥300 Kbps floor, EC8) is testable without the pipeline or transport. |
 | `cerastream-ipc` | lib | The public control plane (ADR-0002): JSON-RPC/NDJSON + preview socket + Tokio runtime; the only crate whose schema is a public contract. |

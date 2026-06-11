@@ -25,8 +25,9 @@ cerastream/
 ├── Cargo.toml                       # workspace (CalVer in [workspace.package])
 ├── crates/
 │   ├── cerastream-core/             # GStreamer graph + fallbackswitch + appsink
+│   │   ├── src/sources/             # source-leg builders + GstDeviceMonitor hotplug registry
 │   │   └── src/liveness.rs          # frame-production liveness (zombie-encode detector)
-│   ├── cerastream-hal/              # match-only encoder select + GstDeviceMonitor
+│   ├── cerastream-hal/              # match-only encoder select
 │   ├── cerastream-transport/        # Transport trait + libsrt FFI (ADR-0001)
 │   ├── cerastream-bitrate/          # 20 ms control loop (adaptive/AIMD/fixed)
 │   ├── cerastream-ipc/              # JSON-RPC/NDJSON control plane (ADR-0002)
@@ -55,6 +56,7 @@ cd bindings/typescript && bun install && bun test
 | Task | Location |
 |------|----------|
 | Programmatic pipeline graph builder | `crates/cerastream-core/src/graph/` (`builder` → `GraphSpec` → `realize`) |
+| Capture-source builders + hotplug device registry | `crates/cerastream-core/src/sources/` (`spec` builders · `registry` · `monitor`) |
 | Graph equivalence vs the 126 golden fixtures | `crates/cerastream-core/tests/golden_fixtures.rs` + [`tests/fixtures/WAIVERS.md`](tests/fixtures/WAIVERS.md) |
 | Audio codec support (v1) | [`docs/CRATES.md`](docs/CRATES.md) "Audio codec support (v1)" |
 | Approved crate set / add-a-crate policy | [`docs/CRATES.md`](docs/CRATES.md) |

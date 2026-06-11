@@ -22,7 +22,7 @@ The workspace contains at most six crates. Each owns a single, named concern.
 
 | Crate | Kind | Responsibility |
 |-------|------|----------------|
-| `cerastream-core` | lib | Pipeline orchestration: builds the GStreamer graph programmatically (no `gst_parse_launch`), owns the `fallbackswitch` input switcher, drives the appsink callback, and wires the other crates together. |
+| `cerastream-core` | lib | Pipeline orchestration: builds the GStreamer graph programmatically (no `gst_parse_launch`), owns the `fallbackswitch` input switcher, the `sources` module (source-leg builders + `GstDeviceMonitor` hotplug discovery), drives the appsink callback, and wires the other crates together. |
 | `cerastream-hal` | lib | Hardware abstraction: selects the encoder element at startup (`nvv4l2h265enc`, `v4l2h264enc`, `x264enc`, …) via a `match`-only dispatch table. No dynamic plugin loading. |
 | `cerastream-transport` | lib | The `Transport` trait and its concrete impls (`SrtDirect`, `SrtlaFeed`, `Rtmp`, uninhabited `Rist` seam). Owns the hand-rolled `bindgen` libsrt FFI layer. See ADR-0001. |
 | `cerastream-bitrate` | lib | The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder. Reads `TransportStats` from `dyn Transport`; writes `bitrate` back to the encoder element. |

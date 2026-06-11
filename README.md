@@ -15,8 +15,8 @@ Six crates (the approved set — see [`docs/CRATES.md`](docs/CRATES.md)):
 
 | Crate | Kind | Responsibility |
 |-------|------|----------------|
-| `cerastream-core` | lib | Programmatic GStreamer graph + `fallbackswitch` input switcher + appsink callback |
-| `cerastream-hal` | lib | `match`-only encoder selection + `GstDeviceMonitor` discovery (no dynamic plugin loading) |
+| `cerastream-core` | lib | Programmatic GStreamer graph + `fallbackswitch` input switcher + appsink callback + source builders & `GstDeviceMonitor` hotplug discovery |
+| `cerastream-hal` | lib | `match`-only encoder selection (no dynamic plugin loading) |
 | `cerastream-transport` | lib | `Transport` trait + libsrt FFI (ADR-0001) |
 | `cerastream-bitrate` | lib | 20 ms bitrate-control loop (adaptive / AIMD / fixed) |
 | `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON control plane + preview socket (ADR-0002) |
@@ -79,6 +79,19 @@ elements are reached by semantic [`Role`] through typed handles (encoder/overlay
 program-sink/delay), not the ceracoder magic element names. The builder covers every
 source the TS `PipelineBuilder` lists; audio codec support is recorded in
 [`docs/CRATES.md`](docs/CRATES.md) ("Audio codec support (v1)").
+
+## Sources & device discovery
+
+`cerastream-core::sources` pairs the ingest source builders with hotplug device
+discovery. `SourceSpec::build(InputKind)` produces a source leg — v4l2 HDMI/camlink/
+MJPEG, UVC-H.264, RTMP/SRT ingest, test pattern, or ALSA audio — in the same
+`graph::spec` types, spliceable into a `GraphSpec`. `DeviceRegistry`, driven by a
+`GstDeviceMonitor` (`set_show_all_devices(true)`, `Video/Source` + `Audio/Source`
+filters), normalizes each `GstDevice` to a typed `DiscoveredDevice` (id, kind, path,
+serial, probed caps, platform hints), de-duplicates by device path, debounces
+provider churn, and emits add/remove (and `SourceLost`) events through an
+`EventSink` the IPC layer drains. No auto-switching lives here (Task 25); selection
+is tracked only so a yanked active device raises `SourceLost`.
 
 ## Golden fixtures
 
