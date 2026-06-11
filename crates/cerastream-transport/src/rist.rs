@@ -10,7 +10,7 @@
 //! changes. This mirrors CeraUI `relay.schema.ts`, where `rist` is accepted by
 //! the schema but rejected by the runtime resolver until the transport exists.
 
-use crate::rtmp::Rtmp;
+use crate::rtmp::{Rtmp, RtmpConfig};
 use crate::srt_transport::SrtTransport;
 use crate::transport::{RelayProtocol, Transport, TransportConfig, TransportError, TransportStats};
 
@@ -57,9 +57,10 @@ pub fn make_transport(protocol: RelayProtocol) -> Result<Box<dyn Transport>, Tra
     }
 }
 
-/// Reserved factory for the RTMP output knob (Task 26). Kept beside the seam so
-/// the wiring is obvious; today it returns the stub.
+/// Factory for the RTMP(S) output knob (Task 26). Kept beside the seam so the
+/// transport-selection wiring is obvious. RTMP is the single active output when
+/// selected — v1 has no parallel/multi-output fan-out.
 #[must_use]
-pub fn make_rtmp() -> Box<dyn Transport> {
-    Box::new(Rtmp::new())
+pub fn make_rtmp(cfg: RtmpConfig) -> Box<dyn Transport> {
+    Box::new(Rtmp::new(cfg))
 }

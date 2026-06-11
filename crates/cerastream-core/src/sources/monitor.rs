@@ -202,7 +202,10 @@ fn run_loop(
                 }
                 gst::MessageView::DeviceRemoved(m) => {
                     if let Some(id) = device_id(&m.device(), config) {
-                        registry.lock().unwrap().observe_removed(&id, Instant::now());
+                        registry
+                            .lock()
+                            .unwrap()
+                            .observe_removed(&id, Instant::now());
                     }
                 }
                 _ => {}

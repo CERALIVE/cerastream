@@ -162,9 +162,10 @@ mod tests {
 
     #[test]
     fn silence_serializes_as_floor_sentinel() {
-        let json: serde_json::Value =
-            serde_json::from_str(&AudioLevel::new(7, vec![f64::NEG_INFINITY], vec![-3.0]).to_json(4))
-                .unwrap();
+        let json: serde_json::Value = serde_json::from_str(
+            &AudioLevel::new(7, vec![f64::NEG_INFINITY], vec![-3.0]).to_json(4),
+        )
+        .unwrap();
         assert_eq!(json["type"], "audio-level");
         assert_eq!(json["seq"], 4);
         assert_eq!(json["rms_db"][0], -1.0e6);

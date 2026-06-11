@@ -37,11 +37,14 @@ private Rust — CeraUI never names a crate other than `cerastream-ipc`'s schema
 
 To keep that boundary clean, `cerastream-ipc` is **standalone** (no internal deps) and
 defines the engine seam `EngineControl` — an async trait with one method per v1
-request. The engine (`cerastream-core`, Task 29) *implements* it, so the dependency
-edge points **core → ipc**, not the reverse: the public-contract crate carries no
-engine internals, and the IPC layer is unit-tested against a mock `EngineControl` with
-no pipeline. Runtime events are published through an `EventBus` the server fans out to
-every subscribed connection. The Rust `serde` types mirror the Zod schemas byte-for-
+request. The engine adapter — the **`cerastream` bin** (`src/engine.rs`, Task 29) —
+*implements* it, so the dependency edge points **bin → ipc**, never the reverse. The
+impl lives in the bin rather than `cerastream-core` because it wires `cerastream-hal`
+and `cerastream-transport`, both of which depend on core; a core-side impl would form a
+dependency cycle, so ADR-0002 sanctions a bin-side adapter. Either way the
+public-contract crate carries no engine internals, and the IPC layer is unit-tested
+against a mock `EngineControl` with no pipeline. Runtime events are published through an
+`EventBus` the server fans out to every subscribed connection. The Rust `serde` types mirror the Zod schemas byte-for-
 byte, guarded by a shared conformance corpus (`tests/conformance.rs` emits the fixtures
 in `bindings/typescript/fixtures/ipc/`; the bindings' `bun test` parses them).
 

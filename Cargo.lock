@@ -156,14 +156,19 @@ checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
 name = "cerastream"
 version = "2026.6.0"
 dependencies = [
+ "async-trait",
  "cerastream-bitrate",
  "cerastream-core",
  "cerastream-hal",
  "cerastream-ipc",
  "cerastream-transport",
  "clap",
+ "gstreamer",
+ "gstreamer-app",
  "sd-notify",
+ "serde_json",
  "signal-hook",
+ "tokio",
 ]
 
 [[package]]
@@ -181,6 +186,8 @@ dependencies = [
  "futures-util",
  "gstreamer",
  "gstreamer-app",
+ "gstreamer-sdp",
+ "gstreamer-webrtc",
  "serde",
  "serde_json",
  "thiserror",
@@ -217,6 +224,8 @@ version = "2026.6.0"
 dependencies = [
  "bindgen",
  "cerastream-core",
+ "gstreamer",
+ "gstreamer-app",
  "libc",
  "pkg-config",
  "thiserror",
@@ -657,6 +666,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "gstreamer-sdp"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f63c5dba39f65d0ed2cadcaa277fc905c30c9c7db37e024ad3bed7b0492042ad"
+dependencies = [
+ "glib",
+ "gstreamer",
+ "gstreamer-sdp-sys",
+]
+
+[[package]]
+name = "gstreamer-sdp-sys"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c20f0eb41ecfbacbf6a29d9457e6de0f59e2638f47fbdb6a6c1bcfb720c2b9ee"
+dependencies = [
+ "glib-sys",
+ "gstreamer-sys",
+ "libc",
+ "system-deps",
+]
+
+[[package]]
 name = "gstreamer-sys"
 version = "0.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -665,6 +697,32 @@ dependencies = [
  "cfg-if",
  "glib-sys",
  "gobject-sys",
+ "libc",
+ "system-deps",
+]
+
+[[package]]
+name = "gstreamer-webrtc"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0eb47b71d463547b50ec8d0c69e175cb3f5cfc28f55c4cfd6735c9d368202a74"
+dependencies = [
+ "glib",
+ "gstreamer",
+ "gstreamer-sdp",
+ "gstreamer-webrtc-sys",
+ "libc",
+]
+
+[[package]]
+name = "gstreamer-webrtc-sys"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "405721d1f15bbda47a46f9645077859215a947cdd6af6c7f18e4f4d0cbe63bd7"
+dependencies = [
+ "glib-sys",
+ "gstreamer-sdp-sys",
+ "gstreamer-sys",
  "libc",
  "system-deps",
 ]

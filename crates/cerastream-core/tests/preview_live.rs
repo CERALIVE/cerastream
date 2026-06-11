@@ -59,8 +59,14 @@ fn cpu_ticks() -> u64 {
     let after_comm = stat.rsplit_once(')').map(|(_, r)| r).unwrap_or("");
     let fields: Vec<&str> = after_comm.split_whitespace().collect();
     // After ')', fields[0] is `state` (field 3); utime=field14→idx 11, stime→idx 12.
-    let utime = fields.get(11).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let stime = fields.get(12).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let utime = fields
+        .get(11)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let stime = fields
+        .get(12)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
     utime + stime
 }
 
@@ -206,7 +212,11 @@ fn preview_idle_return_and_program_isolation() {
     .expect("build generic test_pattern");
 
     let audio_ok = missing(&["opusenc", "opusparse", "audiotestsrc"]).is_none();
-    let mut realize_spec = if audio_ok { spec.clone() } else { video_only(&spec) };
+    let mut realize_spec = if audio_ok {
+        spec.clone()
+    } else {
+        video_only(&spec)
+    };
     splice_preview(&mut realize_spec, &PreviewLegSpec::default()).expect("splice preview leg");
 
     let realized = RealizedGraph::realize(&realize_spec).expect("realize spliced pipeline");
@@ -352,7 +362,9 @@ fn preview_idle_return_and_program_isolation() {
                 l.is_valid()
             )
         }
-        None => "live audio level                : (level element unavailable, skipped)".to_string(),
+        None => {
+            "live audio level                : (level element unavailable, skipped)".to_string()
+        }
     };
 
     let evidence = format!(

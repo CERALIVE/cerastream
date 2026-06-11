@@ -322,7 +322,10 @@ mod tests {
         let emitted = r.flush(t1 + DB);
 
         assert_eq!(emitted, 2);
-        assert_eq!(sink.tags(), vec!["device-added", "device-removed", "source-lost"]);
+        assert_eq!(
+            sink.tags(),
+            vec!["device-added", "device-removed", "source-lost"]
+        );
         assert!(r.list().is_empty());
         assert_eq!(r.selected(), None, "selection cleared on loss");
         // The SourceLost carries the yanked device.

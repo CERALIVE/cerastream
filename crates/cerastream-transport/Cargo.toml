@@ -14,6 +14,13 @@ thiserror.workspace = true
 # Socket-address construction for the libsrt FFI (sockaddr_in/in6, AF_*). The
 # only runtime dep beyond the workspace set; justified by the ADR-0001 FFI seam.
 libc = "0.2"
+# RTMP(S) egress (Task 26): remux MPEG-TS -> FLV via flvmux + rtmp2sink
+# (gst-plugins-bad); the appsrc feed uses gstreamer-app. Latest gstreamer-rs
+# (0.25.2, GStreamer 1.28), matching cerastream-core. Non-optional: the engine
+# always carries GStreamer, and this crate already needs system libs (libsrt) to
+# build, so there is no hermetic-without-native build to preserve.
+gstreamer = "0.25"
+gstreamer-app = "0.25"
 
 [build-dependencies]
 # Hand-rolled bindgen against the SYSTEM libsrt header (ADR-0001 §a / PoC B):

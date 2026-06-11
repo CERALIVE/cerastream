@@ -1,0 +1,978 @@
+//! The bin-side `EngineControl` adapter — the "first boot" assembly (Task 29).
+//!
+//! This is the seam ADR-0002 (`cerastream-ipc::engine`) defines: the IPC server
+//! dispatches the eight v1 control methods into an [`EngineControl`], and the
+//! engine produces runtime events through the [`EventBus`]. It lives in the bin
+//! rather than `cerastream-core` because it must wire `cerastream-hal` and
+//! `cerastream-transport`, both of which depend on core — so a core-side impl
+//! would be a dependency cycle (ARCHITECTURE §1; ADR-0002 permits a bin adapter).
+//!
+//! It composes the live program graph the crate primitives describe but never
+//! assemble together: two caps-normalized `videotestsrc` legs into one
+//! `fallbackswitch` (the input switcher, §4), the HAL-selected encoder (§3), and
+//! `mpegtsmux → appsink`, whose callback hands each encoded buffer to a
+//! `dyn Transport` (the ADR-0001 egress seam). A 20 ms `BalancerRunner` thread
+//! reads `Transport::stats` and writes the encoder bitrate; a switch-src pad probe
+//! meters the ≤2-frame switch gap (§4); the `SwitchEngine` carries switch
+//! state/ordering. Generic profile only (x264enc) — real capture sources plug in
+//! behind the same `SwitchEngine`/`fallbackswitch` seam on hardware.
+
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+
+use cerastream_bitrate::{
+    AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig, LinkStats,
+};
+use cerastream_core::config::Config;
+use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
+use cerastream_core::preview::{
+    IceCandidate, RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput,
+    StunConfig,
+};
+use cerastream_core::switching::{SwitchEngine, SwitchPolicy, DEFAULT_FAILOVER_TIMEOUT_MS};
+use cerastream_hal::{BitrateUnit, EncoderSpec, HardwareKind};
+use cerastream_ipc::engine::EngineControl;
+use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::events::Event;
+use cerastream_ipc::messages::{
+    AppliedBitrate, BalancerAlgorithm, CaptureCap, CaptureDevice, ListDevicesParams,
+    ListDevicesResult, MediaClass, PreviewSessionParams, PreviewSessionResult, PreviewTier,
+    PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
+    StartParams, StartResult, StopParams, StopResult, StreamState, SwitchInputParams,
+    SwitchInputResult,
+};
+use cerastream_ipc::EventBus;
+use cerastream_transport::{SrtTransport, Transport, TransportConfig, PAYLOAD_FULL};
+
+/// Normalized output caps every input leg is reconciled to, so a switch never
+/// renegotiates the encoder (the ≤2-frame switch contract, ARCHITECTURE §4).
+const OUTPUT_CAPS: &str = "video/x-raw,format=I420,width=640,height=480,framerate=30/1";
+
+/// The two test-pattern legs the generic first-boot profile exposes.
+const LEG_A: (&str, &str) = ("a", "ball");
+const LEG_B: (&str, &str) = ("b", "smpte");
+
+/// Hard ceiling on a `set-bitrate` request (Kbps); above it the request is an
+/// out-of-range error rather than a silent clamp.
+const MAX_BITRATE_CEILING_KBPS: u32 = 100_000;
+
+fn make(factory: &str) -> Result<gst::Element, EngineError> {
+    if gst::ElementFactory::find(factory).is_none() {
+        return Err(EngineError::Internal(format!(
+            "required GStreamer element '{factory}' is not installed"
+        )));
+    }
+    gst::ElementFactory::make(factory)
+        .build()
+        .map_err(|e| EngineError::Internal(format!("build '{factory}': {e}")))
+}
+
+fn link(from: &gst::Element, to: &gst::Element) -> Result<(), EngineError> {
+    from.link(to)
+        .map_err(|e| EngineError::Internal(format!("link {} -> {}: {e}", from.name(), to.name())))
+}
+
+/// Set the encoder's bitrate, honoring the HAL's per-element unit (`x264enc` reads
+/// Kbps; the hardware encoders read bps).
+fn set_encoder_bitrate(encoder: &gst::Element, unit: BitrateUnit, target_kbps: u32) {
+    let value = match unit {
+        BitrateUnit::KilobitsPerSecond => target_kbps,
+        BitrateUnit::BitsPerSecond => target_kbps.saturating_mul(1000),
+    };
+    encoder.set_property("bitrate", value);
+}
+
+/// One measured manual switch: the inter-buffer gap at the `fallbackswitch` src
+/// pad between the last pre-switch buffer and the first post-switch buffer.
+#[derive(Default)]
+struct SwitchMetrics {
+    last_buffer: Option<Instant>,
+    pending: Option<(String, Instant)>,
+    last_gap_ms: Option<f64>,
+}
+
+struct Leg {
+    id: String,
+    sink_pad: gst::Pad,
+}
+
+/// A live, streaming session: pipeline + transport + control threads.
+struct Session {
+    pipeline: gst::Pipeline,
+    switch: gst::Element,
+    encoder: gst::Element,
+    bitrate_unit: BitrateUnit,
+    legs: Vec<Leg>,
+    transport: Arc<dyn Transport>,
+    switch_engine: SwitchEngine,
+    metrics: Arc<Mutex<SwitchMetrics>>,
+    liveness: Arc<FrameLiveness>,
+    min_kbps: u32,
+    max_bps: Arc<AtomicI32>,
+    bitrate_stop: Arc<AtomicBool>,
+    bitrate_thread: Option<JoinHandle<()>>,
+    bus_stop: Arc<AtomicBool>,
+    bus_thread: Option<JoinHandle<()>>,
+    session_id: String,
+    active: String,
+}
+
+impl Session {
+    fn leg_pad(&self, id: &str) -> Option<&gst::Pad> {
+        self.legs.iter().find(|l| l.id == id).map(|l| &l.sink_pad)
+    }
+
+    /// Tear the session down in the ADR-0005 order: stop the bitrate loop, bring
+    /// the pipeline to NULL (which ends the appsink → transport sends), then close
+    /// the transport, then stop the bus reader.
+    fn teardown(&mut self) {
+        self.bitrate_stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.bitrate_thread.take() {
+            let _ = h.join();
+        }
+        let _ = self.pipeline.set_state(gst::State::Null);
+        self.transport.stop();
+        self.bus_stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.bus_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct Inner {
+    session: Option<Session>,
+    state: StreamState,
+    counter: u64,
+}
+
+/// The engine: holds the loaded config, the (at most one) live session, the event
+/// bus, and a monotonic origin clock the watchdog gate reads.
+pub struct Engine {
+    cfg: Mutex<Config>,
+    platform: HardwareKind,
+    inner: Mutex<Inner>,
+    bus: OnceLock<EventBus>,
+    origin: Instant,
+    /// On-demand WebRTC remote-preview sessions: the concurrent cap, signaling
+    /// state, and per-session ICE-failure deadline (Task 30, ADR-0002 §5).
+    remote_preview: Mutex<RemoteSessionManager>,
+    /// STUN config the remote tier hands to `webrtcbin` (from the unified config).
+    stun: StunConfig,
+}
+
+impl Engine {
+    /// Build an idle engine around a loaded config. The generic (x264enc) profile
+    /// drives the first-boot test-pattern path.
+    #[must_use]
+    pub fn new(cfg: Config) -> Self {
+        let stun = match cfg.preview.stun_server.clone() {
+            Some(uri) => StunConfig::new(uri),
+            None => StunConfig::disabled(),
+        };
+        let max_remote = cfg.preview.max_remote_sessions.max(1);
+        Self {
+            cfg: Mutex::new(cfg),
+            platform: HardwareKind::Generic,
+            inner: Mutex::new(Inner {
+                session: None,
+                state: StreamState::Idle,
+                counter: 0,
+            }),
+            bus: OnceLock::new(),
+            origin: Instant::now(),
+            remote_preview: Mutex::new(RemoteSessionManager::with_capacity(max_remote)),
+            stun,
+        }
+    }
+
+    /// Attach the IPC event bus so the engine can publish runtime events. Called
+    /// once, after the server is built and before it serves.
+    pub fn set_bus(&self, bus: EventBus) {
+        let _ = self.bus.set(bus);
+    }
+
+    fn publish(&self, event: Event) {
+        if let Some(bus) = self.bus.get() {
+            bus.publish(event);
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+
+    /// Whether the unit is healthy for a WATCHDOG=1 ping: an idle engine is always
+    /// healthy (no frames are expected); a streaming engine is healthy only while
+    /// frames advance (the zombie-encode gate, ADR-0005).
+    #[must_use]
+    pub fn watchdog_healthy(&self) -> bool {
+        let now = self.now_ms();
+        let inner = self.inner.lock().expect("engine inner poisoned");
+        match &inner.session {
+            None => true,
+            Some(s) => s.liveness.advancing_at(now),
+        }
+    }
+
+    /// SIGTERM shutdown: tear down any live session in the ADR-0005 order. The IPC
+    /// server is already stopped by the caller (shutdown ordering: IPC → pipeline
+    /// NULL → transport close → notify).
+    pub fn shutdown(&self) {
+        let mut inner = self.inner.lock().expect("engine inner poisoned");
+        if let Some(mut session) = inner.session.take() {
+            session.teardown();
+        }
+        inner.state = StreamState::Idle;
+    }
+
+    fn build_session(&self, params: &StartParams) -> Result<Session, EngineError> {
+        let profile = cerastream_hal::profile(self.platform);
+        let enc_spec: EncoderSpec = profile.default_encoder();
+
+        let pipeline = gst::Pipeline::new();
+        let switch = make("fallbackswitch")?;
+        switch.set_property("auto-switch", false);
+        switch.set_property("timeout", DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000);
+        pipeline
+            .add(&switch)
+            .map_err(|e| EngineError::Internal(format!("add fallbackswitch: {e}")))?;
+
+        let caps = gst::Caps::from_str(OUTPUT_CAPS)
+            .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
+
+        let mut legs = Vec::new();
+        for (index, (id, pattern)) in [LEG_A, LEG_B].into_iter().enumerate() {
+            let pad = build_leg(&pipeline, &switch, &caps, index, pattern)?;
+            legs.push(Leg {
+                id: id.to_string(),
+                sink_pad: pad,
+            });
+        }
+
+        let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
+        let (encoder, appsink) = build_terminal(&pipeline, &switch, &enc_spec, &metrics)?;
+
+        let initial = params
+            .input_id
+            .clone()
+            .unwrap_or_else(|| LEG_A.0.to_string());
+        let initial_pad = legs
+            .iter()
+            .find(|l| l.id == initial)
+            .map(|l| &l.sink_pad)
+            .ok_or_else(|| EngineError::DeviceNotFound(initial.clone()))?;
+        switch.set_property("active-pad", initial_pad);
+
+        let mut switch_engine = SwitchEngine::new(SwitchPolicy::default());
+        for leg in &legs {
+            switch_engine
+                .add_source(&leg.id)
+                .and_then(|_| switch_engine.pre_rolled(&leg.id))
+                .map_err(|e| EngineError::Internal(format!("switch engine setup: {e}")))?;
+        }
+        switch_engine
+            .switch_to(&initial)
+            .map_err(|e| EngineError::Internal(format!("initial switch: {e}")))?;
+
+        let transport = self.connect_transport(params)?;
+        set_encoder_bitrate(&encoder, enc_spec.bitrate.unit, params.bitrate.max_bitrate);
+        let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
+        attach_appsink(&appsink, &transport, Arc::clone(&liveness), self.origin)?;
+
+        Ok(Session {
+            pipeline,
+            switch,
+            encoder,
+            bitrate_unit: enc_spec.bitrate.unit,
+            legs,
+            transport,
+            switch_engine,
+            metrics,
+            liveness,
+            min_kbps: params.bitrate.min_bitrate,
+            max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(params.bitrate.max_bitrate))),
+            bitrate_stop: Arc::new(AtomicBool::new(false)),
+            bitrate_thread: None,
+            bus_stop: Arc::new(AtomicBool::new(false)),
+            bus_thread: None,
+            session_id: String::new(),
+            active: initial,
+        })
+    }
+
+    fn connect_transport(&self, params: &StartParams) -> Result<Arc<dyn Transport>, EngineError> {
+        let mut cfg = TransportConfig::new(params.srt.host.clone(), params.srt.port)
+            .with_latency_ms(params.srt.latency_ms as i32);
+        if let Some(id) = &params.srt.streamid {
+            cfg = cfg.with_stream_id(id.clone());
+        }
+        if params.srt.reduced_packet_size == Some(true) {
+            cfg = cfg.reduced_packet_size();
+        }
+        let transport = SrtTransport::srt_direct();
+        transport
+            .start(&cfg)
+            .map_err(|e| EngineError::Internal(format!("SRT connect failed: {e}")))?;
+        Ok(Arc::new(transport))
+    }
+
+    fn spawn_threads(&self, session: &mut Session, algo: BalancerAlgorithm) {
+        let cfg = self.cfg.lock().expect("cfg poisoned").clone();
+        let bitrate_cfg = bitrate_config(&cfg, session.min_kbps, session.max_bps_kbps(), algo);
+        let runner = BalancerRunner::new(
+            &bitrate_cfg,
+            None,
+            cfg.srt.latency as i32,
+            PAYLOAD_FULL as i32,
+        )
+        .expect("balancer algorithm is a known kind");
+
+        let transport = Arc::clone(&session.transport);
+        let encoder = session.encoder.clone();
+        let unit = session.bitrate_unit;
+        let max_bps = Arc::clone(&session.max_bps);
+        let min_bps = kbps_to_bps_i32(session.min_kbps);
+        let bus = self.bus.get().cloned();
+        let origin = self.origin;
+        let stop = Arc::clone(&session.bitrate_stop);
+        session.bitrate_thread = Some(thread::spawn(move || {
+            bitrate_loop(
+                transport, encoder, unit, runner, max_bps, min_bps, bus, origin, stop,
+            );
+        }));
+
+        if let Some(gst_bus) = session.pipeline.bus() {
+            let bus = self.bus.get().cloned();
+            let stop = Arc::clone(&session.bus_stop);
+            session.bus_thread = Some(thread::spawn(move || {
+                bus_loop(gst_bus, bus, stop);
+            }));
+        }
+    }
+
+    fn preview_start(&self, tier: PreviewTier) -> Result<PreviewSessionResult, EngineError> {
+        match tier {
+            PreviewTier::Webrtc => {
+                let session_id = {
+                    let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
+                    mgr.open(self.stun.clone(), self.now_ms())
+                        .map_err(map_remote_error)?
+                };
+                self.publish_preview(&session_id, "starting");
+                Ok(PreviewSessionResult {
+                    session_id,
+                    tier: PreviewTier::Webrtc,
+                    transport: PreviewTransport::Webrtc { sdp: None },
+                })
+            }
+            PreviewTier::Webcodecs => Err(EngineError::PreviewUnsupportedTier(
+                "webcodecs preview is bridged by CeraUI over the preview UDS (ADR-0002 §5), \
+                 not the engine control plane"
+                    .to_string(),
+            )),
+        }
+    }
+
+    fn preview_signal(
+        &self,
+        session_id: String,
+        sdp: Option<String>,
+        ice: Option<serde_json::Value>,
+    ) -> Result<PreviewSessionResult, EngineError> {
+        {
+            let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
+            if let Some(sdp) = sdp {
+                mgr.signal(&session_id, SignalingInput::RemoteAnswer(sdp))
+                    .map_err(map_remote_error)?;
+            }
+            if let Some(candidate) = ice.as_ref().and_then(parse_ice_candidate) {
+                mgr.signal(&session_id, SignalingInput::RemoteCandidate(candidate))
+                    .map_err(map_remote_error)?;
+            }
+        }
+        Ok(PreviewSessionResult {
+            session_id,
+            tier: PreviewTier::Webrtc,
+            transport: PreviewTransport::Webrtc { sdp: None },
+        })
+    }
+
+    fn preview_stop(&self, session_id: String) -> Result<PreviewSessionResult, EngineError> {
+        {
+            let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
+            let _ = mgr.signal(&session_id, SignalingInput::Close);
+            mgr.close(&session_id);
+        }
+        self.publish_preview(&session_id, "stopped");
+        Ok(PreviewSessionResult {
+            session_id,
+            tier: PreviewTier::Webrtc,
+            transport: PreviewTransport::Webrtc { sdp: None },
+        })
+    }
+
+    fn publish_preview(&self, session_id: &str, phase: &str) {
+        self.publish(Event::Preview {
+            seq: 0,
+            session_id: session_id.to_string(),
+            phase: phase.to_string(),
+        });
+    }
+
+    /// Sweep remote-preview ICE deadlines: any session that has not reached
+    /// connected within the 30 s budget is failed with a typed
+    /// `PreviewSessionFailed`, its `webrtcbin` resources released, and its slot
+    /// freed. Driven from the `run` supervision loop (no extra thread).
+    pub fn sweep_preview_timeouts(&self) {
+        let failed: Vec<RemoteSessionEvent> = {
+            let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
+            let events = mgr.poll_ice_timeouts(self.now_ms());
+            for event in &events {
+                if let RemoteSessionEvent::Failed { session_id, .. } = event {
+                    mgr.close(session_id);
+                }
+            }
+            events
+        };
+        for event in failed {
+            self.publish_preview(event.session_id(), event.phase());
+        }
+    }
+}
+
+impl Session {
+    fn max_bps_kbps(&self) -> u32 {
+        (self.max_bps.load(Ordering::Relaxed) / 1000).max(0) as u32
+    }
+}
+
+#[async_trait]
+impl EngineControl for Engine {
+    async fn start(&self, params: StartParams) -> Result<StartResult, EngineError> {
+        {
+            let inner = self.inner.lock().expect("engine inner poisoned");
+            if inner.session.is_some() {
+                return Err(EngineError::AlreadyStreaming);
+            }
+        }
+        self.publish(Event::Status {
+            seq: 0,
+            state: StreamState::Starting,
+            streaming: false,
+            active_input: None,
+        });
+
+        let algo = params.bitrate.balancer;
+        let mut session = self.build_session(&params)?;
+
+        session
+            .pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| EngineError::Internal(format!("set PLAYING: {e}")))?;
+        let (res, _, _) = session.pipeline.state(gst::ClockTime::from_seconds(5));
+        res.map_err(|e| EngineError::Internal(format!("pipeline did not reach PLAYING: {e}")))?;
+
+        self.spawn_threads(&mut session, algo);
+
+        let active = session.active.clone();
+        let session_id;
+        {
+            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            inner.counter += 1;
+            session_id = format!("cs-{}", inner.counter);
+            session.session_id = session_id.clone();
+            inner.session = Some(session);
+            inner.state = StreamState::Streaming;
+        }
+
+        self.publish(Event::Status {
+            seq: 0,
+            state: StreamState::Streaming,
+            streaming: true,
+            active_input: Some(active),
+        });
+
+        Ok(StartResult {
+            session_id,
+            state: StreamState::Streaming,
+        })
+    }
+
+    async fn stop(&self, _params: Option<StopParams>) -> Result<StopResult, EngineError> {
+        let was_streaming = {
+            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            if inner.session.is_none() {
+                return Ok(StopResult {
+                    state: StreamState::Idle,
+                });
+            }
+            inner.state = StreamState::Stopping;
+            true
+        };
+        if was_streaming {
+            self.publish(Event::Status {
+                seq: 0,
+                state: StreamState::Stopping,
+                streaming: false,
+                active_input: None,
+            });
+        }
+        {
+            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            if let Some(mut session) = inner.session.take() {
+                session.teardown();
+            }
+            inner.state = StreamState::Idle;
+        }
+        self.publish(Event::Status {
+            seq: 0,
+            state: StreamState::Idle,
+            streaming: false,
+            active_input: None,
+        });
+        Ok(StopResult {
+            state: StreamState::Idle,
+        })
+    }
+
+    async fn reload_config(
+        &self,
+        params: ReloadConfigParams,
+    ) -> Result<ReloadConfigResult, EngineError> {
+        if let Some(bitrate) = &params.bitrate {
+            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            if let Some(session) = inner.session.as_mut() {
+                if let Some(max) = bitrate.max_bitrate {
+                    session
+                        .max_bps
+                        .store(kbps_to_bps_i32(max), Ordering::Relaxed);
+                    set_encoder_bitrate(&session.encoder, session.bitrate_unit, max);
+                }
+                if let Some(min) = bitrate.min_bitrate {
+                    session.min_kbps = min;
+                }
+            }
+        }
+        Ok(ReloadConfigResult { applied: params })
+    }
+
+    async fn set_bitrate(&self, params: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
+        let mut inner = self.inner.lock().expect("engine inner poisoned");
+        let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
+        if params.max_bitrate < session.min_kbps || params.max_bitrate > MAX_BITRATE_CEILING_KBPS {
+            return Err(EngineError::BitrateOutOfRange {
+                min: session.min_kbps,
+                max: MAX_BITRATE_CEILING_KBPS,
+                got: params.max_bitrate,
+            });
+        }
+        session
+            .max_bps
+            .store(kbps_to_bps_i32(params.max_bitrate), Ordering::Relaxed);
+        let current = session
+            .encoder
+            .property::<u32>("bitrate")
+            .min(match session.bitrate_unit {
+                BitrateUnit::KilobitsPerSecond => params.max_bitrate,
+                BitrateUnit::BitsPerSecond => params.max_bitrate.saturating_mul(1000),
+            });
+        session.encoder.set_property("bitrate", current);
+        drop(inner);
+
+        self.publish(Event::Bitrate {
+            seq: 0,
+            current_bitrate: params.max_bitrate,
+            max_bitrate: params.max_bitrate,
+        });
+        Ok(SetBitrateResult {
+            applied: AppliedBitrate {
+                max_bitrate: params.max_bitrate,
+            },
+        })
+    }
+
+    async fn switch_input(
+        &self,
+        params: SwitchInputParams,
+    ) -> Result<SwitchInputResult, EngineError> {
+        let gap_ms;
+        {
+            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
+            let pad = session
+                .leg_pad(&params.input_id)
+                .cloned()
+                .ok_or_else(|| EngineError::DeviceNotFound(params.input_id.clone()))?;
+            session
+                .switch_engine
+                .switch_to(&params.input_id)
+                .map_err(|e| EngineError::Internal(format!("switch: {e}")))?;
+            {
+                let mut m = session.metrics.lock().expect("metrics poisoned");
+                let pre = m.last_buffer.unwrap_or_else(Instant::now);
+                m.pending = Some((params.input_id.clone(), pre));
+            }
+            session.switch.set_property("active-pad", &pad);
+            session.active = params.input_id.clone();
+            gap_ms = wait_switch_gap(&session.metrics);
+        }
+        eprintln!(
+            "switch-input -> {} gap_ms={:.2}",
+            params.input_id,
+            gap_ms.unwrap_or(f64::NAN)
+        );
+        self.publish(Event::Switch {
+            seq: 0,
+            active_input: params.input_id.clone(),
+            mode: params.mode,
+            reason: Some("manual".to_string()),
+        });
+        Ok(SwitchInputResult {
+            active_input: params.input_id,
+            mode: params.mode,
+        })
+    }
+
+    async fn list_devices(
+        &self,
+        _params: Option<ListDevicesParams>,
+    ) -> Result<ListDevicesResult, EngineError> {
+        let cap = || {
+            Some(vec![CaptureCap {
+                width: Some(640),
+                height: Some(480),
+                framerate: Some("30/1".to_string()),
+            }])
+        };
+        Ok(ListDevicesResult {
+            devices: vec![
+                CaptureDevice {
+                    input_id: LEG_A.0.to_string(),
+                    device_path: format!("videotestsrc://{}", LEG_A.1),
+                    display_name: format!("Test Pattern A ({})", LEG_A.1),
+                    media_class: MediaClass::Video,
+                    caps: cap(),
+                },
+                CaptureDevice {
+                    input_id: LEG_B.0.to_string(),
+                    device_path: format!("videotestsrc://{}", LEG_B.1),
+                    display_name: format!("Test Pattern B ({})", LEG_B.1),
+                    media_class: MediaClass::Video,
+                    caps: cap(),
+                },
+            ],
+        })
+    }
+
+    async fn preview_session(
+        &self,
+        params: PreviewSessionParams,
+    ) -> Result<PreviewSessionResult, EngineError> {
+        match params {
+            PreviewSessionParams::Start { tier } => self.preview_start(tier),
+            PreviewSessionParams::Signal {
+                session_id,
+                sdp,
+                ice,
+            } => self.preview_signal(session_id, sdp, ice),
+            PreviewSessionParams::Stop { session_id } => self.preview_stop(session_id),
+        }
+    }
+}
+
+/// Map a typed remote-session error onto the IPC Tier-1 surface. The frozen
+/// eight-member `RpcErrorCode` enum has no limit/session code, so the typed
+/// `RejectedLimit` is carried as an internal error whose message is machine-stable
+/// (`preview.rejected_limit:`); the authoritative typed value stays in
+/// `cerastream-core` (ADR-0002 keeps the application enum frozen within the major).
+fn map_remote_error(err: RemoteSessionError) -> EngineError {
+    match err {
+        RemoteSessionError::RejectedLimit { max } => EngineError::Internal(format!(
+            "preview.rejected_limit: remote preview session limit reached (max {max})"
+        )),
+        RemoteSessionError::UnknownSession(id) => {
+            EngineError::Internal(format!("preview.unknown_session: {id}"))
+        }
+        RemoteSessionError::Signaling(e) => {
+            EngineError::Internal(format!("preview.signaling: {e}"))
+        }
+    }
+}
+
+/// Parse a browser `RTCIceCandidateInit` (`{ candidate, sdpMLineIndex }`) carried
+/// in `preview-session` `signal`. Returns `None` for an absent/empty candidate.
+fn parse_ice_candidate(ice: &serde_json::Value) -> Option<IceCandidate> {
+    let candidate = ice.get("candidate")?.as_str()?;
+    if candidate.is_empty() {
+        return None;
+    }
+    let m_line = ice
+        .get("sdpMLineIndex")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32;
+    Some(IceCandidate::new(m_line, candidate))
+}
+
+fn build_leg(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    caps: &gst::Caps,
+    index: usize,
+    pattern: &str,
+) -> Result<gst::Pad, EngineError> {
+    let src = make("videotestsrc")?;
+    src.set_property("is-live", true);
+    src.set_property_from_str("pattern", pattern);
+    let convert = make("videoconvert")?;
+    let scale = make("videoscale")?;
+    let rate = make("videorate")?;
+    let capsfilter = make("capsfilter")?;
+    capsfilter.set_property("caps", caps);
+    let queue = make("queue")?;
+
+    let chain = [&src, &convert, &scale, &rate, &capsfilter, &queue];
+    for e in chain {
+        pipeline
+            .add(e)
+            .map_err(|err| EngineError::Internal(format!("add leg element: {err}")))?;
+    }
+    link(&src, &convert)?;
+    link(&convert, &scale)?;
+    link(&scale, &rate)?;
+    link(&rate, &capsfilter)?;
+    link(&capsfilter, &queue)?;
+
+    let sink_pad = switch
+        .request_pad_simple("sink_%u")
+        .ok_or_else(|| EngineError::Internal("fallbackswitch denied a sink pad".to_string()))?;
+    sink_pad.set_property("priority", u32::try_from(index).unwrap_or(u32::MAX));
+    let queue_src = queue
+        .static_pad("src")
+        .ok_or_else(|| EngineError::Internal("queue has no src pad".to_string()))?;
+    queue_src
+        .link(&sink_pad)
+        .map_err(|e| EngineError::Internal(format!("link leg into switch: {e}")))?;
+    Ok(sink_pad)
+}
+
+fn build_terminal(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    enc_spec: &EncoderSpec,
+    metrics: &Arc<Mutex<SwitchMetrics>>,
+) -> Result<(gst::Element, gst::Element), EngineError> {
+    let switch_src = switch
+        .static_pad("src")
+        .ok_or_else(|| EngineError::Internal("fallbackswitch has no src pad".to_string()))?;
+    let meter = Arc::clone(metrics);
+    switch_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        let now = Instant::now();
+        let mut m = meter.lock().expect("metrics poisoned");
+        if let Some((target, pre)) = m.pending.take() {
+            let _ = target;
+            m.last_gap_ms = Some(now.duration_since(pre).as_secs_f64() * 1000.0);
+        }
+        m.last_buffer = Some(now);
+        gst::PadProbeReturn::Ok
+    });
+
+    let queue = make("queue")?;
+    let encoder = make(enc_spec.element)?;
+    for (k, v) in enc_spec.static_properties {
+        encoder.set_property_from_str(k, v);
+    }
+    if enc_spec.element == "x264enc" {
+        encoder.set_property_from_str("tune", "zerolatency");
+    }
+    let parse = make("h264parse")?;
+    let mux = make("mpegtsmux")?;
+    mux.set_property("alignment", 7i32);
+    let sink = make("appsink")?;
+
+    let tail = [&queue, &encoder, &parse, &mux, &sink];
+    for e in tail {
+        pipeline
+            .add(e)
+            .map_err(|err| EngineError::Internal(format!("add terminal element: {err}")))?;
+    }
+    link(switch, &queue)?;
+    link(&queue, &encoder)?;
+    link(&encoder, &parse)?;
+    link(&parse, &mux)?;
+    link(&mux, &sink)?;
+    Ok((encoder, sink))
+}
+
+fn attach_appsink(
+    sink: &gst::Element,
+    transport: &Arc<dyn Transport>,
+    liveness: Arc<FrameLiveness>,
+    origin: Instant,
+) -> Result<(), EngineError> {
+    let appsink = sink
+        .clone()
+        .dynamic_cast::<gst_app::AppSink>()
+        .map_err(|_| EngineError::Internal("program sink is not an AppSink".to_string()))?;
+    appsink.set_property("emit-signals", false);
+    appsink.set_property("sync", false);
+
+    let tx = Arc::clone(transport);
+    appsink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                if let Some(buffer) = sample.buffer() {
+                    if let Ok(map) = buffer.map_readable() {
+                        let _ = tx.send(map.as_slice());
+                    }
+                }
+                liveness.record(origin.elapsed().as_millis() as u64);
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+    Ok(())
+}
+
+/// Wait briefly for the post-switch buffer so the switch gap is measured before
+/// the IPC reply returns (the gap is reported on stderr for the E2E gate).
+fn wait_switch_gap(metrics: &Arc<Mutex<SwitchMetrics>>) -> Option<f64> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        {
+            let m = metrics.lock().expect("metrics poisoned");
+            if m.pending.is_none() {
+                return m.last_gap_ms;
+            }
+        }
+        if Instant::now() >= deadline {
+            return metrics.lock().expect("metrics poisoned").last_gap_ms;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bitrate_loop(
+    transport: Arc<dyn Transport>,
+    encoder: gst::Element,
+    unit: BitrateUnit,
+    mut runner: BalancerRunner,
+    max_bps: Arc<AtomicI32>,
+    min_bps: i32,
+    bus: Option<EventBus>,
+    origin: Instant,
+    stop: Arc<AtomicBool>,
+) {
+    let interval = Duration::from_millis(20);
+    let mut next = Instant::now() + interval;
+    let mut last_pub = Instant::now();
+    let mut last_max = max_bps.load(Ordering::Relaxed);
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if next > now {
+            thread::sleep(next - now);
+        }
+        next += interval;
+
+        let cur_max = max_bps.load(Ordering::Relaxed);
+        if cur_max != last_max {
+            runner.update_bounds(min_bps, cur_max);
+            last_max = cur_max;
+        }
+
+        let Ok(ts) = transport.stats() else {
+            continue;
+        };
+        let stats = LinkStats {
+            rtt_ms: ts.rtt_ms,
+            snd_buf: ts.send_buf_pkts.unwrap_or(0).max(0) as u64,
+            send_rate_mbps: ts.send_rate_mbps,
+            loss: ts.pkt_send_loss,
+            ack_total: 0,
+        };
+        let (input, _warnings) = stats.into_balancer_input(origin.elapsed().as_millis() as u64);
+        let out = runner.step(&input);
+        let target_kbps = (out.new_bitrate / 1000).max(0) as u32;
+        set_encoder_bitrate(&encoder, unit, target_kbps);
+
+        if now.duration_since(last_pub) >= Duration::from_millis(1000) {
+            last_pub = now;
+            if let Some(bus) = &bus {
+                bus.publish(Event::SrtStats {
+                    seq: 0,
+                    rtt_ms: ts.rtt_ms,
+                    send_buffer: i64::from(ts.send_buf_pkts.unwrap_or(0)),
+                    pkt_loss: ts.pkt_send_loss.unwrap_or(0) as f64,
+                });
+                bus.publish(Event::Bitrate {
+                    seq: 0,
+                    current_bitrate: target_kbps,
+                    max_bitrate: (cur_max / 1000).max(0) as u32,
+                });
+            }
+        }
+    }
+}
+
+fn bus_loop(gst_bus: gst::Bus, bus: Option<EventBus>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        let Some(msg) = gst_bus.timed_pop(gst::ClockTime::from_mseconds(200)) else {
+            continue;
+        };
+        if let gst::MessageView::Error(err) = msg.view() {
+            eprintln!("pipeline error: {} ({:?})", err.error(), err.debug());
+            if let Some(bus) = &bus {
+                bus.publish(Event::Error {
+                    seq: 0,
+                    code: ProcessErrorCode::CaptureVideoError,
+                    source: ProcessErrorSource::Engine,
+                    reason: Some(err.error().to_string()),
+                });
+            }
+        }
+    }
+}
+
+fn kbps_to_bps_i32(kbps: u32) -> i32 {
+    i32::try_from(u64::from(kbps) * 1000).unwrap_or(i32::MAX)
+}
+
+fn bitrate_config(
+    cfg: &Config,
+    min_kbps: u32,
+    max_kbps: u32,
+    algo: BalancerAlgorithm,
+) -> BitrateConfig {
+    BitrateConfig {
+        min_bitrate: min_kbps as i32,
+        max_bitrate: max_kbps as i32,
+        balancer: match algo {
+            BalancerAlgorithm::Adaptive => BalancerKind::Adaptive,
+            BalancerAlgorithm::Fixed => BalancerKind::Fixed,
+            BalancerAlgorithm::Aimd => BalancerKind::Aimd,
+        },
+        srt_latency: cfg.srt.latency as i32,
+        adaptive: AdaptiveConfig {
+            incr_step: cfg.adaptive.incr_step as i32,
+            decr_step: cfg.adaptive.decr_step as i32,
+            incr_interval: cfg.adaptive.incr_interval as i32,
+            decr_interval: cfg.adaptive.decr_interval as i32,
+            loss_threshold: cfg.adaptive.loss_threshold,
+        },
+        aimd: AimdConfig {
+            incr_step: cfg.aimd.incr_step as i32,
+            decr_mult: cfg.aimd.decr_mult,
+            incr_interval: cfg.aimd.incr_interval as i32,
+            decr_interval: cfg.aimd.decr_interval as i32,
+        },
+    }
+}

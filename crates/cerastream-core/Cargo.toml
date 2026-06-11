@@ -22,6 +22,12 @@ preview = [
     "dep:tokio-tungstenite",
     "dep:futures-util",
 ]
+# Attach-on-demand WebRTC remote preview (Task 30, ADR-0002 §5 remote tier). The
+# signaling FSM / session cap / STUN config / ICE watchdog are pure (under
+# `preview`); this adds the live `webrtcbin` consumer tapping Task 27's encode bus
+# (no second encode). Off by default — `webrtcbin` is a gst-plugins-bad runtime
+# element, so the live path skips when absent (like the preview-leg factory skip).
+webrtc = ["preview", "gst", "dep:gstreamer-webrtc", "dep:gstreamer-sdp"]
 
 [dependencies]
 serde.workspace = true
@@ -31,6 +37,11 @@ thiserror.workspace = true
 # core `gstreamer` crate — no extra crate needed (supersedes the prior 0.24 MSRV pin).
 gstreamer = { version = "0.25", optional = true }
 gstreamer-app = { version = "0.25", optional = true }
+# WebRTC remote-preview tier (Task 30): SDP/ICE types + webrtcbin signal payloads.
+# Link against the system gstreamer-webrtc-1.0 / gstreamer-sdp-1.0 dev libs (the
+# webrtcbin *element* is a runtime gst-plugins-bad dependency, gated separately).
+gstreamer-webrtc = { version = "0.25", optional = true }
+gstreamer-sdp = { version = "0.25", optional = true }
 serde_json = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

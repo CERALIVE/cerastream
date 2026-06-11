@@ -78,10 +78,7 @@ pub struct Tap {
 
 impl Tap {
     fn at(element: usize) -> Self {
-        Self {
-            element,
-            pad: None,
-        }
+        Self { element, pad: None }
     }
 
     fn pad(element: usize, pad: &str) -> Self {
@@ -304,7 +301,11 @@ fn jpeg_caps(res: Option<Resolution>, fps: Option<Framerate>) -> String {
 
 /// `video/x-h264[,width=…,height=…][,framerate=…][,profile=high]`. `None` when
 /// neither dimensions nor frame rate constrain it (bare `libuvch264src`).
-fn h264_caps(res: Option<Resolution>, fps: Option<Framerate>, profile_high: bool) -> Option<String> {
+fn h264_caps(
+    res: Option<Resolution>,
+    fps: Option<Framerate>,
+    profile_high: bool,
+) -> Option<String> {
     if res.is_none() && fps.is_none() {
         return None;
     }

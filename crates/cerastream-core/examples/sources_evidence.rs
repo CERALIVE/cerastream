@@ -10,7 +10,9 @@
 
 #[cfg(feature = "gst")]
 fn main() {
-    let scenario = std::env::args().nth(1).unwrap_or_else(|| "hotplug".to_string());
+    let scenario = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "hotplug".to_string());
     match scenario.as_str() {
         "hotplug" => imp::hotplug(),
         "yank" => imp::yank(),
@@ -57,7 +59,9 @@ mod imp {
     }
 
     fn real_enumeration() {
-        println!("\n-- real GstDeviceMonitor enumeration (set_show_all_devices(true), dedup by path) --");
+        println!(
+            "\n-- real GstDeviceMonitor enumeration (set_show_all_devices(true), dedup by path) --"
+        );
         let (tx, _rx) = mpsc::channel::<DeviceEvent>();
         let registry = Arc::new(Mutex::new(DeviceRegistry::with_debounce(
             Duration::from_millis(150),
@@ -133,7 +137,10 @@ mod imp {
         println!("committed: {:?}", ids(&r));
 
         let selected = r.select("/dev/video33");
-        println!("select(/dev/video33) = {selected}; selected = {:?}", r.selected());
+        println!(
+            "select(/dev/video33) = {selected}; selected = {:?}",
+            r.selected()
+        );
 
         let t1 = t0 + DB;
         r.observe_removed("/dev/video33", t1);

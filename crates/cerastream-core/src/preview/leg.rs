@@ -114,14 +114,12 @@ fn preview_encoder(opts: &PreviewLegSpec) -> ElementSpec {
 /// # Errors
 /// [`GraphError::Unsupported`] when the spec has no [`Role::Encoder`].
 pub fn splice_preview(spec: &mut GraphSpec, opts: &PreviewLegSpec) -> Result<(), GraphError> {
-    let enc = spec
-        .role_index(Role::Encoder)
-        .ok_or_else(|| GraphError::Unsupported("preview: no program video encoder to tap".into()))?;
-    let link_pos = spec
-        .links
-        .iter()
-        .position(|l| l.to == enc)
-        .ok_or_else(|| GraphError::Unsupported("preview: program encoder has no input link".into()))?;
+    let enc = spec.role_index(Role::Encoder).ok_or_else(|| {
+        GraphError::Unsupported("preview: no program video encoder to tap".into())
+    })?;
+    let link_pos = spec.links.iter().position(|l| l.to == enc).ok_or_else(|| {
+        GraphError::Unsupported("preview: program encoder has no input link".into())
+    })?;
 
     // Re-point `pre -> enc` to `pre -> tee`, then `tee -> enc` keeps the program.
     let tee = spec.push(named("tee", names::VIDEO_TEE).prop("allow-not-linked", "true"));
@@ -149,7 +147,12 @@ pub fn splice_preview(spec: &mut GraphSpec, opts: &PreviewLegSpec) -> Result<(),
     spec.link(convert, encoder);
     let parse = spec.push(named("h264parse", names::PARSE).prop("config-interval", "-1"));
     spec.link(encoder, parse);
-    let sink = spec.push(named("appsink", names::SINK).prop("sync", "false").prop("max-buffers", "8").prop("drop", "true"));
+    let sink = spec.push(
+        named("appsink", names::SINK)
+            .prop("sync", "false")
+            .prop("max-buffers", "8")
+            .prop("drop", "true"),
+    );
     spec.link(parse, sink);
 
     splice_audio_level(spec);
@@ -175,7 +178,11 @@ fn splice_audio_level(spec: &mut GraphSpec) {
             .prop("interval", "100000000"),
     );
     spec.link(queue, level);
-    let sink = spec.push(named("fakesink", names::AUDIO_FAKESINK).prop("sync", "false").prop("async", "false"));
+    let sink = spec.push(
+        named("fakesink", names::AUDIO_FAKESINK)
+            .prop("sync", "false")
+            .prop("async", "false"),
+    );
     spec.link(level, sink);
 }
 

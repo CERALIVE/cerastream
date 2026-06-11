@@ -10,22 +10,28 @@
 //! engine pipeline lands in later waves (Task 22+); `run` already exercises the
 //! supervision contract against a simulated frame producer.
 
+mod engine;
 mod notify;
+mod run;
 mod supervise;
 mod watchdog;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cerastream_core::config::{self, ConfigFormat};
+use cerastream_core::config::{self, Config, ConfigFormat};
 use clap::{Parser, Subcommand};
 
 use crate::notify::SystemdNotifier;
 
+/// CalVer package version + the build's short git SHA (ceracoder's git-SHA build id
+/// over the CalVer package version), e.g. `2026.6.0+7f29497`. Stamped by `build.rs`.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("CERASTREAM_GIT_SHA"));
+
 fn banner() -> String {
     format!(
         "cerastream {} [core={} hal={} transport={} bitrate={} ipc={}]",
-        env!("CARGO_PKG_VERSION"),
+        VERSION,
         cerastream_core::version(),
         cerastream_hal::version(),
         cerastream_transport::version(),
@@ -35,7 +41,7 @@ fn banner() -> String {
 }
 
 #[derive(Parser)]
-#[command(name = "cerastream", version, about = "CeraLive streaming engine")]
+#[command(name = "cerastream", version = VERSION, about = "CeraLive streaming engine")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -50,8 +56,18 @@ enum Command {
         #[arg(long = "out", value_name = "PATH")]
         output: PathBuf,
     },
-    /// Run as the supervised cerastream.service (systemd Type=notify).
-    Run,
+    /// Validate a config file (native TOML or legacy INI) and report the result.
+    CheckConfig {
+        #[arg(value_name = "PATH")]
+        config: PathBuf,
+    },
+    /// Run as the supervised cerastream.service (systemd Type=notify). With
+    /// `--config` it drives the real engine + control plane; without, the
+    /// simulated supervision contract (used by the systemd smokes).
+    Run {
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
 }
 
 fn migrate_config(input: &Path, output: &Path) -> ExitCode {
@@ -84,10 +100,35 @@ fn migrate_config(input: &Path, output: &Path) -> ExitCode {
     }
 }
 
+fn check_config(path: &Path) -> ExitCode {
+    match Config::load(path) {
+        Ok(cfg) => {
+            println!(
+                "ok: {} is valid (general.balancer={:?}, general.min_bitrate={}, \
+                 general.max_bitrate={}, srt.latency={})",
+                path.display(),
+                cfg.general.balancer,
+                cfg.general.min_bitrate,
+                cfg.general.max_bitrate,
+                cfg.srt.latency,
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {} is invalid: {e}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match Cli::parse().command {
         Some(Command::MigrateConfig { input, output }) => migrate_config(&input, &output),
-        Some(Command::Run) => supervise::run(&SystemdNotifier),
+        Some(Command::CheckConfig { config }) => check_config(&config),
+        Some(Command::Run { config }) => match config {
+            Some(path) => run::run(&SystemdNotifier, &path),
+            None => supervise::run(&SystemdNotifier),
+        },
         None => {
             println!("{}", banner());
             ExitCode::SUCCESS

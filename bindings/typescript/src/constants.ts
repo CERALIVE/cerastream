@@ -6,9 +6,12 @@
 export const PROTOCOL_VERSION = "cerastream-ipc/1" as const;
 
 /**
- * `@ceralive/cerastream` schema version (npm semver = schema source of truth,
- * ADR-0002 §4). Tracks `package.json`. `-stub` marks the Task 17 contract stub:
- * the schema is real and frozen; the client/transport is not yet implemented.
+ * Wire-schema contract version, pinned cross-language with the Rust engine
+ * (`crates/cerastream-ipc/src/constants.rs`) and the conformance fixtures. It
+ * versions the JSON message shapes — NOT the npm release line, which is the CalVer
+ * in `package.json` (see CHANGELOG "Versioning"). The schema shape is frozen and
+ * additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); this value
+ * only moves when the wire schema itself does, in lockstep across both languages.
  */
 export const SCHEMA_VERSION = "0.1.0-stub" as const;
 

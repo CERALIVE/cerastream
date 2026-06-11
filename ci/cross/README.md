@@ -1,0 +1,85 @@
+# aarch64 cross-compile sysroot
+
+Reproducible cross-compilation of the cerastream workspace for the device target
+(`aarch64-unknown-linux-gnu`: Jetson / RK3588 / N100 arm64), filling the Task 16
+CI stub. See [`../../docs/notes/hardware-validation.md`](../../docs/notes/hardware-validation.md)
+for the per-platform validation matrix this build feeds.
+
+## Why a sysroot is needed (not just `cargo check --target`)
+
+The crates link the **system** GStreamer (`pkg-config gstreamer-1.0`, gstreamer-rs
+0.25) and the **system** libsrt (`pkg-config srt` + a hand-rolled `bindgen` FFI,
+ADR-0001). A bare `cargo check --target aarch64-unknown-linux-gnu` therefore fails
+the moment `build.rs`/`system-deps` probe pkg-config: there is no arm64 GStreamer
+or libsrt on an amd64 host. Cross-compiling needs:
+
+1. the GNU **cross linker** (`gcc-aarch64-linux-gnu`), and
+2. an **arm64 sysroot** carrying the GStreamer + libsrt **dev** stacks (headers,
+   `.so`, and `.pc` files), so pkg-config and the linker resolve arm64 artifacts.
+
+[`Dockerfile.aarch64`](Dockerfile.aarch64) bakes exactly that, once, so the build
+is bit-for-bit reproducible on any host and in CI with no host assumptions.
+
+## Why Debian bookworm
+
+The device image rootfs is **Debian bookworm** (Debian 12, `VERSION_ID=12` —
+image-building-pipeline). Cross-compiling against bookworm's arm64 GStreamer
+(1.22) and libsrt (1.5.x) headers/SONAMEs matches what the binary links against on
+the real device — **no ABI drift** between the cross artifact and the runtime.
+
+## Build it
+
+```bash
+# from the repo root
+docker build -t cerastream-cross-aarch64 -f ci/cross/Dockerfile.aarch64 ci/cross
+```
+
+The image build itself asserts the arm64 sysroot is complete (`pkg-config
+--modversion srt|gstreamer-1.0|gstreamer-app-1.0`, the presence of
+`/usr/include/srt/srt.h`, and a working `aarch64-linux-gnu-gcc`) and fails the
+image build loudly if any piece is missing.
+
+## Cross-compile the workspace
+
+CI runs the container as root (ephemeral runner). **Locally**, pass `--user` + a
+writable `CARGO_HOME` so the bind-mounted `target/` stays owned by you (otherwise
+the artifacts come out root-owned and a later host `cargo test` cannot write them):
+
+```bash
+docker run --rm \
+  --user "$(id -u):$(id -g)" -e CARGO_HOME=/tmp/cargo-home -e HOME=/tmp \
+  -v "$PWD":/src -w /src cerastream-cross-aarch64 ci/cross/build-cross.sh
+# -> target/aarch64-unknown-linux-gnu/release/cerastream  (ARM aarch64 ELF)
+```
+
+CI form (root, artifacts discarded with the runner):
+
+```bash
+docker run --rm -v "$PWD":/src -w /src cerastream-cross-aarch64 ci/cross/build-cross.sh
+```
+
+[`build-cross.sh`](build-cross.sh) pins the cross environment and is the single
+source of truth shared by local runs and CI:
+
+| Variable | Purpose |
+|----------|---------|
+| `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc` | GNU cross linker (multiarch-aware: finds `:arm64` libs under `/usr/lib/aarch64-linux-gnu`). |
+| `PKG_CONFIG_ALLOW_CROSS=1` + `PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig` | Resolve the **arm64** `.pc` files (gstreamer-1.0, gstreamer-app-1.0, srt), never the host amd64 ones. |
+| `BINDGEN_EXTRA_CLANG_ARGS=--target=aarch64-linux-gnu …` | bindgen parses `srt.h` with the host clang but at the arm64 target, so the `SRT_TRACEBSTATS` (`CBytePerfMon`) layout matches the aarch64 ABI (the reason ADR-0001 binds the system header). |
+
+It builds `--workspace --release --locked` and then **fails closed** unless
+`file target/aarch64-unknown-linux-gnu/release/cerastream` reports an
+`ARM aarch64` ELF.
+
+## Boot smoke (emulation only — NOT hardware validation)
+
+The cross artifact can be smoke-booted under `qemu-aarch64-static` to prove the ELF
+starts and its arm64 syscalls resolve. This is an **emulated boot smoke test only**
+— it proves the binary is a runnable aarch64 ELF, NOT that hardware encode works.
+Real per-platform encoder validation is gated on physical boards
+([`../../docs/notes/hardware-validation.md`](../../docs/notes/hardware-validation.md)).
+
+```bash
+docker run --rm -v "$PWD":/src -w /src cerastream-cross-aarch64 \
+  qemu-aarch64-static target/aarch64-unknown-linux-gnu/release/cerastream --version
+```

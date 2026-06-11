@@ -109,6 +109,19 @@ describe("Rust IPC fixtures conform to the TS Zod contract", () => {
 		expect(verified.length).toBe(manifest.fixtures.length);
 	});
 
+	test("TS → wire: re-encoding a decoded fixture reproduces the engine's bytes", () => {
+		// The other direction over the SAME bytes: a value decoded by the Zod
+		// contract and re-serialized must be structurally identical to the JSON the
+		// Rust engine emitted — proving these bindings produce wire-compatible bytes
+		// the engine reads back, not just that they can read the engine's.
+		for (const entry of manifest.fixtures) {
+			const raw = loadJson(entry.file);
+			const schema = schemaFor(entry);
+			const encoded = JSON.parse(JSON.stringify(schema.parse(raw)));
+			expect(encoded).toEqual(raw);
+		}
+	});
+
 	test("every v1 method has both a params and a result fixture", () => {
 		const byMethod = new Map<string, Set<string>>();
 		for (const f of manifest.fixtures) {

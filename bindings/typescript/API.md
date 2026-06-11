@@ -1,18 +1,21 @@
-# `@ceralive/cerastream` — Public API Surface (v0.1.0-stub)
+# `@ceralive/cerastream` — Public API Surface (2026.6.0-rc.1)
 
-Authoritative enumeration of every exported symbol. This is the **frozen public
-contract** (ADR-0002 §4): within protocol major `cerastream-ipc/1` the surface is
-**additive-only** — new optional fields / schemas / methods are minor, any
-removal or semantic change bumps both the protocol major and the npm major.
+Authoritative enumeration of every exported symbol. The wire-schema contract is
+**additive-only** within protocol major `cerastream-ipc/1` (ADR-0002 §4): new
+optional fields / schemas / methods are minor, any removal or semantic change of
+an existing wire field bumps the protocol major. The exported TypeScript surface
+grows additively across CalVer releases (see [`CHANGELOG.md`](./CHANGELOG.md)
+"Versioning — SemVer on top of CalVer").
 
 Derives from [`../../docs/adr/ADR-0002-control-ipc.md`](../../docs/adr/ADR-0002-control-ipc.md)
 and the v1 inventory [`../../docs/adr/schema.md`](../../docs/adr/schema.md). This
 file is the F1 audit reference.
 
-> **Stub status.** Every Zod schema, type, and constant below is real and frozen.
-> Every *function* (`connect` + the path/exec helpers) throws
-> `NotImplementedError` until the transport lands in Task 31. The interface
-> `CerastreamClient` is the settled method surface.
+> **Client implemented (Task 31).** Every Zod schema, type, and constant is real
+> and frozen. `connect()` + the path/exec/config helpers are now functional over a
+> Bun-native NDJSON/UDS transport; `NotImplementedError` remains exported (frozen
+> surface) but no longer guards any path. `CerastreamClient` is the settled method
+> surface.
 
 ---
 
@@ -39,7 +42,10 @@ file is the F1 audit reference.
 
 | Export | Kind | Notes |
 |--------|------|-------|
-| `NotImplementedError` | class | Thrown by every stub body; `.name === "NotImplementedError"` |
+| `NotImplementedError` | class | Frozen marker (no longer thrown by any path) |
+| `CerastreamRpcError` | class | Thrown on a JSON-RPC error response: `.code` (numeric), `.dataCode` (string), `.requestId` |
+| `CerastreamConnectionError` | class | Thrown when the control connection can't be reached / is lost; `.cause` |
+| `CerastreamTimeoutError` | class | Thrown when a request exceeds `requestTimeoutMs` |
 | `rpcErrorCodeSchema` | Zod enum | Tier 1 string codes (8) |
 | `RpcErrorCode` | type | `z.infer<typeof rpcErrorCodeSchema>` |
 | `RPC_ERROR_NUMERIC` | const record | `RpcErrorCode → number` (JSON-RPC numeric) |
@@ -111,26 +117,39 @@ Plus: `eventParamsSchema` / `EventParams` (discriminated union of all seven),
 `cerastreamEventSchema` / `CerastreamEvent` (full envelope), `EVENT_TOPICS`,
 `EventTopicName`, `eventSchemas` (topic → schema).
 
-## `paths.ts` — path/exec helpers (stub: throw `NotImplementedError`)
+## `paths.ts` — path/exec helpers
 
-| Export | Signature |
-|--------|-----------|
-| `resolveIpcDir` | `(override?: string) => string` |
-| `controlSocketPath` | `(dir?: string) => string` |
-| `previewSocketPath` | `(dir?: string) => string` |
-| `getCerastreamExec` | `(dir?: string) => string` |
+| Export | Signature | Notes |
+|--------|-----------|-------|
+| `resolveIpcDir` | `(override?: string) => string` | override → `CERASTREAM_IPC_DIR` → `/run/cerastream` |
+| `controlSocketPath` | `(dir?: string) => string` | `<ipcDir>/control.sock` |
+| `previewSocketPath` | `(dir?: string) => string` | `<ipcDir>/preview.sock` |
+| `getCerastreamExec` | `(execPath?: string) => string` | file → dir+bin → `which` → `/usr/bin/cerastream` → bare name |
 
 (re-exports `DEFAULT_IPC_DIR`, `CONTROL_SOCKET_NAME`, `PREVIEW_SOCKET_NAME`.)
+
+## `config.ts` — persisted-config helpers
+
+The unified engine config IS the `start` params, so a written config is exactly
+what `client.start()` accepts.
+
+| Export | Signature | Notes |
+|--------|-----------|-------|
+| `DEFAULT_CONFIG_PATH` | const | `/var/lib/cerastream/config.json` |
+| `serializeCerastreamConfig` | `(config) => string` | validate + canonical JSON |
+| `writeCerastreamConfig` | `(config, path?) => string` | validate + write; returns path |
+| `readCerastreamConfig` | `(path?) => CerastreamConfig` | read + validate |
+| `migrateCerastreamConfig` | `(input: unknown) => CerastreamConfig` | fill omitted bitrate/srt/balancer defaults, then validate |
 
 ## `client.ts` — IPC client surface
 
 | Export | Kind | Notes |
 |--------|------|-------|
-| `ConnectOptions` | interface | all fields optional (`connect({})` is valid) |
+| `ConnectOptions` | interface | all fields optional (`connect({})` is valid): `socketPath`, `client`, `requestTimeoutMs`, `autoReconnect`, `reconnectInitialDelayMs`, `reconnectMaxDelayMs` |
 | `EventHandler` | type | `(event: EventParams) => void` |
 | `Subscription` | interface | `{ result, close() }` |
 | `CerastreamClient` | interface | the settled method surface (10 members) |
-| `connect` | function | `(options?: ConnectOptions) => Promise<CerastreamClient>` — stub, rejects with `NotImplementedError` |
+| `connect` | function | `(options?: ConnectOptions) => Promise<CerastreamClient>` — opens the UDS, runs `hello`, returns a live client |
 
 `CerastreamClient` members: `hello` (readonly), `start`, `stop`, `reloadConfig`,
 `setBitrate`, `switchInput`, `listDevices`, `subscribeEvents`, `previewSession`,

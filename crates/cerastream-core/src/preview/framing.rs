@@ -136,10 +136,7 @@ pub enum CodecConfig {
     },
     /// MSE fallback tier: the fragmented-MP4 mime and the `ftyp`+`moov` init
     /// segment that opens the `SourceBuffer`.
-    Mse {
-        mime: String,
-        init_segment: Vec<u8>,
-    },
+    Mse { mime: String, init_segment: Vec<u8> },
 }
 
 impl CodecConfig {

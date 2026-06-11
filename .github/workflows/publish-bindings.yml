@@ -1,0 +1,106 @@
+name: Publish @ceralive/cerastream
+
+# Tag-driven npm publish for the TypeScript IPC bindings. Two trigger shapes:
+#   bindings-vYYYY.M.P        → stable release  → npm dist-tag `latest`
+#   bindings-vYYYY.M.P-rc.N   → release candidate → npm dist-tag `next`
+# A release candidate (`-rc`) is the safe first publish; promote to stable once
+# CeraUI (Task 32) has consumed it. Without an NPM_TOKEN the job runs a registry
+# dry-run instead of a real publish (documented in bindings/typescript/CHANGELOG.md).
+on:
+  push:
+    tags:
+      - "bindings-v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Force a registry dry-run (no publish)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write # required for npm provenance
+
+jobs:
+  publish:
+    name: Build, test, publish
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bindings/typescript
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      # npm (not bun) performs the publish so we get --provenance attestation.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org/
+
+      - name: Install Rust toolchain (for the live-engine test)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build the live-engine example (drives the TS live test)
+        working-directory: .
+        run: cargo build -p cerastream-ipc --example ipc-echo-server
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/bindings-v')
+        run: |
+          TAG="${GITHUB_REF#refs/tags/bindings-v}"
+          PKG="$(bun -e 'console.log(require("./package.json").version)')"
+          echo "tag=$TAG package=$PKG"
+          if [ "$TAG" != "$PKG" ]; then
+            echo "::error::tag bindings-v$TAG does not match package.json version $PKG"
+            exit 1
+          fi
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run lint
+
+      - name: Test (incl. live engine + conformance both directions)
+        run: bun test
+
+      - name: Build dist
+        run: bun run build
+
+      - name: Tarball guard — no Rust/core files ship
+        run: |
+          npm pack --dry-run --json > /tmp/pack.json
+          FILES="$(bun -e 'const j=require("/tmp/pack.json"); for (const f of j[0].files) console.log(f.path)')"
+          echo "$FILES"
+          if echo "$FILES" | grep -E '\.(rs|c|h|toml)$|(^|/)src/|(^|/)crates/|(^|/)fixtures/'; then
+            echo "::error::tarball contains non-dist files"
+            exit 1
+          fi
+
+      - name: Select npm dist-tag
+        id: tag
+        run: |
+          PKG="$(bun -e 'console.log(require("./package.json").version)')"
+          if echo "$PKG" | grep -q -- '-rc'; then
+            echo "dist_tag=next" >> "$GITHUB_OUTPUT"
+          else
+            echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to npm (provenance) or dry-run
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          FORCE_DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ] || [ "${FORCE_DRY_RUN}" = "true" ]; then
+            echo "No NPM_TOKEN (or dry-run forced) — running a registry dry-run."
+            npm publish --access public --dry-run --tag "${{ steps.tag.outputs.dist_tag }}"
+          else
+            npm publish --access public --provenance --tag "${{ steps.tag.outputs.dist_tag }}"
+          fi

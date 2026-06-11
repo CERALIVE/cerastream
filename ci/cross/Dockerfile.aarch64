@@ -1,0 +1,89 @@
+# cerastream — reproducible aarch64 cross-compile sysroot (Task 35).
+#
+# Fills the Task 16 CI stub. The crates depend on the SYSTEM GStreamer (pkg-config
+# `gstreamer-1.0`, gstreamer-rs 0.25) and the SYSTEM libsrt (pkg-config `srt`,
+# hand-rolled bindgen FFI — ADR-0001), so a plain `cargo check --target aarch64`
+# no longer cross-compiles: it needs an arm64 sysroot with both dev stacks plus
+# the GNU cross linker. This image bakes that sysroot once so the cross build is
+# bit-for-bit reproducible on any host (and in CI) with no host assumptions.
+#
+# WHY debian:bookworm-slim: the device image rootfs is Debian bookworm (Debian 12,
+# VERSION_ID=12 — image-building-pipeline). Cross-compiling against bookworm's
+# arm64 GStreamer (1.22) + libsrt (1.5.x) headers/SONAMEs matches exactly what the
+# binary links against on the Jetson/RK3588/N100 device — no ABI drift.
+#
+# Build:  docker build -t cerastream-cross-aarch64 -f ci/cross/Dockerfile.aarch64 ci/cross
+# Use:    docker run --rm -v "$PWD":/src -w /src cerastream-cross-aarch64 ci/cross/build-cross.sh
+FROM debian:bookworm-slim
+
+ARG RUST_VERSION=1.92.0
+ARG TARGET=aarch64-unknown-linux-gnu
+ARG ARCH_TRIPLE=aarch64-linux-gnu
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PATH=/usr/local/cargo/bin:/usr/local/rustup/bin:$PATH \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo
+
+# Native host toolchain: rustup bootstrap (curl/ca-certificates), the build
+# plumbing (pkg-config), `file` for the post-build ELF assertion, and clang +
+# libclang for bindgen (it parses the system srt.h with the host clang, targeted
+# at arm64 via BINDGEN_EXTRA_CLANG_ARGS in build-cross.sh).
+#
+# Cross toolchain: gcc-aarch64-linux-gnu is the Debian multiarch GNU cross
+# compiler/linker — it is multiarch-aware and finds :arm64 libraries under
+# /usr/lib/aarch64-linux-gnu, so the foreign-arch dev packages below link cleanly.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      file \
+      pkg-config \
+      build-essential \
+      clang \
+      libclang-dev \
+      gcc-aarch64-linux-gnu \
+      g++-aarch64-linux-gnu \
+ && rm -rf /var/lib/apt/lists/*
+
+# The arm64 sysroot: enable the foreign architecture, then pull the GStreamer +
+# libsrt DEV stacks for arm64. These install into the multiarch tree
+# (/usr/lib/aarch64-linux-gnu, /usr/lib/aarch64-linux-gnu/pkgconfig) which the
+# cross linker and a cross-aware pkg-config consume.
+#   libgstreamer1.0-dev:arm64               -> gstreamer-1.0.pc        (gstreamer-rs)
+#   libgstreamer-plugins-base1.0-dev:arm64  -> gstreamer-app-1.0.pc    (gstreamer-app)
+#   libsrt-openssl-dev:arm64                -> srt.pc + /usr/include/srt/srt.h (FFI)
+RUN dpkg --add-architecture arm64 \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      libgstreamer1.0-dev:arm64 \
+      libgstreamer-plugins-base1.0-dev:arm64 \
+      libsrt-openssl-dev:arm64 \
+ && rm -rf /var/lib/apt/lists/*
+
+# Pinned Rust toolchain + the aarch64 target (rustup std for the GNU triple).
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --no-modify-path --profile minimal \
+        --default-toolchain "${RUST_VERSION}" --target "${TARGET}" \
+ && rustc --version && cargo --version \
+ && rustup target list --installed | grep -qx "${TARGET}"
+
+# Fail the image build LOUDLY if the arm64 sysroot is incomplete: every .pc the
+# cross build resolves must be present for arm64 before we ever run cargo.
+RUN set -eux; \
+    export PKG_CONFIG_ALLOW_CROSS=1; \
+    export PKG_CONFIG_LIBDIR="/usr/lib/${ARCH_TRIPLE}/pkgconfig:/usr/share/pkgconfig"; \
+    pkg-config --modversion srt; \
+    pkg-config --modversion gstreamer-1.0; \
+    pkg-config --modversion gstreamer-app-1.0; \
+    test -f "/usr/include/srt/srt.h"; \
+    aarch64-linux-gnu-gcc --version
+
+# qemu-user-static lets the cross artifact be BOOT-SMOKED under emulation
+# (`qemu-aarch64-static <bin> --version`) — it proves the aarch64 ELF starts and
+# resolves its arm64 shared libs (present in this sysroot), NOT that hardware
+# encode works. This is emulation-only; real per-platform encoder validation is
+# gated on physical boards (docs/notes/hardware-validation.md).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends qemu-user-static \
+ && rm -rf /var/lib/apt/lists/*

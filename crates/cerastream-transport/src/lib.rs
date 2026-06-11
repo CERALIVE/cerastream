@@ -2,9 +2,10 @@
 //!
 //! One [`Transport`] trait (`start`/`send`/`stats`/`stop`), one concrete
 //! `appsink → libsrt FFI` egress ([`SrtTransport`], reached as the named
-//! [`SrtRole::Direct`]/[`SrtRole::SrtlaFeed`] configurations), an [`Rtmp`] stub
-//! (Task 26), and an uninhabited [`Rist`] seam (`rist-support`). The encoder and
-//! the 20 ms bitrate loop only ever see `dyn Transport`.
+//! [`SrtRole::Direct`]/[`SrtRole::SrtlaFeed`] configurations), an [`Rtmp`]
+//! TS→FLV egress via `rtmp2sink` (Task 26), and an uninhabited [`Rist`] seam
+//! (`rist-support`). The encoder and the 20 ms bitrate loop only ever see
+//! `dyn Transport`.
 //!
 //! Reconnect/backoff sits ABOVE the trait ([`reconnect`]): a faithful port of
 //! ceracoder's `srt_reconnect.c` with an injectable [`Clock`](reconnect::Clock).
@@ -28,7 +29,7 @@ pub use reconnect::{
     RECONNECT_DEFAULT_MAX_ATTEMPTS, RECONNECT_DEFAULT_MAX_MS, RECONNECT_UNLIMITED,
 };
 pub use rist::{make_rtmp, make_transport, Rist};
-pub use rtmp::Rtmp;
+pub use rtmp::{Rtmp, RtmpConfig};
 pub use srt_transport::{SrtRole, SrtTransport};
 pub use transport::{
     RelayProtocol, Transport, TransportConfig, TransportError, TransportStats, DEFAULT_LATENCY_MS,

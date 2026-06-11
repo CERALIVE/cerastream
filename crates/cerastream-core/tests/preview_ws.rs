@@ -118,7 +118,9 @@ struct WebCodecsObservations {
 
 async fn run_webcodecs_client(addr: std::net::SocketAddr) -> WebCodecsObservations {
     let url = format!("ws://{addr}/");
-    let (ws, _) = tokio_tungstenite::connect_async(url).await.expect("connect");
+    let (ws, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("connect");
     let (mut write, mut read) = ws.split();
     write
         .send(Message::text(
@@ -210,7 +212,9 @@ async fn run_webcodecs_client(addr: std::net::SocketAddr) -> WebCodecsObservatio
 
 async fn run_mse_client(addr: std::net::SocketAddr) -> (String, usize) {
     let url = format!("ws://{addr}/");
-    let (ws, _) = tokio_tungstenite::connect_async(url).await.expect("connect");
+    let (ws, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("connect");
     let (mut write, mut read) = ws.split();
     write
         .send(Message::text(
@@ -271,8 +275,14 @@ async fn preview_ws_session_contract() {
     let net = leg.net.load(Ordering::SeqCst);
     let activations = leg.activations.load(Ordering::SeqCst);
 
-    assert!(obs.first_au_after_config_is_keyframe, "stream is keyframe-first");
-    assert_eq!(obs.codec, "avc1.640028", "codec-config carries SPS-derived codec");
+    assert!(
+        obs.first_au_after_config_is_keyframe,
+        "stream is keyframe-first"
+    );
+    assert_eq!(
+        obs.codec, "avc1.640028",
+        "codec-config carries SPS-derived codec"
+    );
     assert_eq!((obs.coded_width, obs.coded_height), (640, 360));
     assert!(obs.timestamps_monotonic, "AU timestamps are monotonic");
     assert!(obs.au_count >= 24, "received a sustained AU stream");

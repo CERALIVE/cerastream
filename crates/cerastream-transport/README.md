@@ -28,12 +28,38 @@ on one instance — the proven ceracoder / PoC-B model where `srt_send` and
 |--------------------|-------------|--------|
 | `SrtTransport` (`SrtRole::Direct`) | `relay_protocol = srt` | SRT direct single-link |
 | `SrtTransport` (`SrtRole::SrtlaFeed`) | `relay_protocol = srtla` (default) | SRT over loopback into `srtla_send` |
-| `Rtmp` | separate output knob (Task 26) | stub — `NotImplemented("rtmp")` |
+| `Rtmp` | separate output knob — `make_rtmp(RtmpConfig)` (Task 26) | TS→FLV remux via `rtmp2sink`, H.264 + AAC |
 | `Rist` | `relay_protocol = rist` | **uninhabited seam** — `NotImplemented("rist")` |
 
 `make_transport(protocol)` maps CeraUI's `relay_protocol` onto a transport,
 byte-for-byte the `relay.schema.ts` policy: `srtla` active, `srt` direct, `rist`
-rejected at runtime until implemented.
+rejected at runtime until implemented. RTMP is **not** a `relay_protocol`; it is a
+separate output knob reached through `make_rtmp(RtmpConfig)` (single active
+transport — v1 has no parallel/multi-output fan-out).
+
+## RTMP(S) egress (ADR-0001 §c, Task 26)
+
+`Rtmp` remuxes the encoded MPEG-TS stream to FLV and publishes it through the
+gst-plugins-bad `rtmp2sink`. `send()` pushes TS buffers into an `appsrc`; an internal
+GStreamer graph does the rest:
+
+```text
+appsrc(video/mpegts) → tsdemux ┬─ queue → h264parse → flvmux ┬→ rtmp2sink
+                               └─ queue → aacparse  ─────────┘
+```
+
+`rtmp2sink` owns the RTMP/RTMPS handshake and FLV-tag framing, so the appsink callback
+stays transport-blind (framing is the impl's responsibility, per ADR-0001). An
+`rtmps://` URL selects TLS. `Rtmp::mock()` swaps `rtmp2sink` for a `fakesink`, exercising
+the identical demux/remux graph with no network (used by the conformance + remux tests).
+
+RTMP rides TCP and exposes none of SRT's `CBytePerfMon` fields, so `stats()` reports a
+lock-free egress-rate estimate only (`send_buf_pkts`/`pkt_send_loss` are `None`).
+
+**Codec limitation (honest):** RTMP carries an FLV stream, whose standardised codecs are
+**H.264 + AAC**. There is no portable way to carry **H.265/HEVC** over plain RTMP (the
+"enhanced RTMP" HEVC extensions are not universally accepted by ingest servers), so RTMP
+egress is H.264 + AAC only — no H.265-over-RTMP hack. H.265 egress stays on SRT/SRTLA.
 
 ## libsrt FFI (ADR-0001 §a, PoC B)
 
@@ -75,7 +101,27 @@ cargo clippy -p cerastream-transport -- -D warnings
 | [`tests/reconnect.rs`](tests/reconnect.rs) | The 8 cmocka cases from `ceracoder/tests/test_reconnect.c` transcribed 1:1 (name-map in the file header) + 3 injectable-clock driver cases. |
 | [`tests/rist_seam.rs`](tests/rist_seam.rs) | RIST is typed-`Unsupported` at runtime **and** uninhabited at compile time (`tests/ui/rist_construct.rs`, trybuild). |
 | [`tests/trait_object.rs`](tests/trait_object.rs) | `SrtTransport` ↔ mock are interchangeable behind `dyn Transport`; `Arc<dyn Transport>` is shared by the send + stats threads. |
+| [`tests/rtmp_conformance.rs`](tests/rtmp_conformance.rs) | The SAME trait-conformance suite the SRT transports satisfy, run against `Rtmp` — proves RTMP is pluggable behind `dyn Transport`. `Rtmp::mock()` drives the full start→send→stats→stop lifecycle. |
+| [`tests/rtmp_remux.rs`](tests/rtmp_remux.rs) | Headless: a REAL H.264 MPEG-TS (synthesized in-process) remuxes through `Rtmp::mock()`'s `tsdemux→flvmux→fakesink` graph with every buffer accepted (network-free). |
 | `src/srt_transport.rs` (unit) | In-process real-FFI loopback: send + 20 ms stats concurrently. |
+
+[`tests/check-gst-plugins.sh`](tests/check-gst-plugins.sh) is the GStreamer element
+availability gate: it prints a per-element table and fails **closed** if any required
+element (the RTMP-egress remux chain + `fallbackswitch`) is missing, naming every gap.
+Report-only rows (SRT-ingest `srtsrc`, platform video encoders, AAC encoders) are the
+availability matrix feeding the device image's per-platform `.deb` `Depends`.
+
+```bash
+tests/check-gst-plugins.sh                       # exit 0 when required elements present
+GST_PLUGIN_SYSTEM_PATH= tests/check-gst-plugins.sh  # fail-closed: non-zero, lists all missing
+```
+
+The RTMP end-to-end (30 s TS → local RTMP server → playable FLV) is driven by the
+`rtmp-publish` example against an `ffmpeg -listen` RTMP server:
+
+```bash
+cargo run -p cerastream-transport --example rtmp-publish -- <ts-file> <rtmp-url>
+```
 
 Two heavier checks are `#[ignore]`d (load-sensitive / external tools) and run for
 evidence:
@@ -98,3 +144,7 @@ cargo test -p cerastream-transport --test loopback -- --ignored --nocapture
   RIST is a new `Transport` impl plus flipping the one `make_transport` arm.
 - **No second/vendored libsrt** — bind the system `pkg-config srt >= 1.5` so cerastream
   and ceracoder share one ABI-compatible `libsrt.so.1.5` during cutover.
+- **No H.265-over-RTMP** — RTMP carries FLV (H.264 + AAC); don't attempt the
+  non-portable "enhanced RTMP" HEVC extensions. H.265 egress stays on SRT/SRTLA.
+- **RTMP egress uses `rtmp2sink` (gst-plugins-bad), never a Rust RTMP stack** — the
+  remux/handshake/framing all live in GStreamer; `Rtmp` only feeds the `appsrc`.
