@@ -1,41 +1,30 @@
-# @ceralive/cerastream (TypeScript bindings)
+# @ceralive/cerastream
 
-Type-safe control-IPC **schema + client surface** for the cerastream Rust
-streaming engine. This package is the **public contract** (ADR-0002 Decision 13):
-a CI-published npm package — **not** a sibling `link:` dep — consumable by Bun with
-zero native dependencies.
+Type-safe control-IPC **schema + client** for the cerastream streaming engine.
+A zero-native-dependency package — the published contract for driving the
+engine's JSON-RPC 2.0 / NDJSON control plane over a Unix domain socket.
 
 - JSON-RPC 2.0 envelope + `hello` handshake schemas
-- The eight v1 control methods (params + result Zod schemas + inferred types)
+- The eight v1 control methods (Zod params + result schemas + inferred types)
 - The seven server-push event payloads (discriminated union)
-- Two-tier error codes (Tier 1 RPC + Tier 2 runtime, 1:1 with CeraUI)
+- Two-tier error codes (RPC + runtime)
 - A unified engine config schema (= `start` params)
-- A `CerastreamClient` interface + `connect()` factory (Bun-native UDS transport)
+- A `CerastreamClient` interface + `connect()` factory (UDS transport)
 
-> **Schema + client.** The Zod schemas, types, and constants are the **frozen**
-> wire contract; `connect()` drives that contract over a Bun-native NDJSON/UDS
-> transport (no native deps). The schema shape is unchanged from the v0.1.0-stub
-> freeze — this release adds the runtime client behind it (plan Task 31).
+The Zod schemas, types, and constants are the frozen wire contract; `connect()`
+drives that contract over an NDJSON/UDS transport with no native dependencies.
 
-See [`API.md`](./API.md) for the full exported surface, ADR-0002
-([`../../docs/adr/ADR-0002-control-ipc.md`](../../docs/adr/ADR-0002-control-ipc.md))
-for the protocol decision, and `schema.md`
-([`../../docs/adr/schema.md`](../../docs/adr/schema.md)) for the v1 message
-inventory.
-
-## Install / develop
+## Install
 
 ```bash
-bun install
-bun run typecheck   # tsc --noEmit
-bun test            # schema round-trip + stub-honesty + count + skew guards
-bun run build       # emit dist/
+npm i @ceralive/cerastream
+# or
+bun add @ceralive/cerastream
 ```
 
-## Usage (schema today, client after Task 31)
+## Usage
 
-The schemas are usable now — validate any control message on either side of the
-wire:
+The schemas validate any control message on either side of the wire:
 
 ```ts
 import { startParamsSchema, eventParamsSchema } from "@ceralive/cerastream";
@@ -71,18 +60,21 @@ await client.switchInput({ input_id: "video0" });
 await client.stop();
 
 sub.close();
-await client.close(); // closes the connection; never respawns the engine (ADR-0005)
+await client.close(); // closes the connection; never spawns the engine
 ```
 
-`connect()` honors `socketPath` (default: the resolved `/run/cerastream/control.sock`),
-`requestTimeoutMs`, and `autoReconnect` (capped backoff + re-handshake + re-subscribe).
-The engine is a systemd-owned service — the client connects, it never spawns it.
+`connect()` honours `socketPath`, `requestTimeoutMs`, and `autoReconnect`
+(capped backoff + re-handshake + re-subscribe). The engine runs as a
+systemd-owned service — the client connects to it and never spawns it.
 
-## Versioning — SemVer on top of CalVer
+## Versioning
 
-Two version axes, kept separate: the **wire-schema version** (`PROTOCOL_VERSION` +
-`SCHEMA_VERSION`) is pinned cross-language with the Rust engine and is additive-only
-within `cerastream-ipc/1`; the **npm package version** (`package.json`) is CalVer
-(`YYYY.MINOR.PATCH`) for the library release line, with SemVer intent applied to the
-exported TypeScript surface. Release candidates use `-rc.N` (npm `next` dist-tag).
-Full policy + the tag-driven publish pipeline: [`CHANGELOG.md`](./CHANGELOG.md).
+Two independent version axes. The **wire-schema version** (`PROTOCOL_VERSION` +
+`SCHEMA_VERSION`) is pinned cross-language with the engine and is additive-only
+within `cerastream-ipc/1`. The **npm package version** is CalVer
+(`YYYY.MINOR.PATCH`) with SemVer intent applied to the exported TypeScript
+surface; release candidates use `-rc.N` (npm `next` dist-tag).
+
+## License
+
+GPL-3.0
