@@ -1,0 +1,30 @@
+//! On-demand H.264 preview leg (Task 27, ADR-0002 §5).
+//!
+//! A preview tee leg taps the raw program video, downscales it to 640×360, and
+//! re-encodes it into Annex-B H.264 access units delivered over a WebSocket to a
+//! browser `VideoDecoder` (WebCodecs), with a fragmented-MP4 fallback for MSE. A
+//! `level` element on the audio leg emits per-channel RMS/peak telemetry. The leg
+//! is a separate encode — never a transcode of the program — and idles at zero
+//! cost until a session connects.
+//!
+//! Layout:
+//!   * [`framing`] — Annex-B/avcC codec config + the AU binary wire format (pure).
+//!   * [`levels`] — RMS/peak dBFS + a ≤10 Hz throttle (pure; gst adapter gated).
+//!   * [`session`] — on-demand session registry + shared-leg state (pure).
+//!   * [`server`] — the WebSocket media server (tokio).
+//!   * [`leg`] — the `GraphSpec` splice (pure) + live activation control (gst).
+
+pub mod framing;
+pub mod leg;
+pub mod levels;
+pub mod server;
+pub mod session;
+
+pub use framing::{AccessUnit, CodecConfig};
+pub use leg::{splice_preview, PreviewEncode, PreviewLegSpec, PREVIEW_HEIGHT, PREVIEW_WIDTH};
+pub use levels::{AudioLevel, LevelThrottle};
+pub use server::{LegControl, NoopLeg, PreviewEvent, PreviewServer};
+pub use session::{LegState, PreviewTier, SessionId, SessionRegistry};
+
+#[cfg(feature = "gst")]
+pub use leg::PreviewLeg;

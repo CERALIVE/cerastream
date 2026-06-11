@@ -9,6 +9,8 @@
 
 pub mod config;
 pub mod graph;
+#[cfg(feature = "preview")]
+pub mod preview;
 pub mod sources;
 pub mod liveness;
 
