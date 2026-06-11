@@ -108,6 +108,26 @@ provider churn, and emits add/remove (and `SourceLost`) events through an
 `EventSink` the IPC layer drains. No auto-switching lives here (Task 25); selection
 is tracked only so a yanked active device raises `SourceLost`.
 
+## Local preview (WebCodecs + WebRTC)
+
+`cerastream-core::preview` serves an on-demand local preview off a single shared
+H.264 encode leg (Task 27): a downscaled tee tap re-encodes the program video into
+keyframe-first access units and idles at zero cost until a session connects. Two
+delivery tiers (ADR-0002 §5):
+
+- **device/LAN — WebCodecs over WebSocket**: encoded access units + audio levels,
+  bridged to the browser by CeraUI.
+- **remote — WebRTC attach-on-demand** (`preview/webrtc.rs`, feature `webrtc`): a
+  `webrtcbin` consumer taps the **same** access-unit stream
+  (`appsrc → rtph264pay → webrtcbin`, no second encode) when a remote
+  `preview-session` is requested, and releases every `webrtcbin` resource on session
+  end. cerastream is the offerer; offer/answer + trickle ICE ride the existing
+  `preview-session` control messages. A concurrent-session cap (default 2) rejects
+  the third with a typed limit, and an unreachable peer fails with a typed
+  `PreviewSessionFailed` within 30 s. STUN is from the unified config (default public
+  STUN; **TURN is out of v1**). See
+  [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md).
+
 ## Golden fixtures
 
 `tests/fixtures/pipelines/` holds 126 **read-only** GStreamer pipeline files copied
@@ -138,3 +158,6 @@ part of graph identity (see `crates/cerastream-core/src/graph/signature.rs`).
 | [`docs/notes/cloud-obs-compat.md`](docs/notes/cloud-obs-compat.md) | cloud-OBS ingest compatibility review |
 | [`docs/notes/camlink.md`](docs/notes/camlink.md) | Cam Link 4K colorspace fix: in-graph YUY2 caps by USB id |
 | [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) | UVC/DJI H.264 source: consume `libuvch264src` as a dependency |
+| [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) | Per-platform encoder validation matrix + aarch64 cross-compile + hardware-gated runbooks |
+| [`docs/notes/gst-plugins-packaging.md`](docs/notes/gst-plugins-packaging.md) | `fallbackswitch`/gst-plugins-rs packaging decision (ship the `.so` in the cerastream `.deb`) |
+| [`ci/cross/README.md`](ci/cross/README.md) | aarch64 cross-compile sysroot (Docker-reproducible: gcc-aarch64 + GStreamer + libsrt) |

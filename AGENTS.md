@@ -62,6 +62,17 @@ cargo fmt --check
 cd bindings/typescript && bun install && bun test
 ```
 
+The WebRTC remote-preview consumer (Task 30) is behind the non-default `webrtc`
+feature, which adds the live `webrtcbin` media path (gst-plugins-bad). The signaling
+state machine, session cap, STUN config, and ICE-failure path are pure and run under
+the default features; build/lint the live consumer with the feature on:
+
+```bash
+cargo build -p cerastream-core --features webrtc
+cargo clippy -p cerastream-core --features webrtc --all-targets -- -D warnings
+cargo test  -p cerastream-core --features webrtc --test webrtc_live   # SKIPs if webrtcbin absent
+```
+
 ## WHERE TO LOOK
 
 | Task | Location |
@@ -76,6 +87,9 @@ cd bindings/typescript && bun install && bun test
 | Transport boundary (FFI, `Transport` trait) | [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) |
 | RTMP(S) egress (TS→FLV via `rtmp2sink`) | `crates/cerastream-transport/src/rtmp.rs` (`Rtmp`, `RtmpConfig`, `make_rtmp`); H.264+AAC only, no H.265-over-RTMP |
 | GStreamer element availability gate (feeds Task 37 `.deb` Depends) | `crates/cerastream-transport/tests/check-gst-plugins.sh` (fail-closed on the required RTMP-egress chain) |
+| aarch64 cross-compile (reproducible sysroot: gcc-aarch64 + GStreamer + libsrt) | `ci/cross/` (`Dockerfile.aarch64` · `build-cross.sh` · [`README.md`](ci/cross/README.md)); CI job `cross-aarch64` in `.github/workflows/ci.yml` |
+| Per-platform hardware encoder validation (HAL property mapping + real encode) | [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) + `tests/hw-smoke.sh` (per-board: PASS / gated exit 77 / FAIL) |
+| `fallbackswitch` / gst-plugins-rs packaging decision (the `.deb` consequence) | [`docs/notes/gst-plugins-packaging.md`](docs/notes/gst-plugins-packaging.md) |
 | Control-IPC wire format | [`docs/adr/ADR-0002-control-ipc.md`](docs/adr/ADR-0002-control-ipc.md) |
 | Control-IPC server (JSON-RPC/UDS, dispatch, event fan-out) | `crates/cerastream-ipc/src/` (`server` → `dispatch` → `EngineControl`; `bus` fans out events) |
 | Engine seam the IPC server drives | `crates/cerastream-ipc/src/engine.rs` (`EngineControl` trait — the **bin** implements it in `crates/cerastream/src/engine.rs`, Task 29) |
@@ -88,6 +102,8 @@ cd bindings/typescript && bun install && bun test
 | Golden fixtures (read-only) | `tests/fixtures/pipelines/` |
 | Process supervision (sd_notify READY/WATCHDOG/STOPPING, run loop) | `crates/cerastream/src/{notify,watchdog,supervise}.rs` + `packaging/systemd/cerastream.service` |
 | Frame liveness / zombie-encode detector | `crates/cerastream-core/src/liveness.rs` (port of `ceracoder/src/gst/frame_liveness.c`) |
+| On-demand local preview (WebCodecs WS leg + audio levels) | `crates/cerastream-core/src/preview/` (`leg`/`server`/`framing`/`levels`, Task 27, ADR-0002 §5) |
+| WebRTC remote preview (attach-on-demand: signaling FSM, session cap, STUN, ICE failure, `webrtcbin` consumer) | `crates/cerastream-core/src/preview/webrtc.rs` (Task 30, ADR-0002 §5 remote tier); engine wiring in `crates/cerastream/src/engine.rs` (`preview_session` / `sweep_preview_timeouts`); decision note [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md) |
 | Capture-source decisions (Cam Link 4K, UVC/DJI H.264) | [`docs/notes/camlink.md`](docs/notes/camlink.md), [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) |
 
 ## ANTI-PATTERNS
@@ -106,6 +122,12 @@ cd bindings/typescript && bun install && bun test
 - **No dynamic plugin loading in HAL** — trait objects + `match` only (learnings.md).
 - **`SrtlaFeed` stays a named variant**; **`Rist` stays uninhabited** until the
   `rist-support` openspec change (ADR-0001 Oracle cautions).
+- **No second preview encode for WebRTC** — the remote tier taps Task 27's shared
+  H.264 access-unit stream (`appsrc → rtph264pay → webrtcbin`); it must never add a
+  second encoder. **No TURN in v1** — the remote tier is STUN-only (default public
+  STUN); a TURN field is deliberately absent (`docs/notes/webrtc-remote-preview.md`).
+  The `webrtcbin` element is a runtime gst-plugins-bad dependency: the live path is
+  behind the `webrtc` feature and skips when the element is absent.
 - **Don't edit `tests/fixtures/pipelines/`** — they are read-only copies of ceracoder.
   Any refresh re-copies from a named SHA + regenerates `fixtures.sha256`.
 - **Don't symlink fixtures** to `ceracoder/` — copies only (Rule D: the repo builds
@@ -126,6 +148,13 @@ cd bindings/typescript && bun install && bun test
   `crates/cerastream-ipc/tests/conformance.rs` (deterministic). Change a message
   shape in `messages.rs`/`events.rs` + `schema.md` + the Zod schema together, then
   re-run `cargo test -p cerastream-ipc` to regenerate.
+- **Don't revert the aarch64 cross job to a bare `cargo check --target`** — the
+  GStreamer/libsrt FFI means it now needs the `ci/cross/` arm64 sysroot (pkg-config
+  cross + bindgen target). A plain `--target` build fails at pkg-config cross-probe.
+- **Don't pass QEMU off as hardware validation** — the emulated boot smoke proves
+  the aarch64 ELF *starts*, nothing more. Hardware encoders (`nvv4l2*`/`mpp*`/`qsv*`)
+  are validated ONLY on the real board (`tests/hw-smoke.sh`,
+  `docs/notes/hardware-validation.md`); never promote a gated HAL claim to validated.
 
 ## DOCS DISCIPLINE (Rule A)
 
