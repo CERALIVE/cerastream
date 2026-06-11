@@ -48,7 +48,7 @@ cerastream/
 ├── bindings/typescript/            # @ceralive/cerastream (Bun + Zod, npm-published)
 ├── docs/                            # ARCHITECTURE, CRATES, adr/, boot-parity, notes/
 └── tests/
-    ├── boot-parity.sh              # cutover gate (fail-closed skeleton; Task 36 fills it)
+    ├── boot-parity.sh              # cutover gate: 6 systemd-driven checks (Task 36; generic PASS recorded)
     └── fixtures/pipelines/         # 126 READ-ONLY pipeline copies (ceracoder@67c80fe)
 ```
 

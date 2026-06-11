@@ -7,9 +7,11 @@ is the six machine-checkable assertions below, every one passing on the generic
 profile and on every hardware profile whose board is present.
 
 The executable gate lives at [`../tests/boot-parity.sh`](../tests/boot-parity.sh).
-Today that script is a **fail-closed skeleton** — each check prints its name and a
-`TODO` marker, then exits non-zero, so the gate can never report green by accident.
-**Task 36** replaces each check body with the real probe defined in this document.
+**Task 36** implemented each check as the real probe defined in this document: the
+gate installs and drives a live systemd-managed `cerastream.service` (Type=notify,
+`WatchdogSec`) and stays **fail-closed** — any check that errors keeps the gate RED,
+so it can never report green by accident. The recorded generic-profile pass and the
+per-board status live in [`notes/boot-parity-results.md`](notes/boot-parity-results.md).
 The checks derive from the behaviour `cerastream` must match:
 
 - `ceracoder.service` — `Type=notify` `sd_notify(READY=1)` and the `WatchdogSec`

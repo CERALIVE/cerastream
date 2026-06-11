@@ -10,6 +10,11 @@
 //! `run` *without* `--config` stays in [`crate::supervise`] (the simulated
 //! supervision contract the systemd smokes and `notify_integration` drive); this is
 //! the real-engine path the e2e lifecycle test exercises.
+//!
+//! `SIGUSR1` (or `CERASTREAM_DEBUG_STALL[_AFTER_MS]`) engages
+//! [`crate::watchdog::StallHook`] to withhold the `WATCHDOG=1` ping while
+//! otherwise healthy — the boot-parity CHECK 3 frame-stall hook that drives a
+//! `Result=watchdog` systemd restart.
 
 use std::env;
 use std::path::Path;
@@ -91,7 +96,11 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     eprintln!("control plane listening at {}", path.display());
 
     let term = Arc::new(AtomicBool::new(false));
-    install_signals(&term);
+    let stall = watchdog::StallHook::new(env::var("CERASTREAM_DEBUG_STALL").as_deref() == Ok("1"));
+    install_signals(&term, &stall);
+    let stall_after_ms: Option<u64> = env::var("CERASTREAM_DEBUG_STALL_AFTER_MS")
+        .ok()
+        .and_then(|v| v.parse().ok());
 
     let _ = notifier.notify(State::Ready);
     eprintln!("READY=1 (control plane up)");
@@ -106,11 +115,21 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         notify::watchdog_usec(),
     ));
 
+    let loop_origin = Instant::now();
     let mut last_ping: Option<Instant> = None;
     while !term.load(Ordering::Relaxed) {
+        if let Some(after) = stall_after_ms {
+            if loop_origin.elapsed().as_millis() as u64 >= after && !stall.is_engaged() {
+                stall.engage();
+                eprintln!("debug: stall injected after {after} ms (frame-liveness gate forced)");
+            }
+        }
+
         let due = last_ping.is_none_or(|t| t.elapsed() >= ping_interval);
         if due {
-            if engine.watchdog_healthy() {
+            if stall.is_engaged() {
+                eprintln!("WATCHDOG withheld: stall-injected (boot-parity CHECK 3 test hook)");
+            } else if engine.watchdog_healthy() {
                 let _ = notifier.notify(State::Watchdog);
             } else {
                 eprintln!("WATCHDOG withheld: frames-not-advancing (streaming stalled)");
@@ -131,8 +150,9 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn install_signals(term: &Arc<AtomicBool>) {
-    use signal_hook::consts::{SIGINT, SIGTERM};
+fn install_signals(term: &Arc<AtomicBool>, stall: &watchdog::StallHook) {
+    use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1};
     let _ = signal_hook::flag::register(SIGTERM, Arc::clone(term));
     let _ = signal_hook::flag::register(SIGINT, Arc::clone(term));
+    let _ = signal_hook::flag::register(SIGUSR1, stall.flag());
 }
