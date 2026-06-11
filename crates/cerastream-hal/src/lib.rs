@@ -1,10 +1,26 @@
 //! cerastream-hal — hardware abstraction layer.
 //!
-//! Selects the encoder element at startup (`nvv4l2h265enc`, `v4l2h264enc`,
-//! `x264enc`, …) via a `match`-only dispatch table and wraps `GstDeviceMonitor`
-//! for capture-device discovery. No dynamic plugin loading (learnings.md).
+//! Exposes [`PlatformProfile`], the per-platform encode profile, and selects
+//! the right one for a device via a `match` over [`HardwareKind`] parsed from
+//! the device setup-identity string. Four platforms are supported: [`Jetson`],
+//! [`Rk3588`], [`N100`], and [`Generic`].
 //!
-//! Scaffold only — no selection logic yet (Task 25).
+//! Encoder elements, bitrate-property semantics (`venc_bps` vs `venc_kbps`),
+//! convert chains, source caps, and capability flags are sourced from the
+//! ceracoder `PipelineBuilder` builders and verified against the 126 golden
+//! pipeline fixtures under `tests/fixtures/pipelines/`.
+//!
+//! GUARDRAIL: trait objects + `match` only. No registry, no dynamic plugin
+//! loading, no capability-negotiation protocol (`docs/ARCHITECTURE.md` §8).
+
+mod profiles;
+mod types;
+
+pub use profiles::{profile, profile_for, Generic, Jetson, N100, Rk3588};
+pub use types::{
+    BitrateProperty, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
+    Resolution, UnknownPlatform,
+};
 
 /// Build string combining the HAL version with its core dependency.
 #[must_use]
