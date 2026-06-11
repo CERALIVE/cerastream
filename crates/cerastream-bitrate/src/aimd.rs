@@ -65,7 +65,6 @@ impl Balancer for Aimd {
     // the int truncations mirror the C exactly.
     #[allow(clippy::float_cmp)]
     fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
-        unimplemented!("aimd port lands in the GREEN commit");
         let rtt = input.rtt;
 
         // C keeps the first-sample init and the downward-adaptation case as separate

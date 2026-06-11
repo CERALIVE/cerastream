@@ -21,7 +21,6 @@ impl Fixed {
 
 impl Balancer for Fixed {
     fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
-        unimplemented!("fixed port lands in the GREEN commit");
         BalancerOutput {
             new_bitrate: self.fixed_bitrate,
             throughput: 0.0,

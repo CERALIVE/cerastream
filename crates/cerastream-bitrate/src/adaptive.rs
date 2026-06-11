@@ -93,7 +93,6 @@ impl Balancer for Adaptive {
     // truncations below are intentional: they reproduce the C controller exactly.
     #[allow(clippy::float_cmp)]
     fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
-        unimplemented!("adaptive port lands in the GREEN commit");
         let bs = input.buffer_size;
         let rtt = input.rtt;
         let rtt_int = rtt as i32;
