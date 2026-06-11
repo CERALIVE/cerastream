@@ -1,6 +1,7 @@
 # cerastream Architecture
 
-cerastream is the Rust streaming engine that replaces the C `ceracoder` binary. It
+cerastream is the sole streaming engine (Rust). It replaced the legacy C
+`ceracoder` binary, fully retired on 2026-06-11. It
 captures video, encodes it, and ships an MPEG-TS stream off the device over a bonded
 SRT path. It runs as a long-lived `systemd` service (`cerastream.service`) and is
 controlled by CeraUI's backend over a structured IPC channel.
@@ -268,7 +269,16 @@ re-runs `hello`, and re-issues `subscribe-events`. It must never respawn the eng
 
 ## 7. Transition Plan: ceracoder → cerastream
 
-ceracoder and cerastream are separate processes with independent `srt_startup`
+> **Status (2026-06-11): COMPLETED.** The generic boot-parity profile passed
+> (`notes/boot-parity-results.md`) and the project decided on full retirement
+> of ceracoder rather than dual-shipping: ceracoder is out of image `REPOS`
+> (now `("srtla" "srt" "cerastream" "CeraUI")`), `versions.yaml`, and CeraUI;
+> the repo is retained on GitHub for history. The hardware-gated boot-parity
+> profiles (Jetson/RK3588) remain required-but-unrun and now track as
+> cerastream hardware validation (`notes/hardware-validation.md`). The plan
+> below is preserved as the historical record of the cutover.
+
+ceracoder and cerastream were separate processes with independent `srt_startup`
 refcounts. They can run side-by-side against one device libsrt `.deb` during the
 cutover window (ADR-0001 §Dual-encoder ABI coexistence).
 

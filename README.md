@@ -1,6 +1,6 @@
 # cerastream
 
-The Rust streaming engine that replaces the C `ceracoder`. It captures video,
+The sole streaming engine (Rust). It replaced the legacy C `ceracoder`, which was fully retired on 2026-06-11 (repo retained on GitHub for history). It captures video,
 encodes it, and ships an MPEG-TS stream off the device over a bonded SRT path. It
 runs as a long-lived `systemd` service (`cerastream.service`) and is driven by
 CeraUI's backend over a structured JSON-RPC control plane.

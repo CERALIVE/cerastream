@@ -4,7 +4,7 @@ Parent: [`../AGENTS.md`](../AGENTS.md)
 
 ## ROLE IN THE GROUP
 
-The Rust streaming engine replacing the C `ceracoder`. Captures → encodes → ships
+The sole streaming engine (Rust); it replaced the C `ceracoder`, fully retired 2026-06-11. Captures → encodes → ships
 MPEG-TS over a bonded SRT path. Runs as `cerastream.service`; driven by CeraUI over a
 JSON-RPC/UDS control plane. **Private repo** (`CERALIVE/cerastream`), canonical branch
 `main`.

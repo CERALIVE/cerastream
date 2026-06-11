@@ -39,8 +39,9 @@ shadow the fork's ABI.
 On `configure`, if `/etc/ceracoder.conf` exists and `/etc/cerastream.toml` does
 not, the script runs `cerastream migrate-config --in /etc/ceracoder.conf --out
 /etc/cerastream.toml`. The legacy `ceracoder.conf` is **never** modified or
-removed — `ceracoder` is retained in the image until the hardware-gated boot-parity
-profiles pass (`docs/notes/boot-parity-results.md`). A failed migration is a
+removed — it is left in place as the operator's historical config (`ceracoder`
+itself was fully retired from the image on 2026-06-11; see
+`docs/boot-parity-gate.md` §Disposition). A failed migration is a
 warning, not an install failure: the engine then starts on built-in defaults until
 a native config is written.
 

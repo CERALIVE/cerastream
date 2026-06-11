@@ -198,3 +198,23 @@ not PASS is a FAIL that keeps the gate RED and `ceracoder` in the image.
   is gated on this gate going green.
 - [`../../versions.yaml`](../../versions.yaml) — the `ceracoder:` pin this gate
   guards against premature removal.
+
+---
+
+## Disposition (2026-06-11)
+
+The REPOS-removal rule's **generic-profile precondition was met** — the generic
+profile ran GREEN on this runner ([`notes/boot-parity-results.md`](notes/boot-parity-results.md))
+— and on 2026-06-11 the project decided on **full retirement of `ceracoder`**
+rather than dual-shipping. `ceracoder` is out of image
+`REPOS` (now `("srtla" "srt" "cerastream" "CeraUI")`), out of `versions.yaml`,
+and out of `CeraUI`; the repo is retained on GitHub
+(`github.com/CERALIVE/ceracoder`) for history. `cerastream` is the sole
+streaming engine.
+
+The hardware-gated profiles (Jetson/RK3588) **remain required-but-unrun**; they
+no longer act as a `ceracoder` retention condition and instead track as
+cerastream hardware validation — see
+[`notes/hardware-validation.md`](notes/hardware-validation.md). The rule text
+above is preserved unchanged as the historical contract this disposition
+resolves.

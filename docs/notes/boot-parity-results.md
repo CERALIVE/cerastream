@@ -82,3 +82,15 @@ Artifacts (config, captures, ffprobe output, the IPC helper) land in the gitigno
 - hardware profiles with a board present: **none on this runner** — all HARDWARE-GATED
 - → `ceracoder` removal from `REPOS`/`versions.yaml` and the `SIGHUP`-shim drop remain
   blocked until the present-board hardware profiles are also green on their boards.
+
+## Disposition (2026-06-11)
+
+The generic-profile precondition of the REPOS-removal rule was met (GREEN
+above), and the project decided on **full retirement of `ceracoder`** on
+2026-06-11 rather than dual-shipping: `ceracoder` is out of image `REPOS`
+(now `("srtla" "srt" "cerastream" "CeraUI")`), out of `versions.yaml`, and out
+of `CeraUI`; the repo is retained on GitHub for history. The hardware profiles
+(Jetson/RK3588) remain **required-but-unrun** and now track as cerastream
+hardware validation (`docs/notes/hardware-validation.md`), no longer as a
+retention condition. The predicate status recorded above is preserved as the
+historical state at the time of the run.

@@ -284,9 +284,9 @@ jobs:
           body: |
             ## cerastream v${{ needs.calculate-version.outputs.version }}
 
-            Rust SRT video encoder with dynamic bitrate control. Default CeraLive
-            streaming engine (post boot-parity, generic profile); ceracoder is retained
-            in the image until the hardware-gated profiles also pass.
+            Rust SRT video encoder with dynamic bitrate control. The sole CeraLive
+            streaming engine (the legacy ceracoder was fully retired 2026-06-11 after
+            the generic boot-parity profile passed).
 
             ### Bundled plugin
             The `.deb` ships the cross-built `libgstfallbackswitch.so` from
