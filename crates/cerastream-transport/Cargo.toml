@@ -1,6 +1,6 @@
 [package]
 name = "cerastream-transport"
-description = "The Transport trait and its concrete impls (SrtDirect, SrtlaFeed, Rtmp, uninhabited Rist seam). Owns the hand-rolled bindgen libsrt FFI. See ADR-0001."
+description = "The Transport trait and its concrete impls (SrtTransport for SrtDirect/SrtlaFeed, Rtmp stub, uninhabited Rist seam) plus the in-process reconnect state machine. Owns the hand-rolled bindgen libsrt FFI. See ADR-0001."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,3 +10,25 @@ authors.workspace = true
 
 [dependencies]
 cerastream-core.workspace = true
+thiserror.workspace = true
+# Socket-address construction for the libsrt FFI (sockaddr_in/in6, AF_*). The
+# only runtime dep beyond the workspace set; justified by the ADR-0001 FFI seam.
+libc = "0.2"
+# RTMP(S) egress (Task 26): remux MPEG-TS -> FLV via flvmux + rtmp2sink
+# (gst-plugins-bad); the appsrc feed uses gstreamer-app. Latest gstreamer-rs
+# (0.25.2, GStreamer 1.28), matching cerastream-core. Non-optional: the engine
+# always carries GStreamer, and this crate already needs system libs (libsrt) to
+# build, so there is no hermetic-without-native build to preserve.
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+
+[build-dependencies]
+# Hand-rolled bindgen against the SYSTEM libsrt header (ADR-0001 §a / PoC B):
+# bindgen generates the FFI from /usr/include/srt/srt.h; pkg-config links the
+# system .so (SONAME libsrt.so.1.5). Explicitly NOT a published SRT crate.
+bindgen = "0.72"
+pkg-config = "0.3"
+
+[dev-dependencies]
+# Compile-fail proof that the `Rist` seam is uninhabited (cannot be constructed).
+trybuild = "1"

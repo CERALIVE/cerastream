@@ -31,7 +31,7 @@ cerastream/
 │   │   ├── src/sources/             # source-leg builders + GstDeviceMonitor hotplug registry
 │   │   └── src/liveness.rs          # frame-production liveness (zombie-encode detector)
 │   ├── cerastream-hal/              # match-only encoder select
-│   ├── cerastream-transport/        # Transport trait + libsrt FFI (ADR-0001)
+│   ├── cerastream-transport/        # Transport trait + libsrt FFI + RTMP(S) egress (ADR-0001)
 │   ├── cerastream-bitrate/          # 20 ms control loop (adaptive/AIMD/fixed)
 │   ├── cerastream-ipc/              # JSON-RPC/NDJSON control plane (ADR-0002)
 │   └── cerastream/                  # bin: wires crates → cerastream.service
@@ -66,6 +66,8 @@ cd bindings/typescript && bun install && bun test
 | Approved crate set / add-a-crate policy | [`docs/CRATES.md`](docs/CRATES.md) |
 | Crate map, threading, data flow, transition | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 | Transport boundary (FFI, `Transport` trait) | [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) |
+| RTMP(S) egress (TS→FLV via `rtmp2sink`) | `crates/cerastream-transport/src/rtmp.rs` (`Rtmp`, `RtmpConfig`, `make_rtmp`); H.264+AAC only, no H.265-over-RTMP |
+| GStreamer element availability gate (feeds Task 37 `.deb` Depends) | `crates/cerastream-transport/tests/check-gst-plugins.sh` (fail-closed on the required RTMP-egress chain) |
 | Control-IPC wire format | [`docs/adr/ADR-0002-control-ipc.md`](docs/adr/ADR-0002-control-ipc.md) |
 | Control-IPC server (JSON-RPC/UDS, dispatch, event fan-out) | `crates/cerastream-ipc/src/` (`server` → `dispatch` → `EngineControl`; `bus` fans out events) |
 | Engine seam the IPC server drives | `crates/cerastream-ipc/src/engine.rs` (`EngineControl` trait — core implements it, Task 29) |
@@ -84,6 +86,9 @@ cd bindings/typescript && bun install && bun test
   ceiling — see `docs/CRATES.md`). Update `docs/CRATES.md` + `docs/ARCHITECTURE.md` §1
   if the set ever changes.
 - **No GStreamer `srtsink`** — egress is `appsink → libsrt FFI` only (ADR-0001 §a).
+- **No H.265-over-RTMP and no Rust RTMP stack** — RTMP egress carries FLV (H.264 + AAC
+  only) and uses the gst-plugins-bad `rtmp2sink` for handshake/framing; `Rtmp` just feeds
+  the `appsrc`. H.265 egress stays on SRT/SRTLA (`crates/cerastream-transport/src/rtmp.rs`).
 - **No `gst_parse_launch` in production graphs** — `cerastream-core::graph` builds
   pipelines element-by-element from a typed `GraphSpec`. The only launch-string parser
   is the test-only oracle in `tests/launch/`. Reach load-bearing elements by `Role`
