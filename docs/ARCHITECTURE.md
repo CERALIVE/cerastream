@@ -35,6 +35,16 @@ The workspace contains at most six crates. Each owns a single, named concern.
 package `@ceralive/cerastream` (pure-JS + Zod, no native addon). Everything else is
 private Rust — CeraUI never names a crate other than `cerastream-ipc`'s schema types.
 
+To keep that boundary clean, `cerastream-ipc` is **standalone** (no internal deps) and
+defines the engine seam `EngineControl` — an async trait with one method per v1
+request. The engine (`cerastream-core`, Task 29) *implements* it, so the dependency
+edge points **core → ipc**, not the reverse: the public-contract crate carries no
+engine internals, and the IPC layer is unit-tested against a mock `EngineControl` with
+no pipeline. Runtime events are published through an `EventBus` the server fans out to
+every subscribed connection. The Rust `serde` types mirror the Zod schemas byte-for-
+byte, guarded by a shared conformance corpus (`tests/conformance.rs` emits the fixtures
+in `bindings/typescript/fixtures/ipc/`; the bindings' `bun test` parses them).
+
 The `Transport` trait in `cerastream-transport` is the **internal boundary** between
 the encoder and the egress path (ADR-0001). The appsink callback and the 20 ms bitrate
 loop are the only two call sites; both speak `dyn Transport` and are transport-blind.

@@ -1,0 +1,16 @@
+{
+  "pipeline": "h264_camlink_1080p",
+  "srt": {
+    "host": "relay.example.com",
+    "port": 8890,
+    "streamid": "publish/live/cera",
+    "latency_ms": 2000,
+    "reduced_packet_size": false
+  },
+  "bitrate": {
+    "min_bitrate": 500,
+    "max_bitrate": 6000,
+    "balancer": "adaptive"
+  },
+  "input_id": "video0"
+}

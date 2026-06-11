@@ -1,0 +1,8 @@
+{
+  "applied": {
+    "bitrate": {
+      "max_bitrate": 8000,
+      "balancer": "aimd"
+    }
+  }
+}

@@ -323,6 +323,22 @@ Numeric JSON-RPC `code` + stable string `data.code`.
 | `cerastream.preview.unsupported_tier` | -32005 | preview tier not available |
 | `cerastream.internal` | -32603 | engine-internal failure |
 
+These eight are the **frozen** `rpcErrorCodeSchema` enum.
+
+#### Protocol-tier codes (reserved range, NOT in the application enum)
+
+Framing/handshake faults reuse the JSON-RPC **reserved** numeric range with a
+descriptive `error.data.code` string. They are *not* members of `rpcErrorCodeSchema`
+(the envelope's `error.data.code` is any `z.string()`), so they validate against
+`rpcErrorSchema` without touching the frozen application enum or the contract-count
+guard. Adding one is additive — it never bumps the npm major.
+
+| `data.code` | numeric | meaning |
+|-------------|--------:|---------|
+| `cerastream.protocol.parse_error` | -32700 | within-cap non-JSON line; **connection survives** (ADR-0002 §1) |
+| `cerastream.protocol.handshake_required` | -32600 | a non-`hello` first call before the handshake |
+| `cerastream.protocol.method_not_found` | -32601 | unknown method |
+
 ### Tier 2 — asynchronous runtime `error` events
 
 Maps **1:1** onto CeraUI's `PROCESS_ERROR_CODES` (the *TRANSITIONAL* stderr table)
@@ -389,3 +405,17 @@ pinned by the bindings impl (Task 31).
 | `list-devices` | new (`GstDeviceMonitor`) |
 | `subscribe-events` | stderr regex scraping → typed events |
 | `preview-session` | new (local preview, Decision 12) |
+
+---
+
+## Cross-language conformance fixtures
+
+The Rust IPC server (`crates/cerastream-ipc`) and these bindings agree on the exact
+wire bytes through a shared corpus. `crates/cerastream-ipc/tests/conformance.rs`
+serializes a canonical sample of every message (params + result), the seven events,
+and the three envelope shapes into `bindings/typescript/fixtures/ipc/` plus a
+`manifest.json` index, asserting each round-trips on the Rust side. The bindings test
+`tests/ipc-conformance.test.ts` then parses every fixture against the matching Zod
+schema — so a drift on either side fails CI in **both** languages over the **same**
+bytes. The fixtures are generated, deterministic, and committed; never edit them by
+hand — re-run `cargo test -p cerastream-ipc` to regenerate.

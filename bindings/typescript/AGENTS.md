@@ -57,7 +57,7 @@ schema there first, then mirror it here in the same change.
 ```bash
 bun install
 bun run typecheck   # tsc --noEmit
-bun test            # 4 guard suites (round-trip, stub-honest, count, skew)
+bun test            # 5 guard suites (round-trip, stub-honest, count, skew, ipc-conformance)
 bun run build       # emit dist/
 ```
 
@@ -69,6 +69,12 @@ bun run build       # emit dist/
 | `tests/stub-honest.test.ts` | every stub throws `NotImplementedError` (no leaked behavior) |
 | `tests/contract-count.test.ts` | 8 methods + 7 events + 8/7 error codes all represented (count assertion) |
 | `tests/cerastream-bindings-skew.test.ts` | **template** Task 32 lifts into CeraUI — guards the exact import surface |
+| `tests/ipc-conformance.test.ts` | parses every Rust-emitted fixture in `fixtures/ipc/` against the matching Zod schema (cross-language conformance) |
+
+The `fixtures/ipc/` corpus is **generated** by the Rust IPC server
+(`crates/cerastream-ipc/tests/conformance.rs`) and committed — never hand-edit it.
+It is the shared bytes both languages round-trip; regenerate via
+`cargo test -p cerastream-ipc`.
 
 ## ANTI-PATTERNS
 

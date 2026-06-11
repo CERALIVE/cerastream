@@ -5,9 +5,10 @@ encodes it, and ships an MPEG-TS stream off the device over a bonded SRT path. I
 runs as a long-lived `systemd` service (`cerastream.service`) and is driven by
 CeraUI's backend over a structured JSON-RPC control plane.
 
-> **Status:** scaffold (Wave 3, Task 16). The crates are empty-but-compiling with
-> placeholder tests; engine features land in later waves. Architecture and the two
-> load-bearing decisions are already settled — see the docs below.
+> **Status:** scaffold (Wave 3, Task 16) with the graph builder, the bitrate
+> balancers, and the **control-IPC server** (`cerastream-ipc`, Task 22) implemented;
+> the remaining crates are empty-but-compiling. Architecture and the two load-bearing
+> decisions are already settled — see the docs below.
 
 ## Workspace
 

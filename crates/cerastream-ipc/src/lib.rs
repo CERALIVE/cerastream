@@ -1,18 +1,38 @@
 //! cerastream-ipc — the public control plane (ADR-0002).
 //!
-//! Will host the JSON-RPC 2.0 / NDJSON server over
-//! `/run/cerastream/control.sock` and the binary preview socket at
-//! `/run/cerastream/preview.sock`. The Tokio async runtime lives here. The wire
+//! A JSON-RPC 2.0 / NDJSON server over `/run/cerastream/control.sock`. The wire
 //! schema is the public contract shipped as `@ceralive/cerastream`
-//! (`bindings/typescript`); see `docs/adr/ADR-0002-control-ipc.md` and
-//! `docs/adr/schema.md`.
+//! (`bindings/typescript`); the `serde` types here mirror those Zod schemas
+//! byte-for-byte, guarded by the cross-language conformance fixtures
+//! (`tests/conformance.rs` emits them; the bindings' `bun test` parses them).
 //!
-//! Scaffold only — no server yet (Task 22/31).
+//! The crate is **standalone**: it defines the [`EngineControl`] seam and does NOT
+//! depend on `cerastream-core`. The engine (Task 29) implements `EngineControl`, so
+//! the dependency edge points core → ipc — there is no business logic here, only
+//! framing, dispatch, and event fan-out. See `docs/adr/ADR-0002-control-ipc.md` and
+//! `docs/adr/schema.md`.
 
-/// Crate version (CalVer).
+pub mod bus;
+pub mod codec;
+pub mod constants;
+pub mod dispatch;
+pub mod engine;
+pub mod error;
+pub mod events;
+pub mod messages;
+pub mod protocol;
+pub mod server;
+
+pub use bus::EventBus;
+pub use dispatch::{handle_method, Dispatch, DispatchError, HandshakeConfig};
+pub use engine::EngineControl;
+pub use error::{EngineError, ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
+pub use events::{Event, EventEnvelope};
+pub use server::{bind_at, control_socket_path, IpcServer};
+
+/// Crate version (CalVer). Surfaced so the bin can report a coherent build string.
 #[must_use]
 pub fn version() -> &'static str {
-    let _core = cerastream_core::version();
     env!("CARGO_PKG_VERSION")
 }
 

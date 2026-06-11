@@ -1,0 +1,436 @@
+//! The eight v1 control methods + the `hello` handshake (schema.md "v1 messages").
+//!
+//! Each `serde` type mirrors a Zod schema in `bindings/typescript/src/messages.ts`
+//! / `types.ts` byte-for-byte: the JSON shape on the wire is the contract. Field
+//! names are domain-level snake_case (never engine internals).
+
+use serde::{Deserialize, Serialize};
+
+// ---- shared domain enums (schema.md "v1 messages" shared fragments) ----
+
+/// Stream lifecycle state (`streamStateSchema`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamState {
+    Idle,
+    Starting,
+    Streaming,
+    Stopping,
+}
+
+/// Input-switch mode (`inputModeSchema`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InputMode {
+    #[default]
+    Manual,
+    Auto,
+}
+
+/// Bitrate balancer algorithm, re-used from ceracoder (`balancerAlgorithmSchema`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BalancerAlgorithm {
+    #[default]
+    Adaptive,
+    Fixed,
+    Aimd,
+}
+
+/// Capture media class (`mediaClassSchema`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaClass {
+    Video,
+    Audio,
+}
+
+/// Preview tier (`previewTierSchema`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewTier {
+    Webcodecs,
+    Webrtc,
+}
+
+// ---- hello handshake (mandatory first call) ----
+
+/// `hello` params (`helloParamsSchema`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HelloParams {
+    /// Protocol major the client speaks, e.g. `"cerastream-ipc/1"`.
+    pub protocol: String,
+    /// Client name/version, e.g. `"ceraui-backend/2026.6.0"`.
+    pub client: String,
+}
+
+/// `hello` result (`helloResultSchema`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HelloResult {
+    pub protocol: String,
+    /// `@ceralive/cerastream` semver (schema source of truth).
+    pub schema_version: String,
+    /// cerastream CalVer build string.
+    pub engine_version: String,
+}
+
+// ---- config sub-schemas (canonical; reused by `start`) ----
+
+/// SRT transport config (`srtConfigSchema`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SrtConfig {
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streamid: Option<String>,
+    pub latency_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduced_packet_size: Option<bool>,
+}
+
+/// Bitrate / balancer config (`bitrateConfigSchema`). `balancer` defaults to
+/// `adaptive` (matching the Zod `.default("adaptive")`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BitrateConfig {
+    pub min_bitrate: u32,
+    pub max_bitrate: u32,
+    #[serde(default)]
+    pub balancer: BalancerAlgorithm,
+}
+
+// ---- 1. start ----
+
+/// `start` params == the unified engine config (`cerastreamConfigSchema`), so the
+/// wire shape and the persisted profile can never drift.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartParams {
+    /// Pipeline id / profile name (NOT a Rust graph).
+    pub pipeline: String,
+    pub srt: SrtConfig,
+    pub bitrate: BitrateConfig,
+    /// Initial active input; defaults to the primary input when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_id: Option<String>,
+}
+
+/// `start` result (`startResultSchema`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartResult {
+    pub session_id: String,
+    pub state: StreamState,
+}
+
+// ---- 2. stop ----
+
+/// `stop` params (`stopParamsSchema`, optional).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StopParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// `stop` result (`stopResultSchema`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StopResult {
+    pub state: StreamState,
+}
+
+// ---- 3. reload-config (replaces SIGHUP) ----
+
+/// Bitrate fields of `reload-config` (all optional — post-clamp partial update).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ReloadBitrate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bitrate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bitrate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balancer: Option<BalancerAlgorithm>,
+}
+
+/// SRT fields of `reload-config` (all optional).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ReloadSrt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+}
+
+/// `reload-config` params (`reloadConfigParamsSchema`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ReloadConfigParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<ReloadBitrate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srt: Option<ReloadSrt>,
+}
+
+/// `reload-config` result (`reloadConfigResultSchema`) — the post-clamp values
+/// actually applied (same shape as the params).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReloadConfigResult {
+    pub applied: ReloadConfigParams,
+}
+
+// ---- 4. set-bitrate ----
+
+/// `set-bitrate` params (`setBitrateParamsSchema`). `max_bitrate` is in kbps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetBitrateParams {
+    pub max_bitrate: u32,
+}
+
+/// The applied-bitrate object (`setBitrateResultSchema.applied`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppliedBitrate {
+    pub max_bitrate: u32,
+}
+
+/// `set-bitrate` result (`setBitrateResultSchema`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetBitrateResult {
+    pub applied: AppliedBitrate,
+}
+
+// ---- 5. switch-input ----
+
+/// `switch-input` params (`switchInputParamsSchema`). `mode` defaults to manual.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchInputParams {
+    pub input_id: String,
+    #[serde(default)]
+    pub mode: InputMode,
+}
+
+/// `switch-input` result (`switchInputResultSchema`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchInputResult {
+    pub active_input: String,
+    pub mode: InputMode,
+}
+
+// ---- 6. list-devices ----
+
+/// A capture-format capability (`captureCapSchema`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureCap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// e.g. `"30/1"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framerate: Option<String>,
+}
+
+/// A capture device (`captureDeviceSchema`) — used by `list-devices` + `device` events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureDevice {
+    /// Stable id used by `switch-input`.
+    pub input_id: String,
+    /// e.g. `/dev/video0` (the de-dup key).
+    pub device_path: String,
+    pub display_name: String,
+    pub media_class: MediaClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<Vec<CaptureCap>>,
+}
+
+/// `list-devices` params (`listDevicesParamsSchema`, optional).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ListDevicesParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_class: Option<MediaClass>,
+}
+
+/// `list-devices` result (`listDevicesResultSchema`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListDevicesResult {
+    pub devices: Vec<CaptureDevice>,
+}
+
+// ---- 7. subscribe-events ----
+
+/// An event topic (`eventTopicSchema`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EventTopic {
+    Status,
+    Switch,
+    Device,
+    Bitrate,
+    SrtStats,
+    Error,
+    Preview,
+}
+
+impl EventTopic {
+    /// All seven topics, in schema.md order (the default subscription set).
+    pub const ALL: [Self; 7] = [
+        Self::Status,
+        Self::Switch,
+        Self::Device,
+        Self::Bitrate,
+        Self::SrtStats,
+        Self::Error,
+        Self::Preview,
+    ];
+}
+
+/// `subscribe-events` params (`subscribeEventsParamsSchema`). Absent `topics`
+/// means "all topics".
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SubscribeEventsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topics: Option<Vec<EventTopic>>,
+}
+
+/// `subscribe-events` result (`subscribeEventsResultSchema`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubscribeEventsResult {
+    pub subscribed: Vec<EventTopic>,
+}
+
+// ---- 8. preview-session ----
+
+/// `preview-session` params (`previewSessionParamsSchema`) — discriminated on `action`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum PreviewSessionParams {
+    /// Start a preview session on the given tier.
+    Start { tier: PreviewTier },
+    /// Stop an existing preview session.
+    Stop { session_id: String },
+    /// WebRTC-only SDP/ICE signaling for an existing session.
+    Signal {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ice: Option<serde_json::Value>,
+    },
+}
+
+/// The transport descriptor inside a `preview-session` result — discriminated on `kind`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum PreviewTransport {
+    /// Length-prefixed binary frames on the preview UDS (WebCodecs tier).
+    UdsBinary {
+        /// Always the preview socket path (`/run/cerastream/preview.sock`).
+        socket: String,
+    },
+    /// WebRTC media path (remote tier); carries the answer SDP when available.
+    Webrtc {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp: Option<String>,
+    },
+}
+
+/// `preview-session` result (`previewSessionResultSchema`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewSessionResult {
+    pub session_id: String,
+    pub tier: PreviewTier,
+    pub transport: PreviewTransport,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn enums_serialize_to_wire_strings() {
+        assert_eq!(
+            serde_json::to_value(StreamState::Streaming).unwrap(),
+            "streaming"
+        );
+        assert_eq!(serde_json::to_value(InputMode::Manual).unwrap(), "manual");
+        assert_eq!(
+            serde_json::to_value(BalancerAlgorithm::Aimd).unwrap(),
+            "aimd"
+        );
+        assert_eq!(serde_json::to_value(MediaClass::Video).unwrap(), "video");
+        assert_eq!(
+            serde_json::to_value(PreviewTier::Webcodecs).unwrap(),
+            "webcodecs"
+        );
+        assert_eq!(
+            serde_json::to_value(EventTopic::SrtStats).unwrap(),
+            "srt-stats"
+        );
+    }
+
+    #[test]
+    fn start_params_round_trip_with_balancer_default() {
+        // Input WITHOUT balancer — serde fills the adaptive default (Zod parity).
+        let p: StartParams = serde_json::from_value(json!({
+            "pipeline": "h264_camlink_1080p",
+            "srt": { "host": "relay.example.com", "port": 8890, "latency_ms": 2000 },
+            "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 }
+        }))
+        .unwrap();
+        assert_eq!(p.bitrate.balancer, BalancerAlgorithm::Adaptive);
+        assert_eq!(p.srt.port, 8890);
+        assert!(p.input_id.is_none());
+
+        // Re-serialize: optionals omitted, balancer present.
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["bitrate"]["balancer"], "adaptive");
+        assert!(v["srt"].get("streamid").is_none());
+        assert!(v.get("input_id").is_none());
+    }
+
+    #[test]
+    fn switch_input_mode_defaults_to_manual() {
+        let p: SwitchInputParams = serde_json::from_value(json!({ "input_id": "video0" })).unwrap();
+        assert_eq!(p.mode, InputMode::Manual);
+    }
+
+    #[test]
+    fn preview_session_params_discriminate_on_action() {
+        let start: PreviewSessionParams =
+            serde_json::from_value(json!({ "action": "start", "tier": "webcodecs" })).unwrap();
+        assert!(matches!(
+            start,
+            PreviewSessionParams::Start {
+                tier: PreviewTier::Webcodecs
+            }
+        ));
+        let v = serde_json::to_value(&start).unwrap();
+        assert_eq!(v["action"], "start");
+        assert_eq!(v["tier"], "webcodecs");
+
+        let signal: PreviewSessionParams = serde_json::from_value(
+            json!({ "action": "signal", "session_id": "s1", "sdp": "v=0..." }),
+        )
+        .unwrap();
+        assert!(matches!(signal, PreviewSessionParams::Signal { .. }));
+    }
+
+    #[test]
+    fn preview_transport_uds_binary_shape() {
+        let r = PreviewSessionResult {
+            session_id: "s1".into(),
+            tier: PreviewTier::Webcodecs,
+            transport: PreviewTransport::UdsBinary {
+                socket: crate::constants::PREVIEW_SOCKET_PATH.into(),
+            },
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["transport"]["kind"], "uds-binary");
+        assert_eq!(v["transport"]["socket"], "/run/cerastream/preview.sock");
+    }
+
+    #[test]
+    fn subscribe_events_topics_optional() {
+        let p: SubscribeEventsParams = serde_json::from_value(json!({})).unwrap();
+        assert!(p.topics.is_none());
+        let p2: SubscribeEventsParams =
+            serde_json::from_value(json!({ "topics": ["status", "error"] })).unwrap();
+        assert_eq!(
+            p2.topics.unwrap(),
+            vec![EventTopic::Status, EventTopic::Error]
+        );
+    }
+}

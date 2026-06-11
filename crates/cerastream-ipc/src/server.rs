@@ -1,0 +1,267 @@
+//! The JSON-RPC 2.0 / NDJSON control server over a Unix domain socket (ADR-0002).
+//!
+//! [`IpcServer`] accepts connections on `control.sock`, runs the mandatory `hello`
+//! handshake, dispatches the eight v1 methods into an [`EngineControl`], and fans
+//! `subscribe-events` notifications out of the shared [`EventBus`]. Each connection
+//! is an independent task driven by a single `select!` loop that multiplexes
+//! inbound requests and outbound events over the one write half — so writes never
+//! interleave and a vanished or wedged client tears down only its own task, never
+//! stalling another (ADR-0002 §6).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use futures::StreamExt;
+use tokio::io::AsyncWriteExt;
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::broadcast;
+use tokio_util::codec::LinesCodecError;
+use tracing::{debug, error, info, warn};
+
+use crate::bus::EventBus;
+use crate::codec::{line_reader, parse_request, ParsedLine};
+use crate::constants::{CONTROL_SOCKET_NAME, DEFAULT_IPC_DIR, IPC_DIR_ENV};
+use crate::dispatch::{handle_method, Dispatch, HandshakeConfig};
+use crate::engine::EngineControl;
+use crate::error::{PARSE_ERROR_NUMERIC, PROTOCOL_PARSE_ERROR};
+use crate::events::EventEnvelope;
+use crate::messages::EventTopic;
+use crate::protocol::{ErrorResponse, Response};
+
+/// Resolve the control-plane socket path, honoring the `CERASTREAM_IPC_DIR`
+/// override (defaults to `/run/cerastream/control.sock` — ADR-0002 §3).
+#[must_use]
+pub fn control_socket_path() -> PathBuf {
+    let dir = std::env::var(IPC_DIR_ENV).unwrap_or_else(|_| DEFAULT_IPC_DIR.to_owned());
+    Path::new(&dir).join(CONTROL_SOCKET_NAME)
+}
+
+/// Bind a `UnixListener` at `path`, creating the parent dir and clearing any stale
+/// socket file first (systemd provisions the dir in production; this keeps dev/test
+/// self-serving). The caller owns permissions.
+pub fn bind_at(path: &Path) -> std::io::Result<UnixListener> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    UnixListener::bind(path)
+}
+
+/// The control server. Cheaply cloneable (everything is behind `Arc`); clone it to
+/// move into an accept task while retaining the [`EventBus`] handle.
+#[derive(Clone)]
+pub struct IpcServer {
+    engine: Arc<dyn EngineControl>,
+    bus: EventBus,
+    handshake: Arc<HandshakeConfig>,
+}
+
+impl IpcServer {
+    /// Build a server around an engine implementation and an explicit handshake config.
+    #[must_use]
+    pub fn new(engine: Arc<dyn EngineControl>, handshake: HandshakeConfig) -> Self {
+        Self {
+            engine,
+            bus: EventBus::new(),
+            handshake: Arc::new(handshake),
+        }
+    }
+
+    /// Build a server with the default handshake (`cerastream-ipc/1` + this crate's
+    /// schema/engine versions).
+    #[must_use]
+    pub fn with_default_handshake(engine: Arc<dyn EngineControl>) -> Self {
+        Self::new(engine, HandshakeConfig::default())
+    }
+
+    /// A clone of the event bus the engine publishes runtime events through.
+    #[must_use]
+    pub fn event_bus(&self) -> EventBus {
+        self.bus.clone()
+    }
+
+    /// Accept and serve connections until `listener` errors. Each accepted
+    /// connection runs concurrently in its own task.
+    pub async fn serve(self, listener: UnixListener) -> std::io::Result<()> {
+        info!("cerastream-ipc control server accepting connections");
+        loop {
+            let (stream, _addr) = listener.accept().await?;
+            let conn = self.clone();
+            tokio::spawn(async move {
+                conn.handle_connection(stream).await;
+            });
+        }
+    }
+
+    async fn handle_connection(self, stream: UnixStream) {
+        let (read_half, mut write) = stream.into_split();
+        let mut framed = line_reader(read_half);
+
+        let mut handshaked = false;
+        let mut sub: Option<broadcast::Receiver<Arc<EventEnvelope>>> = None;
+        let mut topics: Vec<EventTopic> = Vec::new();
+
+        debug!("connection opened");
+
+        loop {
+            tokio::select! {
+                line = framed.next() => {
+                    match line {
+                        None => {
+                            info!("connection closed by peer");
+                            break;
+                        }
+                        Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
+                            warn!("line exceeded the 1 MiB cap; closing connection (fatal framing error)");
+                            break;
+                        }
+                        Some(Err(e)) => {
+                            info!(error = %e, "read error; closing connection");
+                            break;
+                        }
+                        Some(Ok(raw)) => {
+                            if self
+                                .process_request(&raw, &mut write, &mut handshaked, &mut sub, &mut topics)
+                                .await
+                                .is_err()
+                            {
+                                info!("write failed (peer gone); closing connection");
+                                break;
+                            }
+                        }
+                    }
+                }
+                event = next_event(&mut sub) => {
+                    match event {
+                        Some(Ok(envelope)) => {
+                            if topics.contains(&envelope.params.topic())
+                                && write_line(&mut write, envelope.as_ref()).await.is_err()
+                            {
+                                info!("write failed pushing event (peer gone); closing connection");
+                                break;
+                            }
+                        }
+                        Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                            warn!(skipped, "subscriber lagged; some events dropped (will resync)");
+                        }
+                        Some(Err(broadcast::error::RecvError::Closed)) => {
+                            sub = None;
+                        }
+                        None => unreachable!("next_event only yields while subscribed"),
+                    }
+                }
+            }
+        }
+
+        debug!("connection task finished");
+    }
+
+    async fn process_request(
+        &self,
+        raw: &str,
+        write: &mut OwnedWriteHalf,
+        handshaked: &mut bool,
+        sub: &mut Option<broadcast::Receiver<Arc<EventEnvelope>>>,
+        topics: &mut Vec<EventTopic>,
+    ) -> std::io::Result<()> {
+        match parse_request(raw) {
+            ParsedLine::Malformed(detail) => {
+                debug!(%detail, "malformed line; replying with a recoverable parse error");
+                let resp = ErrorResponse::protocol(
+                    None,
+                    PARSE_ERROR_NUMERIC,
+                    PROTOCOL_PARSE_ERROR,
+                    "Parse error",
+                );
+                write_line(write, &resp).await
+            }
+            ParsedLine::Request(req) => {
+                let id = req.id.clone();
+                match handle_method(
+                    self.engine.as_ref(),
+                    &self.handshake,
+                    *handshaked,
+                    &req.method,
+                    req.params,
+                )
+                .await
+                {
+                    Ok(Dispatch::Reply(value)) => {
+                        write_line(write, &Response::new(id, value)).await
+                    }
+                    Ok(Dispatch::Handshake(value)) => {
+                        *handshaked = true;
+                        debug!("handshake complete");
+                        write_line(write, &Response::new(id, value)).await
+                    }
+                    Ok(Dispatch::Subscribe {
+                        result,
+                        topics: subscribed,
+                    }) => {
+                        *sub = Some(self.bus.subscribe());
+                        *topics = subscribed;
+                        debug!(count = topics.len(), "client subscribed to event topics");
+                        write_line(write, &Response::new(id, result)).await
+                    }
+                    Err(dispatch_err) => {
+                        write_line(write, &dispatch_err.into_response(Some(id))).await
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Await the next event while subscribed; pends forever when not subscribed so the
+/// `select!` event arm is simply never ready until a `subscribe-events` lands.
+async fn next_event(
+    sub: &mut Option<broadcast::Receiver<Arc<EventEnvelope>>>,
+) -> Option<Result<Arc<EventEnvelope>, broadcast::error::RecvError>> {
+    match sub {
+        Some(rx) => Some(rx.recv().await),
+        None => std::future::pending().await,
+    }
+}
+
+async fn write_line<T: serde::Serialize>(
+    write: &mut OwnedWriteHalf,
+    value: &T,
+) -> std::io::Result<()> {
+    let line = match serde_json::to_string(value) {
+        Ok(s) => s,
+        Err(e) => {
+            error!(error = %e, "failed to serialize an outgoing message");
+            return Err(std::io::Error::other(e));
+        }
+    };
+    write.write_all(line.as_bytes()).await?;
+    write.write_all(b"\n").await?;
+    write.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_socket_path_honors_env_override() {
+        // SAFETY: single-threaded unit test; no other thread reads the env here.
+        unsafe {
+            std::env::set_var(IPC_DIR_ENV, "/tmp/cerastream-test-xyz");
+        }
+        let p = control_socket_path();
+        assert_eq!(p, PathBuf::from("/tmp/cerastream-test-xyz/control.sock"));
+        unsafe {
+            std::env::remove_var(IPC_DIR_ENV);
+        }
+        assert_eq!(
+            control_socket_path(),
+            PathBuf::from("/run/cerastream/control.sock")
+        );
+    }
+}

@@ -1,0 +1,181 @@
+//! Event broadcast fan-out (ADR-0002 §2, "Events").
+//!
+//! [`EventBus`] is a multi-producer, multi-subscriber channel. Every subscribed
+//! connection gets a [`broadcast::Receiver`]; publishing fans one event out to all
+//! of them. Each event type carries its own monotonic `seq` (mirroring CeraUI's
+//! per-type broadcast `seq`), assigned here at publish time so the counter is
+//! authoritative and shared across all subscribers — two subscribers always
+//! observe the *same* `seq` for the *same* event.
+//!
+//! A dropped or lagging subscriber never stalls the others: `broadcast` keeps a
+//! bounded ring buffer; a slow receiver gets `RecvError::Lagged` (it can resync)
+//! while every other receiver keeps flowing.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use tokio::sync::broadcast;
+
+use crate::events::{Event, EventEnvelope};
+use crate::messages::EventTopic;
+
+/// Default ring-buffer depth for the broadcast channel. Large enough that a
+/// briefly-slow subscriber resyncs instead of stalling; small enough to bound
+/// memory under a wedged client.
+pub const DEFAULT_BUS_CAPACITY: usize = 1024;
+
+#[derive(Debug)]
+struct Inner {
+    sender: broadcast::Sender<Arc<EventEnvelope>>,
+    seqs: [AtomicU64; EventTopic::ALL.len()],
+}
+
+/// A cloneable handle to the event broadcast channel. The engine publishes; each
+/// subscribed connection holds a [`broadcast::Receiver`] obtained via [`Self::subscribe`].
+#[derive(Clone, Debug)]
+pub struct EventBus {
+    inner: Arc<Inner>,
+}
+
+impl EventBus {
+    /// Create a bus with the [`DEFAULT_BUS_CAPACITY`] ring buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_BUS_CAPACITY)
+    }
+
+    /// Create a bus with an explicit ring-buffer capacity.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let (sender, _rx) = broadcast::channel(capacity);
+        Self {
+            inner: Arc::new(Inner {
+                sender,
+                seqs: std::array::from_fn(|_| AtomicU64::new(0)),
+            }),
+        }
+    }
+
+    /// Subscribe to the event stream. The receiver only sees events published
+    /// *after* it subscribes (per-connection subscriptions, ADR-0002 §6).
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<EventEnvelope>> {
+        self.inner.sender.subscribe()
+    }
+
+    /// Current number of active subscribers.
+    #[must_use]
+    pub fn subscriber_count(&self) -> usize {
+        self.inner.sender.receiver_count()
+    }
+
+    /// Assign the next per-topic `seq` to `event`, wrap it in its notification
+    /// envelope, and fan it out to all subscribers. Returns the assigned `seq`.
+    /// Publishing with no subscribers is a no-op success (the engine reports facts
+    /// regardless of who is listening).
+    pub fn publish(&self, mut event: Event) -> u64 {
+        let idx = topic_index(event.topic());
+        let seq = self.inner.seqs[idx].fetch_add(1, Ordering::Relaxed);
+        event.set_seq(seq);
+        let _ = self.inner.sender.send(Arc::new(EventEnvelope::new(event)));
+        seq
+    }
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn topic_index(topic: EventTopic) -> usize {
+    EventTopic::ALL
+        .iter()
+        .position(|t| *t == topic)
+        .expect("EventTopic::ALL covers every topic")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::StreamState;
+
+    fn status(streaming: bool) -> Event {
+        Event::Status {
+            seq: 0,
+            state: if streaming {
+                StreamState::Streaming
+            } else {
+                StreamState::Idle
+            },
+            streaming,
+            active_input: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn two_subscribers_receive_identical_sequences() {
+        let bus = EventBus::new();
+        let mut a = bus.subscribe();
+        let mut b = bus.subscribe();
+
+        bus.publish(status(true));
+        bus.publish(status(false));
+        bus.publish(status(true));
+
+        let mut a_seqs = Vec::new();
+        let mut b_seqs = Vec::new();
+        for _ in 0..3 {
+            a_seqs.push(a.recv().await.unwrap().params.seq());
+            b_seqs.push(b.recv().await.unwrap().params.seq());
+        }
+        assert_eq!(a_seqs, vec![0, 1, 2]);
+        assert_eq!(a_seqs, b_seqs, "both subscribers see the same seq stream");
+    }
+
+    #[tokio::test]
+    async fn seq_is_monotonic_per_topic() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+
+        // Interleave two topics; each has its OWN counter.
+        bus.publish(status(true)); // status seq 0
+        bus.publish(Event::Bitrate {
+            seq: 0,
+            current_bitrate: 4000,
+            max_bitrate: 6000,
+        }); // bitrate seq 0
+        bus.publish(status(false)); // status seq 1
+
+        let e0 = rx.recv().await.unwrap();
+        let e1 = rx.recv().await.unwrap();
+        let e2 = rx.recv().await.unwrap();
+        assert_eq!(e0.params.seq(), 0);
+        assert_eq!(e1.params.seq(), 0); // separate counter
+        assert_eq!(e2.params.seq(), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_one_subscriber_does_not_stall_the_other() {
+        let bus = EventBus::new();
+        let a = bus.subscribe();
+        let mut b = bus.subscribe();
+        assert_eq!(bus.subscriber_count(), 2);
+
+        drop(a); // simulate a client vanishing
+        assert_eq!(bus.subscriber_count(), 1);
+
+        bus.publish(status(true));
+        let got = b.recv().await.unwrap();
+        assert_eq!(got.params.seq(), 0, "survivor keeps receiving");
+    }
+
+    #[tokio::test]
+    async fn publish_with_no_subscribers_is_a_noop() {
+        let bus = EventBus::new();
+        let seq = bus.publish(status(true));
+        assert_eq!(seq, 0);
+        // counter still advanced for the next (possibly-subscribed) event
+        assert_eq!(bus.publish(status(false)), 1);
+    }
+}

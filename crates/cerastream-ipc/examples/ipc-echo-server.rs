@@ -1,0 +1,146 @@
+//! A runnable cerastream control server for live QA (ADR-0002).
+//!
+//! Binds the control socket (honoring `CERASTREAM_IPC_DIR`), serves the JSON-RPC
+//! control plane against a demo engine, and publishes a `status` heartbeat event
+//! every 500 ms so subscribers have a continuous stream to observe. Disconnects are
+//! logged via `tracing`, so the client-crash QA can show the survivor keeps serving.
+//!
+//! ```text
+//! CERASTREAM_IPC_DIR=/tmp/cerastream-qa cargo run --example ipc-echo-server
+//! ```
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use cerastream_ipc::constants::PREVIEW_SOCKET_PATH;
+use cerastream_ipc::engine::EngineControl;
+use cerastream_ipc::error::EngineError;
+use cerastream_ipc::events::Event;
+use cerastream_ipc::messages::{
+    AppliedBitrate, CaptureCap, CaptureDevice, ListDevicesParams, ListDevicesResult, MediaClass,
+    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams,
+    ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
+    StopResult, StreamState, SwitchInputParams, SwitchInputResult,
+};
+use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
+
+/// Demo engine: tracks a streaming flag and echoes setters. No real pipeline.
+#[derive(Default)]
+struct DemoEngine {
+    streaming: AtomicBool,
+}
+
+#[async_trait]
+impl EngineControl for DemoEngine {
+    async fn start(&self, _p: StartParams) -> Result<StartResult, EngineError> {
+        self.streaming.store(true, Ordering::SeqCst);
+        Ok(StartResult {
+            session_id: "demo-session".into(),
+            state: StreamState::Streaming,
+        })
+    }
+
+    async fn stop(&self, _p: Option<StopParams>) -> Result<StopResult, EngineError> {
+        self.streaming.store(false, Ordering::SeqCst);
+        Ok(StopResult {
+            state: StreamState::Idle,
+        })
+    }
+
+    async fn reload_config(
+        &self,
+        p: ReloadConfigParams,
+    ) -> Result<ReloadConfigResult, EngineError> {
+        Ok(ReloadConfigResult { applied: p })
+    }
+
+    async fn set_bitrate(&self, p: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
+        Ok(SetBitrateResult {
+            applied: AppliedBitrate {
+                max_bitrate: p.max_bitrate,
+            },
+        })
+    }
+
+    async fn switch_input(&self, p: SwitchInputParams) -> Result<SwitchInputResult, EngineError> {
+        Ok(SwitchInputResult {
+            active_input: p.input_id,
+            mode: p.mode,
+        })
+    }
+
+    async fn list_devices(
+        &self,
+        _p: Option<ListDevicesParams>,
+    ) -> Result<ListDevicesResult, EngineError> {
+        Ok(ListDevicesResult {
+            devices: vec![CaptureDevice {
+                input_id: "video0".into(),
+                device_path: "/dev/video0".into(),
+                display_name: "Demo Cam Link".into(),
+                media_class: MediaClass::Video,
+                caps: Some(vec![CaptureCap {
+                    width: Some(1920),
+                    height: Some(1080),
+                    framerate: Some("30/1".into()),
+                }]),
+            }],
+        })
+    }
+
+    async fn preview_session(
+        &self,
+        _p: PreviewSessionParams,
+    ) -> Result<PreviewSessionResult, EngineError> {
+        Ok(PreviewSessionResult {
+            session_id: "demo-preview".into(),
+            tier: PreviewTier::Webcodecs,
+            transport: PreviewTransport::UdsBinary {
+                socket: PREVIEW_SOCKET_PATH.into(),
+            },
+        })
+    }
+}
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "cerastream_ipc=debug,info".into()),
+        )
+        .init();
+
+    let engine = Arc::new(DemoEngine::default());
+    let server = IpcServer::with_default_handshake(engine.clone());
+    let bus = server.event_bus();
+
+    let path = control_socket_path();
+    let listener = bind_at(&path)?;
+    tracing::info!(socket = %path.display(), "ipc-echo-server listening");
+    println!("listening on {}", path.display());
+
+    // Heartbeat: a continuous status stream so subscribers always have something to
+    // receive (drives the multi-client + client-crash QA).
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            ticker.tick().await;
+            let streaming = engine.streaming.load(Ordering::SeqCst);
+            bus.publish(Event::Status {
+                seq: 0,
+                state: if streaming {
+                    StreamState::Streaming
+                } else {
+                    StreamState::Idle
+                },
+                streaming,
+                active_input: Some("video0".into()),
+            });
+        }
+    });
+
+    server.serve(listener).await
+}

@@ -83,9 +83,14 @@ The decision has six load-bearing parts.
   notifications for server push).
 - **Framing:** newline-delimited — exactly one compact UTF-8 JSON value per `\n`.
   Compact JSON never contains a literal newline, so a reader splits on `\n`
-  (`AsyncBufReadExt::lines` in Rust; buffer-split in Bun). A per-line cap of
-  **1 MiB** bounds memory; an oversized or non-JSON line is a fatal protocol
-  error that closes the connection.
+  (`tokio_util::codec::LinesCodec` in Rust; buffer-split in Bun). A per-line cap of
+  **1 MiB** bounds memory. Two failure modes are distinguished:
+  - an **oversized** line (> 1 MiB before a `\n`) is a **fatal framing error** that
+    closes the connection — the only way to bound memory against a non-framing peer;
+  - a **within-cap line that is not valid JSON-RPC** is **recoverable**: the server
+    answers with a `-32700` parse error (`error.data.code:
+    "cerastream.protocol.parse_error"`, `id: null`) and the connection **stays
+    open**. A single malformed line must not drop a healthy subscriber.
 - **No binary on the control socket.** The control channel stays pure text;
   binary preview frames travel on their own socket (part 5).
 
@@ -204,10 +209,21 @@ Two tiers, coordinated with CeraUI's Task 7 error table.
 **Tier 1 — synchronous RPC errors** (a request is rejected). JSON-RPC numeric
 `error.code` (reserved `-32700…-32600` for protocol errors; the application range
 `-32000…-32099` for engine errors) **plus** a stable string `error.data.code`
-namespaced `cerastream.<domain>.<reason>`. Examples:
+namespaced `cerastream.<domain>.<reason>`. The **eight application** codes are the
+frozen `@ceralive/cerastream` `rpcErrorCodeSchema` enum:
 `cerastream.protocol.unsupported_version`, `cerastream.params.invalid`,
-`cerastream.state.not_streaming`, `cerastream.device.not_found`,
-`cerastream.bitrate.out_of_range`, `cerastream.preview.unsupported_tier`.
+`cerastream.state.not_streaming`, `cerastream.state.already_streaming`,
+`cerastream.device.not_found`, `cerastream.bitrate.out_of_range`,
+`cerastream.preview.unsupported_tier`, `cerastream.internal`.
+
+Separately, three **protocol-tier** codes live in the JSON-RPC **reserved** numeric
+range and carry a descriptive `error.data.code` string that is *not* a member of the
+frozen application enum (the envelope's `error.data.code` is any string). They
+describe framing/handshake faults, not domain failures, so they stay out of the
+application contract: `cerastream.protocol.parse_error` (`-32700`, a within-cap
+non-JSON line; connection survives), `cerastream.protocol.handshake_required`
+(`-32600`, a non-`hello` first call), and `cerastream.protocol.method_not_found`
+(`-32601`, an unknown method). Adding one of these never bumps the npm major.
 
 **Tier 2 — asynchronous runtime error events** (delivered via
 `subscribe-events`, replacing stderr scraping). These map **1:1** onto the seven

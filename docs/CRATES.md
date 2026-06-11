@@ -23,13 +23,20 @@ from the Task 2 PoC crate-boundary analysis — recorded permanently in
 
 ```
 cerastream (bin) ─▶ core, hal, transport, bitrate, ipc
-hal, transport, bitrate, ipc ─▶ core        (core types only)
-core ─▶ (nothing cerastream-specific)
+hal, transport, bitrate ─▶ core             (core types only)
+core ─▶ ipc                                 (implements cerastream-ipc::EngineControl, Task 29)
+core ─▶ (nothing else cerastream-specific)
+ipc  ─▶ (nothing internal — standalone public contract)
 ```
 
-`core` depends on nothing internal; `hal`/`transport`/`bitrate`/`ipc` depend on
-`core` types only; the bin is the only crate that names all five. This keeps each
-crate independently testable (ARCHITECTURE §1).
+`core` depends on nothing internal except the `cerastream-ipc::EngineControl` seam it
+implements; `hal`/`transport`/`bitrate` depend on `core` types only; the bin is the
+only crate that names all five. `cerastream-ipc` is **standalone** — it is the public
+contract crate and defines `EngineControl`, so the ipc↔core edge points **core → ipc**
+(not ipc → core). That inversion (from the original scaffold's `ipc → core`) is what
+lets the engine implement the trait without a dependency cycle, and keeps the
+public-contract crate free of engine internals. Each crate stays independently
+testable (ARCHITECTURE §1) — `ipc` against a mock `EngineControl`.
 
 ## Versioning
 

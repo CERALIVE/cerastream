@@ -1,0 +1,404 @@
+//! Cross-language conformance fixtures (ADR-0002 / schema.md).
+//!
+//! This test is the single source of the shared corpus: it serializes a canonical
+//! sample of every v1 message (params + result), the `hello` handshake, all seven
+//! events, and the three envelope shapes, writing each to
+//! `bindings/typescript/fixtures/ipc/` plus a `manifest.json` index.
+//!
+//! Cross-conformance is proven in **both** directions over the same bytes:
+//!   * Rust → here: every fixture round-trips (serialize, read back, deserialize
+//!     into the typed value, and re-serialize stably).
+//!   * TS  → bindings `bun test` (`ipc-conformance.test.ts`) parses every fixture
+//!     against the matching Zod schema and re-encodes it stably.
+//!
+//! Output is deterministic (struct field order; pretty-printed) so re-running on a
+//! clean tree produces no diff — the emitted files are the committed fixtures.
+
+use std::fs;
+use std::path::PathBuf;
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use cerastream_ipc::constants::{PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VERSION};
+use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
+use cerastream_ipc::events::{DeviceChange, Event, EventEnvelope};
+use cerastream_ipc::messages::{
+    AppliedBitrate, BalancerAlgorithm, BitrateConfig, CaptureCap, CaptureDevice, EventTopic,
+    HelloParams, HelloResult, InputMode, ListDevicesParams, ListDevicesResult, MediaClass,
+    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadBitrate,
+    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, SrtConfig,
+    StartParams, StartResult, StopParams, StopResult, StreamState, SubscribeEventsParams,
+    SubscribeEventsResult, SwitchInputParams, SwitchInputResult,
+};
+use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
+
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bindings/typescript/fixtures/ipc")
+}
+
+struct Emitter {
+    dir: PathBuf,
+    manifest: Vec<Value>,
+}
+
+impl Emitter {
+    fn new() -> Self {
+        let dir = fixtures_dir();
+        fs::create_dir_all(&dir).expect("create fixtures/ipc dir");
+        Self {
+            dir,
+            manifest: Vec::new(),
+        }
+    }
+
+    /// Serialize `value`, write it, prove the round-trip, and record a manifest entry.
+    fn emit<T>(&mut self, name: &str, mut entry: Value, value: &T)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let file = format!("{name}.json");
+        let path = self.dir.join(&file);
+        let pretty = serde_json::to_string_pretty(value).expect("serialize fixture");
+        fs::write(&path, format!("{pretty}\n")).expect("write fixture");
+
+        // Direction "TS-shaped bytes → Rust": read the file back and reconstruct.
+        let raw = fs::read_to_string(&path).expect("read fixture back");
+        let decoded: T = serde_json::from_str(&raw).expect("deserialize fixture");
+        assert_eq!(
+            &decoded, value,
+            "fixture {name} failed (de)serialize round-trip"
+        );
+
+        // Re-serialization is stable (no field drift between encode passes).
+        let from_file: Value = serde_json::from_str(&raw).unwrap();
+        let direct: Value = serde_json::to_value(value).unwrap();
+        assert_eq!(from_file, direct, "fixture {name} serialize drift");
+
+        entry["name"] = json!(name);
+        entry["file"] = json!(file);
+        self.manifest.push(entry);
+    }
+
+    fn method_params<T>(&mut self, method: &str, value: &T)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        self.emit(
+            &format!("{method}.params"),
+            json!({ "group": "method-params", "method": method }),
+            value,
+        );
+    }
+
+    fn method_result<T>(&mut self, method: &str, value: &T)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        self.emit(
+            &format!("{method}.result"),
+            json!({ "group": "method-result", "method": method }),
+            value,
+        );
+    }
+
+    fn event(&mut self, topic: EventTopic, value: &EventEnvelope) {
+        let topic_str = serde_json::to_value(topic).unwrap();
+        self.emit(
+            &format!("event.{}", topic_str.as_str().unwrap()),
+            json!({ "group": "event", "topic": topic_str }),
+            value,
+        );
+    }
+
+    fn envelope<T>(&mut self, name: &str, schema: &str, value: &T)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        self.emit(
+            name,
+            json!({ "group": "envelope", "schema": schema }),
+            value,
+        );
+    }
+
+    fn finish(self) -> usize {
+        let count = self.manifest.len();
+        let manifest = json!({
+            "note": "Generated by crates/cerastream-ipc/tests/conformance.rs — DO NOT EDIT BY HAND.",
+            "protocol": PROTOCOL_VERSION,
+            "schema_version": SCHEMA_VERSION,
+            "fixtures": self.manifest,
+        });
+        fs::write(
+            self.dir.join("manifest.json"),
+            format!("{}\n", serde_json::to_string_pretty(&manifest).unwrap()),
+        )
+        .expect("write manifest");
+        count
+    }
+}
+
+fn sample_start_params() -> StartParams {
+    StartParams {
+        pipeline: "h264_camlink_1080p".into(),
+        srt: SrtConfig {
+            host: "relay.example.com".into(),
+            port: 8890,
+            streamid: Some("publish/live/cera".into()),
+            latency_ms: 2000,
+            reduced_packet_size: Some(false),
+        },
+        bitrate: BitrateConfig {
+            min_bitrate: 500,
+            max_bitrate: 6000,
+            balancer: BalancerAlgorithm::Adaptive,
+        },
+        input_id: Some("video0".into()),
+    }
+}
+
+fn sample_device() -> CaptureDevice {
+    CaptureDevice {
+        input_id: "video0".into(),
+        device_path: "/dev/video0".into(),
+        display_name: "Cam Link 4K".into(),
+        media_class: MediaClass::Video,
+        caps: Some(vec![CaptureCap {
+            width: Some(1920),
+            height: Some(1080),
+            framerate: Some("30/1".into()),
+        }]),
+    }
+}
+
+#[test]
+fn emit_and_round_trip_every_message_event_and_envelope() {
+    let mut e = Emitter::new();
+
+    // ---- handshake ----
+    e.method_params(
+        "hello",
+        &HelloParams {
+            protocol: PROTOCOL_VERSION.into(),
+            client: "ceraui-backend/2026.6.0".into(),
+        },
+    );
+    e.method_result(
+        "hello",
+        &HelloResult {
+            protocol: PROTOCOL_VERSION.into(),
+            schema_version: SCHEMA_VERSION.into(),
+            engine_version: "2026.6.0".into(),
+        },
+    );
+
+    // ---- 1. start ----
+    e.method_params("start", &sample_start_params());
+    e.method_result(
+        "start",
+        &StartResult {
+            session_id: "sess-1".into(),
+            state: StreamState::Starting,
+        },
+    );
+
+    // ---- 2. stop ----
+    e.method_params(
+        "stop",
+        &StopParams {
+            reason: Some("user requested".into()),
+        },
+    );
+    e.method_result(
+        "stop",
+        &StopResult {
+            state: StreamState::Idle,
+        },
+    );
+
+    // ---- 3. reload-config ----
+    let reload = ReloadConfigParams {
+        bitrate: Some(ReloadBitrate {
+            min_bitrate: None,
+            max_bitrate: Some(8000),
+            balancer: Some(BalancerAlgorithm::Aimd),
+        }),
+        srt: None,
+    };
+    e.method_params("reload-config", &reload);
+    e.method_result(
+        "reload-config",
+        &ReloadConfigResult {
+            applied: reload.clone(),
+        },
+    );
+
+    // ---- 4. set-bitrate ----
+    e.method_params("set-bitrate", &SetBitrateParams { max_bitrate: 6000 });
+    e.method_result(
+        "set-bitrate",
+        &SetBitrateResult {
+            applied: AppliedBitrate { max_bitrate: 6000 },
+        },
+    );
+
+    // ---- 5. switch-input ----
+    e.method_params(
+        "switch-input",
+        &SwitchInputParams {
+            input_id: "video0".into(),
+            mode: InputMode::Manual,
+        },
+    );
+    e.method_result(
+        "switch-input",
+        &SwitchInputResult {
+            active_input: "video0".into(),
+            mode: InputMode::Manual,
+        },
+    );
+
+    // ---- 6. list-devices ----
+    e.method_params(
+        "list-devices",
+        &ListDevicesParams {
+            media_class: Some(MediaClass::Video),
+        },
+    );
+    e.method_result(
+        "list-devices",
+        &ListDevicesResult {
+            devices: vec![sample_device()],
+        },
+    );
+
+    // ---- 7. subscribe-events ----
+    e.method_params(
+        "subscribe-events",
+        &SubscribeEventsParams {
+            topics: Some(vec![EventTopic::Status, EventTopic::Error]),
+        },
+    );
+    e.method_result(
+        "subscribe-events",
+        &SubscribeEventsResult {
+            subscribed: vec![EventTopic::Status, EventTopic::Error],
+        },
+    );
+
+    // ---- 8. preview-session ----
+    e.method_params(
+        "preview-session",
+        &PreviewSessionParams::Start {
+            tier: PreviewTier::Webcodecs,
+        },
+    );
+    e.method_result(
+        "preview-session",
+        &PreviewSessionResult {
+            session_id: "sess-1".into(),
+            tier: PreviewTier::Webcodecs,
+            transport: PreviewTransport::UdsBinary {
+                socket: PREVIEW_SOCKET_PATH.into(),
+            },
+        },
+    );
+
+    // ---- events (full notification envelopes) ----
+    e.event(
+        EventTopic::Status,
+        &EventEnvelope::new(Event::Status {
+            seq: 1,
+            state: StreamState::Streaming,
+            streaming: true,
+            active_input: Some("video0".into()),
+        }),
+    );
+    e.event(
+        EventTopic::Switch,
+        &EventEnvelope::new(Event::Switch {
+            seq: 2,
+            active_input: "video1".into(),
+            mode: InputMode::Auto,
+            reason: Some("failover".into()),
+        }),
+    );
+    e.event(
+        EventTopic::Device,
+        &EventEnvelope::new(Event::Device {
+            seq: 3,
+            change: DeviceChange::Added,
+            device: sample_device(),
+        }),
+    );
+    e.event(
+        EventTopic::Bitrate,
+        &EventEnvelope::new(Event::Bitrate {
+            seq: 4,
+            current_bitrate: 4200,
+            max_bitrate: 6000,
+        }),
+    );
+    e.event(
+        EventTopic::SrtStats,
+        &EventEnvelope::new(Event::SrtStats {
+            seq: 5,
+            rtt_ms: 38.5,
+            send_buffer: 1200,
+            pkt_loss: 0.01,
+        }),
+    );
+    e.event(
+        EventTopic::Error,
+        &EventEnvelope::new(Event::Error {
+            seq: 6,
+            code: ProcessErrorCode::SrtConnectFailed,
+            source: ProcessErrorSource::Engine,
+            reason: Some("connection timed out".into()),
+        }),
+    );
+    e.event(
+        EventTopic::Preview,
+        &EventEnvelope::new(Event::Preview {
+            seq: 7,
+            session_id: "sess-1".into(),
+            phase: "active".into(),
+        }),
+    );
+
+    // ---- raw envelopes ----
+    e.envelope(
+        "envelope.request",
+        "request",
+        &Request {
+            jsonrpc: JsonRpcV2,
+            id: RequestId::Number(7),
+            method: "set-bitrate".into(),
+            params: Some(json!({ "max_bitrate": 6000 })),
+        },
+    );
+    e.envelope(
+        "envelope.response",
+        "response",
+        &Response::new(
+            RequestId::Number(7),
+            json!({ "applied": { "max_bitrate": 6000 } }),
+        ),
+    );
+    e.envelope(
+        "envelope.error",
+        "error",
+        &ErrorResponse::application(
+            Some(RequestId::Number(7)),
+            RpcErrorCode::BitrateOutOfRange,
+            "bitrate out of range",
+        ),
+    );
+
+    let count = e.finish();
+
+    // 2 hello + 16 method (8×2) + 7 events + 3 envelopes = 28.
+    assert_eq!(count, 28, "fixture corpus count drifted");
+}
