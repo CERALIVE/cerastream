@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
 
+env:
+  # gst-plugins-rs rev for the `fallbackswitch` element the live graph requires
+  # (no distro package on Ubuntu). Keep in lockstep with versions.yaml
+  # gst-plugins-rs.pin and publish-release.yml.
+  GST_PLUGINS_RS_REV: "gstreamer-1.22.12"
+
 jobs:
   rust:
     name: Rust gate (test + clippy + fmt)
@@ -41,6 +47,27 @@ jobs:
             ~/.cargo/git
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache fallbackswitch plugin build
+        uses: actions/cache@v5
+        with:
+          path: /tmp/gst-plugins-rs-target
+          key: gst-plugins-rs-${{ runner.os }}-${{ env.GST_PLUGINS_RS_REV }}
+
+      # The e2e/crash tests drive the REAL live graph, which requires the
+      # `fallbackswitch` element. Plain `cargo build` yields a loadable .so
+      # (cargo-c is only needed for the packaged .deb in publish-release.yml).
+      # No skip guard in the tests: CI must provide the element so e2e coverage
+      # cannot silently vanish.
+      - name: Build fallbackswitch plugin (gst-plugins-rs — no Ubuntu package)
+        run: |
+          git clone --depth 1 --branch "${GST_PLUGINS_RS_REV}" \
+            https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git /tmp/gst-plugins-rs
+          cargo build --release -p gst-plugin-fallbackswitch \
+            --manifest-path /tmp/gst-plugins-rs/Cargo.toml \
+            --target-dir /tmp/gst-plugins-rs-target
+          echo "GST_PLUGIN_PATH=/tmp/gst-plugins-rs-target/release" >> "$GITHUB_ENV"
+          GST_PLUGIN_PATH=/tmp/gst-plugins-rs-target/release gst-inspect-1.0 fallbackswitch >/dev/null
 
       - name: fmt --check
         run: cargo fmt --all --check
