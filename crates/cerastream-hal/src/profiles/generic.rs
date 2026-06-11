@@ -1,0 +1,48 @@
+//! Software fallback profile — `x26x` encoders, no hardware accel, kbit/second.
+
+use super::VENC_KBPS;
+use crate::types::{Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile, Resolution};
+
+/// Software fallback profile — `x26x` encoders, no hardware accel, kbit/second.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Generic;
+
+impl PlatformProfile for Generic {
+    fn hardware(&self) -> HardwareKind {
+        HardwareKind::Generic
+    }
+    fn h265_encoder(&self) -> EncoderSpec {
+        EncoderSpec {
+            element: "x265enc",
+            codec: Codec::H265,
+            bitrate: VENC_KBPS,
+            static_properties: &[("speed-preset", "2"), ("key-int-max", "60")],
+        }
+    }
+    fn h264_encoder(&self) -> EncoderSpec {
+        EncoderSpec {
+            element: "x264enc",
+            codec: Codec::H264,
+            bitrate: VENC_KBPS,
+            static_properties: &[("speed-preset", "2"), ("key-int-max", "60")],
+        }
+    }
+    fn default_encoder(&self) -> EncoderSpec {
+        // The generic corpus is software H.264 (`x264enc`); x265enc has no
+        // fixture, so the default encode path is H.264.
+        self.h264_encoder()
+    }
+    fn convert_chain(&self) -> &'static [&'static str] {
+        &["videoconvert"]
+    }
+    fn source_caps_preference(&self) -> &'static str {
+        "video/x-raw"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            supports_h265: true,
+            hardware_accelerated: false,
+            max_resolution: Resolution::HD_1080P,
+        }
+    }
+}

@@ -1,0 +1,52 @@
+//! Intel N100 profile — `qsv*` encoders, NV12, kilobits/second.
+
+use super::VENC_KBPS;
+use crate::types::{Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile, Resolution};
+
+/// Intel N100 profile — `qsv*` encoders, NV12, kilobits/second.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct N100;
+
+impl PlatformProfile for N100 {
+    fn hardware(&self) -> HardwareKind {
+        HardwareKind::N100
+    }
+    fn h265_encoder(&self) -> EncoderSpec {
+        EncoderSpec {
+            element: "qsvh265enc",
+            codec: Codec::H265,
+            bitrate: VENC_KBPS,
+            static_properties: &[
+                ("gop-size", "60"),
+                ("rate-control", "1"),
+                ("target-usage", "7"),
+                ("low-latency", "true"),
+            ],
+        }
+    }
+    fn h264_encoder(&self) -> EncoderSpec {
+        EncoderSpec {
+            element: "qsvh264enc",
+            codec: Codec::H264,
+            bitrate: VENC_KBPS,
+            static_properties: &[
+                ("rate-control", "1"),
+                ("target-usage", "7"),
+                ("low-latency", "true"),
+            ],
+        }
+    }
+    fn convert_chain(&self) -> &'static [&'static str] {
+        &["videoconvert"]
+    }
+    fn source_caps_preference(&self) -> &'static str {
+        "video/x-raw,format=NV12"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            supports_h265: true,
+            hardware_accelerated: true,
+            max_resolution: Resolution::HD_1080P,
+        }
+    }
+}
