@@ -193,7 +193,10 @@ fn e2e_lifecycle_stream_bitrate_switch_stop_clean() {
         .filter_map(|e| {
             let ty = e.get("type").and_then(Value::as_str)?;
             match ty {
-                "status" => Some(format!("status:{}", e.get("state").and_then(Value::as_str)?)),
+                "status" => Some(format!(
+                    "status:{}",
+                    e.get("state").and_then(Value::as_str)?
+                )),
                 "switch" => Some(format!(
                     "switch:{}",
                     e.get("active_input").and_then(Value::as_str)?

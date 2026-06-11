@@ -44,7 +44,10 @@ cerastream/
 │       ├── src/engine.rs            # EngineControl impl: live program graph + bitrate loop + events
 │       ├── src/run.rs              # `run --config`: control plane + engine + shutdown ordering
 │       └── src/{notify,watchdog,supervise}.rs  # sd_notify + watchdog gating + simulated run loop
-├── packaging/systemd/cerastream.service  # Type=notify unit (WatchdogSec=90)
+├── packaging/                       # Debian .deb recipe (Task 37)
+│   ├── systemd/cerastream.service   # Type=notify unit (WatchdogSec=90)
+│   ├── postinst                     # fpm after-install: ceracoder.conf → cerastream.toml migration
+│   └── README.md                    # recipe doc (payload, Depends, migration contract)
 ├── bindings/typescript/            # @ceralive/cerastream (Bun + Zod, npm-published)
 ├── docs/                            # ARCHITECTURE, CRATES, adr/, boot-parity, notes/
 └── tests/
@@ -90,6 +93,7 @@ cargo test  -p cerastream-core --features webrtc --test webrtc_live   # SKIPs if
 | aarch64 cross-compile (reproducible sysroot: gcc-aarch64 + GStreamer + libsrt) | `ci/cross/` (`Dockerfile.aarch64` · `build-cross.sh` · [`README.md`](ci/cross/README.md)); CI job `cross-aarch64` in `.github/workflows/ci.yml` |
 | Per-platform hardware encoder validation (HAL property mapping + real encode) | [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) + `tests/hw-smoke.sh` (per-board: PASS / gated exit 77 / FAIL) |
 | `fallbackswitch` / gst-plugins-rs packaging decision (the `.deb` consequence) | [`docs/notes/gst-plugins-packaging.md`](docs/notes/gst-plugins-packaging.md) |
+| Debian `.deb` recipe (binary + bundled `fallbackswitch.so` + postinst migration) | `packaging/` + [`packaging/README.md`](packaging/README.md); CalVer build/publish in [`.github/workflows/publish-release.yml`](.github/workflows/publish-release.yml) |
 | Control-IPC wire format | [`docs/adr/ADR-0002-control-ipc.md`](docs/adr/ADR-0002-control-ipc.md) |
 | Control-IPC server (JSON-RPC/UDS, dispatch, event fan-out) | `crates/cerastream-ipc/src/` (`server` → `dispatch` → `EngineControl`; `bus` fans out events) |
 | Engine seam the IPC server drives | `crates/cerastream-ipc/src/engine.rs` (`EngineControl` trait — the **bin** implements it in `crates/cerastream/src/engine.rs`, Task 29) |

@@ -36,8 +36,9 @@ verbatim so it can be quoted without paraphrase:
 Concretely, that means **all** of the following must hold before `ceracoder` leaves
 the device image:
 
-- `REPOS=("srtla" "srt" "ceracoder" "CeraUI")` in `image-building-pipeline`'s
-  `fetch-debs.sh` must not drop `ceracoder`, and
+- `REPOS=("srtla" "srt" "ceracoder" "cerastream" "CeraUI")` in
+  `image-building-pipeline`'s `fetch-debs.sh` must not drop `ceracoder` (cerastream
+  was added once the generic profile passed — Task 37), and
 - the `ceracoder:` entry in [`../../versions.yaml`](../../versions.yaml) must not be
   removed,
 
