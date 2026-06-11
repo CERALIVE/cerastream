@@ -1,28 +1,39 @@
-import { NotImplementedError } from "./errors.js";
-import type { EventParams } from "./events.js";
-import type { HelloResult } from "./envelope.js";
-import type {
-	ListDevicesParams,
-	ListDevicesResult,
-	PreviewSessionParams,
-	PreviewSessionResult,
-	ReloadConfigParams,
-	ReloadConfigResult,
-	SetBitrateParams,
-	SetBitrateResult,
-	StartParams,
-	StartResult,
-	StopParams,
-	StopResult,
-	SubscribeEventsParams,
-	SubscribeEventsResult,
-	SwitchInputParams,
-	SwitchInputResult,
+import { CONTROL_SOCKET_PATH, PROTOCOL_VERSION } from "./constants.js";
+import {
+	helloResultSchema,
+	rpcErrorSchema,
+	rpcResponseSchema,
+	type HelloResult,
+	type RequestId,
+} from "./envelope.js";
+import {
+	CerastreamConnectionError,
+	CerastreamRpcError,
+	CerastreamTimeoutError,
+} from "./errors.js";
+import { eventParamsSchema, type EventParams } from "./events.js";
+import { controlSocketPath } from "./paths.js";
+import {
+	requestSchemas,
+	type EventTopic,
+	type ListDevicesParams,
+	type ListDevicesResult,
+	type PreviewSessionParams,
+	type PreviewSessionResult,
+	type ReloadConfigParams,
+	type ReloadConfigResult,
+	type SetBitrateParams,
+	type SetBitrateResult,
+	type StartParams,
+	type StartResult,
+	type StopParams,
+	type StopResult,
+	type SubscribeEventsParams,
+	type SubscribeEventsResult,
+	type SwitchInputParams,
+	type SwitchInputResult,
 } from "./messages.js";
-
-// The cerastream control-IPC client (ADR-0002). Contract-stub (Task 17): the
-// CerastreamClient interface IS the public method surface; `connect` is the sole
-// factory and throws NotImplementedError until the transport lands (Task 31).
+import { LineSocket } from "./transport.js";
 
 /** Options for {@link connect}. All optional — `connect({})` is valid. */
 export interface ConnectOptions {
@@ -30,10 +41,14 @@ export interface ConnectOptions {
 	socketPath?: string;
 	/** Client name/version reported in the mandatory `hello` handshake. */
 	client?: string;
-	/** Per-request timeout (ms). */
+	/** Per-request timeout (ms). Defaults to 10000. */
 	requestTimeoutMs?: number;
 	/** Auto-reconnect with capped backoff + re-subscribe on a dropped socket (ADR-0002 §6). */
 	autoReconnect?: boolean;
+	/** Initial reconnect backoff (ms). Defaults to 200. */
+	reconnectInitialDelayMs?: number;
+	/** Maximum reconnect backoff (ms). Defaults to 5000. */
+	reconnectMaxDelayMs?: number;
 }
 
 /** Handler invoked for each server-pushed `event` after `subscribeEvents`. */
@@ -86,14 +101,319 @@ export interface CerastreamClient {
 	close(): Promise<void>;
 }
 
+interface Pending {
+	method: string;
+	resolve(value: unknown): void;
+	reject(err: Error): void;
+	timer: ReturnType<typeof setTimeout>;
+}
+
+interface ActiveSubscription extends Subscription {
+	handler: EventHandler;
+	topics: EventTopic[];
+}
+
+const DEFAULTS = {
+	requestTimeoutMs: 10_000,
+	reconnectInitialDelayMs: 200,
+	reconnectMaxDelayMs: 5_000,
+} as const;
+
+class ClientImpl implements CerastreamClient {
+	hello!: HelloResult;
+
+	private socket: LineSocket | undefined;
+	private nextId = 1;
+	private readonly pending = new Map<RequestId, Pending>();
+	private readonly subscriptions = new Set<ActiveSubscription>();
+	private intentionalClose = false;
+	private reconnecting = false;
+
+	private readonly socketPath: string;
+	private readonly clientName: string;
+	private readonly requestTimeoutMs: number;
+	private readonly autoReconnect: boolean;
+	private readonly reconnectInitialDelayMs: number;
+	private readonly reconnectMaxDelayMs: number;
+
+	constructor(options: ConnectOptions) {
+		this.socketPath =
+			options.socketPath ?? safeControlSocketPath();
+		this.clientName = options.client ?? "@ceralive/cerastream";
+		this.requestTimeoutMs =
+			options.requestTimeoutMs ?? DEFAULTS.requestTimeoutMs;
+		this.autoReconnect = options.autoReconnect ?? false;
+		this.reconnectInitialDelayMs =
+			options.reconnectInitialDelayMs ?? DEFAULTS.reconnectInitialDelayMs;
+		this.reconnectMaxDelayMs =
+			options.reconnectMaxDelayMs ?? DEFAULTS.reconnectMaxDelayMs;
+	}
+
+	async init(): Promise<void> {
+		await this.openSocket();
+		this.hello = await this.handshake();
+	}
+
+	private async openSocket(): Promise<void> {
+		const socket = new LineSocket(this.socketPath);
+		try {
+			await socket.open({
+				onLine: (line) => this.onLine(line),
+				onClose: (err) => this.onClose(err),
+			});
+		} catch (err) {
+			throw new CerastreamConnectionError(
+				`failed to connect to cerastream control socket at ${this.socketPath}`,
+				err,
+			);
+		}
+		this.socket = socket;
+	}
+
+	private async handshake(): Promise<HelloResult> {
+		const raw = await this.rawRequest("hello", {
+			protocol: PROTOCOL_VERSION,
+			client: this.clientName,
+		});
+		return helloResultSchema.parse(raw);
+	}
+
+	start(params: StartParams): Promise<StartResult> {
+		return this.call("start", params);
+	}
+	stop(params?: StopParams): Promise<StopResult> {
+		return this.call("stop", params);
+	}
+	reloadConfig(params: ReloadConfigParams): Promise<ReloadConfigResult> {
+		return this.call("reload-config", params);
+	}
+	setBitrate(params: SetBitrateParams): Promise<SetBitrateResult> {
+		return this.call("set-bitrate", params);
+	}
+	switchInput(params: SwitchInputParams): Promise<SwitchInputResult> {
+		return this.call("switch-input", params);
+	}
+	listDevices(params?: ListDevicesParams): Promise<ListDevicesResult> {
+		return this.call("list-devices", params);
+	}
+	previewSession(
+		params: PreviewSessionParams,
+	): Promise<PreviewSessionResult> {
+		return this.call("preview-session", params);
+	}
+
+	async subscribeEvents(
+		params: SubscribeEventsParams,
+		handler: EventHandler,
+	): Promise<Subscription> {
+		const result = await this.call("subscribe-events", params);
+		const sub: ActiveSubscription = {
+			result,
+			handler,
+			topics: result.subscribed,
+			close: () => {
+				this.subscriptions.delete(sub);
+			},
+		};
+		this.subscriptions.add(sub);
+		return sub;
+	}
+
+	async close(): Promise<void> {
+		this.intentionalClose = true;
+		for (const sub of this.subscriptions) sub.close();
+		const conn = new CerastreamConnectionError("client closed");
+		this.rejectAllPending(conn);
+		this.socket?.close();
+		this.socket = undefined;
+	}
+
+	// Typed request: validate params, send, validate the result against the
+	// frozen Zod contract (TS → engine and engine → TS over the same schema).
+	private async call<M extends keyof typeof requestSchemas>(
+		method: M,
+		params: unknown,
+	): Promise<ReturnType<(typeof requestSchemas)[M]["result"]["parse"]>> {
+		const pair = requestSchemas[method];
+		const parsedParams = pair.params.parse(params);
+		const raw = await this.rawRequest(
+			method,
+			parsedParams as Record<string, unknown> | undefined,
+		);
+		return pair.result.parse(raw) as ReturnType<
+			(typeof requestSchemas)[M]["result"]["parse"]
+		>;
+	}
+
+	private rawRequest(
+		method: string,
+		params: unknown,
+	): Promise<unknown> {
+		const socket = this.socket;
+		if (!socket) {
+			return Promise.reject(
+				new CerastreamConnectionError("control connection is not open"),
+			);
+		}
+		const id = this.nextId++;
+		const envelope: Record<string, unknown> = {
+			jsonrpc: "2.0",
+			id,
+			method,
+		};
+		if (params !== undefined) envelope.params = params;
+
+		return new Promise<unknown>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				this.pending.delete(id);
+				reject(new CerastreamTimeoutError(method, this.requestTimeoutMs));
+			}, this.requestTimeoutMs);
+			this.pending.set(id, { method, resolve, reject, timer });
+			try {
+				socket.send(JSON.stringify(envelope));
+			} catch (err) {
+				clearTimeout(timer);
+				this.pending.delete(id);
+				reject(
+					new CerastreamConnectionError("failed to write request", err),
+				);
+			}
+		});
+	}
+
+	private onLine(line: string): void {
+		let msg: unknown;
+		try {
+			msg = JSON.parse(line);
+		} catch {
+			return; // a non-JSON line is not addressable to any request; drop it.
+		}
+		if (!isObject(msg)) return;
+
+		if (msg.method === "event") {
+			this.dispatchEvent(msg.params);
+			return;
+		}
+
+		if (!("id" in msg)) return;
+		const id = msg.id as RequestId | null;
+
+		if ("error" in msg) {
+			this.settleError(msg);
+			return;
+		}
+		if ("result" in msg && id != null) {
+			const pending = this.pending.get(id);
+			if (!pending) return;
+			this.pending.delete(id);
+			clearTimeout(pending.timer);
+			const parsed = rpcResponseSchema.safeParse(msg);
+			if (parsed.success) pending.resolve(parsed.data.result);
+			else pending.resolve((msg as { result: unknown }).result);
+		}
+	}
+
+	private settleError(msg: object): void {
+		const parsed = rpcErrorSchema.safeParse(msg);
+		if (!parsed.success) return;
+		const { id, error } = parsed.data;
+		const rpcErr = new CerastreamRpcError(
+			error.code,
+			error.message,
+			error.data?.code,
+			id,
+		);
+		if (id == null) return; // parse error with null id — no request to settle.
+		const pending = this.pending.get(id);
+		if (!pending) return;
+		this.pending.delete(id);
+		clearTimeout(pending.timer);
+		pending.reject(rpcErr);
+	}
+
+	private dispatchEvent(params: unknown): void {
+		const parsed = eventParamsSchema.safeParse(params);
+		if (!parsed.success) return;
+		const event = parsed.data;
+		for (const sub of this.subscriptions) {
+			if (sub.topics.includes(event.type)) sub.handler(event);
+		}
+	}
+
+	private onClose(err?: Error): void {
+		this.socket = undefined;
+		if (this.intentionalClose) return;
+		const conn = new CerastreamConnectionError(
+			"control connection lost",
+			err,
+		);
+		this.rejectAllPending(conn);
+		if (this.autoReconnect) void this.reconnectLoop();
+	}
+
+	private rejectAllPending(err: Error): void {
+		for (const [, pending] of this.pending) {
+			clearTimeout(pending.timer);
+			pending.reject(err);
+		}
+		this.pending.clear();
+	}
+
+	private async reconnectLoop(): Promise<void> {
+		if (this.reconnecting) return;
+		this.reconnecting = true;
+		let delay = this.reconnectInitialDelayMs;
+		while (!this.intentionalClose) {
+			await sleep(delay);
+			if (this.intentionalClose) break;
+			try {
+				await this.openSocket();
+				this.hello = await this.handshake();
+				await this.resubscribe();
+				this.reconnecting = false;
+				return;
+			} catch {
+				this.socket?.close();
+				this.socket = undefined;
+				delay = Math.min(delay * 2, this.reconnectMaxDelayMs);
+			}
+		}
+		this.reconnecting = false;
+	}
+
+	private async resubscribe(): Promise<void> {
+		const topics = new Set<EventTopic>();
+		for (const sub of this.subscriptions)
+			for (const t of sub.topics) topics.add(t);
+		if (topics.size === 0) return;
+		await this.rawRequest("subscribe-events", { topics: [...topics] });
+	}
+}
+
+function safeControlSocketPath(): string {
+	try {
+		return controlSocketPath();
+	} catch {
+		return CONTROL_SOCKET_PATH;
+	}
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null;
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Connect to the cerastream control socket, run the mandatory `hello`
  * handshake, and return a {@link CerastreamClient}.
- *
- * Contract-stub: throws {@link NotImplementedError} until Task 31.
  */
 export async function connect(
-	_options?: ConnectOptions,
+	options?: ConnectOptions,
 ): Promise<CerastreamClient> {
-	throw new NotImplementedError("connect");
+	const client = new ClientImpl(options ?? {});
+	await client.init();
+	return client;
 }

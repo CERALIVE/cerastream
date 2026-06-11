@@ -1,9 +1,84 @@
 # Changelog
 
-All notable changes to `@ceralive/cerastream` are documented here. The npm semver
-is the **schema's source of truth** (ADR-0002 §4): within protocol major
-`cerastream-ipc/1` the surface is additive-only; any removal or semantic change of
-an existing field bumps both the protocol major and the npm major.
+All notable changes to `@ceralive/cerastream` are documented here.
+
+## Versioning — SemVer on top of CalVer
+
+This package carries **two distinct version axes**; do not conflate them:
+
+1. **Wire-schema version** — `PROTOCOL_VERSION` (`cerastream-ipc/1`) +
+   `SCHEMA_VERSION`. This versions the JSON message shapes on the wire and is
+   pinned **cross-language** with the Rust engine (`crates/cerastream-ipc`) and
+   the conformance fixtures. Within protocol major `cerastream-ipc/1` the schema
+   is **additive-only** (ADR-0002 §4): new optional fields/methods/events are
+   backward-compatible; any removal or semantic change of an existing field bumps
+   the protocol major. It moves only in lockstep across both languages.
+
+2. **npm package version** — the `version` in `package.json`. This is the release
+   line of the bindings *library* and uses **CalVer** (`YYYY.MINOR.PATCH`),
+   matching the cerastream workspace and the CeraUI APT convention. **SemVer
+   intent applies within the CalVer string**: a backward-compatible feature is a
+   minor/patch (e.g. `2026.6.0` → `2026.6.1`), a breaking change to the *exported
+   TypeScript surface* bumps the CalVer minor/major and is called out here.
+   Release candidates use a `-rc.N` pre-release suffix and publish to the npm
+   `next` dist-tag; stable releases publish to `latest`.
+
+Publishing is tag-driven (`.github/workflows/publish-bindings.yml`): a
+`bindings-vYYYY.M.P[-rc.N]` tag builds, tests (incl. the live engine), guards the
+tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
+(the `@ceralive` org is not yet provisioned) the workflow performs a registry
+**dry-run** instead — the pipeline stays green and the publish becomes a one-line
+change once the org + token land.
+
+## [2026.6.0-rc.1] — 2026-06-11
+
+Full IPC client implementation (plan Task 31). The frozen v0.1.0-stub schema is
+unchanged; this release adds the **runtime client + transport** behind it and the
+**npm publish pipeline**. First publish is a release candidate (`next` dist-tag)
+pending the CeraUI cutover (Task 32).
+
+### Added
+
+- **Bun-native IPC client** (`client.ts`): `connect()` opens the control UDS, runs
+  the mandatory `hello` handshake, and returns a `CerastreamClient` driving all
+  eight v1 methods plus a typed event stream. Each request validates its params
+  and result against the frozen Zod contract, so TS and the engine agree over the
+  same bytes in both directions.
+- **NDJSON/UDS transport** (`transport.ts`, internal): newline framing with the
+  1 MiB per-line cap (mirrors the Rust `LinesCodecError::MaxLineLengthExceeded`),
+  Bun-native sockets, zero node-gyp/native deps.
+- **Auto-reconnect** (`ConnectOptions.autoReconnect`): capped exponential backoff,
+  re-handshake, and re-subscribe of the active topic union on a dropped socket
+  (ADR-0002 §6).
+- **Typed event subscriptions** (`subscribeEvents`): per-topic dispatch over the
+  discriminated `eventParamsSchema`; `Subscription.close()` is idempotent.
+- **Path/exec helpers** (`paths.ts`): `resolveIpcDir` (override → `CERASTREAM_IPC_DIR`
+  → default), `controlSocketPath`, `previewSocketPath`, `getCerastreamExec`.
+- **Config helpers** (`config.ts`): `writeCerastreamConfig`, `readCerastreamConfig`,
+  `serializeCerastreamConfig`, `migrateCerastreamConfig` — the unified config IS the
+  `start` params, so stored profile and wire shape cannot drift.
+- **Error classes** (`errors.ts`): `CerastreamRpcError` (numeric + string
+  `data.code`), `CerastreamConnectionError`, `CerastreamTimeoutError`.
+- **npm publish pipeline**: tag-driven `publish-bindings.yml` (build + test + live
+  engine + tarball guard + `npm publish --provenance`, with a dry-run fallback) and
+  a `bindings-live` CI job that builds the engine and runs the live E2E.
+
+### Changed
+
+- npm package version moved from the `0.1.0-stub` placeholder to CalVer
+  `2026.6.0-rc.1` (see "Versioning" above). `SCHEMA_VERSION` is unchanged — it now
+  explicitly denotes the cross-language **wire-schema** version, not the package
+  release.
+
+### Removed
+
+- The Task 17 stub-honesty test (`tests/stub-honest.test.ts`). Its sole premise —
+  every executable function throws `NotImplementedError` — was deleted when the
+  transport landed. It is replaced by `tests/client-helpers.test.ts` (real
+  path/config behavior + `connect` failing loud with `CerastreamConnectionError`),
+  `tests/client-live.test.ts` (live-engine E2E), and
+  `tests/transport-reconnect.test.ts` (reconnect/backoff). `NotImplementedError`
+  remains an exported symbol (frozen surface).
 
 ## [0.1.0-stub] — 2026-06-10
 
@@ -44,4 +119,5 @@ Every executable function (`connect` + the path/exec helpers) throws
 `NotImplementedError`. No behavior is implemented — Wave-3 Rust tasks consume the
 **schema**, not behavior. Enforced by `tests/stub-honest.test.ts`.
 
+[2026.6.0-rc.1]: #2026.6.0-rc.1--2026-06-11
 [0.1.0-stub]: #010-stub--2026-06-10

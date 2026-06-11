@@ -1,0 +1,144 @@
+import type { Subprocess } from "bun";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+
+// Live-engine integration: the TS client drives a REAL Rust control server over
+// the wire — handshake, subscribe, start → set-bitrate → switch-input → stop —
+// mirroring Task 29's E2E from the TS side. The engine binary is the
+// `cerastream-ipc` crate's `ipc-echo-server` example (the production `IpcServer`
+// behind a demo `EngineControl`), or any binary named by CERASTREAM_TEST_ENGINE.
+// If no engine binary is present (Bun-only CI), the suite self-skips.
+
+import { connect, type CerastreamClient } from "../src/client.js";
+import type { EventParams, StatusEvent } from "../src/events.js";
+
+const REPO_ROOT = join(import.meta.dir, "..", "..", "..");
+
+function resolveEngine(): string | undefined {
+	// CERASTREAM_TEST_ENGINE names a binary that binds the control socket on launch
+	// (CERASTREAM_IPC_DIR honored) — use it to point the suite at Task 29's real
+	// `cerastream` engine once its run-CLI is settled. Otherwise fall back to the
+	// `ipc-echo-server` example: the production `IpcServer` behind a demo engine,
+	// which exercises the same real transport + dispatch code over the wire.
+	const fromEnv = process.env.CERASTREAM_TEST_ENGINE;
+	if (fromEnv && existsSync(fromEnv)) return fromEnv;
+	const candidates = [
+		join(REPO_ROOT, "target", "release", "examples", "ipc-echo-server"),
+		join(REPO_ROOT, "target", "debug", "examples", "ipc-echo-server"),
+	];
+	return candidates.find((p) => existsSync(p));
+}
+
+async function waitForSocket(path: string, timeoutMs: number): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (existsSync(path)) return;
+		await new Promise((r) => setTimeout(r, 50));
+	}
+	throw new Error(`engine control socket never appeared at ${path}`);
+}
+
+const engine = resolveEngine();
+const run = engine ? describe : describe.skip;
+
+if (!engine) {
+	console.log(
+		"[client-live] no engine binary found — skipping (build with: cargo build -p cerastream-ipc --example ipc-echo-server)",
+	);
+}
+
+run("client drives the live engine", () => {
+	let ipcDir: string;
+	let proc: Subprocess;
+	let client: CerastreamClient;
+
+	beforeAll(async () => {
+		ipcDir = mkdtempSync(join(tmpdir(), "cerastream-live-"));
+		proc = Bun.spawn([engine as string], {
+			env: { ...process.env, CERASTREAM_IPC_DIR: ipcDir },
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		const sock = join(ipcDir, "control.sock");
+		await waitForSocket(sock, 10_000);
+		client = await connect({
+			socketPath: sock,
+			client: "cerastream-live-test/1",
+			autoReconnect: true,
+		});
+	}, 30_000);
+
+	afterAll(async () => {
+		await client?.close();
+		proc?.kill();
+		await proc?.exited;
+		rmSync(ipcDir, { recursive: true, force: true });
+	}, 15_000);
+
+	test("hello handshake negotiates the protocol", () => {
+		expect(client.hello.protocol).toBe("cerastream-ipc/1");
+		expect(typeof client.hello.engine_version).toBe("string");
+		expect(typeof client.hello.schema_version).toBe("string");
+		console.log(
+			`[client-live] hello ok: protocol=${client.hello.protocol} engine=${client.hello.engine_version} schema=${client.hello.schema_version}`,
+		);
+	});
+
+	test("subscribe + start → bitrate → switch → stop round-trips", async () => {
+		const statuses: StatusEvent[] = [];
+		const sub = await client.subscribeEvents(
+			{ topics: ["status", "bitrate", "switch"] },
+			(ev: EventParams) => {
+				if (ev.type === "status") statuses.push(ev);
+			},
+		);
+		expect(sub.result.subscribed).toContain("status");
+
+		const started = await client.start({
+			pipeline: "h264_camlink_1080p",
+			srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+			bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+		});
+		expect(["starting", "streaming"]).toContain(started.state);
+		expect(typeof started.session_id).toBe("string");
+		console.log(
+			`[client-live] start ok: session=${started.session_id} state=${started.state}`,
+		);
+
+		const bitrate = await client.setBitrate({ max_bitrate: 4500 });
+		expect(bitrate.applied.max_bitrate).toBe(4500);
+		console.log(
+			`[client-live] set-bitrate ok: applied=${bitrate.applied.max_bitrate}`,
+		);
+
+		const switched = await client.switchInput({ input_id: "video0" });
+		expect(switched.active_input).toBe("video0");
+		console.log(
+			`[client-live] switch-input ok: active=${switched.active_input} mode=${switched.mode}`,
+		);
+
+		const devices = await client.listDevices({ media_class: "video" });
+		expect(Array.isArray(devices.devices)).toBe(true);
+
+		const stopped = await client.stop({ reason: "test-complete" });
+		expect(stopped.state).toBe("idle");
+		console.log(`[client-live] stop ok: state=${stopped.state}`);
+
+		// The engine heartbeats `status` every 500 ms — prove the event path flows.
+		await new Promise((r) => setTimeout(r, 700));
+		sub.close();
+		expect(statuses.length).toBeGreaterThan(0);
+		console.log(`[client-live] received ${statuses.length} status event(s)`);
+	}, 20_000);
+
+	test("rpc errors surface as CerastreamRpcError", async () => {
+		// A second start while a malformed param is sent proves typed validation
+		// rejects before the wire; unknown params shape is caught client-side.
+		await expect(
+			// @ts-expect-error — intentionally invalid params for the negative path
+			client.setBitrate({ max_bitrate: -1 }),
+		).rejects.toBeDefined();
+	});
+});

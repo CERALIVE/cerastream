@@ -1,7 +1,7 @@
 {
   "name": "@ceralive/cerastream",
-  "version": "0.1.0-stub",
-  "description": "Type-safe TypeScript bindings + control-IPC schema for the cerastream Rust streaming engine (contract-first stub). See ADR-0002.",
+  "version": "2026.6.0-rc.1",
+  "description": "Type-safe TypeScript bindings + IPC client for the cerastream Rust streaming engine (JSON-RPC 2.0 / NDJSON over UDS). See ADR-0002.",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

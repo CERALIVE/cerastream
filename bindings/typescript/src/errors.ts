@@ -12,6 +12,57 @@ export class NotImplementedError extends Error {
 	}
 }
 
+/**
+ * Thrown when the engine returns a JSON-RPC error response (Task 31). Carries the
+ * numeric JSON-RPC code, the stable string `data.code` (a {@link RpcErrorCode}
+ * when it is a member of the frozen Tier-1 enum, or a transport-tier protocol
+ * string such as `cerastream.protocol.parse_error`), and the human message.
+ */
+export class CerastreamRpcError extends Error {
+	/** Numeric JSON-RPC `error.code`. */
+	readonly code: number;
+	/** Stable string `error.data.code`, when the server supplied one. */
+	readonly dataCode: string | undefined;
+	/** The request id this error answered, when present. */
+	readonly requestId: number | string | null;
+
+	constructor(
+		code: number,
+		message: string,
+		dataCode: string | undefined,
+		requestId: number | string | null,
+	) {
+		super(message);
+		this.name = "CerastreamRpcError";
+		this.code = code;
+		this.dataCode = dataCode;
+		this.requestId = requestId;
+	}
+}
+
+/**
+ * Thrown when the control connection is lost (socket closed/errored) while a
+ * request was in flight, or when {@link connect} cannot reach the engine and
+ * auto-reconnect is disabled.
+ */
+export class CerastreamConnectionError extends Error {
+	/** The underlying transport error, when there was one. */
+	readonly cause: unknown;
+	constructor(message: string, cause?: unknown) {
+		super(message);
+		this.name = "CerastreamConnectionError";
+		this.cause = cause;
+	}
+}
+
+/** Thrown when a request exceeds the configured per-request timeout. */
+export class CerastreamTimeoutError extends Error {
+	constructor(method: string, timeoutMs: number) {
+		super(`request \`${method}\` timed out after ${timeoutMs}ms`);
+		this.name = "CerastreamTimeoutError";
+	}
+}
+
 // ---- Tier 1: synchronous RPC errors (error response) ----
 // Stable string `error.data.code` namespaced cerastream.<domain>.<reason>.
 export const rpcErrorCodeSchema = z.enum([

@@ -14,9 +14,12 @@ dep. CeraUI's backend (Task 32) and the Rust IPC server (Task 22) both derive
 from this contract; the Rust `serde` types mirror these schemas — the JSON shape
 on the wire is the contract, not any Rust type.
 
-**v0.1.0-stub — contract-first.** Schemas/types/constants are real and **frozen**.
-Every *function* (`connect` + path/exec helpers) throws `NotImplementedError`
-until Task 31. Wave-3 Rust tasks consume the **schema**, not behavior.
+**Schema frozen; client implemented (Task 31).** Schemas/types/constants are real
+and **frozen**. `connect()` + the path/exec/config helpers now drive that contract
+over a Bun-native NDJSON/UDS transport (no native deps). `NotImplementedError`
+stays exported (frozen surface) but guards nothing. npm version is CalVer
+(`2026.6.0-rc.1`); the wire-schema version (`SCHEMA_VERSION`) is a separate,
+cross-language-pinned axis — see `CHANGELOG.md` "Versioning".
 
 ## PUBLIC API SURFACE
 
@@ -25,13 +28,15 @@ Full enumeration: [`API.md`](./API.md) (the F1 audit reference). Summary:
 | Module | Exports |
 |--------|---------|
 | `constants.ts` | protocol/socket/version constants, config defaults, 1 MiB line cap |
-| `errors.ts` | `NotImplementedError`, Tier 1 RPC codes, Tier 2 runtime codes |
+| `errors.ts` | `NotImplementedError`, `CerastreamRpcError`/`CerastreamConnectionError`/`CerastreamTimeoutError`, Tier 1 RPC codes, Tier 2 runtime codes |
 | `envelope.ts` | JSON-RPC request/response/error/event + `hello` schemas |
 | `types.ts` | domain enums, unified `cerastreamConfigSchema`, device/stats |
 | `messages.ts` | the 8 v1 methods (params + result), `requestSchemas`, `V1_METHODS` |
 | `events.ts` | the 7 event payloads, `eventParamsSchema`, `EVENT_TOPICS` |
-| `paths.ts` | socket-path + engine-exec helpers (stub) |
-| `client.ts` | `CerastreamClient` interface + `connect()` factory (stub) |
+| `paths.ts` | socket-path + engine-exec helpers |
+| `config.ts` | persisted-config write/read/serialize/migrate helpers |
+| `client.ts` | `CerastreamClient` interface + `connect()` factory (Bun-native UDS) |
+| `transport.ts` | internal NDJSON/UDS line framing (not exported from index) |
 
 ## SOURCE OF TRUTH
 
@@ -49,16 +54,27 @@ schema there first, then mirror it here in the same change.
   optional fields / methods / events are minor; any removal or semantic change
   bumps both the protocol major and the npm major. Exported surface is **frozen**.
 - **No `any`.** Strict TS (`noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`).
-- **Stub honesty:** every executable function throws `NotImplementedError`. Do
-  not add behavior in this package until Task 31.
+- **Bun-native runtime.** The client/transport use Bun sockets only — no
+  node-gyp/native deps, no `gst`/FFI. Keep the published surface dependency-free.
 
 ## COMMANDS
 
 ```bash
 bun install
 bun run typecheck   # tsc --noEmit
-bun test            # 5 guard suites (round-trip, stub-honest, count, skew, ipc-conformance)
+bun test            # 6 guard suites (see TESTS); the live-engine suite self-skips
+                    # unless an engine binary is present (see below)
 bun run build       # emit dist/
+```
+
+The live-engine suite spawns a real control server. To run it, build the engine
+example first (the CI `bindings-live` job does this):
+
+```bash
+cargo build -p cerastream-ipc --example ipc-echo-server   # from the repo root
+cd bindings/typescript && bun test                        # live suite now runs
+# or point at Task 29's real engine once its run-CLI is settled:
+CERASTREAM_TEST_ENGINE=/path/to/cerastream bun test
 ```
 
 ## TESTS
@@ -66,10 +82,12 @@ bun run build       # emit dist/
 | File | Guards |
 |------|--------|
 | `tests/schema-roundtrip.test.ts` | every envelope/message/event sample parses + re-parses stably |
-| `tests/stub-honest.test.ts` | every stub throws `NotImplementedError` (no leaked behavior) |
 | `tests/contract-count.test.ts` | 8 methods + 7 events + 8/7 error codes all represented (count assertion) |
 | `tests/cerastream-bindings-skew.test.ts` | **template** Task 32 lifts into CeraUI — guards the exact import surface |
-| `tests/ipc-conformance.test.ts` | parses every Rust-emitted fixture in `fixtures/ipc/` against the matching Zod schema (cross-language conformance) |
+| `tests/ipc-conformance.test.ts` | parses every Rust-emitted fixture against the matching Zod schema, **both directions** (decode + re-encode == engine bytes) |
+| `tests/client-helpers.test.ts` | path/config helper behavior + `connect` fails loud with `CerastreamConnectionError` |
+| `tests/client-live.test.ts` | live-engine E2E: hello → subscribe → start → set-bitrate → switch → stop (self-skips with no engine) |
+| `tests/transport-reconnect.test.ts` | auto-reconnect re-handshakes + re-subscribes after a drop; backoff is bounded |
 
 The `fixtures/ipc/` corpus is **generated** by the Rust IPC server
 (`crates/cerastream-ipc/tests/conformance.rs`) and committed — never hand-edit it.
@@ -80,9 +98,10 @@ It is the shared bytes both languages round-trip; regenerate via
 
 - Don't add a sibling `link:` from CeraUI to this package — it is an npm package
   by design (Decision 13).
-- Don't implement client/transport behavior here before Task 31 — keep stubs
-  honest.
+- Don't add a native/node-gyp dependency — the transport is Bun-native by design.
 - Don't remove/rename an exported symbol — frozen surface; additive-only.
+- Don't auto-pick `target/*/cerastream` for the live test — its run-CLI is owned
+  by Task 29; use the `ipc-echo-server` example or `CERASTREAM_TEST_ENGINE`.
 - Don't let the schema drift from `schema.md` — update both together.
 - Don't edit `dist/` — generated by `bun run build`.
 - Rule D: nothing here may reference a path above this repo's checkout root.

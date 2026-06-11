@@ -10,12 +10,12 @@ zero native dependencies.
 - The seven server-push event payloads (discriminated union)
 - Two-tier error codes (Tier 1 RPC + Tier 2 runtime, 1:1 with CeraUI)
 - A unified engine config schema (= `start` params)
-- A `CerastreamClient` interface + `connect()` factory
+- A `CerastreamClient` interface + `connect()` factory (Bun-native UDS transport)
 
-> **v0.1.0-stub — contract-first.** The Zod schemas, types, and constants are
-> real and **frozen**. Every *function* (`connect` + path/exec helpers) throws
-> `NotImplementedError` until the transport implementation lands (plan Task 31).
-> Wave-3 Rust tasks consume the **schema**, not behavior.
+> **Schema + client.** The Zod schemas, types, and constants are the **frozen**
+> wire contract; `connect()` drives that contract over a Bun-native NDJSON/UDS
+> transport (no native deps). The schema shape is unchanged from the v0.1.0-stub
+> freeze — this release adds the runtime client behind it (plan Task 31).
 
 See [`API.md`](./API.md) for the full exported surface, ADR-0002
 ([`../../docs/adr/ADR-0002-control-ipc.md`](../../docs/adr/ADR-0002-control-ipc.md))
@@ -49,17 +49,40 @@ const params = startParamsSchema.parse({
 const event = eventParamsSchema.parse(incomingNotification.params); // typed by `type`
 ```
 
-The client factory is a stub until Task 31:
+Drive the engine through the control plane:
 
 ```ts
 import { connect } from "@ceralive/cerastream";
 
-await connect({}); // throws NotImplementedError (by design, v0.1.0-stub)
+const client = await connect({ autoReconnect: true }); // hello handshake runs here
+console.log(client.hello.engine_version);
+
+const sub = await client.subscribeEvents({ topics: ["status", "bitrate"] }, (ev) => {
+  if (ev.type === "bitrate") console.log("bitrate", ev.current_bitrate);
+});
+
+await client.start({
+  pipeline: "h264_camlink_1080p",
+  srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+  bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+});
+await client.setBitrate({ max_bitrate: 4500 });
+await client.switchInput({ input_id: "video0" });
+await client.stop();
+
+sub.close();
+await client.close(); // closes the connection; never respawns the engine (ADR-0005)
 ```
 
-## Versioning
+`connect()` honors `socketPath` (default: the resolved `/run/cerastream/control.sock`),
+`requestTimeoutMs`, and `autoReconnect` (capped backoff + re-handshake + re-subscribe).
+The engine is a systemd-owned service — the client connects, it never spawns it.
 
-npm semver tracks the schema (ADR-0002 §4). Within protocol major
-`cerastream-ipc/1` the surface is **additive-only**. The exported surface is
-frozen as of this stub; new surface is added additively. See
-[`CHANGELOG.md`](./CHANGELOG.md).
+## Versioning — SemVer on top of CalVer
+
+Two version axes, kept separate: the **wire-schema version** (`PROTOCOL_VERSION` +
+`SCHEMA_VERSION`) is pinned cross-language with the Rust engine and is additive-only
+within `cerastream-ipc/1`; the **npm package version** (`package.json`) is CalVer
+(`YYYY.MINOR.PATCH`) for the library release line, with SemVer intent applied to the
+exported TypeScript surface. Release candidates use `-rc.N` (npm `next` dist-tag).
+Full policy + the tag-driven publish pipeline: [`CHANGELOG.md`](./CHANGELOG.md).
