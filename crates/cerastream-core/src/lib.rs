@@ -7,6 +7,8 @@
 //! Scaffold only — no engine code yet (Task 16 stands up empty-but-compiling
 //! crates; the graph builder lands in later waves).
 
+pub mod config;
+
 /// Crate version (CalVer), surfaced so the bin can report a coherent build string.
 #[must_use]
 pub fn version() -> &'static str {

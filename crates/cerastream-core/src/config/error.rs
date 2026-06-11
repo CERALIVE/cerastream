@@ -116,7 +116,10 @@ pub enum ConfigError {
     },
 
     #[error("failed to parse {format} config: {message}")]
-    Parse { format: ConfigFormat, message: String },
+    Parse {
+        format: ConfigFormat,
+        message: String,
+    },
 
     #[error("invalid configuration:\n{0}")]
     Validation(#[from] ValidationErrors),

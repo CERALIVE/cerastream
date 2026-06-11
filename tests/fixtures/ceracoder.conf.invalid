@@ -1,0 +1,11 @@
+# Legacy ceracoder config with an out-of-range value.
+# latency 50 is below the 100 ms floor -> must yield a srt.latency field error
+# (no silent fallback to the default).
+
+[general]
+min_bitrate = 500
+max_bitrate = 6000
+balancer = adaptive
+
+[srt]
+latency = 50

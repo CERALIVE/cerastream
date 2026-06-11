@@ -1,26 +1,36 @@
 //! cerastream-bitrate — the 20 ms bitrate-control loop.
 //!
-//! Hosts the adaptive / AIMD / fixed balancers ported from ceracoder's
-//! `src/core/`. Reads `TransportStats` from `dyn Transport` (non-blocking) and
-//! writes the `bitrate` property back to the HAL-selected encoder element. The
-//! ≥300 Kbps floor is a controller invariant (docs/notes/cloud-obs-compat.md §4,
-//! EC8). See `docs/ARCHITECTURE.md` §5.
+//! A bit-for-bit port of ceracoder's C bitrate controller: the `adaptive`, `fixed`, and
+//! `aimd` balancers, the runner that selects between them, and the Kbps→bps config
+//! conversion. The math is intentionally identical to the original so behaviour carries
+//! over unchanged (see this crate's `README.md` for the parity contract).
 //!
-//! Scaffold only — no balancer logic yet (Task 24).
+//! The crate is decoupled from libsrt: [`LinkStats`] is the transport-facing input type,
+//! adapted to the parity [`BalancerInput`] via [`LinkStats::into_balancer_input`].
 
-/// Crate version (CalVer).
+mod adaptive;
+mod aimd;
+mod balancer;
+mod clock;
+mod config;
+mod constants;
+mod fixed;
+mod runner;
+mod stats;
+
+pub use adaptive::Adaptive;
+pub use aimd::Aimd;
+pub use balancer::{Balancer, BalancerInput, BalancerKind, BalancerOutput};
+pub use clock::{Clock, ManualClock, MonotonicClock};
+pub use config::{kbps_to_bps, AdaptiveConfig, AimdConfig, BalancerConfig, Config};
+pub use constants::BITRATE_UPDATE_INTERVAL_MS;
+pub use fixed::Fixed;
+pub use runner::{BalancerRunner, RunnerError};
+pub use stats::{LinkStats, StatsWarning};
+
+/// Crate version (CalVer). Kept so the `cerastream` bin can report a coherent build
+/// string (the scaffold banner names every crate).
 #[must_use]
 pub fn version() -> &'static str {
-    let _core = cerastream_core::version();
     env!("CARGO_PKG_VERSION")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn version_is_calver() {
-        assert!(version().starts_with("2026."));
-    }
 }

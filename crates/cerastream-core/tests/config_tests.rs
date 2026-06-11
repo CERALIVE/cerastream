@@ -1,0 +1,201 @@
+//! Config TDD suite: defaults (transcribed from ceracoder
+//! `tests/test_integration.c`), native TOML, legacy-INI migration round-trips,
+//! and range/field-path validation.
+
+use cerastream_core::config::{
+    config_bitrate_bps, Balancer, Config, ConfigError, InputMode, PreviewTier, SRT_LATENCY_MIN,
+};
+
+const INI_EXAMPLE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/fixtures/ceracoder.conf.example"
+));
+const TOML_GOLDEN: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/fixtures/cerastream.toml"
+));
+const INI_INVALID: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/fixtures/ceracoder.conf.invalid"
+));
+
+// Transcribed from test_integration.c:test_config_load — config_init_defaults.
+#[test]
+fn defaults_match_ceracoder_config_init_defaults() {
+    let cfg = Config::default();
+
+    assert_eq!(cfg.general.min_bitrate, 300);
+    assert_eq!(cfg.general.max_bitrate, 6000);
+    assert_eq!(cfg.general.balancer, Balancer::Adaptive);
+    assert_eq!(cfg.srt.latency, 2000);
+
+    assert_eq!(cfg.adaptive.incr_step, 30);
+    assert_eq!(cfg.adaptive.decr_step, 100);
+    assert_eq!(cfg.adaptive.incr_interval, 500);
+    assert_eq!(cfg.adaptive.decr_interval, 200);
+
+    assert_eq!(cfg.aimd.incr_step, 50);
+    assert!(cfg.aimd.decr_mult > 0.74 && cfg.aimd.decr_mult < 0.76);
+}
+
+// Transcribed from test_integration.c:test_config_bitrate_conversion.
+#[test]
+fn bitrate_conversion_kbps_to_bps() {
+    assert_eq!(config_bitrate_bps(500), 500_000);
+    assert_eq!(config_bitrate_bps(6000), 6_000_000);
+    assert_eq!(config_bitrate_bps(1), 1_000);
+}
+
+#[test]
+fn cerastream_default_sections_present() {
+    let cfg = Config::default();
+    assert_eq!(cfg.ipc.socket_dir, "/run/cerastream");
+    assert!(cfg.preview.enabled);
+    assert_eq!(cfg.preview.tier, PreviewTier::Webcodecs);
+    assert_eq!(cfg.switching.mode, InputMode::Manual);
+}
+
+#[test]
+fn ini_example_parses() {
+    let cfg = Config::from_ini_str(INI_EXAMPLE).expect("example INI must parse");
+    assert_eq!(cfg.general.min_bitrate, 500);
+    assert_eq!(cfg.general.max_bitrate, 6000);
+    assert_eq!(cfg.general.balancer, Balancer::Adaptive);
+    assert_eq!(cfg.srt.latency, 2000);
+    // loss_threshold is omitted in the example -> default
+    assert!((cfg.adaptive.loss_threshold - 0.5).abs() < f64::EPSILON);
+    assert!((cfg.aimd.decr_mult - 0.75).abs() < f64::EPSILON);
+}
+
+// EXPECTED OUTCOME #1: the example parses via the INI path and the resulting
+// struct equals the TOML-equivalent fixture.
+#[test]
+fn ini_example_equals_toml_fixture() {
+    let from_ini = Config::from_ini_str(INI_EXAMPLE).expect("INI parse");
+    let from_toml = Config::from_toml_str(TOML_GOLDEN).expect("TOML parse");
+    assert_eq!(from_ini, from_toml);
+}
+
+// EXPECTED OUTCOME #2: migrate (parse INI -> serialize TOML) round-trips to an
+// equal struct on re-parse, and the serialization is byte-stable (golden).
+#[test]
+fn migrate_roundtrip_equality() {
+    let from_ini = Config::from_ini_str(INI_EXAMPLE).expect("INI parse");
+    let toml = from_ini.to_toml_string().expect("serialize TOML");
+    let reparsed = Config::from_toml_str(&toml).expect("re-parse TOML");
+    assert_eq!(from_ini, reparsed);
+    assert_eq!(
+        toml, TOML_GOLDEN,
+        "serialization drifted from golden fixture"
+    );
+}
+
+// EXPECTED OUTCOME #3: a range violation (latency 50, below the 100 floor) yields
+// a field-path error, not a silent default-substitution.
+#[test]
+fn latency_below_floor_is_field_error() {
+    let err = Config::from_ini_str(INI_INVALID).expect_err("latency 50 must be rejected");
+    let ConfigError::Validation(errs) = err else {
+        panic!("expected a validation error, got {err:?}");
+    };
+    let field = errs
+        .field("srt.latency")
+        .expect("error must be addressed to srt.latency");
+    assert!(
+        field.message.contains(&SRT_LATENCY_MIN.to_string()),
+        "message should cite the {SRT_LATENCY_MIN} ms floor: {}",
+        field.message
+    );
+    assert!(
+        field.message.contains("50"),
+        "message should cite the bad value"
+    );
+}
+
+#[test]
+fn latency_below_floor_via_toml_also_rejected() {
+    let err = Config::from_toml_str("[srt]\nlatency = 50\n").expect_err("must reject");
+    let ConfigError::Validation(errs) = err else {
+        panic!("expected validation error");
+    };
+    assert!(errs.field("srt.latency").is_some());
+}
+
+#[test]
+fn missing_keys_fall_back_to_defaults() {
+    let cfg = Config::from_toml_str("[general]\nmax_bitrate = 8000\n").expect("parse");
+    assert_eq!(cfg.general.max_bitrate, 8000);
+    assert_eq!(cfg.general.min_bitrate, 300);
+    assert_eq!(cfg.general.balancer, Balancer::Adaptive);
+    assert_eq!(cfg.srt.latency, 2000);
+}
+
+#[test]
+fn invalid_numeric_value_is_typed_error_not_zero() {
+    let err = Config::from_ini_str("[general]\nmin_bitrate = notanumber\n")
+        .expect_err("non-numeric value must be rejected");
+    let ConfigError::Validation(errs) = err else {
+        panic!("expected validation error");
+    };
+    assert!(errs.field("general.min_bitrate").is_some());
+}
+
+#[test]
+fn unknown_keys_and_sections_are_ignored() {
+    let cfg = Config::from_ini_str(
+        "[general]\nmin_bitrate = 700\nunknown_key = 1\n\n[mystery]\nfoo = bar\n",
+    )
+    .expect("unknown keys ignored, known keys applied");
+    assert_eq!(cfg.general.min_bitrate, 700);
+}
+
+#[test]
+fn min_greater_than_max_is_field_error() {
+    let err = Config::from_toml_str("[general]\nmin_bitrate = 9000\nmax_bitrate = 6000\n")
+        .expect_err("min > max must be rejected");
+    let ConfigError::Validation(errs) = err else {
+        panic!("expected validation error");
+    };
+    assert!(errs.field("general.min_bitrate").is_some());
+}
+
+#[test]
+fn unknown_balancer_is_field_error() {
+    let err = Config::from_ini_str("[general]\nbalancer = bogus\n").expect_err("must reject");
+    let ConfigError::Validation(errs) = err else {
+        panic!("expected validation error");
+    };
+    assert!(errs.field("general.balancer").is_some());
+}
+
+#[test]
+fn reload_rereads_from_disk() {
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("cerastream-reload-{}.toml", std::process::id()));
+    std::fs::write(&path, "[general]\nmax_bitrate = 4000\n").expect("write");
+    let first = Config::reload(&path).expect("first read");
+    assert_eq!(first.general.max_bitrate, 4000);
+
+    std::fs::write(&path, "[general]\nmax_bitrate = 12000\n").expect("rewrite");
+    let second = Config::reload(&path).expect("second read");
+    assert_eq!(second.general.max_bitrate, 12000);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn load_dispatches_on_extension() {
+    let dir = std::env::temp_dir();
+    let toml_path = dir.join(format!("cerastream-load-{}.toml", std::process::id()));
+    std::fs::write(&toml_path, TOML_GOLDEN).expect("write toml");
+    let from_toml = Config::load(&toml_path).expect("load toml");
+
+    let ini_path = dir.join(format!("cerastream-load-{}.conf", std::process::id()));
+    std::fs::write(&ini_path, INI_EXAMPLE).expect("write ini");
+    let from_ini = Config::load(&ini_path).expect("load ini");
+
+    assert_eq!(from_toml, from_ini);
+
+    let _ = std::fs::remove_file(&toml_path);
+    let _ = std::fs::remove_file(&ini_path);
+}

@@ -1,0 +1,385 @@
+//! Engine configuration: native TOML with transparent legacy-INI migration.
+//!
+//! The schema mirrors ceracoder's `config.c` (`[general] [srt] [adaptive] [aimd]`)
+//! and extends it with cerastream-only sections (`[ipc] [preview] [switching]`).
+//! Defaults match `config.c:config_init_defaults`; field names align with the
+//! `@ceralive/cerastream` IPC contract (ADR-0002 / `docs/adr/schema.md`).
+//!
+//! Two formats are supported: **TOML** (native, read+write) and **INI** (legacy
+//! ceracoder, read-only — migrated to TOML via [`migrate_file`]). There is no
+//! YAML/JSON format. Missing keys fall back to defaults (ceracoder semantics); a
+//! present-but-invalid value is a typed [`ConfigError`], never a silent default.
+
+mod error;
+mod ini;
+
+pub use error::{ConfigError, ConfigFormat, FieldError, ValidationErrors};
+
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+// Defaults — ceracoder config.c:config_init_defaults (DEF_* macros).
+const DEF_MIN_BITRATE: u32 = 300;
+const DEF_MAX_BITRATE: u32 = 6000;
+const DEF_SRT_LATENCY: u32 = 2000;
+const DEF_ADAPTIVE_INCR_STEP: u32 = 30;
+const DEF_ADAPTIVE_DECR_STEP: u32 = 100;
+const DEF_ADAPTIVE_INCR_INT: u32 = 500;
+const DEF_ADAPTIVE_DECR_INT: u32 = 200;
+const DEF_ADAPTIVE_LOSS_TH: f64 = 0.5;
+const DEF_AIMD_INCR_STEP: u32 = 50;
+const DEF_AIMD_DECR_MULT: f64 = 0.75;
+const DEF_AIMD_INCR_INT: u32 = 500;
+const DEF_AIMD_DECR_INT: u32 = 200;
+const DEF_IPC_SOCKET_DIR: &str = "/run/cerastream";
+
+/// SRT latency floor/ceiling (ms) — ceracoder.conf.example "Range: 100-10000",
+/// matching the IPC `latency_ms` bound in `docs/adr/schema.md`.
+pub const SRT_LATENCY_MIN: u32 = 100;
+pub const SRT_LATENCY_MAX: u32 = 10_000;
+
+/// Bitrate-control algorithm. Re-used from ceracoder; mirrors the IPC
+/// `balancerAlgorithmSchema` enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Balancer {
+    #[default]
+    Adaptive,
+    Fixed,
+    Aimd,
+}
+
+/// Local-preview delivery tier (ADR-0002 §5): `webcodecs` for the device/LAN
+/// binary bridge, `webrtc` for the remote attach-on-demand path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewTier {
+    #[default]
+    Webcodecs,
+    Webrtc,
+}
+
+/// Input-switching mode: `manual` (explicit `switch-input`) or `auto`
+/// (priority-based failover). Mirrors the IPC `inputModeSchema` enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InputMode {
+    #[default]
+    Manual,
+    Auto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub min_bitrate: u32,
+    pub max_bitrate: u32,
+    pub balancer: Balancer,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            min_bitrate: DEF_MIN_BITRATE,
+            max_bitrate: DEF_MAX_BITRATE,
+            balancer: Balancer::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SrtConfig {
+    pub latency: u32,
+}
+
+impl Default for SrtConfig {
+    fn default() -> Self {
+        Self {
+            latency: DEF_SRT_LATENCY,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdaptiveConfig {
+    pub incr_step: u32,
+    pub decr_step: u32,
+    pub incr_interval: u32,
+    pub decr_interval: u32,
+    pub loss_threshold: f64,
+}
+
+impl Default for AdaptiveConfig {
+    fn default() -> Self {
+        Self {
+            incr_step: DEF_ADAPTIVE_INCR_STEP,
+            decr_step: DEF_ADAPTIVE_DECR_STEP,
+            incr_interval: DEF_ADAPTIVE_INCR_INT,
+            decr_interval: DEF_ADAPTIVE_DECR_INT,
+            loss_threshold: DEF_ADAPTIVE_LOSS_TH,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AimdConfig {
+    pub incr_step: u32,
+    pub decr_mult: f64,
+    pub incr_interval: u32,
+    pub decr_interval: u32,
+}
+
+impl Default for AimdConfig {
+    fn default() -> Self {
+        Self {
+            incr_step: DEF_AIMD_INCR_STEP,
+            decr_mult: DEF_AIMD_DECR_MULT,
+            incr_interval: DEF_AIMD_INCR_INT,
+            decr_interval: DEF_AIMD_DECR_INT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IpcConfig {
+    pub socket_dir: String,
+}
+
+impl Default for IpcConfig {
+    fn default() -> Self {
+        Self {
+            socket_dir: DEF_IPC_SOCKET_DIR.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreviewConfig {
+    pub enabled: bool,
+    pub tier: PreviewTier,
+}
+
+impl Default for PreviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tier: PreviewTier::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SwitchingConfig {
+    pub mode: InputMode,
+}
+
+/// Full engine configuration. Each field is a TOML table; missing tables/keys
+/// resolve to their `Default` (ceracoder missing-key semantics).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub general: GeneralConfig,
+    pub srt: SrtConfig,
+    pub adaptive: AdaptiveConfig,
+    pub aimd: AimdConfig,
+    pub ipc: IpcConfig,
+    pub preview: PreviewConfig,
+    pub switching: SwitchingConfig,
+}
+
+impl Config {
+    /// Parse native TOML, then validate ranges.
+    ///
+    /// # Errors
+    /// [`ConfigError::Parse`] on malformed TOML or an unknown enum value;
+    /// [`ConfigError::Validation`] on out-of-range values.
+    pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
+        let cfg: Config = toml::from_str(s).map_err(|e| ConfigError::Parse {
+            format: ConfigFormat::Toml,
+            message: e.to_string(),
+        })?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Parse legacy ceracoder INI, then validate ranges. Unknown keys/sections are
+    /// ignored (ceracoder semantics); a non-numeric value for a numeric key is a
+    /// typed error, never a silent zero.
+    ///
+    /// # Errors
+    /// [`ConfigError::Validation`] aggregating bad-value and out-of-range errors.
+    pub fn from_ini_str(s: &str) -> Result<Self, ConfigError> {
+        ini::parse_ini(s)
+    }
+
+    /// Serialize to native TOML.
+    ///
+    /// # Errors
+    /// [`ConfigError::Parse`] if serialization fails (should not happen for a
+    /// valid struct).
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        toml::to_string_pretty(self).map_err(|e| ConfigError::Parse {
+            format: ConfigFormat::Toml,
+            message: e.to_string(),
+        })
+    }
+
+    /// Load from a file, dispatching on [`ConfigFormat::detect`].
+    ///
+    /// # Errors
+    /// [`ConfigError::Io`] if the file cannot be read; parse/validation errors
+    /// otherwise.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let content = std::fs::read_to_string(path).map_err(|e| ConfigError::Io {
+            path: path.display().to_string(),
+            source: e,
+        })?;
+        match ConfigFormat::detect(path) {
+            ConfigFormat::Toml => Self::from_toml_str(&content),
+            ConfigFormat::Ini => Self::from_ini_str(&content),
+        }
+    }
+
+    /// Re-read config from disk (the `reload-config` / SIGHUP path, ADR-0002).
+    /// Atomic: returns the new config on success or a typed error; the caller's
+    /// current config is never partially mutated.
+    ///
+    /// # Errors
+    /// Same as [`Config::load`].
+    pub fn reload(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        Self::load(path)
+    }
+
+    /// Validate ranges and cross-field constraints, collecting every violation.
+    ///
+    /// # Errors
+    /// [`ValidationErrors`] with one [`FieldError`] per violation.
+    pub fn validate(&self) -> Result<(), ValidationErrors> {
+        let mut errs = ValidationErrors::new();
+        self.collect_validation(&mut errs);
+        errs.into_result()
+    }
+
+    pub(crate) fn collect_validation(&self, errs: &mut ValidationErrors) {
+        if self.general.min_bitrate == 0 {
+            errs.push("general.min_bitrate", "must be >= 1 Kbps");
+        }
+        if self.general.max_bitrate == 0 {
+            errs.push("general.max_bitrate", "must be >= 1 Kbps");
+        }
+        if self.general.min_bitrate > self.general.max_bitrate {
+            errs.push(
+                "general.min_bitrate",
+                format!(
+                    "must be <= max_bitrate ({}), got {}",
+                    self.general.max_bitrate, self.general.min_bitrate
+                ),
+            );
+        }
+
+        if self.srt.latency < SRT_LATENCY_MIN {
+            errs.push(
+                "srt.latency",
+                format!(
+                    "must be >= {SRT_LATENCY_MIN} ms (floor), got {}",
+                    self.srt.latency
+                ),
+            );
+        }
+        if self.srt.latency > SRT_LATENCY_MAX {
+            errs.push(
+                "srt.latency",
+                format!(
+                    "must be <= {SRT_LATENCY_MAX} ms (ceiling), got {}",
+                    self.srt.latency
+                ),
+            );
+        }
+
+        if self.adaptive.incr_step == 0 {
+            errs.push("adaptive.incr_step", "must be >= 1 Kbps");
+        }
+        if self.adaptive.decr_step == 0 {
+            errs.push("adaptive.decr_step", "must be >= 1 Kbps");
+        }
+        if self.adaptive.incr_interval == 0 {
+            errs.push("adaptive.incr_interval", "must be >= 1 ms");
+        }
+        if self.adaptive.decr_interval == 0 {
+            errs.push("adaptive.decr_interval", "must be >= 1 ms");
+        }
+        if !(0.0..=1.0).contains(&self.adaptive.loss_threshold) {
+            errs.push(
+                "adaptive.loss_threshold",
+                format!(
+                    "must be within 0.0..=1.0, got {}",
+                    self.adaptive.loss_threshold
+                ),
+            );
+        }
+
+        if self.aimd.incr_step == 0 {
+            errs.push("aimd.incr_step", "must be >= 1 Kbps");
+        }
+        if !(self.aimd.decr_mult > 0.0 && self.aimd.decr_mult <= 1.0) {
+            errs.push(
+                "aimd.decr_mult",
+                format!("must be within (0.0, 1.0], got {}", self.aimd.decr_mult),
+            );
+        }
+        if self.aimd.incr_interval == 0 {
+            errs.push("aimd.incr_interval", "must be >= 1 ms");
+        }
+        if self.aimd.decr_interval == 0 {
+            errs.push("aimd.decr_interval", "must be >= 1 ms");
+        }
+
+        if self.ipc.socket_dir.trim().is_empty() {
+            errs.push("ipc.socket_dir", "must not be empty");
+        }
+    }
+
+    /// `min_bitrate` in bits/s (ceracoder stores Kbps; the encoder wants bps).
+    #[must_use]
+    pub fn min_bitrate_bps(&self) -> u64 {
+        config_bitrate_bps(self.general.min_bitrate)
+    }
+
+    /// `max_bitrate` in bits/s.
+    #[must_use]
+    pub fn max_bitrate_bps(&self) -> u64 {
+        config_bitrate_bps(self.general.max_bitrate)
+    }
+}
+
+/// Kbps → bps (ceracoder `config_bitrate_bps`: ×1000, not ×1024).
+#[must_use]
+pub fn config_bitrate_bps(kbps: u32) -> u64 {
+    u64::from(kbps) * 1000
+}
+
+/// Migrate a legacy INI (or any [`Config::load`]-able file) to native TOML.
+///
+/// Reads `input`, validates, and writes the canonical TOML serialization to
+/// `output`. Returns the parsed config so the caller can report a summary. Used
+/// by the `cerastream migrate-config` subcommand and the `.deb` postinst.
+///
+/// # Errors
+/// Read/parse/validation errors from [`Config::load`], or [`ConfigError::Io`] if
+/// `output` cannot be written.
+pub fn migrate_file(input: &Path, output: &Path) -> Result<Config, ConfigError> {
+    let cfg = Config::load(input)?;
+    let toml = cfg.to_toml_string()?;
+    std::fs::write(output, toml).map_err(|e| ConfigError::Io {
+        path: output.display().to_string(),
+        source: e,
+    })?;
+    Ok(cfg)
+}

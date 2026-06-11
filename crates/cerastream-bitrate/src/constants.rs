@@ -2,8 +2,6 @@
 //! `balancer_aimd.c`, and `config.c`. Values are load-bearing for parity: changing
 //! any one of them diverges from the C controller. Do not "improve" them here.
 
-pub const ABS_MAX_BITRATE: i64 = 30 * 1000 * 1000;
-
 pub const BITRATE_UPDATE_INTERVAL_MS: u64 = 20;
 
 pub const BITRATE_INCR_INT: i32 = 500;
