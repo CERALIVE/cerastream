@@ -52,6 +52,9 @@ cd bindings/typescript && bun install && bun test
 
 | Task | Location |
 |------|----------|
+| Programmatic pipeline graph builder | `crates/cerastream-core/src/graph/` (`builder` → `GraphSpec` → `realize`) |
+| Graph equivalence vs the 126 golden fixtures | `crates/cerastream-core/tests/golden_fixtures.rs` + [`tests/fixtures/WAIVERS.md`](tests/fixtures/WAIVERS.md) |
+| Audio codec support (v1) | [`docs/CRATES.md`](docs/CRATES.md) "Audio codec support (v1)" |
 | Approved crate set / add-a-crate policy | [`docs/CRATES.md`](docs/CRATES.md) |
 | Crate map, threading, data flow, transition | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 | Transport boundary (FFI, `Transport` trait) | [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) |
@@ -67,6 +70,10 @@ cd bindings/typescript && bun install && bun test
   ceiling — see `docs/CRATES.md`). Update `docs/CRATES.md` + `docs/ARCHITECTURE.md` §1
   if the set ever changes.
 - **No GStreamer `srtsink`** — egress is `appsink → libsrt FFI` only (ADR-0001 §a).
+- **No `gst_parse_launch` in production graphs** — `cerastream-core::graph` builds
+  pipelines element-by-element from a typed `GraphSpec`. The only launch-string parser
+  is the test-only oracle in `tests/launch/`. Reach load-bearing elements by `Role`
+  (typed handles), never by the ceracoder magic element names.
 - **No dynamic plugin loading in HAL** — trait objects + `match` only (learnings.md).
 - **`SrtlaFeed` stays a named variant**; **`Rist` stays uninhabited** until the
   `rist-support` openspec change (ADR-0001 Oracle cautions).

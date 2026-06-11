@@ -1,0 +1,1054 @@
+//! The programmatic graph builder: `(PlatformProfile, SourceKind, EncodeSpec,
+//! Overrides)` → [`GraphSpec`]. Every fixture in the golden corpus is reproduced
+//! by this function; the per-(platform, source) templates below mirror the
+//! ceracoder pipelines verbatim in structure (element order, caps, source
+//! identity, overlay/delay placement, audio chain, and demux/decode topology).
+//!
+//! Encoder rate-control tuning is emitted for realization faithfulness but is not
+//! part of the equivalence relation (see [`crate::graph::signature`]).
+
+use super::error::GraphError;
+use super::spec::{
+    AudioCodec, ElementSpec, Framerate, GraphSpec, PlatformProfile, Resolution, Role, SourceKind,
+    VideoCodec,
+};
+
+/// Resolved per-build parameters shared by the templates.
+struct Ctx {
+    platform: PlatformProfile,
+    source: SourceKind,
+    video: VideoCodec,
+    audio: AudioCodec,
+    res: Option<Resolution>,
+    fps: Option<Framerate>,
+    audio_device: Option<String>,
+    video_device: Option<String>,
+    x264_speed_preset: u32,
+    overlay: bool,
+}
+
+impl Ctx {
+    fn gop(&self) -> u32 {
+        let fps = self
+            .fps
+            .map_or_else(|| self.default_fps(), Framerate::fps_int);
+        fps * 2
+    }
+
+    fn default_fps(&self) -> u32 {
+        match (self.platform, self.source) {
+            (PlatformProfile::Rk3588, SourceKind::Hdmi | SourceKind::UsbMjpeg) => 60,
+            (PlatformProfile::N100, SourceKind::Decklink) => 50,
+            _ => 30,
+        }
+    }
+
+    fn audio_bitrate(&self) -> u32 {
+        if self.res == Some(Resolution::P480) {
+            64_000
+        } else {
+            128_000
+        }
+    }
+}
+
+/// A sequential chain helper: pushes elements and links them in order, with
+/// explicit support for demux/decode branch starts and mux fan-in joins.
+struct Seq<'g> {
+    g: &'g mut GraphSpec,
+    prev: Option<usize>,
+    prev_pad: Option<String>,
+}
+
+impl<'g> Seq<'g> {
+    fn new(g: &'g mut GraphSpec) -> Self {
+        Self {
+            g,
+            prev: None,
+            prev_pad: None,
+        }
+    }
+
+    fn push(&mut self, e: ElementSpec) -> usize {
+        let idx = self.g.push(e);
+        if let Some(prev) = self.prev {
+            let pad = self.prev_pad.take();
+            self.g.link_pad(prev, pad.as_deref(), idx, None);
+        }
+        self.prev = Some(idx);
+        idx
+    }
+
+    fn caps(&mut self, caps: &str) -> usize {
+        self.push(ElementSpec::caps(caps))
+    }
+
+    /// Begin a new chain from an existing element's (optionally named) src pad.
+    fn branch(&mut self, from: usize, pad: Option<&str>) {
+        self.prev = Some(from);
+        self.prev_pad = pad.map(str::to_string);
+    }
+
+    /// Link the current tail into `target`'s sink (request) pad, ending the chain.
+    fn join(&mut self, target: usize) {
+        if let Some(prev) = self.prev {
+            let pad = self.prev_pad.take();
+            self.g.link_pad(prev, pad.as_deref(), target, None);
+        }
+        self.prev = None;
+    }
+}
+
+// --- shared element constructors -------------------------------------------
+
+const VQ: &str = "10000000000";
+
+fn vqueue() -> ElementSpec {
+    ElementSpec::new("queue")
+        .prop("max-size-time", VQ)
+        .prop("max-size-buffers", "1000")
+        .prop("max-size-bytes", "41943040")
+}
+
+fn aqueue() -> ElementSpec {
+    ElementSpec::new("queue")
+        .prop("max-size-time", VQ)
+        .prop("max-size-buffers", "1000")
+}
+
+fn pqueue() -> ElementSpec {
+    ElementSpec::new("queue")
+}
+
+fn overlay() -> ElementSpec {
+    ElementSpec::new("textoverlay")
+        .prop("text", "''")
+        .prop("valignment", "top")
+        .prop("halignment", "right")
+        .prop("font-desc", "\"Monospace, 5\"")
+        .named("overlay", Role::Overlay)
+}
+
+fn identity_named(name: &str, role: Role) -> ElementSpec {
+    ElementSpec::new("identity")
+        .prop("signal-handoffs", "TRUE")
+        .named(name, role)
+}
+
+fn drop_identity() -> ElementSpec {
+    ElementSpec::new("identity").prop("drop-buffer-flags", "GST_BUFFER_FLAG_DROPPABLE")
+}
+
+fn h264parse() -> ElementSpec {
+    ElementSpec::new("h264parse").prop("config-interval", "-1")
+}
+
+fn h265parse() -> ElementSpec {
+    ElementSpec::new("h265parse").prop("config-interval", "-1")
+}
+
+fn nvvidconv_im() -> ElementSpec {
+    ElementSpec::new("nvvidconv").prop("interpolation-method", "5")
+}
+
+// --- encoders --------------------------------------------------------------
+
+fn x264enc(ctx: &Ctx) -> ElementSpec {
+    ElementSpec::new("x264enc")
+        .prop("speed-preset", ctx.x264_speed_preset.to_string())
+        .prop("key-int-max", "60")
+        .named("venc_kbps", Role::Encoder)
+}
+
+fn nvenc_h265(ctx: &Ctx) -> ElementSpec {
+    let preset = if ctx.res == Some(Resolution::P2160) {
+        2
+    } else {
+        4
+    };
+    ElementSpec::new("nvv4l2h265enc")
+        .prop("control-rate", "1")
+        .prop("qp-range", jetson_qp_range(ctx))
+        .prop("iframeinterval", "60")
+        .prop("preset-level", preset.to_string())
+        .prop("maxperf-enable", "true")
+        .prop("EnableTwopassCBR", "true")
+        .prop("insert-sps-pps", "true")
+        .named("venc_bps", Role::Encoder)
+}
+
+fn jetson_qp_range(ctx: &Ctx) -> &'static str {
+    if ctx.res == Some(Resolution::P480) {
+        "28,50:0,50:0,50"
+    } else if ctx.source == SourceKind::Camlink
+        && ctx.video == VideoCodec::H265
+        && ctx.fps.is_some()
+    {
+        "28,50:0,36:0,50"
+    } else {
+        "28,50:0,38:0,50"
+    }
+}
+
+fn mpph265(ctx: &Ctx, with_dims: bool) -> ElementSpec {
+    let mut e = ElementSpec::new("mpph265enc")
+        .prop("zero-copy-pkt", "0")
+        .prop("qp-max", "51")
+        .prop("gop", ctx.gop().to_string());
+    if with_dims {
+        if let Some(res) = ctx.res {
+            let (w, h) = res.dims();
+            e = e.prop("width", w.to_string()).prop("height", h.to_string());
+        }
+    }
+    e.named("venc_bps", Role::Encoder)
+}
+
+fn qsvh265(ctx: &Ctx) -> ElementSpec {
+    ElementSpec::new("qsvh265enc")
+        .prop("gop-size", ctx.gop().to_string())
+        .prop("rate-control", "1")
+        .prop("target-usage", "7")
+        .prop("low-latency", "true")
+        .named("venc_kbps", Role::Encoder)
+}
+
+// --- caps helpers ----------------------------------------------------------
+
+fn raw_dims_caps(res: Resolution, nvmm: bool) -> String {
+    let (w, h) = res.dims();
+    let head = if nvmm {
+        "video/x-raw(memory:NVMM)"
+    } else {
+        "video/x-raw"
+    };
+    format!("{head},width={w},height={h}")
+}
+
+fn framerate_caps(fps: Framerate) -> String {
+    format!("video/x-raw,framerate={}", fps.fraction())
+}
+
+/// `image/jpeg[,width=…,height=…][,framerate=…]`.
+fn jpeg_caps(res: Option<Resolution>, fps: Option<Framerate>) -> String {
+    let mut caps = String::from("image/jpeg");
+    if let Some(res) = res {
+        let (w, h) = res.dims();
+        caps.push_str(&format!(",width={w},height={h}"));
+    }
+    if let Some(fps) = fps {
+        caps.push_str(&format!(",framerate={}", fps.fraction()));
+    }
+    caps
+}
+
+/// `video/x-h264[,width=…,height=…][,framerate=…][,profile=high]`.
+fn h264_caps(
+    res: Option<Resolution>,
+    fps: Option<Framerate>,
+    profile_high: bool,
+) -> Option<String> {
+    if res.is_none() && fps.is_none() {
+        return None;
+    }
+    let mut caps = String::from("video/x-h264");
+    if let Some(res) = res {
+        let (w, h) = res.dims();
+        caps.push_str(&format!(",width={w},height={h}"));
+    }
+    if let Some(fps) = fps {
+        caps.push_str(&format!(",framerate={}", fps.fraction()));
+    }
+    if profile_high {
+        caps.push_str(",profile=high");
+    }
+    Some(caps)
+}
+
+// --- audio chains ----------------------------------------------------------
+
+fn audio_encoder(ctx: &Ctx, generic_aac: bool) -> ElementSpec {
+    match ctx.audio {
+        AudioCodec::Opus => ElementSpec::new("opusenc")
+            .prop("bitrate", ctx.audio_bitrate().to_string())
+            .with_role(Role::AudioEncoder),
+        AudioCodec::Aac if generic_aac => ElementSpec::new("avenc_aac")
+            .prop("bitrate", "131072")
+            .with_role(Role::AudioEncoder),
+        AudioCodec::Aac => ElementSpec::new("voaacenc")
+            .prop("bitrate", ctx.audio_bitrate().to_string())
+            .with_role(Role::AudioEncoder),
+    }
+}
+
+fn audio_parser(ctx: &Ctx) -> ElementSpec {
+    match ctx.audio {
+        AudioCodec::Opus => ElementSpec::new("opusparse"),
+        AudioCodec::Aac => ElementSpec::new("aacparse"),
+    }
+}
+
+fn alsa_src(device: &str) -> ElementSpec {
+    ElementSpec::new("alsasrc")
+        .prop("device", device)
+        .with_role(Role::AudioSource)
+}
+
+/// alsasrc → [audio caps] → a_delay → volume → audioconvert → enc → parse → queue → mux.
+fn alsa_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize, device: &str, audio_caps: Option<&str>) {
+    let dev = ctx
+        .audio_device
+        .clone()
+        .unwrap_or_else(|| device.to_string());
+    let mut s = Seq::new(g);
+    s.push(alsa_src(&dev));
+    if let Some(caps) = audio_caps {
+        s.caps(caps);
+    }
+    s.push(identity_named("a_delay", Role::AudioDelay));
+    s.push(ElementSpec::new("volume").prop("volume", "1.0"));
+    s.push(ElementSpec::new("audioconvert"));
+    s.push(audio_encoder(ctx, false));
+    s.push(audio_parser(ctx));
+    s.push(aqueue());
+    s.join(mux);
+}
+
+/// audiotestsrc → caps → enc → parse → queue → mux (no delay/volume/convert).
+fn test_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let mut s = Seq::new(g);
+    s.push(ElementSpec::new("audiotestsrc").with_role(Role::AudioSource));
+    s.caps("audio/x-raw,channels=2,rate=48000");
+    s.push(audio_encoder(ctx, false));
+    s.push(audio_parser(ctx));
+    s.push(aqueue());
+    s.join(mux);
+}
+
+fn mux_and_sink(g: &mut GraphSpec) -> usize {
+    let mux = g.push(ElementSpec::new("mpegtsmux").named("mux", Role::Mux));
+    let sink = g.push(ElementSpec::new("appsink").named("appsink", Role::ProgramSink));
+    g.link(mux, sink);
+    mux
+}
+
+// --- public entry ----------------------------------------------------------
+
+/// Build a [`GraphSpec`] for the requested platform/source/encode/overrides.
+///
+/// # Errors
+/// [`GraphError::UnsupportedSource`] if the platform does not support the source.
+pub fn build(
+    platform: PlatformProfile,
+    source: SourceKind,
+    encode: super::spec::EncodeSpec,
+    overrides: &super::spec::Overrides,
+) -> Result<GraphSpec, GraphError> {
+    let ctx = Ctx {
+        platform,
+        source,
+        video: encode.video,
+        audio: encode.audio,
+        res: overrides.resolution,
+        fps: overrides.framerate,
+        audio_device: overrides.audio_device.clone(),
+        video_device: overrides.video_device.clone(),
+        x264_speed_preset: overrides.x264_speed_preset.unwrap_or(2),
+        overlay: overrides.bitrate_overlay.unwrap_or(true),
+    };
+
+    let mut g = GraphSpec::new();
+    let mux = mux_and_sink(&mut g);
+
+    match (platform, source) {
+        (_, SourceKind::AudioOnly) => audio_only(&ctx, &mut g, mux),
+        (PlatformProfile::Generic, SourceKind::Camlink) => generic_camlink(&ctx, &mut g, mux),
+        (PlatformProfile::Generic, SourceKind::V4lMjpeg) => generic_v4l_mjpeg(&ctx, &mut g, mux),
+        (PlatformProfile::Generic, SourceKind::TestPattern) => generic_test(&ctx, &mut g, mux),
+
+        (PlatformProfile::Jetson, SourceKind::Camlink) => jetson_camlink(&ctx, &mut g, mux),
+        (PlatformProfile::Jetson, SourceKind::LibuvcH264) => jetson_libuvc(&ctx, &mut g, mux),
+        (PlatformProfile::Jetson, SourceKind::V4lMjpeg) => jetson_v4l_mjpeg(&ctx, &mut g, mux),
+        (PlatformProfile::Jetson, SourceKind::RtmpLocalhost) => jetson_rtmp(&ctx, &mut g, mux),
+        (PlatformProfile::Jetson, SourceKind::SrtPort4000) => jetson_srt(&ctx, &mut g, mux),
+        (PlatformProfile::Jetson, SourceKind::TestPattern) => jetson_test(&ctx, &mut g, mux),
+
+        (PlatformProfile::N100, SourceKind::LibuvcH264) => n100_libuvc(&ctx, &mut g, mux),
+        (PlatformProfile::N100, SourceKind::V4lMjpeg) => n100_v4l_mjpeg(&ctx, &mut g, mux),
+        (PlatformProfile::N100, SourceKind::Decklink) => n100_decklink(&ctx, &mut g, mux),
+        (PlatformProfile::N100, SourceKind::RtmpLocalhost) => n100_rtmp(&ctx, &mut g, mux),
+        (PlatformProfile::N100, SourceKind::TestPattern) => n100_test(&ctx, &mut g, mux),
+
+        (PlatformProfile::Rk3588, SourceKind::Hdmi) => rk_hdmi(&ctx, &mut g, mux),
+        (PlatformProfile::Rk3588, SourceKind::LibuvcH264) => rk_libuvc(&ctx, &mut g, mux),
+        (PlatformProfile::Rk3588, SourceKind::UsbMjpeg) => rk_usb_mjpeg(&ctx, &mut g, mux),
+        (PlatformProfile::Rk3588, SourceKind::RtmpLocalhost) => rk_rtmp(&ctx, &mut g, mux),
+        (PlatformProfile::Rk3588, SourceKind::SrtPort4000) => rk_srt(&ctx, &mut g, mux),
+        (PlatformProfile::Rk3588, SourceKind::TestPattern) => rk_test(&ctx, &mut g, mux),
+
+        _ => {
+            return Err(GraphError::UnsupportedSource {
+                platform,
+                kind: source,
+            })
+        }
+    }
+
+    Ok(g)
+}
+
+fn push_overlay(ctx: &Ctx, s: &mut Seq) {
+    if ctx.overlay {
+        s.push(overlay());
+        s.push(pqueue());
+    }
+}
+
+// --- audio-only ------------------------------------------------------------
+
+fn audio_only(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let dev = ctx
+        .audio_device
+        .clone()
+        .unwrap_or_else(|| "hw:2".to_string());
+    let mut s = Seq::new(g);
+    s.push(alsa_src(&dev));
+    s.push(ElementSpec::new("volume").prop("volume", "1.0"));
+    s.push(ElementSpec::new("audioconvert"));
+    s.push(
+        ElementSpec::new("voaacenc")
+            .prop("bitrate", "128000")
+            .with_role(Role::AudioEncoder),
+    );
+    s.push(ElementSpec::new("aacparse"));
+    s.push(aqueue());
+    s.join(mux);
+}
+
+// --- generic ---------------------------------------------------------------
+
+fn generic_camlink(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("v4l2src").with_role(Role::VideoSource));
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        push_overlay(ctx, &mut s);
+        s.push(ElementSpec::new("videoconvert"));
+        s.push(x264enc(ctx));
+        s.push(h264parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    generic_audio(ctx, g, mux);
+}
+
+fn generic_v4l_mjpeg(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("v4l2src").with_role(Role::VideoSource));
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        s.caps(&jpeg_caps(ctx.res, ctx.fps));
+        s.push(ElementSpec::new("jpegparse"));
+        s.push(ElementSpec::new("jpegdec"));
+        push_overlay(ctx, &mut s);
+        s.push(ElementSpec::new("videoconvert"));
+        s.push(x264enc(ctx));
+        s.push(h264parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    generic_audio(ctx, g, mux);
+}
+
+fn generic_test(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let (w, h) = ctx.res.unwrap_or(Resolution::P1080).dims();
+    let fps = ctx.fps.unwrap_or(Framerate::F30).fraction();
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("videotestsrc").with_role(Role::VideoSource));
+        s.caps(&format!("video/x-raw,width={w},height={h},framerate={fps}"));
+        s.push(pqueue());
+        push_overlay(ctx, &mut s);
+        s.push(ElementSpec::new("videoconvert"));
+        s.push(x264enc(ctx));
+        s.push(h264parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    test_audio(ctx, g, mux);
+}
+
+/// Generic software audio: avenc_aac (the libav AAC ceracoder's generic path uses).
+fn generic_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let dev = ctx
+        .audio_device
+        .clone()
+        .unwrap_or_else(|| "hw:2".to_string());
+    let mut s = Seq::new(g);
+    s.push(alsa_src(&dev));
+    s.push(identity_named("a_delay", Role::AudioDelay));
+    s.push(ElementSpec::new("volume").prop("volume", "1.0"));
+    s.push(ElementSpec::new("audioconvert"));
+    s.push(audio_encoder(ctx, true));
+    s.push(audio_parser(ctx));
+    s.push(aqueue());
+    s.join(mux);
+}
+
+// --- jetson ----------------------------------------------------------------
+
+fn jetson_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    alsa_audio(ctx, g, mux, "hw:2", None);
+}
+
+fn jetson_camlink(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    if ctx.video == VideoCodec::X264 {
+        jetson_camlink_x264(ctx, g, mux);
+        jetson_audio(ctx, g, mux);
+        return;
+    }
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("v4l2src").with_role(Role::VideoSource));
+        s.push(identity_named("ptsfixup", Role::PtsFixup));
+        s.push(drop_identity());
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        if let Some(fps) = ctx.fps {
+            s.push(ElementSpec::new("videorate"));
+            s.caps(&framerate_caps(fps));
+        }
+        push_overlay(ctx, &mut s);
+        s.push(nvvidconv_im());
+        if let Some(res) = ctx.res {
+            s.caps(&raw_dims_caps(res, true));
+        }
+        s.push(nvenc_h265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    jetson_audio(ctx, g, mux);
+}
+
+fn jetson_camlink_x264(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let mut s = Seq::new(g);
+    s.push(ElementSpec::new("v4l2src").with_role(Role::VideoSource));
+    if let Some(fps) = ctx.fps {
+        s.push(ElementSpec::new("videorate"));
+        s.caps(&framerate_caps(fps));
+    }
+    s.push(identity_named("v_delay", Role::VideoDelay));
+    push_overlay(ctx, &mut s);
+    s.push(nvvidconv_im());
+    if let Some(res) = ctx.res {
+        s.caps(&raw_dims_caps(res, true));
+    }
+    s.push(ElementSpec::new("nvvidconv"));
+    s.push(x264enc(ctx));
+    s.push(h264parse());
+    s.push(vqueue());
+    s.join(mux);
+}
+
+fn jetson_libuvc(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("libuvch264src").with_role(Role::VideoSource));
+        let split = ctx.fps.is_some_and(|f| f.fps_int() >= 50);
+        let caps = if split {
+            h264_caps(None, ctx.fps, false)
+        } else {
+            h264_caps(ctx.res, ctx.fps, false)
+        };
+        if let Some(caps) = caps {
+            s.caps(&caps);
+            s.push(vqueue());
+        }
+        s.push(ElementSpec::new("nvv4l2decoder"));
+        s.push(nvvidconv_im());
+        if split {
+            if let Some(res) = ctx.res {
+                s.caps(&raw_dims_caps(res, false));
+            }
+        }
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        push_overlay(ctx, &mut s);
+        s.push(nvvidconv_im());
+        s.push(nvenc_h265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    jetson_audio(ctx, g, mux);
+}
+
+fn jetson_v4l_mjpeg(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("v4l2src").with_role(Role::VideoSource));
+        s.caps(&jpeg_caps(ctx.res, ctx.fps));
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        s.push(
+            ElementSpec::new("nvv4l2decoder")
+                .prop("mjpeg", "1")
+                .prop("enable-max-performance", "true"),
+        );
+        s.push(ElementSpec::new("nvvidconv"));
+        push_overlay(ctx, &mut s);
+        s.push(nvvidconv_im());
+        s.push(nvenc_h265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    jetson_audio(ctx, g, mux);
+}
+
+fn jetson_rtmp(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let src = g.push(
+        ElementSpec::new("rtmpsrc")
+            .prop("location", "rtmp://127.0.0.1/publish/live")
+            .with_role(Role::VideoSource),
+    );
+    let demux = g.push(ElementSpec::new("flvdemux").named("demux", Role::Demux));
+    g.link(src, demux);
+    {
+        let mut s = Seq::new(g);
+        s.branch(demux, Some("video"));
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        s.push(h264parse());
+        s.push(ElementSpec::new("nvv4l2decoder"));
+        s.push(ElementSpec::new("nvvidconv"));
+        if let Some(fps) = ctx.fps {
+            s.push(ElementSpec::new("videorate"));
+            s.caps(&framerate_caps(fps));
+        }
+        push_overlay(ctx, &mut s);
+        s.push(nvvidconv_im());
+        s.push(nvenc_h265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    {
+        let mut s = Seq::new(g);
+        s.branch(demux, Some("audio"));
+        s.push(ElementSpec::new("aacparse"));
+        s.push(ElementSpec::new("avdec_aac"));
+        s.push(identity_named("a_delay", Role::AudioDelay));
+        s.push(ElementSpec::new("volume").prop("volume", "1.0"));
+        s.push(ElementSpec::new("audioconvert"));
+        s.push(
+            ElementSpec::new("voaacenc")
+                .prop("bitrate", "128000")
+                .with_role(Role::AudioEncoder),
+        );
+        s.push(ElementSpec::new("aacparse"));
+        s.push(aqueue());
+        s.join(mux);
+    }
+}
+
+fn jetson_srt(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let src = g.push(
+        ElementSpec::new("udpsrc")
+            .prop("uri", "udp://127.0.0.1:4001")
+            .prop("buffer-size", "8388608")
+            .with_role(Role::VideoSource),
+    );
+    let decode = g.push(ElementSpec::new("decodebin").named("decode", Role::Decode));
+    g.link(src, decode);
+    {
+        let mut s = Seq::new(g);
+        s.branch(decode, None);
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        s.push(ElementSpec::new("nvvidconv"));
+        if let Some(fps) = ctx.fps {
+            s.push(ElementSpec::new("videorate"));
+            s.caps(&framerate_caps(fps));
+        }
+        push_overlay(ctx, &mut s);
+        s.push(nvvidconv_im());
+        s.push(nvenc_h265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    {
+        let mut s = Seq::new(g);
+        s.branch(decode, None);
+        s.push(identity_named("a_delay", Role::AudioDelay));
+        s.push(ElementSpec::new("volume").prop("volume", "1.0"));
+        s.push(ElementSpec::new("audioconvert"));
+        s.push(
+            ElementSpec::new("voaacenc")
+                .prop("bitrate", "128000")
+                .with_role(Role::AudioEncoder),
+        );
+        s.push(ElementSpec::new("aacparse"));
+        s.push(aqueue());
+        s.join(mux);
+    }
+}
+
+fn jetson_test(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let (w, h) = ctx.res.unwrap_or(Resolution::P1080).dims();
+    let fps = ctx.fps.unwrap_or(Framerate::F30).fraction();
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("videotestsrc").with_role(Role::VideoSource));
+        s.caps(&format!("video/x-raw,width={w},height={h},framerate={fps}"));
+        s.push(pqueue());
+        push_overlay(ctx, &mut s);
+        s.push(nvvidconv_im());
+        s.push(nvenc_h265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    test_audio(ctx, g, mux);
+}
+
+// --- n100 ------------------------------------------------------------------
+
+fn n100_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    alsa_audio(
+        ctx,
+        g,
+        mux,
+        "hw:1",
+        Some("audio/x-raw,rate=48000,channels=2"),
+    );
+}
+
+fn n100_libuvc(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("libuvch264src").with_role(Role::VideoSource));
+        if let Some(caps) = h264_caps(ctx.res, ctx.fps, true) {
+            s.caps(&caps);
+        }
+        s.push(identity_named("ptsfixup", Role::PtsFixup));
+        s.push(vqueue());
+        s.push(ElementSpec::new("h264parse"));
+        s.push(ElementSpec::new("qsvh264dec"));
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        s.caps("video/x-raw,format=NV12");
+        s.push(ElementSpec::new("videoconvert"));
+        push_overlay(ctx, &mut s);
+        s.push(qsvh265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    n100_audio(ctx, g, mux);
+}
+
+fn n100_v4l_mjpeg(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("v4l2src").with_role(Role::VideoSource));
+        s.push(identity_named("ptsfixup", Role::PtsFixup));
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        s.caps(&jpeg_caps(ctx.res, ctx.fps));
+        s.push(ElementSpec::new("vajpegdec"));
+        s.caps("video/x-raw,format=NV12");
+        s.push(ElementSpec::new("videoconvert"));
+        push_overlay(ctx, &mut s);
+        s.push(qsvh265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    n100_audio(ctx, g, mux);
+}
+
+fn n100_decklink(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    {
+        let mut s = Seq::new(g);
+        s.push(
+            ElementSpec::new("decklinkvideosrc")
+                .prop("device-number", "0")
+                .prop("connection", "sdi")
+                .prop("mode", "14")
+                .prop("video-format", "8bit-yuv")
+                .with_role(Role::VideoSource),
+        );
+        s.push(identity_named("ptsfixup", Role::PtsFixup));
+        s.push(drop_identity());
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        s.push(ElementSpec::new("videoconvert"));
+        s.caps("video/x-raw,format=I420");
+        s.push(ElementSpec::new("vapostproc"));
+        s.caps("video/x-raw,format=NV12");
+        push_overlay(ctx, &mut s);
+        s.push(qsvh265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    n100_audio(ctx, g, mux);
+}
+
+fn n100_rtmp(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let src = g.push(
+        ElementSpec::new("rtmpsrc")
+            .prop("location", "rtmp://127.0.0.1/publish/live")
+            .with_role(Role::VideoSource),
+    );
+    let demux = g.push(ElementSpec::new("flvdemux").named("demux", Role::Demux));
+    g.link(src, demux);
+    let fps = ctx.fps.unwrap_or(Framerate::F25);
+    {
+        let mut s = Seq::new(g);
+        s.branch(demux, Some("video"));
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        s.push(ElementSpec::new("h264parse"));
+        s.push(ElementSpec::new("qsvh264dec"));
+        s.push(ElementSpec::new("videorate"));
+        s.caps(&format!(
+            "video/x-raw,framerate={},format=NV12",
+            fps.fraction()
+        ));
+        push_overlay(ctx, &mut s);
+        s.push(qsvh265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    {
+        let mut s = Seq::new(g);
+        s.branch(demux, Some("audio"));
+        s.push(ElementSpec::new("aacparse"));
+        s.push(ElementSpec::new("avdec_aac"));
+        s.push(identity_named("a_delay", Role::AudioDelay));
+        s.push(ElementSpec::new("audioconvert"));
+        s.push(
+            ElementSpec::new("voaacenc")
+                .prop("bitrate", "128000")
+                .with_role(Role::AudioEncoder),
+        );
+        s.push(ElementSpec::new("aacparse"));
+        s.push(aqueue());
+        s.join(mux);
+    }
+}
+
+fn n100_test(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let (w, h) = ctx.res.unwrap_or(Resolution::P1080).dims();
+    let fps = ctx.fps.unwrap_or(Framerate::F30).fraction();
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("videotestsrc").with_role(Role::VideoSource));
+        s.caps(&format!(
+            "video/x-raw,width={w},height={h},framerate={fps},format=NV12"
+        ));
+        s.push(pqueue());
+        push_overlay(ctx, &mut s);
+        s.push(qsvh265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    test_audio(ctx, g, mux);
+}
+
+// --- rk3588 ----------------------------------------------------------------
+
+fn rk_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize, device: &str) {
+    alsa_audio(ctx, g, mux, device, None);
+}
+
+fn rk_hdmi(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let device = ctx
+        .video_device
+        .clone()
+        .unwrap_or_else(|| "/dev/hdmirx".to_string());
+    {
+        let mut s = Seq::new(g);
+        s.push(
+            ElementSpec::new("v4l2src")
+                .prop("device", device)
+                .with_role(Role::VideoSource),
+        );
+        s.push(identity_named("ptsfixup", Role::PtsFixup));
+        s.push(drop_identity());
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        if let Some(fps) = ctx.fps {
+            s.push(ElementSpec::new("videorate"));
+            s.caps(&framerate_caps(fps));
+        }
+        push_overlay(ctx, &mut s);
+        s.push(mpph265(ctx, true));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    rk_audio(ctx, g, mux, "hw:CARD=rockchiphdmiin");
+}
+
+fn rk_libuvc(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    {
+        let mut s = Seq::new(g);
+        s.push(
+            ElementSpec::new("libuvch264src")
+                .prop("index", "0")
+                .with_role(Role::VideoSource),
+        );
+        let split = ctx.fps.is_some_and(|f| f.fps_int() >= 50);
+        let caps = if split {
+            h264_caps(None, ctx.fps, false)
+        } else {
+            h264_caps(ctx.res, ctx.fps, false)
+        };
+        if let Some(caps) = caps {
+            s.caps(&caps);
+        }
+        s.push(vqueue());
+        let mut dec = ElementSpec::new("mppvideodec").prop("format", "11");
+        if split {
+            if let Some(res) = ctx.res {
+                let (w, h) = res.dims();
+                dec = dec
+                    .prop("width", w.to_string())
+                    .prop("height", h.to_string());
+            }
+        }
+        s.push(dec);
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        push_overlay(ctx, &mut s);
+        s.push(mpph265(ctx, false));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    rk_audio(ctx, g, mux, "hw:5");
+}
+
+fn rk_usb_mjpeg(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let device = ctx
+        .video_device
+        .clone()
+        .unwrap_or_else(|| "/dev/usb_capture".to_string());
+    {
+        let mut s = Seq::new(g);
+        s.push(
+            ElementSpec::new("v4l2src")
+                .prop("device", device)
+                .with_role(Role::VideoSource),
+        );
+        s.caps(&jpeg_caps(ctx.res, ctx.fps));
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        s.push(ElementSpec::new("mppjpegdec"));
+        push_overlay(ctx, &mut s);
+        s.push(mpph265(ctx, false));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    rk_audio(ctx, g, mux, "hw:CARD=usbaudio");
+}
+
+fn rk_rtmp(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let src = g.push(
+        ElementSpec::new("rtmpsrc")
+            .prop("location", "rtmp://127.0.0.1/publish/live")
+            .with_role(Role::VideoSource),
+    );
+    let demux = g.push(ElementSpec::new("flvdemux").named("demux", Role::Demux));
+    g.link(src, demux);
+    let fps = ctx.fps.unwrap_or(Framerate::F30);
+    {
+        let mut s = Seq::new(g);
+        s.branch(demux, Some("video"));
+        s.push(vqueue());
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        s.push(ElementSpec::new("h264parse"));
+        s.push(ElementSpec::new("mppvideodec"));
+        s.push(ElementSpec::new("videorate"));
+        s.caps(&format!(
+            "video/x-raw,framerate={},format=NV12",
+            fps.fraction()
+        ));
+        push_overlay(ctx, &mut s);
+        s.push(mpph265(ctx, false));
+        s.push(h265parse());
+        s.join(mux);
+    }
+    {
+        let mut s = Seq::new(g);
+        s.branch(demux, Some("audio"));
+        s.push(vqueue());
+        s.push(ElementSpec::new("aacparse"));
+        s.push(ElementSpec::new("avdec_aac"));
+        s.push(identity_named("a_delay", Role::AudioDelay));
+        s.push(ElementSpec::new("audioconvert"));
+        s.push(
+            ElementSpec::new("voaacenc")
+                .prop("bitrate", "128000")
+                .with_role(Role::AudioEncoder),
+        );
+        s.push(ElementSpec::new("aacparse"));
+        s.join(mux);
+    }
+}
+
+fn rk_srt(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let src = g.push(
+        ElementSpec::new("udpsrc")
+            .prop("uri", "udp://127.0.0.1:4001")
+            .prop("buffer-size", "8388608")
+            .with_role(Role::VideoSource),
+    );
+    let decode = g.push(ElementSpec::new("decodebin").named("decode", Role::Decode));
+    g.link(src, decode);
+    let fps = ctx.fps.unwrap_or(Framerate::F30);
+    {
+        let mut s = Seq::new(g);
+        s.branch(decode, None);
+        s.push(vqueue());
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        s.push(ElementSpec::new("videorate"));
+        s.caps(&format!(
+            "video/x-raw,framerate={},format=NV12",
+            fps.fraction()
+        ));
+        push_overlay(ctx, &mut s);
+        s.push(mpph265(ctx, false));
+        s.push(h265parse());
+        s.join(mux);
+    }
+    {
+        let mut s = Seq::new(g);
+        s.branch(decode, None);
+        s.push(vqueue());
+        s.push(identity_named("a_delay", Role::AudioDelay));
+        s.push(ElementSpec::new("audioconvert"));
+        s.push(
+            ElementSpec::new("voaacenc")
+                .prop("bitrate", "128000")
+                .with_role(Role::AudioEncoder),
+        );
+        s.push(ElementSpec::new("aacparse"));
+        s.join(mux);
+    }
+}
+
+fn rk_test(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    let (w, h) = ctx.res.unwrap_or(Resolution::P1080).dims();
+    let fps = ctx.fps.unwrap_or(Framerate::F30).fraction();
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("videotestsrc").with_role(Role::VideoSource));
+        s.caps(&format!(
+            "video/x-raw,width={w},height={h},framerate={fps},format=NV12"
+        ));
+        s.push(pqueue());
+        push_overlay(ctx, &mut s);
+        s.push(mpph265(ctx, false));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    test_audio(ctx, g, mux);
+}

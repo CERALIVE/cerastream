@@ -37,3 +37,25 @@ All crates share one CalVer version (`YYYY.MINOR.PATCH`) set in
 `[workspace.package]`, mirroring the CeraUI Debian package convention
 (`CeraUI/docs/APT_VERSION_CONTROL.md`). They are bumped together; the npm bindings
 package `@ceralive/cerastream` tracks the IPC schema version separately (ADR-0002 §4).
+
+## Audio codec support (v1)
+
+Decision recorded from the golden-fixture audio inventory (the 126-pipeline corpus
+in `tests/fixtures/pipelines/`, parsed by `crates/cerastream-core/tests/golden_fixtures.rs`):
+
+| Encoder | Fixtures | Where | v1 |
+|---------|---------:|-------|----|
+| `voaacenc` (AAC) | 116 | hardware platforms (jetson/n100/rk3588), generic `audio_only`, every `test_pattern`, RTMP/SRT re-encode | **supported** |
+| `avenc_aac` (AAC, libav) | 10 | generic software path (`x264_*` camlink/v4l_mjpeg) | **supported** |
+| `opusenc` (Opus) | 0 | — | selectable, no golden coverage |
+
+**v1 ships AAC.** The graph builder (`cerastream-core::graph`) emits AAC by
+default: `avenc_aac` on the generic software platform (matching ceracoder's
+`bitrate = audio_bitrate + 3072` libav quirk) and `voaacenc` on the hardware
+platforms. RTMP/SRT ingest decode incoming AAC (`avdec_aac`) and re-encode to AAC.
+Audio bitrate follows the corpus: `64000` at 480p, `128000` otherwise.
+
+**Opus** is a selectable `AudioCodec::Opus` for realization on hosts without an
+AAC encoder (it is exercised only by the live-graph integration test fallback);
+no golden fixture uses it, so it is additive and carries no parity obligation.
+Promoting Opus to a first-class output is a future change with its own fixtures.

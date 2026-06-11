@@ -8,6 +8,7 @@
 //! crates; the graph builder lands in later waves).
 
 pub mod config;
+pub mod graph;
 
 /// Crate version (CalVer), surfaced so the bin can report a coherent build string.
 #[must_use]

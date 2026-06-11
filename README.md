@@ -54,12 +54,33 @@ Proprietary — this is a **private** repository (`CERALIVE/cerastream`).
 granted; do not publish the engine crates. The IPC bindings package
 `@ceralive/cerastream` is published to npm as the public control-plane contract.
 
+## Pipeline graph builder
+
+`cerastream-core::graph` builds pipelines programmatically from
+`(PlatformProfile, SourceKind, EncodeSpec, Overrides)` — a typed element list with
+properties and explicit links (`GraphSpec`), realized into a live `gst::Pipeline`
+element-by-element (**never `gst_parse_launch`** in production). Load-bearing
+elements are reached by semantic [`Role`] through typed handles (encoder/overlay/
+program-sink/delay), not the ceracoder magic element names. The builder covers every
+source the TS `PipelineBuilder` lists; audio codec support is recorded in
+[`docs/CRATES.md`](docs/CRATES.md) ("Audio codec support (v1)").
+
 ## Golden fixtures
 
 `tests/fixtures/pipelines/` holds 126 **read-only** GStreamer pipeline files copied
 from `ceracoder@67c80fe`. They are the boot-parity reference corpus; integrity is
 enforced by `cargo test` via `crates/cerastream/tests/fixtures_guard.rs`. See
 [`tests/fixtures/pipelines/README.md`](tests/fixtures/pipelines/README.md).
+
+The graph builder is held to this corpus by the equivalence test
+`crates/cerastream-core/tests/golden_fixtures.rs`: each fixture is parsed (in tests
+only) into a normalized graph signature and matched against the builder's output for
+the same inputs. **125/126 are reproduced exactly; 1 carries a documented waiver**
+([`tests/fixtures/WAIVERS.md`](tests/fixtures/WAIVERS.md), cap 12). The signature
+checks element set, semantic roles, caps (resolution/framerate/format/profile),
+source identity, audio encoder + bitrate, and link topology (incl. demux/decode
+branches and the mux fan-in); it abstracts encoder rate-control tuning, which is not
+part of graph identity (see `crates/cerastream-core/src/graph/signature.rs`).
 
 ## Documentation
 
