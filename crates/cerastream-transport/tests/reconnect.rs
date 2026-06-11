@@ -1,0 +1,294 @@
+//! SRT reconnect state-machine parity tests.
+//!
+//! The eight cmocka cases in `ceracoder/tests/test_reconnect.c` (ADR-0005) are
+//! transcribed 1:1 below; the C asserts and the Rust asserts line up
+//! statement-for-statement so the ported [`ReconnectController`] is provably the
+//! same machine. Three Rust-only cases drive the controller through
+//! [`drive_reconnect`] against an injectable [`Clock`] to assert backoff *timing*
+//! (the test-header requirement) without real sleeps.
+//!
+//! cmocka test (C)                              → cargo test (Rust)
+//! --------------------------------------------------------------------------
+//! test_backoff_exponential_progression         → backoff_exponential_progression
+//! test_controller_backoff_sequence             → controller_backoff_sequence
+//! test_transient_failure_then_success          → transient_failure_then_success
+//! test_window_exhaustion_signals_clean_exit     → window_exhaustion_signals_clean_exit
+//! test_unlimited_never_exhausts                → unlimited_never_exhausts
+//! test_success_resets_bounded_window           → success_resets_bounded_window
+//! test_reason_classification                   → reason_classification
+//! test_custom_backoff_bounds                   → custom_backoff_bounds
+//! (Rust-only, injectable clock)                → driver_waits_exponential_schedule_with_injectable_clock
+//! (Rust-only, injectable clock)                → driver_exhausts_bounded_window_then_signals_exit
+//! (Rust-only, injectable clock)                → driver_permanent_reject_exits_immediately
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use cerastream_transport::{
+    backoff_for_attempt, drive_reconnect, reason_is_permanent, Clock, ReconnectController,
+    ReconnectOutcome, ReconnectState, RECONNECT_DEFAULT_BASE_MS, RECONNECT_DEFAULT_MAX_MS,
+    RECONNECT_UNLIMITED,
+};
+
+// SRT reject-reason wire values (mirror `<srt/srt.h>` enum + `<srt/access_control.h>`
+// `#define`s). Named here so the classification test reads like the C original
+// rather than a wall of magic numbers.
+const SRT_REJ_UNKNOWN: i32 = 0;
+const SRT_REJ_SYSTEM: i32 = 1;
+const SRT_REJ_PEER: i32 = 2;
+const SRT_REJ_RESOURCE: i32 = 3;
+const SRT_REJ_VERSION: i32 = 8;
+const SRT_REJ_BADSECRET: i32 = 10;
+const SRT_REJ_TIMEOUT: i32 = 16;
+const SRT_REJX_BAD_REQUEST: i32 = 1400;
+const SRT_REJX_UNAUTHORIZED: i32 = 1401;
+const SRT_REJX_FORBIDDEN: i32 = 1403;
+const SRT_REJX_CONFLICT: i32 = 1409;
+
+/// `test_backoff_exponential_progression`: 1s → 2s → 4s → … saturating at 30s,
+/// never overflowing.
+#[test]
+fn backoff_exponential_progression() {
+    let base = RECONNECT_DEFAULT_BASE_MS; // 1000
+    let cap = RECONNECT_DEFAULT_MAX_MS; // 30000
+
+    assert_eq!(backoff_for_attempt(base, cap, 1), 1000);
+    assert_eq!(backoff_for_attempt(base, cap, 2), 2000);
+    assert_eq!(backoff_for_attempt(base, cap, 3), 4000);
+    assert_eq!(backoff_for_attempt(base, cap, 4), 8000);
+    assert_eq!(backoff_for_attempt(base, cap, 5), 16000);
+    // 32000 would exceed the cap -> saturates at 30000
+    assert_eq!(backoff_for_attempt(base, cap, 6), 30000);
+    assert_eq!(backoff_for_attempt(base, cap, 7), 30000);
+    // A large attempt count must stay clamped, never overflow
+    assert_eq!(backoff_for_attempt(base, cap, 1000), 30000);
+}
+
+/// `test_controller_backoff_sequence`: the live controller hands out the same
+/// schedule; the per-episode attempt counter advances monotonically.
+#[test]
+fn controller_backoff_sequence() {
+    let mut rc = ReconnectController::new(0, 0, RECONNECT_UNLIMITED);
+    rc.begin();
+
+    let expected = [1000i64, 2000, 4000, 8000, 16000, 30000, 30000];
+    for (i, exp) in expected.iter().enumerate() {
+        let backoff = rc.next_backoff_ms();
+        assert_eq!(backoff, *exp);
+        assert_eq!(rc.attempt_count(), (i + 1) as i32);
+        assert!(rc.is_reconnecting());
+    }
+}
+
+/// `test_transient_failure_then_success`: drop → back off → reconnect → reset
+/// episode, bump the cumulative reconnect counter across episodes.
+#[test]
+fn transient_failure_then_success() {
+    let mut rc = ReconnectController::new(0, 0, RECONNECT_UNLIMITED);
+    assert_eq!(rc.state(), ReconnectState::Connected);
+    assert!(!rc.is_reconnecting());
+    assert_eq!(rc.total_reconnects(), 0);
+
+    // Transient drop -> begin reconnecting
+    rc.begin();
+    assert!(rc.is_reconnecting());
+
+    // First attempt backs off 1s (simulate fail), second backs off 2s (success)
+    assert_eq!(rc.next_backoff_ms(), 1000);
+    assert_eq!(rc.next_backoff_ms(), 2000);
+    rc.succeeded();
+
+    // Back to healthy, episode reset, total incremented
+    assert_eq!(rc.state(), ReconnectState::Connected);
+    assert!(!rc.is_reconnecting());
+    assert_eq!(rc.attempt_count(), 0);
+    assert_eq!(rc.total_reconnects(), 1);
+
+    // A later, independent drop restarts the backoff from the base; the
+    // cumulative counter keeps climbing across episodes.
+    rc.begin();
+    assert_eq!(rc.next_backoff_ms(), 1000);
+    rc.succeeded();
+    assert_eq!(rc.total_reconnects(), 2);
+}
+
+/// `test_window_exhaustion_signals_clean_exit`: a bounded window hands out exactly
+/// N backoffs then returns -1 and transitions to FAILED (caller clean-exits).
+#[test]
+fn window_exhaustion_signals_clean_exit() {
+    let max_attempts = 3;
+    let mut rc = ReconnectController::new(0, 0, max_attempts);
+    rc.begin();
+
+    // Exactly max_attempts non-negative backoffs (each a failed connect)
+    for _ in 0..max_attempts {
+        let backoff = rc.next_backoff_ms();
+        assert!(backoff >= 0);
+        assert_ne!(rc.state(), ReconnectState::Failed);
+    }
+
+    // Window exhausted -> -1 and FAILED
+    assert_eq!(rc.next_backoff_ms(), -1);
+    assert_eq!(rc.state(), ReconnectState::Failed);
+    assert!(!rc.is_reconnecting());
+
+    // Once FAILED, the machine stays terminal
+    assert_eq!(rc.next_backoff_ms(), -1);
+    assert_eq!(rc.state(), ReconnectState::Failed);
+}
+
+/// `test_unlimited_never_exhausts`: an unlimited policy absorbs a persistently
+/// flaky link in-process rather than exiting.
+#[test]
+fn unlimited_never_exhausts() {
+    let mut rc = ReconnectController::new(0, 0, RECONNECT_UNLIMITED);
+    rc.begin();
+
+    for _ in 0..1000 {
+        let backoff = rc.next_backoff_ms();
+        assert!(backoff >= 0);
+        assert!(backoff <= i64::from(RECONNECT_DEFAULT_MAX_MS));
+    }
+    assert_ne!(rc.state(), ReconnectState::Failed);
+    assert!(rc.is_reconnecting());
+}
+
+/// `test_success_resets_bounded_window`: a success inside a bounded window resets
+/// the attempt budget, so a later drop gets the full window again.
+#[test]
+fn success_resets_bounded_window() {
+    let mut rc = ReconnectController::new(0, 0, 2); // tiny window: 2 attempts
+    rc.begin();
+
+    // Burn one attempt, then succeed
+    assert_eq!(rc.next_backoff_ms(), 1000);
+    rc.succeeded();
+    assert_eq!(rc.attempt_count(), 0);
+
+    // New episode still gets the full 2-attempt window
+    rc.begin();
+    assert!(rc.next_backoff_ms() >= 0); // attempt 1
+    assert!(rc.next_backoff_ms() >= 0); // attempt 2
+    assert_eq!(rc.next_backoff_ms(), -1); // exhausted
+    assert_eq!(rc.state(), ReconnectState::Failed);
+}
+
+/// `test_reason_classification`: permanent rejects exit immediately; transient
+/// ones (and negative local-setup codes) keep retrying.
+#[test]
+fn reason_classification() {
+    // Permanent: server/peer rejected on purpose, will not self-heal
+    assert!(reason_is_permanent(SRT_REJX_FORBIDDEN));
+    assert!(reason_is_permanent(SRT_REJX_CONFLICT));
+    assert!(reason_is_permanent(SRT_REJX_UNAUTHORIZED));
+    assert!(reason_is_permanent(SRT_REJX_BAD_REQUEST));
+    assert!(reason_is_permanent(SRT_REJ_VERSION));
+    assert!(reason_is_permanent(SRT_REJ_BADSECRET));
+
+    // Transient: keep retrying within the bounded window
+    assert!(!reason_is_permanent(SRT_REJ_TIMEOUT));
+    assert!(!reason_is_permanent(SRT_REJ_PEER));
+    assert!(!reason_is_permanent(SRT_REJ_RESOURCE));
+    assert!(!reason_is_permanent(SRT_REJ_SYSTEM));
+    assert!(!reason_is_permanent(SRT_REJ_UNKNOWN));
+    // srt_client_connect()'s local-setup negative codes are transient
+    assert!(!reason_is_permanent(-1)); // DNS resolve
+    assert!(!reason_is_permanent(-2)); // socket open
+    assert!(!reason_is_permanent(-4)); // sockopt
+}
+
+/// `test_custom_backoff_bounds`: a non-default schedule is honored end to end.
+#[test]
+fn custom_backoff_bounds() {
+    let mut rc = ReconnectController::new(500, 4000, RECONNECT_UNLIMITED); // 0.5s base, 4s cap
+    rc.begin();
+
+    assert_eq!(rc.next_backoff_ms(), 500);
+    assert_eq!(rc.next_backoff_ms(), 1000);
+    assert_eq!(rc.next_backoff_ms(), 2000);
+    assert_eq!(rc.next_backoff_ms(), 4000);
+    assert_eq!(rc.next_backoff_ms(), 4000); // capped
+}
+
+/// A clock that records every requested sleep instead of waiting — lets the
+/// backoff *schedule* the driver enforces be asserted deterministically.
+#[derive(Default)]
+struct RecordingClock {
+    sleeps: Mutex<Vec<Duration>>,
+}
+
+impl Clock for RecordingClock {
+    fn sleep(&self, dur: Duration) {
+        self.sleeps.lock().unwrap().push(dur);
+    }
+}
+
+/// Injectable-clock timing: three transient failures then success must make the
+/// driver wait exactly 1s, 2s, 4s, 8s in order before the 4th (successful) try.
+#[test]
+fn driver_waits_exponential_schedule_with_injectable_clock() {
+    let mut rc = ReconnectController::new(0, 0, RECONNECT_UNLIMITED);
+    let clock = RecordingClock::default();
+
+    let mut remaining_failures = 3;
+    let outcome = drive_reconnect(&mut rc, &clock, || {
+        if remaining_failures > 0 {
+            remaining_failures -= 1;
+            Err(SRT_REJ_TIMEOUT) // transient
+        } else {
+            Ok(())
+        }
+    });
+
+    assert_eq!(outcome, ReconnectOutcome::Reconnected { attempts: 4 });
+    assert_eq!(
+        *clock.sleeps.lock().unwrap(),
+        vec![
+            Duration::from_millis(1000),
+            Duration::from_millis(2000),
+            Duration::from_millis(4000),
+            Duration::from_millis(8000),
+        ]
+    );
+    assert_eq!(rc.total_reconnects(), 1);
+}
+
+/// Injectable-clock timing: a never-recovering link exhausts a 3-attempt window,
+/// waiting 1s, 2s, 4s, then signals a clean exit (FAILED).
+#[test]
+fn driver_exhausts_bounded_window_then_signals_exit() {
+    let mut rc = ReconnectController::new(0, 0, 3);
+    let clock = RecordingClock::default();
+
+    let outcome = drive_reconnect(&mut rc, &clock, || Err(SRT_REJ_TIMEOUT));
+
+    assert_eq!(outcome, ReconnectOutcome::Exhausted { attempts: 3 });
+    assert_eq!(rc.state(), ReconnectState::Failed);
+    assert_eq!(
+        *clock.sleeps.lock().unwrap(),
+        vec![
+            Duration::from_millis(1000),
+            Duration::from_millis(2000),
+            Duration::from_millis(4000),
+        ]
+    );
+}
+
+/// Injectable-clock timing: a permanent reject exits after a single backoff with
+/// no further retries (window untouched).
+#[test]
+fn driver_permanent_reject_exits_immediately() {
+    let mut rc = ReconnectController::new(0, 0, RECONNECT_UNLIMITED);
+    let clock = RecordingClock::default();
+
+    let outcome = drive_reconnect(&mut rc, &clock, || Err(SRT_REJX_FORBIDDEN));
+
+    assert_eq!(
+        outcome,
+        ReconnectOutcome::Permanent {
+            reason: SRT_REJX_FORBIDDEN
+        }
+    );
+    assert_eq!(clock.sleeps.lock().unwrap().len(), 1);
+    assert_eq!(rc.total_reconnects(), 0);
+}

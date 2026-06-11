@@ -1,0 +1,345 @@
+//! Safe-ish wrapper over the libsrt FFI — the only module that calls [`crate::ffi`].
+//!
+//! It replicates ceracoder's `src/net/srt_client.c` call sequence verbatim:
+//! `srt_startup` → `srt_create_socket` → `srt_setsockflag`(`SRTO_MAXBW`=0 /
+//! `SRTO_OHEADBW`=20 / `SRTO_LATENCY` / `SRTO_STREAMID` / `SRTO_RETRANSMITALGO`=1)
+//! → `srt_connect`, plus the per-tick `srt_bstats(clear=1)` +
+//! `srt_getsockflag(SRTO_SNDDATA)` the 20 ms bitrate loop reads. The raw
+//! `SRTSOCKET` (an `i32`) is handed back to [`SrtTransport`](crate::SrtTransport),
+//! which shares it lock-free across the send and stats threads exactly as the C
+//! does (libsrt locks internally).
+
+use std::ffi::c_void;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::os::raw::c_int;
+use std::sync::Once;
+
+use crate::ffi;
+use crate::transport::{TransportConfig, TransportError};
+
+/// ceracoder's `SRT_MAX_OHEAD` — retransmission overhead budget (%).
+const SRT_MAX_OHEAD: i32 = 20;
+/// `srt_send` / `srt_getsockflag` failure sentinel (`#define SRT_ERROR (-1)`).
+const SRT_ERROR: c_int = -1;
+
+/// Initialize libsrt exactly once per process, and register `srt_cleanup` to run
+/// at process exit. The cleanup is load-bearing: libsrt spawns a background GC
+/// thread in `srt_startup`, and letting the process exit without joining it
+/// (via `srt_cleanup`) faults as that thread races teardown. `atexit` runs the
+/// cleanup once on the main thread after `main` returns — robust no matter how
+/// many transports or tests touched SRT.
+pub fn ensure_startup() {
+    static STARTUP: Once = Once::new();
+    STARTUP.call_once(|| {
+        // SAFETY: FFI init + atexit registration, run once under the Once guard.
+        unsafe {
+            ffi::srt_startup();
+            libc::atexit(srt_cleanup_at_exit);
+        }
+    });
+}
+
+extern "C" fn srt_cleanup_at_exit() {
+    // SAFETY: paired with the single `srt_startup` above; joins libsrt's GC thread.
+    unsafe {
+        ffi::srt_cleanup();
+    }
+}
+
+/// Translate a resolved [`SocketAddr`] into a `sockaddr_storage` + length for
+/// `srt_connect` / `srt_bind`. Built with `libc` so the layout matches the
+/// platform ABI the bindgen `sockaddr` shares.
+fn to_sockaddr(addr: &SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    // SAFETY: zeroed storage is a valid (empty) sockaddr; we then fill exactly the
+    // family-specific prefix and report its length.
+    unsafe {
+        let mut storage: libc::sockaddr_storage = std::mem::zeroed();
+        let len = match addr {
+            SocketAddr::V4(a) => {
+                let sin = std::ptr::addr_of_mut!(storage).cast::<libc::sockaddr_in>();
+                (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
+                (*sin).sin_port = a.port().to_be();
+                (*sin).sin_addr = libc::in_addr {
+                    s_addr: u32::from_ne_bytes(a.ip().octets()),
+                };
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+            }
+            SocketAddr::V6(a) => {
+                let sin6 = std::ptr::addr_of_mut!(storage).cast::<libc::sockaddr_in6>();
+                (*sin6).sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                (*sin6).sin6_port = a.port().to_be();
+                (*sin6).sin6_addr = libc::in6_addr {
+                    s6_addr: a.ip().octets(),
+                };
+                (*sin6).sin6_flowinfo = a.flowinfo();
+                (*sin6).sin6_scope_id = a.scope_id();
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+            }
+        };
+        (storage, len)
+    }
+}
+
+/// Set a scalar (`i32`/`i64`) socket option, returning the libsrt error code on
+/// failure. `optlen` is `size_of::<T>()`.
+///
+/// # Safety
+/// `sock` must be a live SRT socket and `value` a `#[repr(C)]` scalar matching the
+/// option's expected width.
+unsafe fn set_flag<T>(sock: ffi::SRTSOCKET, opt: ffi::SRT_SOCKOPT, value: &T) -> Result<(), i32> {
+    let rc = ffi::srt_setsockflag(
+        sock,
+        opt,
+        std::ptr::from_ref(value).cast::<c_void>(),
+        std::mem::size_of::<T>() as c_int,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// Open an SRT connection mirroring `srt_client_connect`. Returns the live socket,
+/// or a [`TransportError::Connect`] carrying the SRT reject reason (or a negative
+/// local-setup code: `-1` resolve, `-2` socket create, `-4` sockopt) so the
+/// reconnect controller can classify it.
+pub fn connect(cfg: &TransportConfig) -> Result<ffi::SRTSOCKET, TransportError> {
+    ensure_startup();
+
+    // Resolve host:port (getaddrinfo under the hood), like ceracoder's AF_UNSPEC
+    // lookup. An empty result set is a resolve failure (local code -1).
+    let addrs: Vec<SocketAddr> = (cfg.host.as_str(), cfg.port)
+        .to_socket_addrs()
+        .map_err(|_| TransportError::Connect(-1))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(TransportError::Connect(-1));
+    }
+
+    // SAFETY: each FFI call is checked; the socket is closed on any setup failure.
+    unsafe {
+        let sock = ffi::srt_create_socket();
+        if sock == ffi::SRT_INVALID_SOCK {
+            return Err(TransportError::Connect(-2));
+        }
+
+        // SRTO_MAXBW = 0 (auto, input-rate based) + SRTO_OHEADBW overhead, guarded
+        // by SRT_MAX_OHEAD > 0 exactly as the C `#if`.
+        let setup = (|| -> Result<(), i32> {
+            let max_bw: i64 = 0;
+            set_flag(sock, ffi::SRT_SOCKOPT_SRTO_MAXBW, &max_bw)?;
+            let ohead: i32 = SRT_MAX_OHEAD;
+            set_flag(sock, ffi::SRT_SOCKOPT_SRTO_OHEADBW, &ohead)?;
+            let latency: i32 = cfg.latency_ms;
+            set_flag(sock, ffi::SRT_SOCKOPT_SRTO_LATENCY, &latency)?;
+            if let Some(stream_id) = &cfg.stream_id {
+                let bytes = stream_id.as_bytes();
+                let rc = ffi::srt_setsockflag(
+                    sock,
+                    ffi::SRT_SOCKOPT_SRTO_STREAMID,
+                    bytes.as_ptr().cast::<c_void>(),
+                    bytes.len() as c_int,
+                );
+                if rc != 0 {
+                    return Err(rc);
+                }
+            }
+            // SRTO_RETRANSMITALGO = 1 (reduced retransmission).
+            let algo: i32 = 1;
+            set_flag(sock, ffi::SRT_SOCKOPT_SRTO_RETRANSMITALGO, &algo)?;
+            Ok(())
+        })();
+        if setup.is_err() {
+            ffi::srt_close(sock);
+            return Err(TransportError::Connect(-4));
+        }
+
+        // Try each resolved address; on the first success, return. On total
+        // failure, surface the SRT reject reason.
+        let mut reject = -3;
+        for addr in &addrs {
+            let (storage, len) = to_sockaddr(addr);
+            let rc = ffi::srt_connect(
+                sock,
+                std::ptr::addr_of!(storage).cast::<ffi::sockaddr>(),
+                len as c_int,
+            );
+            if rc == 0 {
+                return Ok(sock);
+            }
+            reject = ffi::srt_getrejectreason(sock);
+        }
+        ffi::srt_close(sock);
+        Err(TransportError::Connect(reject))
+    }
+}
+
+/// One `srt_send`. Returns bytes accepted, or the libsrt error code.
+///
+/// # Safety
+/// `sock` must be a live SRT socket.
+pub unsafe fn send(sock: ffi::SRTSOCKET, buf: &[u8]) -> Result<i32, i32> {
+    let n = ffi::srt_send(
+        sock,
+        buf.as_ptr().cast::<std::os::raw::c_char>(),
+        buf.len() as c_int,
+    );
+    if n == SRT_ERROR {
+        Err(n)
+    } else {
+        Ok(n)
+    }
+}
+
+/// `srt_bstats(clear=1)` — the cumulative-since-last-call perf snapshot the 20 ms
+/// loop reads.
+///
+/// # Safety
+/// `sock` must be a live SRT socket.
+pub unsafe fn bstats(sock: ffi::SRTSOCKET) -> Result<ffi::SRT_TRACEBSTATS, i32> {
+    let mut perf: ffi::SRT_TRACEBSTATS = std::mem::zeroed();
+    let rc = ffi::srt_bstats(sock, &mut perf, 1);
+    if rc == 0 {
+        Ok(perf)
+    } else {
+        Err(rc)
+    }
+}
+
+/// `srt_getsockflag(SRTO_SNDDATA)` — packets currently in the send buffer, the
+/// primary buffer-depth signal the adaptive balancer keys off.
+///
+/// # Safety
+/// `sock` must be a live SRT socket.
+pub unsafe fn snd_data(sock: ffi::SRTSOCKET) -> Result<i32, i32> {
+    let mut val: c_int = 0;
+    let mut len = std::mem::size_of::<c_int>() as c_int;
+    let rc = ffi::srt_getsockflag(
+        sock,
+        ffi::SRT_SOCKOPT_SRTO_SNDDATA,
+        std::ptr::addr_of_mut!(val).cast::<c_void>(),
+        &mut len,
+    );
+    if rc == 0 {
+        Ok(val)
+    } else {
+        Err(rc)
+    }
+}
+
+/// Close an SRT socket. Safe to call on an already-closed / invalid handle.
+///
+/// # Safety
+/// `sock` is an SRT socket handle; double-close is tolerated by libsrt.
+pub unsafe fn close(sock: ffi::SRTSOCKET) {
+    if sock != ffi::SRT_INVALID_SOCK {
+        ffi::srt_close(sock);
+    }
+}
+
+/// In-process SRT *receiver* for the loopback round-trip test. Sender-only
+/// production code never needs this, so it is test-gated and lives next to the
+/// FFI it wraps (integration tests cannot reach the private `ffi` module).
+#[cfg(test)]
+pub(crate) mod test_listener {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+
+    /// A blocking SRT listener on `127.0.0.1:port` that accepts one connection and
+    /// drains it on a background thread until told to stop. Returns the bound port
+    /// and a handle that joins on drop.
+    pub struct Listener {
+        pub port: u16,
+        stop: Arc<AtomicBool>,
+        sock: ffi::SRTSOCKET,
+        handle: Option<JoinHandle<u64>>,
+    }
+
+    impl Listener {
+        /// Bind an ephemeral port, listen, and spawn the accept/drain loop.
+        pub fn bind() -> Self {
+            ensure_startup();
+            // SAFETY: standard SRT listener setup with checked return codes.
+            unsafe {
+                let sock = ffi::srt_create_socket();
+                assert!(sock != ffi::SRT_INVALID_SOCK, "srt_create_socket failed");
+
+                let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let (storage, len) = to_sockaddr(&addr);
+                let rc = ffi::srt_bind(
+                    sock,
+                    std::ptr::addr_of!(storage).cast::<ffi::sockaddr>(),
+                    len as c_int,
+                );
+                assert_eq!(rc, 0, "srt_bind failed");
+                assert_eq!(ffi::srt_listen(sock, 1), 0, "srt_listen failed");
+
+                // Read back the actually-bound port.
+                let mut bound: libc::sockaddr_storage = std::mem::zeroed();
+                let mut blen = std::mem::size_of::<libc::sockaddr_storage>() as c_int;
+                let rc = ffi::srt_getsockname(
+                    sock,
+                    std::ptr::addr_of_mut!(bound).cast::<ffi::sockaddr>(),
+                    &mut blen,
+                );
+                assert_eq!(rc, 0, "srt_getsockname failed");
+                let sin = std::ptr::addr_of!(bound).cast::<libc::sockaddr_in>();
+                let port = u16::from_be((*sin).sin_port);
+
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_thread = Arc::clone(&stop);
+                let handle = std::thread::spawn(move || drain_loop(sock, &stop_thread));
+
+                Listener {
+                    port,
+                    stop,
+                    sock,
+                    handle: Some(handle),
+                }
+            }
+        }
+    }
+
+    /// Accept one connection and read until the stop flag is set or the peer
+    /// closes. Returns total bytes received.
+    fn drain_loop(listen_sock: ffi::SRTSOCKET, stop: &AtomicBool) -> u64 {
+        // SAFETY: blocking accept + recv on a valid listen socket.
+        unsafe {
+            let conn = ffi::srt_accept(listen_sock, std::ptr::null_mut(), std::ptr::null_mut());
+            if conn == ffi::SRT_INVALID_SOCK {
+                return 0;
+            }
+            let mut total = 0u64;
+            let mut buf = vec![0u8; 1500];
+            while !stop.load(Ordering::Relaxed) {
+                let n = ffi::srt_recv(
+                    conn,
+                    buf.as_mut_ptr().cast::<std::os::raw::c_char>(),
+                    buf.len() as c_int,
+                );
+                if n <= 0 {
+                    break;
+                }
+                total += n as u64;
+            }
+            ffi::srt_close(conn);
+            total
+        }
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            // SAFETY: closing the listen socket unblocks accept/recv.
+            unsafe {
+                ffi::srt_close(self.sock);
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}

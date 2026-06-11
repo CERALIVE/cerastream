@@ -15,8 +15,13 @@ JSON-RPC/UDS control plane. **Private repo** (`CERALIVE/cerastream`), canonical 
 **Consumed by:** CeraUI backend via the npm package `@ceralive/cerastream` — **NOT** a
 sibling `link:` (deliberate break from the ceracoder/srtla pattern; ARCHITECTURE §7).
 
-> **Status:** scaffold (Task 16). Crates are empty-but-compiling with placeholder
-> tests. No engine code yet.
+> **Status:** engine crates landing wave-by-wave (core graph builder, hal profiles,
+> bitrate balancers, and now **`cerastream-transport`** are implemented).
+> `cerastream-transport` (Task 24): the `Transport` trait + hand-rolled `bindgen`
+> libsrt FFI (`SrtTransport` for the `SrtDirect`/`SrtlaFeed` roles), the in-process
+> reconnect state machine (ported from `ceracoder` `srt_reconnect.c`), the `Rtmp`
+> stub, and the uninhabited `Rist` seam. `cerastream-ipc` and the `cerastream` bin
+> wiring remain scaffold.
 
 ## STRUCTURE
 
@@ -58,6 +63,7 @@ cd bindings/typescript && bun install && bun test
 | Approved crate set / add-a-crate policy | [`docs/CRATES.md`](docs/CRATES.md) |
 | Crate map, threading, data flow, transition | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 | Transport boundary (FFI, `Transport` trait) | [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) |
+| Transport impl (SRT egress, libsrt FFI, reconnect, RIST seam) | `crates/cerastream-transport/` → [`README.md`](crates/cerastream-transport/README.md) |
 | Control-IPC wire format | [`docs/adr/ADR-0002-control-ipc.md`](docs/adr/ADR-0002-control-ipc.md) |
 | v1 IPC message inventory (Zod) | [`docs/adr/schema.md`](docs/adr/schema.md) |
 | Cutover gate | [`docs/boot-parity-gate.md`](docs/boot-parity-gate.md) + [`tests/boot-parity.sh`](tests/boot-parity.sh) |

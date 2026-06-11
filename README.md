@@ -5,9 +5,11 @@ encodes it, and ships an MPEG-TS stream off the device over a bonded SRT path. I
 runs as a long-lived `systemd` service (`cerastream.service`) and is driven by
 CeraUI's backend over a structured JSON-RPC control plane.
 
-> **Status:** scaffold (Wave 3, Task 16). The crates are empty-but-compiling with
-> placeholder tests; engine features land in later waves. Architecture and the two
-> load-bearing decisions are already settled — see the docs below.
+> **Status:** engine features landing wave-by-wave. The core graph builder, hal
+> platform profiles, bitrate balancers, and the **transport** layer
+> (`cerastream-transport`: `Transport` trait + libsrt FFI + reconnect, Task 24) are
+> implemented; `cerastream-ipc` and the `cerastream` bin wiring remain scaffold.
+> Architecture and the two load-bearing decisions are settled — see the docs below.
 
 ## Workspace
 
@@ -17,7 +19,7 @@ Six crates (the approved set — see [`docs/CRATES.md`](docs/CRATES.md)):
 |-------|------|----------------|
 | `cerastream-core` | lib | Programmatic GStreamer graph + `fallbackswitch` input switcher + appsink callback |
 | `cerastream-hal` | lib | `match`-only encoder selection + `GstDeviceMonitor` discovery (no dynamic plugin loading) |
-| `cerastream-transport` | lib | `Transport` trait + libsrt FFI (ADR-0001) |
+| `cerastream-transport` | lib | `Transport` trait + libsrt FFI (`SrtTransport`), reconnect state machine, `Rtmp` stub, uninhabited `Rist` seam (ADR-0001) — see [`crates/cerastream-transport/README.md`](crates/cerastream-transport/README.md) |
 | `cerastream-bitrate` | lib | 20 ms bitrate-control loop (adaptive / AIMD / fixed) |
 | `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON control plane + preview socket (ADR-0002) |
 | `cerastream` | bin | Entry point: wires the crates, runs `cerastream.service` |
