@@ -1,11 +1,12 @@
 name: Publish @ceralive/cerastream
 
-# Tag-driven npm publish for the TypeScript IPC bindings. Two trigger shapes:
-#   bindings-vYYYY.M.P        → stable release  → npm dist-tag `latest`
+# Tag-driven npm publish for the TypeScript IPC bindings via OIDC trusted
+# publishing — no NPM_TOKEN. Two trigger shapes:
+#   bindings-vYYYY.M.P        → stable release    → npm dist-tag `latest`
 #   bindings-vYYYY.M.P-rc.N   → release candidate → npm dist-tag `next`
-# A release candidate (`-rc`) is the safe first publish; promote to stable once
-# CeraUI (Task 32) has consumed it. Without an NPM_TOKEN the job runs a registry
-# dry-run instead of a real publish (documented in bindings/typescript/CHANGELOG.md).
+# Auth is the GitHub Actions OIDC identity (id-token: write) exchanged against
+# the trusted publisher configured on the npm package; requires npm >= 11.5.1.
+# A workflow_dispatch run with dry_run=true performs a registry dry-run instead.
 on:
   push:
     tags:
@@ -19,7 +20,7 @@ on:
 
 permissions:
   contents: read
-  id-token: write # required for npm provenance
+  id-token: write # OIDC identity for npm trusted publishing (+ provenance when public)
 
 jobs:
   publish:
@@ -35,11 +36,14 @@ jobs:
         with:
           bun-version: latest
 
-      # npm (not bun) performs the publish so we get --provenance attestation.
+      # npm (not bun) performs the publish: it speaks OIDC trusted publishing.
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 22 # trusted publishing needs Node >= 22.14
           registry-url: https://registry.npmjs.org/
+
+      - name: Upgrade npm to a trusted-publishing-capable version
+        run: npm install -g npm@latest # OIDC trusted publishing needs npm >= 11.5.1
 
       - name: Install Rust toolchain (for the live-engine test)
         run: |
@@ -93,22 +97,22 @@ jobs:
             echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Publish to npm (provenance) or dry-run
+      - name: Publish to npm via OIDC trusted publishing (or dry-run)
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           FORCE_DRY_RUN: ${{ github.event.inputs.dry_run }}
-          # npm rejects --provenance when the source repo is private; the flag
-          # re-enables itself automatically if the repo is ever made public.
           REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
-          PROVENANCE_FLAG="--provenance"
+          # Auth is the GitHub OIDC token (id-token: write) exchanged against the
+          # trusted publisher on the npm package — no NPM_TOKEN. npm auto-generates
+          # provenance for public repos but cannot for a private source repo, so
+          # disable it explicitly while private (re-enables when the repo is public).
           if [ "${REPO_PRIVATE}" = "true" ]; then
-            echo "Private source repo — publishing without provenance attestation."
-            PROVENANCE_FLAG=""
+            export NPM_CONFIG_PROVENANCE=false
+            echo "Private source repo — provenance disabled."
           fi
-          if [ -z "${NODE_AUTH_TOKEN}" ] || [ "${FORCE_DRY_RUN}" = "true" ]; then
-            echo "No NPM_TOKEN (or dry-run forced) — running a registry dry-run."
+          if [ "${FORCE_DRY_RUN}" = "true" ]; then
+            echo "Dry-run forced — no publish."
             npm publish --access public --dry-run --tag "${{ steps.tag.outputs.dist_tag }}"
           else
-            npm publish --access public ${PROVENANCE_FLAG} --tag "${{ steps.tag.outputs.dist_tag }}"
+            npm publish --access public --tag "${{ steps.tag.outputs.dist_tag }}"
           fi
