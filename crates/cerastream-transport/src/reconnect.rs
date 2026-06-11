@@ -1,0 +1,295 @@
+//! In-process SRT reconnect state machine — a faithful port of ceracoder's
+//! `src/net/srt_reconnect.c` (ADR-0005 supervision model, ADR-0001 §Consequences).
+//!
+//! This is the PURE, testable core of the reconnect policy: exponential backoff
+//! with a 30 s cap, a bounded attempt window that escalates to systemd on
+//! exhaustion, and permanent-vs-transient SRT reject classification. It has NO
+//! dependency on a live socket — the [`ReconnectController`] is exercised exactly
+//! like the cmocka suite, and [`drive_reconnect`] layers an injectable [`Clock`]
+//! on top so backoff *timing* is assertable without real sleeps.
+//!
+//! Reconnect sits ABOVE the [`Transport`](crate::Transport) trait: the engine
+//! drives `stop`/`start` between backoffs; the trait is not aware of it.
+
+use std::time::Duration;
+
+use crate::ffi;
+
+/// First backoff (1 s). `0` passed to [`ReconnectController::new`] means "use this".
+pub const RECONNECT_DEFAULT_BASE_MS: u32 = 1000;
+/// Backoff cap (30 s) — the "30 s window" the schedule saturates at.
+pub const RECONNECT_DEFAULT_MAX_MS: u32 = 30_000;
+/// Shipped default bounded window: 10 in-process attempts (~181 s) before a clean
+/// exit hands restart authority to systemd (`Restart=on-failure`).
+pub const RECONNECT_DEFAULT_MAX_ATTEMPTS: i32 = 10;
+/// `max_attempts <= 0` means unlimited transient retry (never escalates).
+pub const RECONNECT_UNLIMITED: i32 = 0;
+
+/// Reconnect lifecycle, mirroring `ReconnectState` in `srt_reconnect.h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconnectState {
+    /// Healthy, streaming.
+    Connected,
+    /// A drop occurred; retrying in-process.
+    Reconnecting,
+    /// Unrecoverable: window exhausted → caller must clean-exit.
+    Failed,
+}
+
+/// Compute the backoff (ms) for a 1-indexed `attempt`: an overflow-safe
+/// `min(base * 2^(attempt-1), max)`. Direct port of
+/// `reconnect_backoff_for_attempt`.
+#[must_use]
+pub fn backoff_for_attempt(mut base_ms: u32, mut max_ms: u32, attempt: i32) -> u32 {
+    if base_ms == 0 {
+        base_ms = RECONNECT_DEFAULT_BASE_MS;
+    }
+    if max_ms == 0 {
+        max_ms = RECONNECT_DEFAULT_MAX_MS;
+    }
+    if max_ms < base_ms {
+        max_ms = base_ms;
+    }
+
+    // attempt is 1-indexed; attempt <= 1 yields the base backoff.
+    if attempt <= 1 {
+        return base_ms.min(max_ms);
+    }
+
+    // Overflow-safe doubling in a wider type: stop as soon as we reach the cap.
+    let mut backoff: u64 = u64::from(base_ms);
+    let mut i = 1;
+    while i < attempt {
+        backoff <<= 1;
+        if backoff >= u64::from(max_ms) {
+            return max_ms;
+        }
+        i += 1;
+    }
+    backoff as u32
+}
+
+/// The pure reconnect controller — a 1:1 port of `ReconnectController`.
+///
+/// `next_backoff_ms` advances the state machine one attempt and returns the wait
+/// (ms), or `-1` once the bounded window is exhausted (transitioning to
+/// [`ReconnectState::Failed`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ReconnectController {
+    state: ReconnectState,
+    attempt: i32,
+    total_reconnects: i32,
+    max_attempts: i32,
+    base_backoff_ms: u32,
+    max_backoff_ms: u32,
+    last_backoff_ms: u32,
+}
+
+impl ReconnectController {
+    /// Initialize in the `Connected` state. `base_ms`/`max_ms` of `0` use the
+    /// defaults; `max_attempts <= 0` ([`RECONNECT_UNLIMITED`]) is an unbounded
+    /// transient window, `> 0` is a bounded window that escalates to systemd.
+    #[must_use]
+    pub fn new(base_ms: u32, max_ms: u32, max_attempts: i32) -> Self {
+        let base_backoff_ms = if base_ms != 0 {
+            base_ms
+        } else {
+            RECONNECT_DEFAULT_BASE_MS
+        };
+        let mut max_backoff_ms = if max_ms != 0 {
+            max_ms
+        } else {
+            RECONNECT_DEFAULT_MAX_MS
+        };
+        if max_backoff_ms < base_backoff_ms {
+            max_backoff_ms = base_backoff_ms;
+        }
+        Self {
+            state: ReconnectState::Connected,
+            attempt: 0,
+            total_reconnects: 0,
+            max_attempts,
+            base_backoff_ms,
+            max_backoff_ms,
+            last_backoff_ms: 0,
+        }
+    }
+
+    /// Construct with the shipped defaults (1 s base, 30 s cap, 10-attempt window).
+    #[must_use]
+    pub fn with_defaults() -> Self {
+        Self::new(0, 0, RECONNECT_DEFAULT_MAX_ATTEMPTS)
+    }
+
+    /// Begin a new reconnect episode (`Connected`/`Failed` → `Reconnecting`).
+    /// Resets the per-episode attempt counter; preserves `total_reconnects`.
+    pub fn begin(&mut self) {
+        self.state = ReconnectState::Reconnecting;
+        self.attempt = 0;
+        self.last_backoff_ms = 0;
+    }
+
+    /// Advance one attempt; return the wait (ms), or `-1` when the bounded window
+    /// is exhausted (→ `Failed`, caller must clean-exit for systemd).
+    pub fn next_backoff_ms(&mut self) -> i64 {
+        if self.state == ReconnectState::Failed {
+            return -1;
+        }
+        // Bounded window: once every allowed attempt is consumed, escalate.
+        // A non-positive max_attempts means "unlimited" and never exhausts.
+        if self.max_attempts > 0 && self.attempt >= self.max_attempts {
+            self.state = ReconnectState::Failed;
+            return -1;
+        }
+        self.attempt += 1;
+        self.state = ReconnectState::Reconnecting;
+        self.last_backoff_ms =
+            backoff_for_attempt(self.base_backoff_ms, self.max_backoff_ms, self.attempt);
+        i64::from(self.last_backoff_ms)
+    }
+
+    /// Record a successful reconnect: `Reconnecting` → `Connected`, reset the
+    /// episode, increment the cumulative reconnect total.
+    pub fn succeeded(&mut self) {
+        self.state = ReconnectState::Connected;
+        self.attempt = 0;
+        self.last_backoff_ms = 0;
+        self.total_reconnects += 1;
+    }
+
+    /// `true` while in a reconnect episode (health surface, Task 12/13).
+    #[must_use]
+    pub fn is_reconnecting(&self) -> bool {
+        self.state == ReconnectState::Reconnecting
+    }
+
+    /// Attempts consumed in the CURRENT episode.
+    #[must_use]
+    pub fn attempt_count(&self) -> i32 {
+        self.attempt
+    }
+
+    /// Cumulative SUCCESSFUL reconnects across the process lifetime.
+    #[must_use]
+    pub fn total_reconnects(&self) -> i32 {
+        self.total_reconnects
+    }
+
+    /// Current lifecycle state.
+    #[must_use]
+    pub fn state(&self) -> ReconnectState {
+        self.state
+    }
+}
+
+/// Classify an SRT failure as permanent (exit now) vs transient (retry within the
+/// bounded window). Direct port of `reconnect_reason_is_permanent`.
+///
+/// `reason` is either an `SRT_REJECT_REASON` / `SRT_REJX_*` code from
+/// `srt_getrejectreason`, or one of the negative local-setup codes
+/// ([`TransportError::Connect`](crate::TransportError::Connect) carries them:
+/// `-1` resolve, `-2` socket, `-4` sockopt). Negative/unlisted codes are
+/// transient.
+#[must_use]
+pub fn reason_is_permanent(reason: i32) -> bool {
+    // Internal SRT_REJ_* codes that will not self-heal. (SRT_REJ_CRYPTO is
+    // omitted to match ceracoder's default build, where it is gated behind
+    // ENABLE_AEAD_API_PREVIEW.)
+    const PERMANENT_INTERNAL: [ffi::SRT_REJECT_REASON; 9] = [
+        ffi::SRT_REJECT_REASON_SRT_REJ_ROGUE,
+        ffi::SRT_REJECT_REASON_SRT_REJ_VERSION,
+        ffi::SRT_REJECT_REASON_SRT_REJ_RDVCOOKIE,
+        ffi::SRT_REJECT_REASON_SRT_REJ_BADSECRET,
+        ffi::SRT_REJECT_REASON_SRT_REJ_UNSECURE,
+        ffi::SRT_REJECT_REASON_SRT_REJ_MESSAGEAPI,
+        ffi::SRT_REJECT_REASON_SRT_REJ_CONGESTION,
+        ffi::SRT_REJECT_REASON_SRT_REJ_FILTER,
+        ffi::SRT_REJECT_REASON_SRT_REJ_GROUP,
+    ];
+    // Predefined access-control rejects (the server said no on purpose).
+    const PERMANENT_ACCESS: [u32; 7] = [
+        ffi::SRT_REJX_BAD_REQUEST,
+        ffi::SRT_REJX_UNAUTHORIZED,
+        ffi::SRT_REJX_FORBIDDEN,
+        ffi::SRT_REJX_NOTFOUND,
+        ffi::SRT_REJX_BAD_MODE,
+        ffi::SRT_REJX_UNACCEPTABLE,
+        ffi::SRT_REJX_CONFLICT,
+    ];
+
+    if reason < 0 {
+        return false;
+    }
+    let reason = reason as u32;
+    PERMANENT_INTERNAL.contains(&reason) || PERMANENT_ACCESS.contains(&reason)
+}
+
+/// Injectable clock for the reconnect driver, so backoff *timing* is assertable.
+/// Production uses [`RealClock`]; tests substitute a recording clock to prove the
+/// driver waits the exponential schedule without real sleeps.
+pub trait Clock {
+    /// Wait `dur` before the next connect attempt.
+    fn sleep(&self, dur: Duration);
+}
+
+/// The production clock: a plain `CLOCK_MONOTONIC` sleep.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RealClock;
+
+impl Clock for RealClock {
+    fn sleep(&self, dur: Duration) {
+        std::thread::sleep(dur);
+    }
+}
+
+/// Outcome of driving one reconnect episode to completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconnectOutcome {
+    /// A connect attempt succeeded after `attempts` tries.
+    Reconnected { attempts: i32 },
+    /// The bounded window was exhausted after `attempts` tries → clean exit.
+    Exhausted { attempts: i32 },
+    /// A permanent reject (`reason`) was hit → clean exit immediately.
+    Permanent { reason: i32 },
+}
+
+/// Drive a full reconnect episode against an injectable clock and a `connect`
+/// closure (the engine's `stop`+`start`). For each attempt it asks the controller
+/// for the backoff, waits it on `clock`, then calls `connect`:
+///   * `Ok(())`          → [`ReconnectOutcome::Reconnected`]
+///   * `Err(permanent)`  → [`ReconnectOutcome::Permanent`] (no further retries)
+///   * `Err(transient)`  → keep retrying until the window is exhausted
+///
+/// The recorded `clock.sleep` durations are exactly the exponential schedule,
+/// which is what the timing test asserts.
+pub fn drive_reconnect<C, F>(
+    controller: &mut ReconnectController,
+    clock: &C,
+    mut connect: F,
+) -> ReconnectOutcome
+where
+    C: Clock,
+    F: FnMut() -> Result<(), i32>,
+{
+    controller.begin();
+    loop {
+        let backoff = controller.next_backoff_ms();
+        if backoff < 0 {
+            return ReconnectOutcome::Exhausted {
+                attempts: controller.attempt_count(),
+            };
+        }
+        clock.sleep(Duration::from_millis(backoff as u64));
+        match connect() {
+            Ok(()) => {
+                let attempts = controller.attempt_count();
+                controller.succeeded();
+                return ReconnectOutcome::Reconnected { attempts };
+            }
+            Err(reason) if reason_is_permanent(reason) => {
+                return ReconnectOutcome::Permanent { reason };
+            }
+            Err(_transient) => { /* keep retrying within the bounded window */ }
+        }
+    }
+}

@@ -1,14 +1,42 @@
 //! cerastream-transport — the encoder ↔ transport boundary (ADR-0001).
 //!
-//! Will hold the `Transport` trait (`start`/`send`/`stats`/`stop`) and its
-//! concrete impls: `SrtDirect`, `SrtlaFeed` (loopback into `srtla_send`), `Rtmp`,
-//! and the uninhabited `Rist` seam. The hand-rolled `bindgen` libsrt FFI layer
-//! (generated in `build.rs` from `pkg-config srt`, SONAME `libsrt.so.1.5`) lives
-//! here. See `docs/adr/ADR-0001-transport-boundary.md`.
+//! One [`Transport`] trait (`start`/`send`/`stats`/`stop`), one concrete
+//! `appsink → libsrt FFI` egress ([`SrtTransport`], reached as the named
+//! [`SrtRole::Direct`]/[`SrtRole::SrtlaFeed`] configurations), an [`Rtmp`] stub
+//! (Task 26), and an uninhabited [`Rist`] seam (`rist-support`). The encoder and
+//! the 20 ms bitrate loop only ever see `dyn Transport`.
 //!
-//! Scaffold only — no FFI or trait impls yet (Task 24/26).
+//! Reconnect/backoff sits ABOVE the trait ([`reconnect`]): a faithful port of
+//! ceracoder's `srt_reconnect.c` with an injectable [`Clock`](reconnect::Clock).
+//!
+//! The hand-rolled `bindgen` libsrt FFI (generated in `build.rs` from
+//! `pkg-config srt`, SONAME `libsrt.so.1.5`) lives in the private `ffi` module;
+//! the only module that touches it is [`mod@srt`] via its safe wrappers.
 
-/// Crate version (CalVer).
+mod ffi;
+mod srt;
+mod srt_transport;
+
+pub mod reconnect;
+pub mod rist;
+pub mod rtmp;
+pub mod transport;
+
+pub use reconnect::{
+    backoff_for_attempt, drive_reconnect, reason_is_permanent, Clock, RealClock,
+    ReconnectController, ReconnectOutcome, ReconnectState, RECONNECT_DEFAULT_BASE_MS,
+    RECONNECT_DEFAULT_MAX_ATTEMPTS, RECONNECT_DEFAULT_MAX_MS, RECONNECT_UNLIMITED,
+};
+pub use rist::{make_rtmp, make_transport, Rist};
+pub use rtmp::Rtmp;
+pub use srt_transport::{SrtRole, SrtTransport};
+pub use transport::{
+    RelayProtocol, Transport, TransportConfig, TransportError, TransportStats, DEFAULT_LATENCY_MS,
+    PAYLOAD_FULL, PAYLOAD_REDUCED,
+};
+
+/// Crate version (CalVer). Kept so the `cerastream` bin can report a coherent
+/// build string (the scaffold banner names every crate).
 #[must_use]
 pub fn version() -> &'static str {
     let _core = cerastream_core::version();
