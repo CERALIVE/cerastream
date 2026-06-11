@@ -1,0 +1,203 @@
+//! Watchdog gating: the READY readiness signal and the per-tick WATCHDOG ping
+//! decision, plus the stall-injection debug hook required by boot-parity CHECK 3.
+//!
+//! This is the supervision policy ceracoder implements in C: `READY=1` once the
+//! pipeline is PLAYING and the transport is connected, and `WATCHDOG=1` pet only
+//! while frames are advancing (the zombie-encode gate from `frame_liveness.c`).
+//! All decision functions here are PURE — `now_ms` is injected — so the gating is
+//! unit-tested deterministically without systemd or a real clock.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use cerastream_core::liveness::FrameLiveness;
+
+/// Default WATCHDOG ping cadence: pet every 30 s, well inside the unit's
+/// `WatchdogSec=90` deadline. Capped to `WatchdogSec/2` when systemd reports a
+/// shorter window (see [`ping_interval_ms`]).
+pub const DEFAULT_PING_INTERVAL_MS: u64 = 30_000;
+
+/// `READY=1` is sent once the pipeline is PLAYING **and** the transport is
+/// connected — matching `ceracoder.service`'s `Type=notify` contract.
+#[must_use]
+pub fn ready(pipeline_playing: bool, transport_connected: bool) -> bool {
+    pipeline_playing && transport_connected
+}
+
+/// Resolve the WATCHDOG ping cadence: `default_ms`, capped to half the systemd
+/// watchdog deadline when supervised with a shorter window. Never returns 0 (a
+/// zero cadence would busy-spin), so a tiny `WatchdogSec` still yields a 1 ms
+/// floor.
+#[must_use]
+pub fn ping_interval_ms(default_ms: u64, watchdog_usec: Option<u64>) -> u64 {
+    match watchdog_usec {
+        Some(usec) if usec > 0 => default_ms.min((usec / 2) / 1000).max(1),
+        _ => default_ms.max(1),
+    }
+}
+
+/// Why a WATCHDOG ping was withheld this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WithholdReason {
+    /// The debug stall hook is engaged (test injection / boot-parity CHECK 3).
+    StallInjected,
+    /// No program-leg frame within the liveness threshold (zombie-encode).
+    FramesNotAdvancing,
+}
+
+impl WithholdReason {
+    /// Stable log token, asserted on by the integration test and the gate.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WithholdReason::StallInjected => "stall-injected",
+            WithholdReason::FramesNotAdvancing => "frames-not-advancing",
+        }
+    }
+}
+
+/// The decision for one watchdog tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tick {
+    /// Frames are advancing and no stall is injected: pet `WATCHDOG=1`.
+    Ping,
+    /// Withhold the ping; systemd times out `WatchdogSec` and restarts us.
+    Withhold(WithholdReason),
+}
+
+/// A cloneable handle to the stall-injection debug hook — the seam boot-parity
+/// CHECK 3 trips to force a watchdog restart without killing the process.
+///
+/// It is engaged from the `CERASTREAM_DEBUG_STALL` env var at startup and from a
+/// runtime signal (`SIGUSR1`) as a stand-in for the IPC debug command (the IPC
+/// server lands in a later task and will call [`StallHook::engage`] on the same
+/// flag). When engaged it both halts the simulated frame producer and
+/// short-circuits [`tick`], so the withhold is immediate and deterministic.
+#[derive(Debug, Clone, Default)]
+pub struct StallHook(Arc<AtomicBool>);
+
+impl StallHook {
+    /// Construct the hook, optionally pre-engaged.
+    #[must_use]
+    pub fn new(engaged: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(engaged)))
+    }
+
+    /// The shared flag, for registering a signal handler (`signal_hook::flag`).
+    #[must_use]
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
+
+    /// Engage the stall (the IPC debug command / `SIGUSR1` path).
+    pub fn engage(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the stall is currently engaged.
+    #[must_use]
+    pub fn is_engaged(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Decide one watchdog tick. This is the exact ceracoder gate — the ping is
+/// conditioned on `frame_liveness_advancing_at` — plus the debug stall seam,
+/// which takes precedence so an injected stall is observable immediately rather
+/// than after the liveness threshold elapses.
+#[must_use]
+pub fn tick(liveness: &FrameLiveness, stall: &StallHook, now_ms: u64) -> Tick {
+    if stall.is_engaged() {
+        return Tick::Withhold(WithholdReason::StallInjected);
+    }
+    if liveness.advancing_at(now_ms) {
+        Tick::Ping
+    } else {
+        Tick::Withhold(WithholdReason::FramesNotAdvancing)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_requires_playing_and_connected() {
+        assert!(ready(true, true));
+        assert!(!ready(true, false));
+        assert!(!ready(false, true));
+        assert!(!ready(false, false));
+    }
+
+    #[test]
+    fn ping_interval_defaults_when_unsupervised() {
+        assert_eq!(ping_interval_ms(30_000, None), 30_000);
+    }
+
+    #[test]
+    fn ping_interval_caps_to_half_watchdog_when_shorter() {
+        // WatchdogSec=2s => 2_000_000 us; half is 1s = 1000 ms < 30s default.
+        assert_eq!(ping_interval_ms(30_000, Some(2_000_000)), 1_000);
+    }
+
+    #[test]
+    fn ping_interval_keeps_default_when_watchdog_is_wider() {
+        // WatchdogSec=90s => half is 45s; the 30s default is the tighter cadence.
+        assert_eq!(ping_interval_ms(30_000, Some(90_000_000)), 30_000);
+    }
+
+    #[test]
+    fn ping_interval_floors_at_one_ms() {
+        assert_eq!(ping_interval_ms(0, None), 1);
+        assert_eq!(ping_interval_ms(30_000, Some(1)), 1);
+    }
+
+    #[test]
+    fn tick_pings_when_advancing_and_no_stall() {
+        let fl = FrameLiveness::new(3000, 0);
+        fl.record(1000);
+        let stall = StallHook::new(false);
+        assert_eq!(tick(&fl, &stall, 1100), Tick::Ping);
+    }
+
+    #[test]
+    fn tick_withholds_when_frames_not_advancing() {
+        let fl = FrameLiveness::new(3000, 0);
+        fl.record(1000);
+        let stall = StallHook::new(false);
+        assert_eq!(
+            tick(&fl, &stall, 1000 + 3000),
+            Tick::Withhold(WithholdReason::FramesNotAdvancing)
+        );
+    }
+
+    #[test]
+    fn injected_stall_withholds_even_while_frames_advance() {
+        let fl = FrameLiveness::new(3000, 0);
+        fl.record(1000);
+        let stall = StallHook::new(true);
+        // Frames are fresh (advancing), but the debug hook still withholds.
+        assert_eq!(
+            tick(&fl, &stall, 1100),
+            Tick::Withhold(WithholdReason::StallInjected)
+        );
+    }
+
+    #[test]
+    fn stall_hook_engages_via_shared_flag() {
+        let stall = StallHook::new(false);
+        assert!(!stall.is_engaged());
+        let flag = stall.flag();
+        flag.store(true, Ordering::Relaxed);
+        assert!(stall.is_engaged());
+    }
+
+    #[test]
+    fn withhold_reason_tokens_are_stable() {
+        assert_eq!(WithholdReason::StallInjected.as_str(), "stall-injected");
+        assert_eq!(
+            WithholdReason::FramesNotAdvancing.as_str(),
+            "frames-not-advancing"
+        );
+    }
+}

@@ -25,12 +25,14 @@ cerastream/
 ├── Cargo.toml                       # workspace (CalVer in [workspace.package])
 ├── crates/
 │   ├── cerastream-core/             # GStreamer graph + fallbackswitch + appsink
+│   │   └── src/liveness.rs          # frame-production liveness (zombie-encode detector)
 │   ├── cerastream-hal/              # match-only encoder select + GstDeviceMonitor
 │   ├── cerastream-transport/        # Transport trait + libsrt FFI (ADR-0001)
 │   ├── cerastream-bitrate/          # 20 ms control loop (adaptive/AIMD/fixed)
 │   ├── cerastream-ipc/              # JSON-RPC/NDJSON control plane (ADR-0002)
 │   └── cerastream/                  # bin: wires crates → cerastream.service
-│       └── tests/fixtures_guard.rs  # golden-fixture integrity guard
+│       └── src/{notify,watchdog,supervise}.rs  # sd_notify + watchdog gating + run loop
+├── packaging/systemd/cerastream.service  # Type=notify unit (WatchdogSec=90)
 ├── bindings/typescript/            # @ceralive/cerastream (Bun + Zod, npm-published)
 ├── docs/                            # ARCHITECTURE, CRATES, adr/, boot-parity, notes/
 └── tests/
@@ -63,6 +65,9 @@ cd bindings/typescript && bun install && bun test
 | Cutover gate | [`docs/boot-parity-gate.md`](docs/boot-parity-gate.md) + [`tests/boot-parity.sh`](tests/boot-parity.sh) |
 | Public IPC contract package | `bindings/typescript/` |
 | Golden fixtures (read-only) | `tests/fixtures/pipelines/` |
+| Process supervision (sd_notify READY/WATCHDOG/STOPPING, run loop) | `crates/cerastream/src/{notify,watchdog,supervise}.rs` + `packaging/systemd/cerastream.service` |
+| Frame liveness / zombie-encode detector | `crates/cerastream-core/src/liveness.rs` (port of `ceracoder/src/gst/frame_liveness.c`) |
+| Capture-source decisions (Cam Link 4K, UVC/DJI H.264) | [`docs/notes/camlink.md`](docs/notes/camlink.md), [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) |
 
 ## ANTI-PATTERNS
 

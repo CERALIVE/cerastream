@@ -47,6 +47,21 @@ CalVer (`YYYY.MINOR.PATCH`), mirroring the CeraUI Debian package convention
 workspace crates share one version in `[workspace.package]`; the npm bindings package
 tracks the IPC schema version separately (ADR-0002 §4).
 
+## Service & supervision
+
+cerastream runs as `cerastream.service`, a systemd `Type=notify` unit
+([`packaging/systemd/cerastream.service`](packaging/systemd/cerastream.service),
+`WatchdogSec=90`, `Restart=on-failure`). The `cerastream run` subcommand drives the
+supervised lifecycle (ADR-0005): it sends `READY=1` once the pipeline is PLAYING and
+the transport is connected, pets `WATCHDOG=1` on a fixed cadence **gated on frame
+liveness** (the zombie-encode detector in
+[`crates/cerastream-core/src/liveness.rs`](crates/cerastream-core/src/liveness.rs),
+ported from `ceracoder/src/gst/frame_liveness.c`), and sends `STOPPING=1` then exits 0
+on `SIGTERM`. When frame production stalls the ping is withheld, so systemd — the sole
+restart authority — kills and respawns the process. The supervision wiring lives in
+`crates/cerastream/src/{notify,watchdog,supervise}.rs`; the engine pipeline it
+supervises lands in later waves.
+
 ## License
 
 Proprietary — this is a **private** repository (`CERALIVE/cerastream`).
@@ -93,3 +108,5 @@ part of graph identity (see `crates/cerastream-core/src/graph/signature.rs`).
 | [`docs/adr/schema.md`](docs/adr/schema.md) | v1 IPC message inventory (Zod-first) |
 | [`docs/boot-parity-gate.md`](docs/boot-parity-gate.md) | the cutover gate (`tests/boot-parity.sh`) |
 | [`docs/notes/cloud-obs-compat.md`](docs/notes/cloud-obs-compat.md) | cloud-OBS ingest compatibility review |
+| [`docs/notes/camlink.md`](docs/notes/camlink.md) | Cam Link 4K colorspace fix: in-graph YUY2 caps by USB id |
+| [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) | UVC/DJI H.264 source: consume `libuvch264src` as a dependency |
