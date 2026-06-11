@@ -5,13 +5,25 @@
 //! dynamic plugin loading, no capability-negotiation protocol
 //! (`docs/ARCHITECTURE.md` §8).
 //!
-//! RED phase: the per-platform impls below return deliberately-wrong stub data
-//! so the expectation tests fail first. The real platform data lands in the
-//! GREEN commit.
+//! Per-platform data is sourced from the ceracoder `PipelineBuilder` builders
+//! (`ceracoder/bindings/typescript/src/pipeline/*-builder.ts`) and verified
+//! against the golden fixtures under `tests/fixtures/pipelines/`. Each encoder's
+//! representative static properties are the 1080p variant's values (see the
+//! fixture cited in the per-platform expectation tests).
 
 use crate::types::{
     BitrateProperty, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
     Resolution, UnknownPlatform,
+};
+
+const VENC_BPS: BitrateProperty = BitrateProperty {
+    element_name: "venc_bps",
+    unit: BitrateUnit::BitsPerSecond,
+};
+
+const VENC_KBPS: BitrateProperty = BitrateProperty {
+    element_name: "venc_kbps",
+    unit: BitrateUnit::KilobitsPerSecond,
 };
 
 /// NVIDIA Jetson profile — `nvv4l2*` encoders, NVMM memory, bits/second.
@@ -30,49 +42,50 @@ pub struct N100;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Generic;
 
-/// RED stub: deliberately wrong data so the per-platform expectation and
-/// corpus-scan tests fail before the real implementation lands.
-fn stub_encoder(codec: Codec) -> EncoderSpec {
-    EncoderSpec {
-        element: "stub-unset",
-        codec,
-        bitrate: BitrateProperty {
-            element_name: "stub-unset",
-            unit: BitrateUnit::BitsPerSecond,
-        },
-        static_properties: &[],
-    }
-}
-
-fn stub_caps() -> Capabilities {
-    Capabilities {
-        supports_h265: false,
-        hardware_accelerated: false,
-        max_resolution: Resolution {
-            width: 0,
-            height: 0,
-        },
-    }
-}
-
 impl PlatformProfile for Jetson {
     fn hardware(&self) -> HardwareKind {
         HardwareKind::Jetson
     }
     fn h265_encoder(&self) -> EncoderSpec {
-        stub_encoder(Codec::H265)
+        EncoderSpec {
+            element: "nvv4l2h265enc",
+            codec: Codec::H265,
+            bitrate: VENC_BPS,
+            static_properties: &[
+                ("control-rate", "1"),
+                ("qp-range", "28,50:0,36:0,50"),
+                ("iframeinterval", "60"),
+                ("preset-level", "4"),
+                ("maxperf-enable", "true"),
+                ("EnableTwopassCBR", "true"),
+                ("insert-sps-pps", "true"),
+            ],
+        }
     }
     fn h264_encoder(&self) -> EncoderSpec {
-        stub_encoder(Codec::H264)
+        EncoderSpec {
+            element: "nvv4l2h264enc",
+            codec: Codec::H264,
+            bitrate: VENC_BPS,
+            static_properties: &[
+                ("control-rate", "1"),
+                ("maxperf-enable", "true"),
+                ("insert-sps-pps", "true"),
+            ],
+        }
     }
     fn convert_chain(&self) -> &'static [&'static str] {
-        &[]
+        &["nvvidconv"]
     }
     fn source_caps_preference(&self) -> &'static str {
-        ""
+        "video/x-raw(memory:NVMM)"
     }
     fn capabilities(&self) -> Capabilities {
-        stub_caps()
+        Capabilities {
+            supports_h265: true,
+            hardware_accelerated: true,
+            max_resolution: Resolution::UHD_4K,
+        }
     }
 }
 
@@ -81,19 +94,41 @@ impl PlatformProfile for Rk3588 {
         HardwareKind::Rk3588
     }
     fn h265_encoder(&self) -> EncoderSpec {
-        stub_encoder(Codec::H265)
+        EncoderSpec {
+            element: "mpph265enc",
+            codec: Codec::H265,
+            bitrate: VENC_BPS,
+            static_properties: &[
+                ("zero-copy-pkt", "0"),
+                ("qp-max", "51"),
+                ("gop", "120"),
+                ("width", "1920"),
+                ("height", "1080"),
+            ],
+        }
     }
     fn h264_encoder(&self) -> EncoderSpec {
-        stub_encoder(Codec::H264)
+        EncoderSpec {
+            element: "mpph264enc",
+            codec: Codec::H264,
+            bitrate: VENC_BPS,
+            static_properties: &[("zero-copy-pkt", "0"), ("qp-max", "51"), ("gop", "120")],
+        }
     }
     fn convert_chain(&self) -> &'static [&'static str] {
+        // RK3588 scales inside the encoder (width/height properties); no
+        // separate convert/scale element on the encode side of the fixtures.
         &[]
     }
     fn source_caps_preference(&self) -> &'static str {
-        ""
+        "video/x-raw,format=NV12"
     }
     fn capabilities(&self) -> Capabilities {
-        stub_caps()
+        Capabilities {
+            supports_h265: true,
+            hardware_accelerated: true,
+            max_resolution: Resolution::UHD_4K,
+        }
     }
 }
 
@@ -102,19 +137,42 @@ impl PlatformProfile for N100 {
         HardwareKind::N100
     }
     fn h265_encoder(&self) -> EncoderSpec {
-        stub_encoder(Codec::H265)
+        EncoderSpec {
+            element: "qsvh265enc",
+            codec: Codec::H265,
+            bitrate: VENC_KBPS,
+            static_properties: &[
+                ("gop-size", "60"),
+                ("rate-control", "1"),
+                ("target-usage", "7"),
+                ("low-latency", "true"),
+            ],
+        }
     }
     fn h264_encoder(&self) -> EncoderSpec {
-        stub_encoder(Codec::H264)
+        EncoderSpec {
+            element: "qsvh264enc",
+            codec: Codec::H264,
+            bitrate: VENC_KBPS,
+            static_properties: &[
+                ("rate-control", "1"),
+                ("target-usage", "7"),
+                ("low-latency", "true"),
+            ],
+        }
     }
     fn convert_chain(&self) -> &'static [&'static str] {
-        &[]
+        &["videoconvert"]
     }
     fn source_caps_preference(&self) -> &'static str {
-        ""
+        "video/x-raw,format=NV12"
     }
     fn capabilities(&self) -> Capabilities {
-        stub_caps()
+        Capabilities {
+            supports_h265: true,
+            hardware_accelerated: true,
+            max_resolution: Resolution::HD_1080P,
+        }
     }
 }
 
@@ -123,22 +181,38 @@ impl PlatformProfile for Generic {
         HardwareKind::Generic
     }
     fn h265_encoder(&self) -> EncoderSpec {
-        stub_encoder(Codec::H265)
+        EncoderSpec {
+            element: "x265enc",
+            codec: Codec::H265,
+            bitrate: VENC_KBPS,
+            static_properties: &[("speed-preset", "2"), ("key-int-max", "60")],
+        }
     }
     fn h264_encoder(&self) -> EncoderSpec {
-        stub_encoder(Codec::H264)
+        EncoderSpec {
+            element: "x264enc",
+            codec: Codec::H264,
+            bitrate: VENC_KBPS,
+            static_properties: &[("speed-preset", "2"), ("key-int-max", "60")],
+        }
     }
     fn default_encoder(&self) -> EncoderSpec {
+        // The generic corpus is software H.264 (`x264enc`); x265enc has no
+        // fixture, so the default encode path is H.264.
         self.h264_encoder()
     }
     fn convert_chain(&self) -> &'static [&'static str] {
-        &[]
+        &["videoconvert"]
     }
     fn source_caps_preference(&self) -> &'static str {
-        ""
+        "video/x-raw"
     }
     fn capabilities(&self) -> Capabilities {
-        stub_caps()
+        Capabilities {
+            supports_h265: true,
+            hardware_accelerated: false,
+            max_resolution: Resolution::HD_1080P,
+        }
     }
 }
 
