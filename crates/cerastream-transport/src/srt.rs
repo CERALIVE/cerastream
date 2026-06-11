@@ -186,7 +186,10 @@ pub unsafe fn send(sock: ffi::SRTSOCKET, buf: &[u8]) -> Result<i32, i32> {
         buf.len() as c_int,
     );
     if n == SRT_ERROR {
-        Err(n)
+        // srt_send only returns the SRT_ERROR (-1) sentinel; the actual cause
+        // lives in srt_getlasterror. Surface the real code so reconnect
+        // classification (reason_is_permanent) and operator logs are usable.
+        Err(ffi::srt_getlasterror(std::ptr::null_mut()))
     } else {
         Ok(n)
     }
@@ -203,7 +206,7 @@ pub unsafe fn bstats(sock: ffi::SRTSOCKET) -> Result<ffi::SRT_TRACEBSTATS, i32> 
     if rc == 0 {
         Ok(perf)
     } else {
-        Err(rc)
+        Err(ffi::srt_getlasterror(std::ptr::null_mut()))
     }
 }
 

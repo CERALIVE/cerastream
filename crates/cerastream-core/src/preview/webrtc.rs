@@ -308,7 +308,10 @@ impl SignalingMachine {
                 })])
             }
             (S::Connected, In::IceConnected) => Ok(Vec::new()),
-            (S::AwaitingAnswer | S::Negotiating | S::Connected, In::IceFailed) => {
+            // `New` included: webrtcbin can fire an ICE failure before the offer
+            // is produced (startup race) — that must reach `Failed` for prompt
+            // cleanup, not bounce as InvalidTransition and wait for the deadline.
+            (S::New | S::AwaitingAnswer | S::Negotiating | S::Connected, In::IceFailed) => {
                 self.state = S::Failed;
                 Ok(vec![SignalingAction::Emit(RemoteSessionEvent::Failed {
                     session_id: self.session_id.clone(),
@@ -760,6 +763,23 @@ mod tests {
         assert!(m
             .step(SignalingInput::RemoteCandidate(IceCandidate::new(0, "c")))
             .is_err());
+    }
+
+    #[test]
+    fn ice_failed_in_new_reaches_failed_not_invalid_transition() {
+        // webrtcbin can report ICE failure before the offer exists (startup
+        // race); the machine must land in Failed with the typed event so the
+        // session is cleaned up promptly instead of waiting out the deadline.
+        let mut m = SignalingMachine::new("rtc-pre");
+        let actions = m.step(SignalingInput::IceFailed).expect("must transition");
+        assert_eq!(m.state(), SignalingState::Failed);
+        assert_eq!(
+            actions,
+            vec![SignalingAction::Emit(RemoteSessionEvent::Failed {
+                session_id: "rtc-pre".into(),
+                reason: PreviewFailureReason::IceFailed,
+            })]
+        );
     }
 
     #[test]

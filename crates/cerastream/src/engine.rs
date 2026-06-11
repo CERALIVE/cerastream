@@ -134,13 +134,16 @@ impl Session {
     /// the pipeline to NULL (which ends the appsink → transport sends), then close
     /// the transport, then stop the bus reader.
     fn teardown(&mut self) {
-        self.bitrate_stop.store(true, Ordering::Relaxed);
+        self.bitrate_stop.store(true, Ordering::Release);
         if let Some(h) = self.bitrate_thread.take() {
             let _ = h.join();
         }
+        // The bus stop flag goes up BEFORE the NULL transition so the flush a
+        // NULL transition produces cannot be re-published as a spurious
+        // runtime_error after a clean stop; the join still happens last.
+        self.bus_stop.store(true, Ordering::Release);
         let _ = self.pipeline.set_state(gst::State::Null);
         self.transport.stop();
-        self.bus_stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.bus_thread.take() {
             let _ = h.join();
         }
@@ -226,11 +229,18 @@ impl Engine {
     /// server is already stopped by the caller (shutdown ordering: IPC → pipeline
     /// NULL → transport close → notify).
     pub fn shutdown(&self) {
-        let mut inner = self.inner.lock().expect("engine inner poisoned");
-        if let Some(mut session) = inner.session.take() {
+        // Same discipline as stop(): never hold `inner` across the blocking
+        // teardown, or the watchdog loop stalls and systemd SIGKILLs us during
+        // the grace period instead of letting the clean exit complete.
+        let session = {
+            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            inner.state = StreamState::Stopping;
+            inner.session.take()
+        };
+        if let Some(mut session) = session {
             session.teardown();
         }
-        inner.state = StreamState::Idle;
+        self.inner.lock().expect("engine inner poisoned").state = StreamState::Idle;
     }
 
     fn build_session(&self, params: &StartParams) -> Result<Session, EngineError> {
@@ -406,12 +416,17 @@ impl Engine {
     }
 
     fn preview_stop(&self, session_id: String) -> Result<PreviewSessionResult, EngineError> {
-        {
+        let was_live = {
             let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
-            let _ = mgr.signal(&session_id, SignalingInput::Close);
+            let known = mgr.signal(&session_id, SignalingInput::Close).is_ok();
             mgr.close(&session_id);
+            known
+        };
+        // Only sessions that were actually alive get a "stopped" event — a stale
+        // id (already failed/timed out) already had its terminal event published.
+        if was_live {
+            self.publish_preview(&session_id, "stopped");
         }
-        self.publish_preview(&session_id, "stopped");
         Ok(PreviewSessionResult {
             session_id,
             tier: PreviewTier::Webrtc,
@@ -458,10 +473,15 @@ impl Session {
 impl EngineControl for Engine {
     async fn start(&self, params: StartParams) -> Result<StartResult, EngineError> {
         {
-            let inner = self.inner.lock().expect("engine inner poisoned");
-            if inner.session.is_some() {
+            // Session presence AND state are claimed under ONE lock: a concurrent
+            // start that already moved to Starting (but has not committed its
+            // session yet) must be rejected here, or both calls build a pipeline
+            // and the loser's runs forever with no owner (TOCTOU).
+            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            if inner.session.is_some() || inner.state != StreamState::Idle {
                 return Err(EngineError::AlreadyStreaming);
             }
+            inner.state = StreamState::Starting;
         }
         self.publish(Event::Status {
             seq: 0,
@@ -471,14 +491,36 @@ impl EngineControl for Engine {
         });
 
         let algo = params.bitrate.balancer;
-        let mut session = self.build_session(&params)?;
+        let fail_idle = |engine: &Self, err: EngineError| {
+            engine.inner.lock().expect("engine inner poisoned").state = StreamState::Idle;
+            engine.publish(Event::Status {
+                seq: 0,
+                state: StreamState::Idle,
+                streaming: false,
+                active_input: None,
+            });
+            err
+        };
+        let mut session = match self.build_session(&params) {
+            Ok(s) => s,
+            Err(e) => return Err(fail_idle(self, e)),
+        };
 
-        session
+        let played = session
             .pipeline
             .set_state(gst::State::Playing)
-            .map_err(|e| EngineError::Internal(format!("set PLAYING: {e}")))?;
-        let (res, _, _) = session.pipeline.state(gst::ClockTime::from_seconds(5));
-        res.map_err(|e| EngineError::Internal(format!("pipeline did not reach PLAYING: {e}")))?;
+            .map_err(|e| EngineError::Internal(format!("set PLAYING: {e}")))
+            .and_then(|_| {
+                let (res, _, _) = session.pipeline.state(gst::ClockTime::from_seconds(5));
+                res.map_err(|e| {
+                    EngineError::Internal(format!("pipeline did not reach PLAYING: {e}"))
+                })
+            });
+        if let Err(e) = played {
+            let _ = session.pipeline.set_state(gst::State::Null);
+            session.transport.stop();
+            return Err(fail_idle(self, e));
+        }
 
         self.spawn_threads(&mut session, algo);
 
@@ -525,11 +567,19 @@ impl EngineControl for Engine {
                 active_input: None,
             });
         }
+        // Take the session OUT from under the lock before tearing it down:
+        // teardown blocks on thread joins and a GStreamer NULL transition
+        // (hundreds of ms on an SBC, unbounded if an element hangs), and the
+        // watchdog ping loop must keep acquiring `inner` meanwhile.
+        let session = {
+            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            inner.session.take()
+        };
+        if let Some(mut session) = session {
+            session.teardown();
+        }
         {
             let mut inner = self.inner.lock().expect("engine inner poisoned");
-            if let Some(mut session) = inner.session.take() {
-                session.teardown();
-            }
             inner.state = StreamState::Idle;
         }
         self.publish(Event::Status {
@@ -603,8 +653,11 @@ impl EngineControl for Engine {
         &self,
         params: SwitchInputParams,
     ) -> Result<SwitchInputResult, EngineError> {
-        let gap_ms;
-        {
+        // The gap wait spins up to 500 ms — it must run OUTSIDE the `inner`
+        // lock (or every other IPC call and the watchdog ping block on it) and
+        // off the async worker (it sleeps), hence the metrics Arc extraction
+        // and spawn_blocking.
+        let metrics = {
             let mut inner = self.inner.lock().expect("engine inner poisoned");
             let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
             let pad = session
@@ -622,8 +675,11 @@ impl EngineControl for Engine {
             }
             session.switch.set_property("active-pad", &pad);
             session.active = params.input_id.clone();
-            gap_ms = wait_switch_gap(&session.metrics);
-        }
+            Arc::clone(&session.metrics)
+        };
+        let gap_ms = tokio::task::spawn_blocking(move || wait_switch_gap(&metrics))
+            .await
+            .unwrap_or(None);
         eprintln!(
             "switch-input -> {} gap_ms={:.2}",
             params.input_id,
@@ -831,10 +887,18 @@ fn attach_appsink(
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                 if let Some(buffer) = sample.buffer() {
                     if let Ok(map) = buffer.map_readable() {
-                        let _ = tx.send(map.as_slice());
+                        // The socket is blocking-mode (SRTO_SNDSYN default), so
+                        // an Err here is a broken connection, not backpressure.
+                        // It must surface on the bus AND stop counting as
+                        // liveness — otherwise the watchdog keeps pinging while
+                        // the unit streams nothing (zombie with a pulse).
+                        if let Err(e) = tx.send(map.as_slice()) {
+                            eprintln!("transport send failed: {e}");
+                            return Err(gst::FlowError::Error);
+                        }
+                        liveness.record(origin.elapsed().as_millis() as u64);
                     }
                 }
-                liveness.record(origin.elapsed().as_millis() as u64);
                 Ok(gst::FlowSuccess::Ok)
             })
             .build(),
@@ -924,7 +988,7 @@ fn bitrate_loop(
 }
 
 fn bus_loop(gst_bus: gst::Bus, bus: Option<EventBus>, stop: Arc<AtomicBool>) {
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         let Some(msg) = gst_bus.timed_pop(gst::ClockTime::from_mseconds(200)) else {
             continue;
         };

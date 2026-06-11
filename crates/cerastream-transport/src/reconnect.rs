@@ -154,7 +154,9 @@ impl ReconnectController {
         self.state = ReconnectState::Connected;
         self.attempt = 0;
         self.last_backoff_ms = 0;
-        self.total_reconnects += 1;
+        // Saturate rather than wrap: with RECONNECT_UNLIMITED on a persistently
+        // flapping peer this counter runs unbounded for the process lifetime.
+        self.total_reconnects = self.total_reconnects.saturating_add(1);
     }
 
     /// `true` while in a reconnect episode (health surface, Task 12/13).
