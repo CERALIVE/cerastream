@@ -6,15 +6,27 @@ on:
   pull_request:
     branches: [main]
 
-# The scaffold crates are dependency-free (no GStreamer / libsrt yet — Task 16),
-# so the gate stays toolchain-only. When the FFI lands (Task 24) add the
-# `pkg-config srt` + GStreamer apt step here.
 jobs:
   rust:
     name: Rust gate (test + clippy + fmt)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+
+      # The crates link the SYSTEM GStreamer (pkg-config gstreamer-1.0) and SYSTEM
+      # libsrt (pkg-config srt + bindgen FFI, ADR-0001). Dev headers are required
+      # to compile; runtime plugins + srt-tools/ffmpeg let the gst-dependent tests
+      # run instead of self-skipping.
+      - name: Install GStreamer + libsrt system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev libsrt-openssl-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice \
+            gstreamer1.0-alsa srt-tools ffmpeg \
+            v4l2loopback-dkms "linux-headers-$(uname -r)"
 
       - name: Install Rust toolchain
         run: |
@@ -22,7 +34,7 @@ jobs:
           rustup default stable
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -46,7 +58,7 @@ jobs:
       run:
         working-directory: bindings/typescript
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -67,7 +79,7 @@ jobs:
     name: Bindings live-engine E2E (@ceralive/cerastream)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         run: |
@@ -75,7 +87,7 @@ jobs:
           rustup default stable
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -102,7 +114,7 @@ jobs:
     name: Cross-build aarch64 (device target — GStreamer + libsrt sysroot)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       # The crates link the SYSTEM GStreamer (pkg-config gstreamer-1.0) and SYSTEM
       # libsrt (pkg-config srt + bindgen FFI, ADR-0001), so a bare `cargo check
@@ -130,7 +142,7 @@ jobs:
     name: HW encoder smoke (generic / x264enc — runner has no GPU/VPU)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       # The GitHub runner is a generic x86 host with no Jetson/RK/Intel media
       # stack, so this validates ONLY the `generic` (x264enc) HAL profile end to

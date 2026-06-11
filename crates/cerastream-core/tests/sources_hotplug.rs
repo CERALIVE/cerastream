@@ -2,13 +2,16 @@
 //!
 //! Loads a `v4l2loopback` node, asserts the `GstDeviceMonitor`-driven registry
 //! surfaces a `DeviceAdded` for it within 2 s, unloads it, and asserts a matching
-//! `DeviceRemoved` within 2 s. Requires the `v4l2loopback` module and the
-//! privilege to `modprobe` it; when either is missing the test **skips** with a
-//! printed reason rather than failing (CI runners with the module run it for
-//! real).
+//! `DeviceRemoved` within 2 s. Requires the `v4l2loopback` module, the privilege
+//! to `modprobe` it, and GStreamer's `v4l2deviceprovider` (gst-plugins-good with
+//! gudev — absent on desktops where discovery is PipeWire-mediated, which hides
+//! loopback nodes); when any is missing the test **skips** with a printed reason
+//! rather than failing (CI runners with the module run it for real).
 
 #![cfg(feature = "gst")]
 
+use gstreamer as gst;
+use gstreamer::prelude::*;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -75,17 +78,59 @@ fn v4l2loopback_add_and_remove_detected_within_2s() {
         eprintln!("SKIP sources_hotplug: v4l2loopback module not installed");
         return;
     }
+    gst::init().expect("gst init");
+    let Some(factory) = gst::DeviceProviderFactory::find("v4l2deviceprovider") else {
+        eprintln!(
+            "SKIP sources_hotplug: GStreamer 'v4l2deviceprovider' not installed; \
+             hotplug registry logic is covered by the unit tests in sources/registry.rs"
+        );
+        return;
+    };
     // Best-effort: clear any stale instance, then try to load ours.
     let _ = modprobe(&["-r", "v4l2loopback"]);
+    // exclusive_caps=0: an UNFED loopback node must advertise capture caps so the
+    // v4l2 provider classifies it Video/Source (the registry's filter). With
+    // exclusive_caps=1 an idle loopback exposes only output caps and is invisible
+    // to any Video/Source monitor — that mode only works with a producer attached.
     let loaded = modprobe(&[
         "v4l2loopback",
         &format!("video_nr={VIDEO_NR}"),
         &format!("card_label={CARD_LABEL}"),
-        "exclusive_caps=1",
+        "exclusive_caps=0",
     ]);
     if !loaded {
         eprintln!(
             "SKIP sources_hotplug: cannot modprobe v4l2loopback (need root or passwordless sudo)"
+        );
+        return;
+    }
+
+    // The factory existing does not mean the device is observable: on PipeWire
+    // desktops GstDeviceMonitor hides the v4l2 provider behind
+    // pipewiredeviceprovider, and PipeWire does not re-expose loopback nodes.
+    // Probe the RAW provider — if even it cannot see the loopback device, no
+    // monitor built on it can, so skip; if it can and the registry still misses
+    // it, that is a real bug and the assertions below must fail.
+    let raw_sees_loopback = factory.get().is_some_and(|provider| {
+        if provider.start().is_err() {
+            return false;
+        }
+        let seen = provider.devices().iter().any(|d| {
+            d.display_name().contains(CARD_LABEL)
+                || d.properties().is_some_and(|p| {
+                    p.get::<String>("device.path")
+                        .is_ok_and(|path| path.contains(&format!("video{VIDEO_NR}")))
+                })
+        });
+        provider.stop();
+        seen
+    });
+    if !raw_sees_loopback {
+        let _ = modprobe(&["-r", "v4l2loopback"]);
+        eprintln!(
+            "SKIP sources_hotplug: v4l2deviceprovider cannot observe the loopback \
+             node in this environment (PipeWire-mediated desktop); CI and device \
+             images exercise this for real"
         );
         return;
     }
