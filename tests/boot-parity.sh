@@ -443,6 +443,7 @@ Environment=CERASTREAM_IPC_DIR=${IPC_DIR}
 Environment=CERASTREAM_WATCHDOG_PING_MS=2000
 Environment=CERASTREAM_RUN_TICK_MS=200
 Environment=GST_DEBUG=1
+${GST_PLUGIN_PATH:+Environment=GST_PLUGIN_PATH=${GST_PLUGIN_PATH}}
 ExecStart=${BIN} run --config ${CONFIG}
 Restart=on-failure
 RestartSec=1

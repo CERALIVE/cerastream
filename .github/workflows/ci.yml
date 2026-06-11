@@ -165,6 +165,77 @@ jobs:
           docker run --rm -v "$PWD":/src -w /src cerastream-cross-aarch64 \
             qemu-aarch64-static target/aarch64-unknown-linux-gnu/release/cerastream --version
 
+  boot-parity-generic:
+    name: Boot parity (generic profile — 6-check systemd gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install GStreamer + libsrt system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev libsrt-openssl-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-alsa \
+            srt-tools ffmpeg
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Cache cargo
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache fallbackswitch plugin build
+        uses: actions/cache@v5
+        with:
+          path: /tmp/gst-plugins-rs-target
+          key: gst-plugins-rs-${{ runner.os }}-${{ env.GST_PLUGINS_RS_REV }}
+
+      - name: Build fallbackswitch plugin (gst-plugins-rs — no Ubuntu package)
+        run: |
+          git clone --depth 1 --branch "${GST_PLUGINS_RS_REV}" \
+            https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git /tmp/gst-plugins-rs
+          cargo build --release -p gst-plugin-fallbackswitch \
+            --manifest-path /tmp/gst-plugins-rs/Cargo.toml \
+            --target-dir /tmp/gst-plugins-rs-target
+          echo "GST_PLUGIN_PATH=/tmp/gst-plugins-rs-target/release" >> "$GITHUB_ENV"
+
+      - name: Build release engine
+        run: cargo build --release -p cerastream
+
+      # The full 6-check gate (service boot, READY latency, watchdog restart on
+      # stall, hot reload, decodable SRT output, graceful stop) — the project's
+      # strongest end-to-end signal, previously run only by hand. User scope:
+      # the gate's generated unit forwards GST_PLUGIN_PATH for fallbackswitch.
+      - name: Run boot-parity gate (systemd user scope)
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for _ in $(seq 1 30); do
+            systemctl --user show-environment >/dev/null 2>&1 && break
+            sleep 1
+          done
+          systemctl --user show-environment >/dev/null
+          BOOT_PARITY_SCOPE=user bash tests/boot-parity.sh
+
+      - name: Upload gate transcript
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: boot-parity-generic
+          path: test-results/boot-parity/
+          if-no-files-found: ignore
+
   hw-smoke-generic:
     name: HW encoder smoke (generic / x264enc — runner has no GPU/VPU)
     runs-on: ubuntu-latest
