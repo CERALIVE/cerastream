@@ -97,10 +97,18 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           FORCE_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          # npm rejects --provenance when the source repo is private; the flag
+          # re-enables itself automatically if the repo is ever made public.
+          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
+          PROVENANCE_FLAG="--provenance"
+          if [ "${REPO_PRIVATE}" = "true" ]; then
+            echo "Private source repo — publishing without provenance attestation."
+            PROVENANCE_FLAG=""
+          fi
           if [ -z "${NODE_AUTH_TOKEN}" ] || [ "${FORCE_DRY_RUN}" = "true" ]; then
             echo "No NPM_TOKEN (or dry-run forced) — running a registry dry-run."
             npm publish --access public --dry-run --tag "${{ steps.tag.outputs.dist_tag }}"
           else
-            npm publish --access public --provenance --tag "${{ steps.tag.outputs.dist_tag }}"
+            npm publish --access public ${PROVENANCE_FLAG} --tag "${{ steps.tag.outputs.dist_tag }}"
           fi
