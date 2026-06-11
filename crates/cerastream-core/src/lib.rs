@@ -13,6 +13,7 @@ pub mod graph;
 pub mod preview;
 pub mod sources;
 pub mod liveness;
+pub mod switching;
 
 /// Crate version (CalVer), surfaced so the bin can report a coherent build string.
 #[must_use]
