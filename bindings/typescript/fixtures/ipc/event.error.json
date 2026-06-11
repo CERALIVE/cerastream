@@ -1,0 +1,11 @@
+{
+  "jsonrpc": "2.0",
+  "method": "event",
+  "params": {
+    "type": "error",
+    "seq": 6,
+    "code": "srt_connect_failed",
+    "source": "engine",
+    "reason": "connection timed out"
+  }
+}

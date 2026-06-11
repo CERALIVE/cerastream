@@ -1,0 +1,11 @@
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "error": {
+    "code": -32004,
+    "message": "bitrate out of range",
+    "data": {
+      "code": "cerastream.bitrate.out_of_range"
+    }
+  }
+}

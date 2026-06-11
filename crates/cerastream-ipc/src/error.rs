@@ -1,0 +1,237 @@
+//! Error-code namespace for the control IPC (ADR-0002 §Error-Code Namespace).
+//!
+//! Two tiers, both coordinated with CeraUI's Task 7 error table:
+//!
+//! * **Tier 1** — synchronous RPC errors ([`RpcErrorCode`]). A stable string
+//!   `error.data.code` namespaced `cerastream.<domain>.<reason>` plus a numeric
+//!   JSON-RPC `error.code`. These mirror `rpcErrorCodeSchema` in the TS bindings;
+//!   the eight-member enum is **frozen** (additive-only within the protocol major).
+//! * **Tier 2** — asynchronous runtime `error` events ([`ProcessErrorCode`]),
+//!   which map 1:1 onto CeraUI's `PROCESS_ERROR_CODES` (the transitional stderr
+//!   table), so Task 32 is a table swap rather than a rewrite.
+//!
+//! Framing/handshake failures use the JSON-RPC **reserved** numeric range
+//! (`-32700` parse error, `-32600` invalid request) with a descriptive
+//! `data.code` string ([`PROTOCOL_PARSE_ERROR`], [`HANDSHAKE_REQUIRED`]). They are
+//! deliberately NOT part of the frozen application enum — they are transport-tier
+//! diagnostics, not domain errors.
+
+use serde::{Deserialize, Serialize};
+
+/// Tier-1 synchronous RPC error codes (the stable string `error.data.code`).
+///
+/// Serializes to the dotted `cerastream.<domain>.<reason>` string — the exact
+/// wire value the TS `rpcErrorCodeSchema` enum validates. **Frozen at eight
+/// members**; new codes are additive only (ADR-0002 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RpcErrorCode {
+    #[serde(rename = "cerastream.protocol.unsupported_version")]
+    ProtocolUnsupportedVersion,
+    #[serde(rename = "cerastream.params.invalid")]
+    ParamsInvalid,
+    #[serde(rename = "cerastream.state.not_streaming")]
+    StateNotStreaming,
+    #[serde(rename = "cerastream.state.already_streaming")]
+    StateAlreadyStreaming,
+    #[serde(rename = "cerastream.device.not_found")]
+    DeviceNotFound,
+    #[serde(rename = "cerastream.bitrate.out_of_range")]
+    BitrateOutOfRange,
+    #[serde(rename = "cerastream.preview.unsupported_tier")]
+    PreviewUnsupportedTier,
+    #[serde(rename = "cerastream.internal")]
+    Internal,
+}
+
+impl RpcErrorCode {
+    /// The stable dotted string code (matches the serde rename / TS enum value).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProtocolUnsupportedVersion => "cerastream.protocol.unsupported_version",
+            Self::ParamsInvalid => "cerastream.params.invalid",
+            Self::StateNotStreaming => "cerastream.state.not_streaming",
+            Self::StateAlreadyStreaming => "cerastream.state.already_streaming",
+            Self::DeviceNotFound => "cerastream.device.not_found",
+            Self::BitrateOutOfRange => "cerastream.bitrate.out_of_range",
+            Self::PreviewUnsupportedTier => "cerastream.preview.unsupported_tier",
+            Self::Internal => "cerastream.internal",
+        }
+    }
+
+    /// The numeric JSON-RPC `error.code` for this Tier-1 code. Mirrors
+    /// `RPC_ERROR_NUMERIC` in the TS bindings: `-32000…-32099` is the JSON-RPC
+    /// application range; `-32602` / `-32603` are the reserved invalid-params /
+    /// internal-error codes (schema.md Error codes table).
+    #[must_use]
+    pub const fn numeric(self) -> i32 {
+        match self {
+            Self::ProtocolUnsupportedVersion => -32000,
+            Self::ParamsInvalid => -32602,
+            Self::StateNotStreaming => -32001,
+            Self::StateAlreadyStreaming => -32002,
+            Self::DeviceNotFound => -32003,
+            Self::BitrateOutOfRange => -32004,
+            Self::PreviewUnsupportedTier => -32005,
+            Self::Internal => -32603,
+        }
+    }
+
+    /// The eight Tier-1 codes, in schema.md order (count-assertion source).
+    pub const ALL: [Self; 8] = [
+        Self::ProtocolUnsupportedVersion,
+        Self::ParamsInvalid,
+        Self::StateNotStreaming,
+        Self::StateAlreadyStreaming,
+        Self::DeviceNotFound,
+        Self::BitrateOutOfRange,
+        Self::PreviewUnsupportedTier,
+        Self::Internal,
+    ];
+}
+
+/// JSON-RPC reserved-range numeric code for a parse error. The line was within
+/// the size cap but was not valid JSON / JSON-RPC.
+pub const PARSE_ERROR_NUMERIC: i32 = -32700;
+
+/// JSON-RPC reserved-range numeric code for an invalid request (e.g. a non-`hello`
+/// first call before the handshake completes).
+pub const INVALID_REQUEST_NUMERIC: i32 = -32600;
+
+/// JSON-RPC reserved-range numeric code for an unknown method.
+pub const METHOD_NOT_FOUND_NUMERIC: i32 = -32601;
+
+/// Descriptive `data.code` for an unknown method. NOT part of the frozen Tier-1
+/// application enum — a transport-tier diagnostic.
+pub const METHOD_NOT_FOUND: &str = "cerastream.protocol.method_not_found";
+
+/// Descriptive `data.code` for a recoverable parse error. NOT part of the frozen
+/// Tier-1 application enum — a transport-tier diagnostic (ADR-0002 §1).
+pub const PROTOCOL_PARSE_ERROR: &str = "cerastream.protocol.parse_error";
+
+/// Descriptive `data.code` for a pre-handshake non-`hello` call. NOT part of the
+/// frozen Tier-1 application enum — a handshake-tier diagnostic (ADR-0002 §4).
+pub const HANDSHAKE_REQUIRED: &str = "cerastream.protocol.handshake_required";
+
+/// Tier-2 asynchronous runtime error-event codes (the `error` event `code` field).
+///
+/// Maps **1:1** onto CeraUI's `PROCESS_ERROR_CODES`. Serializes to the snake_case
+/// wire strings the TS `processErrorCodeSchema` enum validates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessErrorCode {
+    SrtlaInitialConnectFailed,
+    SrtlaNoConnections,
+    CaptureAudioError,
+    CaptureVideoError,
+    PipelineStall,
+    SrtConnectFailed,
+    SrtConnectionLost,
+}
+
+/// Origin of a Tier-2 runtime error (the notification channel CeraUI routes on).
+/// Mirrors `processErrorSourceSchema` (`"srtla" | "engine"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcessErrorSource {
+    Srtla,
+    Engine,
+}
+
+/// A domain failure an [`crate::EngineControl`] implementation returns. The IPC
+/// layer maps each variant onto a Tier-1 [`RpcErrorCode`] + a human message.
+/// Keeping this enum in the IPC crate (not core) preserves the decoupling: the
+/// engine reports a typed failure, the IPC layer owns the wire mapping.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum EngineError {
+    /// A command requires an active stream but none is running.
+    #[error("no active stream")]
+    NotStreaming,
+    /// `start` was called while already streaming.
+    #[error("already streaming")]
+    AlreadyStreaming,
+    /// `switch-input` referenced an unknown input id.
+    #[error("device not found: {0}")]
+    DeviceNotFound(String),
+    /// A requested bitrate fell outside the configured `[min, max]` range.
+    #[error("bitrate {got} out of range [{min}, {max}]")]
+    BitrateOutOfRange { min: u32, max: u32, got: u32 },
+    /// The requested preview tier is not available.
+    #[error("preview tier not available: {0}")]
+    PreviewUnsupportedTier(String),
+    /// An engine-internal failure (maps to `cerastream.internal`).
+    #[error("internal engine error: {0}")]
+    Internal(String),
+}
+
+impl EngineError {
+    /// The Tier-1 wire code this failure maps to.
+    #[must_use]
+    pub fn rpc_code(&self) -> RpcErrorCode {
+        match self {
+            Self::NotStreaming => RpcErrorCode::StateNotStreaming,
+            Self::AlreadyStreaming => RpcErrorCode::StateAlreadyStreaming,
+            Self::DeviceNotFound(_) => RpcErrorCode::DeviceNotFound,
+            Self::BitrateOutOfRange { .. } => RpcErrorCode::BitrateOutOfRange,
+            Self::PreviewUnsupportedTier(_) => RpcErrorCode::PreviewUnsupportedTier,
+            Self::Internal(_) => RpcErrorCode::Internal,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier1_codes_serialize_to_dotted_strings() {
+        let j = serde_json::to_string(&RpcErrorCode::BitrateOutOfRange).unwrap();
+        assert_eq!(j, "\"cerastream.bitrate.out_of_range\"");
+        // as_str() and the serde rename agree.
+        for code in RpcErrorCode::ALL {
+            let via_serde = serde_json::to_string(&code).unwrap();
+            assert_eq!(via_serde, format!("\"{}\"", code.as_str()));
+        }
+    }
+
+    #[test]
+    fn tier1_numeric_mapping_matches_schema() {
+        assert_eq!(RpcErrorCode::ProtocolUnsupportedVersion.numeric(), -32000);
+        assert_eq!(RpcErrorCode::ParamsInvalid.numeric(), -32602);
+        assert_eq!(RpcErrorCode::StateNotStreaming.numeric(), -32001);
+        assert_eq!(RpcErrorCode::StateAlreadyStreaming.numeric(), -32002);
+        assert_eq!(RpcErrorCode::DeviceNotFound.numeric(), -32003);
+        assert_eq!(RpcErrorCode::BitrateOutOfRange.numeric(), -32004);
+        assert_eq!(RpcErrorCode::PreviewUnsupportedTier.numeric(), -32005);
+        assert_eq!(RpcErrorCode::Internal.numeric(), -32603);
+    }
+
+    #[test]
+    fn tier2_codes_serialize_to_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&ProcessErrorCode::SrtlaInitialConnectFailed).unwrap(),
+            "\"srtla_initial_connect_failed\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ProcessErrorCode::SrtConnectionLost).unwrap(),
+            "\"srt_connection_lost\""
+        );
+    }
+
+    #[test]
+    fn engine_error_maps_to_tier1() {
+        assert_eq!(
+            EngineError::NotStreaming.rpc_code(),
+            RpcErrorCode::StateNotStreaming
+        );
+        assert_eq!(
+            EngineError::BitrateOutOfRange {
+                min: 500,
+                max: 6000,
+                got: 9000
+            }
+            .rpc_code(),
+            RpcErrorCode::BitrateOutOfRange
+        );
+    }
+}

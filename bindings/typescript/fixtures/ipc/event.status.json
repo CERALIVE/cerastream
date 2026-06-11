@@ -1,0 +1,11 @@
+{
+  "jsonrpc": "2.0",
+  "method": "event",
+  "params": {
+    "type": "status",
+    "seq": 1,
+    "state": "streaming",
+    "streaming": true,
+    "active_input": "video0"
+  }
+}

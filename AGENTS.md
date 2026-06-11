@@ -15,13 +15,11 @@ JSON-RPC/UDS control plane. **Private repo** (`CERALIVE/cerastream`), canonical 
 **Consumed by:** CeraUI backend via the npm package `@ceralive/cerastream` — **NOT** a
 sibling `link:` (deliberate break from the ceracoder/srtla pattern; ARCHITECTURE §7).
 
-> **Status:** engine crates landing wave-by-wave (core graph builder, hal profiles,
-> bitrate balancers, and now **`cerastream-transport`** are implemented).
-> `cerastream-transport` (Task 24): the `Transport` trait + hand-rolled `bindgen`
-> libsrt FFI (`SrtTransport` for the `SrtDirect`/`SrtlaFeed` roles), the in-process
-> reconnect state machine (ported from `ceracoder` `srt_reconnect.c`), the `Rtmp`
-> stub, and the uninhabited `Rist` seam. `cerastream-ipc` and the `cerastream` bin
-> wiring remain scaffold.
+> **Status:** scaffold (Task 16), with two crates filled in: `cerastream-core`'s
+> graph builder (126-fixture equivalence), `cerastream-bitrate`'s balancers, and the
+> `cerastream-ipc` **control server** (Task 22 — ADR-0002 JSON-RPC/NDJSON over UDS,
+> all 8 methods, event fan-out, cross-language conformance fixtures). The remaining
+> crates are empty-but-compiling. No GStreamer/FFI engine code yet.
 
 ## STRUCTURE
 
@@ -30,12 +28,15 @@ cerastream/
 ├── Cargo.toml                       # workspace (CalVer in [workspace.package])
 ├── crates/
 │   ├── cerastream-core/             # GStreamer graph + fallbackswitch + appsink
-│   ├── cerastream-hal/              # match-only encoder select + GstDeviceMonitor
+│   │   ├── src/sources/             # source-leg builders + GstDeviceMonitor hotplug registry
+│   │   └── src/liveness.rs          # frame-production liveness (zombie-encode detector)
+│   ├── cerastream-hal/              # match-only encoder select
 │   ├── cerastream-transport/        # Transport trait + libsrt FFI (ADR-0001)
 │   ├── cerastream-bitrate/          # 20 ms control loop (adaptive/AIMD/fixed)
 │   ├── cerastream-ipc/              # JSON-RPC/NDJSON control plane (ADR-0002)
 │   └── cerastream/                  # bin: wires crates → cerastream.service
-│       └── tests/fixtures_guard.rs  # golden-fixture integrity guard
+│       └── src/{notify,watchdog,supervise}.rs  # sd_notify + watchdog gating + run loop
+├── packaging/systemd/cerastream.service  # Type=notify unit (WatchdogSec=90)
 ├── bindings/typescript/            # @ceralive/cerastream (Bun + Zod, npm-published)
 ├── docs/                            # ARCHITECTURE, CRATES, adr/, boot-parity, notes/
 └── tests/
@@ -58,17 +59,23 @@ cd bindings/typescript && bun install && bun test
 | Task | Location |
 |------|----------|
 | Programmatic pipeline graph builder | `crates/cerastream-core/src/graph/` (`builder` → `GraphSpec` → `realize`) |
+| Capture-source builders + hotplug device registry | `crates/cerastream-core/src/sources/` (`spec` builders · `registry` · `monitor`) |
 | Graph equivalence vs the 126 golden fixtures | `crates/cerastream-core/tests/golden_fixtures.rs` + [`tests/fixtures/WAIVERS.md`](tests/fixtures/WAIVERS.md) |
 | Audio codec support (v1) | [`docs/CRATES.md`](docs/CRATES.md) "Audio codec support (v1)" |
 | Approved crate set / add-a-crate policy | [`docs/CRATES.md`](docs/CRATES.md) |
 | Crate map, threading, data flow, transition | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 | Transport boundary (FFI, `Transport` trait) | [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) |
-| Transport impl (SRT egress, libsrt FFI, reconnect, RIST seam) | `crates/cerastream-transport/` → [`README.md`](crates/cerastream-transport/README.md) |
 | Control-IPC wire format | [`docs/adr/ADR-0002-control-ipc.md`](docs/adr/ADR-0002-control-ipc.md) |
+| Control-IPC server (JSON-RPC/UDS, dispatch, event fan-out) | `crates/cerastream-ipc/src/` (`server` → `dispatch` → `EngineControl`; `bus` fans out events) |
+| Engine seam the IPC server drives | `crates/cerastream-ipc/src/engine.rs` (`EngineControl` trait — core implements it, Task 29) |
+| Cross-language IPC conformance fixtures | `crates/cerastream-ipc/tests/conformance.rs` emits → `bindings/typescript/fixtures/ipc/` ← `tests/ipc-conformance.test.ts` parses |
 | v1 IPC message inventory (Zod) | [`docs/adr/schema.md`](docs/adr/schema.md) |
 | Cutover gate | [`docs/boot-parity-gate.md`](docs/boot-parity-gate.md) + [`tests/boot-parity.sh`](tests/boot-parity.sh) |
 | Public IPC contract package | `bindings/typescript/` |
 | Golden fixtures (read-only) | `tests/fixtures/pipelines/` |
+| Process supervision (sd_notify READY/WATCHDOG/STOPPING, run loop) | `crates/cerastream/src/{notify,watchdog,supervise}.rs` + `packaging/systemd/cerastream.service` |
+| Frame liveness / zombie-encode detector | `crates/cerastream-core/src/liveness.rs` (port of `ceracoder/src/gst/frame_liveness.c`) |
+| Capture-source decisions (Cam Link 4K, UVC/DJI H.264) | [`docs/notes/camlink.md`](docs/notes/camlink.md), [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) |
 
 ## ANTI-PATTERNS
 
@@ -92,6 +99,14 @@ cd bindings/typescript && bun install && bun test
 - **No path above the repo root** in any tracked file; the local orchestration
   scratch dir is gitignored and must appear in no other tracked file (Rule D).
 - **Don't hand-bump per-crate versions** — they share the workspace CalVer version.
+- **Don't add an internal dep to `cerastream-ipc`** — it is the standalone public-
+  contract crate. The engine implements `cerastream-ipc::EngineControl` (core → ipc);
+  adding `ipc → core` reintroduces a dependency cycle. Put business logic behind the
+  trait, never in the IPC crate (dispatch only).
+- **Don't hand-edit `bindings/typescript/fixtures/ipc/`** — they are generated by
+  `crates/cerastream-ipc/tests/conformance.rs` (deterministic). Change a message
+  shape in `messages.rs`/`events.rs` + `schema.md` + the Zod schema together, then
+  re-run `cargo test -p cerastream-ipc` to regenerate.
 
 ## DOCS DISCIPLINE (Rule A)
 

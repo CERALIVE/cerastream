@@ -9,6 +9,10 @@
 
 pub mod config;
 pub mod graph;
+#[cfg(feature = "preview")]
+pub mod preview;
+pub mod sources;
+pub mod liveness;
 
 /// Crate version (CalVer), surfaced so the bin can report a coherent build string.
 #[must_use]

@@ -20,3 +20,9 @@ cerastream-transport.workspace = true
 cerastream-bitrate.workspace = true
 cerastream-ipc.workspace = true
 clap.workspace = true
+# sd_notify over $NOTIFY_SOCKET: pure-Rust (libc-only, no libsystemd C linkage) so
+# it cross-compiles to the aarch64 Jetson image. Chosen over `libsystemd` — we need
+# only the notify + watchdog-interval surface (ADR-0005). MSRV 1.82 <= 1.85.
+sd-notify = "0.5"
+# Async-signal-safe SIGTERM flag for clean shutdown of the supervised run loop.
+signal-hook = "0.4"

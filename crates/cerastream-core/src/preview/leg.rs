@@ -1,0 +1,287 @@
+//! The preview tee leg: a `GraphSpec` splice plus the live activation control.
+//!
+//! [`splice_preview`] is pure `GraphSpec` surgery (unit tested without gst): it
+//! taps the raw video feeding the program encoder through a `tee`, adds a
+//! scale→preview-encode→appsink branch gated by a `valve`, and taps the program
+//! audio through a second `tee` into a `level` element. The program path is left
+//! byte-for-byte intact — only re-pointed through the tees — so program-leg
+//! timing is unaffected.
+//!
+//! [`PreviewLeg`] (gst) drives that branch on demand: idle keeps the preview
+//! encoder out of PLAYING (zero cost); activating brings it up to emit access
+//! units; deactivating returns it to idle.
+
+use crate::graph::spec::{ElementSpec, GraphSpec, Role};
+use crate::graph::GraphError;
+
+/// Preview output width (downscale target).
+pub const PREVIEW_WIDTH: u32 = 640;
+/// Preview output height (downscale target).
+pub const PREVIEW_HEIGHT: u32 = 360;
+
+/// How the preview branch encodes. Defaults to a lightweight software x264; a
+/// platform whose HAL reports a free second encode session can pass its hardware
+/// encoder factory instead.
+#[derive(Debug, Clone)]
+pub enum PreviewEncode {
+    /// `x264enc` tuned `ultrafast` + `zerolatency` (the generic / fallback path).
+    X264 { speed_preset: String },
+    /// A hardware encoder factory the HAL cleared for a concurrent session.
+    Hardware { factory: String },
+}
+
+impl Default for PreviewEncode {
+    fn default() -> Self {
+        PreviewEncode::X264 {
+            speed_preset: "ultrafast".to_string(),
+        }
+    }
+}
+
+/// Parameters for the spliced preview leg.
+#[derive(Debug, Clone)]
+pub struct PreviewLegSpec {
+    pub width: u32,
+    pub height: u32,
+    /// Preview encoder keyframe interval (frames).
+    pub key_int_max: u32,
+    pub encode: PreviewEncode,
+    /// Initial valve state: `true` drops everything (idle), the default.
+    pub idle: bool,
+}
+
+impl Default for PreviewLegSpec {
+    fn default() -> Self {
+        Self {
+            width: PREVIEW_WIDTH,
+            height: PREVIEW_HEIGHT,
+            key_int_max: 60,
+            encode: PreviewEncode::default(),
+            idle: true,
+        }
+    }
+}
+
+/// Names the live [`PreviewLeg`] reaches its elements by. Never collide with the
+/// program graph's element names.
+mod names {
+    pub const VIDEO_TEE: &str = "preview_tee";
+    pub const VALVE: &str = "preview_valve";
+    pub const QUEUE: &str = "preview_q";
+    pub const SCALE: &str = "preview_scale";
+    pub const CAPS: &str = "preview_caps";
+    pub const CONVERT: &str = "preview_convert";
+    pub const ENCODER: &str = "preview_enc";
+    pub const PARSE: &str = "preview_parse";
+    pub const SINK: &str = "preview_sink";
+    pub const AUDIO_TEE: &str = "preview_audio_tee";
+    pub const AUDIO_QUEUE: &str = "preview_audio_q";
+    pub const LEVEL: &str = "preview_level";
+    pub const AUDIO_FAKESINK: &str = "preview_audio_sink";
+}
+
+fn named(factory: &str, name: &str) -> ElementSpec {
+    let mut e = ElementSpec::new(factory);
+    e.name = Some(name.to_string());
+    e
+}
+
+fn leaky_queue(name: &str) -> ElementSpec {
+    named("queue", name)
+        .prop("leaky", "downstream")
+        .prop("max-size-buffers", "4")
+        .prop("max-size-bytes", "0")
+        .prop("max-size-time", "0")
+        .prop("silent", "true")
+}
+
+fn preview_encoder(opts: &PreviewLegSpec) -> ElementSpec {
+    match &opts.encode {
+        PreviewEncode::X264 { speed_preset } => named("x264enc", names::ENCODER)
+            .prop("speed-preset", speed_preset.clone())
+            .prop("tune", "zerolatency")
+            .prop("key-int-max", opts.key_int_max.to_string())
+            .prop("bitrate", "1500"),
+        PreviewEncode::Hardware { factory } => named(factory, names::ENCODER),
+    }
+}
+
+/// Splice the preview tee leg into a built program graph. The program graph is
+/// preserved; its raw-video and raw-audio links are merely re-pointed through
+/// tees. Returns [`GraphError::Unsupported`] if there is no program video encoder
+/// to tap.
+///
+/// # Errors
+/// [`GraphError::Unsupported`] when the spec has no [`Role::Encoder`].
+pub fn splice_preview(spec: &mut GraphSpec, opts: &PreviewLegSpec) -> Result<(), GraphError> {
+    let enc = spec
+        .role_index(Role::Encoder)
+        .ok_or_else(|| GraphError::Unsupported("preview: no program video encoder to tap".into()))?;
+    let link_pos = spec
+        .links
+        .iter()
+        .position(|l| l.to == enc)
+        .ok_or_else(|| GraphError::Unsupported("preview: program encoder has no input link".into()))?;
+
+    // Re-point `pre -> enc` to `pre -> tee`, then `tee -> enc` keeps the program.
+    let tee = spec.push(named("tee", names::VIDEO_TEE).prop("allow-not-linked", "true"));
+    spec.links[link_pos].to = tee;
+    spec.link(tee, enc);
+
+    let valve = spec.push(named("valve", names::VALVE).prop("drop", bool_str(opts.idle)));
+    spec.link(tee, valve);
+    let queue = spec.push(leaky_queue(names::QUEUE));
+    spec.link(valve, queue);
+    let scale = spec.push(named("videoscale", names::SCALE));
+    spec.link(queue, scale);
+    let caps = spec.push({
+        let mut c = ElementSpec::caps(&format!(
+            "video/x-raw,width={},height={}",
+            opts.width, opts.height
+        ));
+        c.name = Some(names::CAPS.to_string());
+        c
+    });
+    spec.link(scale, caps);
+    let convert = spec.push(named("videoconvert", names::CONVERT));
+    spec.link(caps, convert);
+    let encoder = spec.push(preview_encoder(opts));
+    spec.link(convert, encoder);
+    let parse = spec.push(named("h264parse", names::PARSE).prop("config-interval", "-1"));
+    spec.link(encoder, parse);
+    let sink = spec.push(named("appsink", names::SINK).prop("sync", "false").prop("max-buffers", "8").prop("drop", "true"));
+    spec.link(parse, sink);
+
+    splice_audio_level(spec);
+    Ok(())
+}
+
+fn splice_audio_level(spec: &mut GraphSpec) {
+    let Some(aenc) = spec.role_index(Role::AudioEncoder) else {
+        return;
+    };
+    let Some(link_pos) = spec.links.iter().position(|l| l.to == aenc) else {
+        return;
+    };
+    let tee = spec.push(named("tee", names::AUDIO_TEE).prop("allow-not-linked", "true"));
+    spec.links[link_pos].to = tee;
+    spec.link(tee, aenc);
+
+    let queue = spec.push(leaky_queue(names::AUDIO_QUEUE));
+    spec.link(tee, queue);
+    let level = spec.push(
+        named("level", names::LEVEL)
+            .prop("post-messages", "true")
+            .prop("interval", "100000000"),
+    );
+    spec.link(queue, level);
+    let sink = spec.push(named("fakesink", names::AUDIO_FAKESINK).prop("sync", "false").prop("async", "false"));
+    spec.link(level, sink);
+}
+
+fn bool_str(b: bool) -> &'static str {
+    if b {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+#[cfg(feature = "gst")]
+pub use live::PreviewLeg;
+
+#[cfg(feature = "gst")]
+mod live {
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    use gstreamer_app as gst_app;
+
+    use super::names;
+
+    /// Live control of a realized preview branch. The "gated" elements
+    /// (scale→appsink) are held below PLAYING when idle so the preview encoder
+    /// costs nothing; the `valve` additionally drops flow at the tee boundary.
+    pub struct PreviewLeg {
+        valve: gst::Element,
+        gated: Vec<gst::Element>,
+        encoder: gst::Element,
+        sink: gst_app::AppSink,
+        active: bool,
+    }
+
+    impl PreviewLeg {
+        /// Reach the preview elements by name in a realized pipeline. Returns
+        /// `None` if the pipeline has no spliced preview leg.
+        #[must_use]
+        pub fn from_pipeline(pipeline: &gst::Pipeline) -> Option<Self> {
+            let valve = pipeline.by_name(names::VALVE)?;
+            let gated_names = [
+                names::QUEUE,
+                names::SCALE,
+                names::CAPS,
+                names::CONVERT,
+                names::ENCODER,
+                names::PARSE,
+                names::SINK,
+            ];
+            let gated: Vec<gst::Element> = gated_names
+                .iter()
+                .filter_map(|n| pipeline.by_name(n))
+                .collect();
+            if gated.len() != gated_names.len() {
+                return None;
+            }
+            let encoder = pipeline.by_name(names::ENCODER)?;
+            let sink = pipeline
+                .by_name(names::SINK)?
+                .dynamic_cast::<gst_app::AppSink>()
+                .ok()?;
+            Some(Self {
+                valve,
+                gated,
+                encoder,
+                sink,
+                active: false,
+            })
+        }
+
+        /// Idle the leg: drop flow at the valve and hold the preview encoder
+        /// subtree at NULL (locked so the parent cannot raise it). Call before
+        /// the pipeline goes PLAYING for zero start-up cost.
+        pub fn deactivate(&mut self) {
+            self.valve.set_property_from_str("drop", "true");
+            for e in &self.gated {
+                let _ = e.set_state(gst::State::Null);
+                e.set_locked_state(true);
+            }
+            self.active = false;
+        }
+
+        /// Activate the leg: bring the preview encoder subtree up to the parent's
+        /// state and open the valve. Sink-first ordering avoids pushing into a
+        /// not-yet-ready downstream.
+        pub fn activate(&mut self) {
+            for e in self.gated.iter().rev() {
+                e.set_locked_state(false);
+                let _ = e.sync_state_with_parent();
+            }
+            self.valve.set_property_from_str("drop", "false");
+            self.active = true;
+        }
+
+        #[must_use]
+        pub fn encoder_state(&self) -> gst::State {
+            self.encoder.current_state()
+        }
+
+        #[must_use]
+        pub fn is_active(&self) -> bool {
+            self.active
+        }
+
+        #[must_use]
+        pub fn sink(&self) -> &gst_app::AppSink {
+            &self.sink
+        }
+    }
+}

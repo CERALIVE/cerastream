@@ -4,15 +4,23 @@
 //! parses config, wires `cerastream-{core,hal,transport,bitrate,ipc}`, and serves
 //! the JSON-RPC control plane. See `docs/ARCHITECTURE.md`.
 //!
-//! Today it ships the `migrate-config` subcommand (legacy ceracoder INI → native
-//! TOML); with no subcommand it prints a build banner. Engine wiring lands in
-//! later waves (Task 22+).
+//! Today it ships `migrate-config` (legacy ceracoder INI → native TOML) and the
+//! supervised `run` loop (systemd `Type=notify`: READY/WATCHDOG/STOPPING gated on
+//! frame liveness — ADR-0005). With no subcommand it prints a build banner. The
+//! engine pipeline lands in later waves (Task 22+); `run` already exercises the
+//! supervision contract against a simulated frame producer.
 
-use std::path::PathBuf;
+mod notify;
+mod supervise;
+mod watchdog;
+
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cerastream_core::config::{self, ConfigFormat};
 use clap::{Parser, Subcommand};
+
+use crate::notify::SystemdNotifier;
 
 fn banner() -> String {
     format!(
@@ -42,9 +50,11 @@ enum Command {
         #[arg(long = "out", value_name = "PATH")]
         output: PathBuf,
     },
+    /// Run as the supervised cerastream.service (systemd Type=notify).
+    Run,
 }
 
-fn migrate_config(input: &PathBuf, output: &PathBuf) -> ExitCode {
+fn migrate_config(input: &Path, output: &Path) -> ExitCode {
     if ConfigFormat::detect(input) == ConfigFormat::Ini {
         eprintln!(
             "notice: '{}' is a legacy ceracoder INI config; migrating to TOML. \
@@ -77,6 +87,7 @@ fn migrate_config(input: &PathBuf, output: &PathBuf) -> ExitCode {
 fn main() -> ExitCode {
     match Cli::parse().command {
         Some(Command::MigrateConfig { input, output }) => migrate_config(&input, &output),
+        Some(Command::Run) => supervise::run(&SystemdNotifier),
         None => {
             println!("{}", banner());
             ExitCode::SUCCESS

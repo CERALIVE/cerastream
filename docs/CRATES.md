@@ -12,8 +12,8 @@ from the Task 2 PoC crate-boundary analysis — recorded permanently in
 
 | Crate | Kind | One-line justification |
 |-------|------|------------------------|
-| `cerastream-core` | lib | Owns the programmatic GStreamer graph, the `fallbackswitch` input switcher, and the appsink callback — the engine other crates wire into. |
-| `cerastream-hal` | lib | Isolates hardware variance: `match`-only encoder selection + `GstDeviceMonitor` discovery, so no dynamic plugin loading leaks into the engine. |
+| `cerastream-core` | lib | Owns the programmatic GStreamer graph, the `fallbackswitch` input switcher, the `sources` module (source-leg builders + `GstDeviceMonitor` hotplug discovery), and the appsink callback — the engine other crates wire into. |
+| `cerastream-hal` | lib | Isolates hardware variance: `match`-only encoder selection, so no dynamic plugin loading leaks into the engine. |
 | `cerastream-transport` | lib | The `Transport` trait + libsrt FFI boundary (ADR-0001); the single seam every egress (`SrtDirect`/`SrtlaFeed`/`Rtmp`/`Rist`) lands behind. |
 | `cerastream-bitrate` | lib | The 20 ms control loop + ported balancers; separated so the bitrate invariant (≥300 Kbps floor, EC8) is testable without the pipeline or transport. |
 | `cerastream-ipc` | lib | The public control plane (ADR-0002): JSON-RPC/NDJSON + preview socket + Tokio runtime; the only crate whose schema is a public contract. |
@@ -23,13 +23,20 @@ from the Task 2 PoC crate-boundary analysis — recorded permanently in
 
 ```
 cerastream (bin) ─▶ core, hal, transport, bitrate, ipc
-hal, transport, bitrate, ipc ─▶ core        (core types only)
-core ─▶ (nothing cerastream-specific)
+hal, transport, bitrate ─▶ core             (core types only)
+core ─▶ ipc                                 (implements cerastream-ipc::EngineControl, Task 29)
+core ─▶ (nothing else cerastream-specific)
+ipc  ─▶ (nothing internal — standalone public contract)
 ```
 
-`core` depends on nothing internal; `hal`/`transport`/`bitrate`/`ipc` depend on
-`core` types only; the bin is the only crate that names all five. This keeps each
-crate independently testable (ARCHITECTURE §1).
+`core` depends on nothing internal except the `cerastream-ipc::EngineControl` seam it
+implements; `hal`/`transport`/`bitrate` depend on `core` types only; the bin is the
+only crate that names all five. `cerastream-ipc` is **standalone** — it is the public
+contract crate and defines `EngineControl`, so the ipc↔core edge points **core → ipc**
+(not ipc → core). That inversion (from the original scaffold's `ipc → core`) is what
+lets the engine implement the trait without a dependency cycle, and keeps the
+public-contract crate free of engine internals. Each crate stays independently
+testable (ARCHITECTURE §1) — `ipc` against a mock `EngineControl`.
 
 ## Versioning
 

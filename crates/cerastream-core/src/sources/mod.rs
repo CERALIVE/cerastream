@@ -1,0 +1,32 @@
+//! Capture-source discovery and source-leg construction.
+//!
+//! Two concerns live here:
+//!
+//!   * **Source builders** ([`spec`]) — one [`SourceSpec`] per ingest
+//!     [`InputKind`] (v4l2 HDMI/camlink/MJPEG, UVC-H.264, RTMP/SRT ingest, test
+//!     pattern, ALSA audio), expressed in Task 19's graph types and spliceable
+//!     into a [`GraphSpec`](crate::graph::spec::GraphSpec).
+//!   * **Hotplug discovery** ([`registry`], [`monitor`]) — a
+//!     [`DeviceRegistry`] driven by a `GstDeviceMonitor` ([`monitor`], the `gst`
+//!     feature). Discovered `GstDevice`s are normalized to [`DiscoveredDevice`],
+//!     de-duplicated and debounced, and surfaced as [`DeviceEvent`]s through an
+//!     [`EventSink`].
+//!
+//! No switching policy lives here — selection is recorded only so a yanked
+//! active device raises [`DeviceEvent::SourceLost`]; Task 25 owns switching.
+
+pub mod device;
+pub mod event;
+pub mod registry;
+pub mod spec;
+
+#[cfg(feature = "gst")]
+pub mod monitor;
+
+pub use device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice, PlatformHints};
+pub use event::{DeviceEvent, EventSink, NullSink};
+pub use registry::{DeviceRegistry, DEFAULT_DEBOUNCE};
+pub use spec::{InputKind, SourceSpec, SpliceTaps, Tap};
+
+#[cfg(feature = "gst")]
+pub use monitor::{summarize_caps, DeviceMonitor, MonitorConfig, AUDIO_CARD_EXCLUDES};

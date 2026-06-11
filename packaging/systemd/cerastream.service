@@ -1,0 +1,54 @@
+[Unit]
+Description=CeraStream - Rust SRT video encoder with dynamic bitrate (CeraLive)
+Documentation=https://github.com/CERALIVE/cerastream
+# Bonding link layer must be up first; cerastream sends SRT to the local srtla_send.
+After=network-online.target srtla-send.service
+Wants=network-online.target
+# Crash-loop damping (ADR-0005): if cerastream exits >= StartLimitBurst times within
+# StartLimitIntervalSec, systemd stops respawning and enters the failed state instead
+# of a tight restart loop, surfacing the failure to the operator.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# Type=notify: cerastream sends sd_notify(READY=1) once the pipeline is PLAYING and
+# the transport is connected, so systemd only marks the unit active when the engine
+# is actually streaming (boot-parity CHECK 2). NotifyAccess=main: only the main
+# process may send notifications.
+Type=notify
+NotifyAccess=main
+
+# Control plane sockets (ADR-0002): RuntimeDirectory gives /run/cerastream (0750,
+# cerastream:cerastream) for control.sock + preview.sock.
+RuntimeDirectory=cerastream
+RuntimeDirectoryMode=0750
+
+# Per-stream arguments (config path, stream id, …) are written by the CeraUI control
+# plane before it starts this unit. The "-" prefix makes the file optional so the unit
+# still validates when absent.
+EnvironmentFile=-/run/cerastream/cerastream.env
+ExecStart=/usr/bin/cerastream run
+
+# systemd is the SOLE process-restart authority (ADR-0005). cerastream's in-process
+# SRT reconnect absorbs transient link blips WITHOUT exiting; only a permanent failure
+# exits non-zero and hands authority here. A watchdog timeout (below) also counts as a
+# failure for Restart=on-failure.
+Restart=on-failure
+RestartSec=5
+
+# Hardware-style watchdog: cerastream pets WATCHDOG=1 on its supervision loop, gated on
+# frame-production liveness (the zombie-encode detector ported from
+# ceracoder/src/gst/frame_liveness.c). If the process hangs or frame production stalls,
+# the ping is withheld, systemd kills the process (Result=watchdog) and Restart=
+# respawns it (boot-parity CHECK 3).
+#
+# WatchdogSec MUST exceed cerastream's in-process SRT reconnect backoff cap so a
+# legitimate reconnect window is never mistaken for a hang. 90s = 30s cap + headroom,
+# matching ceracoder.service. The ping cadence is capped to WatchdogSec/2 at runtime.
+WatchdogSec=90
+
+KillMode=mixed
+SyslogIdentifier=cerastream
+
+[Install]
+WantedBy=multi-user.target

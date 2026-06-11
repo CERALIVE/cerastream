@@ -1,0 +1,315 @@
+//! Live-socket integration tests for the control server (ADR-0002 §6).
+//!
+//! These drive a real `UnixListener`/`UnixStream` pair: handshake, multi-client
+//! event fan-out, mid-stream client disconnect, and the recoverable-vs-fatal line
+//! handling (a malformed line keeps the connection; an oversized line drops it).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::UnixStream;
+use tokio::time::timeout;
+
+use cerastream_ipc::bus::EventBus;
+use cerastream_ipc::constants::PREVIEW_SOCKET_PATH;
+use cerastream_ipc::engine::EngineControl;
+use cerastream_ipc::error::EngineError;
+use cerastream_ipc::events::Event;
+use cerastream_ipc::messages::{
+    AppliedBitrate, ListDevicesParams, ListDevicesResult, PreviewSessionParams,
+    PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams, ReloadConfigResult,
+    SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams, StopResult,
+    StreamState, SwitchInputParams, SwitchInputResult,
+};
+use cerastream_ipc::server::{bind_at, IpcServer};
+
+/// Minimal engine for socket tests: canned successes; `set-bitrate` echoes its input.
+struct NoopEngine;
+
+#[async_trait]
+impl EngineControl for NoopEngine {
+    async fn start(&self, _p: StartParams) -> Result<StartResult, EngineError> {
+        Ok(StartResult {
+            session_id: "sess-1".into(),
+            state: StreamState::Starting,
+        })
+    }
+    async fn stop(&self, _p: Option<StopParams>) -> Result<StopResult, EngineError> {
+        Ok(StopResult {
+            state: StreamState::Idle,
+        })
+    }
+    async fn reload_config(
+        &self,
+        p: ReloadConfigParams,
+    ) -> Result<ReloadConfigResult, EngineError> {
+        Ok(ReloadConfigResult { applied: p })
+    }
+    async fn set_bitrate(&self, p: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
+        Ok(SetBitrateResult {
+            applied: AppliedBitrate {
+                max_bitrate: p.max_bitrate,
+            },
+        })
+    }
+    async fn switch_input(&self, p: SwitchInputParams) -> Result<SwitchInputResult, EngineError> {
+        Ok(SwitchInputResult {
+            active_input: p.input_id,
+            mode: p.mode,
+        })
+    }
+    async fn list_devices(
+        &self,
+        _p: Option<ListDevicesParams>,
+    ) -> Result<ListDevicesResult, EngineError> {
+        Ok(ListDevicesResult { devices: vec![] })
+    }
+    async fn preview_session(
+        &self,
+        _p: PreviewSessionParams,
+    ) -> Result<PreviewSessionResult, EngineError> {
+        Ok(PreviewSessionResult {
+            session_id: "sess-1".into(),
+            tier: PreviewTier::Webcodecs,
+            transport: PreviewTransport::UdsBinary {
+                socket: PREVIEW_SOCKET_PATH.into(),
+            },
+        })
+    }
+}
+
+fn unique_socket_path() -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "cerastream-ipc-test-{}-{n}-{nanos}.sock",
+        std::process::id()
+    ))
+}
+
+/// Spawn a server bound at a fresh socket; returns the path and a bus handle for
+/// publishing events into the running server.
+fn spawn_server() -> (PathBuf, EventBus) {
+    let path = unique_socket_path();
+    let server = IpcServer::with_default_handshake(Arc::new(NoopEngine));
+    let bus = server.event_bus();
+    let listener = bind_at(&path).expect("bind control socket");
+    tokio::spawn(server.serve(listener));
+    (path, bus)
+}
+
+struct Client {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+impl Client {
+    async fn connect(path: &PathBuf) -> Self {
+        let stream = UnixStream::connect(path).await.expect("connect");
+        let (r, w) = stream.into_split();
+        Self {
+            reader: BufReader::new(r),
+            writer: w,
+        }
+    }
+
+    async fn send(&mut self, value: &Value) {
+        let mut line = serde_json::to_string(value).unwrap();
+        line.push('\n');
+        self.writer.write_all(line.as_bytes()).await.unwrap();
+        self.writer.flush().await.unwrap();
+    }
+
+    /// Send a raw (possibly malformed) line verbatim.
+    async fn send_raw(&mut self, raw: &str) {
+        self.writer.write_all(raw.as_bytes()).await.unwrap();
+        self.writer.write_all(b"\n").await.unwrap();
+        self.writer.flush().await.unwrap();
+    }
+
+    async fn recv(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        let n = timeout(Duration::from_secs(5), self.reader.read_line(&mut line))
+            .await
+            .expect("recv timed out")
+            .expect("read");
+        if n == 0 {
+            return None;
+        }
+        Some(serde_json::from_str(line.trim_end()).expect("parse response"))
+    }
+
+    async fn hello(&mut self) -> Value {
+        self.send(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "hello",
+            "params": { "protocol": "cerastream-ipc/1", "client": "itest/1" }
+        }))
+        .await;
+        self.recv().await.expect("hello response")
+    }
+
+    async fn subscribe(&mut self) -> Value {
+        self.send(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "subscribe-events", "params": {}
+        }))
+        .await;
+        self.recv().await.expect("subscribe response")
+    }
+}
+
+fn status_event(streaming: bool) -> Event {
+    Event::Status {
+        seq: 0,
+        state: if streaming {
+            StreamState::Streaming
+        } else {
+            StreamState::Idle
+        },
+        streaming,
+        active_input: None,
+    }
+}
+
+#[tokio::test]
+async fn two_subscribers_receive_identical_event_sequences() {
+    let (path, bus) = spawn_server();
+
+    let mut a = Client::connect(&path).await;
+    let mut b = Client::connect(&path).await;
+
+    assert_eq!(a.hello().await["result"]["protocol"], "cerastream-ipc/1");
+    assert_eq!(b.hello().await["result"]["protocol"], "cerastream-ipc/1");
+
+    // Reading the subscribe response is the sync point: the server has already
+    // registered the broadcast receiver by the time it replies.
+    assert_eq!(
+        a.subscribe().await["result"]["subscribed"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(
+        b.subscribe().await["result"]["subscribed"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+
+    bus.publish(status_event(true));
+    bus.publish(status_event(false));
+    bus.publish(status_event(true));
+
+    let mut a_seq = Vec::new();
+    let mut b_seq = Vec::new();
+    for _ in 0..3 {
+        let ea = a.recv().await.unwrap();
+        let eb = b.recv().await.unwrap();
+        assert_eq!(ea["method"], "event");
+        assert_eq!(eb["method"], "event");
+        a_seq.push(ea["params"]["seq"].as_u64().unwrap());
+        b_seq.push(eb["params"]["seq"].as_u64().unwrap());
+    }
+    assert_eq!(a_seq, vec![0, 1, 2]);
+    assert_eq!(a_seq, b_seq, "both subscribers observe the same seq stream");
+}
+
+#[tokio::test]
+async fn disconnecting_one_subscriber_does_not_stall_the_other() {
+    let (path, bus) = spawn_server();
+
+    let mut a = Client::connect(&path).await;
+    let mut b = Client::connect(&path).await;
+    a.hello().await;
+    b.hello().await;
+    a.subscribe().await;
+    b.subscribe().await;
+
+    bus.publish(status_event(true));
+    assert_eq!(a.recv().await.unwrap()["params"]["seq"], 0);
+    assert_eq!(b.recv().await.unwrap()["params"]["seq"], 0);
+
+    // Client A vanishes mid-subscription.
+    drop(a);
+
+    // B must keep flowing — and promptly (the timeout in recv() is the stall guard).
+    bus.publish(status_event(false));
+    bus.publish(status_event(true));
+    assert_eq!(b.recv().await.unwrap()["params"]["seq"], 1);
+    assert_eq!(b.recv().await.unwrap()["params"]["seq"], 2);
+}
+
+#[tokio::test]
+async fn malformed_line_yields_parse_error_and_connection_survives() {
+    let (path, _bus) = spawn_server();
+    let mut c = Client::connect(&path).await;
+    c.hello().await;
+
+    // A within-cap non-JSON line is recoverable.
+    c.send_raw("this is not json").await;
+    let err = c.recv().await.expect("parse error response");
+    assert!(err["id"].is_null(), "parse error carries a null id");
+    assert_eq!(err["error"]["code"], -32700);
+    assert_eq!(
+        err["error"]["data"]["code"],
+        "cerastream.protocol.parse_error"
+    );
+
+    // The SAME connection still serves the next valid request.
+    c.send(&json!({
+        "jsonrpc": "2.0", "id": 9, "method": "set-bitrate", "params": { "max_bitrate": 6000 }
+    }))
+    .await;
+    let ok = c.recv().await.unwrap();
+    assert_eq!(ok["id"], 9);
+    assert_eq!(ok["result"]["applied"]["max_bitrate"], 6000);
+}
+
+#[tokio::test]
+async fn pre_handshake_request_is_rejected_until_hello() {
+    let (path, _bus) = spawn_server();
+    let mut c = Client::connect(&path).await;
+
+    c.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "stop" }))
+        .await;
+    let err = c.recv().await.unwrap();
+    assert_eq!(err["error"]["code"], -32600);
+    assert_eq!(
+        err["error"]["data"]["code"],
+        "cerastream.protocol.handshake_required"
+    );
+
+    // After hello, the same connection accepts commands.
+    c.hello().await;
+    c.send(&json!({ "jsonrpc": "2.0", "id": 3, "method": "stop" }))
+        .await;
+    assert_eq!(c.recv().await.unwrap()["result"]["state"], "idle");
+}
+
+#[tokio::test]
+async fn oversized_line_closes_the_connection() {
+    let (path, _bus) = spawn_server();
+    let mut c = Client::connect(&path).await;
+    c.hello().await;
+
+    // One line larger than the 1 MiB cap with no newline → fatal framing error.
+    let huge = "x".repeat(cerastream_ipc::constants::MAX_LINE_BYTES + 10);
+    // The peer may close mid-write; tolerate a broken pipe.
+    let _ = c.writer.write_all(huge.as_bytes()).await;
+    let _ = c.writer.write_all(b"\n").await;
+    let _ = c.writer.flush().await;
+
+    // The server drops the connection: the read side reaches EOF.
+    assert!(c.recv().await.is_none(), "connection should be closed");
+}

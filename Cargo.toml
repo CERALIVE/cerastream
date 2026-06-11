@@ -14,7 +14,8 @@ members = [
 [workspace.package]
 version = "2026.6.0"
 edition = "2021"
-rust-version = "1.85"
+# 1.92 is the floor required by the latest stable gstreamer-rs (0.25).
+rust-version = "1.92"
 license = "LicenseRef-Proprietary"
 repository = "https://github.com/CERALIVE/cerastream"
 authors = ["CeraLive"]
@@ -32,3 +33,10 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
+
+# Preview leg: WS media server + JSON metadata wire (cerastream-core `preview` feature).
+serde_json = "1"
+base64 = "0.22"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio-tungstenite = "0.29"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

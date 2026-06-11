@@ -5,11 +5,10 @@ encodes it, and ships an MPEG-TS stream off the device over a bonded SRT path. I
 runs as a long-lived `systemd` service (`cerastream.service`) and is driven by
 CeraUI's backend over a structured JSON-RPC control plane.
 
-> **Status:** engine features landing wave-by-wave. The core graph builder, hal
-> platform profiles, bitrate balancers, and the **transport** layer
-> (`cerastream-transport`: `Transport` trait + libsrt FFI + reconnect, Task 24) are
-> implemented; `cerastream-ipc` and the `cerastream` bin wiring remain scaffold.
-> Architecture and the two load-bearing decisions are settled — see the docs below.
+> **Status:** scaffold (Wave 3, Task 16) with the graph builder, the bitrate
+> balancers, and the **control-IPC server** (`cerastream-ipc`, Task 22) implemented;
+> the remaining crates are empty-but-compiling. Architecture and the two load-bearing
+> decisions are already settled — see the docs below.
 
 ## Workspace
 
@@ -17,9 +16,9 @@ Six crates (the approved set — see [`docs/CRATES.md`](docs/CRATES.md)):
 
 | Crate | Kind | Responsibility |
 |-------|------|----------------|
-| `cerastream-core` | lib | Programmatic GStreamer graph + `fallbackswitch` input switcher + appsink callback |
-| `cerastream-hal` | lib | `match`-only encoder selection + `GstDeviceMonitor` discovery (no dynamic plugin loading) |
-| `cerastream-transport` | lib | `Transport` trait + libsrt FFI (`SrtTransport`), reconnect state machine, `Rtmp` stub, uninhabited `Rist` seam (ADR-0001) — see [`crates/cerastream-transport/README.md`](crates/cerastream-transport/README.md) |
+| `cerastream-core` | lib | Programmatic GStreamer graph + `fallbackswitch` input switcher + appsink callback + source builders & `GstDeviceMonitor` hotplug discovery |
+| `cerastream-hal` | lib | `match`-only encoder selection (no dynamic plugin loading) |
+| `cerastream-transport` | lib | `Transport` trait + libsrt FFI (ADR-0001) |
 | `cerastream-bitrate` | lib | 20 ms bitrate-control loop (adaptive / AIMD / fixed) |
 | `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON control plane + preview socket (ADR-0002) |
 | `cerastream` | bin | Entry point: wires the crates, runs `cerastream.service` |
@@ -49,6 +48,21 @@ CalVer (`YYYY.MINOR.PATCH`), mirroring the CeraUI Debian package convention
 workspace crates share one version in `[workspace.package]`; the npm bindings package
 tracks the IPC schema version separately (ADR-0002 §4).
 
+## Service & supervision
+
+cerastream runs as `cerastream.service`, a systemd `Type=notify` unit
+([`packaging/systemd/cerastream.service`](packaging/systemd/cerastream.service),
+`WatchdogSec=90`, `Restart=on-failure`). The `cerastream run` subcommand drives the
+supervised lifecycle (ADR-0005): it sends `READY=1` once the pipeline is PLAYING and
+the transport is connected, pets `WATCHDOG=1` on a fixed cadence **gated on frame
+liveness** (the zombie-encode detector in
+[`crates/cerastream-core/src/liveness.rs`](crates/cerastream-core/src/liveness.rs),
+ported from `ceracoder/src/gst/frame_liveness.c`), and sends `STOPPING=1` then exits 0
+on `SIGTERM`. When frame production stalls the ping is withheld, so systemd — the sole
+restart authority — kills and respawns the process. The supervision wiring lives in
+`crates/cerastream/src/{notify,watchdog,supervise}.rs`; the engine pipeline it
+supervises lands in later waves.
+
 ## License
 
 Proprietary — this is a **private** repository (`CERALIVE/cerastream`).
@@ -66,6 +80,19 @@ elements are reached by semantic [`Role`] through typed handles (encoder/overlay
 program-sink/delay), not the ceracoder magic element names. The builder covers every
 source the TS `PipelineBuilder` lists; audio codec support is recorded in
 [`docs/CRATES.md`](docs/CRATES.md) ("Audio codec support (v1)").
+
+## Sources & device discovery
+
+`cerastream-core::sources` pairs the ingest source builders with hotplug device
+discovery. `SourceSpec::build(InputKind)` produces a source leg — v4l2 HDMI/camlink/
+MJPEG, UVC-H.264, RTMP/SRT ingest, test pattern, or ALSA audio — in the same
+`graph::spec` types, spliceable into a `GraphSpec`. `DeviceRegistry`, driven by a
+`GstDeviceMonitor` (`set_show_all_devices(true)`, `Video/Source` + `Audio/Source`
+filters), normalizes each `GstDevice` to a typed `DiscoveredDevice` (id, kind, path,
+serial, probed caps, platform hints), de-duplicates by device path, debounces
+provider churn, and emits add/remove (and `SourceLost`) events through an
+`EventSink` the IPC layer drains. No auto-switching lives here (Task 25); selection
+is tracked only so a yanked active device raises `SourceLost`.
 
 ## Golden fixtures
 
@@ -95,3 +122,5 @@ part of graph identity (see `crates/cerastream-core/src/graph/signature.rs`).
 | [`docs/adr/schema.md`](docs/adr/schema.md) | v1 IPC message inventory (Zod-first) |
 | [`docs/boot-parity-gate.md`](docs/boot-parity-gate.md) | the cutover gate (`tests/boot-parity.sh`) |
 | [`docs/notes/cloud-obs-compat.md`](docs/notes/cloud-obs-compat.md) | cloud-OBS ingest compatibility review |
+| [`docs/notes/camlink.md`](docs/notes/camlink.md) | Cam Link 4K colorspace fix: in-graph YUY2 caps by USB id |
+| [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) | UVC/DJI H.264 source: consume `libuvch264src` as a dependency |

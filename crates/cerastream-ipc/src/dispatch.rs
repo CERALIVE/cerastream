@@ -1,0 +1,584 @@
+//! Request → engine dispatch (ADR-0002 §6, "Error Flow").
+//!
+//! This module is **dispatch only** — no business logic. It validates params
+//! against the typed schema, invokes the matching [`EngineControl`] method, and
+//! classifies the outcome. Subscriptions and the handshake are recognised here but
+//! their side effects (starting the event forwarder, marking the connection
+//! handshaked) are applied by the server, which owns connection state.
+
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::engine::EngineControl;
+use crate::error::{
+    EngineError, RpcErrorCode, HANDSHAKE_REQUIRED, INVALID_REQUEST_NUMERIC, METHOD_NOT_FOUND,
+    METHOD_NOT_FOUND_NUMERIC,
+};
+use crate::messages::{
+    EventTopic, HelloParams, HelloResult, ListDevicesParams, PreviewSessionParams,
+    ReloadConfigParams, SetBitrateParams, StartParams, StopParams, SubscribeEventsParams,
+    SwitchInputParams,
+};
+use crate::protocol::{ErrorResponse, RequestId};
+
+/// Static handshake reply values the server presents on `hello`.
+#[derive(Debug, Clone)]
+pub struct HandshakeConfig {
+    /// Protocol major this server speaks (e.g. `"cerastream-ipc/1"`).
+    pub protocol: String,
+    /// `@ceralive/cerastream` schema version.
+    pub schema_version: String,
+    /// cerastream engine CalVer build string.
+    pub engine_version: String,
+}
+
+impl Default for HandshakeConfig {
+    fn default() -> Self {
+        Self {
+            protocol: crate::constants::PROTOCOL_VERSION.to_owned(),
+            schema_version: crate::constants::SCHEMA_VERSION.to_owned(),
+            engine_version: crate::version().to_owned(),
+        }
+    }
+}
+
+/// A successful dispatch outcome. The server turns each into a wire reply and, for
+/// the two stateful variants, applies the connection-state side effect.
+#[derive(Debug)]
+pub enum Dispatch {
+    /// A plain success result to return to the client.
+    Reply(Value),
+    /// `hello` succeeded: reply with the result and mark the connection handshaked.
+    Handshake(Value),
+    /// `subscribe-events` succeeded: reply with the result and start forwarding the
+    /// given topics to this connection.
+    Subscribe {
+        result: Value,
+        topics: Vec<EventTopic>,
+    },
+}
+
+/// A dispatch failure, carrying everything needed to build the wire error response.
+#[derive(Debug)]
+pub enum DispatchError {
+    /// An application Tier-1 error (a member of the frozen `rpcErrorCodeSchema` enum).
+    Application { code: RpcErrorCode, message: String },
+    /// A reserved-range protocol error (handshake/method-not-found): NOT a member of
+    /// the frozen Tier-1 enum — a transport-tier diagnostic.
+    Protocol {
+        numeric: i32,
+        data_code: &'static str,
+        message: String,
+    },
+}
+
+impl DispatchError {
+    fn application(code: RpcErrorCode, message: impl Into<String>) -> Self {
+        Self::Application {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Build the wire error response for this failure under request `id`.
+    #[must_use]
+    pub fn into_response(self, id: Option<RequestId>) -> ErrorResponse {
+        match self {
+            Self::Application { code, message } => ErrorResponse::application(id, code, message),
+            Self::Protocol {
+                numeric,
+                data_code,
+                message,
+            } => ErrorResponse::protocol(id, numeric, data_code, message),
+        }
+    }
+}
+
+fn invalid_params(e: impl std::fmt::Display) -> DispatchError {
+    DispatchError::application(RpcErrorCode::ParamsInvalid, e.to_string())
+}
+
+fn required<T: DeserializeOwned>(params: Option<Value>) -> Result<T, DispatchError> {
+    let v = params.ok_or_else(|| invalid_params("missing required params"))?;
+    serde_json::from_value(v).map_err(invalid_params)
+}
+
+fn optional<T: DeserializeOwned>(params: Option<Value>) -> Result<Option<T>, DispatchError> {
+    match params {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v).map(Some).map_err(invalid_params),
+    }
+}
+
+fn optional_or_default<T: DeserializeOwned + Default>(
+    params: Option<Value>,
+) -> Result<T, DispatchError> {
+    Ok(optional(params)?.unwrap_or_default())
+}
+
+fn engine_fail(e: EngineError) -> DispatchError {
+    DispatchError::application(e.rpc_code(), e.to_string())
+}
+
+fn to_value<T: serde::Serialize>(v: T) -> Result<Value, DispatchError> {
+    serde_json::to_value(v)
+        .map_err(|e| DispatchError::application(RpcErrorCode::Internal, e.to_string()))
+}
+
+/// Dispatch one request method against the engine.
+///
+/// `handshaked` is the connection's current handshake state: before it is set,
+/// only `hello` is accepted; every other method is rejected with a
+/// handshake-required protocol error.
+pub async fn handle_method(
+    engine: &dyn EngineControl,
+    handshake: &HandshakeConfig,
+    handshaked: bool,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Dispatch, DispatchError> {
+    if method == "hello" {
+        return handle_hello(handshake, params);
+    }
+    if !handshaked {
+        return Err(DispatchError::Protocol {
+            numeric: INVALID_REQUEST_NUMERIC,
+            data_code: HANDSHAKE_REQUIRED,
+            message: "first call must be `hello`".to_owned(),
+        });
+    }
+
+    match method {
+        "start" => {
+            let p: StartParams = required(params)?;
+            engine
+                .start(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        "stop" => {
+            let p: Option<StopParams> = optional(params)?;
+            engine
+                .stop(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        "reload-config" => {
+            let p: ReloadConfigParams = optional_or_default(params)?;
+            engine
+                .reload_config(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        "set-bitrate" => {
+            let p: SetBitrateParams = required(params)?;
+            engine
+                .set_bitrate(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        "switch-input" => {
+            let p: SwitchInputParams = required(params)?;
+            engine
+                .switch_input(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        "list-devices" => {
+            let p: Option<ListDevicesParams> = optional(params)?;
+            engine
+                .list_devices(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        "subscribe-events" => handle_subscribe(params),
+        "preview-session" => {
+            let p: PreviewSessionParams = required(params)?;
+            engine
+                .preview_session(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        _ => Err(DispatchError::Protocol {
+            numeric: METHOD_NOT_FOUND_NUMERIC,
+            data_code: METHOD_NOT_FOUND,
+            message: format!("unknown method `{method}`"),
+        }),
+    }
+}
+
+fn handle_hello(
+    handshake: &HandshakeConfig,
+    params: Option<Value>,
+) -> Result<Dispatch, DispatchError> {
+    let p: HelloParams = required(params)?;
+    if p.protocol != handshake.protocol {
+        return Err(DispatchError::application(
+            RpcErrorCode::ProtocolUnsupportedVersion,
+            format!(
+                "unsupported protocol {:?}; this server speaks {:?}",
+                p.protocol, handshake.protocol
+            ),
+        ));
+    }
+    let result = HelloResult {
+        protocol: handshake.protocol.clone(),
+        schema_version: handshake.schema_version.clone(),
+        engine_version: handshake.engine_version.clone(),
+    };
+    Ok(Dispatch::Handshake(to_value(result)?))
+}
+
+fn handle_subscribe(params: Option<Value>) -> Result<Dispatch, DispatchError> {
+    let p: SubscribeEventsParams = optional_or_default(params)?;
+    let topics = p.topics.unwrap_or_else(|| EventTopic::ALL.to_vec());
+    let result = to_value(crate::messages::SubscribeEventsResult {
+        subscribed: topics.clone(),
+    })?;
+    Ok(Dispatch::Subscribe { result, topics })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::{
+        AppliedBitrate, BalancerAlgorithm, InputMode, ListDevicesResult, PreviewSessionResult,
+        PreviewTier, PreviewTransport, ReloadConfigResult, SetBitrateResult, StartResult,
+        StopResult, StreamState, SwitchInputResult,
+    };
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Inline mock engine: records calls and returns canned results, with a knob to
+    /// force the bitrate-out-of-range failure path.
+    #[derive(Default)]
+    struct MockEngine {
+        starts: AtomicU32,
+        stops: AtomicU32,
+        max_bitrate_ceiling: Option<u32>,
+    }
+
+    #[async_trait]
+    impl EngineControl for MockEngine {
+        async fn start(&self, _p: StartParams) -> Result<StartResult, EngineError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(StartResult {
+                session_id: "sess-1".into(),
+                state: StreamState::Starting,
+            })
+        }
+        async fn stop(&self, _p: Option<StopParams>) -> Result<StopResult, EngineError> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            Ok(StopResult {
+                state: StreamState::Idle,
+            })
+        }
+        async fn reload_config(
+            &self,
+            p: ReloadConfigParams,
+        ) -> Result<ReloadConfigResult, EngineError> {
+            Ok(ReloadConfigResult { applied: p })
+        }
+        async fn set_bitrate(&self, p: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
+            if let Some(ceiling) = self.max_bitrate_ceiling {
+                if p.max_bitrate > ceiling {
+                    return Err(EngineError::BitrateOutOfRange {
+                        min: 500,
+                        max: ceiling,
+                        got: p.max_bitrate,
+                    });
+                }
+            }
+            Ok(SetBitrateResult {
+                applied: AppliedBitrate {
+                    max_bitrate: p.max_bitrate,
+                },
+            })
+        }
+        async fn switch_input(
+            &self,
+            p: SwitchInputParams,
+        ) -> Result<SwitchInputResult, EngineError> {
+            if p.input_id == "ghost" {
+                return Err(EngineError::DeviceNotFound(p.input_id));
+            }
+            Ok(SwitchInputResult {
+                active_input: p.input_id,
+                mode: p.mode,
+            })
+        }
+        async fn list_devices(
+            &self,
+            _p: Option<ListDevicesParams>,
+        ) -> Result<ListDevicesResult, EngineError> {
+            Ok(ListDevicesResult { devices: vec![] })
+        }
+        async fn preview_session(
+            &self,
+            _p: PreviewSessionParams,
+        ) -> Result<PreviewSessionResult, EngineError> {
+            Ok(PreviewSessionResult {
+                session_id: "sess-1".into(),
+                tier: PreviewTier::Webcodecs,
+                transport: PreviewTransport::UdsBinary {
+                    socket: crate::constants::PREVIEW_SOCKET_PATH.into(),
+                },
+            })
+        }
+    }
+
+    fn cfg() -> HandshakeConfig {
+        HandshakeConfig::default()
+    }
+
+    #[tokio::test]
+    async fn hello_with_supported_protocol_handshakes() {
+        let eng = MockEngine::default();
+        let out = handle_method(
+            &eng,
+            &cfg(),
+            false,
+            "hello",
+            Some(json!({ "protocol": "cerastream-ipc/1", "client": "test/1" })),
+        )
+        .await
+        .unwrap();
+        match out {
+            Dispatch::Handshake(v) => {
+                assert_eq!(v["protocol"], "cerastream-ipc/1");
+                assert_eq!(v["schema_version"], crate::constants::SCHEMA_VERSION);
+            }
+            other => panic!("expected handshake, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_with_bad_protocol_is_unsupported_version() {
+        let eng = MockEngine::default();
+        let err = handle_method(
+            &eng,
+            &cfg(),
+            false,
+            "hello",
+            Some(json!({ "protocol": "cerastream-ipc/9", "client": "x" })),
+        )
+        .await
+        .unwrap_err();
+        match err {
+            DispatchError::Application { code, .. } => {
+                assert_eq!(code, RpcErrorCode::ProtocolUnsupportedVersion);
+            }
+            other => panic!("expected application error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_handshake_non_hello_is_rejected() {
+        let eng = MockEngine::default();
+        let err = handle_method(&eng, &cfg(), false, "stop", None)
+            .await
+            .unwrap_err();
+        match err {
+            DispatchError::Protocol {
+                numeric, data_code, ..
+            } => {
+                assert_eq!(numeric, INVALID_REQUEST_NUMERIC);
+                assert_eq!(data_code, HANDSHAKE_REQUIRED);
+            }
+            other => panic!("expected protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn start_then_stop_dispatch_to_engine() {
+        let eng = MockEngine::default();
+        let started = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "start",
+            Some(json!({
+                "pipeline": "h264_camlink_1080p",
+                "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+                "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 }
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(started, Dispatch::Reply(v) if v["state"] == "starting"));
+        assert_eq!(eng.starts.load(Ordering::SeqCst), 1);
+
+        let stopped = handle_method(&eng, &cfg(), true, "stop", None)
+            .await
+            .unwrap();
+        assert!(matches!(stopped, Dispatch::Reply(v) if v["state"] == "idle"));
+        assert_eq!(eng.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn set_bitrate_acks_and_clamps_via_engine() {
+        let eng = MockEngine {
+            max_bitrate_ceiling: Some(8000),
+            ..Default::default()
+        };
+        let ok = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "set-bitrate",
+            Some(json!({ "max_bitrate": 6000 })),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(ok, Dispatch::Reply(v) if v["applied"]["max_bitrate"] == 6000));
+
+        let err = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "set-bitrate",
+            Some(json!({ "max_bitrate": 99000 })),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DispatchError::Application {
+                code: RpcErrorCode::BitrateOutOfRange,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_params_are_rejected_before_engine() {
+        let eng = MockEngine::default();
+        // max_bitrate must be an int >= 1; a string fails schema deserialization.
+        let err = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "set-bitrate",
+            Some(json!({ "max_bitrate": "lots" })),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DispatchError::Application {
+                code: RpcErrorCode::ParamsInvalid,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn unknown_input_maps_to_device_not_found() {
+        let eng = MockEngine::default();
+        let err = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "switch-input",
+            Some(json!({ "input_id": "ghost" })),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DispatchError::Application {
+                code: RpcErrorCode::DeviceNotFound,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn unknown_method_is_method_not_found() {
+        let eng = MockEngine::default();
+        let err = handle_method(&eng, &cfg(), true, "teleport", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DispatchError::Protocol {
+                data_code: METHOD_NOT_FOUND,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn subscribe_defaults_to_all_topics() {
+        let eng = MockEngine::default();
+        let out = handle_method(&eng, &cfg(), true, "subscribe-events", None)
+            .await
+            .unwrap();
+        match out {
+            Dispatch::Subscribe { topics, result } => {
+                assert_eq!(topics, EventTopic::ALL.to_vec());
+                assert_eq!(result["subscribed"].as_array().unwrap().len(), 7);
+            }
+            other => panic!("expected subscribe, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribe_honors_explicit_topics() {
+        let eng = MockEngine::default();
+        let out = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "subscribe-events",
+            Some(json!({ "topics": ["status", "error"] })),
+        )
+        .await
+        .unwrap();
+        match out {
+            Dispatch::Subscribe { topics, .. } => {
+                assert_eq!(topics, vec![EventTopic::Status, EventTopic::Error]);
+            }
+            other => panic!("expected subscribe, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_config_round_trips_applied() {
+        let eng = MockEngine::default();
+        let out = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "reload-config",
+            Some(json!({ "bitrate": { "max_bitrate": 8000, "balancer": "aimd" } })),
+        )
+        .await
+        .unwrap();
+        match out {
+            Dispatch::Reply(v) => {
+                assert_eq!(v["applied"]["bitrate"]["max_bitrate"], 8000);
+                assert_eq!(v["applied"]["bitrate"]["balancer"], "aimd");
+            }
+            other => panic!("expected reply, got {other:?}"),
+        }
+        // sanity: balancer enum value parsed
+        let _ = BalancerAlgorithm::Aimd;
+        let _ = InputMode::Manual;
+    }
+}

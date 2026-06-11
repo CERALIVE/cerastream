@@ -11,13 +11,34 @@ authors.workspace = true
 [features]
 # Gated so the spec/signature/builder layer and the 126-fixture equivalence
 # corpus compile and run hermetically with no GStreamer present.
-default = ["gst"]
+default = ["gst", "preview"]
 gst = ["dep:gstreamer", "dep:gstreamer-app"]
+# On-demand H.264 preview leg: WS media server + JSON metadata + audio levels
+# (Task 27, ADR-0002). The gst preview leg additionally requires `gst`.
+preview = [
+    "dep:serde_json",
+    "dep:base64",
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+    "dep:futures-util",
+]
 
 [dependencies]
 serde.workspace = true
 toml.workspace = true
 thiserror.workspace = true
-# 0.24 (not 0.25) keeps the workspace rust-version 1.85; runs forward against 1.28.
-gstreamer = { version = "0.24", optional = true }
-gstreamer-app = { version = "0.24", optional = true }
+# Latest gstreamer-rs (0.25), GStreamer 1.28. DeviceMonitor source discovery uses the
+# core `gstreamer` crate — no extra crate needed (supersedes the prior 0.24 MSRV pin).
+gstreamer = { version = "0.25", optional = true }
+gstreamer-app = { version = "0.25", optional = true }
+serde_json = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+serde_json = { workspace = true }
