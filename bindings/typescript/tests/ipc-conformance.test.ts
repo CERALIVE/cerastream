@@ -104,8 +104,6 @@ describe("Rust IPC fixtures conform to the TS Zod contract", () => {
 
 			verified.push(entry.name);
 		}
-		console.log(`[ipc-conformance] ${verified.length} Rust fixtures parsed`);
-		for (const name of verified) console.log(`[ipc-conformance] ok  ${name}`);
 		expect(verified.length).toBe(manifest.fixtures.length);
 	});
 

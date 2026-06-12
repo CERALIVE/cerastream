@@ -43,11 +43,7 @@ async function waitForSocket(path: string, timeoutMs: number): Promise<void> {
 const engine = resolveEngine();
 const run = engine ? describe : describe.skip;
 
-if (!engine) {
-	console.log(
-		"[client-live] no engine binary found — skipping (build with: cargo build -p cerastream-ipc --example ipc-echo-server)",
-	);
-}
+// Engine binary resolution: if not found, the suite self-skips via describe.skip
 
 run("client drives the live engine", () => {
 	let ipcDir: string;
@@ -81,9 +77,6 @@ run("client drives the live engine", () => {
 		expect(client.hello.protocol).toBe("cerastream-ipc/1");
 		expect(typeof client.hello.engine_version).toBe("string");
 		expect(typeof client.hello.schema_version).toBe("string");
-		console.log(
-			`[client-live] hello ok: protocol=${client.hello.protocol} engine=${client.hello.engine_version} schema=${client.hello.schema_version}`,
-		);
 	});
 
 	test("subscribe + start → bitrate → switch → stop round-trips", async () => {
@@ -103,34 +96,23 @@ run("client drives the live engine", () => {
 		});
 		expect(["starting", "streaming"]).toContain(started.state);
 		expect(typeof started.session_id).toBe("string");
-		console.log(
-			`[client-live] start ok: session=${started.session_id} state=${started.state}`,
-		);
 
 		const bitrate = await client.setBitrate({ max_bitrate: 4500 });
 		expect(bitrate.applied.max_bitrate).toBe(4500);
-		console.log(
-			`[client-live] set-bitrate ok: applied=${bitrate.applied.max_bitrate}`,
-		);
 
 		const switched = await client.switchInput({ input_id: "video0" });
 		expect(switched.active_input).toBe("video0");
-		console.log(
-			`[client-live] switch-input ok: active=${switched.active_input} mode=${switched.mode}`,
-		);
 
 		const devices = await client.listDevices({ media_class: "video" });
 		expect(Array.isArray(devices.devices)).toBe(true);
 
 		const stopped = await client.stop({ reason: "test-complete" });
 		expect(stopped.state).toBe("idle");
-		console.log(`[client-live] stop ok: state=${stopped.state}`);
 
 		// The engine heartbeats `status` every 500 ms — prove the event path flows.
 		await new Promise((r) => setTimeout(r, 700));
 		sub.close();
 		expect(statuses.length).toBeGreaterThan(0);
-		console.log(`[client-live] received ${statuses.length} status event(s)`);
 	}, 20_000);
 
 	test("rpc errors surface as CerastreamRpcError", async () => {
