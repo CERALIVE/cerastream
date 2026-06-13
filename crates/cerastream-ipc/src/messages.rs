@@ -338,6 +338,65 @@ pub struct PreviewSessionResult {
     pub transport: PreviewTransport,
 }
 
+// ---- 8. get-capabilities ----
+
+/// Tier-1 platform capability flags (`platformCapsSchema`). Mirrors HAL's
+/// `cerastream-hal::Capabilities` as plain wire data; `max_resolution` is the
+/// `"<width>x<height>"` label (e.g. `"1920x1080"`), never a structured pair.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlatformCaps {
+    pub supports_h265: bool,
+    pub hardware_accelerated: bool,
+    /// e.g. `"1920x1080"`.
+    pub max_resolution: String,
+}
+
+/// Tier-3 bitrate range (`bitrateRangeCapsSchema`). `unit` is the wire string
+/// for HAL's `BitrateUnit` — `"bps"` (BitsPerSecond) or `"kbps"`
+/// (KilobitsPerSecond).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BitrateRangeCaps {
+    pub min: u32,
+    pub max: u32,
+    /// e.g. `"kbps"` or `"bps"`.
+    pub unit: String,
+}
+
+/// Tier-3 encoder capabilities (`encoderCapsSchema`). `codecs` carries the codec
+/// id strings (e.g. `"h264"`, `"h265"`) the platform can encode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EncoderCaps {
+    pub codecs: Vec<String>,
+    pub bitrate_range: BitrateRangeCaps,
+}
+
+/// One supported video source in VideoSource-id string space
+/// (`videoSourceCapSchema`). Mirrors HAL's `VideoSourceDescriptor` — `id` is the
+/// persisted CeraUI pipeline id (e.g. `usb_mjpeg`, `hdmi`, `libuvch264`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoSourceCap {
+    pub id: String,
+    pub supports_audio: bool,
+    pub supports_resolution_override: bool,
+    pub supports_framerate_override: bool,
+    /// Default capture resolution label (e.g. `"1080p"`).
+    pub default_resolution: String,
+    /// Default capture framerate in whole fps (e.g. `30`).
+    pub default_framerate: u32,
+}
+
+/// `get-capabilities` result (`getCapabilitiesResultSchema`) — the single source
+/// of truth for the capability contract. Three tiers only: Tier-1 `platform`,
+/// Tier-3 `encoder`, and the supported `sources`. Tier-2 per-device caps stay in
+/// `list-devices`; Tier-4 add-on compatibility stays CeraUI-internal. Neither is
+/// ever embedded here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetCapabilitiesResult {
+    pub platform: PlatformCaps,
+    pub encoder: EncoderCaps,
+    pub sources: Vec<VideoSourceCap>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +495,110 @@ mod tests {
             p2.topics.unwrap(),
             vec![EventTopic::Status, EventTopic::Error]
         );
+    }
+
+    #[test]
+    fn get_capabilities_result_serializes_tiers() {
+        let r = GetCapabilitiesResult {
+            platform: PlatformCaps {
+                supports_h265: true,
+                hardware_accelerated: true,
+                max_resolution: "3840x2160".into(),
+            },
+            encoder: EncoderCaps {
+                codecs: vec!["h265".into(), "h264".into()],
+                bitrate_range: BitrateRangeCaps {
+                    min: 500_000,
+                    max: 20_000_000,
+                    unit: "bps".into(),
+                },
+            },
+            sources: vec![
+                VideoSourceCap {
+                    id: "hdmi".into(),
+                    supports_audio: true,
+                    supports_resolution_override: true,
+                    supports_framerate_override: true,
+                    default_resolution: "1080p".into(),
+                    default_framerate: 30,
+                },
+                VideoSourceCap {
+                    id: "usb_mjpeg".into(),
+                    supports_audio: false,
+                    supports_resolution_override: true,
+                    supports_framerate_override: false,
+                    default_resolution: "720p".into(),
+                    default_framerate: 30,
+                },
+            ],
+        };
+
+        let v = serde_json::to_value(&r).unwrap();
+
+        assert!(v["platform"].is_object());
+        assert!(v["encoder"].is_object());
+        assert!(v["sources"].is_array());
+
+        assert_eq!(v["platform"]["supports_h265"], true);
+        assert_eq!(v["platform"]["hardware_accelerated"], true);
+        assert_eq!(v["platform"]["max_resolution"], "3840x2160");
+
+        assert_eq!(v["encoder"]["codecs"], json!(["h265", "h264"]));
+        assert_eq!(v["encoder"]["bitrate_range"]["min"], 500_000);
+        assert_eq!(v["encoder"]["bitrate_range"]["max"], 20_000_000);
+        assert_eq!(v["encoder"]["bitrate_range"]["unit"], "bps");
+
+        assert_eq!(v["sources"][0]["id"], "hdmi");
+        assert_eq!(v["sources"][0]["supports_audio"], true);
+        assert_eq!(v["sources"][0]["default_framerate"], 30);
+        assert_eq!(v["sources"][1]["id"], "usb_mjpeg");
+        assert_eq!(v["sources"][1]["supports_audio"], false);
+        assert_eq!(v["sources"][1]["supports_framerate_override"], false);
+
+        let back: GetCapabilitiesResult = serde_json::from_value(v).unwrap();
+        assert_eq!(back, r);
+    }
+
+    #[test]
+    fn get_capabilities_result_has_no_tier2_or_tier4() {
+        let r = GetCapabilitiesResult {
+            platform: PlatformCaps {
+                supports_h265: false,
+                hardware_accelerated: false,
+                max_resolution: "1920x1080".into(),
+            },
+            encoder: EncoderCaps {
+                codecs: vec!["h264".into()],
+                bitrate_range: BitrateRangeCaps {
+                    min: 500,
+                    max: 6000,
+                    unit: "kbps".into(),
+                },
+            },
+            sources: vec![VideoSourceCap {
+                id: "test".into(),
+                supports_audio: false,
+                supports_resolution_override: false,
+                supports_framerate_override: false,
+                default_resolution: "1080p".into(),
+                default_framerate: 30,
+            }],
+        };
+
+        let v = serde_json::to_value(&r).unwrap();
+        let top = v.as_object().unwrap();
+
+        let mut keys: Vec<&str> = top.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["encoder", "platform", "sources"]);
+
+        assert!(top.get("devices").is_none());
+        assert!(v["platform"].get("caps").is_none());
+        assert!(v["sources"][0].get("caps").is_none());
+
+        assert!(top.get("deps").is_none());
+        assert!(top.get("conflicts").is_none());
+        assert!(top.get("compatible_hardware").is_none());
+        assert!(v["encoder"].get("compatible_hardware").is_none());
     }
 }
