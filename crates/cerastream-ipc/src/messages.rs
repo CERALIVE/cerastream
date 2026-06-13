@@ -220,6 +220,10 @@ pub struct CaptureCap {
     /// e.g. `"30/1"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framerate: Option<String>,
+    /// GStreamer media type the format carries, e.g. `"video/x-h265"`.
+    /// Additive (v1); absent on legacy producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
 }
 
 /// A capture device (`captureDeviceSchema`) — used by `list-devices` + `device` events.

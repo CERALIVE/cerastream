@@ -169,6 +169,7 @@ fn sample_device() -> CaptureDevice {
             width: Some(1920),
             height: Some(1080),
             framerate: Some("30/1".into()),
+            media_type: Some("video/x-h265".into()),
         }]),
     }
 }
@@ -401,4 +402,29 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
 
     // 2 hello + 16 method (8×2) + 7 events + 3 envelopes = 28.
     assert_eq!(count, 28, "fixture corpus count drifted");
+}
+
+#[test]
+fn capture_cap_media_type_is_additive() {
+    let cap = CaptureCap {
+        width: Some(1920),
+        height: Some(1080),
+        framerate: Some("30/1".into()),
+        media_type: Some("video/x-h265".into()),
+    };
+    let wire = serde_json::to_string(&cap).unwrap();
+    let back: CaptureCap = serde_json::from_str(&wire).unwrap();
+    assert_eq!(cap, back, "media_type cap round-trip");
+
+    // Legacy producers omit media_type entirely; it must still deserialize.
+    let legacy = r#"{"width":1920,"height":1080,"framerate":"30/1"}"#;
+    let decoded: CaptureCap = serde_json::from_str(legacy).unwrap();
+    assert_eq!(decoded.media_type, None, "legacy cap has no media_type");
+
+    // None must not emit the key (skip_serializing_if), preserving legacy bytes.
+    let reencoded = serde_json::to_string(&decoded).unwrap();
+    assert!(
+        !reencoded.contains("media_type"),
+        "absent media_type must not serialize"
+    );
 }

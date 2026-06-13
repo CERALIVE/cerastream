@@ -85,6 +85,7 @@ impl EngineControl for DemoEngine {
                     width: Some(1920),
                     height: Some(1080),
                     framerate: Some("30/1".into()),
+                    media_type: Some("video/x-h265".into()),
                 }]),
             }],
         })

@@ -706,6 +706,7 @@ impl EngineControl for Engine {
                 width: Some(640),
                 height: Some(480),
                 framerate: Some("30/1".to_string()),
+                media_type: None,
             }])
         };
         Ok(ListDevicesResult {

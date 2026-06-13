@@ -80,6 +80,7 @@ export const captureCapSchema = z.object({
 	width: z.number().int().optional(),
 	height: z.number().int().optional(),
 	framerate: z.string().optional(), // e.g. "30/1"
+	media_type: z.string().optional(), // e.g. "video/x-h265"; additive, absent on legacy producers
 });
 export type CaptureCap = z.infer<typeof captureCapSchema>;
 
