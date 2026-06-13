@@ -39,16 +39,16 @@ use cerastream_core::preview::{
     StunConfig,
 };
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy, DEFAULT_FAILOVER_TIMEOUT_MS};
-use cerastream_hal::{BitrateUnit, EncoderSpec, HardwareKind};
+use cerastream_hal::{BitrateUnit, Codec, EncoderSpec, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
-    AppliedBitrate, BalancerAlgorithm, CaptureCap, CaptureDevice, ListDevicesParams,
-    ListDevicesResult, MediaClass, PreviewSessionParams, PreviewSessionResult, PreviewTier,
-    PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
-    StartParams, StartResult, StopParams, StopResult, StreamState, SwitchInputParams,
-    SwitchInputResult,
+    AppliedBitrate, BalancerAlgorithm, BitrateRangeCaps, CaptureCap, CaptureDevice, EncoderCaps,
+    GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
+    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams,
+    ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
+    StopResult, StreamState, SwitchInputParams, SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::{SrtTransport, Transport, TransportConfig, PAYLOAD_FULL};
@@ -89,6 +89,20 @@ fn set_encoder_bitrate(encoder: &gst::Element, unit: BitrateUnit, target_kbps: u
         BitrateUnit::BitsPerSecond => target_kbps.saturating_mul(1000),
     };
     encoder.set_property("bitrate", value);
+}
+
+fn codec_str(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H265 => "h265",
+        Codec::H264 => "h264",
+    }
+}
+
+fn bitrate_unit_str(unit: BitrateUnit) -> &'static str {
+    match unit {
+        BitrateUnit::BitsPerSecond => "bps",
+        BitrateUnit::KilobitsPerSecond => "kbps",
+    }
 }
 
 fn map_device(device: &DiscoveredDevice) -> CaptureDevice {
@@ -774,6 +788,44 @@ impl EngineControl for Engine {
             } => self.preview_signal(session_id, sdp, ice),
             PreviewSessionParams::Stop { session_id } => self.preview_stop(session_id),
         }
+    }
+
+    async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError> {
+        let profile = cerastream_hal::profile(self.platform);
+        let caps = profile.capabilities();
+        Ok(GetCapabilitiesResult {
+            platform: PlatformCaps {
+                supports_h265: caps.supports_h265,
+                hardware_accelerated: caps.hardware_accelerated,
+                max_resolution: format!(
+                    "{}x{}",
+                    caps.max_resolution.width, caps.max_resolution.height
+                ),
+            },
+            encoder: EncoderCaps {
+                codecs: vec![
+                    codec_str(profile.h265_encoder().codec).to_owned(),
+                    codec_str(profile.h264_encoder().codec).to_owned(),
+                ],
+                bitrate_range: BitrateRangeCaps {
+                    min: caps.bitrate_range.min,
+                    max: caps.bitrate_range.max,
+                    unit: bitrate_unit_str(caps.bitrate_range.unit).to_owned(),
+                },
+            },
+            sources: profile
+                .supported_source_kinds()
+                .iter()
+                .map(|d| VideoSourceCap {
+                    id: d.id.to_owned(),
+                    supports_audio: d.supports_audio,
+                    supports_resolution_override: d.supports_resolution_override,
+                    supports_framerate_override: d.supports_framerate_override,
+                    default_resolution: d.default_resolution.to_owned(),
+                    default_framerate: d.default_framerate,
+                })
+                .collect(),
+        })
     }
 }
 

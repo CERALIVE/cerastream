@@ -19,10 +19,11 @@ use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
-    AppliedBitrate, CaptureCap, CaptureDevice, ListDevicesParams, ListDevicesResult, MediaClass,
+    AppliedBitrate, BitrateRangeCaps, CaptureCap, CaptureDevice, EncoderCaps,
+    GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
     PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams,
     ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
-    StopResult, StreamState, SwitchInputParams, SwitchInputResult,
+    StopResult, StreamState, SwitchInputParams, SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
 
@@ -101,6 +102,32 @@ impl EngineControl for DemoEngine {
             transport: PreviewTransport::UdsBinary {
                 socket: PREVIEW_SOCKET_PATH.into(),
             },
+        })
+    }
+
+    async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError> {
+        Ok(GetCapabilitiesResult {
+            platform: PlatformCaps {
+                supports_h265: true,
+                hardware_accelerated: false,
+                max_resolution: "1920x1080".into(),
+            },
+            encoder: EncoderCaps {
+                codecs: vec!["h265".into(), "h264".into()],
+                bitrate_range: BitrateRangeCaps {
+                    min: 500,
+                    max: 15_000,
+                    unit: "kbps".into(),
+                },
+            },
+            sources: vec![VideoSourceCap {
+                id: "test".into(),
+                supports_audio: true,
+                supports_resolution_override: true,
+                supports_framerate_override: true,
+                default_resolution: "1080p".into(),
+                default_framerate: 30,
+            }],
         })
     }
 }

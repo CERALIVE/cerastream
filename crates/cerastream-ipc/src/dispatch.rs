@@ -213,6 +213,14 @@ pub async fn handle_method(
                 .and_then(to_value)
                 .map(Dispatch::Reply)
         }
+        "get-capabilities" => {
+            engine
+                .get_capabilities()
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
         _ => Err(DispatchError::Protocol {
             numeric: METHOD_NOT_FOUND_NUMERIC,
             data_code: METHOD_NOT_FOUND,
@@ -256,9 +264,10 @@ fn handle_subscribe(params: Option<Value>) -> Result<Dispatch, DispatchError> {
 mod tests {
     use super::*;
     use crate::messages::{
-        AppliedBitrate, BalancerAlgorithm, InputMode, ListDevicesResult, PreviewSessionResult,
-        PreviewTier, PreviewTransport, ReloadConfigResult, SetBitrateResult, StartResult,
-        StopResult, StreamState, SwitchInputResult,
+        AppliedBitrate, BalancerAlgorithm, BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult,
+        InputMode, ListDevicesResult, PlatformCaps, PreviewSessionResult, PreviewTier,
+        PreviewTransport, ReloadConfigResult, SetBitrateResult, StartResult, StopResult,
+        StreamState, SwitchInputResult, VideoSourceCap,
     };
     use async_trait::async_trait;
     use serde_json::json;
@@ -338,6 +347,31 @@ mod tests {
                 transport: PreviewTransport::UdsBinary {
                     socket: crate::constants::PREVIEW_SOCKET_PATH.into(),
                 },
+            })
+        }
+        async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError> {
+            Ok(GetCapabilitiesResult {
+                platform: PlatformCaps {
+                    supports_h265: true,
+                    hardware_accelerated: false,
+                    max_resolution: "1920x1080".into(),
+                },
+                encoder: EncoderCaps {
+                    codecs: vec!["h265".into(), "h264".into()],
+                    bitrate_range: BitrateRangeCaps {
+                        min: 500,
+                        max: 15_000,
+                        unit: "kbps".into(),
+                    },
+                },
+                sources: vec![VideoSourceCap {
+                    id: "test".into(),
+                    supports_audio: true,
+                    supports_resolution_override: true,
+                    supports_framerate_override: true,
+                    default_resolution: "1080p".into(),
+                    default_framerate: 30,
+                }],
             })
         }
     }
@@ -521,6 +555,25 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn get_capabilities_replies_with_platform_encoder_sources() {
+        let eng = MockEngine::default();
+        let out = handle_method(&eng, &cfg(), true, "get-capabilities", None)
+            .await
+            .unwrap();
+        match out {
+            Dispatch::Reply(v) => {
+                assert!(v["platform"].is_object());
+                assert!(v["encoder"].is_object());
+                assert!(v["sources"].is_array());
+                assert_eq!(v["platform"]["max_resolution"], "1920x1080");
+                assert_eq!(v["encoder"]["bitrate_range"]["unit"], "kbps");
+                assert_eq!(v["sources"][0]["id"], "test");
+            }
+            other => panic!("expected reply, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -14,9 +14,10 @@ use async_trait::async_trait;
 
 use crate::error::EngineError;
 use crate::messages::{
-    ListDevicesParams, ListDevicesResult, PreviewSessionParams, PreviewSessionResult,
-    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams,
-    StartResult, StopParams, StopResult, SwitchInputParams, SwitchInputResult,
+    GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, PreviewSessionParams,
+    PreviewSessionResult, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
+    SetBitrateResult, StartParams, StartResult, StopParams, StopResult, SwitchInputParams,
+    SwitchInputResult,
 };
 
 /// The control surface the IPC server drives. Implementations carry the real
@@ -58,4 +59,7 @@ pub trait EngineControl: Send + Sync + 'static {
         &self,
         params: PreviewSessionParams,
     ) -> Result<PreviewSessionResult, EngineError>;
+
+    /// Report the static capability contract (Tier-1 platform, Tier-3 encoder, supported sources).
+    async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError>;
 }

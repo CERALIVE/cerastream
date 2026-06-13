@@ -22,10 +22,11 @@ use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
-    AppliedBitrate, ListDevicesParams, ListDevicesResult, PreviewSessionParams,
-    PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams, ReloadConfigResult,
-    SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams, StopResult,
-    StreamState, SwitchInputParams, SwitchInputResult,
+    AppliedBitrate, BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult, ListDevicesParams,
+    ListDevicesResult, PlatformCaps, PreviewSessionParams, PreviewSessionResult, PreviewTier,
+    PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
+    StartParams, StartResult, StopParams, StopResult, StreamState, SwitchInputParams,
+    SwitchInputResult,
 };
 use cerastream_ipc::server::{bind_at, IpcServer};
 
@@ -80,6 +81,24 @@ impl EngineControl for NoopEngine {
             transport: PreviewTransport::UdsBinary {
                 socket: PREVIEW_SOCKET_PATH.into(),
             },
+        })
+    }
+    async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError> {
+        Ok(GetCapabilitiesResult {
+            platform: PlatformCaps {
+                supports_h265: false,
+                hardware_accelerated: false,
+                max_resolution: "1920x1080".into(),
+            },
+            encoder: EncoderCaps {
+                codecs: vec!["h264".into()],
+                bitrate_range: BitrateRangeCaps {
+                    min: 500,
+                    max: 6000,
+                    unit: "kbps".into(),
+                },
+            },
+            sources: vec![],
         })
     }
 }
