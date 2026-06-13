@@ -41,6 +41,8 @@ pub enum SourceKind {
     UsbMjpeg,
     /// UVC H.264 hardware-compressed camera (`libuvch264src`).
     LibuvcH264,
+    /// UVC H.265 hardware-compressed camera (same dual-codec `libuvch264src`).
+    UvcH265,
     /// RTMP ingest from a localhost publisher (`rtmpsrc ! flvdemux`).
     RtmpLocalhost,
     /// SRT-on-loopback re-ingest the cloud edge feeds back (`udpsrc ! decodebin`).
@@ -62,6 +64,7 @@ impl SourceKind {
             SourceKind::V4lMjpeg => "v4l_mjpeg",
             SourceKind::UsbMjpeg => "usb_mjpeg",
             SourceKind::LibuvcH264 => "libuvc_h264",
+            SourceKind::UvcH265 => "libuvc_h265",
             SourceKind::RtmpLocalhost => "rtmp_localhost",
             SourceKind::SrtPort4000 => "srt_port_4000",
             SourceKind::TestPattern => "test_pattern",

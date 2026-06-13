@@ -160,6 +160,33 @@ low-latency}; convert `videoconvert`; caps `video/x-raw,format=NV12`; bitrate
       ```
 - [ ] **H.264 path:** `tests/hw-smoke.sh n100 --codec h264`.
 
+### 3.4 UVC H.265 capture path (Jetson · N100 · RK3588) — REQUIRED
+
+The `UvcH265` source (`InputKind::UvcH265` / `SourceKind::UvcH265`) reuses the
+dual-codec `libuvch264src` element negotiated to `video/x-h265`, parses the
+camera's elementary stream with `h265parse`, decodes it, and re-encodes with the
+platform's existing H.265 encoder (§3.1–§3.3). It is a source variant, not a new
+encoder, so it shares each board's encoder validation above and adds an input
+decode step:
+
+| Board | input decode | re-encode |
+|-------|--------------|-----------|
+| Jetson | `nvv4l2decoder` (codec from caps) | `nvv4l2h265enc` (§3.1) |
+| N100 | `qsvh265dec` | `qsvh265enc` (§3.3) |
+| RK3588 | `mppvideodec` (codec from caps) | `mpph265enc` (§3.2) |
+
+- [ ] **Camera exposes an H.265 pad:** the UVC device advertises a `video/x-h265`
+      format (`libuvch264src`'s dual H.264/H.265 pad template).
+- [ ] **Input decode:** the per-board decoder ingests the camera's H.265 —
+      `qsvh265dec` must be installed on N100; the Jetson/RK decoders detect the
+      codec from caps.
+- [ ] **Real encode:** with a UVC H.265 camera attached, run the board's
+      `uvc_h265` graph end-to-end and confirm an `hevc`, non-empty MPEG-TS.
+- [ ] **Gating:** `uvc_h265_realizes_on_hardware`
+      (`crates/cerastream-core/src/graph/builder.rs`) is `#[ignore]`d — CI never
+      runs it (no UVC H.265 camera / platform encoder present). Un-ignore it only
+      on a board with the camera attached; no QEMU pass counts (honesty rule).
+
 ---
 
 ## 4. Sign-off

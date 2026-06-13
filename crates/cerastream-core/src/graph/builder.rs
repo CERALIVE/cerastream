@@ -265,6 +265,23 @@ fn h264_caps(
     Some(caps)
 }
 
+/// `video/x-h265[,width=…,height=…][,framerate=…]`. HEVC has no `profile=high`
+/// analogue in the corpus caps form.
+fn h265_caps(res: Option<Resolution>, fps: Option<Framerate>) -> Option<String> {
+    if res.is_none() && fps.is_none() {
+        return None;
+    }
+    let mut caps = String::from("video/x-h265");
+    if let Some(res) = res {
+        let (w, h) = res.dims();
+        caps.push_str(&format!(",width={w},height={h}"));
+    }
+    if let Some(fps) = fps {
+        caps.push_str(&format!(",framerate={}", fps.fraction()));
+    }
+    Some(caps)
+}
+
 // --- audio chains ----------------------------------------------------------
 
 fn audio_encoder(ctx: &Ctx, generic_aac: bool) -> ElementSpec {
@@ -368,12 +385,14 @@ pub fn build(
 
         (PlatformProfile::Jetson, SourceKind::Camlink) => jetson_camlink(&ctx, &mut g, mux),
         (PlatformProfile::Jetson, SourceKind::LibuvcH264) => jetson_libuvc(&ctx, &mut g, mux),
+        (PlatformProfile::Jetson, SourceKind::UvcH265) => jetson_libuvc_h265(&ctx, &mut g, mux),
         (PlatformProfile::Jetson, SourceKind::V4lMjpeg) => jetson_v4l_mjpeg(&ctx, &mut g, mux),
         (PlatformProfile::Jetson, SourceKind::RtmpLocalhost) => jetson_rtmp(&ctx, &mut g, mux),
         (PlatformProfile::Jetson, SourceKind::SrtPort4000) => jetson_srt(&ctx, &mut g, mux),
         (PlatformProfile::Jetson, SourceKind::TestPattern) => jetson_test(&ctx, &mut g, mux),
 
         (PlatformProfile::N100, SourceKind::LibuvcH264) => n100_libuvc(&ctx, &mut g, mux),
+        (PlatformProfile::N100, SourceKind::UvcH265) => n100_libuvc_h265(&ctx, &mut g, mux),
         (PlatformProfile::N100, SourceKind::V4lMjpeg) => n100_v4l_mjpeg(&ctx, &mut g, mux),
         (PlatformProfile::N100, SourceKind::Decklink) => n100_decklink(&ctx, &mut g, mux),
         (PlatformProfile::N100, SourceKind::RtmpLocalhost) => n100_rtmp(&ctx, &mut g, mux),
@@ -381,6 +400,7 @@ pub fn build(
 
         (PlatformProfile::Rk3588, SourceKind::Hdmi) => rk_hdmi(&ctx, &mut g, mux),
         (PlatformProfile::Rk3588, SourceKind::LibuvcH264) => rk_libuvc(&ctx, &mut g, mux),
+        (PlatformProfile::Rk3588, SourceKind::UvcH265) => rk_libuvc_h265(&ctx, &mut g, mux),
         (PlatformProfile::Rk3588, SourceKind::UsbMjpeg) => rk_usb_mjpeg(&ctx, &mut g, mux),
         (PlatformProfile::Rk3588, SourceKind::RtmpLocalhost) => rk_rtmp(&ctx, &mut g, mux),
         (PlatformProfile::Rk3588, SourceKind::SrtPort4000) => rk_srt(&ctx, &mut g, mux),
@@ -582,6 +602,39 @@ fn jetson_libuvc(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
     jetson_audio(ctx, g, mux);
 }
 
+fn jetson_libuvc_h265(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("libuvch264src").with_role(Role::VideoSource));
+        let split = ctx.fps.is_some_and(|f| f.fps_int() >= 50);
+        let caps = if split {
+            h265_caps(None, ctx.fps)
+        } else {
+            h265_caps(ctx.res, ctx.fps)
+        };
+        if let Some(caps) = caps {
+            s.caps(&caps);
+            s.push(vqueue());
+        }
+        s.push(ElementSpec::new("h265parse"));
+        s.push(ElementSpec::new("nvv4l2decoder"));
+        s.push(nvvidconv_im());
+        if split {
+            if let Some(res) = ctx.res {
+                s.caps(&raw_dims_caps(res, false));
+            }
+        }
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        push_overlay(ctx, &mut s);
+        s.push(nvvidconv_im());
+        s.push(nvenc_h265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    jetson_audio(ctx, g, mux);
+}
+
 fn jetson_v4l_mjpeg(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
     {
         let mut s = Seq::new(g);
@@ -732,6 +785,29 @@ fn n100_libuvc(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(vqueue());
         s.push(ElementSpec::new("h264parse"));
         s.push(ElementSpec::new("qsvh264dec"));
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        s.caps("video/x-raw,format=NV12");
+        s.push(ElementSpec::new("videoconvert"));
+        push_overlay(ctx, &mut s);
+        s.push(qsvh265(ctx));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    n100_audio(ctx, g, mux);
+}
+
+fn n100_libuvc_h265(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    {
+        let mut s = Seq::new(g);
+        s.push(ElementSpec::new("libuvch264src").with_role(Role::VideoSource));
+        if let Some(caps) = h265_caps(ctx.res, ctx.fps) {
+            s.caps(&caps);
+        }
+        s.push(identity_named("ptsfixup", Role::PtsFixup));
+        s.push(vqueue());
+        s.push(ElementSpec::new("h265parse"));
+        s.push(ElementSpec::new("qsvh265dec"));
         s.push(identity_named("v_delay", Role::VideoDelay));
         s.caps("video/x-raw,format=NV12");
         s.push(ElementSpec::new("videoconvert"));
@@ -925,6 +1001,45 @@ fn rk_libuvc(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
     rk_audio(ctx, g, mux, "hw:5");
 }
 
+fn rk_libuvc_h265(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    {
+        let mut s = Seq::new(g);
+        s.push(
+            ElementSpec::new("libuvch264src")
+                .prop("index", "0")
+                .with_role(Role::VideoSource),
+        );
+        let split = ctx.fps.is_some_and(|f| f.fps_int() >= 50);
+        let caps = if split {
+            h265_caps(None, ctx.fps)
+        } else {
+            h265_caps(ctx.res, ctx.fps)
+        };
+        if let Some(caps) = caps {
+            s.caps(&caps);
+        }
+        s.push(vqueue());
+        s.push(ElementSpec::new("h265parse"));
+        let mut dec = ElementSpec::new("mppvideodec").prop("format", "11");
+        if split {
+            if let Some(res) = ctx.res {
+                let (w, h) = res.dims();
+                dec = dec
+                    .prop("width", w.to_string())
+                    .prop("height", h.to_string());
+            }
+        }
+        s.push(dec);
+        s.push(identity_named("v_delay", Role::VideoDelay));
+        push_overlay(ctx, &mut s);
+        s.push(mpph265(ctx, false));
+        s.push(h265parse());
+        s.push(vqueue());
+        s.join(mux);
+    }
+    rk_audio(ctx, g, mux, "hw:5");
+}
+
 fn rk_usb_mjpeg(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
     let device = ctx
         .video_device
@@ -1051,4 +1166,96 @@ fn rk_test(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.join(mux);
     }
     test_audio(ctx, g, mux);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::spec::{EncodeSpec, Overrides};
+
+    fn build_uvc_h265(platform: PlatformProfile) -> GraphSpec {
+        build(
+            platform,
+            SourceKind::UvcH265,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &Overrides::default(),
+        )
+        .expect("uvc_h265 graph builds")
+    }
+
+    #[test]
+    fn uvc_h265_graph_per_platform() {
+        for platform in [
+            PlatformProfile::Jetson,
+            PlatformProfile::N100,
+            PlatformProfile::Rk3588,
+        ] {
+            let g = build_uvc_h265(platform);
+            assert!(
+                g.role_index(Role::ProgramSink).is_some(),
+                "{platform:?} uvc_h265 ends in a program appsink"
+            );
+            assert!(
+                g.role_index(Role::Mux).is_some(),
+                "{platform:?} uvc_h265 ends in a mux"
+            );
+            let factories = g.factories();
+            assert!(
+                factories.contains_key("libuvch264src"),
+                "{platform:?} uvc_h265 reuses the dual-codec libuvch264src source"
+            );
+            assert!(
+                factories.contains_key("h265parse"),
+                "{platform:?} uvc_h265 parses the H.265 stream"
+            );
+            assert!(
+                !factories.contains_key("h264parse"),
+                "{platform:?} uvc_h265 carries no H.264 parser"
+            );
+        }
+    }
+
+    #[test]
+    fn uvc_h265_input_caps_are_h265_not_h264() {
+        let g = build(
+            PlatformProfile::N100,
+            SourceKind::UvcH265,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &Overrides {
+                resolution: Some(Resolution::P1080),
+                framerate: Some(Framerate::F30),
+                ..Default::default()
+            },
+        )
+        .expect("n100 uvc_h265 builds");
+        assert!(
+            g.elements.iter().any(|e| e
+                .prop_value("caps")
+                .is_some_and(|c| c == "video/x-h265,width=1920,height=1080,framerate=30/1")),
+            "input negotiates video/x-h265 caps"
+        );
+        assert!(
+            !g.elements
+                .iter()
+                .any(|e| e.prop_value("caps").is_some_and(|c| c.contains("x-h264"))),
+            "the H.265 path negotiates no H.264 caps"
+        );
+    }
+
+    #[cfg(feature = "gst")]
+    #[test]
+    #[ignore] // hardware-gated: requires a UVC H.265 camera + platform H.265 encoder
+    fn uvc_h265_realizes_on_hardware() {
+        gstreamer::init().expect("gst init");
+        for platform in [
+            PlatformProfile::Jetson,
+            PlatformProfile::N100,
+            PlatformProfile::Rk3588,
+        ] {
+            let g = build_uvc_h265(platform);
+            crate::graph::RealizedGraph::realize(&g).unwrap_or_else(|e| {
+                panic!("{platform:?} uvc_h265 pipeline must realize on its board: {e}")
+            });
+        }
+    }
 }

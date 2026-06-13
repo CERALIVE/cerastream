@@ -35,6 +35,13 @@ pub enum InputKind {
         framerate: Option<Framerate>,
         profile_high: bool,
     },
+    /// UVC hardware-H.265 camera (same dual-codec `libuvch264src` element as
+    /// [`InputKind::UvcH264`], negotiated to `video/x-h265`; no `profile=high`).
+    UvcH265 {
+        index: Option<u32>,
+        resolution: Option<Resolution>,
+        framerate: Option<Framerate>,
+    },
     /// RTMP ingest from a localhost publisher (`rtmpsrc ! flvdemux`).
     RtmpLocalhost,
     /// SRT-on-loopback re-ingest: the cloud edge terminates SRT and feeds the
@@ -59,6 +66,7 @@ impl InputKind {
             InputKind::Camlink { .. } => "camlink",
             InputKind::Mjpeg { .. } => "mjpeg",
             InputKind::UvcH264 { .. } => "uvc_h264",
+            InputKind::UvcH265 { .. } => "uvc_h265",
             InputKind::RtmpLocalhost => "rtmp_localhost",
             InputKind::SrtIngest { .. } => "srt_ingest",
             InputKind::TestPattern { .. } => "test_pattern",
@@ -147,6 +155,26 @@ impl SourceSpec {
                     src = src.prop("index", i.to_string());
                 }
                 match h264_caps(*resolution, *framerate, *profile_high) {
+                    Some(caps) => Self {
+                        kind: kind.clone(),
+                        elements: vec![src, ElementSpec::caps(&caps)],
+                        links: vec![link(0, 1)],
+                        video: Some(Tap::at(1)),
+                        audio: None,
+                    },
+                    None => Self::single_video(kind.clone(), src),
+                }
+            }
+            InputKind::UvcH265 {
+                index,
+                resolution,
+                framerate,
+            } => {
+                let mut src = ElementSpec::new("libuvch264src").with_role(Role::VideoSource);
+                if let Some(i) = index {
+                    src = src.prop("index", i.to_string());
+                }
+                match h265_caps(*resolution, *framerate) {
                     Some(caps) => Self {
                         kind: kind.clone(),
                         elements: vec![src, ElementSpec::caps(&caps)],
@@ -323,6 +351,24 @@ fn h264_caps(
     Some(caps)
 }
 
+/// `video/x-h265[,width=…,height=…][,framerate=…]`. `None` when neither
+/// dimensions nor frame rate constrain it (bare `libuvch264src`). HEVC has no
+/// `profile=high` analogue in the corpus caps form.
+fn h265_caps(res: Option<Resolution>, fps: Option<Framerate>) -> Option<String> {
+    if res.is_none() && fps.is_none() {
+        return None;
+    }
+    let mut caps = String::from("video/x-h265");
+    if let Some(res) = res {
+        let (w, h) = res.dims();
+        caps.push_str(&format!(",width={w},height={h}"));
+    }
+    if let Some(fps) = fps {
+        caps.push_str(&format!(",framerate={}", fps.fraction()));
+    }
+    Some(caps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,6 +446,55 @@ mod tests {
         });
         assert_eq!(s.factories(), vec!["libuvch264src"]);
         assert_eq!(s.video, Some(Tap::at(0)));
+    }
+
+    #[test]
+    fn uvc_h265_caps_emits_h265_media_type() {
+        let s = SourceSpec::build(InputKind::UvcH265 {
+            index: Some(0),
+            resolution: Some(Resolution::P1080),
+            framerate: Some(Framerate::F30),
+        });
+        assert_eq!(s.factories(), vec!["libuvch264src", "capsfilter"]);
+        assert_eq!(s.head().prop_value("index"), Some("0"));
+        let caps = s.elements[1].prop_value("caps").expect("caps present");
+        assert!(
+            caps.starts_with("video/x-h265"),
+            "must be H.265 caps: {caps}"
+        );
+        assert!(
+            !caps.contains("profile=high"),
+            "no HEVC profile=high: {caps}"
+        );
+        assert_eq!(caps, "video/x-h265,width=1920,height=1080,framerate=30/1");
+
+        assert_eq!(
+            h265_caps(Some(Resolution::P720), Some(Framerate::F30)).as_deref(),
+            Some("video/x-h265,width=1280,height=720,framerate=30/1")
+        );
+        assert_eq!(h265_caps(None, None), None);
+    }
+
+    #[test]
+    fn uvc_h265_tag_is_uvc_h265() {
+        let kind = InputKind::UvcH265 {
+            index: None,
+            resolution: None,
+            framerate: None,
+        };
+        assert_eq!(kind.tag(), "uvc_h265");
+    }
+
+    #[test]
+    fn uvc_h265_without_constraints_is_bare_source() {
+        let s = SourceSpec::build(InputKind::UvcH265 {
+            index: None,
+            resolution: None,
+            framerate: None,
+        });
+        assert_eq!(s.factories(), vec!["libuvch264src"]);
+        assert_eq!(s.video, Some(Tap::at(0)));
+        assert_eq!(s.audio, None);
     }
 
     #[test]
