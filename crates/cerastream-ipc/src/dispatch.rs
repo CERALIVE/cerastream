@@ -213,14 +213,12 @@ pub async fn handle_method(
                 .and_then(to_value)
                 .map(Dispatch::Reply)
         }
-        "get-capabilities" => {
-            engine
-                .get_capabilities()
-                .await
-                .map_err(engine_fail)
-                .and_then(to_value)
-                .map(Dispatch::Reply)
-        }
+        "get-capabilities" => engine
+            .get_capabilities()
+            .await
+            .map_err(engine_fail)
+            .and_then(to_value)
+            .map(Dispatch::Reply),
         _ => Err(DispatchError::Protocol {
             numeric: METHOD_NOT_FOUND_NUMERIC,
             data_code: METHOD_NOT_FOUND,

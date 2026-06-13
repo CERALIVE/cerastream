@@ -33,10 +33,12 @@ use cerastream_bitrate::{
 };
 use cerastream_core::config::Config;
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
-use cerastream_core::sources::{CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, NullSink};
 use cerastream_core::preview::{
     IceCandidate, RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput,
     StunConfig,
+};
+use cerastream_core::sources::{
+    CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, NullSink,
 };
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy, DEFAULT_FAILOVER_TIMEOUT_MS};
 use cerastream_hal::{BitrateUnit, Codec, EncoderSpec, HardwareKind};
@@ -770,7 +772,10 @@ impl EngineControl for Engine {
         &self,
         _params: Option<ListDevicesParams>,
     ) -> Result<ListDevicesResult, EngineError> {
-        let registry = self.device_registry.lock().expect("device registry poisoned");
+        let registry = self
+            .device_registry
+            .lock()
+            .expect("device registry poisoned");
         let devices = registry.list().into_iter().map(map_device).collect();
         Ok(ListDevicesResult { devices })
     }
