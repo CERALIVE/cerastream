@@ -25,7 +25,7 @@ new pipeline: there is **no second preview encode**.
 
 The Task 27 leg already produces a keyframe-first H.264 access-unit stream
 (`crates/cerastream-core/src/preview/leg.rs` → `server.rs` fan-out bus). The WebRTC
-consumer (`preview/webrtc.rs`, `WebrtcConsumer`, feature `webrtc`) subscribes to that
+consumer (`preview/webrtc/ice.rs`, `WebrtcConsumer`, feature `webrtc`) subscribes to that
 **same** stream and feeds a self-contained sender sub-pipeline:
 
 ```

@@ -107,7 +107,7 @@ cargo test  -p cerastream-core --features webrtc --test webrtc_live   # SKIPs if
 | Process supervision (sd_notify READY/WATCHDOG/STOPPING, run loop) | `crates/cerastream/src/{notify,watchdog,supervise}.rs` + `packaging/systemd/cerastream.service` |
 | Frame liveness / zombie-encode detector | `crates/cerastream-core/src/liveness.rs` (port of `ceracoder/src/gst/frame_liveness.c`) |
 | On-demand local preview (WebCodecs WS leg + audio levels) | `crates/cerastream-core/src/preview/` (`leg`/`server`/`framing`/`levels`, Task 27, ADR-0002 §5) |
-| WebRTC remote preview (attach-on-demand: signaling FSM, session cap, STUN, ICE failure, `webrtcbin` consumer) | `crates/cerastream-core/src/preview/webrtc.rs` (Task 30, ADR-0002 §5 remote tier); engine wiring in `crates/cerastream/src/engine.rs` (`preview_session` / `sweep_preview_timeouts`); decision note [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md) |
+| WebRTC remote preview (attach-on-demand: signaling FSM, session cap, STUN, ICE failure, `webrtcbin` consumer) | `crates/cerastream-core/src/preview/webrtc/` (`signaling` FSM · `session` cap/lifecycle · `ice` STUN + gated `webrtcbin` consumer; `mod.rs` re-exports the surface) (Task 30, ADR-0002 §5 remote tier); engine wiring in `crates/cerastream/src/engine.rs` (`preview_session` / `sweep_preview_timeouts`); decision note [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md) |
 | Capture-source decisions (Cam Link 4K, UVC/DJI H.264) | [`docs/notes/camlink.md`](docs/notes/camlink.md), [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) |
 
 ## ANTI-PATTERNS
