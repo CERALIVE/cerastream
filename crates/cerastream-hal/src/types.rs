@@ -139,6 +139,32 @@ pub struct Capabilities {
     pub bitrate_range: BitrateRange,
 }
 
+/// One video source a platform can ingest, in the **VideoSource-id string
+/// space** CeraUI persists (`camlink`, `libuvch264`, `hdmi`, `usb_mjpeg`,
+/// `v4l_mjpeg`, `rtmp`, `srt`, `test`) — never a raw `InputKind`. These
+/// descriptors are the engine-owned source of truth that lets CeraUI drop its
+/// per-board `pipeline-sources.ts` tables; the fields mirror that file's
+/// `SourceMeta` one-for-one.
+///
+/// `decklink` is deliberately absent from every board: there is no engine build
+/// path for it (`crate::id_to_input_kind` returns `None`), so the N100 list
+/// drops it relative to the legacy table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoSourceDescriptor {
+    /// VideoSource id, e.g. `usb_mjpeg` — matches CeraUI's persisted `pipeline`.
+    pub id: &'static str,
+    /// Whether the source can carry an audio leg.
+    pub supports_audio: bool,
+    /// Whether a resolution override is honoured for this source.
+    pub supports_resolution_override: bool,
+    /// Whether a framerate override is honoured for this source.
+    pub supports_framerate_override: bool,
+    /// Default capture resolution label (e.g. `1080p`).
+    pub default_resolution: &'static str,
+    /// Default capture framerate in whole fps (e.g. `30`).
+    pub default_framerate: u32,
+}
+
 /// Error returned when a setup-identity string names no known platform.
 ///
 /// Deliberately distinct from any "fall back to generic" behaviour: an
@@ -224,4 +250,9 @@ pub trait PlatformProfile {
     fn bitrate_range(&self) -> BitrateRange {
         self.capabilities().bitrate_range
     }
+
+    /// The video sources this platform can ingest, in VideoSource-id string
+    /// space — parity with CeraUI's retired `pipeline-sources.ts` per-board
+    /// tables. `decklink` is intentionally excluded (no engine build path).
+    fn supported_source_kinds(&self) -> &'static [VideoSourceDescriptor];
 }

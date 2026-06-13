@@ -1,7 +1,11 @@
 //! NVIDIA Jetson profile — `nvv4l2*` encoders, NVMM memory, bits/second.
 
 use super::VENC_BPS;
-use crate::types::{BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile, Resolution};
+use crate::source_kinds::JETSON_SOURCE_KINDS;
+use crate::types::{
+    BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
+    Resolution, VideoSourceDescriptor,
+};
 
 /// NVIDIA Jetson profile — `nvv4l2*` encoders, NVMM memory, bits/second.
 #[derive(Debug, Clone, Copy, Default)]
@@ -56,5 +60,8 @@ impl PlatformProfile for Jetson {
                 unit: BitrateUnit::BitsPerSecond,
             },
         }
+    }
+    fn supported_source_kinds(&self) -> &'static [VideoSourceDescriptor] {
+        JETSON_SOURCE_KINDS
     }
 }

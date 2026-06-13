@@ -1,7 +1,11 @@
 //! Intel N100 profile — `qsv*` encoders, NV12, kilobits/second.
 
 use super::VENC_KBPS;
-use crate::types::{BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile, Resolution};
+use crate::source_kinds::N100_SOURCE_KINDS;
+use crate::types::{
+    BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
+    Resolution, VideoSourceDescriptor,
+};
 
 /// Intel N100 profile — `qsv*` encoders, NV12, kilobits/second.
 #[derive(Debug, Clone, Copy, Default)]
@@ -53,5 +57,8 @@ impl PlatformProfile for N100 {
                 unit: BitrateUnit::KilobitsPerSecond,
             },
         }
+    }
+    fn supported_source_kinds(&self) -> &'static [VideoSourceDescriptor] {
+        N100_SOURCE_KINDS
     }
 }

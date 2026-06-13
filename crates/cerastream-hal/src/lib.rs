@@ -14,12 +14,14 @@
 //! loading, no capability-negotiation protocol (`docs/ARCHITECTURE.md` §8).
 
 mod profiles;
+mod source_kinds;
 mod types;
 
 pub use profiles::{profile, profile_for, Generic, Jetson, Rk3588, N100};
+pub use source_kinds::id_to_input_kind;
 pub use types::{
     BitrateProperty, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
-    Resolution, UnknownPlatform,
+    Resolution, UnknownPlatform, VideoSourceDescriptor,
 };
 
 /// Build string combining the HAL version with its core dependency.

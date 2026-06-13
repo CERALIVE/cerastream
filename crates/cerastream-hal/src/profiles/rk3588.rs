@@ -1,7 +1,11 @@
 //! Rockchip RK3588 profile — `mpp*` encoders, in-encoder scaling, bits/second.
 
 use super::VENC_BPS;
-use crate::types::{BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile, Resolution};
+use crate::source_kinds::RK3588_SOURCE_KINDS;
+use crate::types::{
+    BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
+    Resolution, VideoSourceDescriptor,
+};
 
 /// Rockchip RK3588 profile — `mpp*` encoders, in-encoder scaling, bits/second.
 #[derive(Debug, Clone, Copy, Default)]
@@ -52,5 +56,8 @@ impl PlatformProfile for Rk3588 {
                 unit: BitrateUnit::BitsPerSecond,
             },
         }
+    }
+    fn supported_source_kinds(&self) -> &'static [VideoSourceDescriptor] {
+        RK3588_SOURCE_KINDS
     }
 }

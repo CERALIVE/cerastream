@@ -1,7 +1,11 @@
 //! Software fallback profile — `x26x` encoders, no hardware accel, kbit/second.
 
 use super::VENC_KBPS;
-use crate::types::{BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile, Resolution};
+use crate::source_kinds::GENERIC_SOURCE_KINDS;
+use crate::types::{
+    BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
+    Resolution, VideoSourceDescriptor,
+};
 
 /// Software fallback profile — `x26x` encoders, no hardware accel, kbit/second.
 #[derive(Debug, Clone, Copy, Default)]
@@ -49,5 +53,8 @@ impl PlatformProfile for Generic {
                 unit: BitrateUnit::KilobitsPerSecond,
             },
         }
+    }
+    fn supported_source_kinds(&self) -> &'static [VideoSourceDescriptor] {
+        GENERIC_SOURCE_KINDS
     }
 }
