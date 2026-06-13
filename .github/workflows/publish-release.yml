@@ -171,6 +171,12 @@ jobs:
           IPC_VPKG="cerastream-ipc-${IPC_MAJOR}"
           echo "Protocol ${PROTOCOL} → Provides ${IPC_VPKG}"
 
+          # Also Provides the board-agnostic `cerastream-engine` virtual: the engine
+          # role is the unit of board extensibility, so a future per-board build
+          # (e.g. `cerastream-jetson`) Provides the same virtual and uses
+          # Conflicts/Replaces to swap in within one arch dist — no apt board axis
+          # (decisions: Provides/Conflicts naming, not a dists/ board path).
+
           # The fallbackswitch .so lands on the default GST_PLUGIN_SYSTEM_PATH, so the
           # engine finds it with no GST_PLUGIN_PATH override in cerastream.service.
           # Depends mirror ceracoder (srtla/gstlibuvch264src/core GStreamer) plus the
@@ -195,6 +201,7 @@ jobs:
             --depends "gstreamer1.0-plugins-bad" \
             --depends "gstreamer1.0-plugins-ugly" \
             --provides "${IPC_VPKG}" \
+            --provides "cerastream-engine" \
             --after-install packaging/postinst \
             -p "dist/cerastream_${VERSION}_${ARCH}.deb" \
             build-output/usr/=/usr/ \

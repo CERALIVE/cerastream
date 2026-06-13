@@ -34,6 +34,18 @@ It does **not** `Depends: gstreamer1.0-plugins-rs` (absent on bookworm) and does
 `.deb` already in the image (same as `ceracoder`), so a distro libsrt can never
 shadow the fork's ABI.
 
+## `Provides` (virtual packages)
+
+The `.deb` declares two virtual packages via fpm `--provides`:
+
+| Virtual | Source | Why |
+|---------|--------|-----|
+| `cerastream-ipc-<major>` | `PROTOCOL_VERSION` major in `crates/cerastream-ipc/src/constants.rs` (`<major>` = `2026` under CalVer) | CeraUI's `.deb` can `Depends` on the protocol major so apt refuses a cross-major IPC skew on-device (ADR-0002 §4). Derived from the single source of truth so the package name can never drift from the wire. |
+| `cerastream-engine` | static | Board-agnostic engine role — the unit of **board extensibility**. A future per-board build (e.g. `cerastream-jetson`) `Provides: cerastream-engine` and uses `Conflicts`/`Replaces` to swap in within one arch dist. Board variation rides Debian `Provides`/`Conflicts` naming, **not** an apt `dists/` board axis. |
+
+Keep both — `cerastream-engine` is additive to the existing protocol-major virtual,
+not a replacement.
+
 ## postinst migration contract
 
 On `configure`, if `/etc/ceracoder.conf` exists and `/etc/cerastream.toml` does
