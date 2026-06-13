@@ -33,6 +33,7 @@ use cerastream_bitrate::{
 };
 use cerastream_core::config::Config;
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
+use cerastream_core::sources::{CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, NullSink};
 use cerastream_core::preview::{
     IceCandidate, RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput,
     StunConfig,
@@ -88,6 +89,55 @@ fn set_encoder_bitrate(encoder: &gst::Element, unit: BitrateUnit, target_kbps: u
         BitrateUnit::BitsPerSecond => target_kbps.saturating_mul(1000),
     };
     encoder.set_property("bitrate", value);
+}
+
+fn map_device(device: &DiscoveredDevice) -> CaptureDevice {
+    CaptureDevice {
+        input_id: device.id.clone(),
+        device_path: device.path.clone().unwrap_or_else(|| device.id.clone()),
+        display_name: device.display_name.clone(),
+        media_class: match device.kind {
+            DeviceKind::Video => MediaClass::Video,
+            DeviceKind::Audio => MediaClass::Audio,
+        },
+        caps: caps_for(&device.caps_summary),
+    }
+}
+
+/// Project a probed [`CapsSummary`] onto the flat `CaptureCap` list `list-devices`
+/// returns: one cap per advertised media type, each tagged with the device's
+/// headline (largest, highest) resolution and frame rate. A device whose caps
+/// carry no media type keeps the `media_type: None` fallback rather than dropping
+/// the cap; a device with no probed caps reports `caps: None`.
+fn caps_for(summary: &CapsSummary) -> Option<Vec<CaptureCap>> {
+    if summary.is_empty() {
+        return None;
+    }
+    let (width, height) = summary
+        .resolutions
+        .first()
+        .map_or((None, None), |&(w, h)| (Some(w), Some(h)));
+    let framerate = summary.framerates.first().cloned();
+    if summary.media_types.is_empty() {
+        return Some(vec![CaptureCap {
+            width,
+            height,
+            framerate,
+            media_type: None,
+        }]);
+    }
+    Some(
+        summary
+            .media_types
+            .iter()
+            .map(|media_type| CaptureCap {
+                width,
+                height,
+                framerate: framerate.clone(),
+                media_type: Some(media_type.clone()),
+            })
+            .collect(),
+    )
 }
 
 /// One measured manual switch: the inter-buffer gap at the `fallbackswitch` src
@@ -169,6 +219,10 @@ pub struct Engine {
     remote_preview: Mutex<RemoteSessionManager>,
     /// STUN config the remote tier hands to `webrtcbin` (from the unified config).
     stun: StunConfig,
+    /// Committed snapshot `list-devices` reads. The hotplug `GstDeviceMonitor`
+    /// (`cerastream-core::sources`) feeds it; the engine only reads — it never
+    /// probes hardware, and reports an empty list until a monitor commits.
+    device_registry: Mutex<DeviceRegistry>,
 }
 
 impl Engine {
@@ -193,6 +247,7 @@ impl Engine {
             origin: Instant::now(),
             remote_preview: Mutex::new(RemoteSessionManager::with_capacity(max_remote)),
             stun,
+            device_registry: Mutex::new(DeviceRegistry::new(Box::new(NullSink))),
         }
     }
 
@@ -701,32 +756,9 @@ impl EngineControl for Engine {
         &self,
         _params: Option<ListDevicesParams>,
     ) -> Result<ListDevicesResult, EngineError> {
-        let cap = || {
-            Some(vec![CaptureCap {
-                width: Some(640),
-                height: Some(480),
-                framerate: Some("30/1".to_string()),
-                media_type: None,
-            }])
-        };
-        Ok(ListDevicesResult {
-            devices: vec![
-                CaptureDevice {
-                    input_id: LEG_A.0.to_string(),
-                    device_path: format!("videotestsrc://{}", LEG_A.1),
-                    display_name: format!("Test Pattern A ({})", LEG_A.1),
-                    media_class: MediaClass::Video,
-                    caps: cap(),
-                },
-                CaptureDevice {
-                    input_id: LEG_B.0.to_string(),
-                    device_path: format!("videotestsrc://{}", LEG_B.1),
-                    display_name: format!("Test Pattern B ({})", LEG_B.1),
-                    media_class: MediaClass::Video,
-                    caps: cap(),
-                },
-            ],
-        })
+        let registry = self.device_registry.lock().expect("device registry poisoned");
+        let devices = registry.list().into_iter().map(map_device).collect();
+        Ok(ListDevicesResult { devices })
     }
 
     async fn preview_session(
@@ -1039,5 +1071,58 @@ fn bitrate_config(
             incr_interval: cfg.aimd.incr_interval as i32,
             decr_interval: cfg.aimd.decr_interval as i32,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use cerastream_core::config::Config;
+    use cerastream_core::sources::{
+        CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink,
+    };
+    use cerastream_ipc::engine::EngineControl;
+
+    use super::Engine;
+
+    /// A registry holding `device` as a committed entry, hardware-free: a
+    /// zero-debounce window so a single observe+flush commits immediately.
+    fn registry_with(device: DiscoveredDevice) -> DeviceRegistry {
+        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Box::new(NullSink));
+        let now = Instant::now();
+        registry.observe_added(device, now);
+        registry.flush(now);
+        registry
+    }
+
+    #[tokio::test]
+    async fn list_devices_maps_registry_device_with_media_type() {
+        let engine = Engine::new(Config::default());
+        let caps = CapsSummary::from_entries(&[CapsEntry::new("video/x-h265")
+            .dims(1920, 1080)
+            .framerate("30/1")]);
+        let device = DiscoveredDevice::video("HDMI Capture", "/dev/video0").with_caps(caps);
+        *engine.device_registry.lock().unwrap() = registry_with(device);
+
+        let result = engine.list_devices(None).await.expect("list-devices ok");
+
+        assert_eq!(result.devices.len(), 1);
+        let dev = &result.devices[0];
+        assert_eq!(dev.input_id, "/dev/video0");
+        assert_eq!(dev.device_path, "/dev/video0");
+        let caps = dev.caps.as_ref().expect("caps present");
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].media_type.as_deref(), Some("video/x-h265"));
+        assert_eq!(caps[0].width, Some(1920));
+        assert_eq!(caps[0].height, Some(1080));
+        assert_eq!(caps[0].framerate.as_deref(), Some("30/1"));
+    }
+
+    #[tokio::test]
+    async fn list_devices_empty_registry_returns_empty() {
+        let engine = Engine::new(Config::default());
+        let result = engine.list_devices(None).await.expect("list-devices ok");
+        assert!(result.devices.is_empty());
     }
 }
