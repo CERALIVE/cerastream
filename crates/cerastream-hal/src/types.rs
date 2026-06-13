@@ -40,6 +40,21 @@ pub enum BitrateUnit {
     KilobitsPerSecond,
 }
 
+/// Per-platform bitrate range (min/max) in the platform's native unit.
+///
+/// The unit is determined by the platform's encoder bitrate property
+/// (`BitrateUnit`). Jetson and RK3588 use bits/second; N100 and Generic use
+/// kilobits/second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitrateRange {
+    /// Minimum bitrate (in the platform's unit).
+    pub min: u32,
+    /// Maximum bitrate (in the platform's unit).
+    pub max: u32,
+    /// Unit the min/max values are expressed in.
+    pub unit: BitrateUnit,
+}
+
 /// Codec a given encoder element produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
@@ -120,6 +135,8 @@ pub struct Capabilities {
     pub hardware_accelerated: bool,
     /// Highest resolution the platform's golden fixtures exercise.
     pub max_resolution: Resolution,
+    /// Per-platform bitrate range (min/max in the platform's native unit).
+    pub bitrate_range: BitrateRange,
 }
 
 /// Error returned when a setup-identity string names no known platform.
@@ -202,4 +219,9 @@ pub trait PlatformProfile {
 
     /// Static capability flags.
     fn capabilities(&self) -> Capabilities;
+
+    /// Per-platform bitrate range (min/max in the platform's native unit).
+    fn bitrate_range(&self) -> BitrateRange {
+        self.capabilities().bitrate_range
+    }
 }

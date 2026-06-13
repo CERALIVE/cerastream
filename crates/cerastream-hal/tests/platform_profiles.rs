@@ -121,3 +121,61 @@ fn bitrate_unit_follows_venc_handle() {
         assert_eq!(enc.bitrate.unit, BitrateUnit::KilobitsPerSecond, "{kind:?}");
     }
 }
+
+#[test]
+fn jetson_bitrate_range_valid() {
+    let p = Jetson;
+    let range = p.bitrate_range();
+    assert_eq!(range.unit, BitrateUnit::BitsPerSecond);
+    assert_eq!(range.min, 500_000);
+    assert_eq!(range.max, 20_000_000);
+    assert!(range.min < range.max);
+}
+
+#[test]
+fn rk3588_bitrate_range_valid() {
+    let p = Rk3588;
+    let range = p.bitrate_range();
+    assert_eq!(range.unit, BitrateUnit::BitsPerSecond);
+    assert_eq!(range.min, 500_000);
+    assert_eq!(range.max, 20_000_000);
+    assert!(range.min < range.max);
+}
+
+#[test]
+fn n100_bitrate_range_valid() {
+    let p = N100;
+    let range = p.bitrate_range();
+    assert_eq!(range.unit, BitrateUnit::KilobitsPerSecond);
+    assert_eq!(range.min, 500);
+    assert_eq!(range.max, 20_000);
+    assert!(range.min < range.max);
+}
+
+#[test]
+fn generic_bitrate_range_valid() {
+    let p = Generic;
+    let range = p.bitrate_range();
+    assert_eq!(range.unit, BitrateUnit::KilobitsPerSecond);
+    assert_eq!(range.min, 500);
+    assert_eq!(range.max, 15_000);
+    assert!(range.min < range.max);
+}
+
+#[test]
+fn bitrate_range_unit_matches_encoder() {
+    // Jetson and RK3588 use bits/second
+    for kind in [HardwareKind::Jetson, HardwareKind::Rk3588] {
+        let p = profile(kind);
+        let range = p.bitrate_range();
+        let enc = p.default_encoder();
+        assert_eq!(range.unit, enc.bitrate.unit, "{kind:?}");
+    }
+    // N100 and Generic use kilobits/second
+    for kind in [HardwareKind::N100, HardwareKind::Generic] {
+        let p = profile(kind);
+        let range = p.bitrate_range();
+        let enc = p.default_encoder();
+        assert_eq!(range.unit, enc.bitrate.unit, "{kind:?}");
+    }
+}

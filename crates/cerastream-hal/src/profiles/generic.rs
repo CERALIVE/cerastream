@@ -1,7 +1,7 @@
 //! Software fallback profile — `x26x` encoders, no hardware accel, kbit/second.
 
 use super::VENC_KBPS;
-use crate::types::{Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile, Resolution};
+use crate::types::{BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile, Resolution};
 
 /// Software fallback profile — `x26x` encoders, no hardware accel, kbit/second.
 #[derive(Debug, Clone, Copy, Default)]
@@ -43,6 +43,11 @@ impl PlatformProfile for Generic {
             supports_h265: true,
             hardware_accelerated: false,
             max_resolution: Resolution::HD_1080P,
+            bitrate_range: BitrateRange {
+                min: 500,
+                max: 15_000,
+                unit: BitrateUnit::KilobitsPerSecond,
+            },
         }
     }
 }

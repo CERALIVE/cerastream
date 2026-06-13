@@ -1,7 +1,7 @@
 //! Intel N100 profile — `qsv*` encoders, NV12, kilobits/second.
 
 use super::VENC_KBPS;
-use crate::types::{Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile, Resolution};
+use crate::types::{BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile, Resolution};
 
 /// Intel N100 profile — `qsv*` encoders, NV12, kilobits/second.
 #[derive(Debug, Clone, Copy, Default)]
@@ -47,6 +47,11 @@ impl PlatformProfile for N100 {
             supports_h265: true,
             hardware_accelerated: true,
             max_resolution: Resolution::HD_1080P,
+            bitrate_range: BitrateRange {
+                min: 500,
+                max: 20_000,
+                unit: BitrateUnit::KilobitsPerSecond,
+            },
         }
     }
 }

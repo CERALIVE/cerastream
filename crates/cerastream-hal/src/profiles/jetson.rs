@@ -1,7 +1,7 @@
 //! NVIDIA Jetson profile — `nvv4l2*` encoders, NVMM memory, bits/second.
 
 use super::VENC_BPS;
-use crate::types::{Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile, Resolution};
+use crate::types::{BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile, Resolution};
 
 /// NVIDIA Jetson profile — `nvv4l2*` encoders, NVMM memory, bits/second.
 #[derive(Debug, Clone, Copy, Default)]
@@ -50,6 +50,11 @@ impl PlatformProfile for Jetson {
             supports_h265: true,
             hardware_accelerated: true,
             max_resolution: Resolution::UHD_4K,
+            bitrate_range: BitrateRange {
+                min: 500_000,
+                max: 20_000_000,
+                unit: BitrateUnit::BitsPerSecond,
+            },
         }
     }
 }
