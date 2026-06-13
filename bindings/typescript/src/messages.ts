@@ -151,6 +151,46 @@ export const previewSessionResultSchema = z.object({
 });
 export type PreviewSessionResult = z.infer<typeof previewSessionResultSchema>;
 
+// ---- 9. get-capabilities ----
+// Deliberately absent from V1_METHODS / requestSchemas: it is an additive
+// standalone schema, so the frozen eight-method contract-count stays eight.
+export const videoSourceCapSchema = z.object({
+	id: z.string(),
+	supports_audio: z.boolean(),
+	supports_resolution_override: z.boolean(),
+	supports_framerate_override: z.boolean(),
+	default_resolution: z.string(),
+	default_framerate: z.number().int(),
+});
+export type VideoSourceCap = z.infer<typeof videoSourceCapSchema>;
+
+export const bitrateRangeCapsSchema = z.object({
+	min: z.number().int(),
+	max: z.number().int(),
+	unit: z.string(), // "bps" or "kbps"
+});
+export type BitrateRangeCaps = z.infer<typeof bitrateRangeCapsSchema>;
+
+export const encoderCapsSchema = z.object({
+	codecs: z.array(z.string()),
+	bitrate_range: bitrateRangeCapsSchema,
+});
+export type EncoderCaps = z.infer<typeof encoderCapsSchema>;
+
+export const platformCapsSchema = z.object({
+	supports_h265: z.boolean(),
+	hardware_accelerated: z.boolean(),
+	max_resolution: z.string(),
+});
+export type PlatformCaps = z.infer<typeof platformCapsSchema>;
+
+export const getCapabilitiesResultSchema = z.object({
+	platform: platformCapsSchema,
+	encoder: encoderCapsSchema,
+	sources: z.array(videoSourceCapSchema),
+});
+export type GetCapabilitiesResult = z.infer<typeof getCapabilitiesResultSchema>;
+
 // ---- method registry (count-assertion source of truth) ----
 
 /** The eight v1 control methods (the literal JSON-RPC `method` strings). */

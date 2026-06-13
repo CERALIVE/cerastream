@@ -214,6 +214,7 @@ export const captureDeviceSchema = z.object({
     width: z.number().int().optional(),
     height: z.number().int().optional(),
     framerate: z.string().optional(),     // e.g. "30/1"
+    media_type: z.string().optional(),    // e.g. "video/x-h265"; additive, absent on legacy producers
   })).optional(),
 });
 
@@ -275,6 +276,62 @@ export const previewSessionResultSchema = z.object({
     z.object({ kind: z.literal("uds-binary"), socket: z.literal("/run/cerastream/preview.sock") }),
     z.object({ kind: z.literal("webrtc"), sdp: z.string().optional() }),
   ]),
+});
+```
+
+### 9. `get-capabilities` — client → server (request/response)
+
+Report what this engine build can do, so CeraUI can render an accurate control
+surface instead of guessing from per-board tables. **Additive** (ADR-0002 §4):
+new method, no params, three top-level keys; `hello`, `list-devices`, and every
+existing method are unchanged. The result is the single source of truth for the
+capability contract, split into tiers that never overlap:
+
+- **Tier-1 `platform`** — coarse platform flags (H.265 support, hardware
+  acceleration, the max-resolution label `"<width>x<height>"`).
+- **Tier-3 `encoder`** — codec ids the platform can encode plus the bitrate
+  range (`unit` is `"bps"` or `"kbps"`).
+- **`sources`** — the supported video sources by CeraUI pipeline id, each with
+  audio/override flags and capture defaults.
+
+Tier-2 per-device caps stay in `list-devices` (`CaptureCap`); Tier-4 add-on
+compatibility stays CeraUI-internal. Neither is ever embedded here. This method
+is **not** part of the frozen eight-method `V1_METHODS` count — it is an additive
+standalone schema (its own `*Schema` exports), so the contract-count guard stays
+at eight.
+
+```ts
+export const platformCapsSchema = z.object({
+  supports_h265: z.boolean(),
+  hardware_accelerated: z.boolean(),
+  max_resolution: z.string(),             // e.g. "1920x1080"
+});
+
+export const bitrateRangeCapsSchema = z.object({
+  min: z.number().int(),
+  max: z.number().int(),
+  unit: z.string(),                       // "bps" or "kbps"
+});
+
+export const encoderCapsSchema = z.object({
+  codecs: z.array(z.string()),            // e.g. ["h264", "h265"]
+  bitrate_range: bitrateRangeCapsSchema,
+});
+
+export const videoSourceCapSchema = z.object({
+  id: z.string(),                         // CeraUI pipeline id, e.g. "hdmi", "usb_mjpeg", "libuvch264"
+  supports_audio: z.boolean(),
+  supports_resolution_override: z.boolean(),
+  supports_framerate_override: z.boolean(),
+  default_resolution: z.string(),         // e.g. "1080p"
+  default_framerate: z.number().int(),    // whole fps, e.g. 30
+});
+
+// get-capabilities takes no params.
+export const getCapabilitiesResultSchema = z.object({
+  platform: platformCapsSchema,
+  encoder: encoderCapsSchema,
+  sources: z.array(videoSourceCapSchema),
 });
 ```
 
@@ -405,6 +462,7 @@ pinned by the bindings impl (Task 31).
 | `list-devices` | new (`GstDeviceMonitor`) |
 | `subscribe-events` | stderr regex scraping → typed events |
 | `preview-session` | new (local preview, Decision 12) |
+| `get-capabilities` | new (replaces CeraUI per-board capability tables) |
 
 ---
 
