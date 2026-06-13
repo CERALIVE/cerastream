@@ -117,7 +117,7 @@ delivery tiers (ADR-0002 §5):
 
 - **device/LAN — WebCodecs over WebSocket**: encoded access units + audio levels,
   bridged to the browser by CeraUI.
-- **remote — WebRTC attach-on-demand** (`preview/webrtc.rs`, feature `webrtc`): a
+- **remote — WebRTC attach-on-demand** (`preview/webrtc/`, feature `webrtc`): a
   `webrtcbin` consumer taps the **same** access-unit stream
   (`appsrc → rtph264pay → webrtcbin`, no second encode) when a remote
   `preview-session` is requested, and releases every `webrtcbin` resource on session
