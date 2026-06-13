@@ -109,6 +109,40 @@ cargo test  -p cerastream-core --features webrtc --test webrtc_live   # SKIPs if
 | On-demand local preview (WebCodecs WS leg + audio levels) | `crates/cerastream-core/src/preview/` (`leg`/`server`/`framing`/`levels`, Task 27, ADR-0002 §5) |
 | WebRTC remote preview (attach-on-demand: signaling FSM, session cap, STUN, ICE failure, `webrtcbin` consumer) | `crates/cerastream-core/src/preview/webrtc/` (`signaling` FSM · `session` cap/lifecycle · `ice` STUN + gated `webrtcbin` consumer; `mod.rs` re-exports the surface) (Task 30, ADR-0002 §5 remote tier); engine wiring in `crates/cerastream/src/engine.rs` (`preview_session` / `sweep_preview_timeouts`); decision note [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md) |
 | Capture-source decisions (Cam Link 4K, UVC/DJI H.264) | [`docs/notes/camlink.md`](docs/notes/camlink.md), [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) |
+| Capability contract (`get-capabilities` IPC method, tiered response) | `crates/cerastream-ipc/src/messages.rs` (`GetCapabilitiesResult`); dispatch arm in `crates/cerastream-ipc/src/dispatch.rs`; HAL surface in `crates/cerastream-hal/src/types.rs` (`Capabilities`, `PlatformProfile`) |
+| `InputKind` variants (source type enum) | `crates/cerastream-core/src/sources/spec.rs` — includes `UvcH264`, `UvcH265`, `Mjpeg`, `Hdmi`, `Rtmp`, `Srt`, `Test`, and others; `UvcH265` reuses the dual-codec `libuvch264src` element negotiated to `video/x-h265` |
+| HAL `supported_source_kinds()` + `bitrate_range` | `crates/cerastream-hal/src/types.rs` — `Capabilities` struct exposes `supported_source_kinds: Vec<SourceKind>` and `bitrate_range: RangeInclusive<u32>`; `PlatformProfile` is the per-board static source of truth |
+| Registry-backed `list_devices()` | `crates/cerastream/src/engine.rs` — `list_devices` wired to `DeviceRegistry` (not hardcoded stubs); registry driven by `GstDeviceMonitor` in `crates/cerastream-core/src/sources/` |
+
+## CAPABILITY CONTRACT [PARTIAL]
+
+`cerastream` is the authoritative capability emitter. `get-capabilities` is a distinct
+post-hello JSON-RPC method (one new dispatch arm — additive only; `hello` and
+`list-devices` are unchanged). The response is split into three tiers:
+
+- **Tier 1 — Platform caps.** SBC-level constraints from `PlatformProfile`
+  (`crates/cerastream-hal/src/types.rs`): max aggregate bitrate, supported
+  resolutions, supported framerates, board identifier.
+- **Tier 2 — Device caps.** Served by `list-devices` (registry-backed, wired to
+  `DeviceRegistry`). Not duplicated in `get-capabilities`.
+- **Tier 3 — Encoder caps.** Per-board `bitrate_range` (`RangeInclusive<u32>`),
+  supported codecs, and `supported_source_kinds` expressed in the VideoSource-id
+  string space (`usb_mjpeg`, `v4l_mjpeg`, `hdmi`, `libuvch264`, `uvc_h265`, etc.).
+  `usb_mjpeg` and `v4l_mjpeg` both map to `InputKind::Mjpeg` (many-to-one).
+  Generic H.265 is offered with a "software encode — high CPU" warning badge.
+
+**`InputKind::UvcH265` [PARTIAL]** — added to `crates/cerastream-core/src/sources/spec.rs`.
+Reuses the dual-codec `libuvch264src` element (negotiated to `video/x-h265`), parses
+with `h265parse`, decodes with the platform decoder, and re-encodes with the board's
+existing H.265 encoder. Hardware validation: see
+[`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) §3.4.
+
+**Decklink gap (tracked follow-up).** There is no `InputKind::Decklink` variant, no
+pipeline builder, and no HAL profile entry for Decklink capture. Decklink is NOT
+listed in `get-capabilities` and must not be documented as a supported source. The
+n100 parity baseline is adjusted to exclude Decklink. Tracked follow-up: Restore
+Decklink capture in cerastream (add `InputKind::Decklink`, builder, and HAL profile
+entry). See also [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md).
 
 ## ANTI-PATTERNS
 

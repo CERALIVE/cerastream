@@ -189,7 +189,22 @@ decode step:
 
 ---
 
-## 4. Sign-off
+## 4. Decklink gap (tracked follow-up)
+
+Decklink capture is **not supported** in cerastream. There is no `InputKind::Decklink`
+variant, no pipeline builder, and no HAL profile entry for Decklink input. It is not
+listed in `get-capabilities` and must not be documented as a supported source.
+
+The n100 parity baseline is adjusted to exclude Decklink until this follow-up lands.
+
+**Tracked follow-up:** Restore Decklink capture in cerastream — add
+`InputKind::Decklink`, a source-leg builder in `crates/cerastream-core/src/sources/`,
+and a HAL profile entry in `crates/cerastream-hal/src/profiles.rs`. When that work
+lands, add a §3.x checklist here and update the results matrix in §1.
+
+---
+
+## 5. Sign-off
 
 A platform row flips from **HW-GATED** to **VALIDATED** only when every REQUIRED
 item is checked on the real board, with:
