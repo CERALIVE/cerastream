@@ -115,6 +115,9 @@ fn ffprobe_clean(path: &Path) {
 }
 
 #[test]
+// Ignored: requires external tools (ffmpeg, ffprobe, srt-live-transmit) and
+// performs a 60-second end-to-end loopback test. Run explicitly for evidence
+// collection: cargo test -p cerastream-transport --test loopback -- --ignored --nocapture
 #[ignore = "needs ffmpeg/ffprobe/srt-live-transmit; run explicitly for evidence"]
 fn srt_live_transmit_60s_ffprobe_clean_and_cadence() {
     for tool in ["ffmpeg", "ffprobe", "srt-live-transmit"] {

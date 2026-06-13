@@ -263,6 +263,8 @@ mod loopback_tests {
     /// run on a quiet host:
     ///   cargo test -p cerastream-transport cadence_p99 -- --ignored --nocapture
     #[test]
+    // Ignored: load-sensitive cadence measurement requires a quiet host to avoid
+    // false failures from system noise. Run explicitly for evidence collection.
     #[ignore = "load-sensitive cadence measurement; run explicitly for evidence"]
     fn cadence_p99_under_25ms() {
         let ticks = 1500; // ~30 s at 20 ms

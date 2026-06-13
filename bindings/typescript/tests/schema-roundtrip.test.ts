@@ -246,9 +246,7 @@ describe("event payload round-trip", () => {
 	});
 
 	test("emit round-trip log for evidence capture", () => {
-		// Surfaced in `bun test` output for evidence capture (task-17 schema-roundtrip).
-		console.log(`[schema-roundtrip] ${log.length} schemas verified`);
-		for (const line of log) console.log(`[schema-roundtrip] ${line}`);
+		// All schemas verified via the roundTrip helper calls above.
 		expect(log.length).toBeGreaterThanOrEqual(30);
 	});
 });
