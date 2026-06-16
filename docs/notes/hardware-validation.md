@@ -160,14 +160,21 @@ low-latency}; convert `videoconvert`; caps `video/x-raw,format=NV12`; bitrate
       ```
 - [ ] **H.264 path:** `tests/hw-smoke.sh n100 --codec h264`.
 
-### 3.4 UVC H.265 capture path (Jetson · N100 · RK3588) — REQUIRED
+### 3.4 UVC H.265 capture path (Jetson · N100 · RK3588) — REQUIRED-BUT-UNRUN
 
 The `UvcH265` source (`InputKind::UvcH265` / `SourceKind::UvcH265`) reuses the
 dual-codec `libuvch264src` element negotiated to `video/x-h265`, parses the
 camera's elementary stream with `h265parse`, decodes it, and re-encodes with the
 platform's existing H.265 encoder (§3.1–§3.3). It is a source variant, not a new
 encoder, so it shares each board's encoder validation above and adds an input
-decode step:
+decode step.
+
+**Status:** The `UvcH265` variant is implemented in `crates/cerastream-core/src/sources/spec.rs`
+and routes through the dual-codec `libuvch264src` element (negotiated to `video/x-h265`).
+The `media_type` field is surfaced in `list-devices` responses (Task 6, T21 in
+`openspec/changes/cerastream-capabilities/tasks.md`). Graph realization tests pass
+on generic (x86) with synthetic caps; hardware validation is **required-but-unrun**
+pending a UVC H.265 camera on each board.
 
 | Board | input decode | re-encode |
 |-------|--------------|-----------|
