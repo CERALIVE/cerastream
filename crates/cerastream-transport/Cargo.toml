@@ -8,6 +8,15 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# Native RIST simple-profile egress via the SYSTEM librist (pkg-config librist,
+# SONAME librist.so.4). NON-DEFAULT like cerastream-core's `webrtc`: librist is
+# absent from the default dev/CI environment, so binding it is opt-in. Enabling it
+# inhabits the `Rist` transport and flips the one `make_transport` rist arm from
+# `Err(NotImplemented)` to `Ok`. The device image builds `--features rist`
+# (librist-dev pinned in versions.yaml); the default gate stays green without it.
+rist = []
+
 [dependencies]
 cerastream-core.workspace = true
 thiserror.workspace = true

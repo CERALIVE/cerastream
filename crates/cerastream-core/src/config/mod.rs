@@ -69,6 +69,20 @@ pub enum InputMode {
     Auto,
 }
 
+/// Egress relay protocol — byte-for-byte CeraUI's `relay.schema.ts`
+/// (`RELAY_PROTOCOLS = ['srtla', 'srt', 'rist']`). Selects which transport the
+/// engine opens (`cerastream-transport::make_transport`). The engine's first-boot
+/// default is `srt` (direct single-link), preserving the pre-routing behaviour; the
+/// `rist` path is live only when the engine is built `--features rist`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayProtocol {
+    Srtla,
+    #[default]
+    Srt,
+    Rist,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
@@ -91,12 +105,14 @@ impl Default for GeneralConfig {
 #[serde(default)]
 pub struct SrtConfig {
     pub latency: u32,
+    pub relay_protocol: RelayProtocol,
 }
 
 impl Default for SrtConfig {
     fn default() -> Self {
         Self {
             latency: DEF_SRT_LATENCY,
+            relay_protocol: RelayProtocol::default(),
         }
     }
 }

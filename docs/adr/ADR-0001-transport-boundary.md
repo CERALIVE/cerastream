@@ -332,8 +332,13 @@ loop {
   callback stays transport-blind.
 - **`SrtlaFeed` stays a named variant** (Oracle caution 2) — it is the swap point for a
   future in-process Rust bond and must not be collapsed into `SrtDirect`-to-localhost.
-- **`Rist` stays uninhabited** until the `rist-support` change implements it; until then
-  `make_transport` returns `NotImplemented("rist")`, matching the CeraUI runtime resolver.
+- **`Rist` lands additively behind the `rist` cargo feature** (the `rist-support`
+  change). Feature OFF (default dev/CI): `Rist` is uninhabited and `make_transport`
+  returns `NotImplemented("rist")`, matching the CeraUI runtime resolver. Feature ON
+  (device image, `librist-dev` linked): `Rist` is a real librist simple-profile sender
+  and the one `make_transport` arm flips `Err → Ok` — no existing variant changes. The
+  feature gate (not a hard default dep) keeps the workspace buildable with no librist,
+  mirroring the `webrtc` feature.
 - Reconnect/backoff (`ceracoder` `srt_reconnect.c`: bounded exponential backoff, permanent
   vs transient SRT reject classification, escalate-to-systemd on exhaustion) sits **above**
   this trait in the engine wiring (Task 24) — `Transport` exposes `start`/`stop` for the
@@ -345,6 +350,9 @@ loop {
   `cerastream-transport` with the FFI layer.
 - Task 24 implements `SrtDirect` + `SrtlaFeed` against this trait and wires reconnect.
 - Task 26 implements `Rtmp`.
-- The `rist-support` openspec change implements `Rist` (the `Err → Ok` flip).
+- The `rist-support` openspec change implements `Rist` (the `Err → Ok` flip) — DONE:
+  a librist simple-profile sender (hand-rolled `bindgen` FFI, SONAME `librist.so.4`)
+  behind the non-default `rist` feature, in-process (no MITM). See
+  `crates/cerastream-transport/src/rist.rs` + `README.md`.
 - Re-run the 20 ms jitter probe on target Jetson hardware (Task 35/36); a loaded device
   showing tail drift gets `SCHED_FIFO`/thread-pinning per PoC B's caveat.

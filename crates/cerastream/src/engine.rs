@@ -31,7 +31,7 @@ use gstreamer_app as gst_app;
 use cerastream_bitrate::{
     AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig, LinkStats,
 };
-use cerastream_core::config::Config;
+use cerastream_core::config::{Config, RelayProtocol};
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::preview::{
     IceCandidate, RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput,
@@ -53,7 +53,9 @@ use cerastream_ipc::messages::{
     StopResult, StreamState, SwitchInputParams, SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::EventBus;
-use cerastream_transport::{SrtTransport, Transport, TransportConfig, PAYLOAD_FULL};
+use cerastream_transport::{
+    make_transport, RelayProtocol as TransportProtocol, Transport, TransportConfig, PAYLOAD_FULL,
+};
 
 /// Normalized output caps every input leg is reconciled to, so a switch never
 /// renegotiates the encoder (the ≤2-frame switch contract, ARCHITECTURE §4).
@@ -104,6 +106,16 @@ fn bitrate_unit_str(unit: BitrateUnit) -> &'static str {
     match unit {
         BitrateUnit::BitsPerSecond => "bps",
         BitrateUnit::KilobitsPerSecond => "kbps",
+    }
+}
+
+/// Bridge the config relay protocol onto the transport seam's enum (two distinct
+/// crates, identical variant set).
+fn map_protocol(protocol: RelayProtocol) -> TransportProtocol {
+    match protocol {
+        RelayProtocol::Srtla => TransportProtocol::Srtla,
+        RelayProtocol::Srt => TransportProtocol::Srt,
+        RelayProtocol::Rist => TransportProtocol::Rist,
     }
 }
 
@@ -398,11 +410,18 @@ impl Engine {
         if params.srt.reduced_packet_size == Some(true) {
             cfg = cfg.reduced_packet_size();
         }
-        let transport = SrtTransport::srt_direct();
+        // The relay protocol is a device config setting (CeraUI's relay.schema.ts),
+        // so the engine resolves the transport through the one make_transport seam
+        // rather than naming a concrete one. `rist` resolves only when built
+        // --features rist; otherwise it surfaces a typed NotImplemented here.
+        let protocol = self.cfg.lock().expect("cfg poisoned").srt.relay_protocol;
+        let proto = map_protocol(protocol);
+        let transport = make_transport(proto)
+            .map_err(|e| EngineError::Internal(format!("{proto} transport unavailable: {e}")))?;
         transport
             .start(&cfg)
-            .map_err(|e| EngineError::Internal(format!("SRT connect failed: {e}")))?;
-        Ok(Arc::new(transport))
+            .map_err(|e| EngineError::Internal(format!("{proto} connect failed: {e}")))?;
+        Ok(Arc::from(transport))
     }
 
     fn spawn_threads(&self, session: &mut Session, algo: BalancerAlgorithm) {
@@ -1181,5 +1200,29 @@ mod tests {
         let engine = Engine::new(Config::default());
         let result = engine.list_devices(None).await.expect("list-devices ok");
         assert!(result.devices.is_empty());
+    }
+
+    #[test]
+    fn relay_protocol_default_preserves_direct_srt() {
+        use cerastream_core::config::RelayProtocol;
+        assert_eq!(Config::default().srt.relay_protocol, RelayProtocol::Srt);
+    }
+
+    #[test]
+    fn relay_protocol_maps_onto_the_transport_seam() {
+        use cerastream_core::config::RelayProtocol;
+        use cerastream_transport::RelayProtocol as TransportProtocol;
+        assert_eq!(
+            super::map_protocol(RelayProtocol::Srtla),
+            TransportProtocol::Srtla
+        );
+        assert_eq!(
+            super::map_protocol(RelayProtocol::Srt),
+            TransportProtocol::Srt
+        );
+        assert_eq!(
+            super::map_protocol(RelayProtocol::Rist),
+            TransportProtocol::Rist
+        );
     }
 }

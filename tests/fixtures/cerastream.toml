@@ -5,6 +5,7 @@ balancer = "adaptive"
 
 [srt]
 latency = 2000
+relay_protocol = "srt"
 
 [adaptive]
 incr_step = 30
