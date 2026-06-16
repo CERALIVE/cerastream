@@ -272,7 +272,7 @@ re-runs `hello`, and re-issues `subscribe-events`. It must never respawn the eng
 > **Status (2026-06-11): COMPLETED.** The generic boot-parity profile passed
 > (`notes/boot-parity-results.md`) and the project decided on full retirement
 > of ceracoder rather than dual-shipping: ceracoder is out of image `REPOS`
-> (now `("srtla" "srt" "cerastream" "CeraUI")`), `versions.yaml`, and CeraUI;
+> (now `("srtla" "cerastream" "CeraUI" "srtla-send-rs")`), `versions.yaml`, and CeraUI;
 > the repo is retained on GitHub for history. The hardware-gated boot-parity
 > profiles (Jetson/RK3588) remain required-but-unrun and now track as
 > cerastream hardware validation (`notes/hardware-validation.md`). The plan

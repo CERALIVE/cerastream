@@ -179,11 +179,16 @@ jobs:
 
           # The fallbackswitch .so lands on the default GST_PLUGIN_SYSTEM_PATH, so the
           # engine finds it with no GST_PLUGIN_PATH override in cerastream.service.
-          # Depends mirror ceracoder (srtla/gstlibuvch264src/core GStreamer) plus the
-          # plugin sets the live graph needs: -bad (rtmp2sink, mpegtsmux), -ugly
-          # (x264enc generic path). NOT gstreamer1.0-plugins-rs (absent on bookworm)
-          # and NOT a distro libsrt — libsrt comes from the CERALIVE `srt` .deb in the
-          # image (same as ceracoder), so we never pull a conflicting distro libsrt.
+          # Depends: srtla + the UVC/DJI source element by its published Debian package
+          # name `gstreamer1.0-libuvch264src` (the GStreamer-plugin convention emitted by
+          # gstlibuvch264src's publish-release.yml — NOT the repo name, which no package
+          # provides) + the GStreamer runtime the live graph needs: -bad (rtmp2sink,
+          # mpegtsmux), -ugly (x264enc generic path). NOT gstreamer1.0-plugins-rs (absent
+          # on bookworm; the fallbackswitch .so is bundled above). The engine dynamically
+          # links libsrt.so.1.5 (ADR-0001), so it Depends on the system `libsrt1.5-openssl`
+          # (bookworm main, openssl backend matching the build + the image runtime layer's
+          # shared.list) — the CERALIVE `srt` fork is a BUILD-TIME vendored source, not a
+          # runtime .deb.
           fpm -s dir -t deb \
             -n cerastream \
             -v "${VERSION}" \
@@ -193,7 +198,8 @@ jobs:
             --url "https://github.com/CERALIVE/cerastream" \
             --license "LicenseRef-Proprietary" \
             --depends "srtla" \
-            --depends "gstlibuvch264src" \
+            --depends "gstreamer1.0-libuvch264src" \
+            --depends "libsrt1.5-openssl" \
             --depends "libgstreamer1.0-0" \
             --depends "libgstreamer-plugins-base1.0-0" \
             --depends "gstreamer1.0-plugins-base" \

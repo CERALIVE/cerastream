@@ -207,7 +207,7 @@ The REPOS-removal rule's **generic-profile precondition was met** — the generi
 profile ran GREEN on this runner ([`notes/boot-parity-results.md`](notes/boot-parity-results.md))
 — and on 2026-06-11 the project decided on **full retirement of `ceracoder`**
 rather than dual-shipping. `ceracoder` is out of image
-`REPOS` (now `("srtla" "srt" "cerastream" "CeraUI")`), out of `versions.yaml`,
+`REPOS` (now `("srtla" "cerastream" "CeraUI" "srtla-send-rs")`), out of `versions.yaml`,
 and out of `CeraUI`; the repo is retained on GitHub
 (`github.com/CERALIVE/ceracoder`) for history. `cerastream` is the sole
 streaming engine.
