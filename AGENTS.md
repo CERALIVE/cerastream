@@ -76,6 +76,17 @@ cargo clippy -p cerastream-core --features webrtc --all-targets -- -D warnings
 cargo test  -p cerastream-core --features webrtc --test webrtc_live   # SKIPs if webrtcbin absent
 ```
 
+The native RIST simple-profile egress (librist FFI) is behind the non-default `rist`
+feature on `cerastream-transport` (forwarded by the `cerastream` bin's `rist`
+feature). The default gate never links librist; build/lint/test the RIST path with
+the feature on (requires `librist-dev`, SONAME `librist.so.4`):
+
+```bash
+cargo build  -p cerastream            --features rist          # links librist into the bin
+cargo clippy -p cerastream-transport  --features rist --all-targets -- -D warnings
+cargo test   -p cerastream-transport  --features rist          # sender↔receiver loopback round-trip
+```
+
 ## WHERE TO LOOK
 
 | Task | Location |
@@ -89,6 +100,7 @@ cargo test  -p cerastream-core --features webrtc --test webrtc_live   # SKIPs if
 | Crate map, threading, data flow, transition | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 | Transport boundary (FFI, `Transport` trait) | [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) |
 | RTMP(S) egress (TS→FLV via `rtmp2sink`) | `crates/cerastream-transport/src/rtmp.rs` (`Rtmp`, `RtmpConfig`, `make_rtmp`); H.264+AAC only, no H.265-over-RTMP |
+| RIST simple-profile egress (librist FFI, no MITM) | `crates/cerastream-transport/src/rist.rs` (`Rist`, `imp` module) + `src/rist_ffi.rs` + `build.rs::generate_rist_bindings`; behind the `rist` feature. Reached as `relay_protocol = rist` via `make_transport`. Even data port required (RTCP on port+1). |
 | GStreamer element availability gate (feeds Task 37 `.deb` Depends) | `crates/cerastream-transport/tests/check-gst-plugins.sh` (fail-closed on the required RTMP-egress chain) |
 | aarch64 cross-compile (reproducible sysroot: gcc-aarch64 + GStreamer + libsrt) | `ci/cross/` (`Dockerfile.aarch64` · `build-cross.sh` · [`README.md`](ci/cross/README.md)); CI job `cross-aarch64` in `.github/workflows/ci.yml` |
 | Per-platform hardware encoder validation (HAL property mapping + real encode) | [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) + `tests/hw-smoke.sh` (per-board: PASS / gated exit 77 / FAIL) |
@@ -158,8 +170,15 @@ entry). See also [`docs/notes/hardware-validation.md`](docs/notes/hardware-valid
   is the test-only oracle in `tests/launch/`. Reach load-bearing elements by `Role`
   (typed handles), never by the ceracoder magic element names.
 - **No dynamic plugin loading in HAL** — trait objects + `match` only (learnings.md).
-- **`SrtlaFeed` stays a named variant**; **`Rist` stays uninhabited** until the
-  `rist-support` openspec change (ADR-0001 Oracle cautions).
+- **`SrtlaFeed` stays a named variant** (ADR-0001 Oracle caution — it is the
+  in-process-bond swap point, never collapse it into `SrtDirect`-to-localhost).
+- **`Rist` is feature-gated, NOT uninhabited-by-default.** RIST simple-profile egress
+  (librist FFI) lives behind the non-default `rist` cargo feature, mirroring the
+  `webrtc` feature: with the feature OFF (default dev/CI), `Rist` stays an uninhabited
+  enum and `make_transport(Rist)` returns `NotImplemented` (the trybuild + seam guards
+  still hold); with `--features rist` it is a real librist sender and the one
+  `make_transport` arm flips to `Ok`. NEVER make librist a hard default dependency —
+  the default gate must build with no librist installed.
 - **No second preview encode for WebRTC** — the remote tier taps Task 27's shared
   H.264 access-unit stream (`appsrc → rtph264pay → webrtcbin`); it must never add a
   second encoder. **No TURN in v1** — the remote tier is STUN-only (default public

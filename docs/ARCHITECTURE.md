@@ -25,7 +25,7 @@ The workspace contains at most six crates. Each owns a single, named concern.
 |-------|------|----------------|
 | `cerastream-core` | lib | Pipeline orchestration: builds the GStreamer graph programmatically (no `gst_parse_launch`), owns the `fallbackswitch` input switcher, the `sources` module (source-leg builders + `GstDeviceMonitor` hotplug discovery), drives the appsink callback, and wires the other crates together. |
 | `cerastream-hal` | lib | Hardware abstraction: selects the encoder element at startup (`nvv4l2h265enc`, `v4l2h264enc`, `x264enc`, …) via a `match`-only dispatch table. No dynamic plugin loading. |
-| `cerastream-transport` | lib | The `Transport` trait and its concrete impls (`SrtDirect`, `SrtlaFeed`, `Rtmp`, uninhabited `Rist` seam). Owns the hand-rolled `bindgen` libsrt FFI layer. See ADR-0001. |
+| `cerastream-transport` | lib | The `Transport` trait and its concrete impls (`SrtDirect`, `SrtlaFeed`, `Rtmp`, and `Rist` — a librist simple-profile sender behind the non-default `rist` feature, uninhabited otherwise). Owns the hand-rolled `bindgen` libsrt + librist FFI. See ADR-0001. |
 | `cerastream-bitrate` | lib | The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder. Reads `TransportStats` from `dyn Transport`; writes `bitrate` back to the encoder element. |
 | `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON server over `/run/cerastream/control.sock` and the binary preview socket at `/run/cerastream/preview.sock`. Tokio async runtime lives here. See ADR-0002. |
 | `cerastream` | bin | Entry point: parses config, wires crates, starts `cerastream.service`. |
@@ -75,7 +75,7 @@ graph TD
             SrtlaFeed["SrtlaFeed\n(SRT → 127.0.0.1:srtla_send)"]
             SrtDirect["SrtDirect\n(SRT → ingest)"]
             Rtmp["Rtmp  (Task 26)"]
-            Rist["Rist  (uninhabited seam)"]
+            Rist["Rist  (librist simple profile,\nfeature: rist)"]
         end
 
         subgraph Bitrate["cerastream-bitrate"]
@@ -347,7 +347,7 @@ Each links to its authoritative source.
 |------------|--------|
 | `stats()` must be strictly non-blocking | ADR-0001 Oracle caution 1 |
 | `SrtlaFeed` stays a named variant (not collapsed into `SrtDirect`) | ADR-0001 Oracle caution 2 |
-| `Rist` stays uninhabited until `rist-support` openspec change | ADR-0001 §Decision |
+| `Rist` is a librist simple-profile sender behind the `rist` feature; uninhabited + `NotImplemented` by default (additive `Err → Ok` flip) | ADR-0001 §Decision; `rist-support` |
 | No GStreamer `srtsink` | ADR-0001 §Decision (a) |
 | `srtla_send` CLI, SIGHUP, and `--stats-file` are frozen | ADR-0001 §Decision (b) |
 | IPC schema is additive-only within a protocol major | ADR-0002 §Versioning rule |

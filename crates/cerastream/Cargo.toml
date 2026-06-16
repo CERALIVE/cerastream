@@ -13,6 +13,12 @@ default-run = "cerastream"
 name = "cerastream"
 path = "src/main.rs"
 
+[features]
+# Forward the native RIST simple-profile egress (librist FFI) into the engine. OFF
+# by default — the device image builds `--features rist` (librist-dev is pinned in
+# versions.yaml); without it, relay_protocol=rist is rejected at runtime.
+rist = ["cerastream-transport/rist"]
+
 [dependencies]
 cerastream-core.workspace = true
 cerastream-hal.workspace = true

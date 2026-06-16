@@ -15,6 +15,8 @@
 //! the only module that touches it is [`mod@srt`] via its safe wrappers.
 
 mod ffi;
+#[cfg(feature = "rist")]
+mod rist_ffi;
 mod srt;
 mod srt_transport;
 

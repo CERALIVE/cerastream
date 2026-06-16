@@ -29,13 +29,14 @@ on one instance — the proven ceracoder / PoC-B model where `srt_send` and
 | `SrtTransport` (`SrtRole::Direct`) | `relay_protocol = srt` | SRT direct single-link |
 | `SrtTransport` (`SrtRole::SrtlaFeed`) | `relay_protocol = srtla` (default) | SRT over loopback into `srtla_send` |
 | `Rtmp` | separate output knob — `make_rtmp(RtmpConfig)` (Task 26) | TS→FLV remux via `rtmp2sink`, H.264 + AAC |
-| `Rist` | `relay_protocol = rist` | **uninhabited seam** — `NotImplemented("rist")` |
+| `Rist` | `relay_protocol = rist` | librist simple-profile sender behind the `rist` feature; uninhabited `NotImplemented("rist")` seam by default |
 
 `make_transport(protocol)` maps CeraUI's `relay_protocol` onto a transport,
-byte-for-byte the `relay.schema.ts` policy: `srtla` active, `srt` direct, `rist`
-rejected at runtime until implemented. RTMP is **not** a `relay_protocol`; it is a
-separate output knob reached through `make_rtmp(RtmpConfig)` (single active
-transport — v1 has no parallel/multi-output fan-out).
+byte-for-byte the `relay.schema.ts` policy: `srtla` active, `srt` direct, `rist` a
+native librist simple-profile sender when built `--features rist` (else rejected at
+runtime with `NotImplemented`). RTMP is **not** a `relay_protocol`; it is a separate
+output knob reached through `make_rtmp(RtmpConfig)` (single active transport — v1 has
+no parallel/multi-output fan-out).
 
 ## RTMP(S) egress (ADR-0001 §c, Task 26)
 
@@ -55,6 +56,28 @@ the identical demux/remux graph with no network (used by the conformance + remux
 
 RTMP rides TCP and exposes none of SRT's `CBytePerfMon` fields, so `stats()` reports a
 lock-free egress-rate estimate only (`send_buf_pkts`/`pkt_send_loss` are `None`).
+
+## RIST simple-profile egress (librist FFI, behind the `rist` feature)
+
+`Rist` ships the encoded MPEG-TS as RTP/UDP simple profile (VSF TR-06-1) through the
+**system** librist (`pkg-config librist`, SONAME `librist.so.4`), bound by hand-rolled
+`bindgen` in [`build.rs`](build.rs) exactly like the libsrt FFI. **No
+man-in-the-middle:** the engine process holds the `rist_ctx` directly (`rist_sender_
+create` → `rist_peer_create` → `rist_start` → `rist_sender_data_write`), the same
+in-process model as the libsrt socket — there is no separate transcoder/relay process.
+
+librist owns the RTP framing + the retransmit buffer (RTCP NACK on the odd port+1), so
+`send()` hands it one TS-aligned chunk per RTP packet and stays transport-blind.
+`start()` rejects an **odd** data port (simple profile reserves port+1 for RTCP).
+Like RTMP, RIST surfaces retransmit stats via a push callback rather than SRT's poll,
+so `stats()` reports a lock-free egress-rate estimate only.
+
+This is a NON-DEFAULT feature (`rist`), mirroring `cerastream-core`'s `webrtc`: librist
+is absent from the default dev/CI image, so it is opt-in. With the feature OFF, `Rist`
+is an uninhabited enum and `make_transport(Rist)` returns `NotImplemented`; with it ON,
+the one `make_transport` arm flips to `Ok` — the additive `Err → Ok` landing ADR-0001
+designed. The `cerastream` bin forwards it as its own `rist` feature; the device `.deb`
+builds `--features rist`.
 
 **Codec limitation (honest):** RTMP carries an FLV stream, whose standardised codecs are
 **H.264 + AAC**. There is no portable way to carry **H.265/HEVC** over plain RTMP (the
@@ -99,7 +122,9 @@ cargo clippy -p cerastream-transport -- -D warnings
 | Suite | What |
 |-------|------|
 | [`tests/reconnect.rs`](tests/reconnect.rs) | The 8 cmocka cases from `ceracoder/tests/test_reconnect.c` transcribed 1:1 (name-map in the file header) + 3 injectable-clock driver cases. |
-| [`tests/rist_seam.rs`](tests/rist_seam.rs) | RIST is typed-`Unsupported` at runtime **and** uninhabited at compile time (`tests/ui/rist_construct.rs`, trybuild). |
+| [`tests/rist_seam.rs`](tests/rist_seam.rs) | Default build: RIST is typed-`Unsupported` at runtime **and** uninhabited at compile time (`tests/ui/rist_construct.rs`, trybuild). With `--features rist`: the seam is inhabited (`make_transport(Rist)` is `Ok`). |
+| [`tests/rist_simple_profile.rs`](tests/rist_simple_profile.rs) (`--features rist`) | Public-seam integration: `relay_protocol=rist` resolves to a real transport; the simple-profile even-data-port invariant is enforced (network-free). |
+| `src/rist.rs` `imp` (unit, `--features rist`) | In-process sender↔receiver loopback against a REAL librist receiver: a TS payload round-trips (proves valid simple-profile egress); odd data port rejected. |
 | [`tests/trait_object.rs`](tests/trait_object.rs) | `SrtTransport` ↔ mock are interchangeable behind `dyn Transport`; `Arc<dyn Transport>` is shared by the send + stats threads. |
 | [`tests/rtmp_conformance.rs`](tests/rtmp_conformance.rs) | The SAME trait-conformance suite the SRT transports satisfy, run against `Rtmp` — proves RTMP is pluggable behind `dyn Transport`. `Rtmp::mock()` drives the full start→send→stats→stop lifecycle. |
 | [`tests/rtmp_remux.rs`](tests/rtmp_remux.rs) | Headless: a REAL H.264 MPEG-TS (synthesized in-process) remuxes through `Rtmp::mock()`'s `tsdemux→flvmux→fakesink` graph with every buffer accepted (network-free). |
@@ -140,8 +165,12 @@ cargo test -p cerastream-transport --test loopback -- --ignored --nocapture
 - **No GStreamer `srtsink`** — egress is `appsink → libsrt FFI` only (ADR-0001 §a).
 - **`SrtlaFeed` stays a named role** — it is the swap point for a future in-process
   Rust bond; don't collapse it into `SrtDirect`-to-localhost (ADR-0001 Oracle caution).
-- **`Rist` stays uninhabited** until the `rist-support` change implements it; enabling
-  RIST is a new `Transport` impl plus flipping the one `make_transport` arm.
+- **`Rist` is feature-gated** (`rist`), never a hard default dep — with the feature
+  OFF the seam stays uninhabited + `NotImplemented` (default gate builds with no
+  librist); with it ON it is a real librist sender and the one `make_transport` arm
+  flips to `Ok`. **No MITM** — librist runs in-process, never a separate relay.
+- **No vendored librist** — bind the SYSTEM `pkg-config librist >= 0.2.7` (SONAME
+  `librist.so.4`), same discipline as libsrt.
 - **No second/vendored libsrt** — bind the system `pkg-config srt >= 1.5` so cerastream
   and ceracoder share one ABI-compatible `libsrt.so.1.5` during cutover.
 - **No H.265-over-RTMP** — RTMP carries FLV (H.264 + AAC); don't attempt the
