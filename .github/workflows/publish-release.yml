@@ -27,6 +27,9 @@ env:
   # with versions.yaml gst-plugins-rs.pin.
   GST_PLUGINS_RS_REV: "gstreamer-1.22.12"
 
+permissions:
+  contents: write
+
 jobs:
   calculate-version:
     name: Calculate Version
