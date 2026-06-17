@@ -159,12 +159,19 @@ export const reloadConfigParamsSchema = z.object({
   srt: z.object({
     latency_ms: z.number().int().min(100).max(10_000).optional(),
   }).optional(),
+  audio: z.object({                       // additive (Phase 1.5)
+    delay_ms: z.number().int().min(0).max(AUDIO_DELAY_MAX_MS).optional(),
+  }).optional(),
 });
 
 export const reloadConfigResultSchema = z.object({
   applied: reloadConfigParamsSchema,      // post-clamp values actually applied
 });
 ```
+
+The optional `audio.delay_ms` (Phase 1.5, additive) sets the live A/V-sync delay on
+the `Role::AudioDelay` element, clamped to `AUDIO_DELAY_MAX_MS` (2000 ms; mirrors
+CeraUI's `AUDIO_DELAY_MAX`). Legacy callers that omit `audio` are unaffected.
 
 ### 4. `set-bitrate` — client → server (request/response)
 
@@ -335,6 +342,33 @@ export const getCapabilitiesResultSchema = z.object({
 });
 ```
 
+### 10. `switch-audio` — client → server (request/response)
+
+The audio mirror of `switch-input`: switch the active **audio** source by driving
+the live audio `fallbackswitch` `active-pad` (the Task-17 `AudioSwitchGraph`).
+**Additive** (ADR-0002 §4): a new method with its own `*Schema` exports, kept
+out of the frozen eight-method `V1_METHODS` count (like `get-capabilities`), so
+the contract-count guard stays at eight. `mode` is optional (absent ⇒ `manual`).
+An unknown `audio_input_id` is rejected with `cerastream.audio.device_not_found`
+— a **distinct** Tier-1 code, never the video `cerastream.device.not_found`. Does
+not overload `switch-input`, whose video semantics are unchanged.
+
+```ts
+export const switchAudioParamsSchema = z.object({
+  audio_input_id: z.string(),             // audio device/input identifier from list-devices
+  mode: inputModeSchema.optional(),       // absent ⇒ manual
+});
+
+export const switchAudioResultSchema = z.object({
+  active_audio_input: z.string(),
+  mode: inputModeSchema,
+});
+```
+
+The `switch` event (below) carries an additive optional `media_class` field so a
+subscriber can tell an audio program switch (`media_class:"audio"`, emitted by
+`switch-audio`) from a video one (legacy emitters omit the field).
+
 ---
 
 ## Events (server → client notifications, after `subscribe-events`)
@@ -344,7 +378,7 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 | `type` | Trigger | Key fields |
 |--------|---------|-----------|
 | `status` | stream state change + heartbeat | `state`, `streaming`, `active_input` |
-| `switch` | active input changed (manual or failover) | `active_input`, `mode`, `reason` |
+| `switch` | active input changed (manual or failover) | `active_input`, `mode`, `reason`, `media_class?` |
 | `device` | `GstDeviceMonitor` hotplug | `change: "added"\|"removed"`, `device` |
 | `bitrate` | adaptive controller adjusted encode bitrate | `current_bitrate`, `max_bitrate` |
 | `srt-stats` | periodic transport stats | `rtt_ms`, `send_buffer`, `pkt_loss` |
@@ -376,11 +410,13 @@ Numeric JSON-RPC `code` + stable string `data.code`.
 | `cerastream.state.not_streaming` | -32001 | command needs an active stream |
 | `cerastream.state.already_streaming` | -32002 | `start` while already streaming |
 | `cerastream.device.not_found` | -32003 | `switch-input` unknown `input_id` |
+| `cerastream.audio.device_not_found` | -32006 | `switch-audio` unknown `audio_input_id` |
 | `cerastream.bitrate.out_of_range` | -32004 | bitrate outside `[min,max]` |
 | `cerastream.preview.unsupported_tier` | -32005 | preview tier not available |
 | `cerastream.internal` | -32603 | engine-internal failure |
 
-These eight are the **frozen** `rpcErrorCodeSchema` enum.
+These nine are the `rpcErrorCodeSchema` enum; new members are additive only
+(`audio.device_not_found` was added with `switch-audio`, schema MINOR bump).
 
 #### Protocol-tier codes (reserved range, NOT in the application enum)
 
@@ -459,10 +495,21 @@ pinned by the bindings impl (Task 31).
 | `reload-config` | `SIGHUP` config reload |
 | `set-bitrate` | config rewrite + `SIGHUP` |
 | `switch-input` | new (multi-input) |
+| `switch-audio` | new (additive; multi audio source) |
 | `list-devices` | new (`GstDeviceMonitor`) |
 | `subscribe-events` | stderr regex scraping → typed events |
 | `preview-session` | new (local preview, Decision 12) |
 | `get-capabilities` | new (replaces CeraUI per-board capability tables) |
+
+---
+
+## Schema version history
+
+| Version | Change |
+|---------|--------|
+| `0.1.0` | Initial v1 schema: 8 methods, 7 events, 2-tier error codes, binary preview format. |
+| `0.2.0` | `get-capabilities` method (additive, not in `V1_METHODS`). |
+| `0.3.0` | `switch-audio` method + `switch.media_class` on switch event + `reload-config.audio.delay_ms` + `get-capabilities.audio_live_switch` flag + `cerastream.audio.device_not_found` Tier-1 error code. All additive; `V1_METHODS` count stays at 8. npm package `@ceralive/cerastream` bumped to `2026.6.2`. |
 
 ---
 

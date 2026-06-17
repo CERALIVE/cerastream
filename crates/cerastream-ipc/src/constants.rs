@@ -12,7 +12,7 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.2.0-stub";
+pub const SCHEMA_VERSION: &str = "0.3.0";
 
 /// Runtime dir holding both control + preview sockets. systemd provisions it via
 /// `RuntimeDirectory=cerastream`. Mirrors `DEFAULT_IPC_DIR`.
@@ -37,6 +37,10 @@ pub const PREVIEW_SOCKET_PATH: &str = "/run/cerastream/preview.sock";
 /// Per-line framing cap (ADR-0002 §1): a line longer than this is a fatal framing
 /// error that closes the connection. Mirrors `MAX_LINE_BYTES` (1 MiB).
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Upper bound (ms) for `reload-config.audio.delay_ms`. Mirrors `AUDIO_DELAY_MAX_MS`
+/// in the TS bindings and CeraUI's `AUDIO_DELAY_MAX` (`streaming.schema.ts`).
+pub const AUDIO_DELAY_MAX_MS: u32 = 2000;
 
 #[cfg(test)]
 mod tests {

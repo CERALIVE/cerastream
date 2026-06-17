@@ -2,5 +2,8 @@
   "bitrate": {
     "max_bitrate": 8000,
     "balancer": "aimd"
+  },
+  "audio": {
+    "delay_ms": 120
   }
 }

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import type { z } from "zod";
+import { z } from "zod";
 
 // Cross-language conformance guard (ADR-0002 / schema.md).
 //
@@ -23,7 +23,29 @@ import {
 	rpcResponseSchema,
 } from "../src/envelope.js";
 import { cerastreamEventSchema, EVENT_TOPICS } from "../src/events.js";
-import { requestSchemas, V1_METHODS } from "../src/messages.js";
+import {
+	getCapabilitiesResultSchema,
+	requestSchemas,
+	switchAudioParamsSchema,
+	switchAudioResultSchema,
+	V1_METHODS,
+} from "../src/messages.js";
+
+// Additive methods (post-V1, deliberately outside the frozen requestSchemas
+// count — mirrors get-capabilities). Their conformance fixtures resolve here.
+const additiveMethodSchemas: Record<
+	string,
+	{ params: z.ZodTypeAny; result: z.ZodTypeAny }
+> = {
+	"switch-audio": {
+		params: switchAudioParamsSchema,
+		result: switchAudioResultSchema,
+	},
+	"get-capabilities": {
+		params: z.object({}).optional(),
+		result: getCapabilitiesResultSchema,
+	},
+};
 
 interface FixtureEntry {
 	name: string;
@@ -52,8 +74,10 @@ function schemaForMethod(
 	method: string,
 	kind: "params" | "result",
 ): z.ZodTypeAny {
-	const pair = requestSchemas[method as keyof typeof requestSchemas];
-	if (!pair) throw new Error(`no requestSchemas entry for method "${method}"`);
+	const pair =
+		requestSchemas[method as keyof typeof requestSchemas] ??
+		additiveMethodSchemas[method];
+	if (!pair) throw new Error(`no schema entry for method "${method}"`);
 	return pair[kind];
 }
 
@@ -85,8 +109,8 @@ describe("Rust IPC fixtures conform to the TS Zod contract", () => {
 	test("manifest is well-formed and protocol-pinned", () => {
 		expect(manifest.protocol).toBe("cerastream-ipc/1");
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
-		// 2 hello + 16 method (8×2) + 7 events + 3 envelopes.
-		expect(manifest.fixtures.length).toBe(28);
+		// 2 hello + 19 method (9×2 + 1 get-capabilities result, incl. additive switch-audio) + 7 events + 3 envelopes.
+		expect(manifest.fixtures.length).toBe(31);
 	});
 
 	test("every fixture parses against its schema and re-encodes stably", () => {

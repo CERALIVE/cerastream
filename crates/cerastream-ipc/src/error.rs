@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 /// Tier-1 synchronous RPC error codes (the stable string `error.data.code`).
 ///
 /// Serializes to the dotted `cerastream.<domain>.<reason>` string — the exact
-/// wire value the TS `rpcErrorCodeSchema` enum validates. **Frozen at eight
-/// members**; new codes are additive only (ADR-0002 §4).
+/// wire value the TS `rpcErrorCodeSchema` enum validates. New codes are
+/// additive only (ADR-0002 §4) — `audio.device_not_found` was added with
+/// `switch-audio` (schema MINOR bump), never a removal/rename.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RpcErrorCode {
     #[serde(rename = "cerastream.protocol.unsupported_version")]
@@ -35,6 +36,8 @@ pub enum RpcErrorCode {
     StateAlreadyStreaming,
     #[serde(rename = "cerastream.device.not_found")]
     DeviceNotFound,
+    #[serde(rename = "cerastream.audio.device_not_found")]
+    AudioDeviceNotFound,
     #[serde(rename = "cerastream.bitrate.out_of_range")]
     BitrateOutOfRange,
     #[serde(rename = "cerastream.preview.unsupported_tier")]
@@ -53,6 +56,7 @@ impl RpcErrorCode {
             Self::StateNotStreaming => "cerastream.state.not_streaming",
             Self::StateAlreadyStreaming => "cerastream.state.already_streaming",
             Self::DeviceNotFound => "cerastream.device.not_found",
+            Self::AudioDeviceNotFound => "cerastream.audio.device_not_found",
             Self::BitrateOutOfRange => "cerastream.bitrate.out_of_range",
             Self::PreviewUnsupportedTier => "cerastream.preview.unsupported_tier",
             Self::Internal => "cerastream.internal",
@@ -71,19 +75,21 @@ impl RpcErrorCode {
             Self::StateNotStreaming => -32001,
             Self::StateAlreadyStreaming => -32002,
             Self::DeviceNotFound => -32003,
+            Self::AudioDeviceNotFound => -32006,
             Self::BitrateOutOfRange => -32004,
             Self::PreviewUnsupportedTier => -32005,
             Self::Internal => -32603,
         }
     }
 
-    /// The eight Tier-1 codes, in schema.md order (count-assertion source).
-    pub const ALL: [Self; 8] = [
+    /// The nine Tier-1 codes, in schema.md order (count-assertion source).
+    pub const ALL: [Self; 9] = [
         Self::ProtocolUnsupportedVersion,
         Self::ParamsInvalid,
         Self::StateNotStreaming,
         Self::StateAlreadyStreaming,
         Self::DeviceNotFound,
+        Self::AudioDeviceNotFound,
         Self::BitrateOutOfRange,
         Self::PreviewUnsupportedTier,
         Self::Internal,
@@ -153,6 +159,10 @@ pub enum EngineError {
     /// `switch-input` referenced an unknown input id.
     #[error("device not found: {0}")]
     DeviceNotFound(String),
+    /// `switch-audio` referenced an unknown audio input id (distinct from the
+    /// video [`DeviceNotFound`](Self::DeviceNotFound) so callers can tell them apart).
+    #[error("audio device not found: {0}")]
+    AudioDeviceNotFound(String),
     /// A requested bitrate fell outside the configured `[min, max]` range.
     #[error("bitrate {got} out of range [{min}, {max}]")]
     BitrateOutOfRange { min: u32, max: u32, got: u32 },
@@ -172,6 +182,7 @@ impl EngineError {
             Self::NotStreaming => RpcErrorCode::StateNotStreaming,
             Self::AlreadyStreaming => RpcErrorCode::StateAlreadyStreaming,
             Self::DeviceNotFound(_) => RpcErrorCode::DeviceNotFound,
+            Self::AudioDeviceNotFound(_) => RpcErrorCode::AudioDeviceNotFound,
             Self::BitrateOutOfRange { .. } => RpcErrorCode::BitrateOutOfRange,
             Self::PreviewUnsupportedTier(_) => RpcErrorCode::PreviewUnsupportedTier,
             Self::Internal(_) => RpcErrorCode::Internal,
@@ -201,6 +212,7 @@ mod tests {
         assert_eq!(RpcErrorCode::StateNotStreaming.numeric(), -32001);
         assert_eq!(RpcErrorCode::StateAlreadyStreaming.numeric(), -32002);
         assert_eq!(RpcErrorCode::DeviceNotFound.numeric(), -32003);
+        assert_eq!(RpcErrorCode::AudioDeviceNotFound.numeric(), -32006);
         assert_eq!(RpcErrorCode::BitrateOutOfRange.numeric(), -32004);
         assert_eq!(RpcErrorCode::PreviewUnsupportedTier.numeric(), -32005);
         assert_eq!(RpcErrorCode::Internal.numeric(), -32603);

@@ -13,7 +13,7 @@ export const PROTOCOL_VERSION = "cerastream-ipc/1" as const;
  * additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); this value
  * only moves when the wire schema itself does, in lockstep across both languages.
  */
-export const SCHEMA_VERSION = "0.1.0-stub" as const;
+export const SCHEMA_VERSION = "0.3.0" as const;
 
 /** Runtime dir holding both control + preview sockets. systemd `RuntimeDirectory=cerastream`. */
 export const DEFAULT_IPC_DIR = "/run/cerastream" as const;
@@ -35,6 +35,9 @@ export const PREVIEW_SOCKET_PATH = "/run/cerastream/preview.sock" as const;
 
 /** Per-line framing cap (ADR-0002 §1): an oversized line is a fatal protocol error. */
 export const MAX_LINE_BYTES = 1024 * 1024; // 1 MiB
+
+/** Upper bound (ms) for `reload-config.audio.delay_ms`. Mirrors the Rust `AUDIO_DELAY_MAX_MS` and CeraUI's `AUDIO_DELAY_MAX`. */
+export const AUDIO_DELAY_MAX_MS = 2000;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */
 export const CERASTREAM_BIN = "cerastream" as const;

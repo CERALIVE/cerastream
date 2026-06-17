@@ -155,6 +155,15 @@ pub struct ReloadSrt {
     pub latency_ms: Option<u32>,
 }
 
+/// Audio fields of `reload-config` (all optional; Phase 1.5, additive). `delay_ms`
+/// is the A/V-sync delay applied to the `Role::AudioDelay` element, clamped to
+/// [`crate::constants::AUDIO_DELAY_MAX_MS`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ReloadAudioConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u32>,
+}
+
 /// `reload-config` params (`reloadConfigParamsSchema`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ReloadConfigParams {
@@ -162,6 +171,9 @@ pub struct ReloadConfigParams {
     pub bitrate: Option<ReloadBitrate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub srt: Option<ReloadSrt>,
+    /// Additive (Phase 1.5): live audio A/V-sync delay. Absent on legacy callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<ReloadAudioConfig>,
 }
 
 /// `reload-config` result (`reloadConfigResultSchema`) — the post-clamp values
@@ -205,6 +217,27 @@ pub struct SwitchInputParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwitchInputResult {
     pub active_input: String,
+    pub mode: InputMode,
+}
+
+// ---- 5b. switch-audio (additive; the audio mirror of switch-input) ----
+
+/// `switch-audio` params (`switchAudioParamsSchema`). The audio analogue of
+/// [`SwitchInputParams`]: it drives the live audio `fallbackswitch` `active-pad`
+/// (the Task-17 `AudioSwitchGraph`), never the video switch. `mode` is optional
+/// (absent ⇒ manual); an unknown `audio_input_id` is rejected with the audio-
+/// specific not-found error, never the video `device.not_found`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchAudioParams {
+    pub audio_input_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<InputMode>,
+}
+
+/// `switch-audio` result (`switchAudioResultSchema`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchAudioResult {
+    pub active_audio_input: String,
     pub mode: InputMode,
 }
 
@@ -390,11 +423,18 @@ pub struct VideoSourceCap {
 /// Tier-3 `encoder`, and the supported `sources`. Tier-2 per-device caps stay in
 /// `list-devices`; Tier-4 add-on compatibility stays CeraUI-internal. Neither is
 /// ever embedded here.
+///
+/// Additive (Phase 1.5): `audio_live_switch` flag indicates the engine supports
+/// live audio switching (Task 20). Absent on legacy producers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetCapabilitiesResult {
     pub platform: PlatformCaps,
     pub encoder: EncoderCaps,
     pub sources: Vec<VideoSourceCap>,
+    /// Additive (Phase 1.5): true if the engine supports live audio switching.
+    /// Absent on legacy producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_live_switch: Option<bool>,
 }
 
 #[cfg(test)]
@@ -442,6 +482,25 @@ mod tests {
         assert_eq!(v["bitrate"]["balancer"], "adaptive");
         assert!(v["srt"].get("streamid").is_none());
         assert!(v.get("input_id").is_none());
+    }
+
+    #[test]
+    fn reload_config_audio_is_additive_and_back_compat() {
+        let legacy: ReloadConfigParams =
+            serde_json::from_value(json!({ "srt": { "latency_ms": 2000 } })).unwrap();
+        assert!(legacy.audio.is_none());
+        let v = serde_json::to_value(&legacy).unwrap();
+        assert!(v.get("audio").is_none());
+
+        let with_audio: ReloadConfigParams =
+            serde_json::from_value(json!({ "audio": { "delay_ms": 120 } })).unwrap();
+        assert_eq!(
+            with_audio.audio.as_ref().unwrap().delay_ms,
+            Some(120),
+            "audio.delay_ms round-trips"
+        );
+        let back = serde_json::to_value(&with_audio).unwrap();
+        assert_eq!(back["audio"]["delay_ms"], 120);
     }
 
     #[test]
@@ -531,6 +590,7 @@ mod tests {
                     default_framerate: 30,
                 },
             ],
+            audio_live_switch: Some(true),
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -583,6 +643,7 @@ mod tests {
                 default_resolution: "1080p".into(),
                 default_framerate: 30,
             }],
+            audio_live_switch: Some(true),
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -590,7 +651,10 @@ mod tests {
 
         let mut keys: Vec<&str> = top.keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["encoder", "platform", "sources"]);
+        assert_eq!(
+            keys,
+            ["audio_live_switch", "encoder", "platform", "sources"]
+        );
 
         assert!(top.get("devices").is_none());
         assert!(v["platform"].get("caps").is_none());
@@ -600,5 +664,53 @@ mod tests {
         assert!(top.get("conflicts").is_none());
         assert!(top.get("compatible_hardware").is_none());
         assert!(v["encoder"].get("compatible_hardware").is_none());
+    }
+
+    #[test]
+    fn get_capabilities_audio_live_switch_is_additive() {
+        let r = GetCapabilitiesResult {
+            platform: PlatformCaps {
+                supports_h265: true,
+                hardware_accelerated: true,
+                max_resolution: "1920x1080".into(),
+            },
+            encoder: EncoderCaps {
+                codecs: vec!["h264".into()],
+                bitrate_range: BitrateRangeCaps {
+                    min: 500,
+                    max: 6000,
+                    unit: "kbps".into(),
+                },
+            },
+            sources: vec![],
+            audio_live_switch: Some(true),
+        };
+
+        let wire = serde_json::to_string(&r).unwrap();
+        let back: GetCapabilitiesResult = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            back.audio_live_switch,
+            Some(true),
+            "audio_live_switch round-trips"
+        );
+
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["audio_live_switch"], true);
+    }
+
+    #[test]
+    fn get_capabilities_audio_live_switch_legacy_back_compat() {
+        let legacy = r#"{"platform":{"supports_h265":true,"hardware_accelerated":true,"max_resolution":"1920x1080"},"encoder":{"codecs":["h264"],"bitrate_range":{"min":500,"max":6000,"unit":"kbps"}},"sources":[]}"#;
+        let decoded: GetCapabilitiesResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            decoded.audio_live_switch, None,
+            "legacy result without audio_live_switch deserializes with None"
+        );
+
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(
+            !reencoded.contains("audio_live_switch"),
+            "None must not serialize (skip_serializing_if)"
+        );
     }
 }

@@ -24,7 +24,7 @@ file is the F1 audit reference.
 | Export | Kind | Value / Type |
 |--------|------|--------------|
 | `PROTOCOL_VERSION` | const | `"cerastream-ipc/1"` |
-| `SCHEMA_VERSION` | const | `"0.1.0-stub"` |
+| `SCHEMA_VERSION` | const | `"0.3.0-stub"` |
 | `DEFAULT_IPC_DIR` | const | `"/run/cerastream"` |
 | `IPC_DIR_ENV` | const | `"CERASTREAM_IPC_DIR"` |
 | `CONTROL_SOCKET_NAME` | const | `"control.sock"` |
@@ -46,7 +46,7 @@ file is the F1 audit reference.
 | `CerastreamRpcError` | class | Thrown on a JSON-RPC error response: `.code` (numeric), `.dataCode` (string), `.requestId` |
 | `CerastreamConnectionError` | class | Thrown when the control connection can't be reached / is lost; `.cause` |
 | `CerastreamTimeoutError` | class | Thrown when a request exceeds `requestTimeoutMs` |
-| `rpcErrorCodeSchema` | Zod enum | Tier 1 string codes (8) |
+| `rpcErrorCodeSchema` | Zod enum | Tier 1 string codes (9; `audio.device_not_found` added with `switch-audio`) |
 | `RpcErrorCode` | type | `z.infer<typeof rpcErrorCodeSchema>` |
 | `RPC_ERROR_NUMERIC` | const record | `RpcErrorCode → number` (JSON-RPC numeric) |
 | `processErrorCodeSchema` | Zod enum | Tier 2 runtime codes (7) — 1:1 with CeraUI `PROCESS_ERROR_CODES` |
@@ -106,6 +106,11 @@ Each method exports `<name>ParamsSchema` + `<name>Params` and
 Plus: `eventTopicSchema` / `EventTopic`, `V1_METHODS` (the eight), `V1Method`,
 and `requestSchemas` (method → `{ params, result }`, includes `hello`).
 
+Additive (outside the frozen eight, like `get-capabilities`):
+`switchAudioParamsSchema` / `SwitchAudioParams` + `switchAudioResultSchema` /
+`SwitchAudioResult` for the `switch-audio` method (drives the live audio
+`fallbackswitch`). Deliberately kept out of `V1_METHODS` / `requestSchemas`.
+
 ## `events.ts` — the seven event payloads
 
 Each topic exports `<name>EventSchema` + `<name>Event`:
@@ -116,6 +121,9 @@ Each topic exports `<name>EventSchema` + `<name>Event`:
 Plus: `eventParamsSchema` / `EventParams` (discriminated union of all seven),
 `cerastreamEventSchema` / `CerastreamEvent` (full envelope), `EVENT_TOPICS`,
 `EventTopicName`, `eventSchemas` (topic → schema).
+
+`switchEventSchema` carries an additive optional `media_class` (`"video" |
+"audio"`); `switch-audio` sets it to `"audio"`, legacy video-only emitters omit it.
 
 ## `paths.ts` — path/exec helpers
 

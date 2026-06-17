@@ -45,6 +45,38 @@ All crates share one CalVer version (`YYYY.MINOR.PATCH`) set in
 (`CeraUI/docs/APT_VERSION_CONTROL.md`). They are bumped together; the npm bindings
 package `@ceralive/cerastream` tracks the IPC schema version separately (ADR-0002 §4).
 
+## Audio switching (Phase 1.5)
+
+`AudioSwitchGraph` (`crates/cerastream-core/src/switching/audio_graph.rs`) is the audio
+mirror of the video `SwitchGraph`: it builds a live GStreamer sub-graph with two
+caps-locked audio legs behind a `fallbackswitch`, driven by the `switch-audio` IPC method
+(Task 18). Key properties:
+
+- **Caps-lock per leg** — each audio source leg is caps-negotiated once at build time so
+  the encoder never renegotiates on a switch (no PTS discontinuity from codec re-init).
+- **Gap meter** — `switch_gap_ms()` reports the inter-packet gap at the switch point,
+  validated by the A/V-sync harness (Task 21) to ≤ 40 ms (one audio frame period).
+- **Best-effort construction** — `build_audio_switch()` in the engine returns `None` if
+  the audio switcher cannot be built (e.g. no audio sources); a `None` result disables
+  `switch-audio` without taking down the video stream.
+- **IPC method** — `switch-audio` (additive, not in `V1_METHODS`) drives
+  `AudioSwitchGraph::set_active()`; unknown `audio_input_id` returns
+  `cerastream.audio.device_not_found` (-32006).
+
+### A/V-sync validation harness
+
+`crates/cerastream-core/tests/avsync_audio_switch.rs` (Task 21) is a purely-additive
+test file (no src changes) that validates A/V-sync across an audio switch:
+
+- Builds a real muxed-TS pipeline (`videotestsrc` + two `audiotestsrc` legs →
+  `fallbackswitch` → `lamemp3enc`/`mpegaudioparse` → `mpegtsmux` → `filesink`), switches
+  mid-stream, and ffprobes per-stream PTS.
+- Pinned thresholds: `AUDIO_GAP_MAX_MS = 40`, `AV_PTS_DELTA_MAX_MS = 80`,
+  `VIDEO_GAP_MAX_MS = 67`.
+- Three tests: happy-path (real pipeline), desync-detection (mid-stream PTS step →
+  174 ms gap detected), and synthetic unit test (pure PTS arrays, no pipeline).
+- Skips gracefully if ffprobe or a required GStreamer element is absent.
+
 ## Audio codec support (v1)
 
 Decision recorded from the golden-fixture audio inventory (the 126-pipeline corpus

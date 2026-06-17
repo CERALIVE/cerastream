@@ -25,8 +25,8 @@ use cerastream_ipc::messages::{
     AppliedBitrate, BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult, ListDevicesParams,
     ListDevicesResult, PlatformCaps, PreviewSessionParams, PreviewSessionResult, PreviewTier,
     PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
-    StartParams, StartResult, StopParams, StopResult, StreamState, SwitchInputParams,
-    SwitchInputResult,
+    StartParams, StartResult, StopParams, StopResult, StreamState, SwitchAudioParams,
+    SwitchAudioResult, SwitchInputParams, SwitchInputResult,
 };
 use cerastream_ipc::server::{bind_at, IpcServer};
 
@@ -65,6 +65,12 @@ impl EngineControl for NoopEngine {
             mode: p.mode,
         })
     }
+    async fn switch_audio(&self, p: SwitchAudioParams) -> Result<SwitchAudioResult, EngineError> {
+        Ok(SwitchAudioResult {
+            active_audio_input: p.audio_input_id,
+            mode: p.mode.unwrap_or_default(),
+        })
+    }
     async fn list_devices(
         &self,
         _p: Option<ListDevicesParams>,
@@ -99,6 +105,7 @@ impl EngineControl for NoopEngine {
                 },
             },
             sources: vec![],
+            audio_live_switch: Some(true),
         })
     }
 }

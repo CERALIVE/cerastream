@@ -23,7 +23,8 @@ use cerastream_ipc::messages::{
     GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
     PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams,
     ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
-    StopResult, StreamState, SwitchInputParams, SwitchInputResult, VideoSourceCap,
+    StopResult, StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
 
@@ -69,6 +70,13 @@ impl EngineControl for DemoEngine {
         Ok(SwitchInputResult {
             active_input: p.input_id,
             mode: p.mode,
+        })
+    }
+
+    async fn switch_audio(&self, p: SwitchAudioParams) -> Result<SwitchAudioResult, EngineError> {
+        Ok(SwitchAudioResult {
+            active_audio_input: p.audio_input_id,
+            mode: p.mode.unwrap_or_default(),
         })
     }
 
@@ -128,6 +136,7 @@ impl EngineControl for DemoEngine {
                 default_resolution: "1080p".into(),
                 default_framerate: 30,
             }],
+            audio_live_switch: Some(true),
         })
     }
 }
