@@ -23,16 +23,28 @@ consumed by `image-building-pipeline` (`v2/lib/fetch-debs.sh` `REPOS`).
 
 ## `Depends`
 
-`srtla`, `gstlibuvch264src`, `libgstreamer1.0-0`, `libgstreamer-plugins-base1.0-0`,
-`gstreamer1.0-plugins-base`, `-good`, `-bad` (`rtmp2sink`, `mpegtsmux`), `-ugly`
-(`x264enc` generic path). Derived from the availability matrix in
-`crates/cerastream-transport/tests/check-gst-plugins.sh` +
+`srtla`, `gstreamer1.0-libuvch264src`, `libgstreamer1.0-0`,
+`libgstreamer-plugins-base1.0-0`, `gstreamer1.0-plugins-base`, `-good`, `-bad`
+(`rtmp2sink`, `mpegtsmux`), `-ugly` (`x264enc` generic path). Derived from the
+availability matrix in `crates/cerastream-transport/tests/check-gst-plugins.sh` +
 `docs/notes/gst-plugins-packaging.md`.
 
-It does **not** `Depends: gstreamer1.0-plugins-rs` (absent on bookworm) and does
-**not** pull a distro `libsrt`: the runtime libsrt comes from the CERALIVE `srt`
-`.deb` already in the image (same as `ceracoder`), so a distro libsrt can never
-shadow the fork's ABI.
+The UVC/DJI H.264 source element is depended on by its **published Debian package
+name** `gstreamer1.0-libuvch264src` (the GStreamer-plugin naming convention emitted by
+`gstlibuvch264src/.github/workflows/publish-release.yml`), **not** the repo name
+`gstlibuvch264src` — depending on the repo name was unsatisfiable (no package by that
+name is ever produced). It is a separately-published first-party `.deb` (it ships its
+own pinned `libuvc` fork) resolved from apt.ceralive.tv at app-layer install; it is
+deliberately **not** bundled into this `.deb` — bundling would duplicate the standalone
+plugin `.so` + `libuvc.so` and cause a dpkg file-conflict.
+
+It does **not** `Depends: gstreamer1.0-plugins-rs` (absent on bookworm; the
+`fallbackswitch` `.so` is bundled). The engine dynamically links `libsrt.so.1.5`
+(ADR-0001), so the `.deb` `Depends: libsrt1.5-openssl` — the **system** libsrt from
+bookworm `main` (the openssl backend matches the build and the image runtime layer's
+`shared.list`). The CERALIVE `srt` fork is a **build-time vendored source** (the engine
+compiles against its pinned headers for ABI parity), **not** a runtime `.deb` — `srt`
+is reclassified as bookworm-main-only (it produces no `.deb`; not in `REPOS`).
 
 ## `Provides` (virtual packages)
 
