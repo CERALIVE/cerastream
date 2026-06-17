@@ -27,6 +27,9 @@ env:
   # with versions.yaml gst-plugins-rs.pin.
   GST_PLUGINS_RS_REV: "gstreamer-1.22.12"
 
+permissions:
+  contents: write
+
 jobs:
   calculate-version:
     name: Calculate Version
@@ -197,7 +200,6 @@ jobs:
             --maintainer "CERALIVE <contact@ceralive.com>" \
             --url "https://github.com/CERALIVE/cerastream" \
             --license "LicenseRef-Proprietary" \
-            --depends "srtla" \
             --depends "gstreamer1.0-libuvch264src" \
             --depends "libsrt1.5-openssl" \
             --depends "libgstreamer1.0-0" \
