@@ -40,7 +40,10 @@ use cerastream_core::preview::{
 use cerastream_core::sources::{
     CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, NullSink,
 };
-use cerastream_core::switching::{SwitchEngine, SwitchPolicy, DEFAULT_FAILOVER_TIMEOUT_MS};
+use cerastream_core::switching::{
+    AudioSwitchGraph, AudioSwitchGraphBuilder, SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS,
+    DEFAULT_FAILOVER_TIMEOUT_MS,
+};
 use cerastream_hal::{BitrateUnit, Codec, EncoderSpec, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
@@ -50,7 +53,8 @@ use cerastream_ipc::messages::{
     GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
     PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams,
     ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
-    StopResult, StreamState, SwitchInputParams, SwitchInputResult, VideoSourceCap,
+    StopResult, StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::{
@@ -68,6 +72,10 @@ const LEG_B: (&str, &str) = ("b", "smpte");
 /// Hard ceiling on a `set-bitrate` request (Kbps); above it the request is an
 /// out-of-range error rather than a silent clamp.
 const MAX_BITRATE_CEILING_KBPS: u32 = 100_000;
+
+/// GStreamer name of the `Role::AudioDelay` identity element (set by the graph
+/// builder via `identity_named("a_delay", Role::AudioDelay)`).
+const AUDIO_DELAY_ELEMENT: &str = "a_delay";
 
 fn make(factory: &str) -> Result<gst::Element, EngineError> {
     if gst::ElementFactory::find(factory).is_none() {
@@ -93,6 +101,19 @@ fn set_encoder_bitrate(encoder: &gst::Element, unit: BitrateUnit, target_kbps: u
         BitrateUnit::BitsPerSecond => target_kbps.saturating_mul(1000),
     };
     encoder.set_property("bitrate", value);
+}
+
+fn clamp_audio_delay_ms(delay_ms: u32) -> u32 {
+    delay_ms.min(cerastream_ipc::constants::AUDIO_DELAY_MAX_MS)
+}
+
+/// Apply the A/V-sync audio delay live by shifting the `a_delay` identity's
+/// buffer timestamps (`ts-offset`, in nanoseconds). A no-op when the active graph
+/// has no audio-delay element (e.g. the generic test-pattern profile).
+fn set_audio_delay(pipeline: &gst::Pipeline, delay_ms: u32) {
+    if let Some(a_delay) = pipeline.by_name(AUDIO_DELAY_ELEMENT) {
+        a_delay.set_property("ts-offset", i64::from(delay_ms) * 1_000_000);
+    }
 }
 
 fn codec_str(codec: Codec) -> &'static str {
@@ -193,6 +214,11 @@ struct Session {
     switch_engine: SwitchEngine,
     metrics: Arc<Mutex<SwitchMetrics>>,
     liveness: Arc<FrameLiveness>,
+    /// Live audio `fallbackswitch` graph (Task-17 `AudioSwitchGraph`), present
+    /// only when ≥2 audio legs are available; `switch-audio` drives its
+    /// `active-pad`. `None` ⇒ no switchable audio program (generic first-boot).
+    audio_switch: Option<AudioSwitchGraph>,
+    active_audio: Option<String>,
     min_kbps: u32,
     max_bps: Arc<AtomicI32>,
     bitrate_stop: Arc<AtomicBool>,
@@ -212,6 +238,9 @@ impl Session {
     /// the pipeline to NULL (which ends the appsink → transport sends), then close
     /// the transport, then stop the bus reader.
     fn teardown(&mut self) {
+        if let Some(audio) = self.audio_switch.as_ref() {
+            audio.stop();
+        }
         self.bitrate_stop.store(true, Ordering::Release);
         if let Some(h) = self.bitrate_thread.take() {
             let _ = h.join();
@@ -380,6 +409,9 @@ impl Engine {
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
         attach_appsink(&appsink, &transport, Arc::clone(&liveness), self.origin)?;
 
+        let audio_switch = build_audio_switch();
+        let active_audio = audio_switch.as_ref().and_then(AudioSwitchGraph::active_id);
+
         Ok(Session {
             pipeline,
             switch,
@@ -390,6 +422,8 @@ impl Engine {
             switch_engine,
             metrics,
             liveness,
+            audio_switch,
+            active_audio,
             min_kbps: params.bitrate.min_bitrate,
             max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(params.bitrate.max_bitrate))),
             bitrate_stop: Arc::new(AtomicBool::new(false)),
@@ -612,6 +646,19 @@ impl EngineControl for Engine {
             return Err(fail_idle(self, e));
         }
 
+        // The audio switch graph is a self-contained side pipeline; a failure to
+        // play it disables audio switching without taking down the video stream.
+        let audio_failed = match session.audio_switch.as_ref() {
+            Some(audio) => audio.play(Duration::from_secs(5)).is_err(),
+            None => false,
+        };
+        if audio_failed {
+            if let Some(audio) = session.audio_switch.take() {
+                audio.stop();
+            }
+            session.active_audio = None;
+        }
+
         self.spawn_threads(&mut session, algo);
 
         let active = session.active.clone();
@@ -687,6 +734,7 @@ impl EngineControl for Engine {
         &self,
         params: ReloadConfigParams,
     ) -> Result<ReloadConfigResult, EngineError> {
+        let mut applied = params.clone();
         if let Some(bitrate) = &params.bitrate {
             let mut inner = self.inner.lock().expect("engine inner poisoned");
             if let Some(session) = inner.session.as_mut() {
@@ -701,7 +749,17 @@ impl EngineControl for Engine {
                 }
             }
         }
-        Ok(ReloadConfigResult { applied: params })
+        if let Some(audio) = applied.audio.as_mut() {
+            if let Some(delay_ms) = audio.delay_ms.as_mut() {
+                let clamped = clamp_audio_delay_ms(*delay_ms);
+                let inner = self.inner.lock().expect("engine inner poisoned");
+                if let Some(session) = inner.session.as_ref() {
+                    set_audio_delay(&session.pipeline, clamped);
+                }
+                *delay_ms = clamped;
+            }
+        }
+        Ok(ReloadConfigResult { applied })
     }
 
     async fn set_bitrate(&self, params: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
@@ -780,10 +838,40 @@ impl EngineControl for Engine {
             active_input: params.input_id.clone(),
             mode: params.mode,
             reason: Some("manual".to_string()),
+            media_class: None,
         });
         Ok(SwitchInputResult {
             active_input: params.input_id,
             mode: params.mode,
+        })
+    }
+
+    async fn switch_audio(
+        &self,
+        params: SwitchAudioParams,
+    ) -> Result<SwitchAudioResult, EngineError> {
+        let mode = params.mode.unwrap_or_default();
+        let active = {
+            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
+            let graph = session
+                .audio_switch
+                .as_ref()
+                .ok_or_else(|| EngineError::AudioDeviceNotFound(params.audio_input_id.clone()))?;
+            let active = drive_audio_switch(graph, &params.audio_input_id)?;
+            session.active_audio = Some(active.clone());
+            active
+        };
+        self.publish(Event::Switch {
+            seq: 0,
+            active_input: active.clone(),
+            mode,
+            reason: Some("manual".to_string()),
+            media_class: Some(MediaClass::Audio),
+        });
+        Ok(SwitchAudioResult {
+            active_audio_input: active,
+            mode,
         })
     }
 
@@ -849,6 +937,7 @@ impl EngineControl for Engine {
                     default_framerate: d.default_framerate,
                 })
                 .collect(),
+            audio_live_switch: Some(true),
         })
     }
 }
@@ -884,6 +973,40 @@ fn parse_ice_candidate(ice: &serde_json::Value) -> Option<IceCandidate> {
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0) as u32;
     Some(IceCandidate::new(m_line, candidate))
+}
+
+/// Two audio test-tone legs the generic first-boot profile exposes, mirroring the
+/// `LEG_A`/`LEG_B` video legs.
+const AUDIO_LEG_A: (&str, &str) = ("a", "sine");
+const AUDIO_LEG_B: (&str, &str) = ("b", "ticks");
+
+/// Build the live audio `fallbackswitch` graph best-effort. Returns `None` when
+/// the audio plugins are absent (so a board without them keeps a video-only
+/// program rather than failing `start`); the returned graph is caps-locked, so a
+/// switch never renegotiates the audio encoder (PTS continuity, Task 17).
+fn build_audio_switch() -> Option<AudioSwitchGraph> {
+    let built = AudioSwitchGraph::builder(DEFAULT_AUDIO_CAPS)
+        .timeout_ms(DEFAULT_FAILOVER_TIMEOUT_MS)
+        .add_test_tone(AUDIO_LEG_A.0, AUDIO_LEG_A.1)
+        .and_then(|b| b.add_test_tone(AUDIO_LEG_B.0, AUDIO_LEG_B.1))
+        .and_then(AudioSwitchGraphBuilder::build);
+    match built {
+        Ok(graph) => Some(graph),
+        Err(e) => {
+            eprintln!("audio switch graph unavailable, audio switching disabled: {e}");
+            None
+        }
+    }
+}
+
+/// Drive the audio `fallbackswitch` `active-pad` to `id`. An unknown audio source
+/// maps onto [`EngineError::AudioDeviceNotFound`] — the audio-specific not-found
+/// error, distinct from the video [`EngineError::DeviceNotFound`].
+fn drive_audio_switch(graph: &AudioSwitchGraph, id: &str) -> Result<String, EngineError> {
+    graph
+        .set_active(id)
+        .map_err(|_| EngineError::AudioDeviceNotFound(id.to_string()))?;
+    Ok(graph.active_id().unwrap_or_else(|| id.to_string()))
 }
 
 fn build_leg(
@@ -1159,6 +1282,7 @@ mod tests {
         CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink,
     };
     use cerastream_ipc::engine::EngineControl;
+    use cerastream_ipc::error::EngineError;
 
     use super::Engine;
 
@@ -1203,6 +1327,74 @@ mod tests {
     }
 
     #[test]
+    fn audio_delay_sets_ts_offset_and_clamps_on_a_delay() {
+        use gstreamer::prelude::*;
+        gstreamer::init().expect("gst init");
+        let pipeline = gstreamer::Pipeline::new();
+        let a_delay = gstreamer::ElementFactory::make("identity")
+            .name(super::AUDIO_DELAY_ELEMENT)
+            .build()
+            .expect("identity");
+        pipeline.add(&a_delay).expect("add a_delay");
+
+        super::set_audio_delay(&pipeline, 120);
+        assert_eq!(a_delay.property::<i64>("ts-offset"), 120 * 1_000_000);
+
+        let max = cerastream_ipc::constants::AUDIO_DELAY_MAX_MS;
+        let clamped = super::clamp_audio_delay_ms(max + 5_000);
+        assert_eq!(clamped, max);
+        super::set_audio_delay(&pipeline, clamped);
+        assert_eq!(
+            a_delay.property::<i64>("ts-offset"),
+            i64::from(max) * 1_000_000
+        );
+    }
+
+    #[test]
+    fn audio_delay_is_a_noop_without_a_delay_element() {
+        gstreamer::init().expect("gst init");
+        let pipeline = gstreamer::Pipeline::new();
+        super::set_audio_delay(&pipeline, 120);
+    }
+
+    #[tokio::test]
+    async fn reload_config_clamps_audio_delay_in_applied() {
+        use cerastream_ipc::messages::{ReloadAudioConfig, ReloadConfigParams};
+        let engine = Engine::new(Config::default());
+        let res = engine
+            .reload_config(ReloadConfigParams {
+                bitrate: None,
+                srt: None,
+                audio: Some(ReloadAudioConfig {
+                    delay_ms: Some(999_999),
+                }),
+            })
+            .await
+            .expect("reload-config ok");
+        assert_eq!(
+            res.applied.audio.expect("audio echoed").delay_ms,
+            Some(cerastream_ipc::constants::AUDIO_DELAY_MAX_MS)
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_config_preserves_in_range_audio_delay() {
+        use cerastream_ipc::messages::{ReloadAudioConfig, ReloadConfigParams};
+        let engine = Engine::new(Config::default());
+        let res = engine
+            .reload_config(ReloadConfigParams {
+                bitrate: None,
+                srt: None,
+                audio: Some(ReloadAudioConfig {
+                    delay_ms: Some(120),
+                }),
+            })
+            .await
+            .expect("reload-config ok");
+        assert_eq!(res.applied.audio.expect("audio echoed").delay_ms, Some(120));
+    }
+
+    #[test]
     fn relay_protocol_default_preserves_direct_srt() {
         use cerastream_core::config::RelayProtocol;
         assert_eq!(Config::default().srt.relay_protocol, RelayProtocol::Srt);
@@ -1224,5 +1416,22 @@ mod tests {
             super::map_protocol(RelayProtocol::Rist),
             TransportProtocol::Rist
         );
+    }
+
+    #[test]
+    fn drive_audio_switch_follows_active_pad_and_rejects_unknown() {
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP drive_audio_switch: gstreamer init failed");
+            return;
+        }
+        let Some(graph) = super::build_audio_switch() else {
+            eprintln!("SKIP drive_audio_switch: audio plugins unavailable");
+            return;
+        };
+        assert_eq!(super::drive_audio_switch(&graph, "b").unwrap(), "b");
+        assert_eq!(graph.active_id().as_deref(), Some("b"));
+        let err = super::drive_audio_switch(&graph, "ghost-audio").unwrap_err();
+        assert!(matches!(err, EngineError::AudioDeviceNotFound(_)));
+        graph.stop();
     }
 }

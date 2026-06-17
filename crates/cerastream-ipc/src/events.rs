@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProcessErrorCode, ProcessErrorSource};
-use crate::messages::{CaptureDevice, EventTopic, InputMode, StreamState};
+use crate::messages::{CaptureDevice, EventTopic, InputMode, MediaClass, StreamState};
 
 /// A `device` hotplug change direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,13 +33,17 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_input: Option<String>,
     },
-    /// Active input changed (manual or failover).
+    /// Active input changed (manual or failover). `media_class` is additive
+    /// (absent on legacy video-only emitters); a `switch-audio` switch sets it to
+    /// `audio` so subscribers can tell an audio program switch from a video one.
     Switch {
         seq: u64,
         active_input: String,
         mode: InputMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_class: Option<MediaClass>,
     },
     /// `GstDeviceMonitor` hotplug.
     Device {
@@ -215,6 +219,36 @@ mod tests {
 
         let back: EventEnvelope = serde_json::from_value(v).unwrap();
         assert_eq!(back, env);
+    }
+
+    #[test]
+    fn switch_event_media_class_is_additive() {
+        let legacy = json!({
+            "type": "switch", "seq": 2, "active_input": "video1", "mode": "auto"
+        });
+        let decoded: Event = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(
+            decoded,
+            Event::Switch {
+                media_class: None,
+                ..
+            }
+        ));
+        let reencoded = serde_json::to_value(&decoded).unwrap();
+        assert!(
+            reencoded.get("media_class").is_none(),
+            "absent media_class must not serialize"
+        );
+
+        let audio = Event::Switch {
+            seq: 3,
+            active_input: "audio0".into(),
+            mode: InputMode::Manual,
+            reason: Some("manual".into()),
+            media_class: Some(MediaClass::Audio),
+        };
+        let v = serde_json::to_value(&audio).unwrap();
+        assert_eq!(v["media_class"], "audio");
     }
 
     #[test]

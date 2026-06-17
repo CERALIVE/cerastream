@@ -315,7 +315,7 @@ impl SwitchGraphBuilder {
     }
 }
 
-fn make(factory: &str) -> Result<gst::Element, GraphError> {
+pub(super) fn make(factory: &str) -> Result<gst::Element, GraphError> {
     if gst::ElementFactory::find(factory).is_none() {
         return Err(GraphError::MissingElement(factory.to_string()));
     }
@@ -327,7 +327,7 @@ fn make(factory: &str) -> Result<gst::Element, GraphError> {
         })
 }
 
-fn link(from: &gst::Element, to: &gst::Element) -> Result<(), GraphError> {
+pub(super) fn link(from: &gst::Element, to: &gst::Element) -> Result<(), GraphError> {
     from.link(to).map_err(|source| GraphError::Link {
         from: from.name().to_string(),
         to: to.name().to_string(),
@@ -463,7 +463,7 @@ fn build_terminal(
     Ok(())
 }
 
-trait CapsFromStr: Sized {
+pub(super) trait CapsFromStr: Sized {
     fn from_str_checked(s: &str) -> Result<Self, GraphError>;
 }
 

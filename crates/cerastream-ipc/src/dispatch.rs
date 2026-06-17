@@ -17,7 +17,7 @@ use crate::error::{
 use crate::messages::{
     EventTopic, HelloParams, HelloResult, ListDevicesParams, PreviewSessionParams,
     ReloadConfigParams, SetBitrateParams, StartParams, StopParams, SubscribeEventsParams,
-    SwitchInputParams,
+    SwitchAudioParams, SwitchInputParams,
 };
 use crate::protocol::{ErrorResponse, RequestId};
 
@@ -194,6 +194,15 @@ pub async fn handle_method(
                 .and_then(to_value)
                 .map(Dispatch::Reply)
         }
+        "switch-audio" => {
+            let p: SwitchAudioParams = required(params)?;
+            engine
+                .switch_audio(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
         "list-devices" => {
             let p: Option<ListDevicesParams> = optional(params)?;
             engine
@@ -265,7 +274,7 @@ mod tests {
         AppliedBitrate, BalancerAlgorithm, BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult,
         InputMode, ListDevicesResult, PlatformCaps, PreviewSessionResult, PreviewTier,
         PreviewTransport, ReloadConfigResult, SetBitrateResult, StartResult, StopResult,
-        StreamState, SwitchInputResult, VideoSourceCap,
+        StreamState, SwitchAudioResult, SwitchInputResult, VideoSourceCap,
     };
     use async_trait::async_trait;
     use serde_json::json;
@@ -329,6 +338,18 @@ mod tests {
                 mode: p.mode,
             })
         }
+        async fn switch_audio(
+            &self,
+            p: SwitchAudioParams,
+        ) -> Result<SwitchAudioResult, EngineError> {
+            if p.audio_input_id == "ghost-audio" {
+                return Err(EngineError::AudioDeviceNotFound(p.audio_input_id));
+            }
+            Ok(SwitchAudioResult {
+                active_audio_input: p.audio_input_id,
+                mode: p.mode.unwrap_or_default(),
+            })
+        }
         async fn list_devices(
             &self,
             _p: Option<ListDevicesParams>,
@@ -370,6 +391,7 @@ mod tests {
                     default_resolution: "1080p".into(),
                     default_framerate: 30,
                 }],
+                audio_live_switch: Some(true),
             })
         }
     }
@@ -538,6 +560,43 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn unknown_audio_maps_to_audio_device_not_found() {
+        let eng = MockEngine::default();
+        let err = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "switch-audio",
+            Some(json!({ "audio_input_id": "ghost-audio" })),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DispatchError::Application {
+                code: RpcErrorCode::AudioDeviceNotFound,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn switch_audio_echoes_active_audio_input() {
+        let eng = MockEngine::default();
+        let out = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "switch-audio",
+            Some(json!({ "audio_input_id": "audio1", "mode": "auto" })),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, Dispatch::Reply(v)
+            if v["active_audio_input"] == "audio1" && v["mode"] == "auto"));
     }
 
     #[tokio::test]

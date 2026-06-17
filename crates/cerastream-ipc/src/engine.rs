@@ -16,8 +16,8 @@ use crate::error::EngineError;
 use crate::messages::{
     GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, PreviewSessionParams,
     PreviewSessionResult, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
-    SetBitrateResult, StartParams, StartResult, StopParams, StopResult, SwitchInputParams,
-    SwitchInputResult,
+    SetBitrateResult, StartParams, StartResult, StopParams, StopResult, SwitchAudioParams,
+    SwitchAudioResult, SwitchInputParams, SwitchInputResult,
 };
 
 /// The control surface the IPC server drives. Implementations carry the real
@@ -47,6 +47,14 @@ pub trait EngineControl: Send + Sync + 'static {
         &self,
         params: SwitchInputParams,
     ) -> Result<SwitchInputResult, EngineError>;
+
+    /// Switch the active audio source by driving the live audio `fallbackswitch`
+    /// `active-pad` (the Task-17 `AudioSwitchGraph`). An unknown audio id returns
+    /// [`EngineError::AudioDeviceNotFound`], never the video `DeviceNotFound`.
+    async fn switch_audio(
+        &self,
+        params: SwitchAudioParams,
+    ) -> Result<SwitchAudioResult, EngineError>;
 
     /// Enumerate capture devices (`GstDeviceMonitor`, de-duped by device path).
     async fn list_devices(

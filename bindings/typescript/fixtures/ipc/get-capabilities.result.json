@@ -1,0 +1,29 @@
+{
+  "platform": {
+    "supports_h265": true,
+    "hardware_accelerated": true,
+    "max_resolution": "1920x1080"
+  },
+  "encoder": {
+    "codecs": [
+      "h265",
+      "h264"
+    ],
+    "bitrate_range": {
+      "min": 500,
+      "max": 50000,
+      "unit": "kbps"
+    }
+  },
+  "sources": [
+    {
+      "id": "hdmi",
+      "supports_audio": true,
+      "supports_resolution_override": true,
+      "supports_framerate_override": true,
+      "default_resolution": "1080p",
+      "default_framerate": 30
+    }
+  ],
+  "audio_live_switch": true
+}

@@ -30,6 +30,27 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
+## Unreleased — wire-schema `0.3.0-stub`
+
+Additive wire-schema MINOR bump (`SCHEMA_VERSION` `0.2.0-stub` → `0.3.0-stub`),
+pinned cross-language with the Rust engine and the conformance fixtures. Fully
+backward-compatible within protocol major `cerastream-ipc/1` (ADR-0002 §4).
+
+### Added
+
+- **`switch-audio` method** — the audio mirror of `switch-input`:
+  `switchAudioParamsSchema` / `SwitchAudioParams` (`audio_input_id`, optional
+  `mode`) + `switchAudioResultSchema` / `SwitchAudioResult` (`active_audio_input`,
+  `mode`). Drives the live audio `fallbackswitch`. Additive standalone schema kept
+  **out** of the frozen eight-method `V1_METHODS` / `requestSchemas` (like
+  `get-capabilities`), so the contract-count guard stays at eight.
+- **`switch` event `media_class`** — additive optional field (`"video" | "audio"`).
+  `switch-audio` sets it to `"audio"`; legacy video-only emitters omit it.
+- **Tier-1 error code `cerastream.audio.device_not_found`** (numeric `-32006`) — a
+  **distinct** code for an unknown `switch-audio` audio id, never the video
+  `cerastream.device.not_found`. The frozen Tier-1 enum grows from eight to nine
+  (additive only).
+
 ## [2026.6.0-rc.1] — 2026-06-11
 
 Full IPC client implementation (plan Task 31). The frozen v0.1.0-stub schema is

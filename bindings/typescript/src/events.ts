@@ -6,6 +6,7 @@ import {
 import {
 	captureDeviceSchema,
 	inputModeSchema,
+	mediaClassSchema,
 	streamStateSchema,
 } from "./types.js";
 
@@ -25,13 +26,15 @@ export const statusEventSchema = z.object({
 });
 export type StatusEvent = z.infer<typeof statusEventSchema>;
 
-// switch — active input changed (manual or failover)
+// switch — active input changed (manual or failover). media_class is additive
+// (absent on legacy video-only emitters); switch-audio sets it to "audio".
 export const switchEventSchema = z.object({
 	type: z.literal("switch"),
 	seq,
 	active_input: z.string(),
 	mode: inputModeSchema,
 	reason: z.string().optional(),
+	media_class: mediaClassSchema.optional(),
 });
 export type SwitchEvent = z.infer<typeof switchEventSchema>;
 

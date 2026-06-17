@@ -93,7 +93,7 @@ cargo test   -p cerastream-transport  --features rist          # sender↔receiv
 |------|----------|
 | Programmatic pipeline graph builder | `crates/cerastream-core/src/graph/` (`builder` → `GraphSpec` → `realize`) |
 | Capture-source builders + hotplug device registry | `crates/cerastream-core/src/sources/` (`spec` builders · `registry` · `monitor`) |
-| Input switching + failover state machine | `crates/cerastream-core/src/switching/` (`state` FSM · `engine` policy · `policy` · `graph` live `fallbackswitch`); spec = [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 Diagram 3. Soak/failover evidence: `cargo run --example switch-soak [-- --failover]` |
+| Input switching + failover state machine | `crates/cerastream-core/src/switching/` (`state` FSM · `engine` policy · `policy` · `graph` live video `fallbackswitch` · `audio_graph` live audio `fallbackswitch`, gated ≥2 audio sources); spec = [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 Diagram 3. Soak/failover evidence: `cargo run --example switch-soak [-- --failover]` |
 | Graph equivalence vs the 126 golden fixtures | `crates/cerastream-core/tests/golden_fixtures.rs` + [`tests/fixtures/WAIVERS.md`](tests/fixtures/WAIVERS.md) |
 | Audio codec support (v1) | [`docs/CRATES.md`](docs/CRATES.md) "Audio codec support (v1)" |
 | Approved crate set / add-a-crate policy | [`docs/CRATES.md`](docs/CRATES.md) |
@@ -125,6 +125,43 @@ cargo test   -p cerastream-transport  --features rist          # sender↔receiv
 | `InputKind` variants (source type enum) | `crates/cerastream-core/src/sources/spec.rs` — includes `UvcH264`, `UvcH265`, `Mjpeg`, `Hdmi`, `Rtmp`, `Srt`, `Test`, and others; `UvcH265` reuses the dual-codec `libuvch264src` element negotiated to `video/x-h265` |
 | HAL `supported_source_kinds()` + `bitrate_range` | `crates/cerastream-hal/src/types.rs` — `Capabilities` struct exposes `supported_source_kinds: Vec<SourceKind>` and `bitrate_range: RangeInclusive<u32>`; `PlatformProfile` is the per-board static source of truth |
 | Registry-backed `list_devices()` | `crates/cerastream/src/engine.rs` — `list_devices` wired to `DeviceRegistry` (not hardcoded stubs); registry driven by `GstDeviceMonitor` in `crates/cerastream-core/src/sources/` |
+
+## AUDIO SWITCHING (Phase 1.5)
+
+Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
+
+- **`AudioSwitchGraph`** (`crates/cerastream-core/src/switching/audio_graph.rs`): caps-locked
+  two-leg audio `fallbackswitch` graph with a gap meter (`switch_gap_ms()`). Built
+  best-effort in `Session.audio_switch`; a build failure disables audio switching without
+  affecting the video stream.
+- **`switch-audio` IPC method** (additive, not in `V1_METHODS`): drives
+  `AudioSwitchGraph::set_active()`; unknown `audio_input_id` → `cerastream.audio.device_not_found`
+  (-32006). Schema: `switchAudioParamsSchema` / `switchAudioResultSchema`.
+- **`switch.media_class`** on the `switch` event: additive optional field (`"video"` |
+  `"audio"`); absent on legacy emitters. `switch-audio` emits `Some(Audio)`;
+  `switch-input` emits `None` (behavior unchanged).
+- **`reload-config.audio.delay_ms`** (additive): live A/V-sync delay on `Role::AudioDelay`
+  (`identity name=a_delay`), applied as `ts-offset = ms × 1_000_000` ns. Clamped to
+  `AUDIO_DELAY_MAX_MS` (2000 ms). No-op on the generic test-pattern path (no `a_delay`
+  element).
+- **`get-capabilities.audio_live_switch`** flag: `Some(true)` when the audio switcher is
+  present. CeraUI gates live-audio UI on this flag (G2 guardrail — never on version string).
+- **A/V-sync harness** (`crates/cerastream-core/tests/avsync_audio_switch.rs`): three tests
+  (happy-path pipeline, desync-detection, synthetic unit). Thresholds: `AUDIO_GAP_MAX_MS=40`,
+  `AV_PTS_DELTA_MAX_MS=80`, `VIDEO_GAP_MAX_MS=67`. Skips gracefully without ffprobe.
+- **Schema version**: `SCHEMA_VERSION = "0.3.0"` (de-stubbed from `0.3.0-stub`), synced in
+  both `constants.rs` and `constants.ts`. npm package bumped to `2026.6.2`.
+
+Where to look:
+
+| Task | Location |
+|------|----------|
+| Audio switcher graph | `crates/cerastream-core/src/switching/audio_graph.rs` |
+| Audio switch IPC dispatch | `crates/cerastream-ipc/src/dispatch.rs` (`switch-audio` arm) |
+| Audio switch engine wiring | `crates/cerastream/src/engine.rs` (`drive_audio_switch`, `Session.audio_switch`) |
+| A/V-sync harness | `crates/cerastream-core/tests/avsync_audio_switch.rs` |
+| Audio switching tests | `crates/cerastream-core/tests/switching_audio.rs` |
+| Audio delay constant | `crates/cerastream-ipc/src/constants.rs` (`AUDIO_DELAY_MAX_MS`) |
 
 ## CAPABILITY CONTRACT [PARTIAL]
 

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AUDIO_DELAY_MAX_MS } from "./constants.js";
 import {
 	helloParamsSchema,
 	helloResultSchema,
@@ -55,6 +56,11 @@ export const reloadConfigParamsSchema = z.object({
 			latency_ms: z.number().int().min(100).max(10_000).optional(),
 		})
 		.optional(),
+	audio: z
+		.object({
+			delay_ms: z.number().int().min(0).max(AUDIO_DELAY_MAX_MS).optional(),
+		})
+		.optional(),
 });
 export type ReloadConfigParams = z.infer<typeof reloadConfigParamsSchema>;
 
@@ -86,6 +92,22 @@ export const switchInputResultSchema = z.object({
 	mode: inputModeSchema,
 });
 export type SwitchInputResult = z.infer<typeof switchInputResultSchema>;
+
+// ---- 5b. switch-audio (additive; the audio mirror of switch-input) ----
+// Drives the live audio fallbackswitch active-pad. Additive standalone schema
+// (like get-capabilities): kept OUT of V1_METHODS / requestSchemas so the frozen
+// eight-method contract count is unchanged. `mode` is optional (absent ⇒ manual).
+export const switchAudioParamsSchema = z.object({
+	audio_input_id: z.string(), // audio device/input identifier from list-devices
+	mode: inputModeSchema.optional(),
+});
+export type SwitchAudioParams = z.infer<typeof switchAudioParamsSchema>;
+
+export const switchAudioResultSchema = z.object({
+	active_audio_input: z.string(),
+	mode: inputModeSchema,
+});
+export type SwitchAudioResult = z.infer<typeof switchAudioResultSchema>;
 
 // ---- 6. list-devices ----
 export const listDevicesParamsSchema = z
@@ -188,6 +210,7 @@ export const getCapabilitiesResultSchema = z.object({
 	platform: platformCapsSchema,
 	encoder: encoderCapsSchema,
 	sources: z.array(videoSourceCapSchema),
+	audio_live_switch: z.boolean().optional(),
 });
 export type GetCapabilitiesResult = z.infer<typeof getCapabilitiesResultSchema>;
 

@@ -25,12 +25,14 @@ use cerastream_ipc::constants::{PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VE
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
 use cerastream_ipc::events::{DeviceChange, Event, EventEnvelope};
 use cerastream_ipc::messages::{
-    AppliedBitrate, BalancerAlgorithm, BitrateConfig, CaptureCap, CaptureDevice, EventTopic,
-    HelloParams, HelloResult, InputMode, ListDevicesParams, ListDevicesResult, MediaClass,
-    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadBitrate,
+    AppliedBitrate, BalancerAlgorithm, BitrateConfig, BitrateRangeCaps, CaptureCap, CaptureDevice,
+    EncoderCaps, EventTopic, GetCapabilitiesResult, HelloParams, HelloResult, InputMode,
+    ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps, PreviewSessionParams,
+    PreviewSessionResult, PreviewTier, PreviewTransport, ReloadAudioConfig, ReloadBitrate,
     ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, SrtConfig,
     StartParams, StartResult, StopParams, StopResult, StreamState, SubscribeEventsParams,
-    SubscribeEventsResult, SwitchInputParams, SwitchInputResult,
+    SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 
@@ -227,6 +229,9 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             balancer: Some(BalancerAlgorithm::Aimd),
         }),
         srt: None,
+        audio: Some(ReloadAudioConfig {
+            delay_ms: Some(120),
+        }),
     };
     e.method_params("reload-config", &reload);
     e.method_result(
@@ -257,6 +262,22 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         "switch-input",
         &SwitchInputResult {
             active_input: "video0".into(),
+            mode: InputMode::Manual,
+        },
+    );
+
+    // ---- 5b. switch-audio (additive) ----
+    e.method_params(
+        "switch-audio",
+        &SwitchAudioParams {
+            audio_input_id: "audio0".into(),
+            mode: Some(InputMode::Manual),
+        },
+    );
+    e.method_result(
+        "switch-audio",
+        &SwitchAudioResult {
+            active_audio_input: "audio0".into(),
             mode: InputMode::Manual,
         },
     );
@@ -307,6 +328,35 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         },
     );
 
+    // ---- 9. get-capabilities (additive) ----
+    e.method_result(
+        "get-capabilities",
+        &GetCapabilitiesResult {
+            platform: PlatformCaps {
+                supports_h265: true,
+                hardware_accelerated: true,
+                max_resolution: "1920x1080".into(),
+            },
+            encoder: EncoderCaps {
+                codecs: vec!["h265".into(), "h264".into()],
+                bitrate_range: BitrateRangeCaps {
+                    min: 500,
+                    max: 50000,
+                    unit: "kbps".into(),
+                },
+            },
+            sources: vec![VideoSourceCap {
+                id: "hdmi".into(),
+                supports_audio: true,
+                supports_resolution_override: true,
+                supports_framerate_override: true,
+                default_resolution: "1080p".into(),
+                default_framerate: 30,
+            }],
+            audio_live_switch: Some(true),
+        },
+    );
+
     // ---- events (full notification envelopes) ----
     e.event(
         EventTopic::Status,
@@ -324,6 +374,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             active_input: "video1".into(),
             mode: InputMode::Auto,
             reason: Some("failover".into()),
+            media_class: Some(MediaClass::Video),
         }),
     );
     e.event(
@@ -400,8 +451,8 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
 
     let count = e.finish();
 
-    // 2 hello + 16 method (8×2) + 7 events + 3 envelopes = 28.
-    assert_eq!(count, 28, "fixture corpus count drifted");
+    // 2 hello + 19 method (9×2 + 1 get-capabilities result, incl. additive switch-audio) + 7 events + 3 envelopes = 31.
+    assert_eq!(count, 31, "fixture corpus count drifted");
 }
 
 #[test]
