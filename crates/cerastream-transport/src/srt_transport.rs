@@ -6,18 +6,31 @@
 //! it is the exact seam a future in-process Rust bond slots into (ADR-0001 Oracle
 //! caution 2). The two differ only in endpoint + intent, never in send/stats.
 //!
-//! The live `SRTSOCKET` is held in an [`AtomicI32`] and shared lock-free by the
-//! send thread (appsink callback) and the 20 ms stats thread — the proven
-//! ceracoder / PoC-B model where `srt_send` and `srt_bstats` hit the same socket
-//! concurrently (libsrt locks internally). `stats()` never blocks behind `start`/
-//! `stop`; it reads the atomic and either talks to a live socket or returns
-//! "skip this tick".
+//! The live `SRTSOCKET` is held behind a `RwLock<Option<Arc<SrtHandle>>>`:
+//! `send`/`stats` take the read guard only long enough to clone the owning `Arc`
+//! (then release it before any FFI), while `start`/`stop` take the write guard only
+//! to swap the slot — `srt_connect` (which blocks for hundreds of ms) runs OUTSIDE
+//! the lock, so it never stalls the 20 ms stats loop. A retired socket is closed by
+//! a dedicated reaper thread once its last in-flight send/stats clone has dropped,
+//! so `srt_close` never runs on the streaming/send thread and never races a live
+//! `srt_send`/`srt_bstats` — closing the send-vs-close use-after-free the previous
+//! lock-free `AtomicI32` sharing left open.
 
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread::{JoinHandle, ThreadId};
+use std::time::Duration;
+
+use parking_lot::{Mutex, RwLock};
 
 use crate::ffi;
 use crate::srt;
 use crate::transport::{Transport, TransportConfig, TransportError, TransportStats};
+
+/// How long the reaper sleeps between strong-count polls while waiting for the last
+/// send/stats clone of a retired socket to drop. A send is a handful of synchronous
+/// `srt_send` calls, so this wait is microseconds in practice.
+const REAP_POLL: Duration = Duration::from_micros(100);
 
 /// Which named configuration of [`SrtTransport`] this is. Behaviourally identical
 /// SRT senders; the variant preserves the `SrtlaFeed` seam (ADR-0001 §c).
@@ -41,23 +54,179 @@ impl SrtRole {
     }
 }
 
+/// One owned SRT socket lifecycle: the live `SRTSOCKET` and the chunk size it was
+/// connected with, closed exactly once on `Drop`. The sender holds it as an
+/// `Arc<SrtHandle>`, so the send/stats threads clone an OWNING reference for the
+/// duration of a call — the socket cannot be closed under them. The `Test` variant
+/// swaps the FFI for a sentinel so the lifecycle (send-vs-close ordering, which
+/// thread runs the close) is assertable without libsrt.
+enum SrtHandle {
+    Live {
+        socket: ffi::SRTSOCKET,
+        /// Chunk size for `srt_send` framing (1316 full / 1128 reduced).
+        payload_size: usize,
+    },
+    #[cfg(test)]
+    Test(Arc<TestSock>),
+}
+
+impl SrtHandle {
+    /// Ship one encoded payload, segmenting it into `srt_send` chunks — the impl
+    /// owns its framing exactly as ceracoder's appsink callback does. Runs through
+    /// whichever backend this handle owns.
+    fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        match self {
+            Self::Live {
+                socket,
+                payload_size,
+            } => {
+                let chunk = (*payload_size).max(1);
+                let mut sent = 0usize;
+                for part in payload.chunks(chunk) {
+                    // SAFETY: `socket` is live for this whole call — the caller holds
+                    // an `Arc<SrtHandle>` clone and the reaper never closes a socket
+                    // whose strong_count > 1.
+                    match unsafe { srt::send(*socket, part) } {
+                        Ok(n) => sent += n as usize,
+                        Err(code) => return Err(TransportError::Send(code)),
+                    }
+                }
+                Ok(sent)
+            }
+            #[cfg(test)]
+            Self::Test(ctx) => {
+                ctx.record_send();
+                Ok(payload.len())
+            }
+        }
+    }
+
+    /// Snapshot the live socket's congestion counters (`srt_bstats(clear=1)` +
+    /// `SRTO_SNDDATA`). Unlike RIST/RTMP, SRT's stats are POLLED from the socket, so
+    /// this call touches the FFI and the caller must keep an owning `Arc` clone
+    /// alive across it.
+    fn stats(&self) -> Result<TransportStats, TransportError> {
+        match self {
+            Self::Live { socket, .. } => {
+                // SAFETY: `socket` is kept live by the caller's `Arc` clone; these are
+                // cheap non-blocking reads. A racing close cannot happen — the reaper
+                // waits for strong_count == 1 — but libsrt would surface one as Err.
+                let perf = unsafe { srt::bstats(*socket) }.map_err(TransportError::Stats)?;
+                let snd = unsafe { srt::snd_data(*socket) }.ok();
+                Ok(TransportStats {
+                    rtt_ms: perf.msRTT,
+                    send_rate_mbps: perf.mbpsSendRate,
+                    send_buf_pkts: snd,
+                    pkt_send_loss: Some(i64::from(perf.pktSndLossTotal)),
+                })
+            }
+            #[cfg(test)]
+            Self::Test(_) => Ok(TransportStats {
+                rtt_ms: 1.0,
+                send_rate_mbps: 0.0,
+                send_buf_pkts: Some(0),
+                pkt_send_loss: Some(0),
+            }),
+        }
+    }
+}
+
+impl Drop for SrtHandle {
+    fn drop(&mut self) {
+        match self {
+            // SAFETY: `socket` was produced by `srt::connect` and is owned solely by
+            // this handle (dropped exactly once). `srt::close` tolerates an invalid
+            // handle and is reached only on the reaper thread.
+            Self::Live { socket, .. } => unsafe { srt::close(*socket) },
+            #[cfg(test)]
+            Self::Test(ctx) => ctx.record_destroy(),
+        }
+    }
+}
+
+/// Closes retired [`SrtHandle`]s off the hot path. `start`/`stop` hand the previous
+/// handle here; the reaper waits until it holds the SOLE reference (no send/stats
+/// clone is mid-FFI) and only then drops it — so `srt_close` runs on the reaper
+/// thread, NEVER the streaming/send thread, and never races a `srt_send`.
+struct Reaper {
+    tx: Mutex<Option<mpsc::Sender<Arc<SrtHandle>>>>,
+    join: Mutex<Option<JoinHandle<()>>>,
+    // Read only by the test seam's `reaper_thread_id()` to prove `srt_close` runs
+    // here; the production lifecycle never needs the id.
+    #[cfg_attr(not(test), allow(dead_code))]
+    thread_id: ThreadId,
+}
+
+impl Reaper {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<Arc<SrtHandle>>();
+        let join = std::thread::Builder::new()
+            .name("srt-reaper".into())
+            .spawn(move || reap_loop(&rx))
+            .expect("spawn the SRT reaper thread");
+        let thread_id = join.thread().id();
+        Self {
+            tx: Mutex::new(Some(tx)),
+            join: Mutex::new(Some(join)),
+            thread_id,
+        }
+    }
+
+    /// Hand a retired handle to the reaper. Only after shutdown (teardown) is the
+    /// channel gone, in which case the handle drops here as a last resort.
+    fn retire(&self, handle: Arc<SrtHandle>) {
+        let guard = self.tx.lock();
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(handle);
+        }
+    }
+
+    /// Close the channel and join the thread, so every pending `srt_close` has
+    /// completed before this returns.
+    fn shutdown(&self) {
+        drop(self.tx.lock().take());
+        if let Some(join) = self.join.lock().take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn reap_loop(rx: &mpsc::Receiver<Arc<SrtHandle>>) {
+    while let Ok(handle) = rx.recv() {
+        // Spin (gently) until we are the only owner: a send/stats clone may still be
+        // mid-FFI through this socket. Dropping it here runs `srt_close` on the
+        // reaper thread, after the last send/stats has returned.
+        while Arc::strong_count(&handle) > 1 {
+            std::thread::sleep(REAP_POLL);
+        }
+        drop(handle);
+    }
+}
+
 /// The concrete SRT transport. Construct via [`SrtTransport::srt_direct`] or
 /// [`SrtTransport::srtla_feed`]; drive via the [`Transport`] trait.
-#[derive(Debug)]
 pub struct SrtTransport {
     role: SrtRole,
-    /// Live `SRTSOCKET`, or [`ffi::SRT_INVALID_SOCK`] (`-1`) when not connected.
-    sock: AtomicI32,
-    /// Chunk size for `srt_send` framing (1316 full / 1128 reduced).
-    payload_size: AtomicUsize,
+    state: RwLock<Option<Arc<SrtHandle>>>,
+    reaper: Reaper,
+}
+
+impl std::fmt::Debug for SrtTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Lock-free Debug: report the static role only, so formatting can never
+        // contend with (or deadlock against) a concurrent start/stop write guard.
+        f.debug_struct("SrtTransport")
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SrtTransport {
     fn new(role: SrtRole) -> Self {
         Self {
             role,
-            sock: AtomicI32::new(ffi::SRT_INVALID_SOCK),
-            payload_size: AtomicUsize::new(crate::transport::PAYLOAD_FULL),
+            state: RwLock::new(None),
+            reaper: Reaper::new(),
         }
     }
 
@@ -84,67 +253,72 @@ impl SrtTransport {
     /// `true` while a live SRT socket is held.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        self.sock.load(Ordering::Acquire) != ffi::SRT_INVALID_SOCK
+        self.state.read().is_some()
+    }
+
+    /// Build the new handle with NO guard held (the `build` step performs the
+    /// blocking `srt_connect`), then take the write guard ONLY to swap the slot and
+    /// hand the previous handle to the reaper — destruction never runs under the
+    /// lock or on this thread.
+    fn start_inner(
+        &self,
+        build: impl FnOnce() -> Result<SrtHandle, TransportError>,
+    ) -> Result<(), TransportError> {
+        let handle = Arc::new(build()?);
+        let old = self.state.write().replace(handle);
+        if let Some(old) = old {
+            self.reaper.retire(old);
+        }
+        Ok(())
     }
 }
 
 impl Transport for SrtTransport {
     fn start(&self, cfg: &TransportConfig) -> Result<(), TransportError> {
-        let sock = srt::connect(cfg)?;
-        self.payload_size.store(cfg.payload_size, Ordering::Release);
-        // Replace any previous socket (a reconnect drives stop→start, but be
-        // defensive) and close the old one.
-        let old = self.sock.swap(sock, Ordering::AcqRel);
-        if old != ffi::SRT_INVALID_SOCK {
-            // SAFETY: `old` was a live socket we owned and just detached.
-            unsafe { srt::close(old) };
-        }
-        Ok(())
-    }
-
-    fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
-        let sock = self.sock.load(Ordering::Acquire);
-        if sock == ffi::SRT_INVALID_SOCK {
-            return Err(TransportError::NotConnected);
-        }
-        let chunk = self.payload_size.load(Ordering::Acquire).max(1);
-
-        // Impl owns its framing: segment into `srt_send` chunks (1316 / 1128),
-        // exactly as ceracoder's appsink callback does.
-        let mut sent = 0usize;
-        for part in payload.chunks(chunk) {
-            // SAFETY: `sock` was loaded live; libsrt tolerates a concurrent close
-            // by returning an error, which we propagate.
-            match unsafe { srt::send(sock, part) } {
-                Ok(n) => sent += n as usize,
-                Err(code) => return Err(TransportError::Send(code)),
-            }
-        }
-        Ok(sent)
-    }
-
-    fn stats(&self) -> Result<TransportStats, TransportError> {
-        let sock = self.sock.load(Ordering::Acquire);
-        if sock == ffi::SRT_INVALID_SOCK {
-            return Err(TransportError::NotConnected);
-        }
-        // SAFETY: cheap, non-blocking reads on a live socket; a racing close
-        // surfaces as Err → "skip this tick".
-        let perf = unsafe { srt::bstats(sock) }.map_err(TransportError::Stats)?;
-        let snd = unsafe { srt::snd_data(sock) }.ok();
-        Ok(TransportStats {
-            rtt_ms: perf.msRTT,
-            send_rate_mbps: perf.mbpsSendRate,
-            send_buf_pkts: snd,
-            pkt_send_loss: Some(i64::from(perf.pktSndLossTotal)),
+        let payload_size = cfg.payload_size;
+        self.start_inner(|| {
+            let socket = srt::connect(cfg)?;
+            Ok(SrtHandle::Live {
+                socket,
+                payload_size,
+            })
         })
     }
 
+    fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        // Clone the owning handle under the read guard, then RELEASE the guard
+        // before any FFI: the clone keeps the socket alive for the whole send, even
+        // if stop()/start() retire it concurrently.
+        let handle = {
+            let guard = self.state.read();
+            match guard.as_ref() {
+                Some(handle) => Arc::clone(handle),
+                None => return Err(TransportError::NotConnected),
+            }
+        };
+        handle.send(payload)
+    }
+
+    fn stats(&self) -> Result<TransportStats, TransportError> {
+        // Same discipline as send: keep an owning clone alive across the bstats /
+        // snd_data FFI, so a concurrent stop()/start() cannot close the socket
+        // mid-read.
+        let handle = {
+            let guard = self.state.read();
+            match guard.as_ref() {
+                Some(handle) => Arc::clone(handle),
+                None => return Err(TransportError::NotConnected),
+            }
+        };
+        handle.stats()
+    }
+
     fn stop(&self) {
-        let sock = self.sock.swap(ffi::SRT_INVALID_SOCK, Ordering::AcqRel);
-        if sock != ffi::SRT_INVALID_SOCK {
-            // SAFETY: we exclusively detached `sock`; close is idempotent.
-            unsafe { srt::close(sock) };
+        // Pull the handle under the write guard, release it, then retire the old
+        // handle to the reaper — never close under the lock or on this thread.
+        let old = self.state.write().take();
+        if let Some(old) = old {
+            self.reaper.retire(old);
         }
     }
 }
@@ -152,6 +326,228 @@ impl Transport for SrtTransport {
 impl Drop for SrtTransport {
     fn drop(&mut self) {
         self.stop();
+        // Signal the reaper to drain and join it, so any in-flight `srt_close`
+        // completes before this sender is gone.
+        self.reaper.shutdown();
+    }
+}
+
+/// A one-shot rendezvous run inside the sentinel's first send, used by
+/// `srt_lifecycle_race` to land a `stop()` between the send's `Arc` clone and its
+/// write to the socket.
+#[cfg(test)]
+type SendGate = Box<dyn FnOnce() + Send>;
+
+/// Sentinel that stands in for an SRT socket so the lifecycle is assertable without
+/// libsrt: it records whether any send landed AFTER the close and on WHICH thread
+/// the close ran. A test keeps its own `Arc<TestSock>`, so the sentinel survives the
+/// handle's destruction to be inspected — modelling a closed socket that, in the
+/// pre-fix code, a racing send would have touched.
+#[cfg(test)]
+pub(crate) struct TestSock {
+    destroyed: std::sync::atomic::AtomicBool,
+    sends_after_destroy: std::sync::atomic::AtomicUsize,
+    destroy_thread: Mutex<Option<ThreadId>>,
+    on_first_send: Mutex<Option<SendGate>>,
+}
+
+#[cfg(test)]
+impl TestSock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            destroyed: std::sync::atomic::AtomicBool::new(false),
+            sends_after_destroy: std::sync::atomic::AtomicUsize::new(0),
+            destroy_thread: Mutex::new(None),
+            on_first_send: Mutex::new(None),
+        })
+    }
+
+    fn set_send_gate(&self, gate: SendGate) {
+        *self.on_first_send.lock() = Some(gate);
+    }
+
+    fn record_send(&self) {
+        use std::sync::atomic::Ordering;
+        // Run the one-shot rendezvous (lock released first) before observing the
+        // destroyed flag, so the test can interleave stop()+retire here.
+        let gate = self.on_first_send.lock().take();
+        if let Some(gate) = gate {
+            gate();
+        }
+        if self.destroyed.load(Ordering::Acquire) {
+            self.sends_after_destroy.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_destroy(&self) {
+        use std::sync::atomic::Ordering;
+        // Record the FIRST closer's thread (idempotent): the fix closes exactly
+        // once, on the reaper; a pre-fix inline close would pin the caller thread.
+        let mut slot = self.destroy_thread.lock();
+        if slot.is_none() {
+            *slot = Some(std::thread::current().id());
+        }
+        self.destroyed.store(true, Ordering::Release);
+    }
+
+    fn sends_after_destroy(&self) -> usize {
+        self.sends_after_destroy
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn destroy_thread(&self) -> Option<ThreadId> {
+        *self.destroy_thread.lock()
+    }
+}
+
+#[cfg(test)]
+impl SrtTransport {
+    /// Install a sentinel-backed handle through the SAME slot production uses, so
+    /// `send`/`stats`/`stop`/`Drop` exercise the real guard + reaper path.
+    fn install_test_handle(&self, ctx: Arc<TestSock>) {
+        let handle = Arc::new(SrtHandle::Test(ctx));
+        let old = self.state.write().replace(handle);
+        if let Some(old) = old {
+            self.reaper.retire(old);
+        }
+    }
+
+    /// Drive the real `start` swap path with a `connect` step that runs `block`
+    /// (e.g. waits on a barrier) instead of `srt_connect`, so a test can prove the
+    /// blocking connect happens OUTSIDE the write guard.
+    fn start_blocking(
+        &self,
+        ctx: Arc<TestSock>,
+        block: impl FnOnce(),
+    ) -> Result<(), TransportError> {
+        self.start_inner(|| {
+            block();
+            Ok(SrtHandle::Test(ctx))
+        })
+    }
+
+    fn reaper_thread_id(&self) -> ThreadId {
+        self.reaper.thread_id
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    /// Deterministic proof that `start`'s `srt_connect` runs OUTSIDE the write
+    /// guard: with a live handle already installed, a reconnect whose connect blocks
+    /// must NOT stall `stats()`/`send()` on the existing socket. A pre-fix design
+    /// that held the write guard across `srt_connect` would block every reader here,
+    /// so the watchdog below times out (RED). The fix builds the new socket before
+    /// taking the write guard, so the slot still holds the first handle and readers
+    /// proceed (GREEN).
+    #[test]
+    fn connect_runs_outside_write_guard() {
+        let srt = Arc::new(SrtTransport::srt_direct());
+        srt.install_test_handle(TestSock::new());
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let connector = {
+            let srt = Arc::clone(&srt);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            std::thread::spawn(move || {
+                srt.start_blocking(TestSock::new(), move || {
+                    entered.wait();
+                    release.wait();
+                })
+                .expect("reconnect start succeeds once unblocked");
+            })
+        };
+
+        entered.wait(); // the connect is now in-flight (blocked at `release`)
+
+        let (tx, rx) = mpsc::channel();
+        let probe = {
+            let srt = Arc::clone(&srt);
+            std::thread::spawn(move || {
+                let stats_ok = srt.stats().is_ok();
+                let send_ok = srt.send(&[0x47u8; 188]).is_ok();
+                let _ = tx.send((stats_ok, send_ok));
+            })
+        };
+
+        let (stats_ok, send_ok) = rx.recv_timeout(Duration::from_secs(5)).expect(
+            "stats()/send() blocked behind an in-progress connect — connect is holding the guard",
+        );
+        assert!(
+            stats_ok,
+            "stats() must succeed on the live handle while a reconnect is connecting"
+        );
+        assert!(
+            send_ok,
+            "send() must succeed on the live handle while a reconnect is connecting"
+        );
+
+        release.wait();
+        probe.join().expect("probe thread joins");
+        connector.join().expect("connector thread joins");
+        assert!(srt.is_connected());
+    }
+
+    /// Deterministic send-vs-stop race (C7): a barrier forces `stop()` to retire the
+    /// socket in the window between a `send`'s `Arc` clone and its write. The
+    /// lifecycle guard must (i) keep the socket alive so NO send lands after close,
+    /// and (ii) run the close on the reaper thread, never the caller/streaming
+    /// thread. On the pre-fix `AtomicI32` design — where `send` loaded a raw socket
+    /// with no keep-alive and `stop` called `srt_close` inline on the caller thread
+    /// — both assertions fail (a send touches the closed socket; the close runs on
+    /// the caller).
+    #[test]
+    fn srt_lifecycle_race() {
+        let ctx = TestSock::new();
+        let reaper_id;
+        {
+            let srt = Arc::new(SrtTransport::srt_direct());
+            reaper_id = srt.reaper_thread_id();
+            srt.install_test_handle(Arc::clone(&ctx));
+
+            let cloned = Arc::new(Barrier::new(2));
+            let released = Arc::new(Barrier::new(2));
+            {
+                let cloned = Arc::clone(&cloned);
+                let released = Arc::clone(&released);
+                ctx.set_send_gate(Box::new(move || {
+                    cloned.wait();
+                    released.wait();
+                }));
+            }
+
+            let sender = {
+                let srt = Arc::clone(&srt);
+                std::thread::spawn(move || {
+                    srt.send(&[0x47u8; 188])
+                        .expect("send must accept the buffer");
+                })
+            };
+
+            cloned.wait(); // the send now holds an Arc clone of the handle
+            srt.stop(); // retire the handle while the send is mid-flight
+            released.wait(); // let the send perform its write
+            sender.join().expect("send thread joins");
+            // `srt` drops here: shutdown drains + joins the reaper, so the sentinel's
+            // close has completed before the assertions below.
+        }
+
+        assert_eq!(
+            ctx.sends_after_destroy(),
+            0,
+            "a send landed after srt_close — the send-vs-stop race is still open"
+        );
+        assert_eq!(
+            ctx.destroy_thread(),
+            Some(reaper_id),
+            "srt_close must run on the dedicated reaper thread, never the streaming thread"
+        );
     }
 }
 
@@ -160,9 +556,8 @@ mod loopback_tests {
     use super::*;
     use crate::srt::test_listener::Listener;
     use crate::transport::TransportConfig;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
 
     /// A buffer of well-formed 188-byte MPEG-TS packets (sync byte `0x47`). Not a
     /// decodable stream — just correct framing for the real `srt_send` path.
