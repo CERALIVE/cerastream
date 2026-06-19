@@ -25,10 +25,14 @@ use crate::transport::TransportConfig;
 mod imp {
     use std::ffi::CString;
     use std::os::raw::{c_int, c_void};
-    use std::ptr;
-    use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
-    use std::sync::OnceLock;
-    use std::time::Instant;
+    use std::ptr::{self, NonNull};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::sync::{Arc, OnceLock};
+    use std::thread::{JoinHandle, ThreadId};
+    use std::time::{Duration, Instant};
+
+    use parking_lot::{Mutex, RwLock};
 
     use crate::rist_ffi;
     use crate::transport::{Transport, TransportConfig, TransportError, TransportStats};
@@ -52,15 +56,160 @@ mod imp {
         *BASE.get_or_init(Instant::now)
     }
 
-    /// The concrete RIST simple-profile sender. The live `rist_ctx` is held in an
-    /// [`AtomicPtr`] and shared lock-free by the send thread (appsink callback) and
-    /// the 20 ms stats thread — the same model as [`SrtTransport`](crate::SrtTransport),
-    /// since librist serializes internally. The logging settings outlive the context
-    /// they were handed to, so they are owned alongside it and freed only after
-    /// `rist_destroy`.
+    /// How long the reaper sleeps between strong-count polls while waiting for the
+    /// last send/stats clone of a retired context to drop. A send is a handful of
+    /// synchronous librist writes, so this wait is microseconds in practice.
+    const REAP_POLL: Duration = Duration::from_micros(100);
+
+    /// One owned librist lifecycle: the live `rist_ctx` and the logging settings it
+    /// references, freed together exactly once on `Drop`. The sender holds it as an
+    /// `Arc<RistHandle>`, so the send/stats threads clone an OWNING reference for the
+    /// duration of a call — the context cannot be destroyed under them. The `Test`
+    /// variant swaps the FFI for a sentinel so the lifecycle (send-vs-destroy
+    /// ordering, which thread runs the destroy) is assertable without librist.
+    enum RistHandle {
+        Live {
+            ctx: NonNull<rist_ffi::rist_ctx>,
+            logging: NonNull<rist_ffi::rist_logging_settings>,
+        },
+        #[cfg(test)]
+        Test(Arc<TestCtx>),
+    }
+
+    // SAFETY: the only non-Send/Sync fields are the librist context + its logging
+    // settings (raw `NonNull`s). librist serializes its own context internally — the
+    // same property the previous `AtomicPtr` sharing relied on — and the lifecycle
+    // guard destroys the context exactly once, on the reaper thread, only after every
+    // sharer has dropped its `Arc` clone. Sharing `&RistHandle` across the send,
+    // stats, and reaper threads is therefore sound.
+    unsafe impl Send for RistHandle {}
+    unsafe impl Sync for RistHandle {}
+
+    impl RistHandle {
+        /// Ship one encoded payload, segmenting it into TS-aligned RTP packets (the
+        /// same framing the SRT path applies). Runs through whichever backend this
+        /// handle owns.
+        fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+            match self {
+                Self::Live { ctx, .. } => {
+                    let mut sent = 0usize;
+                    for part in payload.chunks(RIST_RTP_TS_CHUNK) {
+                        // SAFETY: zero-init plain data; set only the two input fields
+                        // librist reads for a sender write (ts_ntp/seq are populated
+                        // by the lib).
+                        let mut block: rist_ffi::rist_data_block = unsafe { std::mem::zeroed() };
+                        block.payload = part.as_ptr().cast::<c_void>();
+                        block.payload_len = part.len();
+                        // SAFETY: `ctx` is live for this whole call — the caller holds
+                        // an `Arc<RistHandle>` clone and the reaper never destroys a
+                        // handle whose strong_count > 1. librist copies the payload
+                        // synchronously (V1, see PR notes), so `part` need not outlive
+                        // the call.
+                        let n = unsafe { rist_ffi::rist_sender_data_write(ctx.as_ptr(), &block) };
+                        if n < 0 {
+                            return Err(TransportError::Send(n));
+                        }
+                        sent += n as usize;
+                    }
+                    Ok(sent)
+                }
+                #[cfg(test)]
+                Self::Test(ctx) => {
+                    ctx.record_write();
+                    Ok(payload.len())
+                }
+            }
+        }
+    }
+
+    impl Drop for RistHandle {
+        fn drop(&mut self) {
+            match self {
+                Self::Live { ctx, logging } => {
+                    // SAFETY: both pointers were produced by `connect` and are owned
+                    // solely by this handle (dropped exactly once). Destroy the
+                    // context BEFORE freeing the logging it referenced — librist may
+                    // touch the logging pointer while tearing the context down.
+                    unsafe {
+                        rist_ffi::rist_destroy(ctx.as_ptr());
+                        drop(Box::from_raw(logging.as_ptr()));
+                    }
+                }
+                #[cfg(test)]
+                Self::Test(ctx) => ctx.record_destroy(),
+            }
+        }
+    }
+
+    /// Destroys retired [`RistHandle`]s off the hot path. `start`/`stop` hand the
+    /// previous handle here; the reaper waits until it holds the SOLE reference (no
+    /// send/stats clone is mid-FFI) and only then drops it — so `rist_destroy` runs
+    /// on the reaper thread, NEVER the streaming/send thread, and never races a write.
+    struct Reaper {
+        tx: Mutex<Option<mpsc::Sender<Arc<RistHandle>>>>,
+        join: Mutex<Option<JoinHandle<()>>>,
+        // Read only by the test seam's `reaper_thread_id()` to prove `rist_destroy`
+        // runs here; the production lifecycle never needs the id.
+        #[cfg_attr(not(test), allow(dead_code))]
+        thread_id: ThreadId,
+    }
+
+    impl Reaper {
+        fn new() -> Self {
+            let (tx, rx) = mpsc::channel::<Arc<RistHandle>>();
+            let join = std::thread::Builder::new()
+                .name("rist-reaper".into())
+                .spawn(move || reap_loop(&rx))
+                .expect("spawn the RIST reaper thread");
+            let thread_id = join.thread().id();
+            Self {
+                tx: Mutex::new(Some(tx)),
+                join: Mutex::new(Some(join)),
+                thread_id,
+            }
+        }
+
+        /// Hand a retired handle to the reaper. Only after shutdown (teardown) is the
+        /// channel gone, in which case the handle drops here as a last resort.
+        fn retire(&self, handle: Arc<RistHandle>) {
+            let guard = self.tx.lock();
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(handle);
+            }
+        }
+
+        /// Close the channel and join the thread, so every pending `rist_destroy`
+        /// has completed before this returns.
+        fn shutdown(&self) {
+            drop(self.tx.lock().take());
+            if let Some(join) = self.join.lock().take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn reap_loop(rx: &mpsc::Receiver<Arc<RistHandle>>) {
+        while let Ok(handle) = rx.recv() {
+            // Spin (gently) until we are the only owner: a send/stats clone may still
+            // be mid-FFI through this context. Dropping it here runs `rist_destroy` on
+            // the reaper thread, after the last write has returned.
+            while Arc::strong_count(&handle) > 1 {
+                std::thread::sleep(REAP_POLL);
+            }
+            drop(handle);
+        }
+    }
+
+    /// The concrete RIST simple-profile sender. The live context is held behind a
+    /// `RwLock<Option<Arc<RistHandle>>>`: `send`/`stats` take the read guard only long
+    /// enough to clone the owning `Arc` (then release it before any FFI), while
+    /// `start`/`stop` take the write guard only to swap the slot — the librist
+    /// `connect`/`destroy` calls run OUTSIDE the lock. A retired handle is destroyed
+    /// by the dedicated [`Reaper`], closing the send-vs-destroy use-after-free the
+    /// previous lock-free `AtomicPtr` had.
     pub struct Rist {
-        ctx: AtomicPtr<rist_ffi::rist_ctx>,
-        logging: AtomicPtr<rist_ffi::rist_logging_settings>,
+        state: RwLock<Option<Arc<RistHandle>>>,
+        reaper: Reaper,
         bytes_sent: AtomicU64,
         start_ns: AtomicU64,
     }
@@ -69,8 +218,8 @@ mod imp {
         #[must_use]
         pub fn new() -> Self {
             Self {
-                ctx: AtomicPtr::new(ptr::null_mut()),
-                logging: AtomicPtr::new(ptr::null_mut()),
+                state: RwLock::new(None),
+                reaper: Reaper::new(),
                 bytes_sent: AtomicU64::new(0),
                 start_ns: AtomicU64::new(0),
             }
@@ -78,21 +227,14 @@ mod imp {
 
         #[must_use]
         pub fn is_connected(&self) -> bool {
-            !self.ctx.load(Ordering::Acquire).is_null()
+            self.state.read().is_some()
         }
 
-        /// Build a started librist simple-profile sender aimed at `host:port`.
-        /// Returns the live context + its owned logging settings, cleaning up every
-        /// partial allocation on any failure (no leak on the error path).
-        fn connect(
-            cfg: &TransportConfig,
-        ) -> Result<
-            (
-                *mut rist_ffi::rist_ctx,
-                *mut rist_ffi::rist_logging_settings,
-            ),
-            TransportError,
-        > {
+        /// Build a started librist simple-profile sender aimed at `host:port`,
+        /// returning an owned handle and cleaning up every partial allocation on any
+        /// failure (no leak on the error path). Holds NO lock — the caller swaps it
+        /// into the slot afterwards.
+        fn connect(cfg: &TransportConfig) -> Result<RistHandle, TransportError> {
             // Simple profile reserves the odd port+1 for RTCP, so the data port must
             // be even (VSF TR-06-1) — reject odd before any FFI work.
             if !cfg.port.is_multiple_of(2) {
@@ -143,7 +285,12 @@ mod imp {
                 return Err(TransportError::Connect(ERR_START));
             }
 
-            Ok((ctx, logging))
+            // SAFETY: ctx was checked non-null above; `Box::into_raw` never yields
+            // null. Both are live and now owned by the returned handle.
+            Ok(RistHandle::Live {
+                ctx: unsafe { NonNull::new_unchecked(ctx) },
+                logging: unsafe { NonNull::new_unchecked(logging) },
+            })
         }
     }
 
@@ -214,13 +361,16 @@ mod imp {
 
     impl Transport for Rist {
         fn start(&self, cfg: &TransportConfig) -> Result<(), TransportError> {
-            let (ctx, logging) = Self::connect(cfg)?;
-            // Commit, then tear down any previous context (a reconnect drives
-            // stop→start, but be defensive). Destroy the old context before freeing
-            // its logging, mirroring `cleanup`'s order.
-            let old_ctx = self.ctx.swap(ctx, Ordering::AcqRel);
-            let old_logging = self.logging.swap(logging, Ordering::AcqRel);
-            cleanup(old_ctx, old_logging);
+            // Build + connect with NO guard held, so the librist FFI never runs under
+            // the lock the send/stats hot paths take.
+            let handle = Arc::new(Self::connect(cfg)?);
+            // Swap the slot under the write guard, then release it BEFORE retiring the
+            // old handle — destruction must not run under the lock (a reconnect drives
+            // stop→start, but be defensive about a leftover context).
+            let old = self.state.write().replace(handle);
+            if let Some(old) = old {
+                self.reaper.retire(old);
+            }
             self.bytes_sent.store(0, Ordering::Relaxed);
             self.start_ns
                 .store(base().elapsed().as_nanos() as u64, Ordering::Release);
@@ -228,36 +378,28 @@ mod imp {
         }
 
         fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
-            let ctx = self.ctx.load(Ordering::Acquire);
-            if ctx.is_null() {
-                return Err(TransportError::NotConnected);
-            }
-            // Impl owns its framing: one RTP packet per write, segmented to a
-            // TS-aligned MTU-friendly chunk, exactly as the SRT path chunks srt_send.
-            let mut sent = 0usize;
-            for part in payload.chunks(RIST_RTP_TS_CHUNK) {
-                // SAFETY: zero-init plain data; set only the two input fields librist
-                // reads for a sender write (ts_ntp/seq are populated by the lib).
-                let mut block: rist_ffi::rist_data_block = unsafe { std::mem::zeroed() };
-                block.payload = part.as_ptr().cast::<c_void>();
-                block.payload_len = part.len();
-                // SAFETY: ctx was loaded live; librist tolerates a concurrent stop by
-                // returning an error, which we propagate.
-                let n = unsafe { rist_ffi::rist_sender_data_write(ctx, &block) };
-                if n < 0 {
-                    return Err(TransportError::Send(n));
+            // Clone the owning handle under the read guard, then RELEASE the guard
+            // before any FFI: the clone keeps the context alive for the whole send,
+            // even if stop()/start() retire it concurrently.
+            let handle = {
+                let guard = self.state.read();
+                match guard.as_ref() {
+                    Some(handle) => Arc::clone(handle),
+                    None => return Err(TransportError::NotConnected),
                 }
-                sent += n as usize;
-            }
+            };
+            let sent = handle.send(payload)?;
             self.bytes_sent.fetch_add(sent as u64, Ordering::Relaxed);
             Ok(sent)
         }
 
         fn stats(&self) -> Result<TransportStats, TransportError> {
             // librist surfaces RTT/retransmit counters through a push callback, not a
-            // poll, so the lock-free signal this tick is the egress-rate estimate —
-            // the same honest shape the RTMP transport reports.
-            if self.ctx.load(Ordering::Acquire).is_null() {
+            // poll, so stats makes NO FFI call on the context — it only confirms a
+            // live handle exists (read guard, released immediately; no Arc clone
+            // needed since there is no ctx call to keep alive) and reports the
+            // lock-free egress-rate estimate, the same honest shape RTMP reports.
+            if self.state.read().is_none() {
                 return Err(TransportError::NotConnected);
             }
             let start_ns = self.start_ns.load(Ordering::Acquire);
@@ -278,15 +420,104 @@ mod imp {
         }
 
         fn stop(&self) {
-            let ctx = self.ctx.swap(ptr::null_mut(), Ordering::AcqRel);
-            let logging = self.logging.swap(ptr::null_mut(), Ordering::AcqRel);
-            cleanup(ctx, logging);
+            // Pull the handle under the write guard, release it, then retire the old
+            // handle to the reaper — never destroy under the lock or on this thread.
+            let old = self.state.write().take();
+            if let Some(old) = old {
+                self.reaper.retire(old);
+            }
         }
     }
 
     impl Drop for Rist {
         fn drop(&mut self) {
             self.stop();
+            // Signal the reaper to drain and join it, so any in-flight `rist_destroy`
+            // completes before this sender is gone.
+            self.reaper.shutdown();
+        }
+    }
+
+    /// A one-shot rendezvous run inside the sentinel's first write, used by
+    /// `rist_lifecycle_race` to land a `stop()` between the send's `Arc` clone and
+    /// its write to the context.
+    #[cfg(test)]
+    type WriteGate = Box<dyn FnOnce() + Send>;
+
+    /// Sentinel that stands in for a librist context so the lifecycle is assertable
+    /// without librist: it records whether any write landed AFTER the destroy and on
+    /// WHICH thread the destroy ran. The test keeps its own `Arc<TestCtx>`, so the
+    /// sentinel survives the handle's destruction to be inspected — modelling a freed
+    /// librist context that, in the pre-fix code, a racing write would have touched.
+    #[cfg(test)]
+    pub(crate) struct TestCtx {
+        destroyed: std::sync::atomic::AtomicBool,
+        writes_after_destroy: std::sync::atomic::AtomicUsize,
+        destroy_thread: Mutex<Option<ThreadId>>,
+        on_first_write: Mutex<Option<WriteGate>>,
+    }
+
+    #[cfg(test)]
+    impl TestCtx {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                destroyed: std::sync::atomic::AtomicBool::new(false),
+                writes_after_destroy: std::sync::atomic::AtomicUsize::new(0),
+                destroy_thread: Mutex::new(None),
+                on_first_write: Mutex::new(None),
+            })
+        }
+
+        fn set_write_gate(&self, gate: WriteGate) {
+            *self.on_first_write.lock() = Some(gate);
+        }
+
+        fn record_write(&self) {
+            // Run the one-shot rendezvous (lock released first) before observing the
+            // destroyed flag, so the test can interleave stop()+retire here.
+            let gate = self.on_first_write.lock().take();
+            if let Some(gate) = gate {
+                gate();
+            }
+            if self.destroyed.load(Ordering::Acquire) {
+                self.writes_after_destroy.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn record_destroy(&self) {
+            // Record the FIRST destroyer's thread (idempotent): the fix destroys
+            // exactly once, on the reaper; a pre-fix inline destroy would pin the
+            // caller thread here and be caught.
+            let mut slot = self.destroy_thread.lock();
+            if slot.is_none() {
+                *slot = Some(std::thread::current().id());
+            }
+            self.destroyed.store(true, Ordering::Release);
+        }
+
+        fn writes_after_destroy(&self) -> usize {
+            self.writes_after_destroy.load(Ordering::Acquire)
+        }
+
+        fn destroy_thread(&self) -> Option<ThreadId> {
+            *self.destroy_thread.lock()
+        }
+    }
+
+    #[cfg(test)]
+    impl Rist {
+        /// Install a sentinel-backed handle through the SAME slot production uses, so
+        /// `send`/`stop`/`Drop` exercise the real guard + reaper path.
+        fn install_test_handle(&self, ctx: Arc<TestCtx>) {
+            let handle = Arc::new(RistHandle::Test(ctx));
+            let old = self.state.write().replace(handle);
+            if let Some(old) = old {
+                self.reaper.retire(old);
+            }
+        }
+
+        fn reaper_thread_id(&self) -> ThreadId {
+            self.reaper.thread_id
         }
     }
 
@@ -442,6 +673,65 @@ mod imp {
                 "simple profile must reject an odd data port"
             );
             assert!(!tx.is_connected());
+        }
+
+        /// Deterministic send-vs-destroy race (C1): a barrier forces `stop()` to
+        /// retire the context in the window between a `send`'s `Arc` clone and its
+        /// write. The lifecycle guard must (i) keep the context alive so NO write
+        /// lands after destroy, and (ii) run the destroy on the reaper thread, never
+        /// the caller/streaming thread. On the pre-fix `AtomicPtr` design — where
+        /// `send` loaded a raw pointer with no keep-alive and `stop` called
+        /// `rist_destroy` inline on the caller thread — both assertions fail (a write
+        /// touches the freed context; the destroy runs on the caller). See the PR
+        /// notes / evidence for the captured red run of that simulated pre-fix path.
+        #[test]
+        fn rist_lifecycle_race() {
+            use std::sync::Barrier;
+
+            let ctx = TestCtx::new();
+            let reaper_id;
+            {
+                let rist = Arc::new(Rist::new());
+                reaper_id = rist.reaper_thread_id();
+                rist.install_test_handle(Arc::clone(&ctx));
+
+                let cloned = Arc::new(Barrier::new(2));
+                let released = Arc::new(Barrier::new(2));
+                {
+                    let cloned = Arc::clone(&cloned);
+                    let released = Arc::clone(&released);
+                    ctx.set_write_gate(Box::new(move || {
+                        cloned.wait();
+                        released.wait();
+                    }));
+                }
+
+                let sender = {
+                    let rist = Arc::clone(&rist);
+                    std::thread::spawn(move || {
+                        rist.send(&[0x47u8; 188])
+                            .expect("send must accept the buffer");
+                    })
+                };
+
+                cloned.wait(); // the send now holds an Arc clone of the handle
+                rist.stop(); // retire the handle while the send is mid-flight
+                released.wait(); // let the send perform its write
+                sender.join().expect("send thread joins");
+                // `rist` drops here: shutdown drains + joins the reaper, so the
+                // sentinel's destroy has completed before the assertions below.
+            }
+
+            assert_eq!(
+                ctx.writes_after_destroy(),
+                0,
+                "a write landed after rist_destroy — the send-vs-destroy race is still open"
+            );
+            assert_eq!(
+                ctx.destroy_thread(),
+                Some(reaper_id),
+                "rist_destroy must run on the dedicated reaper thread, never the streaming thread"
+            );
         }
     }
 }
