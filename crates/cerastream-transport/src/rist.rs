@@ -155,16 +155,43 @@ mod imp {
 
     /// Destroy a live context then free the logging settings it referenced — order
     /// matters: librist may touch the logging pointer while tearing the context down.
+    /// If `rist_destroy` reports failure the context may still reference `logging`,
+    /// so the settings are LEAKED (and logged) rather than freed — a bounded
+    /// one-time leak is the safe trade against a use-after-free.
     fn cleanup(ctx: *mut rist_ffi::rist_ctx, logging: *mut rist_ffi::rist_logging_settings) {
-        // SAFETY: both pointers were produced by this module; double-free is avoided
-        // because every caller passes ownership exactly once.
-        unsafe {
-            if !ctx.is_null() {
-                rist_ffi::rist_destroy(ctx);
-            }
-            if !logging.is_null() {
-                drop(Box::from_raw(logging));
-            }
+        cleanup_with(
+            ctx.is_null(),
+            logging.is_null(),
+            // SAFETY: `ctx` was produced by this module and passed in exactly once,
+            // so destroying it here is not a double-free.
+            || unsafe { rist_ffi::rist_destroy(ctx) },
+            // SAFETY: `logging` is a live `Box::into_raw` pointer from this module;
+            // only reached on a clean destroy, when librist no longer references it.
+            || unsafe { drop(Box::from_raw(logging)) },
+        );
+    }
+
+    /// Core of [`cleanup`], parameterized over the destroy FFI and the logging free
+    /// so the leak-on-failure path is unit-testable without a real librist context.
+    /// `rist_destroy` returns 0 on success and a negative code on failure; the
+    /// logging settings are freed only on a clean (`rc == 0`) teardown, otherwise
+    /// leaked to avoid touching memory librist may still reference.
+    fn cleanup_with(
+        ctx_is_null: bool,
+        logging_is_null: bool,
+        destroy: impl FnOnce() -> c_int,
+        free_logging: impl FnOnce(),
+    ) {
+        let destroy_rc = if ctx_is_null { 0 } else { destroy() };
+        if logging_is_null {
+            return;
+        }
+        if destroy_rc == 0 {
+            free_logging();
+        } else {
+            eprintln!(
+                "cerastream-transport: rist_destroy failed (code {destroy_rc}); leaking logging settings to avoid use-after-free"
+            );
         }
     }
 
@@ -442,6 +469,26 @@ mod imp {
                 "simple profile must reject an odd data port"
             );
             assert!(!tx.is_connected());
+        }
+
+        #[test]
+        fn cleanup_leaks_logging_when_destroy_fails() {
+            let freed = std::cell::Cell::new(false);
+            cleanup_with(false, false, || -1, || freed.set(true));
+            assert!(
+                !freed.get(),
+                "logging must be leaked (not freed) when rist_destroy fails, or it is a use-after-free"
+            );
+        }
+
+        #[test]
+        fn cleanup_frees_logging_when_destroy_succeeds() {
+            let freed = std::cell::Cell::new(false);
+            cleanup_with(false, false, || 0, || freed.set(true));
+            assert!(
+                freed.get(),
+                "logging must be freed once rist_destroy succeeds and the context lets go of it"
+            );
         }
     }
 }

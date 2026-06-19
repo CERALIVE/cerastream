@@ -96,8 +96,9 @@ impl Transport for SrtTransport {
         // defensive) and close the old one.
         let old = self.sock.swap(sock, Ordering::AcqRel);
         if old != ffi::SRT_INVALID_SOCK {
-            // SAFETY: `old` was a live socket we owned and just detached.
-            unsafe { srt::close(old) };
+            // SAFETY: `old` was a live socket we owned and just detached. A close
+            // error is logged inside `srt::close`; nothing to recover here.
+            let _ = unsafe { srt::close(old) };
         }
         Ok(())
     }
@@ -143,8 +144,9 @@ impl Transport for SrtTransport {
     fn stop(&self) {
         let sock = self.sock.swap(ffi::SRT_INVALID_SOCK, Ordering::AcqRel);
         if sock != ffi::SRT_INVALID_SOCK {
-            // SAFETY: we exclusively detached `sock`; close is idempotent.
-            unsafe { srt::close(sock) };
+            // SAFETY: we exclusively detached `sock`; close is idempotent. A close
+            // error is logged inside `srt::close`; nothing to recover here.
+            let _ = unsafe { srt::close(sock) };
         }
     }
 }
