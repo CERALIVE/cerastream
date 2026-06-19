@@ -103,6 +103,13 @@ fn set_encoder_bitrate(encoder: &gst::Element, unit: BitrateUnit, target_kbps: u
     encoder.set_property("bitrate", value);
 }
 
+/// Floor an encoder bitrate so it is never driven to 0: the balancer rounds down
+/// to 100 Kbps, so a sub-floor target rounds to 0, and `set_property("bitrate", 0)`
+/// stalls x264enc. Honor `min_kbps`, but never below 1 Kbps.
+fn floor_bitrate_kbps(target_kbps: u32, min_kbps: u32) -> u32 {
+    target_kbps.max(min_kbps).max(1)
+}
+
 fn clamp_audio_delay_ms(delay_ms: u32) -> u32 {
     delay_ms.min(cerastream_ipc::constants::AUDIO_DELAY_MAX_MS)
 }
@@ -479,7 +486,14 @@ impl Engine {
         let stop = Arc::clone(&session.bitrate_stop);
         session.bitrate_thread = Some(thread::spawn(move || {
             bitrate_loop(
-                transport, encoder, unit, runner, max_bps, min_bps, bus, origin, stop,
+                transport,
+                move |kbps| set_encoder_bitrate(&encoder, unit, kbps),
+                runner,
+                max_bps,
+                min_bps,
+                bus,
+                origin,
+                stop,
             );
         }));
 
@@ -738,14 +752,18 @@ impl EngineControl for Engine {
         if let Some(bitrate) = &params.bitrate {
             let mut inner = self.inner.lock().expect("engine inner poisoned");
             if let Some(session) = inner.session.as_mut() {
+                if let Some(min) = bitrate.min_bitrate {
+                    session.min_kbps = min;
+                }
                 if let Some(max) = bitrate.max_bitrate {
                     session
                         .max_bps
                         .store(kbps_to_bps_i32(max), Ordering::Relaxed);
-                    set_encoder_bitrate(&session.encoder, session.bitrate_unit, max);
-                }
-                if let Some(min) = bitrate.min_bitrate {
-                    session.min_kbps = min;
+                    set_encoder_bitrate(
+                        &session.encoder,
+                        session.bitrate_unit,
+                        floor_bitrate_kbps(max, session.min_kbps),
+                    );
                 }
             }
         }
@@ -775,14 +793,15 @@ impl EngineControl for Engine {
         session
             .max_bps
             .store(kbps_to_bps_i32(params.max_bitrate), Ordering::Relaxed);
-        let current = session
-            .encoder
-            .property::<u32>("bitrate")
-            .min(match session.bitrate_unit {
-                BitrateUnit::KilobitsPerSecond => params.max_bitrate,
-                BitrateUnit::BitsPerSecond => params.max_bitrate.saturating_mul(1000),
-            });
-        session.encoder.set_property("bitrate", current);
+        // Cap the running encode down to the new ceiling, then floor it so a stale
+        // 0/sub-floor encoder value is never written back as a 0 bitrate.
+        let current_kbps = match session.bitrate_unit {
+            BitrateUnit::KilobitsPerSecond => session.encoder.property::<u32>("bitrate"),
+            BitrateUnit::BitsPerSecond => session.encoder.property::<u32>("bitrate") / 1000,
+        };
+        let target_kbps =
+            floor_bitrate_kbps(current_kbps.min(params.max_bitrate), session.min_kbps);
+        set_encoder_bitrate(&session.encoder, session.bitrate_unit, target_kbps);
         drop(inner);
 
         self.publish(Event::Bitrate {
@@ -1159,8 +1178,7 @@ fn wait_switch_gap(metrics: &Arc<Mutex<SwitchMetrics>>) -> Option<f64> {
 #[allow(clippy::too_many_arguments)]
 fn bitrate_loop(
     transport: Arc<dyn Transport>,
-    encoder: gst::Element,
-    unit: BitrateUnit,
+    mut apply_bitrate: impl FnMut(u32),
     mut runner: BalancerRunner,
     max_bps: Arc<AtomicI32>,
     min_bps: i32,
@@ -1168,6 +1186,7 @@ fn bitrate_loop(
     origin: Instant,
     stop: Arc<AtomicBool>,
 ) {
+    let min_kbps = (min_bps / 1000).max(0) as u32;
     let interval = Duration::from_millis(20);
     let mut next = Instant::now() + interval;
     let mut last_pub = Instant::now();
@@ -1197,8 +1216,8 @@ fn bitrate_loop(
         };
         let (input, _warnings) = stats.into_balancer_input(origin.elapsed().as_millis() as u64);
         let out = runner.step(&input);
-        let target_kbps = (out.new_bitrate / 1000).max(0) as u32;
-        set_encoder_bitrate(&encoder, unit, target_kbps);
+        let target_kbps = floor_bitrate_kbps((out.new_bitrate / 1000).max(0) as u32, min_kbps);
+        apply_bitrate(target_kbps);
 
         if now.duration_since(last_pub) >= Duration::from_millis(1000) {
             last_pub = now;
@@ -1451,6 +1470,99 @@ mod tests {
         let err = super::drive_audio_switch(&graph, "ghost-audio").unwrap_err();
         assert!(matches!(err, EngineError::AudioDeviceNotFound(_)));
         graph.stop();
+    }
+
+    #[test]
+    fn floor_bitrate_kbps_never_returns_zero() {
+        assert_eq!(super::floor_bitrate_kbps(0, 0), 1);
+        assert_eq!(super::floor_bitrate_kbps(0, 300), 300);
+        assert_eq!(super::floor_bitrate_kbps(250, 300), 300);
+        assert_eq!(super::floor_bitrate_kbps(4000, 300), 4000);
+        assert_eq!(super::floor_bitrate_kbps(4000, 0), 4000);
+    }
+
+    // C9: the 20 ms loop must never write a 0 bitrate to the encoder, even when the
+    // balancer's 100 Kbps rounding drives its output to 0 and the configured floor
+    // is 0. Pre-fix this recorded `bitrate=0`; the floor guarantees `>= 1`.
+    #[test]
+    fn bitrate_loop_never_sets_encoder_below_floor() {
+        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use cerastream_bitrate::{
+            AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig,
+        };
+        use cerastream_transport::{
+            Transport, TransportConfig, TransportError, TransportStats, PAYLOAD_FULL,
+        };
+
+        struct StubTransport;
+        impl Transport for StubTransport {
+            fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
+                Ok(())
+            }
+            fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+                Ok(payload.len())
+            }
+            fn stats(&self) -> Result<TransportStats, TransportError> {
+                Ok(TransportStats::default())
+            }
+            fn stop(&self) {}
+        }
+
+        // A fixed balancer whose max sits below the 100 Kbps rounding step: its
+        // output rounds straight to 0 bps — the exact edge that wedged the encoder.
+        let cfg = BitrateConfig {
+            min_bitrate: 0,
+            max_bitrate: 50,
+            balancer: BalancerKind::Fixed,
+            srt_latency: 2000,
+            adaptive: AdaptiveConfig::default(),
+            aimd: AimdConfig::default(),
+        };
+        let runner = BalancerRunner::new(&cfg, None, 2000, PAYLOAD_FULL as i32).unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let spy = {
+            let seen = Arc::clone(&seen);
+            move |kbps: u32| seen.lock().unwrap().push(kbps)
+        };
+
+        let transport: Arc<dyn Transport> = Arc::new(StubTransport);
+        let max_bps = Arc::new(AtomicI32::new(50_000));
+        let min_bps = 0;
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let handle = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                super::bitrate_loop(
+                    transport,
+                    spy,
+                    runner,
+                    max_bps,
+                    min_bps,
+                    None,
+                    Instant::now(),
+                    stop,
+                );
+            })
+        };
+
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen.is_empty(),
+            "the bitrate loop should have applied at least one bitrate"
+        );
+        assert!(
+            seen.iter().all(|&kbps| kbps >= 1),
+            "encoder bitrate was driven below the floor: {seen:?}"
+        );
     }
 
     // C8: an EOS on the pipeline bus must be surfaced as a terminal Status event,
