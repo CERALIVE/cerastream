@@ -1224,16 +1224,34 @@ fn bus_loop(gst_bus: gst::Bus, bus: Option<EventBus>, stop: Arc<AtomicBool>) {
         let Some(msg) = gst_bus.timed_pop(gst::ClockTime::from_mseconds(200)) else {
             continue;
         };
-        if let gst::MessageView::Error(err) = msg.view() {
-            eprintln!("pipeline error: {} ({:?})", err.error(), err.debug());
-            if let Some(bus) = &bus {
-                bus.publish(Event::Error {
-                    seq: 0,
-                    code: ProcessErrorCode::CaptureVideoError,
-                    source: ProcessErrorSource::Engine,
-                    reason: Some(err.error().to_string()),
-                });
+        match msg.view() {
+            gst::MessageView::Error(err) => {
+                eprintln!("pipeline error: {} ({:?})", err.error(), err.debug());
+                if let Some(bus) = &bus {
+                    bus.publish(Event::Error {
+                        seq: 0,
+                        code: ProcessErrorCode::CaptureVideoError,
+                        source: ProcessErrorSource::Engine,
+                        reason: Some(err.error().to_string()),
+                    });
+                }
             }
+            // End-of-stream: the active source ended (capture unplugged, ingest
+            // drained, upstream EOS). Surface it as a terminal status so subscribers
+            // stop waiting on a feed that produces no further frames. Emit-only —
+            // teardown/reconnect stays the supervisor's call (ADR-0002).
+            gst::MessageView::Eos(_) => {
+                eprintln!("pipeline EOS: active source ended");
+                if let Some(bus) = &bus {
+                    bus.publish(Event::Status {
+                        seq: 0,
+                        state: StreamState::Idle,
+                        streaming: false,
+                        active_input: None,
+                    });
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1433,5 +1451,62 @@ mod tests {
         let err = super::drive_audio_switch(&graph, "ghost-audio").unwrap_err();
         assert!(matches!(err, EngineError::AudioDeviceNotFound(_)));
         graph.stop();
+    }
+
+    // C8: an EOS on the pipeline bus must be surfaced as a terminal Status event,
+    // not silently swallowed (which would stall the stream with no signal).
+    #[tokio::test]
+    async fn bus_loop_publishes_terminal_status_on_eos() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use cerastream_ipc::events::Event;
+        use cerastream_ipc::messages::StreamState;
+        use cerastream_ipc::EventBus;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP bus_loop_publishes_terminal_status_on_eos: gstreamer init failed");
+            return;
+        }
+
+        let gst_bus = gstreamer::Bus::new();
+        gst_bus
+            .post(gstreamer::message::Eos::new())
+            .expect("post EOS to test bus");
+
+        let event_bus = EventBus::new();
+        let mut rx = event_bus.subscribe();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let stop = Arc::clone(&stop);
+            let event_bus = event_bus.clone();
+            std::thread::spawn(move || {
+                super::bus_loop(gst_bus, Some(event_bus), stop);
+            })
+        };
+
+        let envelope = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("a terminal event should be published within 2s")
+            .expect("event channel open");
+
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+
+        match &envelope.params {
+            Event::Status {
+                state,
+                streaming,
+                active_input,
+                ..
+            } => {
+                assert_eq!(*state, StreamState::Idle);
+                assert!(!*streaming, "EOS must surface as not-streaming");
+                assert!(active_input.is_none());
+            }
+            other => panic!("expected a terminal Status event on EOS, got {other:?}"),
+        }
     }
 }
