@@ -67,8 +67,16 @@ impl RealizedGraph {
         }
 
         for link in &spec.links {
-            let from = &elements[link.from];
-            let to = &elements[link.to];
+            let from = elements
+                .get(link.from)
+                .ok_or(GraphError::InvalidLinkIndex {
+                    index: link.from,
+                    len: elements.len(),
+                })?;
+            let to = elements.get(link.to).ok_or(GraphError::InvalidLinkIndex {
+                index: link.to,
+                len: elements.len(),
+            })?;
             from.link(to).map_err(|source| GraphError::Link {
                 from: from.name().to_string(),
                 to: to.name().to_string(),
@@ -184,5 +192,34 @@ impl DelayHandle<'_> {
     #[must_use]
     pub fn element(&self) -> &gst::Element {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::spec::{ElementSpec, GraphSpec};
+
+    /// A malformed spec whose link references an element index past the end of
+    /// the element list must surface a typed [`GraphError::InvalidLinkIndex`]
+    /// rather than panic on an out-of-bounds slice index.
+    #[test]
+    fn realize_rejects_out_of_bounds_link_index() {
+        gstreamer::init().expect("gst init");
+
+        let mut spec = GraphSpec::new();
+        // `identity` is a gstcoreelements element — always present where gst is.
+        let head = spec.push(ElementSpec::new("identity"));
+        // Link the one real element to an index that does not exist.
+        spec.link(head, head + 7);
+
+        match RealizedGraph::realize(&spec) {
+            Ok(_) => panic!("an out-of-bounds link index must be rejected, not realized"),
+            Err(GraphError::InvalidLinkIndex { index, len }) => {
+                assert_eq!(index, head + 7);
+                assert_eq!(len, 1);
+            }
+            Err(other) => panic!("expected InvalidLinkIndex, got {other:?}"),
+        }
     }
 }

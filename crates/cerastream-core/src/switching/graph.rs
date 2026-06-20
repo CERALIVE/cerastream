@@ -90,7 +90,7 @@ impl SwitchGraph {
     pub fn builder(output_caps: &str) -> SwitchGraphBuilder {
         SwitchGraphBuilder {
             output_caps: output_caps.to_string(),
-            timeout_ns: super::policy::DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000,
+            timeout_ns: super::policy::DEFAULT_FAILOVER_TIMEOUT_MS.saturating_mul(1_000_000),
             with_encoder: true,
             legs: Vec::new(),
         }
@@ -173,7 +173,7 @@ impl SwitchGraph {
         let leg = self.legs.iter().find(|l| l.id == id)?;
         let last = *leg.last_buffer.lock();
         Some(last.map_or(f64::INFINITY, |t| {
-            Instant::now().duration_since(t).as_secs_f64() * 1000.0
+            Instant::now().saturating_duration_since(t).as_secs_f64() * 1000.0
         }))
     }
 
@@ -235,7 +235,7 @@ impl SwitchGraphBuilder {
     /// declared unhealthy). Milliseconds.
     #[must_use]
     pub fn timeout_ms(mut self, ms: u64) -> Self {
-        self.timeout_ns = ms * 1_000_000;
+        self.timeout_ns = ms.saturating_mul(1_000_000);
         self
     }
 
@@ -360,7 +360,7 @@ fn switch_meter_tick(metrics: &Mutex<MetricsInner>) -> gst::PadProbeReturn {
         let mut m = metrics.lock();
         fault_injection_point();
         if let Some(p) = m.pending.take() {
-            let gap_ms = now.duration_since(p.pre).as_secs_f64() * 1000.0;
+            let gap_ms = now.saturating_duration_since(p.pre).as_secs_f64() * 1000.0;
             m.samples.push(SwitchSample {
                 index: p.index,
                 target: p.target,
@@ -515,6 +515,13 @@ impl CapsFromStr for gst::Caps {
 }
 
 #[cfg(test)]
+impl SwitchGraphBuilder {
+    pub(super) fn timeout_ns_for_test(&self) -> u64 {
+        self.timeout_ns
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -584,5 +591,11 @@ mod tests {
             clock.lock().is_some(),
             "leg_idle_ms clock stamped after recovery"
         );
+    }
+
+    #[test]
+    fn timeout_ms_saturates_instead_of_overflowing() {
+        let builder = SwitchGraph::builder(DEFAULT_OUTPUT_CAPS).timeout_ms(u64::MAX);
+        assert_eq!(builder.timeout_ns_for_test(), u64::MAX);
     }
 }
