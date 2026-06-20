@@ -141,9 +141,14 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     }
 
     // Shutdown ordering (ADR-0005): IPC stop → pipeline NULL → transport close → notify.
+    // shutdown() takes the engine `lifecycle` lock, so block_on lets an in-flight
+    // start() finish and commit its session FIRST — shutdown then tears that
+    // session down instead of racing past it (C2). shutdown_timeout afterward
+    // reaps the aborted server task. (systemd's TimeoutStopSec, not the 500 ms
+    // runtime drain, bounds the stop; a clean teardown well within it.)
     serve.abort();
+    runtime.block_on(engine.shutdown());
     runtime.shutdown_timeout(Duration::from_millis(500));
-    engine.shutdown();
     let _ = std::fs::remove_file(&path);
 
     let _ = notifier.notify(State::Stopping);

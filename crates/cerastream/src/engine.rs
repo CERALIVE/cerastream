@@ -257,6 +257,49 @@ impl Session {
     }
 }
 
+/// Test-only builder for a plugin-light session: an empty pipeline, two `identity`
+/// stand-ins, and a caller-supplied transport whose `stop()` a teardown spy can
+/// observe. No real encoder or egress — just enough structure for `teardown` to
+/// run end to end in the lifecycle-race tests.
+#[cfg(test)]
+impl Session {
+    fn fake(transport: Arc<dyn Transport>) -> Session {
+        let pipeline = gst::Pipeline::new();
+        let switch = gst::ElementFactory::make("identity")
+            .build()
+            .expect("identity is a core GStreamer element");
+        let encoder = gst::ElementFactory::make("identity")
+            .build()
+            .expect("identity is a core GStreamer element");
+        Session {
+            pipeline,
+            switch,
+            encoder,
+            bitrate_unit: BitrateUnit::KilobitsPerSecond,
+            legs: Vec::new(),
+            transport,
+            switch_engine: SwitchEngine::new(SwitchPolicy::default()),
+            metrics: Arc::new(Mutex::new(SwitchMetrics::default())),
+            liveness: Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, 0)),
+            audio_switch: None,
+            active_audio: None,
+            min_kbps: 500,
+            max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(6000))),
+            bitrate_stop: Arc::new(AtomicBool::new(false)),
+            bitrate_thread: None,
+            bus_stop: Arc::new(AtomicBool::new(false)),
+            bus_thread: None,
+            session_id: String::new(),
+            active: LEG_A.0.to_string(),
+        }
+    }
+}
+
+/// The hook `start` builds its session through under test (see
+/// [`Engine::test_session_factory`]); production always uses `build_session`.
+#[cfg(test)]
+type SessionFactory = dyn Fn() -> Result<Session, EngineError> + Send + Sync;
+
 struct Inner {
     session: Option<Session>,
     state: StreamState,
@@ -280,6 +323,22 @@ pub struct Engine {
     /// (`cerastream-core::sources`) feeds it; the engine only reads — it never
     /// probes hardware, and reports an empty list until a monitor commits.
     device_registry: Mutex<DeviceRegistry>,
+    /// Serializes `start`/`stop`/`shutdown`, each held across its ENTIRE body, so
+    /// a teardown can never interleave with an in-flight build: without it `start`
+    /// releases `inner` during the blocking build/connect and a concurrent
+    /// `stop`/`shutdown` sees the transient `Starting`/`session: None` state,
+    /// no-ops, then the late `start` commits a session that escapes teardown (the
+    /// C2 race). The short `inner` critical sections still nest INSIDE this lock
+    /// and are never held across an `.await` or the blocking build/teardown.
+    /// `tokio::sync::Mutex` (not `std`) keeps the guard `Send` across `.await`.
+    /// The responsive controls (`list-devices`, `set-bitrate`, `switch-*`) do NOT
+    /// take it. Todo 11 (C4) reuses this SAME mutex — do not repurpose it.
+    lifecycle: tokio::sync::Mutex<()>,
+    /// Test seam: when set, `start` builds its session through this hook (which
+    /// can sleep to widen the shutdown/stop race) instead of the real
+    /// GStreamer/transport assembly. Never compiled into the shipped binary.
+    #[cfg(test)]
+    test_session_factory: Mutex<Option<Arc<SessionFactory>>>,
 }
 
 impl Engine {
@@ -305,6 +364,9 @@ impl Engine {
             remote_preview: Mutex::new(RemoteSessionManager::with_capacity(max_remote)),
             stun,
             device_registry: Mutex::new(DeviceRegistry::new(Box::new(NullSink))),
+            lifecycle: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            test_session_factory: Mutex::new(None),
         }
     }
 
@@ -340,10 +402,14 @@ impl Engine {
     /// SIGTERM shutdown: tear down any live session in the ADR-0005 order. The IPC
     /// server is already stopped by the caller (shutdown ordering: IPC → pipeline
     /// NULL → transport close → notify).
-    pub fn shutdown(&self) {
-        // Same discipline as stop(): never hold `inner` across the blocking
-        // teardown, or the watchdog loop stalls and systemd SIGKILLs us during
-        // the grace period instead of letting the clean exit complete.
+    pub async fn shutdown(&self) {
+        // Hold `lifecycle` across the whole teardown so a start() that is still
+        // mid-build finishes and commits its session BEFORE we take it down —
+        // otherwise the late commit escapes teardown (C2). Same mutex start()/
+        // stop() hold across their bodies.
+        let _lifecycle = self.lifecycle.lock().await;
+        // Never hold `inner` across the blocking teardown (thread joins + NULL
+        // transition): take the session out, then tear it down unlocked.
         let session = {
             let mut inner = self.inner.lock().expect("engine inner poisoned");
             inner.state = StreamState::Stopping;
@@ -353,6 +419,32 @@ impl Engine {
             session.teardown();
         }
         self.inner.lock().expect("engine inner poisoned").state = StreamState::Idle;
+    }
+
+    /// The session-build seam `start` goes through. In production it is exactly
+    /// `build_session`; under test it can be swapped for a hook that sleeps and
+    /// returns a fake session, to exercise the lifecycle race deterministically.
+    fn make_session(&self, params: &StartParams) -> Result<Session, EngineError> {
+        #[cfg(test)]
+        {
+            let factory = self
+                .test_session_factory
+                .lock()
+                .expect("test session factory poisoned")
+                .clone();
+            if let Some(factory) = factory {
+                return factory();
+            }
+        }
+        self.build_session(params)
+    }
+
+    #[cfg(test)]
+    fn set_test_session_factory(&self, factory: Arc<SessionFactory>) {
+        *self
+            .test_session_factory
+            .lock()
+            .expect("test session factory poisoned") = Some(factory);
     }
 
     fn build_session(&self, params: &StartParams) -> Result<Session, EngineError> {
@@ -596,6 +688,9 @@ impl Session {
 #[async_trait]
 impl EngineControl for Engine {
     async fn start(&self, params: StartParams) -> Result<StartResult, EngineError> {
+        // Serialize against stop()/shutdown() for this whole call so the build
+        // below cannot interleave with a teardown (C2). Held until start returns.
+        let _lifecycle = self.lifecycle.lock().await;
         {
             // Session presence AND state are claimed under ONE lock: a concurrent
             // start that already moved to Starting (but has not committed its
@@ -625,7 +720,7 @@ impl EngineControl for Engine {
             });
             err
         };
-        let mut session = match self.build_session(&params) {
+        let mut session = match self.make_session(&params) {
             Ok(s) => s,
             Err(e) => return Err(fail_idle(self, e)),
         };
@@ -686,6 +781,10 @@ impl EngineControl for Engine {
     }
 
     async fn stop(&self, _params: Option<StopParams>) -> Result<StopResult, EngineError> {
+        // Serialize against an in-flight start() for this whole call so we never
+        // no-op on the transient Starting/session:None state and leave the late
+        // start's session orphaned (C2). Held until stop returns.
+        let _lifecycle = self.lifecycle.lock().await;
         let was_streaming = {
             let mut inner = self.inner.lock().expect("engine inner poisoned");
             if inner.session.is_none() {
@@ -1275,6 +1374,8 @@ fn bitrate_config(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use cerastream_core::config::Config;
@@ -1283,8 +1384,13 @@ mod tests {
     };
     use cerastream_ipc::engine::EngineControl;
     use cerastream_ipc::error::EngineError;
+    use cerastream_ipc::messages::{
+        BalancerAlgorithm, BitrateConfig as IpcBitrate, SrtConfig, StartParams, StreamState,
+    };
+    use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+    use tokio::sync::Notify;
 
-    use super::Engine;
+    use super::{Engine, Session, SessionFactory};
 
     /// A registry holding `device` as a committed entry, hardware-free: a
     /// zero-debounce window so a single observe+flush commits immediately.
@@ -1294,6 +1400,137 @@ mod tests {
         registry.observe_added(device, now);
         registry.flush(now);
         registry
+    }
+
+    /// Counts the `transport.stop()` calls a session's teardown makes — the
+    /// observable proof that a committed session was actually torn down.
+    #[derive(Default)]
+    struct TeardownSpy {
+        stopped: AtomicUsize,
+    }
+
+    struct SpyTransport(Arc<TeardownSpy>);
+
+    impl Transport for SpyTransport {
+        fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+            Ok(payload.len())
+        }
+        fn stats(&self) -> Result<TransportStats, TransportError> {
+            // Err every tick keeps the bitrate loop off the fake (`identity`)
+            // encoder, which has no `bitrate` property.
+            Err(TransportError::NotConnected)
+        }
+        fn stop(&self) {
+            self.0.stopped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A build hook that announces it is inside the build (so the test can fire a
+    /// racing stop/shutdown) and then sleeps, holding `lifecycle` open across the
+    /// race, before returning a fake live session.
+    fn slow_session_factory(spy: Arc<TeardownSpy>, entered: Arc<Notify>) -> Arc<SessionFactory> {
+        Arc::new(move || {
+            entered.notify_one();
+            std::thread::sleep(Duration::from_millis(300));
+            let transport: Arc<dyn Transport> = Arc::new(SpyTransport(Arc::clone(&spy)));
+            Ok(Session::fake(transport))
+        })
+    }
+
+    fn race_start_params() -> StartParams {
+        StartParams {
+            pipeline: "generic_test_pattern".to_string(),
+            srt: SrtConfig {
+                host: "127.0.0.1".to_string(),
+                port: 9000,
+                streamid: None,
+                latency_ms: 200,
+                reduced_packet_size: None,
+            },
+            bitrate: IpcBitrate {
+                min_bitrate: 500,
+                max_bitrate: 6000,
+                balancer: BalancerAlgorithm::Adaptive,
+            },
+            input_id: None,
+        }
+    }
+
+    /// C2 (a): a slow `start()` racing `shutdown()` must leave NO live session —
+    /// shutdown waits out the in-flight build, then tears the committed session
+    /// down. Pre-fix (no `lifecycle` lock) shutdown raced past the still-`None`
+    /// session to Idle and the late commit escaped teardown (`stopped` == 0,
+    /// session `Some`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_start_racing_shutdown_leaves_no_live_session() {
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP slow_start_racing_shutdown: gstreamer init failed");
+            return;
+        }
+        let engine = Arc::new(Engine::new(Config::default()));
+        let spy = Arc::new(TeardownSpy::default());
+        let entered = Arc::new(Notify::new());
+        engine
+            .set_test_session_factory(slow_session_factory(Arc::clone(&spy), Arc::clone(&entered)));
+
+        let start_engine = Arc::clone(&engine);
+        let start_task = tokio::spawn(async move { start_engine.start(race_start_params()).await });
+
+        entered.notified().await;
+        engine.shutdown().await;
+        let started = start_task.await.expect("start task joined");
+        assert!(started.is_ok(), "start should still complete: {started:?}");
+
+        {
+            let inner = engine.inner.lock().expect("inner");
+            assert!(inner.session.is_none(), "a live session survived shutdown");
+            assert_eq!(inner.state, StreamState::Idle);
+        }
+        assert_eq!(
+            spy.stopped.load(Ordering::SeqCst),
+            1,
+            "the committed session was not torn down by shutdown",
+        );
+    }
+
+    /// C2 (b): a slow `start()` racing `stop()` must leave NO live session — stop
+    /// waits out the in-flight build, then tears the committed session down.
+    /// Pre-fix (no `lifecycle` lock) stop saw `session: None`, no-op'd to Idle,
+    /// and the late commit left an orphaned pipeline/transport (`stopped` == 0).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_start_racing_stop_leaves_no_live_session() {
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP slow_start_racing_stop: gstreamer init failed");
+            return;
+        }
+        let engine = Arc::new(Engine::new(Config::default()));
+        let spy = Arc::new(TeardownSpy::default());
+        let entered = Arc::new(Notify::new());
+        engine
+            .set_test_session_factory(slow_session_factory(Arc::clone(&spy), Arc::clone(&entered)));
+
+        let start_engine = Arc::clone(&engine);
+        let start_task = tokio::spawn(async move { start_engine.start(race_start_params()).await });
+
+        entered.notified().await;
+        let stopped = engine.stop(None).await.expect("stop ok");
+        assert_eq!(stopped.state, StreamState::Idle);
+        let started = start_task.await.expect("start task joined");
+        assert!(started.is_ok(), "start should still complete: {started:?}");
+
+        {
+            let inner = engine.inner.lock().expect("inner");
+            assert!(inner.session.is_none(), "a live session survived stop");
+            assert_eq!(inner.state, StreamState::Idle);
+        }
+        assert_eq!(
+            spy.stopped.load(Ordering::SeqCst),
+            1,
+            "the committed session was not torn down by stop",
+        );
     }
 
     #[tokio::test]
