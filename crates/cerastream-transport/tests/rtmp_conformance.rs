@@ -57,8 +57,8 @@ fn unstarted_contract_holds_for_every_transport() {
     let transports: Vec<Box<dyn Transport>> = vec![
         Box::new(Rtmp::mock()),
         Box::new(Rtmp::new(RtmpConfig::new("rtmp://127.0.0.1:1935/live/key"))),
-        Box::new(SrtTransport::srt_direct()),
-        Box::new(SrtTransport::srtla_feed()),
+        Box::new(SrtTransport::srt_direct().expect("reaper thread must spawn")),
+        Box::new(SrtTransport::srtla_feed().expect("reaper thread must spawn")),
         Box::new(MockTransport::default()),
     ];
     for tx in &transports {

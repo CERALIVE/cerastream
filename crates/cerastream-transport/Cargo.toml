@@ -23,9 +23,10 @@ thiserror.workspace = true
 # Socket-address construction for the libsrt FFI (sockaddr_in/in6, AF_*). The
 # only runtime dep beyond the workspace set; justified by the ADR-0001 FFI seam.
 libc = "0.2"
-# RIST lifecycle guard (`rist` feature): holds the live librist context in an
-# RwLock<Option<Arc<RistHandle>>>. parking_lot's guard has no poisoning and no
-# Result to unwrap, so the send/stats hot path stays panic-free. Already resolved
+# Lifecycle guards for the RIST (`rist` feature) and SRT socket transports: each
+# holds its live handle in an RwLock<Option<Arc<…>>> (librist context / SRTSOCKET).
+# parking_lot's guard has no poisoning and no Result to unwrap, so the send/stats
+# hot paths (incl. the 20 ms stats loop) stay panic-free. Already resolved
 # transitively in Cargo.lock, so no new transitive cost.
 parking_lot = "0.12"
 # RTMP(S) egress (Task 26): remux MPEG-TS -> FLV via flvmux + rtmp2sink
