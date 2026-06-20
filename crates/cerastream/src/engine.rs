@@ -58,8 +58,12 @@ use cerastream_ipc::messages::{
     SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::EventBus;
+use cerastream_transport::reconnect::{
+    drive_reconnect, Clock, RealClock, ReconnectController, ReconnectOutcome, ReconnectState,
+};
 use cerastream_transport::{
-    make_transport, RelayProtocol as TransportProtocol, Transport, TransportConfig, PAYLOAD_FULL,
+    make_transport, RelayProtocol as TransportProtocol, Transport, TransportConfig, TransportError,
+    PAYLOAD_FULL,
 };
 
 /// Normalized output caps every input leg is reconciled to, so a switch never
@@ -219,6 +223,15 @@ struct Session {
     bitrate_unit: BitrateUnit,
     legs: Vec<Leg>,
     transport: Arc<dyn Transport>,
+    /// The connect parameters the appsink negotiated, kept so an in-process
+    /// reconnect can re-`start` the SAME transport without a config round-trip.
+    transport_cfg: TransportConfig,
+    /// In-process reconnect policy (ported backoff + bounded attempt window),
+    /// driven by the supervision loop when `reconnect_request` is raised.
+    reconnect: ReconnectController,
+    /// Raised (non-blocking) by the appsink callback on a transport send failure;
+    /// drained by the supervision loop to drive `stop`→backoff→`start`.
+    reconnect_request: Arc<AtomicBool>,
     switch_engine: SwitchEngine,
     metrics: Arc<Mutex<SwitchMetrics>>,
     liveness: Arc<FrameLiveness>,
@@ -286,6 +299,9 @@ impl Session {
             bitrate_unit: BitrateUnit::KilobitsPerSecond,
             legs: Vec::new(),
             transport,
+            transport_cfg: TransportConfig::loopback(9000),
+            reconnect: ReconnectController::with_defaults(),
+            reconnect_request: Arc::new(AtomicBool::new(false)),
             switch_engine: SwitchEngine::new(SwitchPolicy::default()),
             metrics: Arc::new(Mutex::new(SwitchMetrics::default())),
             liveness: Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, 0)),
@@ -443,11 +459,7 @@ impl Engine {
     fn make_session(&self, params: &StartParams) -> Result<Session, EngineError> {
         #[cfg(test)]
         {
-            let factory = self
-                .test_session_factory
-                .lock()
-                .expect("test session factory poisoned")
-                .clone();
+            let factory = self.test_session_factory.lock().clone();
             if let Some(factory) = factory {
                 return factory();
             }
@@ -457,36 +469,7 @@ impl Engine {
 
     #[cfg(test)]
     fn set_test_session_factory(&self, factory: Arc<SessionFactory>) {
-        *self
-            .test_session_factory
-            .lock()
-            .expect("test session factory poisoned") = Some(factory);
-    }
-
-    /// The session-build seam `start` goes through. In production it is exactly
-    /// `build_session`; under test it can be swapped for a hook that returns a
-    /// fake session, to exercise the lifecycle/offload behavior deterministically.
-    fn make_session(&self, params: &StartParams) -> Result<Session, EngineError> {
-        #[cfg(test)]
-        {
-            let factory = self
-                .test_session_factory
-                .lock()
-                .expect("test session factory poisoned")
-                .clone();
-            if let Some(factory) = factory {
-                return factory();
-            }
-        }
-        self.build_session(params)
-    }
-
-    #[cfg(test)]
-    fn set_test_session_factory(&self, factory: Arc<SessionFactory>) {
-        *self
-            .test_session_factory
-            .lock()
-            .expect("test session factory poisoned") = Some(factory);
+        *self.test_session_factory.lock() = Some(factory);
     }
 
     fn build_session(&self, params: &StartParams) -> Result<Session, EngineError> {
@@ -539,9 +522,17 @@ impl Engine {
             .map_err(|e| EngineError::Internal(format!("initial switch: {e}")))?;
 
         let transport = self.make_transport_unconnected()?;
+        let transport_cfg = self.transport_config(params);
         set_encoder_bitrate(&encoder, enc_spec.bitrate.unit, params.bitrate.max_bitrate);
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
-        attach_appsink(&appsink, &transport, Arc::clone(&liveness), self.origin)?;
+        let reconnect_request = Arc::new(AtomicBool::new(false));
+        attach_appsink(
+            &appsink,
+            &transport,
+            Arc::clone(&liveness),
+            Arc::clone(&reconnect_request),
+            self.origin,
+        )?;
 
         let audio_switch = build_audio_switch();
         let active_audio = audio_switch.as_ref().and_then(AudioSwitchGraph::active_id);
@@ -553,6 +544,9 @@ impl Engine {
             bitrate_unit: enc_spec.bitrate.unit,
             legs,
             transport,
+            transport_cfg,
+            reconnect: ReconnectController::with_defaults(),
+            reconnect_request,
             switch_engine,
             metrics,
             liveness,
@@ -729,6 +723,72 @@ impl Engine {
         };
         for event in failed {
             self.publish_preview(event.session_id(), event.phase());
+        }
+    }
+
+    /// Drain the appsink's send-failure trigger and, when raised, drive ONE
+    /// in-process transport reconnect episode (`stop`→backoff→`start`) so a
+    /// transient drop recovers without waiting for the watchdog→systemd restart.
+    /// A spent bounded window (or a permanent reject) surfaces a terminal error
+    /// and defers to the watchdog/systemd backstop. Driven from the `run`
+    /// supervision loop (no extra thread); the backoff sleeps run WITHOUT holding
+    /// `inner` so the watchdog ping and other IPC calls keep progressing.
+    pub fn reconnect_tick(&self) {
+        let (transport, cfg, mut controller, liveness) = {
+            let inner = self.inner.lock();
+            let Some(session) = inner.session.as_ref() else {
+                return;
+            };
+            if !session.reconnect_request.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            // A prior episode already exhausted the window: the backstop owns
+            // recovery from here, and re-driving would reset it (begin()).
+            if session.reconnect.state() == ReconnectState::Failed {
+                return;
+            }
+            (
+                Arc::clone(&session.transport),
+                session.transport_cfg.clone(),
+                session.reconnect,
+                Arc::clone(&session.liveness),
+            )
+        };
+
+        let outcome = ReconnectArm {
+            transport: &transport,
+            cfg: &cfg,
+            controller: &mut controller,
+            liveness: &liveness,
+        }
+        .drive(&RealClock, self.now_ms());
+
+        {
+            let mut inner = self.inner.lock();
+            if let Some(session) = inner.session.as_mut() {
+                session.reconnect = controller;
+            }
+        }
+
+        match outcome {
+            ReconnectOutcome::Reconnected { .. } => {
+                self.publish(Event::Status {
+                    seq: 0,
+                    state: StreamState::Streaming,
+                    streaming: true,
+                    active_input: None,
+                });
+            }
+            ReconnectOutcome::Exhausted { .. } | ReconnectOutcome::Permanent { .. } => {
+                self.publish(Event::Error {
+                    seq: 0,
+                    code: ProcessErrorCode::SrtConnectionLost,
+                    source: ProcessErrorSource::Engine,
+                    reason: Some(
+                        "transport reconnect exhausted; deferring to watchdog restart".to_string(),
+                    ),
+                });
+            }
         }
     }
 }
@@ -1290,6 +1350,7 @@ fn attach_appsink(
     sink: &gst::Element,
     transport: &Arc<dyn Transport>,
     liveness: Arc<FrameLiveness>,
+    reconnect_request: Arc<AtomicBool>,
     origin: Instant,
 ) -> Result<(), EngineError> {
     let appsink = sink
@@ -1308,11 +1369,13 @@ fn attach_appsink(
                     if let Ok(map) = buffer.map_readable() {
                         // The socket is blocking-mode (SRTO_SNDSYN default), so
                         // an Err here is a broken connection, not backpressure.
-                        // It must surface on the bus AND stop counting as
-                        // liveness — otherwise the watchdog keeps pinging while
-                        // the unit streams nothing (zombie with a pulse).
+                        // Raise the reconnect trigger (non-blocking) so the
+                        // supervision loop drives stop→backoff→start, then end
+                        // this pull AND stop counting liveness — the watchdog
+                        // stays the backstop if the reconnect never recovers.
                         if let Err(e) = tx.send(map.as_slice()) {
                             eprintln!("transport send failed: {e}");
+                            reconnect_request.store(true, Ordering::Release);
                             return Err(gst::FlowError::Error);
                         }
                         liveness.record(origin.elapsed().as_millis() as u64);
@@ -1323,6 +1386,52 @@ fn attach_appsink(
             .build(),
     );
     Ok(())
+}
+
+/// Map a transport `start` failure onto the reject reason the reconnect policy
+/// classifies (permanent vs transient). `Connect` carries the SRT reject code
+/// directly; every other failure shape is a transient local error (negative).
+fn reconnect_reject_reason(err: &TransportError) -> i32 {
+    match err {
+        TransportError::Connect(reason) => *reason,
+        TransportError::Send(_)
+        | TransportError::Stats(_)
+        | TransportError::Resolve(_)
+        | TransportError::NotConnected
+        | TransportError::NotImplemented(_) => -1,
+    }
+}
+
+/// The transport-reconnect arm the supervision loop drives after a send failure:
+/// it borrows exactly what one `stop`→backoff→`start` episode needs and re-arms
+/// frame liveness on success. The backoff/attempt policy itself stays in
+/// `cerastream_transport::reconnect` (the ported [`ReconnectController`]).
+struct ReconnectArm<'a> {
+    transport: &'a Arc<dyn Transport>,
+    cfg: &'a TransportConfig,
+    controller: &'a mut ReconnectController,
+    liveness: &'a FrameLiveness,
+}
+
+impl ReconnectArm<'_> {
+    /// Drive one reconnect episode against `clock`. A successful reconnect records
+    /// a liveness tick at `now_ms` so the watchdog stops withholding and the flow
+    /// gets a fresh stall window; exhaustion or a permanent reject leaves liveness
+    /// stalled so the watchdog/systemd path owns recovery.
+    fn drive<C: Clock>(self, clock: &C, now_ms: u64) -> ReconnectOutcome {
+        let transport = self.transport;
+        let cfg = self.cfg;
+        let outcome = drive_reconnect(self.controller, clock, || {
+            transport.stop();
+            transport
+                .start(cfg)
+                .map_err(|e| reconnect_reject_reason(&e))
+        });
+        if matches!(outcome, ReconnectOutcome::Reconnected { .. }) {
+            self.liveness.record(now_ms);
+        }
+        outcome
+    }
 }
 
 /// Wait briefly for the post-switch buffer so the switch gap is measured before
@@ -1482,6 +1591,7 @@ fn bitrate_config(
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use cerastream_core::config::Config;
@@ -1667,7 +1777,7 @@ mod tests {
         assert!(started.is_ok(), "start should still complete: {started:?}");
 
         {
-            let inner = engine.inner.lock().expect("inner");
+            let inner = engine.inner.lock();
             assert!(inner.session.is_none(), "a live session survived stop");
             assert_eq!(inner.state, StreamState::Idle);
         }
@@ -2006,6 +2116,138 @@ mod tests {
                 assert!(active_input.is_none());
             }
             other => panic!("expected a terminal Status event on EOS, got {other:?}"),
+        }
+    }
+
+    mod reconnect {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
+        use cerastream_transport::reconnect::{
+            Clock, ReconnectController, ReconnectOutcome, RECONNECT_DEFAULT_MAX_ATTEMPTS,
+        };
+        use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+
+        use crate::engine::ReconnectArm;
+
+        struct NoSleepClock;
+        impl Clock for NoSleepClock {
+            fn sleep(&self, _dur: Duration) {}
+        }
+
+        struct SpyTransport {
+            start_calls: AtomicUsize,
+            stop_calls: AtomicUsize,
+            fail_starts: usize,
+            reason: i32,
+        }
+
+        impl SpyTransport {
+            fn new(fail_starts: usize, reason: i32) -> Self {
+                Self {
+                    start_calls: AtomicUsize::new(0),
+                    stop_calls: AtomicUsize::new(0),
+                    fail_starts,
+                    reason,
+                }
+            }
+            fn starts(&self) -> usize {
+                self.start_calls.load(Ordering::SeqCst)
+            }
+            fn stops(&self) -> usize {
+                self.stop_calls.load(Ordering::SeqCst)
+            }
+        }
+
+        impl Transport for SpyTransport {
+            fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
+                let n = self.start_calls.fetch_add(1, Ordering::SeqCst);
+                if n < self.fail_starts {
+                    Err(TransportError::Connect(self.reason))
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+                Ok(payload.len())
+            }
+
+            fn stats(&self) -> Result<TransportStats, TransportError> {
+                Ok(TransportStats::default())
+            }
+
+            fn stop(&self) {
+                self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        #[test]
+        fn transient_failure_reconnects_and_resumes() {
+            // Given a transport that fails one connect then recovers, while frame
+            // liveness has already stalled past the watchdog threshold.
+            let spy = Arc::new(SpyTransport::new(1, -1));
+            let transport: Arc<dyn Transport> = Arc::clone(&spy) as Arc<dyn Transport>;
+            let cfg = TransportConfig::loopback(9000);
+            let mut controller = ReconnectController::with_defaults();
+            let liveness = FrameLiveness::new(DEFAULT_STALL_MS, 0);
+            let now_ms = DEFAULT_STALL_MS + 10_000;
+            assert!(!liveness.advancing_at(now_ms), "precondition: stalled");
+
+            // When the engine drives an in-process reconnect episode.
+            let outcome = ReconnectArm {
+                transport: &transport,
+                cfg: &cfg,
+                controller: &mut controller,
+                liveness: &liveness,
+            }
+            .drive(&NoSleepClock, now_ms);
+
+            // Then the same transport is stopped+started until it reconnects, and
+            // liveness re-arms so the watchdog ping resumes (no systemd restart).
+            assert_eq!(outcome, ReconnectOutcome::Reconnected { attempts: 2 });
+            assert_eq!(spy.starts(), 2, "start retried once then succeeded");
+            assert_eq!(spy.stops(), 2, "stop called once per attempt before start");
+            assert!(liveness.advancing_at(now_ms), "frame liveness re-armed");
+            assert_eq!(liveness.last_frame_ms(), now_ms);
+        }
+
+        #[test]
+        fn persistent_failure_escalates_after_bounded_window() {
+            // Given a transport whose connect never recovers.
+            let spy = Arc::new(SpyTransport::new(usize::MAX, -1));
+            let transport: Arc<dyn Transport> = Arc::clone(&spy) as Arc<dyn Transport>;
+            let cfg = TransportConfig::loopback(9000);
+            let mut controller = ReconnectController::with_defaults();
+            let liveness = FrameLiveness::new(DEFAULT_STALL_MS, 0);
+            let now_ms = DEFAULT_STALL_MS + 10_000;
+
+            // When the engine drives the reconnect episode to completion.
+            let outcome = ReconnectArm {
+                transport: &transport,
+                cfg: &cfg,
+                controller: &mut controller,
+                liveness: &liveness,
+            }
+            .drive(&NoSleepClock, now_ms);
+
+            // Then it stops after exactly the bounded window (never an infinite
+            // loop) and leaves liveness stalled for the watchdog/systemd backstop.
+            let attempts = RECONNECT_DEFAULT_MAX_ATTEMPTS;
+            assert_eq!(outcome, ReconnectOutcome::Exhausted { attempts });
+            assert_eq!(
+                spy.starts() as i32,
+                attempts,
+                "bounded attempts, not infinite"
+            );
+            assert!(!liveness.advancing_at(now_ms), "liveness stays stalled");
+            assert_eq!(
+                liveness.count(),
+                0,
+                "no frame recorded on a failed reconnect"
+            );
         }
     }
 }

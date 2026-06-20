@@ -142,7 +142,9 @@ impl Drop for SrtHandle {
             // SAFETY: `socket` was produced by `srt::connect` and is owned solely by
             // this handle (dropped exactly once). `srt::close` tolerates an invalid
             // handle and is reached only on the reaper thread.
-            Self::Live { socket, .. } => unsafe { srt::close(*socket) },
+            Self::Live { socket, .. } => {
+                let _ = unsafe { srt::close(*socket) };
+            }
             #[cfg(test)]
             Self::Test(ctx) => ctx.record_destroy(),
         }
