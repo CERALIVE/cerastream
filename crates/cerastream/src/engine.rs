@@ -19,7 +19,7 @@
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use parking_lot::Mutex;
 
 use cerastream_bitrate::{
     AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig, LinkStats,
@@ -392,7 +393,7 @@ impl Engine {
     #[must_use]
     pub fn watchdog_healthy(&self) -> bool {
         let now = self.now_ms();
-        let inner = self.inner.lock().expect("engine inner poisoned");
+        let inner = self.inner.lock();
         match &inner.session {
             None => true,
             Some(s) => s.liveness.advancing_at(now),
@@ -411,14 +412,14 @@ impl Engine {
         // Never hold `inner` across the blocking teardown (thread joins + NULL
         // transition): take the session out, then tear it down unlocked.
         let session = {
-            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            let mut inner = self.inner.lock();
             inner.state = StreamState::Stopping;
             inner.session.take()
         };
         if let Some(mut session) = session {
             session.teardown();
         }
-        self.inner.lock().expect("engine inner poisoned").state = StreamState::Idle;
+        self.inner.lock().state = StreamState::Idle;
     }
 
     /// The session-build seam `start` goes through. In production it is exactly
@@ -540,7 +541,7 @@ impl Engine {
         // so the engine resolves the transport through the one make_transport seam
         // rather than naming a concrete one. `rist` resolves only when built
         // --features rist; otherwise it surfaces a typed NotImplemented here.
-        let protocol = self.cfg.lock().expect("cfg poisoned").srt.relay_protocol;
+        let protocol = self.cfg.lock().srt.relay_protocol;
         let proto = map_protocol(protocol);
         let transport = make_transport(proto)
             .map_err(|e| EngineError::Internal(format!("{proto} transport unavailable: {e}")))?;
@@ -551,7 +552,7 @@ impl Engine {
     }
 
     fn spawn_threads(&self, session: &mut Session, algo: BalancerAlgorithm) {
-        let cfg = self.cfg.lock().expect("cfg poisoned").clone();
+        let cfg = self.cfg.lock().clone();
         let bitrate_cfg = bitrate_config(&cfg, session.min_kbps, session.max_bps_kbps(), algo);
         let runner = BalancerRunner::new(
             &bitrate_cfg,
@@ -588,7 +589,7 @@ impl Engine {
         match tier {
             PreviewTier::Webrtc => {
                 let session_id = {
-                    let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
+                    let mut mgr = self.remote_preview.lock();
                     mgr.open(self.stun.clone(), self.now_ms())
                         .map_err(map_remote_error)?
                 };
@@ -614,7 +615,7 @@ impl Engine {
         ice: Option<serde_json::Value>,
     ) -> Result<PreviewSessionResult, EngineError> {
         {
-            let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
+            let mut mgr = self.remote_preview.lock();
             if let Some(sdp) = sdp {
                 mgr.signal(&session_id, SignalingInput::RemoteAnswer(sdp))
                     .map_err(map_remote_error)?;
@@ -633,7 +634,7 @@ impl Engine {
 
     fn preview_stop(&self, session_id: String) -> Result<PreviewSessionResult, EngineError> {
         let was_live = {
-            let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
+            let mut mgr = self.remote_preview.lock();
             let known = mgr.signal(&session_id, SignalingInput::Close).is_ok();
             mgr.close(&session_id);
             known
@@ -664,7 +665,7 @@ impl Engine {
     /// freed. Driven from the `run` supervision loop (no extra thread).
     pub fn sweep_preview_timeouts(&self) {
         let failed: Vec<RemoteSessionEvent> = {
-            let mut mgr = self.remote_preview.lock().expect("remote preview poisoned");
+            let mut mgr = self.remote_preview.lock();
             let events = mgr.poll_ice_timeouts(self.now_ms());
             for event in &events {
                 if let RemoteSessionEvent::Failed { session_id, .. } = event {
@@ -696,7 +697,7 @@ impl EngineControl for Engine {
             // start that already moved to Starting (but has not committed its
             // session yet) must be rejected here, or both calls build a pipeline
             // and the loser's runs forever with no owner (TOCTOU).
-            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            let mut inner = self.inner.lock();
             if inner.session.is_some() || inner.state != StreamState::Idle {
                 return Err(EngineError::AlreadyStreaming);
             }
@@ -711,7 +712,7 @@ impl EngineControl for Engine {
 
         let algo = params.bitrate.balancer;
         let fail_idle = |engine: &Self, err: EngineError| {
-            engine.inner.lock().expect("engine inner poisoned").state = StreamState::Idle;
+            engine.inner.lock().state = StreamState::Idle;
             engine.publish(Event::Status {
                 seq: 0,
                 state: StreamState::Idle,
@@ -759,7 +760,7 @@ impl EngineControl for Engine {
         let active = session.active.clone();
         let session_id;
         {
-            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            let mut inner = self.inner.lock();
             inner.counter += 1;
             session_id = format!("cs-{}", inner.counter);
             session.session_id = session_id.clone();
@@ -786,7 +787,7 @@ impl EngineControl for Engine {
         // start's session orphaned (C2). Held until stop returns.
         let _lifecycle = self.lifecycle.lock().await;
         let was_streaming = {
-            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            let mut inner = self.inner.lock();
             if inner.session.is_none() {
                 return Ok(StopResult {
                     state: StreamState::Idle,
@@ -808,14 +809,14 @@ impl EngineControl for Engine {
         // (hundreds of ms on an SBC, unbounded if an element hangs), and the
         // watchdog ping loop must keep acquiring `inner` meanwhile.
         let session = {
-            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            let mut inner = self.inner.lock();
             inner.session.take()
         };
         if let Some(mut session) = session {
             session.teardown();
         }
         {
-            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            let mut inner = self.inner.lock();
             inner.state = StreamState::Idle;
         }
         self.publish(Event::Status {
@@ -835,7 +836,7 @@ impl EngineControl for Engine {
     ) -> Result<ReloadConfigResult, EngineError> {
         let mut applied = params.clone();
         if let Some(bitrate) = &params.bitrate {
-            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            let mut inner = self.inner.lock();
             if let Some(session) = inner.session.as_mut() {
                 if let Some(max) = bitrate.max_bitrate {
                     session
@@ -851,7 +852,7 @@ impl EngineControl for Engine {
         if let Some(audio) = applied.audio.as_mut() {
             if let Some(delay_ms) = audio.delay_ms.as_mut() {
                 let clamped = clamp_audio_delay_ms(*delay_ms);
-                let inner = self.inner.lock().expect("engine inner poisoned");
+                let inner = self.inner.lock();
                 if let Some(session) = inner.session.as_ref() {
                     set_audio_delay(&session.pipeline, clamped);
                 }
@@ -862,7 +863,7 @@ impl EngineControl for Engine {
     }
 
     async fn set_bitrate(&self, params: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
-        let mut inner = self.inner.lock().expect("engine inner poisoned");
+        let mut inner = self.inner.lock();
         let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
         if params.max_bitrate < session.min_kbps || params.max_bitrate > MAX_BITRATE_CEILING_KBPS {
             return Err(EngineError::BitrateOutOfRange {
@@ -905,7 +906,7 @@ impl EngineControl for Engine {
         // off the async worker (it sleeps), hence the metrics Arc extraction
         // and spawn_blocking.
         let metrics = {
-            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            let mut inner = self.inner.lock();
             let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
             let pad = session
                 .leg_pad(&params.input_id)
@@ -916,7 +917,7 @@ impl EngineControl for Engine {
                 .switch_to(&params.input_id)
                 .map_err(|e| EngineError::Internal(format!("switch: {e}")))?;
             {
-                let mut m = session.metrics.lock().expect("metrics poisoned");
+                let mut m = session.metrics.lock();
                 let pre = m.last_buffer.unwrap_or_else(Instant::now);
                 m.pending = Some((params.input_id.clone(), pre));
             }
@@ -951,7 +952,7 @@ impl EngineControl for Engine {
     ) -> Result<SwitchAudioResult, EngineError> {
         let mode = params.mode.unwrap_or_default();
         let active = {
-            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            let mut inner = self.inner.lock();
             let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
             let graph = session
                 .audio_switch
@@ -978,10 +979,7 @@ impl EngineControl for Engine {
         &self,
         _params: Option<ListDevicesParams>,
     ) -> Result<ListDevicesResult, EngineError> {
-        let registry = self
-            .device_registry
-            .lock()
-            .expect("device registry poisoned");
+        let registry = self.device_registry.lock();
         let devices = registry.list().into_iter().map(map_device).collect();
         Ok(ListDevicesResult { devices })
     }
@@ -1162,7 +1160,7 @@ fn build_terminal(
     let meter = Arc::clone(metrics);
     switch_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
         let now = Instant::now();
-        let mut m = meter.lock().expect("metrics poisoned");
+        let mut m = meter.lock();
         if let Some((target, pre)) = m.pending.take() {
             let _ = target;
             m.last_gap_ms = Some(now.duration_since(pre).as_secs_f64() * 1000.0);
@@ -1243,13 +1241,13 @@ fn wait_switch_gap(metrics: &Arc<Mutex<SwitchMetrics>>) -> Option<f64> {
     let deadline = Instant::now() + Duration::from_millis(500);
     loop {
         {
-            let m = metrics.lock().expect("metrics poisoned");
+            let m = metrics.lock();
             if m.pending.is_none() {
                 return m.last_gap_ms;
             }
         }
         if Instant::now() >= deadline {
-            return metrics.lock().expect("metrics poisoned").last_gap_ms;
+            return metrics.lock().last_gap_ms;
         }
         thread::sleep(Duration::from_millis(2));
     }
@@ -1376,6 +1374,7 @@ fn bitrate_config(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use cerastream_core::config::Config;
@@ -1540,7 +1539,7 @@ mod tests {
             .dims(1920, 1080)
             .framerate("30/1")]);
         let device = DiscoveredDevice::video("HDMI Capture", "/dev/video0").with_caps(caps);
-        *engine.device_registry.lock().unwrap() = registry_with(device);
+        *engine.device_registry.lock() = registry_with(device);
 
         let result = engine.list_devices(None).await.expect("list-devices ok");
 
@@ -1670,5 +1669,39 @@ mod tests {
         let err = super::drive_audio_switch(&graph, "ghost-audio").unwrap_err();
         assert!(matches!(err, EngineError::AudioDeviceNotFound(_)));
         graph.stop();
+    }
+
+    #[tokio::test]
+    async fn panic_while_holding_inner_lock_does_not_poison_the_engine() {
+        let engine = Arc::new(Engine::new(Config::default()));
+
+        let poisoner = Arc::clone(&engine);
+        let handle = thread::spawn(move || {
+            let _guard = poisoner.inner.lock();
+            panic!("simulated panic while the inner lock is held");
+        });
+        assert!(handle.join().is_err(), "the poisoner thread must panic");
+
+        // RED on the pre-fix `std::sync::Mutex`: the panic above would have
+        // POISONED `inner`, so this `watchdog_healthy()` would re-panic on its
+        // `.lock().expect("engine inner poisoned")` and take down the watchdog
+        // gate. `parking_lot::Mutex` released the guard cleanly on unwind, so the
+        // engine still answers (GREEN).
+        assert!(
+            engine.watchdog_healthy(),
+            "watchdog must stay healthy after a panic released the inner lock"
+        );
+
+        let stopped = engine
+            .stop(None)
+            .await
+            .expect("stop re-locks inner and must succeed after recovery");
+        assert_eq!(stopped.state, StreamState::Idle);
+
+        let devices = engine
+            .list_devices(None)
+            .await
+            .expect("list-devices re-locks device_registry and must succeed");
+        assert!(devices.devices.is_empty());
     }
 }
