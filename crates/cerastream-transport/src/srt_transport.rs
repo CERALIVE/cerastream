@@ -32,6 +32,11 @@ use crate::transport::{Transport, TransportConfig, TransportError, TransportStat
 /// `srt_send` calls, so this wait is microseconds in practice.
 const REAP_POLL: Duration = Duration::from_micros(100);
 
+/// Negative local-setup code carried by [`TransportError::Connect`] when the
+/// reaper thread fails to spawn — distinct from the SRT connect codes (`-1`
+/// resolve, `-2` socket, `-4` sockopt) so operator logs name the failing step.
+pub(crate) const ERR_REAPER_SPAWN: i32 = -20;
+
 /// Which named configuration of [`SrtTransport`] this is. Behaviourally identical
 /// SRT senders; the variant preserves the `SrtlaFeed` seam (ADR-0001 §c).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,18 +163,17 @@ struct Reaper {
 }
 
 impl Reaper {
-    fn new() -> Self {
+    fn new() -> Result<Self, std::io::Error> {
         let (tx, rx) = mpsc::channel::<Arc<SrtHandle>>();
         let join = std::thread::Builder::new()
             .name("srt-reaper".into())
-            .spawn(move || reap_loop(&rx))
-            .expect("spawn the SRT reaper thread");
+            .spawn(move || reap_loop(&rx))?;
         let thread_id = join.thread().id();
-        Self {
+        Ok(Self {
             tx: Mutex::new(Some(tx)),
             join: Mutex::new(Some(join)),
             thread_id,
-        }
+        })
     }
 
     /// Hand a retired handle to the reaper. Only after shutdown (teardown) is the
@@ -222,25 +226,31 @@ impl std::fmt::Debug for SrtTransport {
 }
 
 impl SrtTransport {
-    fn new(role: SrtRole) -> Self {
-        Self {
+    fn new(role: SrtRole) -> Result<Self, std::io::Error> {
+        Ok(Self {
             role,
             state: RwLock::new(None),
-            reaper: Reaper::new(),
-        }
+            reaper: Reaper::new()?,
+        })
     }
 
     /// `SrtDirect` — a direct single-link SRT sender (CeraUI `relay_protocol = srt`).
-    #[must_use]
-    pub fn srt_direct() -> Self {
+    ///
+    /// # Errors
+    /// Returns the [`std::io::Error`] from spawning the dedicated reaper thread
+    /// (e.g. resource exhaustion) — the only fallible step in construction.
+    pub fn srt_direct() -> Result<Self, std::io::Error> {
         Self::new(SrtRole::Direct)
     }
 
     /// `SrtlaFeed` — an SRT sender aimed at `srtla_send` over loopback (CeraUI
     /// `relay_protocol = srtla`, the active default). Byte-for-byte the stream
     /// `srtla_send` already consumes; `srtla` itself is untouched (ADR-0001 §b).
-    #[must_use]
-    pub fn srtla_feed() -> Self {
+    ///
+    /// # Errors
+    /// Returns the [`std::io::Error`] from spawning the dedicated reaper thread
+    /// (e.g. resource exhaustion) — the only fallible step in construction.
+    pub fn srtla_feed() -> Result<Self, std::io::Error> {
         Self::new(SrtRole::SrtlaFeed)
     }
 
@@ -446,7 +456,7 @@ mod lifecycle_tests {
     /// proceed (GREEN).
     #[test]
     fn connect_runs_outside_write_guard() {
-        let srt = Arc::new(SrtTransport::srt_direct());
+        let srt = Arc::new(SrtTransport::srt_direct().expect("reaper thread must spawn"));
         srt.install_test_handle(TestSock::new());
 
         let entered = Arc::new(Barrier::new(2));
@@ -507,7 +517,7 @@ mod lifecycle_tests {
         let ctx = TestSock::new();
         let reaper_id;
         {
-            let srt = Arc::new(SrtTransport::srt_direct());
+            let srt = Arc::new(SrtTransport::srt_direct().expect("reaper thread must spawn"));
             reaper_id = srt.reaper_thread_id();
             srt.install_test_handle(Arc::clone(&ctx));
 
@@ -582,7 +592,8 @@ mod loopback_tests {
     /// Returns `(bytes_sent, populated_ticks, sorted_intervals_ms)`.
     fn run_loopback(ticks: usize) -> (usize, usize, Vec<f64>) {
         let listener = Listener::bind();
-        let tx: Arc<dyn Transport> = Arc::new(SrtTransport::srt_direct());
+        let tx: Arc<dyn Transport> =
+            Arc::new(SrtTransport::srt_direct().expect("reaper thread must spawn"));
         let cfg = TransportConfig::loopback(listener.port).with_latency_ms(200);
         tx.start(&cfg).expect("connect to in-process SRT listener");
 

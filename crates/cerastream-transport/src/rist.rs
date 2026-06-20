@@ -499,11 +499,13 @@ fn rist_transport() -> Result<Box<dyn Transport>, TransportError> {
 ///
 /// # Errors
 /// Returns [`TransportError::NotImplemented`] for [`RelayProtocol::Rist`] when the
-/// `rist` feature is off.
+/// `rist` feature is off, or [`TransportError::Connect`] if the transport's reaper
+/// thread fails to spawn.
 pub fn make_transport(protocol: RelayProtocol) -> Result<Box<dyn Transport>, TransportError> {
+    let spawn_failed = |_| TransportError::Connect(crate::srt_transport::ERR_REAPER_SPAWN);
     match protocol {
-        RelayProtocol::Srtla => Ok(Box::new(SrtTransport::srtla_feed())),
-        RelayProtocol::Srt => Ok(Box::new(SrtTransport::srt_direct())),
+        RelayProtocol::Srtla => Ok(Box::new(SrtTransport::srtla_feed().map_err(spawn_failed)?)),
+        RelayProtocol::Srt => Ok(Box::new(SrtTransport::srt_direct().map_err(spawn_failed)?)),
         RelayProtocol::Rist => rist_transport(),
     }
 }
