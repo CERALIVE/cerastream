@@ -137,6 +137,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
             last_ping = Some(Instant::now());
         }
         engine.sweep_preview_timeouts();
+        engine.reconnect_tick();
         thread::sleep(Duration::from_millis(loop_tick));
     }
 
