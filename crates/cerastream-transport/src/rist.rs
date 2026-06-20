@@ -49,6 +49,7 @@ mod imp {
     const ERR_PEER_CONFIG: c_int = -12;
     const ERR_PEER_CREATE: c_int = -13;
     const ERR_START: c_int = -14;
+    pub(super) const ERR_REAPER_SPAWN: c_int = -15;
 
     /// Monotonic base so `stats()` can compute an egress rate lock-free.
     fn base() -> Instant {
@@ -125,16 +126,11 @@ mod imp {
     impl Drop for RistHandle {
         fn drop(&mut self) {
             match self {
-                Self::Live { ctx, logging } => {
-                    // SAFETY: both pointers were produced by `connect` and are owned
-                    // solely by this handle (dropped exactly once). Destroy the
-                    // context BEFORE freeing the logging it referenced — librist may
-                    // touch the logging pointer while tearing the context down.
-                    unsafe {
-                        rist_ffi::rist_destroy(ctx.as_ptr());
-                        drop(Box::from_raw(logging.as_ptr()));
-                    }
-                }
+                // Both pointers were produced by `connect` and are owned solely by
+                // this handle (dropped exactly once). `cleanup` destroys the context
+                // BEFORE freeing the logging it referenced and leaks the logging if
+                // `rist_destroy` reports failure (librist may still touch it).
+                Self::Live { ctx, logging } => cleanup(ctx.as_ptr(), logging.as_ptr()),
                 #[cfg(test)]
                 Self::Test(ctx) => ctx.record_destroy(),
             }
@@ -155,18 +151,17 @@ mod imp {
     }
 
     impl Reaper {
-        fn new() -> Self {
+        fn new() -> Result<Self, std::io::Error> {
             let (tx, rx) = mpsc::channel::<Arc<RistHandle>>();
             let join = std::thread::Builder::new()
                 .name("rist-reaper".into())
-                .spawn(move || reap_loop(&rx))
-                .expect("spawn the RIST reaper thread");
+                .spawn(move || reap_loop(&rx))?;
             let thread_id = join.thread().id();
-            Self {
+            Ok(Self {
                 tx: Mutex::new(Some(tx)),
                 join: Mutex::new(Some(join)),
                 thread_id,
-            }
+            })
         }
 
         /// Hand a retired handle to the reaper. Only after shutdown (teardown) is the
@@ -215,14 +210,16 @@ mod imp {
     }
 
     impl Rist {
-        #[must_use]
-        pub fn new() -> Self {
-            Self {
+        /// # Errors
+        /// Returns the [`std::io::Error`] from spawning the dedicated reaper thread
+        /// (e.g. resource exhaustion) — the only fallible step in construction.
+        pub fn new() -> Result<Self, std::io::Error> {
+            Ok(Self {
                 state: RwLock::new(None),
-                reaper: Reaper::new(),
+                reaper: Reaper::new()?,
                 bytes_sent: AtomicU64::new(0),
                 start_ns: AtomicU64::new(0),
-            }
+            })
         }
 
         #[must_use]
@@ -294,24 +291,45 @@ mod imp {
         }
     }
 
-    impl Default for Rist {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
     /// Destroy a live context then free the logging settings it referenced — order
     /// matters: librist may touch the logging pointer while tearing the context down.
+    /// If `rist_destroy` reports failure the context may still reference `logging`,
+    /// so the settings are LEAKED (and logged) rather than freed — a bounded
+    /// one-time leak is the safe trade against a use-after-free.
     fn cleanup(ctx: *mut rist_ffi::rist_ctx, logging: *mut rist_ffi::rist_logging_settings) {
-        // SAFETY: both pointers were produced by this module; double-free is avoided
-        // because every caller passes ownership exactly once.
-        unsafe {
-            if !ctx.is_null() {
-                rist_ffi::rist_destroy(ctx);
-            }
-            if !logging.is_null() {
-                drop(Box::from_raw(logging));
-            }
+        cleanup_with(
+            ctx.is_null(),
+            logging.is_null(),
+            // SAFETY: `ctx` was produced by this module and passed in exactly once,
+            // so destroying it here is not a double-free.
+            || unsafe { rist_ffi::rist_destroy(ctx) },
+            // SAFETY: `logging` is a live `Box::into_raw` pointer from this module;
+            // only reached on a clean destroy, when librist no longer references it.
+            || unsafe { drop(Box::from_raw(logging)) },
+        );
+    }
+
+    /// Core of [`cleanup`], parameterized over the destroy FFI and the logging free
+    /// so the leak-on-failure path is unit-testable without a real librist context.
+    /// `rist_destroy` returns 0 on success and a negative code on failure; the
+    /// logging settings are freed only on a clean (`rc == 0`) teardown, otherwise
+    /// leaked to avoid touching memory librist may still reference.
+    fn cleanup_with(
+        ctx_is_null: bool,
+        logging_is_null: bool,
+        destroy: impl FnOnce() -> c_int,
+        free_logging: impl FnOnce(),
+    ) {
+        let destroy_rc = if ctx_is_null { 0 } else { destroy() };
+        if logging_is_null {
+            return;
+        }
+        if destroy_rc == 0 {
+            free_logging();
+        } else {
+            eprintln!(
+                "cerastream-transport: rist_destroy failed (code {destroy_rc}); leaking logging settings to avoid use-after-free"
+            );
         }
     }
 
@@ -633,9 +651,29 @@ mod imp {
         }
 
         #[test]
+        fn cleanup_leaks_logging_when_destroy_fails() {
+            let freed = std::cell::Cell::new(false);
+            cleanup_with(false, false, || -1, || freed.set(true));
+            assert!(
+                !freed.get(),
+                "logging must be leaked (not freed) when rist_destroy fails, or it is a use-after-free"
+            );
+        }
+
+        #[test]
+        fn cleanup_frees_logging_when_destroy_succeeds() {
+            let freed = std::cell::Cell::new(false);
+            cleanup_with(false, false, || 0, || freed.set(true));
+            assert!(
+                freed.get(),
+                "logging must be freed once rist_destroy succeeds and the context lets go of it"
+            );
+        }
+
+        #[test]
         fn rist_simple_profile_roundtrip() {
             let rx = test_receiver::Receiver::bind_even();
-            let tx = Rist::new();
+            let tx = Rist::new().expect("reaper thread must spawn");
             tx.start(&TransportConfig::new("127.0.0.1", rx.port))
                 .expect("rist sender must start");
 
@@ -667,7 +705,7 @@ mod imp {
 
         #[test]
         fn odd_data_port_is_rejected() {
-            let tx = Rist::new();
+            let tx = Rist::new().expect("reaper thread must spawn");
             assert!(
                 tx.start(&TransportConfig::new("127.0.0.1", 5001)).is_err(),
                 "simple profile must reject an odd data port"
@@ -691,7 +729,7 @@ mod imp {
             let ctx = TestCtx::new();
             let reaper_id;
             {
-                let rist = Arc::new(Rist::new());
+                let rist = Arc::new(Rist::new().expect("reaper thread must spawn"));
                 reaper_id = rist.reaper_thread_id();
                 rist.install_test_handle(Arc::clone(&ctx));
 
@@ -775,7 +813,8 @@ fn rist_transport() -> Result<Box<dyn Transport>, TransportError> {
 
 #[cfg(feature = "rist")]
 fn rist_transport() -> Result<Box<dyn Transport>, TransportError> {
-    Ok(Box::new(Rist::new()))
+    let rist = Rist::new().map_err(|_| TransportError::Connect(imp::ERR_REAPER_SPAWN))?;
+    Ok(Box::new(rist))
 }
 
 /// Map CeraUI's `relay_protocol` onto a concrete transport, byte-for-byte the
