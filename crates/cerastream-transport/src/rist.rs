@@ -771,6 +771,26 @@ mod imp {
                 "rist_destroy must run on the dedicated reaper thread, never the streaming thread"
             );
         }
+
+        #[test]
+        fn cleanup_leaks_logging_when_destroy_fails() {
+            let freed = std::cell::Cell::new(false);
+            cleanup_with(false, false, || -1, || freed.set(true));
+            assert!(
+                !freed.get(),
+                "logging must be leaked (not freed) when rist_destroy fails, or it is a use-after-free"
+            );
+        }
+
+        #[test]
+        fn cleanup_frees_logging_when_destroy_succeeds() {
+            let freed = std::cell::Cell::new(false);
+            cleanup_with(false, false, || 0, || freed.set(true));
+            assert!(
+                freed.get(),
+                "logging must be freed once rist_destroy succeeds and the context lets go of it"
+            );
+        }
     }
 }
 
