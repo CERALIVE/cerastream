@@ -621,7 +621,7 @@ impl Engine {
     /// `inner` so the watchdog ping and other IPC calls keep progressing.
     pub fn reconnect_tick(&self) {
         let (transport, cfg, mut controller, liveness) = {
-            let inner = self.inner.lock().expect("engine inner poisoned");
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(session) = inner.session.as_ref() else {
                 return;
             };
@@ -650,7 +650,7 @@ impl Engine {
         .drive(&RealClock, self.now_ms());
 
         {
-            let mut inner = self.inner.lock().expect("engine inner poisoned");
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(session) = inner.session.as_mut() {
                 session.reconnect = controller;
             }
