@@ -257,6 +257,58 @@ impl Session {
     }
 }
 
+/// Test-only builder for a plugin-light session: an empty pipeline, two `identity`
+/// stand-ins, and a caller-supplied transport whose `start()`/`stop()` the
+/// lifecycle tests observe. No real encoder or egress — just enough structure for
+/// the offloaded connect/play/teardown to run end to end.
+#[cfg(test)]
+impl Session {
+    fn fake(transport: Arc<dyn Transport>) -> Session {
+        let pipeline = gst::Pipeline::new();
+        let switch = gst::ElementFactory::make("identity")
+            .build()
+            .expect("identity is a core GStreamer element");
+        let encoder = gst::ElementFactory::make("identity")
+            .build()
+            .expect("identity is a core GStreamer element");
+        Session {
+            pipeline,
+            switch,
+            encoder,
+            bitrate_unit: BitrateUnit::KilobitsPerSecond,
+            legs: Vec::new(),
+            transport,
+            switch_engine: SwitchEngine::new(SwitchPolicy::default()),
+            metrics: Arc::new(Mutex::new(SwitchMetrics::default())),
+            liveness: Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, 0)),
+            audio_switch: None,
+            active_audio: None,
+            min_kbps: 500,
+            max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(6000))),
+            bitrate_stop: Arc::new(AtomicBool::new(false)),
+            bitrate_thread: None,
+            bus_stop: Arc::new(AtomicBool::new(false)),
+            bus_thread: None,
+            session_id: String::new(),
+            active: LEG_A.0.to_string(),
+        }
+    }
+}
+
+/// The hook `start` builds its session through under test (see
+/// [`Engine::test_session_factory`]); production always uses `build_session`.
+#[cfg(test)]
+type SessionFactory = dyn Fn() -> Result<Session, EngineError> + Send + Sync;
+
+/// Run a session's blocking [`Session::teardown`] (thread joins + the GStreamer
+/// NULL transition + transport close) on a `spawn_blocking` thread, so the async
+/// IPC worker that called `stop`/`shutdown` stays free to answer other RPCs. The
+/// whole ADR-0005 ordered sequence (pipeline NULL → transport close) lives inside
+/// the single closure, never split.
+async fn teardown_off_worker(mut session: Session) {
+    let _ = tokio::task::spawn_blocking(move || session.teardown()).await;
+}
+
 struct Inner {
     session: Option<Session>,
     state: StreamState,
@@ -280,6 +332,22 @@ pub struct Engine {
     /// (`cerastream-core::sources`) feeds it; the engine only reads — it never
     /// probes hardware, and reports an empty list until a monitor commits.
     device_registry: Mutex<DeviceRegistry>,
+    /// Serializes `start`/`stop`/`shutdown`, each held across its ENTIRE body, so
+    /// a teardown can never interleave with an in-flight build (the C2 race) and
+    /// the offloaded blocking sections of one lifecycle call cannot overlap the
+    /// next (C4). The short `inner` critical sections still nest INSIDE this lock
+    /// and are never held across an `.await` or the blocking build/teardown.
+    /// `tokio::sync::Mutex` (not `std`) keeps the guard `Send` and legal to hold
+    /// across the `spawn_blocking().await` offloads. The responsive controls
+    /// (`list-devices`, `set-bitrate`, `switch-*`) do NOT take it, so they stay
+    /// answerable while a `start`/`stop` is mid-flight.
+    lifecycle: tokio::sync::Mutex<()>,
+    /// Test seam: when set, `start` builds its session through this hook (which
+    /// can hand back a fake session whose transport sleeps in the offloaded
+    /// connect, widening the lifecycle race) instead of the real
+    /// GStreamer/transport assembly. Never compiled into the shipped binary.
+    #[cfg(test)]
+    test_session_factory: Mutex<Option<Arc<SessionFactory>>>,
 }
 
 impl Engine {
@@ -305,6 +373,9 @@ impl Engine {
             remote_preview: Mutex::new(RemoteSessionManager::with_capacity(max_remote)),
             stun,
             device_registry: Mutex::new(DeviceRegistry::new(Box::new(NullSink))),
+            lifecycle: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            test_session_factory: Mutex::new(None),
         }
     }
 
@@ -340,19 +411,48 @@ impl Engine {
     /// SIGTERM shutdown: tear down any live session in the ADR-0005 order. The IPC
     /// server is already stopped by the caller (shutdown ordering: IPC → pipeline
     /// NULL → transport close → notify).
-    pub fn shutdown(&self) {
-        // Same discipline as stop(): never hold `inner` across the blocking
-        // teardown, or the watchdog loop stalls and systemd SIGKILLs us during
-        // the grace period instead of letting the clean exit complete.
+    pub async fn shutdown(&self) {
+        // Hold `lifecycle` across the whole teardown so a start() still mid-build
+        // finishes and commits its session BEFORE we take it down — otherwise the
+        // late commit escapes teardown (C2). Same mutex start()/stop() hold.
+        let _lifecycle = self.lifecycle.lock().await;
+        // Never hold `inner` across the blocking teardown (thread joins + NULL
+        // transition): take the session out, then tear it down off the worker.
         let session = {
             let mut inner = self.inner.lock().expect("engine inner poisoned");
             inner.state = StreamState::Stopping;
             inner.session.take()
         };
-        if let Some(mut session) = session {
-            session.teardown();
+        if let Some(session) = session {
+            teardown_off_worker(session).await;
         }
         self.inner.lock().expect("engine inner poisoned").state = StreamState::Idle;
+    }
+
+    /// The session-build seam `start` goes through. In production it is exactly
+    /// `build_session`; under test it can be swapped for a hook that returns a
+    /// fake session, to exercise the lifecycle/offload behavior deterministically.
+    fn make_session(&self, params: &StartParams) -> Result<Session, EngineError> {
+        #[cfg(test)]
+        {
+            let factory = self
+                .test_session_factory
+                .lock()
+                .expect("test session factory poisoned")
+                .clone();
+            if let Some(factory) = factory {
+                return factory();
+            }
+        }
+        self.build_session(params)
+    }
+
+    #[cfg(test)]
+    fn set_test_session_factory(&self, factory: Arc<SessionFactory>) {
+        *self
+            .test_session_factory
+            .lock()
+            .expect("test session factory poisoned") = Some(factory);
     }
 
     fn build_session(&self, params: &StartParams) -> Result<Session, EngineError> {
@@ -404,7 +504,7 @@ impl Engine {
             .switch_to(&initial)
             .map_err(|e| EngineError::Internal(format!("initial switch: {e}")))?;
 
-        let transport = self.connect_transport(params)?;
+        let transport = self.make_transport_unconnected()?;
         set_encoder_bitrate(&encoder, enc_spec.bitrate.unit, params.bitrate.max_bitrate);
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
         attach_appsink(&appsink, &transport, Arc::clone(&liveness), self.origin)?;
@@ -435,7 +535,7 @@ impl Engine {
         })
     }
 
-    fn connect_transport(&self, params: &StartParams) -> Result<Arc<dyn Transport>, EngineError> {
+    fn transport_config(&self, params: &StartParams) -> TransportConfig {
         let mut cfg = TransportConfig::new(params.srt.host.clone(), params.srt.port)
             .with_latency_ms(params.srt.latency_ms as i32);
         if let Some(id) = &params.srt.streamid {
@@ -444,6 +544,14 @@ impl Engine {
         if params.srt.reduced_packet_size == Some(true) {
             cfg = cfg.reduced_packet_size();
         }
+        cfg
+    }
+
+    /// Resolve and instantiate the transport for the configured relay protocol,
+    /// WITHOUT connecting: the blocking `start`/connect is offloaded to a
+    /// `spawn_blocking` thread by [`EngineControl::start`] (C4), since on a flaky
+    /// link the SRT/SRTLA handshake can stall the async worker for seconds.
+    fn make_transport_unconnected(&self) -> Result<Arc<dyn Transport>, EngineError> {
         // The relay protocol is a device config setting (CeraUI's relay.schema.ts),
         // so the engine resolves the transport through the one make_transport seam
         // rather than naming a concrete one. `rist` resolves only when built
@@ -452,9 +560,6 @@ impl Engine {
         let proto = map_protocol(protocol);
         let transport = make_transport(proto)
             .map_err(|e| EngineError::Internal(format!("{proto} transport unavailable: {e}")))?;
-        transport
-            .start(&cfg)
-            .map_err(|e| EngineError::Internal(format!("{proto} connect failed: {e}")))?;
         Ok(Arc::from(transport))
     }
 
@@ -596,6 +701,11 @@ impl Session {
 #[async_trait]
 impl EngineControl for Engine {
     async fn start(&self, params: StartParams) -> Result<StartResult, EngineError> {
+        // Serialize against stop()/shutdown() for this whole call so neither the
+        // build nor the offloaded connect/play can interleave with a teardown
+        // (C2/C4). Held until start returns; legal across the spawn_blocking awaits
+        // below because it is a tokio (not std) guard.
+        let _lifecycle = self.lifecycle.lock().await;
         {
             // Session presence AND state are claimed under ONE lock: a concurrent
             // start that already moved to Starting (but has not committed its
@@ -625,24 +735,53 @@ impl EngineControl for Engine {
             });
             err
         };
-        let mut session = match self.build_session(&params) {
+        let mut session = match self.make_session(&params) {
             Ok(s) => s,
             Err(e) => return Err(fail_idle(self, e)),
         };
 
-        let played = session
-            .pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| EngineError::Internal(format!("set PLAYING: {e}")))
-            .and_then(|_| {
-                let (res, _, _) = session.pipeline.state(gst::ClockTime::from_seconds(5));
-                res.map_err(|e| {
-                    EngineError::Internal(format!("pipeline did not reach PLAYING: {e}"))
-                })
-            });
+        // Offload the transport connect off the async worker: the SRT/SRTLA
+        // handshake can block for seconds on a flaky link, and every other IPC
+        // call (and the watchdog ping) must stay answerable meanwhile. The
+        // unconnected transport was made in build_session; we connect it here.
+        let tcfg = self.transport_config(&params);
+        let connect_transport = Arc::clone(&session.transport);
+        let connected = match tokio::task::spawn_blocking(move || connect_transport.start(&tcfg))
+            .await
+        {
+            Ok(res) => res.map_err(|e| EngineError::Internal(format!("transport connect: {e}"))),
+            Err(join) => Err(EngineError::Internal(format!(
+                "connect task failed: {join}"
+            ))),
+        };
+        if let Err(e) = connected {
+            return Err(fail_idle(self, e));
+        }
+
+        // Offload the PLAYING transition + its up-to-5 s state wait the same way.
+        let play_pipeline = session.pipeline.clone();
+        let played = match tokio::task::spawn_blocking(move || {
+            play_pipeline
+                .set_state(gst::State::Playing)
+                .map_err(|e| EngineError::Internal(format!("set PLAYING: {e}")))?;
+            let (res, _, _) = play_pipeline.state(gst::ClockTime::from_seconds(5));
+            res.map_err(|e| EngineError::Internal(format!("pipeline did not reach PLAYING: {e}")))
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(join) => Err(EngineError::Internal(format!("play task failed: {join}"))),
+        };
         if let Err(e) = played {
-            let _ = session.pipeline.set_state(gst::State::Null);
-            session.transport.stop();
+            // ADR-0005 teardown order (pipeline NULL → transport close) stays in
+            // ONE closure so the half-started session is unwound off the worker.
+            let null_pipeline = session.pipeline.clone();
+            let null_transport = Arc::clone(&session.transport);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = null_pipeline.set_state(gst::State::Null);
+                null_transport.stop();
+            })
+            .await;
             return Err(fail_idle(self, e));
         }
 
@@ -686,6 +825,10 @@ impl EngineControl for Engine {
     }
 
     async fn stop(&self, _params: Option<StopParams>) -> Result<StopResult, EngineError> {
+        // Serialize against an in-flight start() for this whole call so we never
+        // no-op on the transient Starting/session:None state and orphan the late
+        // start's session (C2). Held until stop returns.
+        let _lifecycle = self.lifecycle.lock().await;
         let was_streaming = {
             let mut inner = self.inner.lock().expect("engine inner poisoned");
             if inner.session.is_none() {
@@ -706,14 +849,15 @@ impl EngineControl for Engine {
         }
         // Take the session OUT from under the lock before tearing it down:
         // teardown blocks on thread joins and a GStreamer NULL transition
-        // (hundreds of ms on an SBC, unbounded if an element hangs), and the
-        // watchdog ping loop must keep acquiring `inner` meanwhile.
+        // (hundreds of ms on an SBC, unbounded if an element hangs), so it runs on
+        // a spawn_blocking thread (C4) — the async worker stays free to answer
+        // other RPCs and the watchdog ping keeps acquiring `inner` meanwhile.
         let session = {
             let mut inner = self.inner.lock().expect("engine inner poisoned");
             inner.session.take()
         };
-        if let Some(mut session) = session {
-            session.teardown();
+        if let Some(session) = session {
+            teardown_off_worker(session).await;
         }
         {
             let mut inner = self.inner.lock().expect("engine inner poisoned");
@@ -1275,6 +1419,8 @@ fn bitrate_config(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use cerastream_core::config::Config;
@@ -1283,8 +1429,13 @@ mod tests {
     };
     use cerastream_ipc::engine::EngineControl;
     use cerastream_ipc::error::EngineError;
+    use cerastream_ipc::messages::{
+        BalancerAlgorithm, BitrateConfig as IpcBitrate, SrtConfig, StartParams, StreamState,
+    };
+    use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+    use tokio::sync::Notify;
 
-    use super::Engine;
+    use super::{Engine, Session, SessionFactory};
 
     /// A registry holding `device` as a committed entry, hardware-free: a
     /// zero-debounce window so a single observe+flush commits immediately.
@@ -1294,6 +1445,184 @@ mod tests {
         registry.observe_added(device, now);
         registry.flush(now);
         registry
+    }
+
+    /// Observable hooks the lifecycle tests share: a `transport.stop()` counter
+    /// (proof a committed session was actually torn down), a controllable connect
+    /// delay so `start`'s offloaded connect stays in flight while the test probes
+    /// concurrency, an entry signal, and an overlap flag a teardown sets if it ever
+    /// runs while the connect is still mid-flight.
+    struct SpyTransport {
+        stopped: Arc<AtomicUsize>,
+        connect_delay: Duration,
+        in_connect: Arc<AtomicBool>,
+        connect_started: Arc<Notify>,
+        overlap: Arc<AtomicBool>,
+    }
+
+    impl Transport for SpyTransport {
+        fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
+            self.in_connect.store(true, Ordering::SeqCst);
+            self.connect_started.notify_one();
+            if !self.connect_delay.is_zero() {
+                std::thread::sleep(self.connect_delay);
+            }
+            self.in_connect.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+            Ok(payload.len())
+        }
+        fn stats(&self) -> Result<TransportStats, TransportError> {
+            // Err every tick keeps the bitrate loop off the fake (`identity`)
+            // encoder, which has no `bitrate` property.
+            Err(TransportError::NotConnected)
+        }
+        fn stop(&self) {
+            if self.in_connect.load(Ordering::SeqCst) {
+                self.overlap.store(true, Ordering::SeqCst);
+            }
+            self.stopped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The shared atomics a test reads after driving the engine, plus a factory
+    /// that builds `start`'s session around a [`SpyTransport`] carrying them.
+    struct LifecycleProbe {
+        stopped: Arc<AtomicUsize>,
+        in_connect: Arc<AtomicBool>,
+        connect_started: Arc<Notify>,
+        overlap: Arc<AtomicBool>,
+    }
+
+    fn lifecycle_probe(connect_delay: Duration) -> (LifecycleProbe, Arc<SessionFactory>) {
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let in_connect = Arc::new(AtomicBool::new(false));
+        let connect_started = Arc::new(Notify::new());
+        let overlap = Arc::new(AtomicBool::new(false));
+        let probe = LifecycleProbe {
+            stopped: Arc::clone(&stopped),
+            in_connect: Arc::clone(&in_connect),
+            connect_started: Arc::clone(&connect_started),
+            overlap: Arc::clone(&overlap),
+        };
+        let factory: Arc<SessionFactory> = Arc::new(move || {
+            let transport: Arc<dyn Transport> = Arc::new(SpyTransport {
+                stopped: Arc::clone(&stopped),
+                connect_delay,
+                in_connect: Arc::clone(&in_connect),
+                connect_started: Arc::clone(&connect_started),
+                overlap: Arc::clone(&overlap),
+            });
+            Ok(Session::fake(transport))
+        });
+        (probe, factory)
+    }
+
+    fn race_start_params() -> StartParams {
+        StartParams {
+            pipeline: "generic_test_pattern".to_string(),
+            srt: SrtConfig {
+                host: "127.0.0.1".to_string(),
+                port: 9000,
+                streamid: None,
+                latency_ms: 200,
+                reduced_packet_size: None,
+            },
+            bitrate: IpcBitrate {
+                min_bitrate: 500,
+                max_bitrate: 6000,
+                balancer: BalancerAlgorithm::Adaptive,
+            },
+            input_id: None,
+        }
+    }
+
+    /// C4 (a): while a `start()` is parked in its offloaded connect, an unrelated
+    /// `list-devices` RPC must stay answerable and return promptly — the proof the
+    /// blocking handshake no longer occupies the async worker. Pre-C4 the connect
+    /// ran inline on the worker driving `start`, starving co-scheduled RPCs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn long_start_does_not_block_list_devices() {
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP long_start_does_not_block_list_devices: gstreamer init failed");
+            return;
+        }
+        let engine = Arc::new(Engine::new(Config::default()));
+        let (probe, factory) = lifecycle_probe(Duration::from_millis(500));
+        engine.set_test_session_factory(factory);
+
+        let start_engine = Arc::clone(&engine);
+        let start_task = tokio::spawn(async move { start_engine.start(race_start_params()).await });
+
+        probe.connect_started.notified().await;
+        assert!(
+            !start_task.is_finished(),
+            "start finished before the connect window — test cannot observe concurrency",
+        );
+
+        let probe_at = Instant::now();
+        let listed = engine.list_devices(None).await.expect("list-devices ok");
+        let waited = probe_at.elapsed();
+
+        assert!(listed.devices.is_empty());
+        assert!(
+            waited < Duration::from_millis(200),
+            "list-devices waited {waited:?} behind the in-flight start connect",
+        );
+        assert!(
+            !start_task.is_finished(),
+            "start completed before list-devices returned — connect was not concurrent",
+        );
+
+        let started = start_task.await.expect("start task joined");
+        assert!(started.is_ok(), "start should still complete: {started:?}");
+        engine.stop(None).await.expect("stop ok");
+    }
+
+    /// C4 (b): a `stop()` issued while `start()` is parked in its offloaded connect
+    /// must NOT interleave — the `lifecycle` mutex makes stop wait out the whole
+    /// start, then tear the committed session down. Without it stop sees the
+    /// transient `session: None`, no-ops to Idle, and the late commit is orphaned
+    /// (`stopped` == 0).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn start_and_stop_blocking_sections_cannot_interleave() {
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP start_and_stop_blocking_sections_cannot_interleave: gst init failed");
+            return;
+        }
+        let engine = Arc::new(Engine::new(Config::default()));
+        let (probe, factory) = lifecycle_probe(Duration::from_millis(300));
+        engine.set_test_session_factory(factory);
+
+        let start_engine = Arc::clone(&engine);
+        let start_task = tokio::spawn(async move { start_engine.start(race_start_params()).await });
+
+        probe.connect_started.notified().await;
+        let stopped = engine.stop(None).await.expect("stop ok");
+        assert_eq!(stopped.state, StreamState::Idle);
+
+        let started = start_task.await.expect("start task joined");
+        assert!(started.is_ok(), "start should still complete: {started:?}");
+
+        {
+            let inner = engine.inner.lock().expect("inner");
+            assert!(inner.session.is_none(), "a live session survived stop");
+            assert_eq!(inner.state, StreamState::Idle);
+        }
+        assert_eq!(
+            probe.stopped.load(Ordering::SeqCst),
+            1,
+            "stop did not tear down the session start committed (orphaned)",
+        );
+        assert!(
+            !probe.overlap.load(Ordering::SeqCst),
+            "stop's teardown interleaved with start's in-flight connect",
+        );
+        assert!(
+            !probe.in_connect.load(Ordering::SeqCst),
+            "connect still marked in-flight after both calls settled",
+        );
     }
 
     #[tokio::test]
