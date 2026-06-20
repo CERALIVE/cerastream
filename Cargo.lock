@@ -189,6 +189,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-sdp",
  "gstreamer-webrtc",
+ "parking_lot",
  "serde",
  "serde_json",
  "thiserror",
