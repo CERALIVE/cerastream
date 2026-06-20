@@ -65,7 +65,7 @@ mod imp {
         let (tx, _rx) = mpsc::channel::<DeviceEvent>();
         let registry = Arc::new(Mutex::new(DeviceRegistry::with_debounce(
             Duration::from_millis(150),
-            Box::new(tx),
+            Arc::new(tx),
         )));
         match DeviceMonitor::start(Arc::clone(&registry), MonitorConfig::default()) {
             Ok(monitor) => {
@@ -97,7 +97,7 @@ mod imp {
     fn simulated_cycle() {
         println!("\n-- registry hotplug state machine (debounce=100ms, mocked bus) --");
         let (tx, rx) = mpsc::channel::<DeviceEvent>();
-        let mut r = DeviceRegistry::with_debounce(DB, Box::new(tx));
+        let mut r = DeviceRegistry::with_debounce(DB, Arc::new(tx));
         let t0 = Instant::now();
 
         let cam = DiscoveredDevice::video("QA-Cam", "/dev/video33");
@@ -128,7 +128,7 @@ mod imp {
     pub fn yank() {
         println!("== Task 23 — device yank (selected source) evidence ==");
         let (tx, rx) = mpsc::channel::<DeviceEvent>();
-        let mut r = DeviceRegistry::with_debounce(DB, Box::new(tx));
+        let mut r = DeviceRegistry::with_debounce(DB, Arc::new(tx));
         let t0 = Instant::now();
 
         r.observe_added(DiscoveredDevice::video("QA-Cam", "/dev/video33"), t0);

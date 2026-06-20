@@ -43,7 +43,12 @@ impl DeviceEvent {
 
 /// Where the registry sends its events. Implemented for
 /// [`std::sync::mpsc::Sender`] so the IPC layer can own the receiving end.
-pub trait EventSink: Send {
+///
+/// `Send + Sync` so the registry can hold the sink behind a shared
+/// `Arc<dyn EventSink>`: the device monitor clones that handle and emits
+/// *outside* the registry lock (a slow or panicking consumer must neither stall
+/// device discovery nor poison the registry mutex).
+pub trait EventSink: Send + Sync {
     fn emit(&self, event: DeviceEvent);
 }
 

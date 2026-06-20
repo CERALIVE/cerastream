@@ -21,9 +21,10 @@
 //! `apps/backend/src/modules/streaming/audio.ts`: onboard HDMI/DP/codec capture
 //! cards that are never usable program inputs.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 
 use super::device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice, PlatformHints};
+use super::event::EventSink;
 use super::registry::DeviceRegistry;
 
 /// ALSA card ids that are never valid program inputs (onboard HDMI/DP/codec
@@ -103,12 +105,15 @@ impl DeviceMonitor {
 
         let worker_reg = Arc::clone(&registry);
         let worker_stop = Arc::clone(&stop);
+        // The sink lives in the registry; the worker holds its own clone so it can
+        // emit committed events outside the registry lock (C5).
+        let sink = lock_recover(&registry).sink_handle();
         let handle = thread::Builder::new()
             .name("cerastream-devmon".to_string())
             .spawn(move || match build_monitor(&config) {
                 Ok(monitor) => {
                     let _ = init_tx.send(Ok(()));
-                    run_loop(&monitor, &worker_reg, &config, &worker_stop);
+                    run_loop(&monitor, &worker_reg, sink.as_ref(), &config, &worker_stop);
                     monitor.stop();
                 }
                 Err(e) => {
@@ -169,20 +174,45 @@ fn build_monitor(config: &MonitorConfig) -> Result<gst::DeviceMonitor, String> {
     Ok(monitor)
 }
 
+/// Lock the registry, recovering the guard if the mutex was poisoned by a panic
+/// elsewhere. A poisoned registry must not take device discovery (and the
+/// hotplug-driven `list-devices` path) down with it.
+fn lock_recover(registry: &Mutex<DeviceRegistry>) -> MutexGuard<'_, DeviceRegistry> {
+    registry.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Run a `GstDevice` → registry-value conversion under `catch_unwind`. The
+/// conversions read GLib properties on the monitor thread; a panic there must
+/// not unwind out of the thread (killing hotplug) or — were it to happen while a
+/// lock is held — poison the registry. A caught panic is logged and skips that
+/// one device.
+fn convert_guarded<T>(label: &str, convert: impl FnOnce() -> Option<T>) -> Option<T> {
+    match panic::catch_unwind(AssertUnwindSafe(convert)) {
+        Ok(value) => value,
+        Err(_) => {
+            eprintln!(
+                "cerastream-devmon: {label} panicked while normalizing a device; \
+                 skipping it (registry intact)"
+            );
+            None
+        }
+    }
+}
+
 fn run_loop(
     monitor: &gst::DeviceMonitor,
-    registry: &Arc<Mutex<DeviceRegistry>>,
+    registry: &Mutex<DeviceRegistry>,
+    sink: &dyn EventSink,
     config: &MonitorConfig,
     stop: &AtomicBool,
 ) {
     // Seed the current set; the bus re-announces these, but de-dup + debounce
     // collapse the duplicate to no event.
     for device in monitor.devices() {
-        if let Some(discovered) = to_discovered(&device, config) {
-            registry
-                .lock()
-                .unwrap()
-                .observe_added(discovered, Instant::now());
+        if let Some(discovered) =
+            convert_guarded("to_discovered", || to_discovered(&device, config))
+        {
+            lock_recover(registry).observe_added(discovered, Instant::now());
         }
     }
 
@@ -193,25 +223,29 @@ fn run_loop(
         if let Some(msg) = bus.timed_pop(Some(timeout)) {
             match msg.view() {
                 gst::MessageView::DeviceAdded(m) => {
-                    if let Some(discovered) = to_discovered(&m.device(), config) {
-                        registry
-                            .lock()
-                            .unwrap()
-                            .observe_added(discovered, Instant::now());
+                    if let Some(discovered) =
+                        convert_guarded("to_discovered", || to_discovered(&m.device(), config))
+                    {
+                        lock_recover(registry).observe_added(discovered, Instant::now());
                     }
                 }
                 gst::MessageView::DeviceRemoved(m) => {
-                    if let Some(id) = device_id(&m.device(), config) {
-                        registry
-                            .lock()
-                            .unwrap()
-                            .observe_removed(&id, Instant::now());
+                    if let Some(id) =
+                        convert_guarded("device_id", || device_id(&m.device(), config))
+                    {
+                        lock_recover(registry).observe_removed(&id, Instant::now());
                     }
                 }
                 _ => {}
             }
         }
-        registry.lock().unwrap().flush(Instant::now());
+        // Commit ready intents under the lock, then emit OUTSIDE it: a slow or
+        // panicking sink can neither stall the caller's `list()` nor poison the
+        // registry mutex (C5).
+        let events = lock_recover(registry).flush_collect(Instant::now());
+        for event in events {
+            sink.emit(event);
+        }
     }
 }
 
@@ -396,4 +430,72 @@ fn structure_framerates(s: &gst::StructureRef) -> Vec<String> {
 
 fn fraction(f: gst::Fraction) -> String {
     format!("{}/{}", f.numer(), f.denom())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::event::CollectingSink;
+    use super::*;
+
+    const DB: Duration = Duration::from_millis(100);
+
+    fn registry() -> Arc<Mutex<DeviceRegistry>> {
+        Arc::new(Mutex::new(DeviceRegistry::with_debounce(
+            DB,
+            Arc::new(CollectingSink::default()),
+        )))
+    }
+
+    #[test]
+    fn panicking_conversion_is_caught_and_registry_stays_usable() {
+        let registry = registry();
+
+        let converted = convert_guarded("to_discovered", || -> Option<DiscoveredDevice> {
+            panic!("simulated GLib property-read panic");
+        });
+        assert!(
+            converted.is_none(),
+            "the panic is swallowed, no device built"
+        );
+
+        // The conversion panicked but never touched the registry, so the mutex is
+        // not poisoned: a real observation still commits and `list()` reflects it
+        // — i.e. the monitor thread and the `list-devices` path keep working.
+        {
+            let mut reg = lock_recover(&registry);
+            let now = Instant::now();
+            reg.observe_added(DiscoveredDevice::video("Cam", "/dev/video0"), now);
+            reg.flush(now + DB);
+        }
+        let reg = lock_recover(&registry);
+        assert_eq!(reg.list().len(), 1);
+        assert_eq!(reg.get("/dev/video0").unwrap().display_name, "Cam");
+    }
+
+    #[test]
+    fn lock_recover_recovers_a_poisoned_registry() {
+        let registry = registry();
+
+        // Poison the mutex: panic while a guard is held on another thread.
+        let poisoner = Arc::clone(&registry);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("poison the registry mutex");
+        })
+        .join();
+        assert!(
+            registry.lock().is_err(),
+            "precondition: the mutex must actually be poisoned"
+        );
+
+        // A plain `.lock().unwrap()` would now propagate the poison and kill the
+        // monitor thread; `lock_recover` hands back a working guard instead.
+        {
+            let mut reg = lock_recover(&registry);
+            let now = Instant::now();
+            reg.observe_added(DiscoveredDevice::video("Cam", "/dev/video9"), now);
+            reg.flush(now + DB);
+        }
+        assert_eq!(lock_recover(&registry).list().len(), 1);
+    }
 }

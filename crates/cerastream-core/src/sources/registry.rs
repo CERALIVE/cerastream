@@ -15,6 +15,7 @@
 //! collapses to a single net transition — no event churn, no duplicate adds.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::device::DiscoveredDevice;
@@ -38,18 +39,18 @@ pub struct DeviceRegistry {
     pending: BTreeMap<String, Pending>,
     selected: Option<String>,
     debounce: Duration,
-    sink: Box<dyn EventSink>,
+    sink: Arc<dyn EventSink>,
 }
 
 impl DeviceRegistry {
     /// A registry emitting through `sink` with the [`DEFAULT_DEBOUNCE`] window.
     #[must_use]
-    pub fn new(sink: Box<dyn EventSink>) -> Self {
+    pub fn new(sink: Arc<dyn EventSink>) -> Self {
         Self::with_debounce(DEFAULT_DEBOUNCE, sink)
     }
 
     #[must_use]
-    pub fn with_debounce(debounce: Duration, sink: Box<dyn EventSink>) -> Self {
+    pub fn with_debounce(debounce: Duration, sink: Arc<dyn EventSink>) -> Self {
         Self {
             committed: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -57,6 +58,13 @@ impl DeviceRegistry {
             debounce,
             sink,
         }
+    }
+
+    /// A clone of the event sink, so the device monitor can emit committed
+    /// events *outside* its registry lock (see [`flush_collect`](Self::flush_collect)).
+    #[must_use]
+    pub(crate) fn sink_handle(&self) -> Arc<dyn EventSink> {
+        Arc::clone(&self.sink)
     }
 
     /// Record that `device` is present as of `now`. De-duplicated by
@@ -90,16 +98,35 @@ impl DeviceRegistry {
     }
 
     /// Commit every pending intent stable for the debounce window, emitting one
-    /// event per net state change. Returns the number of events emitted.
+    /// event per net state change through the sink. Returns the number of events
+    /// emitted.
+    ///
+    /// This is the inline-emit variant. The device monitor instead drives
+    /// [`flush_collect`](Self::flush_collect) so it can emit *outside* its lock.
     pub fn flush(&mut self, now: Instant) -> usize {
+        let events = self.flush_collect(now);
+        let emitted = events.len();
+        for event in events {
+            self.sink.emit(event);
+        }
+        emitted
+    }
+
+    /// Commit every pending intent stable for the debounce window and return the
+    /// resulting events in order, **without** emitting them. Mutates committed
+    /// state exactly as [`flush`](Self::flush) does; the caller is responsible
+    /// for emitting the returned events. The monitor calls this under its
+    /// registry lock, releases the lock, then emits — a slow or panicking sink
+    /// can then neither stall device discovery nor poison the registry mutex.
+    pub fn flush_collect(&mut self, now: Instant) -> Vec<DeviceEvent> {
         let ready: Vec<String> = self
             .pending
             .iter()
-            .filter(|(_, p)| now.duration_since(p.since) >= self.debounce)
+            .filter(|(_, p)| elapsed_since(now, p.since) >= self.debounce)
             .map(|(k, _)| k.clone())
             .collect();
 
-        let mut emitted = 0;
+        let mut events = Vec::new();
         for key in ready {
             let pending = self.pending.remove(&key).expect("key came from pending");
             let was_present = self.committed.contains_key(&key);
@@ -108,8 +135,7 @@ impl DeviceRegistry {
                 (true, false) => {
                     if let Some(device) = pending.device {
                         self.committed.insert(key, device.clone());
-                        self.sink.emit(DeviceEvent::DeviceAdded(device));
-                        emitted += 1;
+                        events.push(DeviceEvent::DeviceAdded(device));
                     }
                 }
                 (true, true) => {
@@ -121,12 +147,10 @@ impl DeviceRegistry {
                 }
                 (false, true) => {
                     let device = self.committed.remove(&key).expect("was_present");
-                    self.sink.emit(DeviceEvent::DeviceRemoved(device.clone()));
-                    emitted += 1;
+                    events.push(DeviceEvent::DeviceRemoved(device.clone()));
                     if self.selected.as_deref() == Some(key.as_str()) {
                         self.selected = None;
-                        self.sink.emit(DeviceEvent::SourceLost(device));
-                        emitted += 1;
+                        events.push(DeviceEvent::SourceLost(device));
                     }
                 }
                 (false, false) => {
@@ -135,7 +159,7 @@ impl DeviceRegistry {
                 }
             }
         }
-        emitted
+        events
     }
 
     /// The committed devices, ordered by `id`.
@@ -187,6 +211,15 @@ impl DeviceRegistry {
     }
 }
 
+/// Time elapsed from `earlier` to `now`, saturating to zero if the two
+/// `Instant`s appear out of order. `Instant::duration_since` can underflow on a
+/// reversed pair; the debounce filter must degrade to "not yet stable" rather
+/// than panic the monitor thread.
+fn elapsed_since(now: Instant, earlier: Instant) -> Duration {
+    now.checked_duration_since(earlier)
+        .unwrap_or(Duration::ZERO)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -198,7 +231,7 @@ mod tests {
     const DB: Duration = Duration::from_millis(100);
 
     fn reg(sink: &CollectingSink) -> DeviceRegistry {
-        DeviceRegistry::with_debounce(DB, Box::new(sink.clone()))
+        DeviceRegistry::with_debounce(DB, Arc::new(sink.clone()))
     }
 
     #[test]
@@ -363,5 +396,27 @@ mod tests {
         let mut r = reg(&sink);
         assert!(!r.select("/dev/nonexistent"));
         assert_eq!(r.selected(), None);
+    }
+
+    #[test]
+    fn flush_with_reversed_instant_does_not_panic() {
+        let sink = CollectingSink::default();
+        let mut r = reg(&sink);
+        let t0 = Instant::now();
+
+        // Observe at a FUTURE instant, then flush at an earlier one: the debounce
+        // subtraction would underflow `Instant::duration_since`. Checked
+        // subtraction must saturate to zero — the intent reads "not yet stable",
+        // so nothing commits and the thread does not panic.
+        let future = t0 + Duration::from_secs(60);
+        r.observe_added(DiscoveredDevice::video("Cam", "/dev/video0"), future);
+
+        assert_eq!(r.flush(t0), 0, "reversed instant flushes nothing");
+        assert!(r.list().is_empty());
+        assert!(sink.events().is_empty());
+
+        // Sanity: once enough real time passes the same intent commits normally.
+        assert_eq!(r.flush(future + DB), 1);
+        assert_eq!(r.list().len(), 1);
     }
 }
