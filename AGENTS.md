@@ -98,7 +98,8 @@ cargo test   -p cerastream-transport  --features rist          # sender↔receiv
 | Audio codec support (v1) | [`docs/CRATES.md`](docs/CRATES.md) "Audio codec support (v1)" |
 | Approved crate set / add-a-crate policy | [`docs/CRATES.md`](docs/CRATES.md) |
 | Crate map, threading, data flow, transition | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
-| Transport boundary (FFI, `Transport` trait) | [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) |
+| Transport boundary (FFI, `Transport` trait, RIST/SRT lifecycle guard) | [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) |
+| Process supervision, watchdog, in-process reconnect on send failure | [`docs/adr/ADR-0005-supervision.md`](docs/adr/ADR-0005-supervision.md) |
 | RTMP(S) egress (TS→FLV via `rtmp2sink`) | `crates/cerastream-transport/src/rtmp.rs` (`Rtmp`, `RtmpConfig`, `make_rtmp`); H.264+AAC only, no H.265-over-RTMP |
 | RIST simple-profile egress (librist FFI, no MITM) | `crates/cerastream-transport/src/rist.rs` (`Rist`, `imp` module) + `src/rist_ffi.rs` + `build.rs::generate_rist_bindings`; behind the `rist` feature. Reached as `relay_protocol = rist` via `make_transport`. Even data port required (RTCP on port+1). |
 | GStreamer element availability gate (feeds Task 37 `.deb` Depends) | `crates/cerastream-transport/tests/check-gst-plugins.sh` (fail-closed on the required RTMP-egress chain) |
@@ -249,6 +250,105 @@ entry). See also [`docs/notes/hardware-validation.md`](docs/notes/hardware-valid
   the aarch64 ELF *starts*, nothing more. Hardware encoders (`nvv4l2*`/`mpp*`/`qsv*`)
   are validated ONLY on the real board (`tests/hw-smoke.sh`,
   `docs/notes/hardware-validation.md`); never promote a gated HAL claim to validated.
+
+## ROBUSTNESS FIXES (2026-06-19)
+
+Five behavior changes landed in the robustness pass. Each is documented here and in the
+affected ADR. The code lives on separate `robustness/c*` branches; this docs branch
+(`robustness/c-docs`) rides the same PR batch.
+
+### C1 — RIST lifecycle guard (`crates/cerastream-transport/src/rist.rs`)
+
+**Before:** `AtomicPtr<rist_ctx>` — `stop()`/`start()` could call `rist_destroy` inline
+on the caller thread while a concurrent `send()` held a raw pointer to the same context
+(use-after-free).
+
+**After:** `parking_lot::RwLock<Option<Arc<RistHandle>>>` + a dedicated `rist-reaper`
+mpsc thread.
+
+- `send()` and `stats()`: take the read guard, clone the `Arc`, release the guard, then
+  call FFI through the clone. The clone keeps the context alive for the full FFI call.
+- `start()` / `connect()`: run with **no guard held** (avoids a deadlock if connect
+  blocks).
+- `stop()` / `Drop`: take the write guard only long enough to swap the slot to `None`,
+  hand the old `Arc` to the reaper thread. The reaper calls `rist_destroy` only once
+  `Arc::strong_count == 1` — never on the streaming thread, never while a live `send`
+  holds a clone.
+
+`parking_lot` is added to `crates/cerastream-transport/Cargo.toml` (dep + WHY comment).
+
+### C7 — SRT socket lifecycle guard (`crates/cerastream-transport/src/srt_transport.rs`)
+
+Same bug class as C1 on the SRT path. `AtomicI32` holding a raw `SRTSOCKET` was
+swapped and `srt_close` called inline on the caller thread while `send`/`stats` threads
+could still hold the old socket value.
+
+**After:** `parking_lot::RwLock<Option<Arc<SrtHandle>>>` + a dedicated `srt-reaper`
+mpsc thread. Pattern is identical to C1:
+
+- `send()` and `stats()`: read guard → `Arc::clone` → release guard → FFI through clone.
+  (`stats()` polls `srt_bstats` + `SRTO_SNDDATA` through the clone, unlike RIST's
+  push-callback stats which only confirm a live handle.)
+- `start()` / `srt_connect`: runs with **no guard held**.
+- `stop()` / `Drop`: write guard to swap slot, old `Arc` to reaper; reaper calls
+  `srt_close` once `strong_count == 1`.
+
+`SrtHandle` is auto `Send + Sync` (socket is `i32` + `usize`); no `unsafe impl` needed.
+`payload_size` moved from a top-level `AtomicUsize` on `SrtTransport` into
+`SrtHandle::Live` (bound to the socket it was negotiated with).
+
+### C10 — Reconnect on send failure (`crates/cerastream/src/engine.rs`)
+
+**Before:** when the appsink callback's `tx.send()` returned `Err` (receiver dropped),
+the engine returned `FlowError::Error` and waited for the watchdog/systemd restart path.
+
+**After:** `tx.send()` `Err` raises a non-blocking `Arc<AtomicBool>` reconnect request
+(Release store) in addition to returning `FlowError::Error`. The `run` loop drains it
+each tick via `Engine::reconnect_tick()`, which drives one episode through the existing
+`ReconnectController` (`cerastream-transport::reconnect`):
+
+1. `transport.stop()`
+2. exponential backoff (injectable `Clock` seam; production uses `RealClock`)
+3. `transport.start(cfg)`
+
+On `ReconnectOutcome::Reconnected`, `FrameLiveness` is re-armed so the watchdog gets a
+fresh stall window and the resumed flow is not immediately killed. On `Exhausted` or
+`Permanent` (after the `with_defaults()` 10-attempt window), the engine publishes a
+terminal `Event::Error { SrtConnectionLost }` and leaves liveness stalled, deferring to
+the watchdog/systemd restart backstop.
+
+`reconnect_tick` does **not** hold `inner` across the blocking backoff (watchdog pings
+and IPC calls take `inner`). It snapshots `{transport Arc, cfg clone, controller, liveness
+Arc}` under a short lock, drops it, drives the backoff, then re-acquires briefly to write
+the advanced controller back. `ReconnectController` derives `Copy`, making the
+copy-out/drive/copy-back clean.
+
+### C8 — EOS handling (`crates/cerastream/src/engine.rs`)
+
+**Before:** pipeline EOS messages in `bus_loop` were silently swallowed (no arm for
+`gst::MessageView::Eos`).
+
+**After:** `bus_loop` has an `Eos` arm that publishes
+`Event::Status { state: Idle, streaming: false }` (ADR-0002, no new event types).
+Emit-only: no auto-teardown or reconnect is triggered. The pipeline state after EOS is
+left for the caller (IPC `stop` or watchdog) to handle.
+
+### C9 — Encoder bitrate floor (`crates/cerastream/src/engine.rs`)
+
+**Before:** the bitrate loop could compute a target of 0 kbps and call
+`set_property("bitrate", 0)`. GObject clamps `x264enc`'s `bitrate` property to 1 at the
+GLib layer, but the intent was wrong and other encoders may not clamp.
+
+**After:** a `floor_bitrate_kbps(target, min) = target.max(min).max(1)` helper is
+applied at all three encoder write sites:
+
+- `bitrate_loop` (the 20 ms control loop)
+- `reload_config` (live config reload; `min` applied before `max` so the floor sees the
+  new minimum)
+- `set_bitrate` (direct IPC command; ceiling computed in kbps space, then floored)
+
+No config validation change: sub-100 kbps values are not rejected at parse time. The
+floor is a runtime clamp only.
 
 ## DOCS DISCIPLINE (Rule A)
 
