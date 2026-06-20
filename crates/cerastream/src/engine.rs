@@ -104,6 +104,13 @@ fn set_encoder_bitrate(encoder: &gst::Element, unit: BitrateUnit, target_kbps: u
     encoder.set_property("bitrate", value);
 }
 
+/// Floor an encoder bitrate so it is never driven to 0: the balancer rounds down
+/// to 100 Kbps, so a sub-floor target rounds to 0, and `set_property("bitrate", 0)`
+/// stalls x264enc. Honor `min_kbps`, but never below 1 Kbps.
+fn floor_bitrate_kbps(target_kbps: u32, min_kbps: u32) -> u32 {
+    target_kbps.max(min_kbps).max(1)
+}
+
 fn clamp_audio_delay_ms(delay_ms: u32) -> u32 {
     delay_ms.min(cerastream_ipc::constants::AUDIO_DELAY_MAX_MS)
 }
@@ -611,7 +618,14 @@ impl Engine {
         let stop = Arc::clone(&session.bitrate_stop);
         session.bitrate_thread = Some(thread::spawn(move || {
             bitrate_loop(
-                transport, encoder, unit, runner, max_bps, min_bps, bus, origin, stop,
+                transport,
+                move |kbps| set_encoder_bitrate(&encoder, unit, kbps),
+                runner,
+                max_bps,
+                min_bps,
+                bus,
+                origin,
+                stop,
             );
         }));
 
@@ -909,14 +923,18 @@ impl EngineControl for Engine {
         if let Some(bitrate) = &params.bitrate {
             let mut inner = self.inner.lock();
             if let Some(session) = inner.session.as_mut() {
+                if let Some(min) = bitrate.min_bitrate {
+                    session.min_kbps = min;
+                }
                 if let Some(max) = bitrate.max_bitrate {
                     session
                         .max_bps
                         .store(kbps_to_bps_i32(max), Ordering::Relaxed);
-                    set_encoder_bitrate(&session.encoder, session.bitrate_unit, max);
-                }
-                if let Some(min) = bitrate.min_bitrate {
-                    session.min_kbps = min;
+                    set_encoder_bitrate(
+                        &session.encoder,
+                        session.bitrate_unit,
+                        floor_bitrate_kbps(max, session.min_kbps),
+                    );
                 }
             }
         }
@@ -946,14 +964,15 @@ impl EngineControl for Engine {
         session
             .max_bps
             .store(kbps_to_bps_i32(params.max_bitrate), Ordering::Relaxed);
-        let current = session
-            .encoder
-            .property::<u32>("bitrate")
-            .min(match session.bitrate_unit {
-                BitrateUnit::KilobitsPerSecond => params.max_bitrate,
-                BitrateUnit::BitsPerSecond => params.max_bitrate.saturating_mul(1000),
-            });
-        session.encoder.set_property("bitrate", current);
+        // Cap the running encode down to the new ceiling, then floor it so a stale
+        // 0/sub-floor encoder value is never written back as a 0 bitrate.
+        let current_kbps = match session.bitrate_unit {
+            BitrateUnit::KilobitsPerSecond => session.encoder.property::<u32>("bitrate"),
+            BitrateUnit::BitsPerSecond => session.encoder.property::<u32>("bitrate") / 1000,
+        };
+        let target_kbps =
+            floor_bitrate_kbps(current_kbps.min(params.max_bitrate), session.min_kbps);
+        set_encoder_bitrate(&session.encoder, session.bitrate_unit, target_kbps);
         drop(inner);
 
         self.publish(Event::Bitrate {
@@ -1327,8 +1346,7 @@ fn wait_switch_gap(metrics: &Arc<Mutex<SwitchMetrics>>) -> Option<f64> {
 #[allow(clippy::too_many_arguments)]
 fn bitrate_loop(
     transport: Arc<dyn Transport>,
-    encoder: gst::Element,
-    unit: BitrateUnit,
+    mut apply_bitrate: impl FnMut(u32),
     mut runner: BalancerRunner,
     max_bps: Arc<AtomicI32>,
     min_bps: i32,
@@ -1336,6 +1354,7 @@ fn bitrate_loop(
     origin: Instant,
     stop: Arc<AtomicBool>,
 ) {
+    let min_kbps = (min_bps / 1000).max(0) as u32;
     let interval = Duration::from_millis(20);
     let mut next = Instant::now() + interval;
     let mut last_pub = Instant::now();
@@ -1365,8 +1384,8 @@ fn bitrate_loop(
         };
         let (input, _warnings) = stats.into_balancer_input(origin.elapsed().as_millis() as u64);
         let out = runner.step(&input);
-        let target_kbps = (out.new_bitrate / 1000).max(0) as u32;
-        set_encoder_bitrate(&encoder, unit, target_kbps);
+        let target_kbps = floor_bitrate_kbps((out.new_bitrate / 1000).max(0) as u32, min_kbps);
+        apply_bitrate(target_kbps);
 
         if now.duration_since(last_pub) >= Duration::from_millis(1000) {
             last_pub = now;
@@ -1392,16 +1411,34 @@ fn bus_loop(gst_bus: gst::Bus, bus: Option<EventBus>, stop: Arc<AtomicBool>) {
         let Some(msg) = gst_bus.timed_pop(gst::ClockTime::from_mseconds(200)) else {
             continue;
         };
-        if let gst::MessageView::Error(err) = msg.view() {
-            eprintln!("pipeline error: {} ({:?})", err.error(), err.debug());
-            if let Some(bus) = &bus {
-                bus.publish(Event::Error {
-                    seq: 0,
-                    code: ProcessErrorCode::CaptureVideoError,
-                    source: ProcessErrorSource::Engine,
-                    reason: Some(err.error().to_string()),
-                });
+        match msg.view() {
+            gst::MessageView::Error(err) => {
+                eprintln!("pipeline error: {} ({:?})", err.error(), err.debug());
+                if let Some(bus) = &bus {
+                    bus.publish(Event::Error {
+                        seq: 0,
+                        code: ProcessErrorCode::CaptureVideoError,
+                        source: ProcessErrorSource::Engine,
+                        reason: Some(err.error().to_string()),
+                    });
+                }
             }
+            // End-of-stream: the active source ended (capture unplugged, ingest
+            // drained, upstream EOS). Surface it as a terminal status so subscribers
+            // stop waiting on a feed that produces no further frames. Emit-only —
+            // teardown/reconnect stays the supervisor's call (ADR-0002).
+            gst::MessageView::Eos(_) => {
+                eprintln!("pipeline EOS: active source ended");
+                if let Some(bus) = &bus {
+                    bus.publish(Event::Status {
+                        seq: 0,
+                        state: StreamState::Idle,
+                        streaming: false,
+                        active_input: None,
+                    });
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1820,5 +1857,155 @@ mod tests {
             .await
             .expect("list-devices re-locks device_registry and must succeed");
         assert!(devices.devices.is_empty());
+    }
+
+    #[test]
+    fn floor_bitrate_kbps_never_returns_zero() {
+        assert_eq!(super::floor_bitrate_kbps(0, 0), 1);
+        assert_eq!(super::floor_bitrate_kbps(0, 300), 300);
+        assert_eq!(super::floor_bitrate_kbps(250, 300), 300);
+        assert_eq!(super::floor_bitrate_kbps(4000, 300), 4000);
+        assert_eq!(super::floor_bitrate_kbps(4000, 0), 4000);
+    }
+
+    // C9: the 20 ms loop must never write a 0 bitrate to the encoder, even when the
+    // balancer's 100 Kbps rounding drives its output to 0 and the configured floor
+    // is 0. Pre-fix this recorded `bitrate=0`; the floor guarantees `>= 1`.
+    #[test]
+    fn bitrate_loop_never_sets_encoder_below_floor() {
+        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use cerastream_bitrate::{
+            AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig,
+        };
+        use cerastream_transport::{
+            Transport, TransportConfig, TransportError, TransportStats, PAYLOAD_FULL,
+        };
+
+        struct StubTransport;
+        impl Transport for StubTransport {
+            fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
+                Ok(())
+            }
+            fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+                Ok(payload.len())
+            }
+            fn stats(&self) -> Result<TransportStats, TransportError> {
+                Ok(TransportStats::default())
+            }
+            fn stop(&self) {}
+        }
+
+        // A fixed balancer whose max sits below the 100 Kbps rounding step: its
+        // output rounds straight to 0 bps — the exact edge that wedged the encoder.
+        let cfg = BitrateConfig {
+            min_bitrate: 0,
+            max_bitrate: 50,
+            balancer: BalancerKind::Fixed,
+            srt_latency: 2000,
+            adaptive: AdaptiveConfig::default(),
+            aimd: AimdConfig::default(),
+        };
+        let runner = BalancerRunner::new(&cfg, None, 2000, PAYLOAD_FULL as i32).unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let spy = {
+            let seen = Arc::clone(&seen);
+            move |kbps: u32| seen.lock().unwrap().push(kbps)
+        };
+
+        let transport: Arc<dyn Transport> = Arc::new(StubTransport);
+        let max_bps = Arc::new(AtomicI32::new(50_000));
+        let min_bps = 0;
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let handle = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                super::bitrate_loop(
+                    transport,
+                    spy,
+                    runner,
+                    max_bps,
+                    min_bps,
+                    None,
+                    Instant::now(),
+                    stop,
+                );
+            })
+        };
+
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen.is_empty(),
+            "the bitrate loop should have applied at least one bitrate"
+        );
+        assert!(
+            seen.iter().all(|&kbps| kbps >= 1),
+            "encoder bitrate was driven below the floor: {seen:?}"
+        );
+    }
+
+    // C8: an EOS on the pipeline bus must be surfaced as a terminal Status event,
+    // not silently swallowed (which would stall the stream with no signal).
+    #[tokio::test]
+    async fn bus_loop_publishes_terminal_status_on_eos() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use cerastream_ipc::events::Event;
+        use cerastream_ipc::messages::StreamState;
+        use cerastream_ipc::EventBus;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP bus_loop_publishes_terminal_status_on_eos: gstreamer init failed");
+            return;
+        }
+
+        let gst_bus = gstreamer::Bus::new();
+        gst_bus
+            .post(gstreamer::message::Eos::new())
+            .expect("post EOS to test bus");
+
+        let event_bus = EventBus::new();
+        let mut rx = event_bus.subscribe();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let stop = Arc::clone(&stop);
+            let event_bus = event_bus.clone();
+            std::thread::spawn(move || {
+                super::bus_loop(gst_bus, Some(event_bus), stop);
+            })
+        };
+
+        let envelope = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("a terminal event should be published within 2s")
+            .expect("event channel open");
+
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+
+        match &envelope.params {
+            Event::Status {
+                state,
+                streaming,
+                active_input,
+                ..
+            } => {
+                assert_eq!(*state, StreamState::Idle);
+                assert!(!*streaming, "EOS must surface as not-streaming");
+                assert!(active_input.is_none());
+            }
+            other => panic!("expected a terminal Status event on EOS, got {other:?}"),
+        }
     }
 }
