@@ -68,6 +68,19 @@ leaves a stale `control.sock` the restart clears on bind. The engine assembly li
 `crates/cerastream/src/engine.rs`, the run lifecycle in `src/run.rs`, and the supervision
 primitives in `src/{notify,watchdog,supervise}.rs`.
 
+**Robustness fixes (2026-06-19):** the transport layer and engine received five hardening
+changes. Transport lifecycle: both the RIST (`rist.rs`) and SRT (`srt_transport.rs`)
+transports now guard their native handles behind
+`parking_lot::RwLock<Option<Arc<Handle>>>` with a dedicated reaper thread; `rist_destroy`
+and `srt_close` run only on the reaper, never on the streaming thread, eliminating a
+use-after-free race. Engine: when the appsink `tx.send()` fails, the engine now drives an
+in-process reconnect via `ReconnectController` (stop → backoff → start) before falling
+back to the watchdog/systemd path; pipeline EOS now publishes
+`Event::Status { state: Idle, streaming: false }` instead of being silently swallowed;
+and the encoder bitrate is clamped to `max(target, min_kbps, 1)` at all three write
+sites so it can never be set to 0. See `AGENTS.md §ROBUSTNESS FIXES` and
+`docs/adr/ADR-0001-transport-boundary.md §Transport lifecycle` for details.
+
 ### CLI
 
 ```bash

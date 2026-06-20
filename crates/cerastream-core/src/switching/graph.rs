@@ -18,12 +18,14 @@
 //! the same signal a yanked capture device produces, without needing
 //! `v4l2loopback`/root.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use parking_lot::Mutex;
 
 use super::state::SwitchError;
 use crate::graph::GraphError;
@@ -88,7 +90,7 @@ impl SwitchGraph {
     pub fn builder(output_caps: &str) -> SwitchGraphBuilder {
         SwitchGraphBuilder {
             output_caps: output_caps.to_string(),
-            timeout_ns: super::policy::DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000,
+            timeout_ns: super::policy::DEFAULT_FAILOVER_TIMEOUT_MS.saturating_mul(1_000_000),
             with_encoder: true,
             legs: Vec::new(),
         }
@@ -132,7 +134,7 @@ impl SwitchGraph {
             .find(|l| l.id == id)
             .ok_or_else(|| SwitchError::UnknownSource(id.to_string()))?;
         {
-            let mut m = self.metrics.lock().expect("metrics poisoned");
+            let mut m = self.metrics.lock();
             let pre = m.last_buffer.unwrap_or_else(Instant::now);
             let index = m.samples.len();
             m.pending = Some(Pending {
@@ -169,9 +171,9 @@ impl SwitchGraph {
     #[must_use]
     pub fn leg_idle_ms(&self, id: &str) -> Option<f64> {
         let leg = self.legs.iter().find(|l| l.id == id)?;
-        let last = *leg.last_buffer.lock().expect("leg clock poisoned");
+        let last = *leg.last_buffer.lock();
         Some(last.map_or(f64::INFINITY, |t| {
-            Instant::now().duration_since(t).as_secs_f64() * 1000.0
+            Instant::now().saturating_duration_since(t).as_secs_f64() * 1000.0
         }))
     }
 
@@ -192,28 +194,20 @@ impl SwitchGraph {
     /// Total buffers forwarded by the switch (output liveness counter).
     #[must_use]
     pub fn buffers(&self) -> u64 {
-        self.metrics.lock().expect("metrics poisoned").buffers
+        self.metrics.lock().buffers
     }
 
     /// All recorded switch-gap samples.
     #[must_use]
     pub fn samples(&self) -> Vec<SwitchSample> {
-        self.metrics
-            .lock()
-            .expect("metrics poisoned")
-            .samples
-            .clone()
+        self.metrics.lock().samples.clone()
     }
 
     /// Whether the most recent [`set_active`](Self::set_active) has been measured
     /// yet (the post-switch buffer arrived).
     #[must_use]
     pub fn switch_settled(&self) -> bool {
-        self.metrics
-            .lock()
-            .expect("metrics poisoned")
-            .pending
-            .is_none()
+        self.metrics.lock().pending.is_none()
     }
 
     /// Drain and stringify any error messages currently on the pipeline bus.
@@ -241,7 +235,7 @@ impl SwitchGraphBuilder {
     /// declared unhealthy). Milliseconds.
     #[must_use]
     pub fn timeout_ms(mut self, ms: u64) -> Self {
-        self.timeout_ns = ms * 1_000_000;
+        self.timeout_ns = ms.saturating_mul(1_000_000);
         self
     }
 
@@ -335,6 +329,60 @@ pub(super) fn link(from: &gst::Element, to: &gst::Element) -> Result<(), GraphEr
     })
 }
 
+/// Run a pad-probe body on the streaming thread, containing any panic so it can
+/// never unwind across the GStreamer FFI boundary (which is UB/abort). A caught
+/// panic drops that buffer's bookkeeping and forwards the buffer (`Ok`).
+pub(super) fn guard_probe(body: impl FnOnce() -> gst::PadProbeReturn) -> gst::PadProbeReturn {
+    std::panic::catch_unwind(AssertUnwindSafe(body)).unwrap_or(gst::PadProbeReturn::Ok)
+}
+
+/// Test-only fault injector: when armed, the next streaming-thread probe tick
+/// panics *while holding its lock*, exercising the [`guard_probe`] containment
+/// path and proving a `parking_lot` lock is never left poisoned.
+#[cfg(test)]
+pub(super) static PROBE_PANIC: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+fn fault_injection_point() {
+    if PROBE_PANIC.load(Ordering::Relaxed) {
+        panic!("injected pad-probe panic (test hook)");
+    }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn fault_injection_point() {}
+
+/// The terminal `switch_gap_ms` meter probe body (one per forwarded buffer).
+fn switch_meter_tick(metrics: &Mutex<MetricsInner>) -> gst::PadProbeReturn {
+    guard_probe(|| {
+        let now = Instant::now();
+        let mut m = metrics.lock();
+        fault_injection_point();
+        if let Some(p) = m.pending.take() {
+            let gap_ms = now.saturating_duration_since(p.pre).as_secs_f64() * 1000.0;
+            m.samples.push(SwitchSample {
+                index: p.index,
+                target: p.target,
+                gap_ms,
+            });
+        }
+        m.last_buffer = Some(now);
+        m.buffers += 1;
+        gst::PadProbeReturn::Ok
+    })
+}
+
+/// The per-leg idle-clock probe body (stamps the leg's last-buffer instant).
+fn leg_clock_tick(clock: &Mutex<Option<Instant>>) -> gst::PadProbeReturn {
+    guard_probe(|| {
+        let mut c = clock.lock();
+        fault_injection_point();
+        *c = Some(Instant::now());
+        gst::PadProbeReturn::Ok
+    })
+}
+
 fn build_leg(
     pipeline: &gst::Pipeline,
     switch: &gst::Element,
@@ -380,18 +428,19 @@ fn build_leg(
         .ok_or_else(|| GraphError::Unsupported("leg head has no src pad".into()))?;
     let drop_flag = Arc::clone(&dropping);
     head_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        if drop_flag.load(Ordering::Relaxed) {
-            gst::PadProbeReturn::Drop
-        } else {
-            gst::PadProbeReturn::Ok
-        }
+        guard_probe(|| {
+            if drop_flag.load(Ordering::Relaxed) {
+                gst::PadProbeReturn::Drop
+            } else {
+                gst::PadProbeReturn::Ok
+            }
+        })
     });
 
     let last_buffer = Arc::new(Mutex::new(None));
     let clock = Arc::clone(&last_buffer);
     sink_pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        *clock.lock().expect("leg clock poisoned") = Some(Instant::now());
-        gst::PadProbeReturn::Ok
+        leg_clock_tick(&clock)
     });
 
     let sink_pad_name = sink_pad.name().to_string();
@@ -415,19 +464,7 @@ fn build_terminal(
         .ok_or_else(|| GraphError::Unsupported("fallbackswitch has no src pad".into()))?;
     let meter = Arc::clone(metrics);
     switch_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        let now = Instant::now();
-        let mut m = meter.lock().expect("metrics poisoned");
-        if let Some(p) = m.pending.take() {
-            let gap_ms = now.duration_since(p.pre).as_secs_f64() * 1000.0;
-            m.samples.push(SwitchSample {
-                index: p.index,
-                target: p.target,
-                gap_ms,
-            });
-        }
-        m.last_buffer = Some(now);
-        m.buffers += 1;
-        gst::PadProbeReturn::Ok
+        switch_meter_tick(&meter)
     });
 
     let queue = make("queue")?;
@@ -474,5 +511,91 @@ impl CapsFromStr for gst::Caps {
             caps: s.to_string(),
             source,
         })
+    }
+}
+
+#[cfg(test)]
+impl SwitchGraphBuilder {
+    pub(super) fn timeout_ns_for_test(&self) -> u64 {
+        self.timeout_ns
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_ok(r: gst::PadProbeReturn) -> bool {
+        matches!(r, gst::PadProbeReturn::Ok)
+    }
+
+    /// A panic raised on the streaming thread inside a pad probe — even *while a
+    /// metrics/leg-clock guard is held* — is contained: the probe returns `Ok`,
+    /// the process does not abort, the `parking_lot` lock is neither poisoned nor
+    /// left locked, and the next buffer's probe plus the `switch_gap_ms` /
+    /// `leg_idle_ms` control-side readers keep working.
+    #[test]
+    fn pad_probe_panic_is_contained_and_locks_survive() {
+        let metrics = Arc::new(Mutex::new(MetricsInner::default()));
+        let clock: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+
+        // Arm a switch so the meter tick has a real pending sample to either drop
+        // (on the panicking tick) or measure (on the recovered tick).
+        metrics.lock().pending = Some(Pending {
+            index: 0,
+            target: "b".into(),
+            pre: Instant::now(),
+        });
+
+        PROBE_PANIC.store(true, Ordering::Relaxed);
+        assert!(
+            is_ok(switch_meter_tick(&metrics)),
+            "meter panic must be contained"
+        );
+        assert!(
+            is_ok(leg_clock_tick(&clock)),
+            "leg-clock panic must be contained"
+        );
+
+        // The lock is released (not poisoned, not held): re-acquiring it here would
+        // hang or fail if the guard had leaked across the unwind.
+        {
+            let m = metrics.lock();
+            assert_eq!(m.buffers, 0, "panicking tick must not count a buffer");
+            assert!(
+                m.pending.is_some(),
+                "pending switch survives the dropped tick"
+            );
+        }
+        assert!(
+            clock.lock().is_none(),
+            "panicking leg-clock tick must not stamp"
+        );
+
+        PROBE_PANIC.store(false, Ordering::Relaxed);
+        assert!(
+            is_ok(switch_meter_tick(&metrics)),
+            "subsequent meter tick works"
+        );
+        assert!(
+            is_ok(leg_clock_tick(&clock)),
+            "subsequent leg-clock tick works"
+        );
+
+        let m = metrics.lock();
+        assert_eq!(m.buffers, 1, "subsequent buffer is counted");
+        assert_eq!(m.samples.len(), 1, "switch_gap_ms measured after recovery");
+        assert_eq!(m.samples[0].target, "b");
+        drop(m);
+        assert!(
+            clock.lock().is_some(),
+            "leg_idle_ms clock stamped after recovery"
+        );
+    }
+
+    #[test]
+    fn timeout_ms_saturates_instead_of_overflowing() {
+        let builder = SwitchGraph::builder(DEFAULT_OUTPUT_CAPS).timeout_ms(u64::MAX);
+        assert_eq!(builder.timeout_ns_for_test(), u64::MAX);
     }
 }

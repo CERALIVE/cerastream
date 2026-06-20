@@ -12,7 +12,7 @@
 use std::ffi::c_void;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::os::raw::c_int;
-use std::sync::Once;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::ffi;
 use crate::transport::{TransportConfig, TransportError};
@@ -21,6 +21,12 @@ use crate::transport::{TransportConfig, TransportError};
 const SRT_MAX_OHEAD: i32 = 20;
 /// `srt_send` / `srt_getsockflag` failure sentinel (`#define SRT_ERROR (-1)`).
 const SRT_ERROR: c_int = -1;
+/// Process-init failure codes carried by [`TransportError::Connect`], extending the
+/// connect-path set (`-1` resolve, `-2` socket, `-4` sockopt). Negative codes are
+/// transient per [`crate::reconnect::reason_is_permanent`], so a flaky libsrt init
+/// retries within the reconnect window instead of aborting.
+const ERR_STARTUP: i32 = -5;
+const ERR_ATEXIT: i32 = -6;
 
 /// Initialize libsrt exactly once per process, and register `srt_cleanup` to run
 /// at process exit. The cleanup is load-bearing: libsrt spawns a background GC
@@ -28,15 +34,59 @@ const SRT_ERROR: c_int = -1;
 /// (via `srt_cleanup`) faults as that thread races teardown. `atexit` runs the
 /// cleanup once on the main thread after `main` returns — robust no matter how
 /// many transports or tests touched SRT.
-pub fn ensure_startup() {
-    static STARTUP: Once = Once::new();
-    STARTUP.call_once(|| {
-        // SAFETY: FFI init + atexit registration, run once under the Once guard.
-        unsafe {
-            ffi::srt_startup();
-            libc::atexit(srt_cleanup_at_exit);
-        }
-    });
+///
+/// Returns an error if `srt_startup` reports failure or the `atexit` registration
+/// fails. Success is memoized only when BOTH succeed, so a transient init failure
+/// leaves the cell empty and a later [`connect`] retries (libsrt's startup/cleanup
+/// keep an instance counter, so repeating the FFI calls is sound).
+pub fn ensure_startup() -> Result<(), TransportError> {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if STARTED.get().is_some() {
+        return Ok(());
+    }
+    // Serialize concurrent first-callers so the FFI init + atexit run once;
+    // re-check under the lock so a racing caller's success is observed.
+    static INIT: Mutex<()> = Mutex::new(());
+    let _guard = INIT.lock().unwrap_or_else(PoisonError::into_inner);
+    if STARTED.get().is_some() {
+        return Ok(());
+    }
+
+    try_startup(
+        // SAFETY: process-wide libsrt init; idempotent via libsrt's instance
+        // counter, so a retry after a prior failure is sound.
+        || unsafe { ffi::srt_startup() },
+        // SAFETY: register the GC-thread join to run after `main` returns.
+        || unsafe { libc::atexit(srt_cleanup_at_exit) },
+        // SAFETY: paired with the `srt_startup` that just succeeded; balances the
+        // instance counter when atexit registration fails.
+        || unsafe {
+            ffi::srt_cleanup();
+        },
+    )?;
+
+    let _ = STARTED.set(());
+    Ok(())
+}
+
+/// The startup sequence, parameterized over its three FFI effects so the failure
+/// paths are unit-testable without a real libsrt. `srt_startup` returns 0 (already
+/// started) or 1 (first startup) on success and -1 on failure, so the success test
+/// is `>= 0` — checking `== 0` would reject the very first startup. On a successful
+/// startup but a failed `atexit`, `cleanup` rolls the instance counter back.
+fn try_startup(
+    startup: impl FnOnce() -> c_int,
+    register_atexit: impl FnOnce() -> c_int,
+    cleanup: impl FnOnce(),
+) -> Result<(), TransportError> {
+    if startup() < 0 {
+        return Err(TransportError::Connect(ERR_STARTUP));
+    }
+    if register_atexit() != 0 {
+        cleanup();
+        return Err(TransportError::Connect(ERR_ATEXIT));
+    }
+    Ok(())
 }
 
 extern "C" fn srt_cleanup_at_exit() {
@@ -105,7 +155,7 @@ unsafe fn set_flag<T>(sock: ffi::SRTSOCKET, opt: ffi::SRT_SOCKOPT, value: &T) ->
 /// local-setup code: `-1` resolve, `-2` socket create, `-4` sockopt) so the
 /// reconnect controller can classify it.
 pub fn connect(cfg: &TransportConfig) -> Result<ffi::SRTSOCKET, TransportError> {
-    ensure_startup();
+    ensure_startup()?;
 
     // Resolve host:port (getaddrinfo under the hood), like ceracoder's AF_UNSPEC
     // lookup. An empty result set is a resolve failure (local code -1).
@@ -232,12 +282,80 @@ pub unsafe fn snd_data(sock: ffi::SRTSOCKET) -> Result<i32, i32> {
 }
 
 /// Close an SRT socket. Safe to call on an already-closed / invalid handle.
+/// Returns the libsrt error code (also logged) if `srt_close` reports non-zero;
+/// `Ok(())` when the handle was already invalid or the close succeeded.
 ///
 /// # Safety
 /// `sock` is an SRT socket handle; double-close is tolerated by libsrt.
-pub unsafe fn close(sock: ffi::SRTSOCKET) {
-    if sock != ffi::SRT_INVALID_SOCK {
-        ffi::srt_close(sock);
+pub unsafe fn close(sock: ffi::SRTSOCKET) -> Result<(), i32> {
+    if sock == ffi::SRT_INVALID_SOCK {
+        return Ok(());
+    }
+    let rc = ffi::srt_close(sock);
+    if rc == 0 {
+        Ok(())
+    } else {
+        eprintln!("cerastream-transport: srt_close({sock}) failed (code {rc})");
+        Err(rc)
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    // `connect` runs `ensure_startup()?` before `srt_create_socket`, so these
+    // exercise the `try_startup` seam `ensure_startup` delegates to: the same
+    // failure paths `connect` short-circuits on, injectable without a real libsrt.
+
+    #[test]
+    fn startup_failure_is_typed_and_short_circuits() {
+        let atexit_attempted = Cell::new(false);
+        let cleanup_ran = Cell::new(false);
+        let res = try_startup(
+            || -1,
+            || {
+                atexit_attempted.set(true);
+                0
+            },
+            || cleanup_ran.set(true),
+        );
+        assert_eq!(res, Err(TransportError::Connect(ERR_STARTUP)));
+        assert!(
+            !atexit_attempted.get(),
+            "atexit must not be attempted when srt_startup fails"
+        );
+        assert!(
+            !cleanup_ran.get(),
+            "cleanup must not run when srt_startup never succeeded"
+        );
+    }
+
+    #[test]
+    fn atexit_failure_rolls_back_startup_and_is_typed() {
+        let cleanup_ran = Cell::new(false);
+        let res = try_startup(|| 0, || 1, || cleanup_ran.set(true));
+        assert_eq!(res, Err(TransportError::Connect(ERR_ATEXIT)));
+        assert!(
+            cleanup_ran.get(),
+            "srt_cleanup must roll back the startup when atexit registration fails"
+        );
+    }
+
+    #[test]
+    fn first_startup_return_of_one_is_success() {
+        let res = try_startup(|| 1, || 0, || panic!("cleanup must not run on success"));
+        assert!(
+            res.is_ok(),
+            "srt_startup()==1 (first startup) is success, not failure"
+        );
+    }
+
+    #[test]
+    fn already_started_return_of_zero_is_success() {
+        let res = try_startup(|| 0, || 0, || panic!("cleanup must not run on success"));
+        assert!(res.is_ok());
     }
 }
 
@@ -264,7 +382,7 @@ pub(crate) mod test_listener {
     impl Listener {
         /// Bind an ephemeral port, listen, and spawn the accept/drain loop.
         pub fn bind() -> Self {
-            ensure_startup();
+            ensure_startup().expect("srt_startup failed");
             // SAFETY: standard SRT listener setup with checked return codes.
             unsafe {
                 let sock = ffi::srt_create_socket();

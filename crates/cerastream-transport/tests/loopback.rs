@@ -141,7 +141,8 @@ fn srt_live_transmit_60s_ffprobe_clean_and_cadence() {
     let mut receiver = start_receiver(port, &out);
     std::thread::sleep(Duration::from_millis(800)); // let the listener bind
 
-    let tx: Arc<dyn Transport> = Arc::new(SrtTransport::srtla_feed());
+    let tx: Arc<dyn Transport> =
+        Arc::new(SrtTransport::srtla_feed().expect("reaper thread must spawn"));
     let cfg = TransportConfig::loopback(port).with_latency_ms(2000);
     connect_with_retry(tx.as_ref(), &cfg);
 

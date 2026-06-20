@@ -138,7 +138,7 @@ fn v4l2loopback_add_and_remove_detected_within_2s() {
     let (tx, rx) = mpsc::channel::<DeviceEvent>();
     let registry = Arc::new(Mutex::new(DeviceRegistry::with_debounce(
         Duration::from_millis(200),
-        Box::new(tx),
+        Arc::new(tx),
     )));
     let config = MonitorConfig {
         audio: false,

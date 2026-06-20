@@ -92,8 +92,8 @@ fn srt_and_mock_are_interchangeable_trait_objects() {
     // reports `NotConnected` from `stats()` — uniform trait behavior independent
     // of the concrete type, so the core can swap them freely.
     let transports: Vec<Box<dyn Transport>> = vec![
-        Box::new(SrtTransport::srt_direct()),
-        Box::new(SrtTransport::srtla_feed()),
+        Box::new(SrtTransport::srt_direct().expect("reaper thread must spawn")),
+        Box::new(SrtTransport::srtla_feed().expect("reaper thread must spawn")),
         Box::new(MockTransport::default()),
     ];
 

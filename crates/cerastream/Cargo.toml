@@ -44,6 +44,13 @@ tokio = { workspace = true }
 async-trait = "0.1"
 # Parse the browser `RTCIceCandidateInit` carried in `preview-session` `signal`.
 serde_json = { workspace = true }
+# Poison-free engine-state locks: a panic while a guard is held releases the lock
+# on unwind instead of poisoning it, so one bad frame can't cascade-panic the
+# watchdog gate via a later `.lock().expect(...)`. `send_guard` keeps the guards
+# `Send` (like the engine's Tokio futures); the across-`.await` hazard that std's
+# `!Send` guard rejected for free is then held by `clippy::await_holding_lock`
+# under `-D warnings`.
+parking_lot = { version = "0.12", features = ["send_guard"] }
 
 [dev-dependencies]
 # E2E lifecycle test drives the real binary over control.sock with a small blocking

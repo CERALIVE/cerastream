@@ -72,6 +72,17 @@ librist owns the RTP framing + the retransmit buffer (RTCP NACK on the odd port+
 Like RTMP, RIST surfaces retransmit stats via a push callback rather than SRT's poll,
 so `stats()` reports a lock-free egress-rate estimate only.
 
+The live context is owned through a `parking_lot::RwLock<Option<Arc<RistHandle>>>`:
+`send`/`stats` take the read guard only long enough to clone the owning `Arc` (then
+release it before any FFI), so a clone keeps the context alive for the whole call even
+if `stop`/`start` retire it concurrently — closing the send-vs-`rist_destroy`
+use-after-free. A retired context is handed to a dedicated **reaper thread** that drops
+it only once no clone remains, so `rist_destroy` never races a live write and never runs
+on the streaming/send thread. The payload buffer is safe to reuse on return:
+`rist_sender_data_write` copies it synchronously into librist's own send queue (verified
+against librist source — `rist_sender_data_write → rist_sender_enqueue → rist_new_buffer`
+`memcpy`).
+
 This is a NON-DEFAULT feature (`rist`), mirroring `cerastream-core`'s `webrtc`: librist
 is absent from the default dev/CI image, so it is opt-in. With the feature OFF, `Rist`
 is an uninhabited enum and `make_transport(Rist)` returns `NotImplemented`; with it ON,

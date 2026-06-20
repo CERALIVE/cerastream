@@ -298,6 +298,49 @@ loop {
    `.deb`. No vendored SRT — the reason `libsrt-sys` (1.4 ABI) and `shiguredo_srt` (own
    libsrt) were rejected.
 
+## Transport lifecycle (robustness pass, 2026-06-19)
+
+The original ADR left the lifecycle of native handles (RIST context, SRT socket) as an
+implementation detail. The robustness pass made that detail explicit and safe.
+
+### RIST handle (`crates/cerastream-transport/src/rist.rs`)
+
+The initial implementation stored the live `rist_ctx*` in an `AtomicPtr`. `stop()` and
+`start()` could call `rist_destroy` inline on the caller thread while a concurrent
+`send()` held a raw pointer to the same context — a use-after-free.
+
+**Fixed:** `parking_lot::RwLock<Option<Arc<RistHandle>>>` + a dedicated `rist-reaper`
+mpsc thread.
+
+- `send()` / `stats()`: read guard → `Arc::clone` → release guard → FFI through clone.
+- `start()` / `connect()`: runs with **no guard held** (avoids deadlock if connect blocks).
+- `stop()` / `Drop`: write guard to swap slot to `None`, old `Arc` to reaper. Reaper
+  calls `rist_destroy` only once `strong_count == 1` — never on the streaming thread.
+
+### SRT socket (`crates/cerastream-transport/src/srt_transport.rs`)
+
+Same bug class. `AtomicI32` holding a raw `SRTSOCKET` was swapped and `srt_close` called
+inline on the caller thread while `send`/`stats` threads could still hold the old value.
+
+**Fixed:** `parking_lot::RwLock<Option<Arc<SrtHandle>>>` + a dedicated `srt-reaper`
+mpsc thread. Pattern mirrors RIST:
+
+- `send()` / `stats()`: read guard → `Arc::clone` → release guard → FFI through clone.
+  (`stats()` polls `srt_bstats` + `SRTO_SNDDATA` through the clone.)
+- `start()` / `srt_connect`: runs with **no guard held**.
+- `stop()` / `Drop`: write guard to swap, old `Arc` to reaper; reaper calls `srt_close`
+  once `strong_count == 1`.
+
+`SrtHandle` is auto `Send + Sync` (socket is `i32` + `usize`); no `unsafe impl` needed.
+
+### Constraint added by this fix
+
+`stats()` was already required to be non-blocking (Oracle caution 1, above). The
+lifecycle fix adds a second constraint: **`rist_destroy` and `srt_close` MUST run on the
+reaper thread, never on the streaming thread or the caller of `stop()`**. The reaper
+pattern enforces this structurally — there is no code path that calls the destroy
+functions outside the reaper.
+
 ## Consequences
 
 **Positive**

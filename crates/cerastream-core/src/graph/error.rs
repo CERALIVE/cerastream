@@ -40,4 +40,8 @@ pub enum GraphError {
         #[source]
         source: gstreamer::glib::BoolError,
     },
+
+    #[cfg(feature = "gst")]
+    #[error("link references element index {index} but the graph has only {len} element(s)")]
+    InvalidLinkIndex { index: usize, len: usize },
 }

@@ -311,26 +311,38 @@ impl SwitchEngine {
 
     fn failover_from(&mut self, lost: &str, events: &mut Vec<SwitchEvent>, keep: KeepOnFailure) {
         match self.pick_fallback(lost) {
-            Some(fallback) => {
-                // pick_fallback only returns Standby ids, so this Activate is legal.
-                let _ = self.step(events, &fallback, Trigger::Activate);
-                self.active = Some(fallback.clone());
-                events.push(SwitchEvent::SwitchOccurred {
-                    from: Some(lost.to_string()),
-                    to: fallback,
-                    reason: SwitchReason::Failover,
-                });
-            }
-            None => {
-                self.active = match keep {
-                    KeepOnFailure::StayOnAir => Some(lost.to_string()),
-                    KeepOnFailure::GoDark => None,
-                };
-                events.push(SwitchEvent::FailoverUnavailable {
-                    lost: lost.to_string(),
-                });
-            }
+            Some(fallback) => self.activate_fallback(lost, &fallback, events, keep),
+            None => self.go_unavailable(lost, events, keep),
         }
+    }
+
+    fn activate_fallback(
+        &mut self,
+        lost: &str,
+        fallback: &str,
+        events: &mut Vec<SwitchEvent>,
+        keep: KeepOnFailure,
+    ) {
+        if self.step(events, fallback, Trigger::Activate).is_err() {
+            self.go_unavailable(lost, events, keep);
+            return;
+        }
+        self.active = Some(fallback.to_string());
+        events.push(SwitchEvent::SwitchOccurred {
+            from: Some(lost.to_string()),
+            to: fallback.to_string(),
+            reason: SwitchReason::Failover,
+        });
+    }
+
+    fn go_unavailable(&mut self, lost: &str, events: &mut Vec<SwitchEvent>, keep: KeepOnFailure) {
+        self.active = match keep {
+            KeepOnFailure::StayOnAir => Some(lost.to_string()),
+            KeepOnFailure::GoDark => None,
+        };
+        events.push(SwitchEvent::FailoverUnavailable {
+            lost: lost.to_string(),
+        });
     }
 
     fn pick_fallback(&self, exclude: &str) -> Option<String> {
@@ -361,5 +373,37 @@ impl SwitchEngine {
             to: next,
         });
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::switching::policy::SwitchPolicy;
+
+    #[test]
+    fn failover_activation_error_surfaces_unavailable_not_forced_active() {
+        let mut engine = SwitchEngine::new(SwitchPolicy::default());
+        engine.add_source("on_air").expect("add on_air");
+        engine.pre_rolled("on_air").expect("pre-roll on_air");
+        engine.switch_to("on_air").expect("air on_air");
+        assert_eq!(engine.active(), Some("on_air"));
+
+        let mut events = Vec::new();
+        engine.activate_fallback("on_air", "ghost", &mut events, KeepOnFailure::GoDark);
+
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SwitchEvent::SwitchOccurred { .. })),
+            "a fallback that cannot be activated must not report a switch"
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, SwitchEvent::FailoverUnavailable { lost } if lost == "on_air")
+            ),
+            "a failed activation must surface FailoverUnavailable"
+        );
+        assert_eq!(engine.active(), None, "GoDark keeps no source on air");
     }
 }
