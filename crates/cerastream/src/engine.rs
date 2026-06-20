@@ -373,7 +373,7 @@ impl Engine {
             origin: Instant::now(),
             remote_preview: Mutex::new(RemoteSessionManager::with_capacity(max_remote)),
             stun,
-            device_registry: Mutex::new(DeviceRegistry::new(Box::new(NullSink))),
+            device_registry: Mutex::new(DeviceRegistry::new(Arc::new(NullSink))),
             lifecycle: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_session_factory: Mutex::new(None),
@@ -1464,7 +1464,7 @@ mod tests {
     /// A registry holding `device` as a committed entry, hardware-free: a
     /// zero-debounce window so a single observe+flush commits immediately.
     fn registry_with(device: DiscoveredDevice) -> DeviceRegistry {
-        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Box::new(NullSink));
+        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
         let now = Instant::now();
         registry.observe_added(device, now);
         registry.flush(now);
