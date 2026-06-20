@@ -95,7 +95,7 @@ impl DeviceRegistry {
         let ready: Vec<String> = self
             .pending
             .iter()
-            .filter(|(_, p)| now.duration_since(p.since) >= self.debounce)
+            .filter(|(_, p)| now.saturating_duration_since(p.since) >= self.debounce)
             .map(|(k, _)| k.clone())
             .collect();
 
