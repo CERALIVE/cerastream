@@ -16,7 +16,7 @@ import {
 
 const seq = z.number().int().nonnegative();
 
-// status — stream state change + heartbeat
+/** `status` event — stream state change + heartbeat. */
 export const statusEventSchema = z.object({
 	type: z.literal("status"),
 	seq,
@@ -24,10 +24,14 @@ export const statusEventSchema = z.object({
 	streaming: z.boolean(),
 	active_input: z.string().optional(),
 });
+/** Payload of a {@link statusEventSchema} event. */
 export type StatusEvent = z.infer<typeof statusEventSchema>;
 
-// switch — active input changed (manual or failover). media_class is additive
-// (absent on legacy video-only emitters); switch-audio sets it to "audio".
+/**
+ * `switch` event — active input changed (manual or failover). `media_class` is
+ * additive (absent on legacy video-only emitters); `switch-audio` sets it to
+ * `"audio"`.
+ */
 export const switchEventSchema = z.object({
 	type: z.literal("switch"),
 	seq,
@@ -36,27 +40,30 @@ export const switchEventSchema = z.object({
 	reason: z.string().optional(),
 	media_class: mediaClassSchema.optional(),
 });
+/** Payload of a {@link switchEventSchema} event. */
 export type SwitchEvent = z.infer<typeof switchEventSchema>;
 
-// device — GstDeviceMonitor hotplug
+/** `device` event — a GstDeviceMonitor hotplug add/remove. */
 export const deviceEventSchema = z.object({
 	type: z.literal("device"),
 	seq,
 	change: z.enum(["added", "removed"]),
 	device: captureDeviceSchema,
 });
+/** Payload of a {@link deviceEventSchema} event. */
 export type DeviceEvent = z.infer<typeof deviceEventSchema>;
 
-// bitrate — adaptive controller adjusted encode bitrate
+/** `bitrate` event — the adaptive controller adjusted the encode bitrate. */
 export const bitrateEventSchema = z.object({
 	type: z.literal("bitrate"),
 	seq,
 	current_bitrate: z.number().int(),
 	max_bitrate: z.number().int(),
 });
+/** Payload of a {@link bitrateEventSchema} event. */
 export type BitrateEvent = z.infer<typeof bitrateEventSchema>;
 
-// srt-stats — periodic transport stats
+/** `srt-stats` event — periodic SRT transport telemetry. */
 export const srtStatsEventSchema = z.object({
 	type: z.literal("srt-stats"),
 	seq,
@@ -64,10 +71,13 @@ export const srtStatsEventSchema = z.object({
 	send_buffer: z.number().int(),
 	pkt_loss: z.number(),
 });
+/** Payload of a {@link srtStatsEventSchema} event. */
 export type SrtStatsEvent = z.infer<typeof srtStatsEventSchema>;
 
-// error — runtime error (replaces stderr scraping). Tier 2 code; engine reports
-// facts, CeraUI decides what to show (suppressIfSrtlaNotified is a client policy).
+/**
+ * `error` event — a runtime error (replaces stderr scraping). Carries a Tier-2
+ * code; the engine reports facts and CeraUI decides what to surface.
+ */
 export const runtimeErrorEventSchema = z.object({
 	type: z.literal("error"),
 	seq,
@@ -75,15 +85,17 @@ export const runtimeErrorEventSchema = z.object({
 	source: processErrorSourceSchema,
 	reason: z.string().optional(), // structured replacement for the stderr <reason>
 });
+/** Payload of a {@link runtimeErrorEventSchema} event. */
 export type RuntimeErrorEvent = z.infer<typeof runtimeErrorEventSchema>;
 
-// preview — preview session lifecycle
+/** `preview` event — a preview-session lifecycle/phase change. */
 export const previewEventSchema = z.object({
 	type: z.literal("preview"),
 	seq,
 	session_id: z.string(),
 	phase: z.string(),
 });
+/** Payload of a {@link previewEventSchema} event. */
 export type PreviewEvent = z.infer<typeof previewEventSchema>;
 
 /** Discriminated union of every v1 event payload (the inner `params`). */
