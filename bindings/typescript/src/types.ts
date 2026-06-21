@@ -44,11 +44,17 @@ export const srtConfigSchema = z.object({
 export type SrtConfig = z.infer<typeof srtConfigSchema>;
 
 /** Bitrate / balancer config. Mirrors schema.md `start.bitrate` exactly. */
-export const bitrateConfigSchema = z.object({
-	min_bitrate: z.number().int().min(1),
-	max_bitrate: z.number().int().min(1),
-	balancer: balancerAlgorithmSchema.default(DEFAULT_BALANCER),
-});
+export const bitrateConfigSchema = z
+	.object({
+		min_bitrate: z.number().int().min(1),
+		max_bitrate: z.number().int().min(1),
+		balancer: balancerAlgorithmSchema.default(DEFAULT_BALANCER),
+	})
+	// Mirrors the Rust dispatch guard: an inverted range can't drive the balancer.
+	.refine((b) => b.min_bitrate <= b.max_bitrate, {
+		message: "min_bitrate must not exceed max_bitrate",
+		path: ["min_bitrate"],
+	});
 export type BitrateConfig = z.infer<typeof bitrateConfigSchema>;
 
 /**
