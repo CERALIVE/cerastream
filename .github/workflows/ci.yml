@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   # gst-plugins-rs rev for the `fallbackswitch` element the live graph requires
   # (no distro package on Ubuntu). Keep in lockstep with versions.yaml
@@ -17,7 +24,7 @@ jobs:
     name: Rust gate (test + clippy + fmt)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # The crates link the SYSTEM GStreamer (pkg-config gstreamer-1.0) and SYSTEM
       # libsrt (pkg-config srt + bindgen FFI, ADR-0001). Dev headers are required
@@ -34,10 +41,13 @@ jobs:
             gstreamer1.0-alsa srt-tools ffmpeg \
             v4l2loopback-dkms "linux-headers-$(uname -r)"
 
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
-          rustup default stable
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: clippy,rustfmt
+          # Distinct cargo cache below (per-job key) handles the registry + target
+          # cache; disable the action's built-in cache to avoid double-handling.
+          cache: false
 
       - name: Cache cargo
         uses: actions/cache@v5
@@ -46,7 +56,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-rust-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache fallbackswitch plugin build
         uses: actions/cache@v5
@@ -58,16 +68,9 @@ jobs:
       # `fallbackswitch` element. Plain `cargo build` yields a loadable .so
       # (cargo-c is only needed for the packaged .deb in publish-release.yml).
       # No skip guard in the tests: CI must provide the element so e2e coverage
-      # cannot silently vanish.
+      # cannot silently vanish. Shared with boot-parity-generic via the script.
       - name: Build fallbackswitch plugin (gst-plugins-rs — no Ubuntu package)
-        run: |
-          git clone --depth 1 --branch "${GST_PLUGINS_RS_REV}" \
-            https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git /tmp/gst-plugins-rs
-          cargo build --release -p gst-plugin-fallbackswitch \
-            --manifest-path /tmp/gst-plugins-rs/Cargo.toml \
-            --target-dir /tmp/gst-plugins-rs-target
-          echo "GST_PLUGIN_PATH=/tmp/gst-plugins-rs-target/release" >> "$GITHUB_ENV"
-          GST_PLUGIN_PATH=/tmp/gst-plugins-rs-target/release gst-inspect-1.0 fallbackswitch >/dev/null
+        run: ci/build-fallbackswitch.sh
 
       - name: fmt --check
         run: cargo fmt --all --check
@@ -85,7 +88,7 @@ jobs:
       run:
         working-directory: bindings/typescript
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -106,12 +109,12 @@ jobs:
     name: Bindings live-engine E2E (@ceralive/cerastream)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          cache: false
 
       - name: Cache cargo
         uses: actions/cache@v5
@@ -120,7 +123,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-live-${{ hashFiles('**/Cargo.lock') }}
 
       # The TS live test drives this real IpcServer over the wire (start/bitrate/
       # switch/stop), mirroring Task 29's E2E from the client side.
@@ -141,7 +144,7 @@ jobs:
     name: Cross-build aarch64 (device target — GStreamer + libsrt sysroot)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # The crates link the SYSTEM GStreamer (pkg-config gstreamer-1.0) and SYSTEM
       # libsrt (pkg-config srt + bindgen FFI, ADR-0001), so a bare `cargo check
@@ -150,8 +153,16 @@ jobs:
       # toolchain + GStreamer/libsrt arm64 dev packages on debian:bookworm-slim
       # (== the device rootfs) — so the cross build is reproducible with no host
       # assumptions. See ci/cross/README.md and docs/notes/hardware-validation.md.
+      - uses: docker/setup-buildx-action@v4
+
+      # --load keeps the image in the local daemon so the later `docker run
+      # cerastream-cross-aarch64` cross-compile + qemu-smoke steps find it.
       - name: Build the aarch64 cross sysroot image
-        run: docker build -t cerastream-cross-aarch64 -f ci/cross/Dockerfile.aarch64 ci/cross
+        run: |
+          docker buildx build --load \
+            --tag cerastream-cross-aarch64 \
+            --cache-from type=gha --cache-to type=gha,mode=max \
+            -f ci/cross/Dockerfile.aarch64 ci/cross
 
       # Fails closed unless `file …/release/cerastream` reports an ARM aarch64 ELF.
       - name: Cross-compile + assert ARM aarch64 ELF
@@ -169,7 +180,7 @@ jobs:
     name: Boot parity (generic profile — 6-check systemd gate)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install GStreamer + libsrt system deps
         run: |
@@ -181,10 +192,10 @@ jobs:
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-alsa \
             srt-tools ffmpeg
 
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          cache: false
 
       - name: Cache cargo
         uses: actions/cache@v5
@@ -193,7 +204,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-bootparity-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache fallbackswitch plugin build
         uses: actions/cache@v5
@@ -202,13 +213,7 @@ jobs:
           key: gst-plugins-rs-${{ runner.os }}-${{ env.GST_PLUGINS_RS_REV }}
 
       - name: Build fallbackswitch plugin (gst-plugins-rs — no Ubuntu package)
-        run: |
-          git clone --depth 1 --branch "${GST_PLUGINS_RS_REV}" \
-            https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git /tmp/gst-plugins-rs
-          cargo build --release -p gst-plugin-fallbackswitch \
-            --manifest-path /tmp/gst-plugins-rs/Cargo.toml \
-            --target-dir /tmp/gst-plugins-rs-target
-          echo "GST_PLUGIN_PATH=/tmp/gst-plugins-rs-target/release" >> "$GITHUB_ENV"
+        run: ci/build-fallbackswitch.sh
 
       - name: Build release engine
         run: cargo build --release -p cerastream
@@ -220,7 +225,8 @@ jobs:
       - name: Run boot-parity gate (systemd user scope)
         run: |
           sudo loginctl enable-linger "$(id -un)"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
           for _ in $(seq 1 30); do
             systemctl --user show-environment >/dev/null 2>&1 && break
             sleep 1
@@ -240,7 +246,7 @@ jobs:
     name: HW encoder smoke (generic / x264enc — runner has no GPU/VPU)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # The GitHub runner is a generic x86 host with no Jetson/RK/Intel media
       # stack, so this validates ONLY the `generic` (x264enc) HAL profile end to
@@ -256,6 +262,41 @@ jobs:
 
       - name: Generic encoder smoke (real x264enc encode + HAL prop check)
         run: tests/hw-smoke.sh generic
+
+  supply-chain:
+    name: Supply-chain audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      # In-repo guard (Rule D safe — both files live under this checkout): the
+      # fallbackswitch .so is built from GST_PLUGINS_RS_REV in BOTH ci.yml and
+      # publish-release.yml, so a silent drift between them would ship an
+      # ABI-mismatched plugin. Fail closed before the audit if the two disagree.
+      - name: Assert GST_PLUGINS_RS_REV is consistent across workflows
+        run: bash ci/check-gst-rev.sh
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          # No project build here — only Cargo.lock is scanned. Skip the cache.
+          cache: false
+
+      # Prebuilt binaries (NOT `cargo install` from source) — fast, reproducible.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      # Two independent RUSTSEC passes: cargo-audit scans Cargo.lock against the
+      # advisory DB; cargo-deny re-checks advisories AND crate-source integrity
+      # (every crate must come from crates.io — config in deny.toml).
+      - name: cargo audit
+        run: cargo audit
+
+      - name: cargo deny (advisories + sources)
+        run: cargo deny check advisories sources
 
   # npm publish moved to its own tag-driven workflow (.github/workflows/publish-bindings.yml):
   # build + test (incl. live engine) + tarball guard + `npm publish --provenance` on a

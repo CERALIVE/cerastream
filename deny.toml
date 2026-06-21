@@ -1,0 +1,22 @@
+# cargo-deny configuration for cerastream.
+# Enforces supply-chain security: RUSTSEC advisories + crate source integrity.
+# Parity with srtla-send-rs/deny.toml (advisories + sources only — no licenses/bans
+# gate yet, to avoid failing the existing dependency tree). See
+# https://embarkstudios.github.io/cargo-deny/
+#
+# The CI `supply-chain` job runs `cargo deny check advisories sources` (and
+# `cargo audit` for a second, independent RUSTSEC pass).
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+# No advisories ignored. Real RUSTSEC advisories must be triaged, not suppressed.
+ignore = []
+
+[sources]
+# Enforce crate source integrity: every crate must come from crates.io.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

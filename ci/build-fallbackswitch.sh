@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Builds the gst-plugins-rs `fallbackswitch` plugin from the pinned revision.
+# The live program graph requires `fallbackswitch` and there is no distro package
+# for it on Ubuntu, so CI builds the .so from source. Used by both the `rust` gate
+# and the `boot-parity-generic` job — keep the single source of truth here so the
+# pinned revision and build flags can never drift between the two callers.
+#
+# Reads GST_PLUGINS_RS_REV from the environment (set once in ci.yml `env:`, kept in
+# lockstep with versions.yaml gst-plugins-rs.pin and publish-release.yml). Appends
+# GST_PLUGIN_PATH to $GITHUB_ENV so later steps in the same job load the freshly
+# built element. The target dir matches the `actions/cache` path in ci.yml so a warm
+# cache makes the rebuild incremental.
+
+: "${GST_PLUGINS_RS_REV:?GST_PLUGINS_RS_REV must be set}"
+: "${GITHUB_ENV:?GITHUB_ENV must be set (this script runs inside GitHub Actions)}"
+
+src_dir="${GST_PLUGINS_RS_SRC_DIR:-/tmp/gst-plugins-rs}"
+target_dir="${GST_PLUGINS_RS_TARGET_DIR:-/tmp/gst-plugins-rs-target}"
+
+git clone --depth 1 --branch "${GST_PLUGINS_RS_REV}" \
+  https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git "${src_dir}"
+
+cargo build --release -p gst-plugin-fallbackswitch \
+  --manifest-path "${src_dir}/Cargo.toml" \
+  --target-dir "${target_dir}"
+
+echo "GST_PLUGIN_PATH=${target_dir}/release" >> "${GITHUB_ENV}"
+
+# Fail closed: the element must actually load, so e2e coverage cannot silently vanish.
+GST_PLUGIN_PATH="${target_dir}/release" gst-inspect-1.0 fallbackswitch >/dev/null
