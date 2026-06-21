@@ -65,39 +65,85 @@ export interface Subscription {
 /**
  * Bidirectional JSON-RPC 2.0 control client for cerastream. One method per v1
  * request plus the handshake. Server-push events arrive via `subscribeEvents`.
+ *
+ * Every request method rejects with a {@link CerastreamRpcError} when the engine
+ * returns a typed error, a {@link CerastreamTimeoutError} when no reply arrives
+ * within the per-request timeout, or a {@link CerastreamConnectionError} when the
+ * control socket is not open.
  */
 export interface CerastreamClient {
 	/** Negotiated handshake result (protocol + schema/engine versions). */
 	readonly hello: HelloResult;
 
-	/** Start the streaming pipeline (encode → bond → SRT). */
+	/**
+	 * Start the streaming pipeline (encode → bond → SRT).
+	 * @param params Unified engine config (pipeline, SRT, bitrate, input).
+	 * @returns The new session id and initial stream state.
+	 * @throws {CerastreamRpcError} when params are invalid or already streaming.
+	 */
 	start(params: StartParams): Promise<StartResult>;
 
-	/** Stop the streaming pipeline. Idempotent. Stops the pipeline, NOT the OS process. */
+	/**
+	 * Stop the streaming pipeline. Idempotent. Stops the pipeline, NOT the OS process.
+	 * @param params Optional stop reason recorded by the engine.
+	 * @returns The stream state after the stop (`idle`).
+	 */
 	stop(params?: StopParams): Promise<StopResult>;
 
-	/** Hot-reload engine config (replaces SIGHUP). Returns the applied config. */
+	/**
+	 * Hot-reload engine config (replaces SIGHUP).
+	 * @param params Partial bitrate/SRT/audio fields to update.
+	 * @returns The post-clamp values actually applied.
+	 * @throws {CerastreamRpcError} when a field is out of range (e.g. audio delay).
+	 */
 	reloadConfig(params: ReloadConfigParams): Promise<ReloadConfigResult>;
 
-	/** Hot-adjust max bitrate while streaming. Returns the post-clamp applied value. */
+	/**
+	 * Hot-adjust max bitrate while streaming.
+	 * @param params The new bitrate ceiling, in kbps.
+	 * @returns The post-clamp applied bitrate.
+	 * @throws {CerastreamRpcError} when the value is out of the configured range.
+	 */
 	setBitrate(params: SetBitrateParams): Promise<SetBitrateResult>;
 
-	/** Switch the active capture source (manual) or hand selection to failover (auto). */
+	/**
+	 * Switch the active capture source (manual) or hand selection to failover (auto).
+	 * @param params The target input id and switch mode.
+	 * @returns The input now active and the mode in effect.
+	 * @throws {CerastreamRpcError} when the input id is unknown.
+	 */
 	switchInput(params: SwitchInputParams): Promise<SwitchInputResult>;
 
-	/** Enumerate capture devices (GstDeviceMonitor, de-duped by device path). */
+	/**
+	 * Enumerate capture devices (GstDeviceMonitor, de-duped by device path).
+	 * @param params Optional media-class filter.
+	 * @returns The discovered capture devices.
+	 */
 	listDevices(params?: ListDevicesParams): Promise<ListDevicesResult>;
 
-	/** Subscribe to the live event stream; `handler` fires for each pushed event. */
+	/**
+	 * Subscribe to the live event stream; `handler` fires for each pushed event.
+	 * @param params The topics to subscribe to (absent ⇒ all topics).
+	 * @param handler Invoked for every matching server-pushed event.
+	 * @returns A {@link Subscription} whose `close()` stops delivery.
+	 */
 	subscribeEvents(
 		params: SubscribeEventsParams,
 		handler: EventHandler,
 	): Promise<Subscription>;
 
-	/** Control a local preview session (WebCodecs binary tier / WebRTC signaling). */
+	/**
+	 * Control a local preview session (WebCodecs binary tier / WebRTC signaling).
+	 * @param params The session action (start/stop/signal) and its fields.
+	 * @returns The session id, tier, and how to reach the preview media.
+	 * @throws {CerastreamRpcError} when the requested tier is unavailable.
+	 */
 	previewSession(params: PreviewSessionParams): Promise<PreviewSessionResult>;
 
-	/** Close the control connection. Never respawns the engine (ADR-0005). */
+	/**
+	 * Close the control connection. Never respawns the engine (ADR-0005).
+	 * @returns A promise that resolves once the socket is closed.
+	 */
 	close(): Promise<void>;
 }
 
@@ -409,6 +455,9 @@ function sleep(ms: number): Promise<void> {
 /**
  * Connect to the cerastream control socket, run the mandatory `hello`
  * handshake, and return a {@link CerastreamClient}.
+ * @param options Optional socket path, client name, timeout, and reconnect knobs.
+ * @returns A connected, handshaked {@link CerastreamClient}.
+ * @throws {CerastreamConnectionError} when the control socket cannot be reached.
  */
 export async function connect(
 	options?: ConnectOptions,

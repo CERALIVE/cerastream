@@ -1978,6 +1978,20 @@ mod tests {
         assert_eq!(super::floor_bitrate_kbps(4000, 0), 4000);
     }
 
+    #[test]
+    fn floor_bitrate_kbps_covers_zero_one_min_max() {
+        // 0: floored to 1 when no higher minimum applies.
+        assert_eq!(super::floor_bitrate_kbps(0, 0), 1);
+        // 1: the absolute floor.
+        assert_eq!(super::floor_bitrate_kbps(1, 0), 1);
+        assert_eq!(super::floor_bitrate_kbps(0, 1), 1);
+        // min: a sub-minimum target is raised to the configured minimum.
+        assert_eq!(super::floor_bitrate_kbps(1, 500), 500);
+        // max: the largest representable target passes through unchanged.
+        assert_eq!(super::floor_bitrate_kbps(u32::MAX, 500), u32::MAX);
+        assert_eq!(super::floor_bitrate_kbps(u32::MAX, u32::MAX), u32::MAX);
+    }
+
     // C9: the 20 ms loop must never write a 0 bitrate to the encoder, even when the
     // balancer's 100 Kbps rounding drives its output to 0 and the configured floor
     // is 0. Pre-fix this recorded `bitrate=0`; the floor guarantees `>= 1`.

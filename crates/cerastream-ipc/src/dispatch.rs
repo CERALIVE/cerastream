@@ -98,6 +98,41 @@ fn invalid_params(e: impl std::fmt::Display) -> DispatchError {
     DispatchError::application(RpcErrorCode::ParamsInvalid, e.to_string())
 }
 
+/// Reject `start` params whose transport/bitrate fields are structurally invalid,
+/// before the engine is touched. A zero SRT port never connects; a zero or
+/// inverted (`min > max`) bitrate range cannot drive the balancer.
+fn validate_start_params(p: &StartParams) -> Result<(), DispatchError> {
+    if p.srt.port == 0 {
+        return Err(invalid_params("srt.port must be in 1..=65535"));
+    }
+    let (min, max) = (p.bitrate.min_bitrate, p.bitrate.max_bitrate);
+    if min == 0 || max == 0 {
+        return Err(invalid_params(
+            "bitrate.min_bitrate and bitrate.max_bitrate must be >= 1",
+        ));
+    }
+    if min > max {
+        return Err(invalid_params(format!(
+            "bitrate.min_bitrate ({min}) must not exceed bitrate.max_bitrate ({max})"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject a `reload-config` audio delay that exceeds the engine clamp bound
+/// [`crate::constants::AUDIO_DELAY_MAX_MS`], rather than silently clamping it.
+fn validate_reload_config(p: &ReloadConfigParams) -> Result<(), DispatchError> {
+    if let Some(delay) = p.audio.as_ref().and_then(|a| a.delay_ms) {
+        let max = crate::constants::AUDIO_DELAY_MAX_MS;
+        if delay > max {
+            return Err(invalid_params(format!(
+                "audio.delay_ms ({delay}) must not exceed {max}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn required<T: DeserializeOwned>(params: Option<Value>) -> Result<T, DispatchError> {
     let v = params.ok_or_else(|| invalid_params("missing required params"))?;
     serde_json::from_value(v).map_err(invalid_params)
@@ -151,6 +186,7 @@ pub async fn handle_method(
     match method {
         "start" => {
             let p: StartParams = required(params)?;
+            validate_start_params(&p)?;
             engine
                 .start(p)
                 .await
@@ -169,6 +205,7 @@ pub async fn handle_method(
         }
         "reload-config" => {
             let p: ReloadConfigParams = optional_or_default(params)?;
+            validate_reload_config(&p)?;
             engine
                 .reload_config(p)
                 .await
@@ -539,6 +576,121 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn start_rejects_zero_srt_port() {
+        let eng = MockEngine::default();
+        let err = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "start",
+            Some(json!({
+                "pipeline": "p",
+                "srt": { "host": "relay", "port": 0, "latency_ms": 2000 },
+                "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 }
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DispatchError::Application {
+                code: RpcErrorCode::ParamsInvalid,
+                ..
+            }
+        ));
+        assert_eq!(
+            eng.starts.load(Ordering::SeqCst),
+            0,
+            "guard runs before engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_rejects_invalid_bitrate_range() {
+        let eng = MockEngine::default();
+        // min > max
+        let inverted = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "start",
+            Some(json!({
+                "pipeline": "p",
+                "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+                "bitrate": { "min_bitrate": 6000, "max_bitrate": 500 }
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            inverted,
+            DispatchError::Application {
+                code: RpcErrorCode::ParamsInvalid,
+                ..
+            }
+        ));
+        // either bound zero
+        let zero = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "start",
+            Some(json!({
+                "pipeline": "p",
+                "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+                "bitrate": { "min_bitrate": 0, "max_bitrate": 6000 }
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            zero,
+            DispatchError::Application {
+                code: RpcErrorCode::ParamsInvalid,
+                ..
+            }
+        ));
+        assert_eq!(
+            eng.starts.load(Ordering::SeqCst),
+            0,
+            "guard runs before engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_config_rejects_delay_over_max() {
+        let eng = MockEngine::default();
+        let over = crate::constants::AUDIO_DELAY_MAX_MS + 1;
+        let err = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "reload-config",
+            Some(json!({ "audio": { "delay_ms": over } })),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DispatchError::Application {
+                code: RpcErrorCode::ParamsInvalid,
+                ..
+            }
+        ));
+        // a delay at the clamp bound is still accepted (valid input unchanged).
+        let ok = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "reload-config",
+            Some(json!({ "audio": { "delay_ms": crate::constants::AUDIO_DELAY_MAX_MS } })),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(ok, Dispatch::Reply(_)));
     }
 
     #[tokio::test]

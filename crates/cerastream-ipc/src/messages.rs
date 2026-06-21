@@ -12,9 +12,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StreamState {
+    /// Not streaming; the engine is up but no pipeline is running.
     Idle,
+    /// Pipeline is coming up (connecting transport, negotiating caps).
     Starting,
+    /// Actively streaming.
     Streaming,
+    /// Tearing the pipeline down.
     Stopping,
 }
 
@@ -22,8 +26,10 @@ pub enum StreamState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InputMode {
+    /// Operator-driven switching only (the default).
     #[default]
     Manual,
+    /// Engine may switch inputs automatically (failover policy).
     Auto,
 }
 
@@ -31,9 +37,12 @@ pub enum InputMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BalancerAlgorithm {
+    /// Adaptive bitrate control (the default).
     #[default]
     Adaptive,
+    /// Fixed bitrate — no dynamic adjustment.
     Fixed,
+    /// Additive-increase / multiplicative-decrease control.
     Aimd,
 }
 
@@ -41,7 +50,9 @@ pub enum BalancerAlgorithm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MediaClass {
+    /// A video capture device/leg.
     Video,
+    /// An audio capture device/leg.
     Audio,
 }
 
@@ -49,7 +60,9 @@ pub enum MediaClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PreviewTier {
+    /// Device/LAN tier: encoded access units over the binary preview socket.
     Webcodecs,
+    /// Remote tier: WebRTC media path (attach-on-demand).
     Webrtc,
 }
 
@@ -67,6 +80,7 @@ pub struct HelloParams {
 /// `hello` result (`helloResultSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HelloResult {
+    /// Protocol major the server speaks, e.g. `"cerastream-ipc/1"`.
     pub protocol: String,
     /// `@ceralive/cerastream` semver (schema source of truth).
     pub schema_version: String,
@@ -79,11 +93,16 @@ pub struct HelloResult {
 /// SRT transport config (`srtConfigSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SrtConfig {
+    /// SRT relay hostname or IP.
     pub host: String,
+    /// SRT relay port (1–65535).
     pub port: u16,
+    /// Optional SRT stream id (`SRTO_STREAMID`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streamid: Option<String>,
+    /// SRT receive latency in milliseconds.
     pub latency_ms: u32,
+    /// Use the reduced (1128-byte) payload size instead of the full 1316.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduced_packet_size: Option<bool>,
 }
@@ -92,8 +111,11 @@ pub struct SrtConfig {
 /// `adaptive` (matching the Zod `.default("adaptive")`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BitrateConfig {
+    /// Lower bound for the adaptive bitrate loop, in kbps.
     pub min_bitrate: u32,
+    /// Upper bound (ceiling) for the bitrate loop, in kbps.
     pub max_bitrate: u32,
+    /// Balancer algorithm; defaults to `adaptive`.
     #[serde(default)]
     pub balancer: BalancerAlgorithm,
 }
@@ -106,7 +128,9 @@ pub struct BitrateConfig {
 pub struct StartParams {
     /// Pipeline id / profile name (NOT a Rust graph).
     pub pipeline: String,
+    /// SRT transport configuration.
     pub srt: SrtConfig,
+    /// Bitrate / balancer configuration.
     pub bitrate: BitrateConfig,
     /// Initial active input; defaults to the primary input when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,7 +140,9 @@ pub struct StartParams {
 /// `start` result (`startResultSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StartResult {
+    /// Id of the started stream session.
     pub session_id: String,
+    /// Stream state after `start` (`starting` or `streaming`).
     pub state: StreamState,
 }
 
@@ -125,6 +151,7 @@ pub struct StartResult {
 /// `stop` params (`stopParamsSchema`, optional).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct StopParams {
+    /// Optional human-readable reason recorded for the stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -132,6 +159,7 @@ pub struct StopParams {
 /// `stop` result (`stopResultSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StopResult {
+    /// Stream state after `stop` (`idle`).
     pub state: StreamState,
 }
 
@@ -140,10 +168,13 @@ pub struct StopResult {
 /// Bitrate fields of `reload-config` (all optional — post-clamp partial update).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ReloadBitrate {
+    /// New lower bound (kbps); unchanged when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_bitrate: Option<u32>,
+    /// New upper bound (kbps); unchanged when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bitrate: Option<u32>,
+    /// New balancer algorithm; unchanged when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balancer: Option<BalancerAlgorithm>,
 }
@@ -151,6 +182,7 @@ pub struct ReloadBitrate {
 /// SRT fields of `reload-config` (all optional).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ReloadSrt {
+    /// New SRT receive latency (ms); unchanged when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u32>,
 }
@@ -160,6 +192,8 @@ pub struct ReloadSrt {
 /// [`crate::constants::AUDIO_DELAY_MAX_MS`].
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ReloadAudioConfig {
+    /// A/V-sync delay in milliseconds, clamped to
+    /// [`crate::constants::AUDIO_DELAY_MAX_MS`]; unchanged when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ms: Option<u32>,
 }
@@ -167,8 +201,10 @@ pub struct ReloadAudioConfig {
 /// `reload-config` params (`reloadConfigParamsSchema`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ReloadConfigParams {
+    /// Bitrate fields to update; absent leaves them unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate: Option<ReloadBitrate>,
+    /// SRT fields to update; absent leaves them unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub srt: Option<ReloadSrt>,
     /// Additive (Phase 1.5): live audio A/V-sync delay. Absent on legacy callers.
@@ -180,6 +216,7 @@ pub struct ReloadConfigParams {
 /// actually applied (same shape as the params).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReloadConfigResult {
+    /// The post-clamp values actually applied.
     pub applied: ReloadConfigParams,
 }
 
@@ -188,18 +225,21 @@ pub struct ReloadConfigResult {
 /// `set-bitrate` params (`setBitrateParamsSchema`). `max_bitrate` is in kbps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetBitrateParams {
+    /// New bitrate ceiling, in kbps.
     pub max_bitrate: u32,
 }
 
 /// The applied-bitrate object (`setBitrateResultSchema.applied`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppliedBitrate {
+    /// The bitrate ceiling actually applied, in kbps.
     pub max_bitrate: u32,
 }
 
 /// `set-bitrate` result (`setBitrateResultSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetBitrateResult {
+    /// The applied bitrate (post-clamp).
     pub applied: AppliedBitrate,
 }
 
@@ -208,7 +248,9 @@ pub struct SetBitrateResult {
 /// `switch-input` params (`switchInputParamsSchema`). `mode` defaults to manual.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwitchInputParams {
+    /// Device/input identifier from `list-devices`.
     pub input_id: String,
+    /// Switch mode; defaults to `manual`.
     #[serde(default)]
     pub mode: InputMode,
 }
@@ -216,7 +258,9 @@ pub struct SwitchInputParams {
 /// `switch-input` result (`switchInputResultSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwitchInputResult {
+    /// The input id now active.
     pub active_input: String,
+    /// The mode now in effect.
     pub mode: InputMode,
 }
 
@@ -229,7 +273,9 @@ pub struct SwitchInputResult {
 /// specific not-found error, never the video `device.not_found`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwitchAudioParams {
+    /// Audio device/input identifier from `list-devices`.
     pub audio_input_id: String,
+    /// Switch mode; absent ⇒ manual.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<InputMode>,
 }
@@ -237,7 +283,9 @@ pub struct SwitchAudioParams {
 /// `switch-audio` result (`switchAudioResultSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwitchAudioResult {
+    /// The audio input id now active.
     pub active_audio_input: String,
+    /// The mode now in effect.
     pub mode: InputMode,
 }
 
@@ -246,8 +294,10 @@ pub struct SwitchAudioResult {
 /// A capture-format capability (`captureCapSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureCap {
+    /// Capture width in pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
+    /// Capture height in pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
     /// e.g. `"30/1"`.
@@ -266,8 +316,11 @@ pub struct CaptureDevice {
     pub input_id: String,
     /// e.g. `/dev/video0` (the de-dup key).
     pub device_path: String,
+    /// Human-readable device label.
     pub display_name: String,
+    /// Whether this is a video or audio device.
     pub media_class: MediaClass,
+    /// Supported capture formats, when probed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<Vec<CaptureCap>>,
 }
@@ -275,6 +328,7 @@ pub struct CaptureDevice {
 /// `list-devices` params (`listDevicesParamsSchema`, optional).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ListDevicesParams {
+    /// Filter to a single media class; absent ⇒ all devices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_class: Option<MediaClass>,
 }
@@ -282,6 +336,7 @@ pub struct ListDevicesParams {
 /// `list-devices` result (`listDevicesResultSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListDevicesResult {
+    /// The discovered capture devices.
     pub devices: Vec<CaptureDevice>,
 }
 
@@ -291,12 +346,19 @@ pub struct ListDevicesResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EventTopic {
+    /// Stream lifecycle/state changes.
     Status,
+    /// Active input/audio switch notifications.
     Switch,
+    /// Capture-device add/remove notifications.
     Device,
+    /// Current encoder bitrate updates.
     Bitrate,
+    /// SRT transport telemetry (RTT, send-buffer, loss).
     SrtStats,
+    /// Runtime error events.
     Error,
+    /// Preview-session lifecycle/signaling events.
     Preview,
 }
 
@@ -317,6 +379,7 @@ impl EventTopic {
 /// means "all topics".
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SubscribeEventsParams {
+    /// Topics to subscribe to; absent ⇒ all topics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topics: Option<Vec<EventTopic>>,
 }
@@ -324,6 +387,7 @@ pub struct SubscribeEventsParams {
 /// `subscribe-events` result (`subscribeEventsResultSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubscribeEventsResult {
+    /// The topics now subscribed for this connection.
     pub subscribed: Vec<EventTopic>,
 }
 
@@ -366,8 +430,11 @@ pub enum PreviewTransport {
 /// `preview-session` result (`previewSessionResultSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreviewSessionResult {
+    /// Id of the preview session.
     pub session_id: String,
+    /// The tier this session was opened on.
     pub tier: PreviewTier,
+    /// How the client reaches the preview media.
     pub transport: PreviewTransport,
 }
 
@@ -378,7 +445,9 @@ pub struct PreviewSessionResult {
 /// `"<width>x<height>"` label (e.g. `"1920x1080"`), never a structured pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlatformCaps {
+    /// Whether the platform can encode H.265.
     pub supports_h265: bool,
+    /// Whether encoding is hardware-accelerated on this platform.
     pub hardware_accelerated: bool,
     /// e.g. `"1920x1080"`.
     pub max_resolution: String,
@@ -389,7 +458,9 @@ pub struct PlatformCaps {
 /// (KilobitsPerSecond).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BitrateRangeCaps {
+    /// Minimum supported bitrate, in `unit`.
     pub min: u32,
+    /// Maximum supported bitrate, in `unit`.
     pub max: u32,
     /// e.g. `"kbps"` or `"bps"`.
     pub unit: String,
@@ -399,7 +470,9 @@ pub struct BitrateRangeCaps {
 /// id strings (e.g. `"h264"`, `"h265"`) the platform can encode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EncoderCaps {
+    /// Codec id strings the platform can encode (e.g. `"h264"`, `"h265"`).
     pub codecs: Vec<String>,
+    /// The encoder's supported bitrate range.
     pub bitrate_range: BitrateRangeCaps,
 }
 
@@ -408,9 +481,13 @@ pub struct EncoderCaps {
 /// persisted CeraUI pipeline id (e.g. `usb_mjpeg`, `hdmi`, `libuvch264`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoSourceCap {
+    /// Persisted CeraUI pipeline id (e.g. `usb_mjpeg`, `hdmi`, `libuvch264`).
     pub id: String,
+    /// Whether this source carries an audio leg.
     pub supports_audio: bool,
+    /// Whether the capture resolution can be overridden.
     pub supports_resolution_override: bool,
+    /// Whether the capture framerate can be overridden.
     pub supports_framerate_override: bool,
     /// Default capture resolution label (e.g. `"1080p"`).
     pub default_resolution: String,
@@ -428,8 +505,11 @@ pub struct VideoSourceCap {
 /// live audio switching (Task 20). Absent on legacy producers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetCapabilitiesResult {
+    /// Tier-1 platform-level capabilities.
     pub platform: PlatformCaps,
+    /// Tier-3 encoder capabilities.
     pub encoder: EncoderCaps,
+    /// Supported video sources in VideoSource-id string space.
     pub sources: Vec<VideoSourceCap>,
     /// Additive (Phase 1.5): true if the engine supports live audio switching.
     /// Absent on legacy producers.

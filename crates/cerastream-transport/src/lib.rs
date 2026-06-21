@@ -8,11 +8,11 @@
 //! `dyn Transport`.
 //!
 //! Reconnect/backoff sits ABOVE the trait ([`reconnect`]): a faithful port of
-//! ceracoder's `srt_reconnect.c` with an injectable [`Clock`](reconnect::Clock).
+//! ceracoder's `srt_reconnect.c` with an injectable [`Clock`].
 //!
 //! The hand-rolled `bindgen` libsrt FFI (generated in `build.rs` from
 //! `pkg-config srt`, SONAME `libsrt.so.1.5`) lives in the private `ffi` module;
-//! the only module that touches it is [`mod@srt`] via its safe wrappers.
+//! the only module that touches it is the private `srt` module via its safe wrappers.
 
 mod ffi;
 #[cfg(feature = "rist")]

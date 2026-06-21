@@ -96,6 +96,12 @@ impl RpcErrorCode {
     ];
 }
 
+impl std::fmt::Display for RpcErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// JSON-RPC reserved-range numeric code for a parse error. The line was within
 /// the size cap but was not valid JSON / JSON-RPC.
 pub const PARSE_ERROR_NUMERIC: i32 = -32700;
@@ -202,6 +208,13 @@ mod tests {
         for code in RpcErrorCode::ALL {
             let via_serde = serde_json::to_string(&code).unwrap();
             assert_eq!(via_serde, format!("\"{}\"", code.as_str()));
+        }
+    }
+
+    #[test]
+    fn display_delegates_to_as_str() {
+        for code in RpcErrorCode::ALL {
+            assert_eq!(format!("{code}"), code.as_str());
         }
     }
 

@@ -33,7 +33,12 @@ export class LineSocket {
 
 	constructor(private readonly socketPath: string) {}
 
-	/** Connect to the socket and start framing. Rejects on a connect failure. */
+	/**
+	 * Connect to the socket and start framing.
+	 * @param handlers Line + close callbacks the client installs.
+	 * @returns A promise that resolves once connected.
+	 * @throws when the underlying `Bun.connect` fails (surfaced to the caller).
+	 */
 	async open(handlers: LineSocketHandlers): Promise<void> {
 		this.handlers = handlers;
 		this.socket = await Bun.connect({
@@ -47,7 +52,11 @@ export class LineSocket {
 		});
 	}
 
-	/** Write one NDJSON line (the trailing newline is added here). */
+	/**
+	 * Write one NDJSON line (the trailing newline is added here).
+	 * @param line One compact JSON value, without a trailing newline.
+	 * @throws {Error} when the socket is already closed or not open.
+	 */
 	send(line: string): void {
 		if (this.closed || !this.socket) {
 			throw new Error("LineSocket.send: socket is not open");

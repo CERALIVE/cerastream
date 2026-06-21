@@ -60,9 +60,13 @@ impl From<&str> for RequestId {
 /// A request: client → server (`rpcRequestSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
+    /// JSON-RPC version tag — always `"2.0"`.
     pub jsonrpc: JsonRpcV2,
+    /// Correlation id echoed back on the matching response.
     pub id: RequestId,
+    /// The RPC method name (e.g. `"start"`, `"set-bitrate"`).
     pub method: String,
+    /// Method params; absent for parameterless calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
 }
@@ -70,8 +74,11 @@ pub struct Request {
 /// A success response: server → client (`rpcResponseSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Response {
+    /// JSON-RPC version tag — always `"2.0"`.
     pub jsonrpc: JsonRpcV2,
+    /// The id of the request this responds to.
     pub id: RequestId,
+    /// The method's success payload.
     pub result: Value,
 }
 
@@ -103,8 +110,11 @@ pub struct RpcErrorObject {
 /// parse error with no recoverable id serializes `"id": null`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ErrorResponse {
+    /// JSON-RPC version tag — always `"2.0"`.
     pub jsonrpc: JsonRpcV2,
+    /// The id of the failed request, or `null` when none could be recovered.
     pub id: Option<RequestId>,
+    /// The error code, message, and optional data.
     pub error: RpcErrorObject,
 }
 
