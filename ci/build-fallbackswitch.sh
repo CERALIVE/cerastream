@@ -22,7 +22,10 @@ target_dir="${GST_PLUGINS_RS_TARGET_DIR:-/tmp/gst-plugins-rs-target}"
 git clone --depth 1 --branch "${GST_PLUGINS_RS_REV}" \
   https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git "${src_dir}"
 
-cargo build --release -p gst-plugin-fallbackswitch \
+# Unset RUSTFLAGS so the -D warnings injected by setup-rust-toolchain does not
+# fail on pre-existing lint warnings in the upstream gst-plugins-rs source tree.
+# This is third-party code at a pinned revision; we do not control its lint state.
+RUSTFLAGS="" cargo build --release -p gst-plugin-fallbackswitch \
   --manifest-path "${src_dir}/Cargo.toml" \
   --target-dir "${target_dir}"
 
