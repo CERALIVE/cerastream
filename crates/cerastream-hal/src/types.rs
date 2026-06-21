@@ -218,7 +218,7 @@ impl core::str::FromStr for HardwareKind {
 /// A hardware platform's encode profile.
 ///
 /// Implemented by the four zero-sized platform structs in
-/// [`crate::profiles`]. The trait is object-safe so selection can return
+/// the private `crate::profiles` module. The trait is object-safe so selection can return
 /// `Box<dyn PlatformProfile>` from a single `match` site.
 pub trait PlatformProfile {
     /// Which platform this profile is for.

@@ -5,7 +5,7 @@
 //! continue. The specs are expressed in Task 19's [`crate::graph::spec`] types
 //! (`ElementSpec`, `Role`, `Link`) and match the source legs of the golden
 //! corpus verbatim, so a [`SourceSpec`] can be spliced into a
-//! [`GraphSpec`](crate::graph::spec::GraphSpec) via [`SourceSpec::push_into`].
+//! [`GraphSpec`] via [`SourceSpec::push_into`].
 //!
 //! These builders carry no switching or platform-selection policy: they describe
 //! a single ingest source. The graph builder and HAL decide which one a given

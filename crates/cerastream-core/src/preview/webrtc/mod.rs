@@ -22,13 +22,13 @@
 //!     (`PreviewSessionFailed`) within 30 s.
 //!
 //! The live `webrtcbin` element wiring lives in the `gst`/`webrtc`-gated
-//! submodule ([`WebrtcConsumer`]); everything above is pure and unit-tested with
+//! submodule (`WebrtcConsumer`); everything above is pure and unit-tested with
 //! no GStreamer present.
 //!
 //! Layout:
-//!   * [`ice`] — [`StunConfig`], [`IceCandidate`], and the gated [`WebrtcConsumer`].
-//!   * [`signaling`] — the [`SignalingMachine`] FSM + its typed events/errors.
-//!   * [`session`] — the [`RemoteSessionManager`] cap + ICE-deadline registry.
+//!   * `ice` — [`StunConfig`], [`IceCandidate`], and the gated `WebrtcConsumer`.
+//!   * `signaling` — the [`SignalingMachine`] FSM + its typed events/errors.
+//!   * `session` — the [`RemoteSessionManager`] cap + ICE-deadline registry.
 
 mod ice;
 mod session;

@@ -1,7 +1,7 @@
 //! NDJSON framing for the control socket (ADR-0002 §1).
 //!
 //! Exactly one compact UTF-8 JSON value per `\n`. A per-line cap of
-//! [`MAX_LINE_BYTES`](crate::constants::MAX_LINE_BYTES) (1 MiB) bounds memory: a
+//! [`MAX_LINE_BYTES`] (1 MiB) bounds memory: a
 //! line longer than the cap is a **fatal framing error** that closes the
 //! connection. A within-cap line that is not valid JSON-RPC is **recoverable** —
 //! the server answers with a `-32700` parse error and keeps the connection open
