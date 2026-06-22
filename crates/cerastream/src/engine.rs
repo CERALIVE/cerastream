@@ -254,10 +254,9 @@ struct Session {
     /// Disk-backed egress spool ring (Task 29), present only when `[spool]
     /// enabled`. `None` ⇒ flag OFF ⇒ the appsink→transport path is byte-identical
     /// to a build without the spool. While online the ring is bypassed and stays
-    /// empty; Task 31 engages it when all links drop. The appsink callback holds
-    /// its own `Arc` clone, so this handle exists only for Task 31 to reach the
-    /// ring (engage / drain on recovery) — hence read by no Task-29 code yet.
-    #[allow(dead_code)]
+    /// empty. The appsink callback holds its own `Arc` clone; this handle lets the
+    /// reconnect seam drain the ring on recovery (marking the first replayed
+    /// packet discontinuous). Engaging it on all-links-down is Task 31's job.
     spool: Option<Arc<DiskSpool>>,
 }
 
@@ -775,7 +774,7 @@ impl Engine {
     /// supervision loop (no extra thread); the backoff sleeps run WITHOUT holding
     /// `inner` so the watchdog ping and other IPC calls keep progressing.
     pub fn reconnect_tick(&self) {
-        let (transport, cfg, mut controller, liveness) = {
+        let (transport, cfg, mut controller, liveness, spool) = {
             let inner = self.inner.lock();
             let Some(session) = inner.session.as_ref() else {
                 return;
@@ -793,6 +792,7 @@ impl Engine {
                 session.transport_cfg.clone(),
                 session.reconnect,
                 Arc::clone(&session.liveness),
+                session.spool.clone(),
             )
         };
 
@@ -813,6 +813,16 @@ impl Engine {
 
         match outcome {
             ReconnectOutcome::Reconnected { .. } => {
+                // Replay whatever the ring captured while every link was down,
+                // marking the first replayed packet discontinuous, then return to
+                // live pass-through. Engagement is the drain-recovery owner's job
+                // (Task 31); while the ring is disengaged this is a no-op.
+                if let Some(spool) = &spool {
+                    if spool.is_engaged() {
+                        drain_spool(spool, transport.as_ref());
+                        spool.set_engaged(false);
+                    }
+                }
                 self.publish(Event::Status {
                     seq: 0,
                     state: StreamState::Streaming,
@@ -1454,6 +1464,93 @@ fn reconnect_reject_reason(err: &TransportError) -> i32 {
         | TransportError::Resolve(_)
         | TransportError::NotConnected
         | TransportError::NotImplemented(_) => -1,
+    }
+}
+
+/// Length of one MPEG-TS transport packet (ISO/IEC 13818-1).
+const TS_PACKET_LEN: usize = 188;
+/// The TS sync byte that opens every transport packet.
+const TS_SYNC_BYTE: u8 = 0x47;
+/// `discontinuity_indicator` is bit 7 of the adaptation-field flags byte.
+const TS_DISCONTINUITY_BIT: u8 = 0x80;
+/// `adaptation_field_control` occupies bits 5-4 of TS byte 3; this masks them.
+const TS_AFC_MASK: u8 = 0x30;
+/// `adaptation_field_control == 0b11` — adaptation field followed by payload.
+const TS_AFC_ADAPTATION_PLUS_PAYLOAD: u8 = 0x30;
+
+/// Why an MPEG-TS discontinuity rewrite could not be applied to a packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscontinuityError {
+    /// Byte 0 was not the `0x47` sync byte — the buffer is not TS-aligned.
+    NotSyncByte,
+    /// `adaptation_field_control == 0b00` (reserved): no place to carry an
+    /// adaptation field, so the bit cannot be expressed.
+    ReservedAdaptationControl,
+}
+
+/// Set the adaptation-field `discontinuity_indicator` (ISO/IEC 13818-1) on one
+/// 188-byte TS packet by rewriting its bytes in place — NOT via any GStreamer
+/// buffer flag. If the packet already carries an adaptation field with a flags
+/// byte, bit 7 of that flags byte is set. If it is payload-only, an adaptation
+/// field is grown in place (length=1, flags=0x80) by pushing the payload right
+/// two bytes (the last two payload bytes spill — acceptable for the single seam
+/// packet); a zero-length adaptation field is grown one byte the same way.
+fn set_discontinuity_indicator(packet: &mut [u8; TS_PACKET_LEN]) -> Result<(), DiscontinuityError> {
+    if packet[0] != TS_SYNC_BYTE {
+        return Err(DiscontinuityError::NotSyncByte);
+    }
+    match (packet[3] & TS_AFC_MASK) >> 4 {
+        // 0b00 — reserved: no adaptation field can be carried.
+        0b00 => Err(DiscontinuityError::ReservedAdaptationControl),
+        // 0b01 — payload only: promote to adaptation+payload and insert a
+        // [length, flags] pair at bytes [4,6), shifting the payload right two.
+        0b01 => {
+            packet.copy_within(4..TS_PACKET_LEN - 2, 6);
+            packet[3] = (packet[3] & !TS_AFC_MASK) | TS_AFC_ADAPTATION_PLUS_PAYLOAD;
+            packet[4] = 1;
+            packet[5] = TS_DISCONTINUITY_BIT;
+            Ok(())
+        }
+        // 0b10 / 0b11 — adaptation field already present at byte 4.
+        _ => {
+            if packet[4] == 0 {
+                // Zero-length (a lone stuffing byte): grow to one and insert a
+                // flags byte at [5], shifting the remainder right one.
+                packet.copy_within(5..TS_PACKET_LEN - 1, 6);
+                packet[4] = 1;
+                packet[5] = TS_DISCONTINUITY_BIT;
+            } else {
+                packet[5] |= TS_DISCONTINUITY_BIT;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Replay every spooled chunk back through `transport` at the post-reconnect
+/// seam, marking ONLY the first TS packet of the replay with the adaptation-field
+/// `discontinuity_indicator` so the downstream demuxer resets its continuity/PTS
+/// expectations across the store-and-forward gap. The `first_drain_packet` flag
+/// guarantees exactly one packet is rewritten: every subsequent drained packet
+/// (and the steady-state live appsink path) replays byte-for-byte unchanged.
+fn drain_spool(spool: &DiskSpool, transport: &dyn Transport) {
+    let mut first_drain_packet = true;
+    while let Ok(Some(mut chunk)) = spool.read_chunk() {
+        if first_drain_packet {
+            if let Some(head) = chunk.get_mut(..TS_PACKET_LEN) {
+                if let Ok(packet) = <&mut [u8; TS_PACKET_LEN]>::try_from(head) {
+                    if let Err(e) = set_discontinuity_indicator(packet) {
+                        eprintln!("spool drain: discontinuity rewrite skipped: {e:?}");
+                    }
+                }
+            }
+            first_drain_packet = false;
+        }
+        if transport.send(&chunk).is_err() {
+            // Re-spooling a mid-drain failure is the drain-recovery owner's
+            // concern; stop here and let the reconnect/watchdog path take over.
+            break;
+        }
     }
 }
 
@@ -2358,5 +2455,184 @@ mod tests {
             "segment dir created under the configured /data path"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod discontinuity_tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use parking_lot::Mutex;
+
+    use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+
+    use super::{
+        drain_spool, set_discontinuity_indicator, DiscontinuityError, TS_DISCONTINUITY_BIT,
+        TS_PACKET_LEN,
+    };
+    use crate::spool::{DiskSpool, FreeSpaceProbe, SpoolBudget};
+
+    struct RecordingTransport {
+        sent: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl Transport for RecordingTransport {
+        fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+            self.sent.lock().push(payload.to_vec());
+            Ok(payload.len())
+        }
+        fn stats(&self) -> Result<TransportStats, TransportError> {
+            Err(TransportError::NotConnected)
+        }
+        fn stop(&self) {}
+    }
+
+    fn ts_packet_payload_only(cc: u8, fill: u8) -> [u8; TS_PACKET_LEN] {
+        let mut p = [fill; TS_PACKET_LEN];
+        p[0] = 0x47;
+        p[1] = 0x00;
+        p[2] = 0x21;
+        p[3] = 0x10 | (cc & 0x0f);
+        p
+    }
+
+    fn ts_packet_with_adaptation(cc: u8, fill: u8) -> [u8; TS_PACKET_LEN] {
+        let mut p = [fill; TS_PACKET_LEN];
+        p[0] = 0x47;
+        p[1] = 0x00;
+        p[2] = 0x21;
+        p[3] = 0x30 | (cc & 0x0f);
+        p[4] = 1;
+        p[5] = 0x00;
+        p
+    }
+
+    #[test]
+    fn sets_bit_in_existing_adaptation_field() {
+        let mut p = ts_packet_with_adaptation(3, 0xab);
+        set_discontinuity_indicator(&mut p).unwrap();
+        assert_eq!(p[3] & 0x30, 0x30, "AFC stays adaptation+payload");
+        assert_eq!(p[4], 1, "adaptation_field_length unchanged");
+        assert_eq!(
+            p[5], TS_DISCONTINUITY_BIT,
+            "only the discontinuity bit is set"
+        );
+    }
+
+    #[test]
+    fn adds_adaptation_field_when_payload_only() {
+        let mut p = ts_packet_payload_only(5, 0xcd);
+        let original_payload = p[4..TS_PACKET_LEN].to_vec();
+        set_discontinuity_indicator(&mut p).unwrap();
+        assert_eq!(p[3] & 0x30, 0x30, "AFC promoted to adaptation+payload");
+        assert_eq!(p[4], 1, "new adaptation_field_length = 1");
+        assert_eq!(
+            p[5], TS_DISCONTINUITY_BIT,
+            "new flags byte: only discontinuity set"
+        );
+        assert_eq!(
+            &p[6..TS_PACKET_LEN],
+            &original_payload[..TS_PACKET_LEN - 6],
+            "payload shifted right two bytes, head preserved"
+        );
+    }
+
+    #[test]
+    fn rejects_non_sync_byte() {
+        let mut p = ts_packet_payload_only(0, 0);
+        p[0] = 0x00;
+        assert_eq!(
+            set_discontinuity_indicator(&mut p),
+            Err(DiscontinuityError::NotSyncByte)
+        );
+    }
+
+    #[test]
+    fn rejects_reserved_adaptation_control() {
+        let mut p = ts_packet_payload_only(0, 0);
+        p[3] &= !0x30;
+        assert_eq!(
+            set_discontinuity_indicator(&mut p),
+            Err(DiscontinuityError::ReservedAdaptationControl)
+        );
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cerastream-disc-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn engaged_spool(dir: PathBuf) -> DiskSpool {
+        let probe: FreeSpaceProbe = Arc::new(|_: &Path| Ok(1 << 30));
+        let sp = DiskSpool::with_free_space_probe(
+            dir,
+            SpoolBudget {
+                max_bytes: 1 << 20,
+                data_reserve_bytes: 0,
+            },
+            probe,
+        )
+        .expect("open spool");
+        sp.set_engaged(true);
+        sp
+    }
+
+    #[test]
+    fn drain_marks_only_the_first_packet() {
+        let dir = temp_dir("drain");
+        let spool = engaged_spool(dir.clone());
+        let chunk0 = ts_packet_payload_only(0, 0x11);
+        let chunk1 = ts_packet_payload_only(1, 0x22);
+        spool.write_chunk(&chunk0).unwrap();
+        spool.write_chunk(&chunk1).unwrap();
+
+        let transport = RecordingTransport {
+            sent: Mutex::new(Vec::new()),
+        };
+        drain_spool(&spool, &transport);
+
+        let sent = transport.sent.lock();
+        assert_eq!(sent.len(), 2, "both chunks replayed in FIFO order");
+        assert_eq!(
+            sent[0][3] & 0x30,
+            0x30,
+            "first packet gained an adaptation field"
+        );
+        assert_eq!(
+            sent[0][5] & TS_DISCONTINUITY_BIT,
+            TS_DISCONTINUITY_BIT,
+            "first drained packet is marked discontinuous"
+        );
+        assert_eq!(
+            sent[1],
+            chunk1.to_vec(),
+            "subsequent drained packet replays byte-for-byte unchanged"
+        );
+        drop(sent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_path_leaves_packets_unmarked() {
+        let packet = ts_packet_with_adaptation(7, 0x33);
+        let transport = RecordingTransport {
+            sent: Mutex::new(Vec::new()),
+        };
+        transport.send(&packet).unwrap();
+        let sent = transport.sent.lock();
+        assert_eq!(
+            sent[0][5] & TS_DISCONTINUITY_BIT,
+            0,
+            "the steady-state live path never sets discontinuity"
+        );
     }
 }

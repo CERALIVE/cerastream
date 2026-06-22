@@ -163,10 +163,13 @@ The effective ring budget is `min(max_bytes, free(/data) − data_reserve_bytes)
 While **online** the ring is bypassed and stays empty; when **all links are down**
 (wired by Task 31) encoded MPEG-TS chunks are written to fixed-size segment files
 on the durable `/data` partition instead of being dropped, and drained back to the
-transport in order on recovery. If free `/data` falls below the reserve the ring
-stops accepting writes (drop incoming) but keeps draining, so it provably cannot
-fill the partition (1 GiB + 512 MiB against the 2048 MiB `/data` floor — see
-`image-building-pipeline/docs/partition-contract.md`).
+transport in order on recovery. On that replay (driven from the reconnect seam) the
+first drained MPEG-TS packet has its adaptation-field `discontinuity_indicator` bit
+rewritten in place (Task 30) so the downstream demuxer resets across the store-and-
+forward gap; every later replayed packet and the live path stay byte-identical. If
+free `/data` falls below the reserve the ring stops accepting writes (drop incoming)
+but keeps draining, so it provably cannot fill the partition (1 GiB + 512 MiB against
+the 2048 MiB `/data` floor — see `image-building-pipeline/docs/partition-contract.md`).
 
 ## Golden fixtures
 

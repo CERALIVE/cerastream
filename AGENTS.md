@@ -112,6 +112,7 @@ cargo test   -p cerastream-transport  --features rist          # sender↔receiv
 | Engine seam the IPC server drives | `crates/cerastream-ipc/src/engine.rs` (`EngineControl` trait — the **bin** implements it in `crates/cerastream/src/engine.rs`, Task 29) |
 | Engine assembly (`EngineControl` impl, live program graph, 20 ms bitrate loop, event publishing) | `crates/cerastream/src/engine.rs` |
 | Disk-backed egress spool ring (Task 29; flagged, online pass-through) | `crates/cerastream/src/spool/` (`mod` = `DiskSpool` API + budget/free-space; `ring` = segment-file index); seam in `crates/cerastream/src/engine.rs` (`build_spool`, `attach_appsink`); config `[spool]` in `crates/cerastream-core/src/config/mod.rs` |
+| MPEG-TS discontinuity flag on reconnect replay (Task 30) | `crates/cerastream/src/engine.rs` (`set_discontinuity_indicator`, `drain_spool`); the reconnect seam (`reconnect_tick` → `ReconnectOutcome::Reconnected`) drains the ring, marking only the first replayed TS packet discontinuous |
 | `run --config` lifecycle (control plane + engine + shutdown ordering) + e2e/crash-restart tests | `crates/cerastream/src/run.rs`; `crates/cerastream/tests/{e2e_stream,crash_restart}.rs` |
 | Cross-language IPC conformance fixtures | `crates/cerastream-ipc/tests/conformance.rs` emits → `bindings/typescript/fixtures/ipc/` ← `tests/ipc-conformance.test.ts` parses |
 | v1 IPC message inventory (Zod) | [`docs/adr/schema.md`](docs/adr/schema.md) |
@@ -380,6 +381,14 @@ stays `mpegtsmux → appsink → libsrt FFI` UNCHANGED.
   in-memory index; at budget the oldest segment is evicted (ring overwrite). Each
   record is a `u32`-LE length prefix + chunk, so a drained record replays
   buffer-for-buffer identical to the live appsink output (Task 31 drain).
+- **Discontinuity flag on the replay seam (Task 30)** — `drain_spool` (driven from
+  `reconnect_tick`'s `ReconnectOutcome::Reconnected` arm) replays the ring through
+  the transport and rewrites the MPEG-TS adaptation-field `discontinuity_indicator`
+  (ISO/IEC 13818-1: byte 3 AFC bits, adaptation-field flags bit 7) on EXACTLY the
+  first drained TS packet — by editing the packet bytes, never a GStreamer buffer
+  flag. A payload-only packet grows an adaptation field in place; a `first_drain_packet`
+  flag guarantees every subsequent replayed packet, and the steady-state live path,
+  stays byte-for-byte unchanged. Inert until Task 31 calls `set_engaged(true)`.
 - **Cannot fill `/data`**: 1 GiB ring + 512 MiB reserve against the 2048 MiB
   `/data` floor (`image-building-pipeline/docs/partition-contract.md`).
 - **`libc`** is added to the bin (`statvfs(3)` only, libc-only like `sd-notify`,
