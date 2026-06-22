@@ -17,6 +17,7 @@
 //! state/ordering. Generic profile only (x264enc) — real capture sources plug in
 //! behind the same `SwitchEngine`/`fallbackswitch` seam on hardware.
 
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -65,6 +66,8 @@ use cerastream_transport::{
     make_transport, RelayProtocol as TransportProtocol, Transport, TransportConfig, TransportError,
     PAYLOAD_FULL,
 };
+
+use crate::spool::{DiskSpool, SpoolBudget};
 
 /// Normalized output caps every input leg is reconciled to, so a switch never
 /// renegotiates the encoder (the ≤2-frame switch contract, ARCHITECTURE §4).
@@ -248,6 +251,14 @@ struct Session {
     bus_thread: Option<JoinHandle<()>>,
     session_id: String,
     active: String,
+    /// Disk-backed egress spool ring (Task 29), present only when `[spool]
+    /// enabled`. `None` ⇒ flag OFF ⇒ the appsink→transport path is byte-identical
+    /// to a build without the spool. While online the ring is bypassed and stays
+    /// empty; Task 31 engages it when all links drop. The appsink callback holds
+    /// its own `Arc` clone, so this handle exists only for Task 31 to reach the
+    /// ring (engage / drain on recovery) — hence read by no Task-29 code yet.
+    #[allow(dead_code)]
+    spool: Option<Arc<DiskSpool>>,
 }
 
 impl Session {
@@ -315,6 +326,7 @@ impl Session {
             bus_thread: None,
             session_id: String::new(),
             active: LEG_A.0.to_string(),
+            spool: None,
         }
     }
 }
@@ -526,12 +538,14 @@ impl Engine {
         set_encoder_bitrate(&encoder, enc_spec.bitrate.unit, params.bitrate.max_bitrate);
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
         let reconnect_request = Arc::new(AtomicBool::new(false));
+        let spool = self.build_spool()?;
         attach_appsink(
             &appsink,
             &transport,
             Arc::clone(&liveness),
             Arc::clone(&reconnect_request),
             self.origin,
+            spool.clone(),
         )?;
 
         let audio_switch = build_audio_switch();
@@ -560,6 +574,7 @@ impl Engine {
             bus_thread: None,
             session_id: String::new(),
             active: initial,
+            spool,
         })
     }
 
@@ -589,6 +604,32 @@ impl Engine {
         let transport = make_transport(proto)
             .map_err(|e| EngineError::Internal(format!("{proto} transport unavailable: {e}")))?;
         Ok(Arc::from(transport))
+    }
+
+    /// Build the egress spool ring when `[spool] enabled`; otherwise `None` so the
+    /// live path is byte-identical to a build without the spool (Task 29). Opening
+    /// it creates the segment dir on `/data` and clears any crashed-session
+    /// leftovers — a flag-OFF engine never touches the disk.
+    fn build_spool(&self) -> Result<Option<Arc<DiskSpool>>, EngineError> {
+        let (enabled, max_bytes, data_reserve_bytes, dir) = {
+            let cfg = self.cfg.lock();
+            (
+                cfg.spool.enabled,
+                cfg.spool.max_bytes,
+                cfg.spool.data_reserve_bytes,
+                cfg.spool.dir.clone(),
+            )
+        };
+        if !enabled {
+            return Ok(None);
+        }
+        let budget = SpoolBudget {
+            max_bytes,
+            data_reserve_bytes,
+        };
+        let spool = DiskSpool::open(PathBuf::from(dir), budget)
+            .map_err(|e| EngineError::Internal(format!("spool open: {e}")))?;
+        Ok(Some(Arc::new(spool)))
     }
 
     fn spawn_threads(&self, session: &mut Session, algo: BalancerAlgorithm) {
@@ -1352,6 +1393,7 @@ fn attach_appsink(
     liveness: Arc<FrameLiveness>,
     reconnect_request: Arc<AtomicBool>,
     origin: Instant,
+    spool: Option<Arc<DiskSpool>>,
 ) -> Result<(), EngineError> {
     let appsink = sink
         .clone()
@@ -1367,6 +1409,19 @@ fn attach_appsink(
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                 if let Some(buffer) = sample.buffer() {
                     if let Ok(map) = buffer.map_readable() {
+                        // Spool seam (Task 29): with no spool (flag OFF) or while
+                        // every link is up — the only Task-29 state — this is a
+                        // single relaxed atomic load that falls through to the
+                        // unchanged transport send. Task 31 engages the ring when
+                        // all links drop, diverting the chunk to /data instead of
+                        // dropping it; frames still flow so liveness still ticks.
+                        if let Some(s) = &spool {
+                            if s.is_engaged() {
+                                let _ = s.write_chunk(map.as_slice());
+                                liveness.record(origin.elapsed().as_millis() as u64);
+                                return Ok(gst::FlowSuccess::Ok);
+                            }
+                        }
                         // The socket is blocking-mode (SRTO_SNDSYN default), so
                         // an Err here is a broken connection, not backpressure.
                         // Raise the reconnect trigger (non-blocking) so the
@@ -2263,5 +2318,45 @@ mod tests {
                 "no frame recorded on a failed reconnect"
             );
         }
+    }
+
+    fn spool_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cerastream-engine-spool-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn spool_flag_off_yields_no_spool_so_egress_is_unchanged() {
+        let engine = Engine::new(Config::default());
+        let spool = engine.build_spool().expect("build_spool ok");
+        assert!(
+            spool.is_none(),
+            "default config has spool OFF — the appsink→transport path stays byte-identical"
+        );
+    }
+
+    #[test]
+    fn spool_flag_on_builds_disk_ring_online_and_empty() {
+        let dir = spool_temp_dir("on");
+        let mut cfg = Config::default();
+        cfg.spool.enabled = true;
+        cfg.spool.dir = dir.to_string_lossy().into_owned();
+        let engine = Engine::new(cfg);
+
+        let spool = engine
+            .build_spool()
+            .expect("build_spool ok")
+            .expect("spool present when enabled");
+        assert!(!spool.is_engaged(), "ring starts online (bypassed)");
+        assert!(spool.is_empty(), "ring is empty while online");
+        assert!(
+            dir.is_dir(),
+            "segment dir created under the configured /data path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

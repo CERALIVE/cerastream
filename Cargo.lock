@@ -165,6 +165,7 @@ dependencies = [
  "clap",
  "gstreamer",
  "gstreamer-app",
+ "libc",
  "parking_lot",
  "sd-notify",
  "serde_json",

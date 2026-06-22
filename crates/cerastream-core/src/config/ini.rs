@@ -121,12 +121,32 @@ fn apply(cfg: &mut Config, section: &str, key: &str, value: &str, errs: &mut Val
         ("preview", "tier") => set_tier(&mut cfg.preview.tier, value, errs),
         ("switching", "mode") => set_mode(&mut cfg.switching.mode, value, errs),
 
+        ("spool", "enabled") => set_bool(&mut cfg.spool.enabled, "spool.enabled", value, errs),
+        ("spool", "max_bytes") => set_u64(&mut cfg.spool.max_bytes, "spool.max_bytes", value, errs),
+        ("spool", "data_reserve_bytes") => set_u64(
+            &mut cfg.spool.data_reserve_bytes,
+            "spool.data_reserve_bytes",
+            value,
+            errs,
+        ),
+        ("spool", "dir") => cfg.spool.dir = value.to_string(),
+
         _ => {}
     }
 }
 
 fn set_u32(slot: &mut u32, field: &str, value: &str, errs: &mut ValidationErrors) {
     match value.parse::<u32>() {
+        Ok(v) => *slot = v,
+        Err(_) => errs.push(
+            field,
+            format!("expected a non-negative integer, got '{value}'"),
+        ),
+    }
+}
+
+fn set_u64(slot: &mut u64, field: &str, value: &str, errs: &mut ValidationErrors) {
+    match value.parse::<u64>() {
         Ok(v) => *slot = v,
         Err(_) => errs.push(
             field,

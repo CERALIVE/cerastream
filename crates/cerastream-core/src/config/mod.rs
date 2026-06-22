@@ -33,6 +33,16 @@ const DEF_AIMD_INCR_INT: u32 = 500;
 const DEF_AIMD_DECR_INT: u32 = 200;
 const DEF_IPC_SOCKET_DIR: &str = "/run/cerastream";
 
+// Egress spool-ring defaults (Task 29). The spool is OFF by default: a fresh
+// install ships zero impact on the live path. The 1 GiB ring + 512 MiB reserve
+// pair provably cannot fill the `/data` partition (2048 MiB floor — see
+// image-building-pipeline `docs/partition-contract.md`).
+const DEF_SPOOL_ENABLED: bool = false;
+const DEF_SPOOL_MAX_BYTES: u64 = 1_073_741_824; // 1 GiB
+const DEF_SPOOL_DATA_RESERVE_BYTES: u64 = 536_870_912; // 512 MiB
+/// Default spool root on the durable `/data` partition (survives A/B OTA).
+pub const DEF_SPOOL_DIR: &str = "/data/ceralive/spool";
+
 /// SRT latency floor/ceiling (ms) — ceracoder.conf.example "Range: 100-10000",
 /// matching the IPC `latency_ms` bound in `docs/adr/schema.md`.
 pub const SRT_LATENCY_MIN: u32 = 100;
@@ -210,6 +220,34 @@ pub struct SwitchingConfig {
     pub mode: InputMode,
 }
 
+/// Disk-backed bounded egress spool ring (Task 29). App-side, NOT a GStreamer
+/// buffer element: it sits beside the appsink→transport path and is engaged only
+/// when every egress link is down (Task 31). `enabled = false` bypasses it
+/// completely — the live path is byte-identical to a build without it.
+///
+/// The effective ring budget is `min(max_bytes, free(dir) − data_reserve_bytes)`,
+/// so `data_reserve_bytes` is the hard `/data` floor the ring never crosses: once
+/// free space drops below it the ring stops accepting writes and only drains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpoolConfig {
+    pub enabled: bool,
+    pub max_bytes: u64,
+    pub data_reserve_bytes: u64,
+    pub dir: String,
+}
+
+impl Default for SpoolConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEF_SPOOL_ENABLED,
+            max_bytes: DEF_SPOOL_MAX_BYTES,
+            data_reserve_bytes: DEF_SPOOL_DATA_RESERVE_BYTES,
+            dir: DEF_SPOOL_DIR.to_string(),
+        }
+    }
+}
+
 /// Full engine configuration. Each field is a TOML table; missing tables/keys
 /// resolve to their `Default` (ceracoder missing-key semantics).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -222,6 +260,7 @@ pub struct Config {
     pub ipc: IpcConfig,
     pub preview: PreviewConfig,
     pub switching: SwitchingConfig,
+    pub spool: SpoolConfig,
 }
 
 impl Config {
@@ -374,6 +413,15 @@ impl Config {
 
         if self.ipc.socket_dir.trim().is_empty() {
             errs.push("ipc.socket_dir", "must not be empty");
+        }
+
+        if self.spool.enabled {
+            if self.spool.max_bytes == 0 {
+                errs.push("spool.max_bytes", "must be >= 1 byte when spool is enabled");
+            }
+            if self.spool.dir.trim().is_empty() {
+                errs.push("spool.dir", "must not be empty when spool is enabled");
+            }
         }
     }
 

@@ -111,6 +111,7 @@ cargo test   -p cerastream-transport  --features rist          # sender↔receiv
 | Control-IPC server (JSON-RPC/UDS, dispatch, event fan-out) | `crates/cerastream-ipc/src/` (`server` → `dispatch` → `EngineControl`; `bus` fans out events) |
 | Engine seam the IPC server drives | `crates/cerastream-ipc/src/engine.rs` (`EngineControl` trait — the **bin** implements it in `crates/cerastream/src/engine.rs`, Task 29) |
 | Engine assembly (`EngineControl` impl, live program graph, 20 ms bitrate loop, event publishing) | `crates/cerastream/src/engine.rs` |
+| Disk-backed egress spool ring (Task 29; flagged, online pass-through) | `crates/cerastream/src/spool/` (`mod` = `DiskSpool` API + budget/free-space; `ring` = segment-file index); seam in `crates/cerastream/src/engine.rs` (`build_spool`, `attach_appsink`); config `[spool]` in `crates/cerastream-core/src/config/mod.rs` |
 | `run --config` lifecycle (control plane + engine + shutdown ordering) + e2e/crash-restart tests | `crates/cerastream/src/run.rs`; `crates/cerastream/tests/{e2e_stream,crash_restart}.rs` |
 | Cross-language IPC conformance fixtures | `crates/cerastream-ipc/tests/conformance.rs` emits → `bindings/typescript/fixtures/ipc/` ← `tests/ipc-conformance.test.ts` parses |
 | v1 IPC message inventory (Zod) | [`docs/adr/schema.md`](docs/adr/schema.md) |
@@ -349,6 +350,44 @@ applied at all three encoder write sites:
 
 No config validation change: sub-100 kbps values are not rejected at parse time. The
 floor is a runtime clamp only.
+
+## EGRESS SPOOL RING (Task 29) [PARTIAL]
+
+A disk-backed bounded **spool ring** at egress, default **OFF**. It is an
+**app-side** ring (`crates/cerastream/src/spool/`), **not** a GStreamer buffer
+element — it sits BESIDE the `appsink → transport` path, never inside the
+pipeline, so it can never block upstream capture/encode. The egress topology
+stays `mpegtsmux → appsink → libsrt FFI` UNCHANGED.
+
+- **Flag + keys** (`[spool]` in `crates/cerastream-core/src/config/mod.rs`):
+  `enabled` (default `false`), `max_bytes` (default `1073741824` = 1 GiB),
+  `data_reserve_bytes` (default `536870912` = 512 MiB), `dir` (default
+  `/data/ceralive/spool`). Legacy-INI migration parity in `config/ini.rs`.
+- **Effective budget** = `min(max_bytes, free(dir) − data_reserve_bytes)`, read
+  live via a `statvfs` free-space probe (injectable for tests). `0` ⇒ the
+  reserve is breached (low-space).
+- **Seam** (`crates/cerastream/src/engine.rs`): `build_spool()` returns
+  `Some(DiskSpool)` only when `enabled`; otherwise `None`, so the `attach_appsink`
+  callback is byte-identical to a build without the spool. The callback consults
+  `DiskSpool::is_engaged()` (one relaxed atomic load); while online (the only
+  Task-29 state) it falls straight through to `transport.send()`.
+- **Engaged ONLY when all links down** — `set_engaged(true)` is wired by **Task
+  31**; Task 29 ships the seam inert. When ONLINE the ring is bypassed and stays
+  empty (≈0 spooled bytes).
+- **LOW-SPACE** (`free(dir) < data_reserve_bytes` ⇒ budget `0`): `write_chunk`
+  returns `DroppedLowSpace` (drop incoming); `read_chunk` still drains.
+- **Bounded ring**: fixed-size segment files (`SEGMENT_BYTES` = 4 MiB) with an
+  in-memory index; at budget the oldest segment is evicted (ring overwrite). Each
+  record is a `u32`-LE length prefix + chunk, so a drained record replays
+  buffer-for-buffer identical to the live appsink output (Task 31 drain).
+- **Cannot fill `/data`**: 1 GiB ring + 512 MiB reserve against the 2048 MiB
+  `/data` floor (`image-building-pipeline/docs/partition-contract.md`).
+- **`libc`** is added to the bin (`statvfs(3)` only, libc-only like `sd-notify`,
+  so it still cross-compiles to the aarch64 image).
+
+Anti-patterns: don't put the spool in the GStreamer graph (it must never block
+upstream); don't spool to `/tmp` or memory (segments live on `/data`); don't let
+the flag-OFF/online path touch the disk.
 
 ## DOCS DISCIPLINE (Rule A)
 

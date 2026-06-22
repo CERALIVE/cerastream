@@ -141,6 +141,33 @@ delivery tiers (ADR-0002 §5):
   STUN; **TURN is out of v1**). See
   [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md).
 
+## Egress spool ring (Task 29)
+
+A disk-backed bounded **spool ring** sits beside the `appsink → transport` path
+(`crates/cerastream/src/spool/`). It is **app-side** — plain file I/O, **not** a
+GStreamer buffer element — so it can never block upstream capture/encode, and the
+egress topology stays `mpegtsmux → appsink → libsrt FFI` unchanged. It is **off by
+default**; with the flag off the live path is byte-identical to a build without it.
+
+Configure it under `[spool]` (defaults shown):
+
+```toml
+[spool]
+enabled = false              # OFF by default — zero impact on the live path
+max_bytes = 1073741824       # 1 GiB ring budget
+data_reserve_bytes = 536870912  # 512 MiB /data floor the ring never crosses
+dir = "/data/ceralive/spool"
+```
+
+The effective ring budget is `min(max_bytes, free(/data) − data_reserve_bytes)`.
+While **online** the ring is bypassed and stays empty; when **all links are down**
+(wired by Task 31) encoded MPEG-TS chunks are written to fixed-size segment files
+on the durable `/data` partition instead of being dropped, and drained back to the
+transport in order on recovery. If free `/data` falls below the reserve the ring
+stops accepting writes (drop incoming) but keeps draining, so it provably cannot
+fill the partition (1 GiB + 512 MiB against the 2048 MiB `/data` floor — see
+`image-building-pipeline/docs/partition-contract.md`).
+
 ## Golden fixtures
 
 `tests/fixtures/pipelines/` holds 126 **read-only** GStreamer pipeline files copied
