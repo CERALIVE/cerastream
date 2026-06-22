@@ -31,3 +31,9 @@ max_remote_sessions = 2
 
 [switching]
 mode = "manual"
+
+[spool]
+enabled = false
+max_bytes = 1073741824
+data_reserve_bytes = 536870912
+dir = "/data/ceralive/spool"

@@ -332,6 +332,51 @@ pub fn ffprobe_clean(path: &Path) -> (bool, String) {
     (clean, summary)
 }
 
+/// A tolerant decode check for a reassembled store-and-forward stream: returns
+/// `(decodes, summary)`. Unlike [`ffprobe_clean`] this does NOT require empty
+/// stderr — a stream stitched across an outage carries a (properly marked)
+/// discontinuity at the seam, and ffprobe may note the continuity/PTS jump at
+/// `error` level without the stream being undecodable. `decodes` therefore
+/// requires a zero exit, a video stream, and the absence of any *fatal* marker
+/// (corruption / invalid data / "no frame"), while continuity-counter notices are
+/// tolerated. Used as the secondary check; the discontinuity proof is byte-level.
+pub fn ffprobe_decodes(path: &Path) -> (bool, String) {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(path)
+        .output();
+    let Ok(out) = out else {
+        return (false, "ffprobe not runnable".to_string());
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let has_video = stdout.contains("codec_type=video");
+    let lower = stderr.to_lowercase();
+    const FATAL: [&str; 4] = [
+        "invalid data",
+        "could not find codec",
+        "corrupt",
+        "no frame",
+    ];
+    let fatal = FATAL.iter().find(|m| lower.contains(**m));
+    let decodes = out.status.success() && has_video && fatal.is_none();
+    let summary = format!(
+        "exit={:?} has_video={} fatal={:?}\n{}",
+        out.status.code(),
+        has_video,
+        fatal,
+        stdout.trim()
+    );
+    (decodes, summary)
+}
+
 pub fn file_len(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }

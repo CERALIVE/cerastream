@@ -51,6 +51,11 @@ serde_json = { workspace = true }
 # `!Send` guard rejected for free is then held by `clippy::await_holding_lock`
 # under `-D warnings`.
 parking_lot = { version = "0.12", features = ["send_guard"] }
+# statvfs(3) for the egress spool's free-space gate (Task 29): the disk-backed
+# ring reads bytes-available on the /data partition to compute its effective
+# budget. libc only — no heavier filesystem crate — matching the sd-notify
+# libc-only discipline so it still cross-compiles to the aarch64 device image.
+libc = "0.2"
 
 [dev-dependencies]
 # E2E lifecycle test drives the real binary over control.sock with a small blocking

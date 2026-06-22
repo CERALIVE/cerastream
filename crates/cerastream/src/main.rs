@@ -13,6 +13,7 @@
 mod engine;
 mod notify;
 mod run;
+mod spool;
 mod supervise;
 mod watchdog;
 

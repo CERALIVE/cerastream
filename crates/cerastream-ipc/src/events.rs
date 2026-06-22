@@ -25,13 +25,27 @@ pub enum DeviceChange {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Event {
-    /// Stream state change + heartbeat.
+    /// Stream state change + heartbeat. The four trailing fields are additive
+    /// (Task 32 egress-spool telemetry): absent on a plain heartbeat, present
+    /// only on a spool engage/drain transition or disk-usage warning.
     Status {
         seq: u64,
         state: StreamState,
         streaming: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_input: Option<String>,
+        /// `true` while buffering to `/data` (all links down); `false` on drain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        buffering: Option<bool>,
+        /// Bytes currently held in the spool ring.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spooled_bytes: Option<u64>,
+        /// Remaining spool headroom on `/data` (effective budget − spooled).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_headroom_bytes: Option<u64>,
+        /// `true` when spool usage crossed the disk-usage warning threshold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk_warning: Option<bool>,
     },
     /// Active input changed (manual or failover). `media_class` is additive
     /// (absent on legacy video-only emitters); a `switch-audio` switch sets it to
@@ -82,6 +96,44 @@ pub enum Event {
 }
 
 impl Event {
+    /// A plain `Status` heartbeat: no egress-spool telemetry. `seq` is filled by
+    /// the bus at publish time.
+    #[must_use]
+    pub fn status(state: StreamState, streaming: bool, active_input: Option<String>) -> Self {
+        Self::Status {
+            seq: 0,
+            state,
+            streaming,
+            active_input,
+            buffering: None,
+            spooled_bytes: None,
+            data_headroom_bytes: None,
+            disk_warning: None,
+        }
+    }
+
+    /// A `Status` carrying egress-spool buffering telemetry (Task 32): the
+    /// engage/drain transition plus the disk-usage warning. `seq` is filled by
+    /// the bus at publish time.
+    #[must_use]
+    pub fn buffering_status(
+        buffering: bool,
+        spooled_bytes: u64,
+        data_headroom_bytes: u64,
+        disk_warning: bool,
+    ) -> Self {
+        Self::Status {
+            seq: 0,
+            state: StreamState::Streaming,
+            streaming: true,
+            active_input: None,
+            buffering: Some(buffering),
+            spooled_bytes: Some(spooled_bytes),
+            data_headroom_bytes: Some(data_headroom_bytes),
+            disk_warning: Some(disk_warning),
+        }
+    }
+
     /// The topic this event belongs to (its `type` discriminant), used for
     /// per-topic `seq` assignment and subscription filtering.
     #[must_use]
@@ -160,18 +212,63 @@ mod tests {
 
     #[test]
     fn status_event_serializes_with_type_tag() {
-        let ev = Event::Status {
-            seq: 1,
-            state: StreamState::Streaming,
-            streaming: true,
-            active_input: Some("video0".into()),
-        };
+        let mut ev = Event::status(StreamState::Streaming, true, Some("video0".into()));
+        ev.set_seq(1);
         let v = serde_json::to_value(&ev).unwrap();
         assert_eq!(v["type"], "status");
         assert_eq!(v["seq"], 1);
         assert_eq!(v["state"], "streaming");
         assert_eq!(v["streaming"], true);
         assert_eq!(v["active_input"], "video0");
+        // A plain heartbeat carries none of the additive buffering keys.
+        assert!(v.get("buffering").is_none());
+        assert!(v.get("spooled_bytes").is_none());
+        assert!(v.get("data_headroom_bytes").is_none());
+        assert!(v.get("disk_warning").is_none());
+    }
+
+    #[test]
+    fn buffering_status_carries_spool_telemetry() {
+        let mut ev = Event::buffering_status(true, 4096, 1_073_741_824, false);
+        ev.set_seq(11);
+        assert_eq!(ev.topic(), EventTopic::Status);
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["type"], "status");
+        assert_eq!(v["state"], "streaming");
+        assert_eq!(v["streaming"], true);
+        assert_eq!(v["buffering"], true);
+        assert_eq!(v["spooled_bytes"], 4096);
+        assert_eq!(v["data_headroom_bytes"], 1_073_741_824_u64);
+        assert_eq!(v["disk_warning"], false);
+    }
+
+    #[test]
+    fn status_buffering_fields_are_additive_and_back_compat() {
+        // A legacy status without the buffering keys decodes with them all None.
+        let legacy = json!({
+            "type": "status", "seq": 1, "state": "streaming", "streaming": true
+        });
+        let decoded: Event = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(
+            decoded,
+            Event::Status {
+                buffering: None,
+                spooled_bytes: None,
+                data_headroom_bytes: None,
+                disk_warning: None,
+                ..
+            }
+        ));
+        // None must not serialize, so legacy heartbeat bytes are preserved.
+        let reencoded = serde_json::to_value(&decoded).unwrap();
+        assert!(reencoded.get("buffering").is_none());
+        assert!(reencoded.get("spooled_bytes").is_none());
+
+        // A buffering status round-trips its telemetry intact.
+        let buffering = Event::buffering_status(true, 8192, 512, true);
+        let wire = serde_json::to_string(&buffering).unwrap();
+        let back: Event = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back, buffering);
     }
 
     #[test]
@@ -204,12 +301,9 @@ mod tests {
 
     #[test]
     fn full_envelope_round_trips() {
-        let env = EventEnvelope::new(Event::Status {
-            seq: 9,
-            state: StreamState::Idle,
-            streaming: false,
-            active_input: None,
-        });
+        let mut status = Event::status(StreamState::Idle, false, None);
+        status.set_seq(9);
+        let env = EventEnvelope::new(status);
         let v = serde_json::to_value(&env).unwrap();
         assert_eq!(v["jsonrpc"], "2.0");
         assert_eq!(v["method"], "event");

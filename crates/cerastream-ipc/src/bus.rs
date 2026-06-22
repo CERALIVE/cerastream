@@ -101,16 +101,12 @@ mod tests {
     use crate::messages::StreamState;
 
     fn status(streaming: bool) -> Event {
-        Event::Status {
-            seq: 0,
-            state: if streaming {
-                StreamState::Streaming
-            } else {
-                StreamState::Idle
-            },
-            streaming,
-            active_input: None,
-        }
+        let state = if streaming {
+            StreamState::Streaming
+        } else {
+            StreamState::Idle
+        };
+        Event::status(state, streaming, None)
     }
 
     #[tokio::test]

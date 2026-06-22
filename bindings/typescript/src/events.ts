@@ -16,13 +16,22 @@ import {
 
 const seq = z.number().int().nonnegative();
 
-/** `status` event — stream state change + heartbeat. */
+/**
+ * `status` event — stream state change + heartbeat. The four `buffering*` /
+ * `spooled_bytes` / `data_headroom_bytes` / `disk_warning` fields are additive
+ * (Task 32 egress-spool telemetry): absent on a plain heartbeat, present only on
+ * a spool engage/drain transition or disk-usage warning.
+ */
 export const statusEventSchema = z.object({
 	type: z.literal("status"),
 	seq,
 	state: streamStateSchema,
 	streaming: z.boolean(),
 	active_input: z.string().optional(),
+	buffering: z.boolean().optional(),
+	spooled_bytes: z.number().int().nonnegative().optional(),
+	data_headroom_bytes: z.number().int().nonnegative().optional(),
+	disk_warning: z.boolean().optional(),
 });
 /** Payload of a {@link statusEventSchema} event. */
 export type StatusEvent = z.infer<typeof statusEventSchema>;

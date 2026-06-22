@@ -365,6 +365,10 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             state: StreamState::Streaming,
             streaming: true,
             active_input: Some("video0".into()),
+            buffering: None,
+            spooled_bytes: None,
+            data_headroom_bytes: None,
+            disk_warning: None,
         }),
     );
     e.event(
