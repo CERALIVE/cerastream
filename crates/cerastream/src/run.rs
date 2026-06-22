@@ -139,6 +139,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         engine.sweep_preview_timeouts();
         engine.reconnect_tick();
         engine.drain_tick();
+        engine.buffering_tick();
         thread::sleep(Duration::from_millis(loop_tick));
     }
 

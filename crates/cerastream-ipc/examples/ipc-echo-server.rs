@@ -166,16 +166,12 @@ async fn main() -> std::io::Result<()> {
         loop {
             ticker.tick().await;
             let streaming = engine.streaming.load(Ordering::SeqCst);
-            bus.publish(Event::Status {
-                seq: 0,
-                state: if streaming {
-                    StreamState::Streaming
-                } else {
-                    StreamState::Idle
-                },
-                streaming,
-                active_input: Some("video0".into()),
-            });
+            let state = if streaming {
+                StreamState::Streaming
+            } else {
+                StreamState::Idle
+            };
+            bus.publish(Event::status(state, streaming, Some("video0".into())));
         }
     });
 

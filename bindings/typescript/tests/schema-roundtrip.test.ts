@@ -192,6 +192,16 @@ describe("event payload round-trip", () => {
 			streaming: true,
 			active_input: "video0",
 		});
+		roundTrip("event.status(buffering)", eventParamsSchema, {
+			type: "status",
+			seq: 10,
+			state: "streaming",
+			streaming: true,
+			buffering: true,
+			spooled_bytes: 4096,
+			data_headroom_bytes: 1_073_741_824,
+			disk_warning: false,
+		});
 		roundTrip("event.switch", eventParamsSchema, {
 			type: "switch",
 			seq: 2,

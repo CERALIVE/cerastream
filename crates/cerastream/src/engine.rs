@@ -361,6 +361,16 @@ struct Inner {
     counter: u64,
 }
 
+/// Last-published egress-spool telemetry, so [`Engine::buffering_tick`] only emits
+/// a `Status` on a state edge (engage/drain or a newly-crossed disk-usage warning)
+/// or on the rate-limited heartbeat — never on every run-loop iteration.
+#[derive(Default)]
+struct BufferingState {
+    engaged: bool,
+    warning: bool,
+    last_publish_ms: u64,
+}
+
 /// The engine: holds the loaded config, the (at most one) live session, the event
 /// bus, and a monotonic origin clock the watchdog gate reads.
 pub struct Engine {
@@ -378,6 +388,9 @@ pub struct Engine {
     /// (`cerastream-core::sources`) feeds it; the engine only reads — it never
     /// probes hardware, and reports an empty list until a monitor commits.
     device_registry: Mutex<DeviceRegistry>,
+    /// Last-published egress-spool telemetry for the rate-limited buffering
+    /// `Status` stream (Task 32), owned by [`Engine::buffering_tick`].
+    buffering: Mutex<BufferingState>,
     /// Serializes `start`/`stop`/`shutdown`, each held across its ENTIRE body, so
     /// a teardown can never interleave with an in-flight build (the C2 race) and
     /// the offloaded blocking sections of one lifecycle call cannot overlap the
@@ -419,6 +432,7 @@ impl Engine {
             remote_preview: Mutex::new(RemoteSessionManager::with_capacity(max_remote)),
             stun,
             device_registry: Mutex::new(DeviceRegistry::new(Arc::new(NullSink))),
+            buffering: Mutex::new(BufferingState::default()),
             lifecycle: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_session_factory: Mutex::new(None),
@@ -837,12 +851,7 @@ impl Engine {
 
         match outcome {
             ReconnectOutcome::Reconnected { .. } => {
-                self.publish(Event::Status {
-                    seq: 0,
-                    state: StreamState::Streaming,
-                    streaming: true,
-                    active_input: None,
-                });
+                self.publish(Event::status(StreamState::Streaming, true, None));
             }
             ReconnectOutcome::Exhausted { .. } | ReconnectOutcome::Permanent { .. } => {
                 self.publish(Event::Error {
@@ -928,14 +937,72 @@ impl Engine {
         }
 
         if matches!(result, DrainBatch::Done | DrainBatch::ReadFailed) {
-            self.publish(Event::Status {
-                seq: 0,
-                state: StreamState::Streaming,
-                streaming: true,
-                active_input: None,
-            });
+            self.publish(Event::status(StreamState::Streaming, true, None));
         }
     }
+
+    /// Publish rate-limited egress-spool buffering telemetry (Task 32). Driven
+    /// each supervision-loop iteration; emits a `Status` only on a state edge —
+    /// the ring engaging (buffering starts) or draining (recovered), or a newly
+    /// crossed disk-usage warning — or on the 1 s heartbeat while buffering, so
+    /// the bus is never spammed (the SRT-stats cadence). A no-op with no session
+    /// or no spool configured. Reads the ring snapshot WITHOUT holding `inner`
+    /// across the spool locks, mirroring `drain_tick`.
+    pub fn buffering_tick(&self) {
+        let spool = {
+            let inner = self.inner.lock();
+            inner.session.as_ref().and_then(|s| s.spool.clone())
+        };
+        let Some(spool) = spool else {
+            let mut st = self.buffering.lock();
+            st.engaged = false;
+            st.warning = false;
+            return;
+        };
+
+        let engaged = spool.is_engaged();
+        let spooled = spool.spooled_bytes();
+        let budget = spool.effective_budget();
+        let headroom = budget.saturating_sub(spooled);
+        let warning = spool_disk_warning(spooled, budget);
+        let now = self.now_ms();
+
+        let publish = {
+            let mut st = self.buffering.lock();
+            let engage_edge = engaged && !st.engaged;
+            let disengage_edge = !engaged && st.engaged;
+            let warning_edge = engaged && warning && !st.warning;
+            let heartbeat =
+                engaged && now.saturating_sub(st.last_publish_ms) >= BUFFERING_HEARTBEAT_MS;
+            let should = engage_edge || disengage_edge || warning_edge || heartbeat;
+            if should {
+                st.engaged = engaged;
+                st.warning = engaged && warning;
+                st.last_publish_ms = now;
+            }
+            should
+        };
+
+        if publish {
+            self.publish(Event::buffering_status(engaged, spooled, headroom, warning));
+        }
+    }
+}
+
+/// Heartbeat cadence for the buffering `Status` stream while the ring is engaged
+/// — the 1 s SRT-stats cadence, so a long outage refreshes spooled/headroom
+/// without spamming the bus.
+const BUFFERING_HEARTBEAT_MS: u64 = 1000;
+
+/// Spool usage (as a percent of the effective budget) at which the disk-usage
+/// warning is raised.
+const SPOOL_WARN_PERCENT: u64 = 80;
+
+/// Whether spooled bytes have crossed the disk-usage warning threshold
+/// ([`SPOOL_WARN_PERCENT`] of the effective budget). Always false at a 0 budget
+/// (low-space: the ring is not accepting writes anyway).
+fn spool_disk_warning(spooled: u64, budget: u64) -> bool {
+    budget > 0 && spooled.saturating_mul(100) >= budget.saturating_mul(SPOOL_WARN_PERCENT)
 }
 
 impl Session {
@@ -963,22 +1030,12 @@ impl EngineControl for Engine {
             }
             inner.state = StreamState::Starting;
         }
-        self.publish(Event::Status {
-            seq: 0,
-            state: StreamState::Starting,
-            streaming: false,
-            active_input: None,
-        });
+        self.publish(Event::status(StreamState::Starting, false, None));
 
         let algo = params.bitrate.balancer;
         let fail_idle = |engine: &Self, err: EngineError| {
             engine.inner.lock().state = StreamState::Idle;
-            engine.publish(Event::Status {
-                seq: 0,
-                state: StreamState::Idle,
-                streaming: false,
-                active_input: None,
-            });
+            engine.publish(Event::status(StreamState::Idle, false, None));
             err
         };
         let mut session = match self.make_session(&params) {
@@ -1057,12 +1114,7 @@ impl EngineControl for Engine {
             inner.state = StreamState::Streaming;
         }
 
-        self.publish(Event::Status {
-            seq: 0,
-            state: StreamState::Streaming,
-            streaming: true,
-            active_input: Some(active),
-        });
+        self.publish(Event::status(StreamState::Streaming, true, Some(active)));
 
         Ok(StartResult {
             session_id,
@@ -1086,12 +1138,7 @@ impl EngineControl for Engine {
             true
         };
         if was_streaming {
-            self.publish(Event::Status {
-                seq: 0,
-                state: StreamState::Stopping,
-                streaming: false,
-                active_input: None,
-            });
+            self.publish(Event::status(StreamState::Stopping, false, None));
         }
         // Take the session OUT from under the lock before tearing it down:
         // teardown blocks on thread joins and a GStreamer NULL transition
@@ -1109,12 +1156,7 @@ impl EngineControl for Engine {
             let mut inner = self.inner.lock();
             inner.state = StreamState::Idle;
         }
-        self.publish(Event::Status {
-            seq: 0,
-            state: StreamState::Idle,
-            streaming: false,
-            active_input: None,
-        });
+        self.publish(Event::status(StreamState::Idle, false, None));
         Ok(StopResult {
             state: StreamState::Idle,
         })
@@ -1827,12 +1869,7 @@ fn bus_loop(gst_bus: gst::Bus, bus: Option<EventBus>, stop: Arc<AtomicBool>) {
             gst::MessageView::Eos(_) => {
                 eprintln!("pipeline EOS: active source ended");
                 if let Some(bus) = &bus {
-                    bus.publish(Event::Status {
-                        seq: 0,
-                        state: StreamState::Idle,
-                        streaming: false,
-                        active_input: None,
-                    });
+                    bus.publish(Event::status(StreamState::Idle, false, None));
                 }
             }
             _ => {}
@@ -3214,6 +3251,84 @@ mod spool_coordination_tests {
             sent[9], chunks[9],
             "later replayed packets are byte-identical"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Task 32: buffering_tick emits a buffering Status when the ring engages
+    // (buffering starts) and a recovery Status when it drains, and rate-limits a
+    // steady-state tick (no edge → no event).
+    #[tokio::test]
+    async fn buffering_tick_publishes_engage_then_recovery_status() {
+        use cerastream_ipc::events::Event;
+        use cerastream_ipc::EventBus;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP buffering_tick_publishes_engage_then_recovery_status: gst init failed");
+            return;
+        }
+        let dir = temp_dir("buffering-tick");
+        let spool = Arc::new(open_spool(dir.clone(), 1 << 20, 0, 1 << 30));
+        spool.set_engaged(true);
+        spool.write_chunk(&ts_chunk(0)).expect("buffer one chunk");
+
+        let transport: Arc<dyn Transport> = Arc::new(LinkTransport::new(true));
+        let engine = Engine::new(Config::default());
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        engine.set_bus(bus);
+
+        let mut session = Session::fake(transport);
+        session.spool = Some(Arc::clone(&spool));
+        {
+            let mut inner = engine.inner.lock();
+            inner.session = Some(session);
+            inner.state = StreamState::Streaming;
+        }
+
+        // Buffering starts: the engaged ring yields buffering=true + spooled bytes.
+        engine.buffering_tick();
+        let env = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("a buffering status within 2s")
+            .expect("event channel open");
+        match &env.params {
+            Event::Status {
+                buffering,
+                spooled_bytes,
+                streaming,
+                ..
+            } => {
+                assert_eq!(*buffering, Some(true), "engage edge → buffering=true");
+                assert!(
+                    spooled_bytes.unwrap() > 0,
+                    "engage status carries spooled bytes"
+                );
+                assert!(*streaming);
+            }
+            other => panic!("expected a buffering Status, got {other:?}"),
+        }
+
+        // Steady state (still engaged, no new edge) is rate-limited: no event.
+        engine.buffering_tick();
+        assert!(
+            rx.try_recv().is_err(),
+            "steady buffering must not spam the bus"
+        );
+
+        // Recovery: the ring drains and disengages → buffering=false.
+        while spool.read_chunk().expect("drain ring").is_some() {}
+        spool.set_engaged(false);
+        engine.buffering_tick();
+        let env = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("a recovery status within 2s")
+            .expect("event channel open");
+        match &env.params {
+            Event::Status { buffering, .. } => {
+                assert_eq!(*buffering, Some(false), "disengage edge → buffering=false");
+            }
+            other => panic!("expected a recovery Status, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

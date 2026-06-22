@@ -377,7 +377,7 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 
 | `type` | Trigger | Key fields |
 |--------|---------|-----------|
-| `status` | stream state change + heartbeat | `state`, `streaming`, `active_input` |
+| `status` | stream state change + heartbeat; egress-spool buffering transition / disk-usage warning | `state`, `streaming`, `active_input?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?` |
 | `switch` | active input changed (manual or failover) | `active_input`, `mode`, `reason`, `media_class?` |
 | `device` | `GstDeviceMonitor` hotplug | `change: "added"\|"removed"`, `device` |
 | `bitrate` | adaptive controller adjusted encode bitrate | `current_bitrate`, `max_bitrate` |

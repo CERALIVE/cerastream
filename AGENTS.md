@@ -114,6 +114,7 @@ cargo test   -p cerastream-transport  --features rist          # sender↔receiv
 | Disk-backed egress spool ring (Task 29; flagged, online pass-through) | `crates/cerastream/src/spool/` (`mod` = `DiskSpool` API + budget/free-space; `ring` = segment-file index); seam in `crates/cerastream/src/engine.rs` (`build_spool`, `attach_appsink`); config `[spool]` in `crates/cerastream-core/src/config/mod.rs` |
 | All-links-down spool engage + drain coordination (Task 31) | `crates/cerastream/src/engine.rs`: `egress_chunk` (engage on send failure, divert chunk, keep pipeline alive), `reconnect_tick` (opens the drain session on `Reconnected`), `drain_tick` (bounded FIFO replay + atomic disengage), `Session.{draining,drain_first_packet}`; `crates/cerastream/src/spool/mod.rs`: `try_spool` (engaged-aware write under the ring lock), `drain_next`/`DrainStep` (atomic disengage-on-empty); driven each loop iteration by `crates/cerastream/src/run.rs` |
 | MPEG-TS discontinuity flag on reconnect replay (Task 30) | `crates/cerastream/src/engine.rs` (`set_discontinuity_indicator`, `mark_chunk_discontinuous`); `drain_tick` marks only the first replayed TS packet of a drain session discontinuous |
+| Buffering `Status` event + disk-usage telemetry (Task 32) | `crates/cerastream/src/engine.rs` (`buffering_tick`, `spool_disk_warning`, `BufferingState`); additive `Status` fields (`buffering`/`spooled_bytes`/`data_headroom_bytes`/`disk_warning`) + `Event::status`/`Event::buffering_status` in `crates/cerastream-ipc/src/events.rs`; driven each loop iteration by `crates/cerastream/src/run.rs`; Zod mirror in `bindings/typescript/src/events.ts` |
 | `run --config` lifecycle (control plane + engine + shutdown ordering) + e2e/crash-restart tests | `crates/cerastream/src/run.rs`; `crates/cerastream/tests/{e2e_stream,crash_restart}.rs` |
 | Cross-language IPC conformance fixtures | `crates/cerastream-ipc/tests/conformance.rs` emits → `bindings/typescript/fixtures/ipc/` ← `tests/ipc-conformance.test.ts` parses |
 | v1 IPC message inventory (Zod) | [`docs/adr/schema.md`](docs/adr/schema.md) |
@@ -353,7 +354,7 @@ applied at all three encoder write sites:
 No config validation change: sub-100 kbps values are not rejected at parse time. The
 floor is a runtime clamp only.
 
-## EGRESS SPOOL RING (Tasks 29–31) [PARTIAL]
+## EGRESS SPOOL RING (Tasks 29–32) [PARTIAL]
 
 A disk-backed bounded **spool ring** at egress, default **OFF**. It is an
 **app-side** ring (`crates/cerastream/src/spool/`), **not** a GStreamer buffer
@@ -361,7 +362,8 @@ element — it sits BESIDE the `appsink → transport` path, never inside the
 pipeline, so it can never block upstream capture/encode. The egress topology
 stays `mpegtsmux → appsink → libsrt FFI` UNCHANGED. Task 29 shipped the seam,
 Task 30 the discontinuity rewrite, **Task 31 the all-links-down engage + drain
-coordination** (below).
+coordination**, **Task 32 the buffering `Status` event + disk-usage telemetry**
+(below).
 
 - **Flag + keys** (`[spool]` in `crates/cerastream-core/src/config/mod.rs`):
   `enabled` (default `false`), `max_bytes` (default `1073741824` = 1 GiB =
@@ -400,6 +402,18 @@ coordination** (below).
   every spooled chunk, so `watchdog_healthy()` reads "alive, just buffering" and
   the ping keeps flowing; only a true frame stall (no egress at all) lets liveness
   lapse and withholds the ping (the systemd-watchdog liveness contract is intact).
+- **Buffering `Status` event + disk-usage telemetry (Task 32)** — `buffering_tick`
+  (driven each run-loop iteration alongside `drain_tick`) publishes a `Status`
+  event over the IPC event bus on a spool state edge: engage (buffering starts) →
+  `buffering: true` with `spooled_bytes` + `data_headroom_bytes`; drain/recover →
+  `buffering: false`; plus a `disk_warning` flag once spool usage crosses
+  `SPOOL_WARN_PERCENT` (80%) of the effective budget. It is **rate-limited** — only
+  edges and a 1 s heartbeat while buffering reach the bus (the SRT-stats cadence),
+  never every iteration (`BufferingState` holds the last-published snapshot). The
+  IPC contract is **additive**: the four fields are new optional members of the
+  existing `Status` event (`Event::status`/`Event::buffering_status` in
+  `cerastream-ipc`, mirrored in the `statusEventSchema` Zod), so existing
+  `@ceralive/cerastream` consumers are unaffected.
 - **LOW-SPACE** (`free(dir) < data_reserve_bytes` ⇒ budget `0`): `try_spool`
   returns `DroppedLowSpace` (drop incoming, producer never blocks); the ring keeps
   draining.
