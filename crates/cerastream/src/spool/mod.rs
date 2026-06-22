@@ -51,6 +51,18 @@ pub enum WriteOutcome {
     DroppedTooLarge,
 }
 
+/// One step of a bounded drain pass ([`DiskSpool::drain_next`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrainStep {
+    /// The next spooled chunk to replay through the transport (FIFO order).
+    Chunk(Vec<u8>),
+    /// The ring has caught up to the live writer: the spool atomically returned
+    /// to live (disengaged) under the ring lock, so a concurrent
+    /// [`DiskSpool::try_spool`] cannot strand a chunk past this point. The replay
+    /// is complete and the appsink resumes live pass-through.
+    Done,
+}
+
 /// Probe returning the bytes free on the filesystem holding `path`. Injectable so
 /// the low-space gate is exercised deterministically without a real partition.
 pub type FreeSpaceProbe = Arc<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
@@ -107,13 +119,57 @@ impl DiskSpool {
         self.engaged.load(Ordering::Acquire)
     }
 
-    /// Append one encoded chunk to the ring tail, evicting the oldest segment(s)
-    /// to stay within the effective budget.
+    /// Engage (all links down) or disengage (online). [`Self::drain_next`] flips
+    /// this back to disengaged itself once the ring catches up.
+    pub fn set_engaged(&self, engaged: bool) {
+        self.engaged.store(engaged, Ordering::Release);
+    }
+
+    /// Append one encoded chunk IFF the ring is engaged, deciding engagement
+    /// under the ring lock. Returns `Ok(None)` when disengaged (the caller must
+    /// send the chunk live): re-checking engagement here, not only at the racy
+    /// [`Self::is_engaged`] fast path, closes the window where a concurrent
+    /// [`Self::drain_next`] disengages on emptiness and a late append would
+    /// otherwise strand a chunk in a ring nobody drains.
     ///
     /// # Errors
     /// I/O error writing the segment file.
-    pub fn write_chunk(&self, chunk: &[u8]) -> io::Result<WriteOutcome> {
+    pub fn try_spool(&self, chunk: &[u8]) -> io::Result<Option<WriteOutcome>> {
         let budget = self.effective_budget();
+        let mut ring = self.ring.lock();
+        if !self.engaged.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        Self::append_within_budget(&mut ring, chunk, budget).map(Some)
+    }
+
+    /// Drain the next spooled chunk for replay (FIFO). When the ring has caught
+    /// up to the live writer, atomically disengage under the ring lock and report
+    /// [`DrainStep::Done`] — see [`DrainStep`] for why the disengage must hold the
+    /// lock.
+    ///
+    /// # Errors
+    /// I/O error reading the segment file.
+    pub fn drain_next(&self) -> io::Result<DrainStep> {
+        let mut ring = self.ring.lock();
+        match ring.drain()? {
+            Some(chunk) => Ok(DrainStep::Chunk(chunk)),
+            None => {
+                self.engaged.store(false, Ordering::Release);
+                Ok(DrainStep::Done)
+            }
+        }
+    }
+
+    /// Append `chunk` to the ring tail, evicting the oldest segment(s) first to
+    /// stay within `budget` (drop-oldest ring overwrite). A breached reserve
+    /// (`budget == 0`) drops the incoming chunk; a single chunk larger than the
+    /// whole budget is dropped rather than wiping the ring for one record.
+    fn append_within_budget(
+        ring: &mut Ring,
+        chunk: &[u8],
+        budget: u64,
+    ) -> io::Result<WriteOutcome> {
         if budget == 0 {
             return Ok(WriteOutcome::DroppedLowSpace);
         }
@@ -121,7 +177,6 @@ impl DiskSpool {
         if need > budget {
             return Ok(WriteOutcome::DroppedTooLarge);
         }
-        let mut ring = self.ring.lock();
         while ring.total_bytes() + need > budget {
             if !ring.evict_oldest()? {
                 break;
@@ -132,18 +187,24 @@ impl DiskSpool {
     }
 }
 
-// Drain-side seam wired by Task 31 (engage on all-links-down, flush back to the
-// transport on recovery) and the spool metrics. Off the Task 29 online path —
-// the flag-OFF/online build never calls these — but proven by the unit tests, so
-// they are deliberately ahead of their first runtime caller.
+// Test/metrics helpers off the production path: the appsink writes via
+// `try_spool` and the supervisor drains via `drain_next`, so these are exercised
+// only by the unit tests (kept here so the ring's mechanics stay assertable).
 #[allow(dead_code)]
 impl DiskSpool {
-    /// Engage (all links down) or disengage (online). Default: disengaged.
-    pub fn set_engaged(&self, engaged: bool) {
-        self.engaged.store(engaged, Ordering::Release);
+    /// Append one chunk to the ring tail unconditionally (no engagement check),
+    /// evicting the oldest segment(s) to stay within the effective budget.
+    ///
+    /// # Errors
+    /// I/O error writing the segment file.
+    pub fn write_chunk(&self, chunk: &[u8]) -> io::Result<WriteOutcome> {
+        let budget = self.effective_budget();
+        let mut ring = self.ring.lock();
+        Self::append_within_budget(&mut ring, chunk, budget)
     }
 
     /// Pop the oldest undrained chunk for re-egress (FIFO); `None` when empty.
+    /// Unlike [`Self::drain_next`] this does NOT disengage on emptiness.
     ///
     /// # Errors
     /// I/O error reading the segment file.

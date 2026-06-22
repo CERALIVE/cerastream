@@ -67,7 +67,7 @@ use cerastream_transport::{
     PAYLOAD_FULL,
 };
 
-use crate::spool::{DiskSpool, SpoolBudget};
+use crate::spool::{DiskSpool, DrainStep, SpoolBudget};
 
 /// Normalized output caps every input leg is reconciled to, so a switch never
 /// renegotiates the encoder (the ≤2-frame switch contract, ARCHITECTURE §4).
@@ -258,6 +258,15 @@ struct Session {
     /// reconnect seam drain the ring on recovery (marking the first replayed
     /// packet discontinuous). Engaging it on all-links-down is Task 31's job.
     spool: Option<Arc<DiskSpool>>,
+    /// Replay-in-progress: set when a reconnect recovers an engaged spool, so the
+    /// supervision loop drains the ring in bounded batches (`drain_tick`) instead
+    /// of blocking the loop with one big flush. Cleared once the ring catches up
+    /// (then the spool is back to live) or a mid-drain failure re-buffers.
+    draining: bool,
+    /// True until the first packet of the CURRENT drain session has been marked
+    /// discontinuous — guarantees exactly one discontinuity rewrite across the
+    /// whole (multi-tick) replay.
+    drain_first_packet: bool,
 }
 
 impl Session {
@@ -326,6 +335,8 @@ impl Session {
             session_id: String::new(),
             active: LEG_A.0.to_string(),
             spool: None,
+            draining: false,
+            drain_first_packet: false,
         }
     }
 }
@@ -574,6 +585,8 @@ impl Engine {
             session_id: String::new(),
             active: initial,
             spool,
+            draining: false,
+            drain_first_packet: false,
         })
     }
 
@@ -804,25 +817,26 @@ impl Engine {
         }
         .drive(&RealClock, self.now_ms());
 
+        // A successful reconnect with a ring that buffered while every link was
+        // down opens a drain session: the bounded `drain_tick` replays it (so the
+        // run loop and the watchdog ping stay live during a big flush) and
+        // disengages once it catches up. Keep the ring engaged for now so the
+        // appsink keeps buffering new chunks at the tail, preserving FIFO order.
+        let start_drain = matches!(outcome, ReconnectOutcome::Reconnected { .. })
+            && spool.as_ref().is_some_and(|s| s.is_engaged());
         {
             let mut inner = self.inner.lock();
             if let Some(session) = inner.session.as_mut() {
                 session.reconnect = controller;
+                if start_drain {
+                    session.draining = true;
+                    session.drain_first_packet = true;
+                }
             }
         }
 
         match outcome {
             ReconnectOutcome::Reconnected { .. } => {
-                // Replay whatever the ring captured while every link was down,
-                // marking the first replayed packet discontinuous, then return to
-                // live pass-through. Engagement is the drain-recovery owner's job
-                // (Task 31); while the ring is disengaged this is a no-op.
-                if let Some(spool) = &spool {
-                    if spool.is_engaged() {
-                        drain_spool(spool, transport.as_ref());
-                        spool.set_engaged(false);
-                    }
-                }
                 self.publish(Event::Status {
                     seq: 0,
                     state: StreamState::Streaming,
@@ -840,6 +854,86 @@ impl Engine {
                     ),
                 });
             }
+        }
+    }
+
+    /// Replay the engaged spool back to the transport in ONE bounded batch — one
+    /// per run-loop iteration ([`DRAIN_BATCH_CHUNKS`]) — so a large backlog drains
+    /// over several ticks while the loop keeps petting the watchdog and answering
+    /// SIGTERM. The first replayed TS packet of the session is marked discontinuous
+    /// (Task 30); the spool stays engaged (appsink still buffers to the tail,
+    /// preserving FIFO order) until the ring catches up, at which point
+    /// [`DiskSpool::drain_next`] disengages it under the ring lock and the engine
+    /// publishes a resumed-streaming status. A no-op unless a drain session is open
+    /// (set by `reconnect_tick` on recovery). The blocking `transport.send`s run
+    /// WITHOUT holding `inner`, mirroring `reconnect_tick`.
+    pub fn drain_tick(&self) {
+        let (transport, spool, mut first_packet) = {
+            let inner = self.inner.lock();
+            let Some(session) = inner.session.as_ref() else {
+                return;
+            };
+            if !session.draining {
+                return;
+            }
+            let Some(spool) = session.spool.clone() else {
+                return;
+            };
+            (
+                Arc::clone(&session.transport),
+                spool,
+                session.drain_first_packet,
+            )
+        };
+
+        let mut result = DrainBatch::More;
+        for _ in 0..DRAIN_BATCH_CHUNKS {
+            match spool.drain_next() {
+                Ok(DrainStep::Chunk(mut chunk)) => {
+                    if first_packet {
+                        mark_chunk_discontinuous(&mut chunk);
+                        first_packet = false;
+                    }
+                    if transport.send(&chunk).is_err() {
+                        result = DrainBatch::SendFailed;
+                        break;
+                    }
+                }
+                Ok(DrainStep::Done) => {
+                    result = DrainBatch::Done;
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("spool drain read failed: {e}");
+                    result = DrainBatch::ReadFailed;
+                    break;
+                }
+            }
+        }
+
+        if matches!(result, DrainBatch::ReadFailed) {
+            spool.set_engaged(false);
+        }
+        {
+            let mut inner = self.inner.lock();
+            if let Some(session) = inner.session.as_mut() {
+                session.drain_first_packet = first_packet;
+                if !matches!(result, DrainBatch::More) {
+                    session.draining = false;
+                }
+                if matches!(result, DrainBatch::SendFailed) {
+                    session.reconnect_request.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        if matches!(result, DrainBatch::Done | DrainBatch::ReadFailed) {
+            self.publish(Event::Status {
+                seq: 0,
+                state: StreamState::Streaming,
+                streaming: true,
+                active_input: None,
+            });
         }
     }
 }
@@ -1419,31 +1513,16 @@ fn attach_appsink(
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                 if let Some(buffer) = sample.buffer() {
                     if let Ok(map) = buffer.map_readable() {
-                        // Spool seam (Task 29): with no spool (flag OFF) or while
-                        // every link is up — the only Task-29 state — this is a
-                        // single relaxed atomic load that falls through to the
-                        // unchanged transport send. Task 31 engages the ring when
-                        // all links drop, diverting the chunk to /data instead of
-                        // dropping it; frames still flow so liveness still ticks.
-                        if let Some(s) = &spool {
-                            if s.is_engaged() {
-                                let _ = s.write_chunk(map.as_slice());
-                                liveness.record(origin.elapsed().as_millis() as u64);
-                                return Ok(gst::FlowSuccess::Ok);
-                            }
-                        }
-                        // The socket is blocking-mode (SRTO_SNDSYN default), so
-                        // an Err here is a broken connection, not backpressure.
-                        // Raise the reconnect trigger (non-blocking) so the
-                        // supervision loop drives stop→backoff→start, then end
-                        // this pull AND stop counting liveness — the watchdog
-                        // stays the backstop if the reconnect never recovers.
-                        if let Err(e) = tx.send(map.as_slice()) {
-                            eprintln!("transport send failed: {e}");
-                            reconnect_request.store(true, Ordering::Release);
+                        if egress_chunk(
+                            map.as_slice(),
+                            tx.as_ref(),
+                            spool.as_deref(),
+                            &reconnect_request,
+                        ) {
+                            liveness.record(origin.elapsed().as_millis() as u64);
+                        } else {
                             return Err(gst::FlowError::Error);
                         }
-                        liveness.record(origin.elapsed().as_millis() as u64);
                     }
                 }
                 Ok(gst::FlowSuccess::Ok)
@@ -1451,6 +1530,56 @@ fn attach_appsink(
             .build(),
     );
     Ok(())
+}
+
+/// Egress one encoded MPEG-TS chunk from the appsink, never blocking on disk I/O
+/// beyond a single synchronous segment write (sub-ms for the tens-of-KB chunks
+/// mpegtsmux emits to eMMC — cheaper than threading it off and the GStreamer
+/// streaming thread stays the only writer, so the ordering is trivially correct):
+///
+///   * online (or no spool) — the common case, a single relaxed atomic load then
+///     the unchanged `transport.send`;
+///   * all links down (`is_engaged`) — divert the chunk to `/data` via
+///     [`DiskSpool::try_spool`] instead of dropping it;
+///   * a live send that fails — "all links down" detection: engage the ring,
+///     divert THIS chunk, and signal the supervisor to reconnect.
+///
+/// Returns `true` when the appsink should report flow success (`Ok`) and record a
+/// frame-liveness tick — true whenever the chunk was sent OR spooled, so the
+/// watchdog sees the unit as alive-just-buffering. It is `false` only when a send
+/// failed and there is no spool to absorb it (the legacy reconnect-and-error
+/// path), so liveness stalls and the watchdog/systemd backstop owns recovery.
+fn egress_chunk(
+    chunk: &[u8],
+    transport: &dyn Transport,
+    spool: Option<&DiskSpool>,
+    reconnect_request: &AtomicBool,
+) -> bool {
+    if let Some(s) = spool {
+        if s.is_engaged() {
+            match s.try_spool(chunk) {
+                Ok(Some(_)) => return true,
+                // Disengaged between the fast-path load and the lock (a drain just
+                // caught up): the ring is empty, so fall through and send live.
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("spool write failed: {e}");
+                    return true;
+                }
+            }
+        }
+    }
+    if let Err(e) = transport.send(chunk) {
+        eprintln!("transport send failed: {e}");
+        reconnect_request.store(true, Ordering::Release);
+        if let Some(s) = spool {
+            s.set_engaged(true);
+            let _ = s.try_spool(chunk);
+            return true;
+        }
+        return false;
+    }
+    true
 }
 
 /// Map a transport `start` failure onto the reject reason the reconnect policy
@@ -1527,32 +1656,39 @@ fn set_discontinuity_indicator(packet: &mut [u8; TS_PACKET_LEN]) -> Result<(), D
     }
 }
 
-/// Replay every spooled chunk back through `transport` at the post-reconnect
-/// seam, marking ONLY the first TS packet of the replay with the adaptation-field
-/// `discontinuity_indicator` so the downstream demuxer resets its continuity/PTS
-/// expectations across the store-and-forward gap. The `first_drain_packet` flag
-/// guarantees exactly one packet is rewritten: every subsequent drained packet
-/// (and the steady-state live appsink path) replays byte-for-byte unchanged.
-fn drain_spool(spool: &DiskSpool, transport: &dyn Transport) {
-    let mut first_drain_packet = true;
-    while let Ok(Some(mut chunk)) = spool.read_chunk() {
-        if first_drain_packet {
-            if let Some(head) = chunk.get_mut(..TS_PACKET_LEN) {
-                if let Ok(packet) = <&mut [u8; TS_PACKET_LEN]>::try_from(head) {
-                    if let Err(e) = set_discontinuity_indicator(packet) {
-                        eprintln!("spool drain: discontinuity rewrite skipped: {e:?}");
-                    }
-                }
+/// Rewrite the first TS packet of `chunk` to carry the adaptation-field
+/// `discontinuity_indicator` (Task 30) so the downstream demuxer resets its
+/// continuity/PTS expectations across the store-and-forward gap. Applied to
+/// EXACTLY the first chunk of a replay; a malformed/short head is left unchanged.
+fn mark_chunk_discontinuous(chunk: &mut [u8]) {
+    if let Some(head) = chunk.get_mut(..TS_PACKET_LEN) {
+        if let Ok(packet) = <&mut [u8; TS_PACKET_LEN]>::try_from(head) {
+            if let Err(e) = set_discontinuity_indicator(packet) {
+                eprintln!("spool drain: discontinuity rewrite skipped: {e:?}");
             }
-            first_drain_packet = false;
-        }
-        if transport.send(&chunk).is_err() {
-            // Re-spooling a mid-drain failure is the drain-recovery owner's
-            // concern; stop here and let the reconnect/watchdog path take over.
-            break;
         }
     }
 }
+
+/// How a single bounded drain batch ([`Engine::drain_tick`]) ended.
+enum DrainBatch {
+    /// The batch limit was hit with chunks still buffered — keep draining next tick.
+    More,
+    /// The ring caught up and the spool returned to live (replay complete).
+    Done,
+    /// A replay `transport.send` failed — re-buffer (the ring stays engaged) and
+    /// re-request a reconnect.
+    SendFailed,
+    /// A spool read failed (disk error) — drop the rest of the ring and resume live.
+    ReadFailed,
+}
+
+/// Chunks replayed per [`Engine::drain_tick`] call. Bounds the work one run-loop
+/// iteration does so a large backlog drains across several ticks WITHOUT blocking
+/// the loop long enough to starve the watchdog ping or SIGTERM handling. The
+/// replayed buffers are the small TS chunks mpegtsmux emits, so a full batch is a
+/// short burst of `transport.send`s on the recovered link.
+const DRAIN_BATCH_CHUNKS: usize = 256;
 
 /// The transport-reconnect arm the supervision loop drives after a send failure:
 /// it borrows exactly what one `stop`→backoff→`start` episode needs and re-arms
@@ -2468,10 +2604,25 @@ mod discontinuity_tests {
     use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
     use super::{
-        drain_spool, set_discontinuity_indicator, DiscontinuityError, TS_DISCONTINUITY_BIT,
-        TS_PACKET_LEN,
+        mark_chunk_discontinuous, set_discontinuity_indicator, DiscontinuityError,
+        TS_DISCONTINUITY_BIT, TS_PACKET_LEN,
     };
-    use crate::spool::{DiskSpool, FreeSpaceProbe, SpoolBudget};
+    use crate::spool::{DiskSpool, DrainStep, FreeSpaceProbe, SpoolBudget};
+
+    /// Replay a spool to a transport exactly as `Engine::drain_tick` does (mark
+    /// the first packet, FIFO-send the rest), but unbounded — the test helper.
+    fn replay_all(spool: &DiskSpool, transport: &dyn Transport) {
+        let mut first = true;
+        while let DrainStep::Chunk(mut chunk) = spool.drain_next().expect("drain read") {
+            if first {
+                mark_chunk_discontinuous(&mut chunk);
+                first = false;
+            }
+            if transport.send(&chunk).is_err() {
+                break;
+            }
+        }
+    }
 
     struct RecordingTransport {
         sent: Mutex<Vec<Vec<u8>>>,
@@ -2598,8 +2749,9 @@ mod discontinuity_tests {
         let transport = RecordingTransport {
             sent: Mutex::new(Vec::new()),
         };
-        drain_spool(&spool, &transport);
+        replay_all(&spool, &transport);
 
+        assert!(!spool.is_engaged(), "drain caught up and returned to live");
         let sent = transport.sent.lock();
         assert_eq!(sent.len(), 2, "both chunks replayed in FIFO order");
         assert_eq!(
@@ -2634,5 +2786,434 @@ mod discontinuity_tests {
             0,
             "the steady-state live path never sets discontinuity"
         );
+    }
+}
+
+/// Task 31 — all-links-down detection + spool/drain coordination. These drive the
+/// real production seams (`egress_chunk` producer, `drain_next`/`mark_chunk_
+/// discontinuous`, and `Engine::{reconnect_tick,drain_tick}`) end to end.
+#[cfg(test)]
+mod spool_coordination_tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use parking_lot::Mutex;
+
+    use cerastream_core::config::Config;
+    use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
+    use cerastream_ipc::messages::StreamState;
+    use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+
+    use super::{egress_chunk, mark_chunk_discontinuous, Engine, Session};
+    use crate::spool::{DiskSpool, DrainStep, FreeSpaceProbe, SpoolBudget, SEGMENT_BYTES};
+
+    const TS_PACKET_LEN: usize = 188;
+    const TS_DISCONTINUITY_BIT: u8 = 0x80;
+
+    /// A transport whose link can be toggled up/down mid-test: while down, `send`
+    /// and `start` fail (every link is down); while up, `send` records the payload
+    /// and `start` succeeds (the reconnect lands).
+    struct LinkTransport {
+        up: AtomicBool,
+        sent: Mutex<Vec<Vec<u8>>>,
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+    }
+
+    impl LinkTransport {
+        fn new(up: bool) -> Self {
+            Self {
+                up: AtomicBool::new(up),
+                sent: Mutex::new(Vec::new()),
+                starts: AtomicUsize::new(0),
+                stops: AtomicUsize::new(0),
+            }
+        }
+        fn set_up(&self, up: bool) {
+            self.up.store(up, Ordering::Release);
+        }
+        fn sent(&self) -> Vec<Vec<u8>> {
+            self.sent.lock().clone()
+        }
+    }
+
+    impl Transport for LinkTransport {
+        fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            if self.up.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(TransportError::Connect(-1))
+            }
+        }
+        fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+            if self.up.load(Ordering::Acquire) {
+                self.sent.lock().push(payload.to_vec());
+                Ok(payload.len())
+            } else {
+                Err(TransportError::Send(-1))
+            }
+        }
+        fn stats(&self) -> Result<TransportStats, TransportError> {
+            Err(TransportError::NotConnected)
+        }
+        fn stop(&self) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cerastream-task31-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn fixed_free(bytes: u64) -> FreeSpaceProbe {
+        Arc::new(move |_: &Path| Ok(bytes))
+    }
+
+    fn settable_free(bytes: u64) -> (FreeSpaceProbe, Arc<AtomicU64>) {
+        let cell = Arc::new(AtomicU64::new(bytes));
+        let probe_cell = Arc::clone(&cell);
+        let probe: FreeSpaceProbe =
+            Arc::new(move |_: &Path| Ok(probe_cell.load(Ordering::Relaxed)));
+        (probe, cell)
+    }
+
+    fn open_spool(dir: PathBuf, max_bytes: u64, reserve: u64, free: u64) -> DiskSpool {
+        DiskSpool::with_free_space_probe(
+            dir,
+            SpoolBudget {
+                max_bytes,
+                data_reserve_bytes: reserve,
+            },
+            fixed_free(free),
+        )
+        .expect("open spool")
+    }
+
+    /// One MPEG-TS chunk of 7 packets (mpegtsmux `alignment=7`, 1316 bytes), each
+    /// packet a valid sync-byte, payload-only packet so the discontinuity rewrite
+    /// has a real first packet to edit.
+    fn ts_chunk(seed: u8) -> Vec<u8> {
+        let mut chunk = vec![seed; TS_PACKET_LEN * 7];
+        for i in 0..7u8 {
+            let base = usize::from(i) * TS_PACKET_LEN;
+            chunk[base] = 0x47;
+            chunk[base + 1] = 0x00;
+            chunk[base + 2] = 0x21;
+            chunk[base + 3] = 0x10 | (seed.wrapping_add(i) & 0x0f);
+        }
+        chunk
+    }
+
+    /// Replay a spool to a transport exactly as `Engine::drain_tick` does — mark
+    /// the first packet discontinuous, FIFO-send the rest — but unbounded.
+    fn drain_to(spool: &DiskSpool, transport: &dyn Transport) {
+        let mut first = true;
+        while let DrainStep::Chunk(mut chunk) = spool.drain_next().expect("drain read") {
+            if first {
+                mark_chunk_discontinuous(&mut chunk);
+                first = false;
+            }
+            if transport.send(&chunk).is_err() {
+                break;
+            }
+        }
+    }
+
+    // Scenario 1: uplink loss → ring grows → reconnect → FIFO drain → live resume,
+    // bytes bounded, no watchdog false-kill (the appsink keeps returning Ok).
+    #[test]
+    fn uplink_loss_buffers_then_drains_fifo_and_resumes_live() {
+        let dir = temp_dir("uplink-loss");
+        let spool = open_spool(dir.clone(), 1 << 20, 0, 1 << 30);
+        let transport = LinkTransport::new(false);
+        let rr = AtomicBool::new(false);
+
+        let chunks: Vec<Vec<u8>> = (0..50u8).map(ts_chunk).collect();
+        for c in &chunks {
+            assert!(
+                egress_chunk(c, &transport, Some(&spool), &rr),
+                "the pipeline stays alive (Ok) while every link is down"
+            );
+        }
+        assert!(
+            spool.is_engaged(),
+            "the first send failure engaged the ring (all-links-down detection)"
+        );
+        assert!(rr.load(Ordering::Acquire), "a reconnect was requested");
+        assert!(transport.sent().is_empty(), "nothing egressed while down");
+        let buffered = spool.spooled_bytes();
+        assert!(
+            buffered > 0 && buffered <= (1 << 20) + SEGMENT_BYTES,
+            "the ring grew but stayed within the effective budget: {buffered}"
+        );
+
+        transport.set_up(true);
+        drain_to(&spool, &transport);
+
+        assert!(!spool.is_engaged(), "the ring caught up → back to live");
+        let sent = transport.sent();
+        assert_eq!(
+            sent.len(),
+            50,
+            "every buffered chunk replayed in FIFO order"
+        );
+        assert_eq!(
+            sent[0][3] & 0x30,
+            0x30,
+            "first replayed packet gained adaptation"
+        );
+        assert_eq!(
+            sent[0][5] & TS_DISCONTINUITY_BIT,
+            TS_DISCONTINUITY_BIT,
+            "only the first replayed packet is marked discontinuous"
+        );
+        for (i, (got, want)) in sent.iter().zip(chunks.iter()).enumerate().skip(1) {
+            assert_eq!(got, want, "chunk {i} replayed byte-for-byte, in order");
+        }
+
+        assert!(
+            egress_chunk(&chunks[0], &transport, Some(&spool), &rr),
+            "post-drain egress is live again"
+        );
+        assert_eq!(
+            transport.sent().len(),
+            51,
+            "the new chunk went straight to the transport"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Scenario 2: full spool — far more than the budget → oldest dropped, the
+    // producer returns immediately (never blocks), total bytes stay within budget.
+    #[test]
+    fn full_spool_drops_oldest_and_producer_never_blocks() {
+        let dir = temp_dir("full-spool");
+        let budget = 20_000u64;
+        let spool = open_spool(dir.clone(), budget, 0, 1 << 30);
+        let transport = LinkTransport::new(false);
+        let rr = AtomicBool::new(false);
+
+        let n = 200u32;
+        let start = Instant::now();
+        for i in 0..n {
+            let chunk = vec![(i & 0xff) as u8; 1024];
+            assert!(
+                egress_chunk(&chunk, &transport, Some(&spool), &rr),
+                "the producer returns immediately under overflow (never blocks)"
+            );
+        }
+        let per = start.elapsed() / n;
+        assert!(
+            per < Duration::from_millis(50),
+            "drop-oldest must never block the producer: {per:?}/chunk"
+        );
+        assert!(spool.is_engaged());
+        let total = spool.spooled_bytes();
+        assert!(
+            total <= budget + SEGMENT_BYTES,
+            "drop-oldest keeps total within the budget: {total} > {budget}"
+        );
+
+        transport.set_up(true);
+        drain_to(&spool, &transport);
+        let got = transport.sent().len();
+        assert!(
+            got > 0 && got < n as usize,
+            "the oldest segments were evicted (got {got}, produced {n})"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Scenario 3: the shipped defaults (1 GiB ring + 512 MiB reserve) against the
+    // 2 GiB /data floor provably cannot fill the partition.
+    #[test]
+    fn default_budget_and_reserve_cannot_fill_data() {
+        let cfg = Config::default();
+        let max_bytes = cfg.spool.max_bytes;
+        let reserve = cfg.spool.data_reserve_bytes;
+        assert_eq!(max_bytes, 1_073_741_824, "SPOOL_MAX_BYTES default = 1 GiB");
+        assert_eq!(
+            reserve, 536_870_912,
+            "SPOOL_DATA_RESERVE_BYTES default = 512 MiB"
+        );
+
+        let data_floor: u64 = 2048 * 1024 * 1024;
+        let dir = temp_dir("cannot-fill");
+        let spool = open_spool(dir.clone(), max_bytes, reserve, data_floor);
+
+        assert_eq!(
+            spool.effective_budget(),
+            max_bytes,
+            "min(1 GiB, 2 GiB − 512 MiB) = 1 GiB"
+        );
+        assert!(
+            spool.effective_budget() + reserve <= data_floor,
+            "a full 1 GiB ring + 512 MiB reserve fits inside the 2 GiB /data floor"
+        );
+        assert!(
+            data_floor - spool.effective_budget() >= reserve,
+            "the reserve floor is always preserved"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Scenario 4: low-space — free(/data) < reserve → incoming dropped (ring does
+    // not grow), the producer still never blocks, and the backlog keeps draining.
+    #[test]
+    fn low_space_drops_incoming_producer_never_blocks_drain_continues() {
+        let dir = temp_dir("low-space");
+        let (probe, free) = settable_free(1 << 20);
+        let spool = DiskSpool::with_free_space_probe(
+            dir.clone(),
+            SpoolBudget {
+                max_bytes: 1 << 20,
+                data_reserve_bytes: 4096,
+            },
+            probe,
+        )
+        .expect("open spool");
+        let transport = LinkTransport::new(false);
+        let rr = AtomicBool::new(false);
+
+        for _ in 0..5 {
+            assert!(egress_chunk(&vec![1u8; 256], &transport, Some(&spool), &rr));
+        }
+        let staged = spool.spooled_bytes();
+        assert!(staged > 0);
+
+        free.store(1000, Ordering::Relaxed);
+        assert_eq!(spool.effective_budget(), 0, "free < reserve ⇒ budget 0");
+
+        let start = Instant::now();
+        for _ in 0..5 {
+            assert!(
+                egress_chunk(&vec![9u8; 256], &transport, Some(&spool), &rr),
+                "the producer never blocks on low-space (drops incoming)"
+            );
+        }
+        assert!(start.elapsed() < Duration::from_millis(50));
+        assert_eq!(
+            spool.spooled_bytes(),
+            staged,
+            "low-space drops incoming — the ring does not grow"
+        );
+
+        transport.set_up(true);
+        drain_to(&spool, &transport);
+        assert_eq!(
+            transport.sent().len(),
+            5,
+            "the chunks buffered before low-space still drained"
+        );
+        assert!(!spool.is_engaged());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Watchdog distinction: while buffering, the appsink keeps returning Ok so a
+    // frame-liveness tick is recorded every chunk (watchdog stays alive); only a
+    // true frame stall (no egress at all) lets liveness lapse and withholds.
+    #[test]
+    fn buffering_keeps_watchdog_alive_only_encode_death_withholds() {
+        let dir = temp_dir("watchdog");
+        let spool = open_spool(dir.clone(), 1 << 20, 0, 1 << 30);
+        let transport = LinkTransport::new(false);
+        let rr = AtomicBool::new(false);
+        let liveness = FrameLiveness::new(DEFAULT_STALL_MS, 0);
+
+        for i in 0..20u64 {
+            assert!(
+                egress_chunk(&ts_chunk(i as u8), &transport, Some(&spool), &rr),
+                "buffering keeps the appsink flowing (Ok)"
+            );
+            liveness.record((i + 1) * 100);
+        }
+        assert!(
+            liveness.advancing_at(20 * 100 + 10),
+            "watchdog stays healthy while merely buffering"
+        );
+        assert!(
+            !liveness.advancing_at(20 * 100 + DEFAULT_STALL_MS + 1),
+            "a true encode stall (no frames) does withhold the ping"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Engine wiring: reconnect_tick opens the drain session, drain_tick replays
+    // the ring FIFO and disengages, the engine returns to live.
+    #[test]
+    fn engine_reconnect_then_drain_tick_replays_and_resumes() {
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP engine_reconnect_then_drain_tick_replays_and_resumes: gst init failed");
+            return;
+        }
+        let dir = temp_dir("engine-wiring");
+        let spool = Arc::new(open_spool(dir.clone(), 1 << 20, 0, 1 << 30));
+        spool.set_engaged(true);
+        let chunks: Vec<Vec<u8>> = (0..10u8).map(ts_chunk).collect();
+        for c in &chunks {
+            spool.write_chunk(c).expect("buffer chunk");
+        }
+
+        let link = Arc::new(LinkTransport::new(true));
+        let transport: Arc<dyn Transport> = link.clone();
+        let engine = Engine::new(Config::default());
+        let mut session = Session::fake(transport);
+        session.spool = Some(Arc::clone(&spool));
+        session.reconnect_request.store(true, Ordering::Release);
+        {
+            let mut inner = engine.inner.lock();
+            inner.session = Some(session);
+            inner.state = StreamState::Streaming;
+        }
+
+        engine.reconnect_tick();
+        assert!(
+            engine
+                .inner
+                .lock()
+                .session
+                .as_ref()
+                .is_some_and(|s| s.draining),
+            "a successful reconnect with a buffered ring opens a drain session"
+        );
+
+        for _ in 0..100 {
+            engine.drain_tick();
+            let still = engine
+                .inner
+                .lock()
+                .session
+                .as_ref()
+                .is_some_and(|s| s.draining);
+            if !still {
+                break;
+            }
+        }
+
+        assert!(
+            !spool.is_engaged(),
+            "drain_tick caught up → spool back to live"
+        );
+        let sent = link.sent();
+        assert_eq!(sent.len(), 10, "the whole ring replayed via drain_tick");
+        assert_eq!(
+            sent[0][5] & TS_DISCONTINUITY_BIT,
+            TS_DISCONTINUITY_BIT,
+            "drain_tick marked the first replayed packet discontinuous"
+        );
+        assert_eq!(
+            sent[9], chunks[9],
+            "later replayed packets are byte-identical"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
