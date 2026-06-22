@@ -105,6 +105,7 @@ cargo test   -p cerastream-transport  --features rist          # sender↔receiv
 | GStreamer element availability gate (feeds Task 37 `.deb` Depends) | `crates/cerastream-transport/tests/check-gst-plugins.sh` (fail-closed on the required RTMP-egress chain) |
 | aarch64 cross-compile (reproducible sysroot: gcc-aarch64 + GStreamer + libsrt) | `ci/cross/` (`Dockerfile.aarch64` · `build-cross.sh` · [`README.md`](ci/cross/README.md)); CI job `cross-aarch64` in `.github/workflows/ci.yml` |
 | Per-platform hardware encoder validation (HAL property mapping + real encode) | [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) + `tests/hw-smoke.sh` (per-board: PASS / gated exit 77 / FAIL) |
+| Store-and-forward design (attach point, discontinuity, `/data` bounds, config, replay validation) | [`docs/notes/store-and-forward.md`](docs/notes/store-and-forward.md) |
 | `fallbackswitch` / gst-plugins-rs packaging decision (the `.deb` consequence) | [`docs/notes/gst-plugins-packaging.md`](docs/notes/gst-plugins-packaging.md) |
 | Debian `.deb` recipe (binary + bundled `fallbackswitch.so` + postinst migration) | `packaging/` + [`packaging/README.md`](packaging/README.md); CalVer build/publish in [`.github/workflows/publish-release.yml`](.github/workflows/publish-release.yml) |
 | Control-IPC wire format | [`docs/adr/ADR-0002-control-ipc.md`](docs/adr/ADR-0002-control-ipc.md) |
@@ -354,7 +355,7 @@ applied at all three encoder write sites:
 No config validation change: sub-100 kbps values are not rejected at parse time. The
 floor is a runtime clamp only.
 
-## EGRESS SPOOL RING (Tasks 29–32) [PARTIAL]
+## EGRESS SPOOL RING (Tasks 29–32) [EXISTS]
 
 A disk-backed bounded **spool ring** at egress, default **OFF**. It is an
 **app-side** ring (`crates/cerastream/src/spool/`), **not** a GStreamer buffer
