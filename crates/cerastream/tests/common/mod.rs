@@ -359,7 +359,12 @@ pub fn ffprobe_decodes(path: &Path) -> (bool, String) {
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let has_video = stdout.contains("codec_type=video");
     let lower = stderr.to_lowercase();
-    const FATAL: [&str; 4] = ["invalid data", "could not find codec", "corrupt", "no frame"];
+    const FATAL: [&str; 4] = [
+        "invalid data",
+        "could not find codec",
+        "corrupt",
+        "no frame",
+    ];
     let fatal = FATAL.iter().find(|m| lower.contains(**m));
     let decodes = out.status.success() && has_video && fatal.is_none();
     let summary = format!(
