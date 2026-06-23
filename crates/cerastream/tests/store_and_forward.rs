@@ -32,11 +32,22 @@
 
 mod common;
 
+// The crate is a bin (no library surface), so the sustained-outage stress test
+// (`spool_sustained_outage_drop_oldest_bounded_drain`) drives the REAL ring by
+// including its source directly. `dead_code` is allowed because the binary exercises
+// every spool entry point but this hermetic test touches only a subset.
+#[path = "../src/spool/mod.rs"]
+#[allow(dead_code)]
+mod spool;
+
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use common::*;
 use serde_json::json;
+use spool::{DiskSpool, DrainStep, FreeSpaceProbe, SpoolBudget, WriteOutcome, SEGMENT_BYTES};
 
 /// One MPEG-TS transport packet (ISO/IEC 13818-1).
 const TS_PACKET_LEN: usize = 188;
@@ -280,4 +291,258 @@ fn store_and_forward_drop_spill_reconnect_drain_ffprobe_clean() {
     eprintln!("  drained capture    : {} bytes", post_bytes.len());
     eprintln!("  discontinuity bit  : set on exactly packet index 0 (byte-level)");
     eprintln!("  reassembled ffprobe: {summary}");
+}
+
+// ===================================================================
+// Sustained-outage spool stress test (Task 14)
+// ===================================================================
+//
+// Where the test above proves ONE transient outage end to end (real SRT, real
+// drain, ffprobe-clean), this one hammers the disk-backed ring through a
+// 60-second all-links-down outage with continuous frame production — the case
+// where drop-oldest, watchdog liveness, and the bounded drain all matter at once.
+//
+// It is hermetic and deterministic: it drives the REAL `DiskSpool`
+// (`#[path]`-included above, the same ring the engine wires at `egress_chunk` /
+// `drain_tick`) and the REAL `cerastream_core::FrameLiveness` (the same tracker
+// the watchdog gate reads), with a synthetic clock — no SRT, no ffprobe, no wall
+// clock. The engine's `egress_chunk`/`drain_tick` orchestration around these two
+// primitives is covered by the unit tests in `src/engine.rs`; here the subject is
+// the ring + liveness contract under a sustained backlog. The drain batching
+// (`DRAIN_BATCH_CHUNKS`) and the first-packet discontinuity rewrite are mirrored
+// from `src/engine.rs` so the iteration bound and replay seam are asserted exactly.
+
+/// `adaptation_field_control == 0b11` — adaptation field followed by payload.
+const TS_AFC_ADAPTATION_PLUS_PAYLOAD: u8 = 0x30;
+
+/// Chunks replayed per `drain_tick` call — mirrors `engine::DRAIN_BATCH_CHUNKS`.
+const DRAIN_BATCH_CHUNKS: usize = 256;
+
+/// Set the adaptation-field `discontinuity_indicator` on one 188-byte TS packet by
+/// rewriting its bytes (ISO/IEC 13818-1: byte 3 AFC bits, adaptation-field flags
+/// bit 7) — a faithful copy of `engine::set_discontinuity_indicator`, so the replay
+/// seam this test verifies is produced exactly as production produces it. A
+/// payload-only packet grows an adaptation field in place by shifting the payload
+/// right two bytes; the result is read back by [`discontinuous_packet_indices`].
+fn set_discontinuity_indicator(packet: &mut [u8; TS_PACKET_LEN]) {
+    if packet[0] != TS_SYNC_BYTE {
+        return;
+    }
+    match (packet[3] & TS_AFC_MASK) >> 4 {
+        0b00 => {}
+        0b01 => {
+            packet.copy_within(4..TS_PACKET_LEN - 2, 6);
+            packet[3] = (packet[3] & !TS_AFC_MASK) | TS_AFC_ADAPTATION_PLUS_PAYLOAD;
+            packet[4] = 1;
+            packet[5] = TS_DISCONTINUITY_BIT;
+        }
+        _ => {
+            if packet[4] == 0 {
+                packet.copy_within(5..TS_PACKET_LEN - 1, 6);
+                packet[4] = 1;
+                packet[5] = TS_DISCONTINUITY_BIT;
+            } else {
+                packet[5] |= TS_DISCONTINUITY_BIT;
+            }
+        }
+    }
+}
+
+/// Mark the first TS packet of a drained chunk discontinuous (mirrors
+/// `engine::mark_chunk_discontinuous`).
+fn mark_chunk_discontinuous(chunk: &mut [u8]) {
+    if let Some(head) = chunk.get_mut(..TS_PACKET_LEN) {
+        if let Ok(packet) = <&mut [u8; TS_PACKET_LEN]>::try_from(head) {
+            set_discontinuity_indicator(packet);
+        }
+    }
+}
+
+/// One encoded MPEG-TS chunk modelled as 7 payload-only TS packets (1316 B, the
+/// SRT payload mpegtsmux emits), each TS-aligned so [`discontinuous_packet_indices`]
+/// can scan the replayed stream. A little-endian sequence id is stamped into the
+/// first packet's payload so a drained chunk can be matched back to the byte-exact
+/// chunk that produced it (proving FIFO order and a contiguous retained suffix).
+fn build_ts_chunk(seq: u32) -> Vec<u8> {
+    const PACKETS_PER_CHUNK: usize = 7;
+    let mut chunk = vec![0u8; PACKETS_PER_CHUNK * TS_PACKET_LEN];
+    for p in 0..PACKETS_PER_CHUNK {
+        let off = p * TS_PACKET_LEN;
+        chunk[off] = TS_SYNC_BYTE;
+        chunk[off + 2] = 0x11;
+        // AFC 0b01 (payload only) + per-packet continuity counter in the low nibble.
+        chunk[off + 3] = 0x10 | (p as u8 & 0x0f);
+    }
+    chunk[4..8].copy_from_slice(&seq.to_le_bytes());
+    chunk
+}
+
+#[test]
+fn spool_sustained_outage_drop_oldest_bounded_drain() {
+    let dir = TestDir::new("snf-stress");
+    let spool_dir = dir.join("spool");
+
+    // A 60 s outage of continuous 6 Mbps production: 6_000_000 / 8 B/s × 60 s worth
+    // of 1316 B chunks. The 8 MiB budget (> 2× the 4 MiB segment) is far smaller than
+    // the ~45 MiB produced, so the ring MUST shed whole oldest segments to stay bounded.
+    const BITRATE_BPS: u64 = 6_000_000;
+    const OUTAGE_SECS: u64 = 60;
+    const OUTAGE_MS: u64 = OUTAGE_SECS * 1000;
+    const SPOOL_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
+    let chunk_bytes = build_ts_chunk(0).len() as u64;
+    let n: u32 = ((BITRATE_BPS / 8 * OUTAGE_SECS).div_ceil(chunk_bytes)) as u32;
+
+    // statvfs is stubbed huge so the effective budget is the 8 MiB cap, not free space.
+    let free: FreeSpaceProbe = Arc::new(|_: &Path| Ok(1u64 << 40));
+    let spool = DiskSpool::with_free_space_probe(
+        spool_dir.clone(),
+        SpoolBudget {
+            max_bytes: SPOOL_BUDGET_BYTES,
+            data_reserve_bytes: 0,
+        },
+        free,
+    )
+    .expect("open spool ring");
+
+    // All links are down for the whole outage: the ring engages and every encoded
+    // chunk is diverted to disk (the `egress_chunk` engaged path).
+    spool.set_engaged(true);
+    let liveness = FrameLiveness::new(DEFAULT_STALL_MS, 0);
+
+    let bound = SPOOL_BUDGET_BYTES + SEGMENT_BYTES;
+    for i in 0..n {
+        let t_ms = u64::from(i) * OUTAGE_MS / u64::from(n);
+        // The watchdog reads liveness BEFORE this chunk's tick: the gap since the
+        // previous spooled chunk must stay inside the stall window the entire outage,
+        // i.e. a liveness tick on every spooled chunk keeps the ping flowing.
+        if i > 0 {
+            assert!(
+                liveness.advancing_at(t_ms),
+                "watchdog must stay healthy while buffering (chunk {i}/{n}, t={t_ms}ms)"
+            );
+        }
+
+        let outcome = spool
+            .try_spool(&build_ts_chunk(i))
+            .expect("spool write")
+            .expect("ring is engaged so the chunk is taken");
+        assert_eq!(
+            outcome,
+            WriteOutcome::Accepted,
+            "a sub-budget chunk is always accepted (drop-oldest frees room, never blocks)"
+        );
+        // Mirror `egress_chunk`: a spooled chunk records a frame-liveness tick.
+        liveness.record(t_ms);
+
+        assert!(
+            spool.spooled_bytes() <= bound,
+            "ring exceeded its budget at chunk {i}/{n}: {} > {bound} (drop-oldest broken)",
+            spool.spooled_bytes()
+        );
+    }
+
+    let produced_bytes = u64::from(n) * chunk_bytes;
+    let last_t = u64::from(n - 1) * OUTAGE_MS / u64::from(n);
+
+    // Property 1 — a frame-liveness tick was recorded on EVERY spooled chunk.
+    assert_eq!(
+        liveness.count(),
+        u64::from(n),
+        "one liveness tick per spooled chunk"
+    );
+    // Property 2 — the ring stayed bounded yet clearly shed the oldest backlog.
+    assert!(spool.spooled_bytes() <= bound, "ring within budget after outage");
+    assert!(
+        spool.spooled_bytes() < produced_bytes,
+        "drop-oldest evicted backlog: {} resident of {produced_bytes} produced",
+        spool.spooled_bytes()
+    );
+    // Property 3 — only a TRUE encode stall (no tick past the window) withholds the ping.
+    assert!(
+        !liveness.advancing_at(last_t + DEFAULT_STALL_MS + 1),
+        "a real frame stall (no spooled chunk for a full window) must withhold the ping"
+    );
+
+    // Reconnect: replay the engaged ring in bounded `DRAIN_BATCH_CHUNKS` batches,
+    // one per simulated run-loop iteration, marking exactly the first replayed packet
+    // discontinuous (the `drain_tick` contract). Count iterations to bound the flush.
+    let mut drained: Vec<Vec<u8>> = Vec::new();
+    let mut iterations = 0usize;
+    let mut first_packet = true;
+    'drain: loop {
+        iterations += 1;
+        assert!(iterations < 100_000, "drain failed to converge");
+        for _ in 0..DRAIN_BATCH_CHUNKS {
+            match spool.drain_next().expect("drain read") {
+                DrainStep::Chunk(mut chunk) => {
+                    if first_packet {
+                        mark_chunk_discontinuous(&mut chunk);
+                        first_packet = false;
+                    }
+                    drained.push(chunk);
+                }
+                DrainStep::Done => break 'drain,
+            }
+        }
+    }
+
+    let k = drained.len();
+    assert!(!spool.is_engaged(), "the catch-up drain disengaged the ring atomically");
+    // `drain_next` reports `Done` once it catches the live writer, leaving only the
+    // fully-read active tail segment on disk (the live writer owns it) — so the
+    // residue is bounded by one segment, never the whole backlog.
+    assert!(
+        spool.spooled_bytes() <= SEGMENT_BYTES,
+        "after catch-up only the active tail segment remains: {} > {SEGMENT_BYTES}",
+        spool.spooled_bytes()
+    );
+
+    // Property 4 — the drain disengaged within ceil(spooled_chunks / 256) + 2 iterations.
+    let max_iters = k.div_ceil(DRAIN_BATCH_CHUNKS) + 2;
+    assert!(
+        iterations <= max_iters,
+        "bounded drain took {iterations} iterations, budget is {max_iters} (k={k})"
+    );
+
+    // Property 5 — replayed bytes are buffer-identical, in FIFO order, with EXACTLY
+    // one discontinuity-marked first packet; drop-oldest shed only the oldest chunks.
+    assert!(
+        k > 0 && (k as u32) < n,
+        "drop-oldest retained a proper suffix: {k} of {n} chunks"
+    );
+    let mut replayed = Vec::with_capacity(k * (chunk_bytes as usize));
+    for chunk in &drained {
+        replayed.extend_from_slice(chunk);
+    }
+    assert_eq!(
+        discontinuous_packet_indices(&replayed),
+        vec![0],
+        "exactly one discontinuity-marked packet, on the replay head"
+    );
+    // The marked head shifted its payload right two bytes, so its seq id now sits at
+    // [6..10]; every later chunk is byte-identical to the chunk that produced it.
+    let head_seq = u32::from_le_bytes(drained[0][6..10].try_into().unwrap());
+    for (i, chunk) in drained.iter().enumerate().skip(1) {
+        let seq = head_seq + i as u32;
+        assert_eq!(
+            chunk,
+            &build_ts_chunk(seq),
+            "replayed chunk {i} byte-identical and in FIFO order (seq {seq})"
+        );
+    }
+    assert_eq!(
+        head_seq + (k as u32 - 1),
+        n - 1,
+        "the freshest produced chunk is always retained (drop-oldest sheds only the oldest)"
+    );
+
+    let _ = std::fs::remove_dir_all(&spool_dir);
+
+    eprintln!("sustained-outage spool stress PASS (Task 14)");
+    eprintln!("  produced           : {n} chunks ({produced_bytes} bytes, 60 s @ 6 Mbps)");
+    eprintln!("  resident at peak   : <= {bound} bytes (8 MiB budget + 4 MiB segment)");
+    eprintln!("  liveness ticks     : {} (one per spooled chunk)", liveness.count());
+    eprintln!("  retained / drained : {k} chunks (oldest evicted)");
+    eprintln!("  drain iterations   : {iterations} (bound ceil({k}/256)+2 = {max_iters})");
+    eprintln!("  discontinuity      : set on exactly the first replayed packet");
 }

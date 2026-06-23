@@ -61,3 +61,10 @@ libc = "0.2"
 # E2E lifecycle test drives the real binary over control.sock with a small blocking
 # JSON-RPC client and validates the received SRT stream with ffprobe.
 serde_json = { workspace = true }
+# Re-declared from `[dependencies]` so the integration-test crate can link them: a
+# bin crate exposes no library, so the spool stress test `#[path]`-includes the real
+# `src/spool/mod.rs` (needs `parking_lot` + `libc`) and drives the real
+# `cerastream_core::liveness::FrameLiveness`.
+parking_lot = "0.12"
+libc = "0.2"
+cerastream-core.workspace = true
