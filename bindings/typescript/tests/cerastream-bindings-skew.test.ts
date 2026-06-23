@@ -44,7 +44,8 @@ describe("cerastream bindings version-skew guard", () => {
 	test("required client surface exists with matching identity", () => {
 		expect(typeof bindings.connect).toBe("function");
 		expect(connect).toBe(bindings.connect);
-		// Until Task 31 the factory is a stub — but it MUST exist and be honest.
+		// connect() is implemented (Task 31); NotImplementedError stays exported as a
+		// frozen-surface marker even though it now guards nothing.
 		expect(typeof bindings.NotImplementedError).toBe("function");
 		expect(NotImplementedError).toBe(bindings.NotImplementedError);
 	});
