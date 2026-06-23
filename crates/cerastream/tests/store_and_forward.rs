@@ -451,7 +451,10 @@ fn spool_sustained_outage_drop_oldest_bounded_drain() {
         "one liveness tick per spooled chunk"
     );
     // Property 2 — the ring stayed bounded yet clearly shed the oldest backlog.
-    assert!(spool.spooled_bytes() <= bound, "ring within budget after outage");
+    assert!(
+        spool.spooled_bytes() <= bound,
+        "ring within budget after outage"
+    );
     assert!(
         spool.spooled_bytes() < produced_bytes,
         "drop-oldest evicted backlog: {} resident of {produced_bytes} produced",
@@ -487,7 +490,10 @@ fn spool_sustained_outage_drop_oldest_bounded_drain() {
     }
 
     let k = drained.len();
-    assert!(!spool.is_engaged(), "the catch-up drain disengaged the ring atomically");
+    assert!(
+        !spool.is_engaged(),
+        "the catch-up drain disengaged the ring atomically"
+    );
     // `drain_next` reports `Done` once it catches the live writer, leaving only the
     // fully-read active tail segment on disk (the live writer owns it) — so the
     // residue is bounded by one segment, never the whole backlog.
@@ -541,7 +547,10 @@ fn spool_sustained_outage_drop_oldest_bounded_drain() {
     eprintln!("sustained-outage spool stress PASS (Task 14)");
     eprintln!("  produced           : {n} chunks ({produced_bytes} bytes, 60 s @ 6 Mbps)");
     eprintln!("  resident at peak   : <= {bound} bytes (8 MiB budget + 4 MiB segment)");
-    eprintln!("  liveness ticks     : {} (one per spooled chunk)", liveness.count());
+    eprintln!(
+        "  liveness ticks     : {} (one per spooled chunk)",
+        liveness.count()
+    );
     eprintln!("  retained / drained : {k} chunks (oldest evicted)");
     eprintln!("  drain iterations   : {iterations} (bound ceil({k}/256)+2 = {max_iters})");
     eprintln!("  discontinuity      : set on exactly the first replayed packet");
