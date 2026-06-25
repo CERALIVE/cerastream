@@ -59,11 +59,27 @@ cerastream/
 
 ```bash
 cargo build
-cargo test                       # unit tests + fixture integrity guard
+cargo nextest run --all          # PRIMARY runner — unit tests + fixture integrity guard
+cargo test --all                 # FALLBACK runner (also runs doctests; nextest does not)
 cargo clippy -- -D warnings
 cargo fmt --check
 cd bindings/typescript && bun install && bun test
 ```
+
+**Test runner: cargo-nextest (Task 24).** `cargo nextest run --all` is the primary
+test runner; it executes each test in its own process and schedules all test
+binaries in parallel, cutting the local suite ~73s → ~27s (PR-fast mode, measured
+before/after — `.omo/evidence/task-24-device-completeness-test-speed.txt`).
+Config lives in [`.config/nextest.toml`](.config/nextest.toml): the timing-sensitive
+engine-lifecycle soaks (`e2e_stream`, `store_and_forward`, `crash_restart`,
+`concurrent_start`, `notify_integration`) are pinned to a single-threaded
+`serial-integration` test-group and retried under CI load; everything else runs
+parallel. The run set is identical to `cargo test --all` (357 tests, 354 run / 3
+ignored). `cargo test --all` is kept as the documented fallback runner — install
+nextest with `cargo install cargo-nextest --locked` (or `cargo binstall
+cargo-nextest`). nextest does **not** run doctests, so `cargo test --doc --all`
+remains the doctest path (CI runs it as a separate step; cerastream currently has
+none).
 
 The WebRTC remote-preview consumer (Task 30) is behind the non-default `webrtc`
 feature, which adds the live `webrtcbin` media path (gst-plugins-bad). The signaling

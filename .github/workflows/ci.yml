@@ -78,15 +78,35 @@ jobs:
       - name: clippy -D warnings
         run: cargo clippy --all-targets -- -D warnings
 
+      # cargo-nextest is the primary runner: it schedules every test binary in
+      # parallel (vs `cargo test`'s one-binary-at-a-time), cutting the local suite
+      # ~73s → ~27s in PR-fast mode. `.config/nextest.toml` pins the timing-sensitive
+      # engine soaks to a single-threaded group and retries them under load. Prebuilt
+      # binary (not `cargo install` from source) — fast, reproducible.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       # PR-fast vs release-full soak gating. The long lifecycle soaks (e2e_stream's
       # 60 s run, store_and_forward's settle windows) read CERASTREAM_E2E_SECS. On a
       # pull_request we set 5 s for a fast gate; on push to main (the release-full
       # path) the expression yields "" — the tests parse that as absent and run the
       # full-duration soak. Both invocations are preserved; coverage is unchanged.
-      - name: test (incl. golden-fixture integrity guard)
+      # Run set == `cargo test --all` (354 run / 3 ignored). `cargo test --all`
+      # stays the documented fallback runner (AGENTS.md BUILD) if nextest is ever
+      # unavailable.
+      - name: test (nextest — incl. golden-fixture integrity guard)
         env:
           CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
-        run: cargo test --all
+        run: cargo nextest run --all --profile ci
+
+      # nextest does not run doctests; `cargo test --doc` keeps them in the gate so
+      # no test is dropped (cerastream currently has none — the only doc fence is
+      # ```text in rtmp.rs — but this keeps the contract whole as doctests are added).
+      - name: doctests (cargo test --doc — nextest does not run doctests)
+        env:
+          CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
+        run: cargo test --doc --all
 
   bindings:
     name: Bindings gate (@ceralive/cerastream)
