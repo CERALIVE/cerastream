@@ -112,8 +112,11 @@ export const startParamsSchema = z.object({
     host: z.string(),
     port: z.number().int().min(1).max(65535),
     streamid: z.string().optional(),
-    latency_ms: z.number().int().min(100).max(10_000),
+    latency_ms: z.number().int().min(100).max(10_000),         // continuous; SRTO_LATENCY, applied on (re)connect
+    latency_max_ms: z.number().int().min(100).max(10_000).optional(), // receiver cap; clamps latency_ms (additive)
     reduced_packet_size: z.boolean().optional(),
+    fec: z.string().optional(),                  // SRTO_PACKETFILTER sender config; gated on receiver_supports_fec (additive)
+    receiver_supports_fec: z.boolean().optional(), // G2 gate: set fec only against a known FEC-capable receiver (additive)
   }),
   bitrate: z.object({
     min_bitrate: z.number().int().min(1),
@@ -320,6 +323,12 @@ export const bitrateRangeCapsSchema = z.object({
   unit: z.string(),                       // "bps" or "kbps"
 });
 
+export const latencyRangeCapsSchema = z.object({  // SRT latency slider bounds (ms); continuous, not buckets
+  min: z.number().int(),
+  default: z.number().int(),
+  max: z.number().int(),
+});
+
 export const encoderCapsSchema = z.object({
   codecs: z.array(z.string()),            // e.g. ["h264", "h265"]
   bitrate_range: bitrateRangeCapsSchema,
@@ -339,8 +348,41 @@ export const getCapabilitiesResultSchema = z.object({
   platform: platformCapsSchema,
   encoder: encoderCapsSchema,
   sources: z.array(videoSourceCapSchema),
+  audio_live_switch: z.boolean().optional(),        // additive (0.3.0): live audio switch support
+  latency_range: latencyRangeCapsSchema.optional(), // additive: device-side SRT latency control bounds
+  fec_capable: z.boolean().optional(),              // additive: engine can encode FEC on egress (SRTO_PACKETFILTER)
+  supported_profiles: z.array(z.string()).optional(),   // additive: SRT receive presets the device offers
+  profile_catalog_version: z.string().optional(),       // additive: semver of the supported_profiles catalog
 });
 ```
+
+The additive `latency_range` (continuous min/default/max, ms) advertises the
+device-side SRT receive-latency control — CeraUI renders it as a slider wired to
+`start.srt.latency_ms` / `reload-config.srt.latency_ms`. `latency_ms` is applied to
+`SRTO_LATENCY` on (re)connect (NOT a live mid-stream mutation); when
+`start.srt.latency_max_ms` is set (a receiver-advertised ceiling) the engine clamps
+`latency_ms` down to it. Legacy producers omit `latency_range`; consumers treat its
+absence as "no advertised range".
+
+The additive `fec_capable` flag advertises whether the engine can encode SRT FEC on
+the egress socket (`SRTO_PACKETFILTER`). FEC is **device-side and capability-gated**:
+`start.srt.fec` carries the sender full-config string (e.g.
+`fec,layout:staircase,rows:10,cols:10,arq:onreq`), but it is applied to
+`SRTO_PACKETFILTER` only when `start.srt.receiver_supports_fec` is `true`. The device
+is the SRT initiator, so setting a packet filter against an unknown/manual receiver
+risks a hard `SRT_REJ_FILTER` reject — the `receiver_supports_fec` gate (G2) prevents
+that. When FEC is applied, `SRTO_PAYLOADSIZE` is reduced to leave room for the FEC
+extra header. Legacy producers omit `fec_capable`; consumers treat its absence as
+"unknown".
+
+The additive `supported_profiles` lists the SRT receive presets this engine offers
+(the v1 catalog: `balanced`, `low-latency`, `resilient`, `classic`,
+`low-latency-fec`), and `profile_catalog_version` is the semver of that catalog so a
+consumer can detect a preset set it does not understand. A profile is a named preset
+CeraUI expands to an SRT/bitrate config; the resolver and the Stream Tuning card read
+these to gate which presets the device shows. The active preset the running stream is
+under is echoed on the `status` event as `active_profile` (below). Legacy producers
+omit both keys; consumers treat their absence as "unknown — offer none".
 
 ### 10. `switch-audio` — client → server (request/response)
 
@@ -377,7 +419,7 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 
 | `type` | Trigger | Key fields |
 |--------|---------|-----------|
-| `status` | stream state change + heartbeat; egress-spool buffering transition / disk-usage warning | `state`, `streaming`, `active_input?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?` |
+| `status` | stream state change + heartbeat; egress-spool buffering transition / disk-usage warning | `state`, `streaming`, `active_input?`, `active_profile?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?` |
 | `switch` | active input changed (manual or failover) | `active_input`, `mode`, `reason`, `media_class?` |
 | `device` | `GstDeviceMonitor` hotplug | `change: "added"\|"removed"`, `device` |
 | `bitrate` | adaptive controller adjusted encode bitrate | `current_bitrate`, `max_bitrate` |
@@ -510,6 +552,7 @@ pinned by the bindings impl (Task 31).
 | `0.1.0` | Initial v1 schema: 8 methods, 7 events, 2-tier error codes, binary preview format. |
 | `0.2.0` | `get-capabilities` method (additive, not in `V1_METHODS`). |
 | `0.3.0` | `switch-audio` method + `switch.media_class` on switch event + `reload-config.audio.delay_ms` + `get-capabilities.audio_live_switch` flag + `cerastream.audio.device_not_found` Tier-1 error code. All additive; `V1_METHODS` count stays at 8. npm package `@ceralive/cerastream` bumped to `2026.6.2`. |
+| `0.3.0` (cont.) | SRT receive profiles, additive-optional under the same `0.3.0` (no bump — legacy bytes still decode): `get-capabilities.{latency_range,fec_capable,supported_profiles,profile_catalog_version}` + `srt.{latency_max_ms,fec,receiver_supports_fec}` + `status.active_profile`. `supported_profiles` advertises the v1 preset catalog (`balanced`, `low-latency`, `resilient`, `classic`, `low-latency-fec`); `fec_capable` is now `true`. |
 
 ---
 

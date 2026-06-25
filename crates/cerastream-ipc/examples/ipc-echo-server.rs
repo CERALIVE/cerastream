@@ -137,6 +137,10 @@ impl EngineControl for DemoEngine {
                 default_framerate: 30,
             }],
             audio_live_switch: Some(true),
+            latency_range: None,
+            fec_capable: None,
+            supported_profiles: None,
+            profile_catalog_version: None,
         })
     }
 }

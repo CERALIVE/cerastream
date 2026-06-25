@@ -31,7 +31,10 @@ fn main() {
         .allowlist_type("SRT.*")
         .allowlist_type("CBytePerfMon")
         // SRTO_* socket options, SRT_REJ_* reject reasons, SRT_REJX_* access
-        // -control rejects (the latter are `#define`s in access_control.h).
+        // -control rejects (the latter are `#define`s in access_control.h). The
+        // `SRTO_.*` wildcard covers every option `src/srt.rs` sets, including
+        // SRTO_PACKETFILTER + SRTO_PAYLOADSIZE (the FEC packet-filter pair, libsrt
+        // >= 1.4.0) alongside SRTO_LATENCY/SRTO_MAXBW/SRTO_STREAMID/etc.
         .allowlist_var("SRTO_.*")
         .allowlist_var("SRT_REJ.*")
         .allowlist_var("SRT_INVALID_SOCK")

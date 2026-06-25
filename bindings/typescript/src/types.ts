@@ -38,8 +38,16 @@ export const srtConfigSchema = z.object({
 	host: z.string(),
 	port: z.number().int().min(1).max(65535),
 	streamid: z.string().optional(),
+	// Continuous device-side latency wired to SRTO_LATENCY, applied on (re)connect.
 	latency_ms: z.number().int().min(100).max(10_000),
+	// Receiver-advertised ceiling; latency_ms is clamped to it. Additive/optional.
+	latency_max_ms: z.number().int().min(100).max(10_000).optional(),
 	reduced_packet_size: z.boolean().optional(),
+	// SRT FEC packet-filter config (sender full config). Wired to SRTO_PACKETFILTER
+	// on (re)connect, but ONLY when receiver_supports_fec is true (G2). Additive.
+	fec: z.string().optional(),
+	// Receiver affirmatively known FEC-capable; gates `fec`. Additive (default off).
+	receiver_supports_fec: z.boolean().optional(),
 });
 export type SrtConfig = z.infer<typeof srtConfigSchema>;
 

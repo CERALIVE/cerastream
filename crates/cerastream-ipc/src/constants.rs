@@ -42,6 +42,42 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// in the TS bindings and CeraUI's `AUDIO_DELAY_MAX` (`streaming.schema.ts`).
 pub const AUDIO_DELAY_MAX_MS: u32 = 2000;
 
+/// SRT receive-latency capability range (ms) reported by `get-capabilities`
+/// (`latency_range`). Latency is a CONTINUOUS operator control wired to
+/// `SRTO_LATENCY`, applied on (re)connect; CeraUI renders these as a slider's
+/// min / default / max. `MAX` is the device-side recommended ceiling — an actual
+/// receiver may advertise a lower cap, which clamps the applied value. Mirrors
+/// `LATENCY_MIN_MS` / `LATENCY_DEFAULT_MS` / `LATENCY_MAX_MS` in the TS bindings.
+pub const LATENCY_MIN_MS: u32 = 100;
+pub const LATENCY_DEFAULT_MS: u32 = 1500;
+pub const LATENCY_MAX_MS: u32 = 5000;
+
+/// Recommended SRT FEC sender full-config string for `SrtConfig.fec`. The sender
+/// defines the complete matrix (staircase 10×10, ARQ on-request); a CeraLive
+/// receiver sets just `fec` and adopts it (one-sided negotiation). Set on the
+/// egress socket's `SRTO_PACKETFILTER` ONLY against a known FEC-capable receiver.
+/// Mirrors `DEFAULT_FEC_CONFIG` in the TS bindings.
+pub const DEFAULT_FEC_CONFIG: &str = "fec,layout:staircase,rows:10,cols:10,arq:onreq";
+
+/// The v1 SRT receive-profile catalog: the preset ids `get-capabilities`
+/// advertises in `supported_profiles`. A profile is a named preset CeraUI expands
+/// to an SRT/bitrate config; the resolver and the Stream Tuning card read this
+/// list to gate which presets the device offers. Mirrors `SUPPORTED_PROFILES` in
+/// the TS bindings.
+pub const SUPPORTED_PROFILES: [&str; 5] = [
+    "balanced",
+    "low-latency",
+    "resilient",
+    "classic",
+    "low-latency-fec",
+];
+
+/// Version of the profile catalog [`SUPPORTED_PROFILES`] comes from (semver),
+/// echoed by `get-capabilities` as `profile_catalog_version`. Bumped when the
+/// preset set or any preset's meaning changes, so a consumer can detect a catalog
+/// it does not understand. Mirrors `PROFILE_CATALOG_VERSION` in the TS bindings.
+pub const PROFILE_CATALOG_VERSION: &str = "1.0.0";
+
 #[cfg(test)]
 mod tests {
     use super::*;

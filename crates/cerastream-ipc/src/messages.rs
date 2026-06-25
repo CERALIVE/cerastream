@@ -6,6 +6,12 @@
 
 use serde::{Deserialize, Serialize};
 
+/// `skip_serializing_if` predicate for a `bool` that defaults `false`: keeps an
+/// additive flag off the wire (legacy-byte-identical) unless it is `true`.
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 // ---- shared domain enums (schema.md "v1 messages" shared fragments) ----
 
 /// Stream lifecycle state (`streamStateSchema`).
@@ -100,11 +106,30 @@ pub struct SrtConfig {
     /// Optional SRT stream id (`SRTO_STREAMID`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streamid: Option<String>,
-    /// SRT receive latency in milliseconds.
+    /// SRT receive latency in milliseconds. Continuous operator control wired to
+    /// `SRTO_LATENCY`, applied on (re)connect (NOT a live mid-stream mutation).
     pub latency_ms: u32,
+    /// Receiver-advertised latency ceiling (ms). When present, `latency_ms` is
+    /// clamped to it before reaching `SRTO_LATENCY`. Additive (v1); absent on
+    /// legacy callers ⇒ no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_max_ms: Option<u32>,
     /// Use the reduced (1128-byte) payload size instead of the full 1316.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduced_packet_size: Option<bool>,
+    /// SRT FEC packet-filter config (the sender full config string, e.g.
+    /// `fec,layout:staircase,rows:10,cols:10,arq:onreq`). Wired to
+    /// `SRTO_PACKETFILTER` on (re)connect, but ONLY when
+    /// [`Self::receiver_supports_fec`] is also `true`. Additive (v1); `None` ⇒
+    /// FEC off (legacy callers omit it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fec: Option<String>,
+    /// Whether the receiver is affirmatively known to support FEC. The device is
+    /// the SRT initiator, so a packet filter set against an unknown/manual
+    /// receiver risks a hard `SRT_REJ_FILTER` reject — FEC is gated on this flag
+    /// (G2). Additive (v1); defaults `false` and stays off the wire when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub receiver_supports_fec: bool,
 }
 
 /// Bitrate / balancer config (`bitrateConfigSchema`). `balancer` defaults to
@@ -466,6 +491,20 @@ pub struct BitrateRangeCaps {
     pub unit: String,
 }
 
+/// SRT receive-latency capability range (`latencyRangeCapsSchema`), in
+/// milliseconds. A CONTINUOUS control (not discrete buckets): CeraUI renders it
+/// as a slider with these bounds and default. `max` is the device-recommended
+/// ceiling; a receiver may advertise a lower cap that clamps the applied value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyRangeCaps {
+    /// Minimum selectable latency (ms).
+    pub min: u32,
+    /// Default latency (ms) — the slider's initial value.
+    pub default: u32,
+    /// Maximum recommended latency (ms).
+    pub max: u32,
+}
+
 /// Tier-3 encoder capabilities (`encoderCapsSchema`). `codecs` carries the codec
 /// id strings (e.g. `"h264"`, `"h265"`) the platform can encode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -503,6 +542,10 @@ pub struct VideoSourceCap {
 ///
 /// Additive (Phase 1.5): `audio_live_switch` flag indicates the engine supports
 /// live audio switching (Task 20). Absent on legacy producers.
+///
+/// Additive (srt-receive-profiles): `supported_profiles` lists the SRT receive
+/// presets this engine offers and `profile_catalog_version` versions that list, so
+/// CeraUI can gate which presets it shows and detect a catalog it does not know.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetCapabilitiesResult {
     /// Tier-1 platform-level capabilities.
@@ -515,6 +558,25 @@ pub struct GetCapabilitiesResult {
     /// Absent on legacy producers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_live_switch: Option<bool>,
+    /// Additive: SRT receive-latency range for the device-side latency control.
+    /// Absent on legacy producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_range: Option<LatencyRangeCaps>,
+    /// Additive: whether this engine can encode FEC on the egress SRT socket
+    /// (`SRTO_PACKETFILTER`). `Some(false)` ⇒ FEC understood but not yet offered;
+    /// `Some(true)` ⇒ FEC encode available; `None` ⇒ legacy producer (unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fec_capable: Option<bool>,
+    /// Additive: the SRT receive profiles this engine offers, as preset id strings
+    /// (the v1 catalog: `balanced`, `low-latency`, `resilient`, `classic`,
+    /// `low-latency-fec`). Absent on legacy producers (treat as "unknown — offer
+    /// none").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_profiles: Option<Vec<String>>,
+    /// Additive: semver of the profile catalog [`Self::supported_profiles`] comes
+    /// from. Absent on legacy producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_catalog_version: Option<String>,
 }
 
 #[cfg(test)]
@@ -671,6 +733,20 @@ mod tests {
                 },
             ],
             audio_live_switch: Some(true),
+            latency_range: Some(LatencyRangeCaps {
+                min: 100,
+                default: 1500,
+                max: 5000,
+            }),
+            fec_capable: Some(true),
+            supported_profiles: Some(vec![
+                "balanced".into(),
+                "low-latency".into(),
+                "resilient".into(),
+                "classic".into(),
+                "low-latency-fec".into(),
+            ]),
+            profile_catalog_version: Some("1.0.0".into()),
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -678,6 +754,16 @@ mod tests {
         assert!(v["platform"].is_object());
         assert!(v["encoder"].is_object());
         assert!(v["sources"].is_array());
+
+        assert_eq!(v["latency_range"]["min"], 100);
+        assert_eq!(v["latency_range"]["default"], 1500);
+        assert_eq!(v["latency_range"]["max"], 5000);
+
+        assert_eq!(v["fec_capable"], true);
+
+        assert_eq!(v["supported_profiles"][0], "balanced");
+        assert_eq!(v["supported_profiles"][4], "low-latency-fec");
+        assert_eq!(v["profile_catalog_version"], "1.0.0");
 
         assert_eq!(v["platform"]["supports_h265"], true);
         assert_eq!(v["platform"]["hardware_accelerated"], true);
@@ -724,6 +810,10 @@ mod tests {
                 default_framerate: 30,
             }],
             audio_live_switch: Some(true),
+            latency_range: None,
+            fec_capable: None,
+            supported_profiles: None,
+            profile_catalog_version: None,
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -764,6 +854,10 @@ mod tests {
             },
             sources: vec![],
             audio_live_switch: Some(true),
+            latency_range: None,
+            fec_capable: None,
+            supported_profiles: None,
+            profile_catalog_version: None,
         };
 
         let wire = serde_json::to_string(&r).unwrap();
@@ -792,5 +886,144 @@ mod tests {
             !reencoded.contains("audio_live_switch"),
             "None must not serialize (skip_serializing_if)"
         );
+    }
+
+    #[test]
+    fn get_capabilities_latency_range_is_additive_and_back_compat() {
+        let legacy = r#"{"platform":{"supports_h265":true,"hardware_accelerated":true,"max_resolution":"1920x1080"},"encoder":{"codecs":["h264"],"bitrate_range":{"min":500,"max":6000,"unit":"kbps"}},"sources":[]}"#;
+        let decoded: GetCapabilitiesResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            decoded.latency_range, None,
+            "legacy result without latency_range deserializes with None"
+        );
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(
+            !reencoded.contains("latency_range"),
+            "absent latency_range must not serialize"
+        );
+
+        let range = LatencyRangeCaps {
+            min: 100,
+            default: 1500,
+            max: 5000,
+        };
+        let wire = serde_json::to_value(&range).unwrap();
+        assert_eq!(wire, json!({ "min": 100, "default": 1500, "max": 5000 }));
+        let back: LatencyRangeCaps = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, range, "latency_range round-trips");
+    }
+
+    #[test]
+    fn srt_config_latency_max_ms_is_additive() {
+        // Legacy callers omit latency_max_ms entirely; it must still deserialize.
+        let legacy: SrtConfig =
+            serde_json::from_value(json!({ "host": "relay", "port": 8890, "latency_ms": 2000 }))
+                .unwrap();
+        assert_eq!(legacy.latency_max_ms, None);
+        let reencoded = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !reencoded.contains("latency_max_ms"),
+            "absent latency_max_ms must not serialize"
+        );
+
+        let capped: SrtConfig = serde_json::from_value(
+            json!({ "host": "relay", "port": 8890, "latency_ms": 2000, "latency_max_ms": 3500 }),
+        )
+        .unwrap();
+        assert_eq!(
+            capped.latency_max_ms,
+            Some(3500),
+            "latency_max_ms round-trips"
+        );
+        let v = serde_json::to_value(&capped).unwrap();
+        assert_eq!(v["latency_max_ms"], 3500);
+    }
+
+    #[test]
+    fn srt_config_fec_is_additive_and_back_compat() {
+        // Legacy callers omit fec + receiver_supports_fec; both must default to
+        // off and stay off the wire (byte-identical to a pre-FEC caller).
+        let legacy: SrtConfig =
+            serde_json::from_value(json!({ "host": "relay", "port": 8890, "latency_ms": 2000 }))
+                .unwrap();
+        assert_eq!(legacy.fec, None);
+        assert!(!legacy.receiver_supports_fec);
+        let reencoded = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !reencoded.contains("fec"),
+            "absent fec/receiver_supports_fec must not serialize"
+        );
+
+        let with_fec: SrtConfig = serde_json::from_value(json!({
+            "host": "relay",
+            "port": 8890,
+            "latency_ms": 2000,
+            "fec": "fec,layout:staircase,rows:10,cols:10,arq:onreq",
+            "receiver_supports_fec": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            with_fec.fec.as_deref(),
+            Some("fec,layout:staircase,rows:10,cols:10,arq:onreq")
+        );
+        assert!(with_fec.receiver_supports_fec);
+        let v = serde_json::to_value(&with_fec).unwrap();
+        assert_eq!(v["fec"], "fec,layout:staircase,rows:10,cols:10,arq:onreq");
+        assert_eq!(v["receiver_supports_fec"], true);
+    }
+
+    #[test]
+    fn get_capabilities_fec_capable_is_additive_and_back_compat() {
+        let legacy = r#"{"platform":{"supports_h265":true,"hardware_accelerated":true,"max_resolution":"1920x1080"},"encoder":{"codecs":["h264"],"bitrate_range":{"min":500,"max":6000,"unit":"kbps"}},"sources":[]}"#;
+        let decoded: GetCapabilitiesResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            decoded.fec_capable, None,
+            "legacy result without fec_capable deserializes with None"
+        );
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(
+            !reencoded.contains("fec_capable"),
+            "absent fec_capable must not serialize"
+        );
+
+        let mut caps = decoded;
+        caps.fec_capable = Some(true);
+        let v = serde_json::to_value(&caps).unwrap();
+        assert_eq!(v["fec_capable"], true);
+        let back: GetCapabilitiesResult = serde_json::from_value(v).unwrap();
+        assert_eq!(back.fec_capable, Some(true), "fec_capable round-trips");
+    }
+
+    #[test]
+    fn get_capabilities_profiles_are_additive_and_back_compat() {
+        let legacy = r#"{"platform":{"supports_h265":true,"hardware_accelerated":true,"max_resolution":"1920x1080"},"encoder":{"codecs":["h264"],"bitrate_range":{"min":500,"max":6000,"unit":"kbps"}},"sources":[]}"#;
+        let decoded: GetCapabilitiesResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.supported_profiles, None);
+        assert_eq!(decoded.profile_catalog_version, None);
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(
+            !reencoded.contains("supported_profiles"),
+            "absent supported_profiles must not serialize"
+        );
+        assert!(
+            !reencoded.contains("profile_catalog_version"),
+            "absent profile_catalog_version must not serialize"
+        );
+
+        let mut caps = decoded;
+        caps.supported_profiles = Some(vec![
+            "balanced".into(),
+            "low-latency".into(),
+            "resilient".into(),
+            "classic".into(),
+            "low-latency-fec".into(),
+        ]);
+        caps.profile_catalog_version = Some("1.0.0".into());
+        let v = serde_json::to_value(&caps).unwrap();
+        assert_eq!(v["supported_profiles"][0], "balanced");
+        assert_eq!(v["supported_profiles"][4], "low-latency-fec");
+        assert_eq!(v["profile_catalog_version"], "1.0.0");
+        let back: GetCapabilitiesResult = serde_json::from_value(v).unwrap();
+        assert_eq!(back, caps, "profile fields round-trip");
     }
 }

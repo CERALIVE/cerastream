@@ -193,6 +193,15 @@ export const bitrateRangeCapsSchema = z.object({
 });
 export type BitrateRangeCaps = z.infer<typeof bitrateRangeCapsSchema>;
 
+// SRT receive-latency range (ms) for the device-side latency slider. Continuous
+// control (not discrete buckets): min/default/max bounds rendered by CeraUI.
+export const latencyRangeCapsSchema = z.object({
+	min: z.number().int(),
+	default: z.number().int(),
+	max: z.number().int(),
+});
+export type LatencyRangeCaps = z.infer<typeof latencyRangeCapsSchema>;
+
 export const encoderCapsSchema = z.object({
 	codecs: z.array(z.string()),
 	bitrate_range: bitrateRangeCapsSchema,
@@ -211,6 +220,10 @@ export const getCapabilitiesResultSchema = z.object({
 	encoder: encoderCapsSchema,
 	sources: z.array(videoSourceCapSchema),
 	audio_live_switch: z.boolean().optional(),
+	latency_range: latencyRangeCapsSchema.optional(),
+	fec_capable: z.boolean().optional(), // engine can encode FEC on egress (SRTO_PACKETFILTER)
+	supported_profiles: z.array(z.string()).optional(), // SRT receive presets the device offers
+	profile_catalog_version: z.string().optional(), // semver of the supported_profiles catalog
 });
 export type GetCapabilitiesResult = z.infer<typeof getCapabilitiesResultSchema>;
 

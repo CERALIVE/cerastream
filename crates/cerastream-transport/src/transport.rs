@@ -9,8 +9,29 @@ use std::fmt;
 pub const PAYLOAD_FULL: usize = 1316;
 /// Reduced SRT payload: 6 MPEG-TS packets (188 × 6). ceracoder's `-r` mode.
 pub const PAYLOAD_REDUCED: usize = 1128;
+/// One MPEG-TS packet. The SRT payload stays a whole multiple of this so a TS
+/// packet is never split across two SRT packets.
+pub const TS_PACKET_BYTES: usize = 188;
+/// SRT FEC packet-filter header overhead, in bytes. The FEC filter's
+/// `extraSize()` returns 4 (count of 32-bit words) — 16 bytes — which `libsrt`
+/// subtracts from the allowed `SRTO_PAYLOADSIZE` when a packet filter is set
+/// (`srt/docs/features/packet-filtering-and-fec.md` §828-837).
+pub const FEC_OVERHEAD_BYTES: usize = 16;
 /// Default SRT latency, matching ceracoder's `-l` default.
 pub const DEFAULT_LATENCY_MS: i32 = 2000;
+
+/// The operator-requested SRT latency resolved against the receiver-advertised
+/// maximum (`min(requested, latency_max_ms)`). `clamped` is `true` when the
+/// request exceeded the cap, so the connect path can report the negotiation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedLatency {
+    /// The operator-requested latency (ms).
+    pub requested: i32,
+    /// The latency actually applied to `SRTO_LATENCY` (ms), post-clamp.
+    pub applied: i32,
+    /// `true` when the request was clamped down to the receiver max.
+    pub clamped: bool,
+}
 
 /// Distilled congestion snapshot the bitrate controller consumes. Modelled on the
 /// SRT `CBytePerfMon` (`SRT_TRACEBSTATS`) fields ceracoder's balancers already use;
@@ -38,7 +59,21 @@ pub struct TransportConfig {
     pub port: u16,
     pub stream_id: Option<String>,
     pub latency_ms: i32,
+    /// Receiver-advertised latency ceiling (ms). When `Some`, `latency_ms` is
+    /// clamped to it before reaching `SRTO_LATENCY` (see [`Self::resolve_latency`]).
+    /// `None` ⇒ no cap (the operator value is used verbatim).
+    pub latency_max_ms: Option<u32>,
     pub payload_size: usize,
+    /// SRT FEC packet-filter config string (the sender full config, e.g.
+    /// `fec,layout:staircase,rows:10,cols:10,arq:onreq`). `None` ⇒ FEC off.
+    /// Applied to `SRTO_PACKETFILTER` ONLY when [`Self::receiver_supports_fec`]
+    /// is also `true` (see [`Self::fec_filter`]).
+    pub fec: Option<String>,
+    /// Whether the receiver is affirmatively known to support FEC. The device is
+    /// the SRT initiator, so a packet filter set against an unknown/manual
+    /// receiver risks a hard `SRT_REJ_FILTER` reject — FEC is therefore gated on
+    /// this capability flag (G2). Default `false`.
+    pub receiver_supports_fec: bool,
 }
 
 impl TransportConfig {
@@ -51,7 +86,10 @@ impl TransportConfig {
             port,
             stream_id: None,
             latency_ms: DEFAULT_LATENCY_MS,
+            latency_max_ms: None,
             payload_size: PAYLOAD_FULL,
+            fec: None,
+            receiver_supports_fec: false,
         }
     }
 
@@ -76,11 +114,92 @@ impl TransportConfig {
         self
     }
 
+    /// Set the receiver-advertised latency ceiling (ms). A configured
+    /// `latency_ms` above this is clamped down to it at connect time.
+    #[must_use]
+    pub fn with_latency_max_ms(mut self, max_ms: u32) -> Self {
+        self.latency_max_ms = Some(max_ms);
+        self
+    }
+
+    /// Resolve the operator-requested `latency_ms` against `latency_max_ms`.
+    ///
+    /// Latency is a CONTINUOUS value (not a discrete bucket): any `latency_ms`
+    /// passes through unchanged unless a receiver cap is set and the request
+    /// exceeds it, in which case it is clamped to the cap. This is the single
+    /// place the clamp decision is made, so both the connect path and tests read
+    /// the same result.
+    #[must_use]
+    pub fn resolve_latency(&self) -> ResolvedLatency {
+        let requested = self.latency_ms;
+        match self.latency_max_ms {
+            Some(max) if requested > max as i32 => ResolvedLatency {
+                requested,
+                applied: max as i32,
+                clamped: true,
+            },
+            _ => ResolvedLatency {
+                requested,
+                applied: requested,
+                clamped: false,
+            },
+        }
+    }
+
     /// Use the reduced 1128-byte payload (6 TS packets) — ceracoder's `-r`.
     #[must_use]
     pub fn reduced_packet_size(mut self) -> Self {
         self.payload_size = PAYLOAD_REDUCED;
         self
+    }
+
+    /// Set the SRT FEC packet-filter config (the sender full config string).
+    #[must_use]
+    pub fn with_fec(mut self, filter: impl Into<String>) -> Self {
+        self.fec = Some(filter.into());
+        self
+    }
+
+    /// Mark the receiver as affirmatively FEC-capable, unlocking the FEC gate.
+    #[must_use]
+    pub fn with_receiver_supports_fec(mut self, supported: bool) -> Self {
+        self.receiver_supports_fec = supported;
+        self
+    }
+
+    /// `true` only when a FEC filter is configured AND the receiver is known to
+    /// support FEC. This is the single G2 gate: FEC is never applied against an
+    /// unknown/manual receiver, where the device-as-initiator would be hard
+    /// `SRT_REJ_FILTER`-rejected.
+    #[must_use]
+    pub fn fec_active(&self) -> bool {
+        self.fec.is_some() && self.receiver_supports_fec
+    }
+
+    /// The FEC filter string to hand `SRTO_PACKETFILTER`, or `None` when FEC is
+    /// off or gated (receiver not known FEC-capable).
+    #[must_use]
+    pub fn fec_filter(&self) -> Option<&str> {
+        if self.fec_active() {
+            self.fec.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// The `srt_send` chunk size (and `SRTO_PAYLOADSIZE`) to use. With FEC active
+    /// the payload is reduced to the largest whole-TS-packet size that still
+    /// leaves room for the FEC extra header within the configured budget
+    /// (`packet-filtering-and-fec.md` §828-837); otherwise it is the configured
+    /// [`Self::payload_size`] unchanged (the non-FEC path is byte-identical).
+    #[must_use]
+    pub fn effective_payload_size(&self) -> usize {
+        if self.fec_active() {
+            let budget = self.payload_size.saturating_sub(FEC_OVERHEAD_BYTES);
+            ((budget / TS_PACKET_BYTES) * TS_PACKET_BYTES).max(TS_PACKET_BYTES)
+        } else {
+            self.payload_size
+        }
     }
 }
 

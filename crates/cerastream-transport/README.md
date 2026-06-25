@@ -109,6 +109,14 @@ then `srt_connect`. `send` segments the payload into `srt_send` chunks (1316 ful
 1128 reduced — ceracoder's `-r`). `stats` reads `srt_bstats(clear=1)` + the
 `SRTO_SNDDATA` send-buffer depth into [`TransportStats`].
 
+**FEC encode is capability-gated** (`set_fec_filter`): `SRTO_PACKETFILTER` is set to
+the sender full config (e.g. `fec,layout:staircase,rows:10,cols:10,arq:onreq`) ONLY
+when a `fec` config is present AND `receiver_supports_fec` is `true` — the device is
+the SRT initiator, so a packet filter against a non-FEC receiver risks a hard
+`SRT_REJ_FILTER` reject (G2). When applied, `SRTO_PAYLOADSIZE` (and the `srt_send`
+chunk size) is reduced to leave room for the FEC extra header
+(`effective_payload_size`). FEC is OFF by default; the non-FEC path is byte-identical.
+
 > `srt_startup` is called once per process and `srt_cleanup` is registered via
 > `atexit` — libsrt spawns a background GC thread, and exiting without joining it
 > (via `srt_cleanup`) faults. Do not remove the `atexit` registration.
