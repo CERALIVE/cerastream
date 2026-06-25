@@ -152,6 +152,8 @@ fn sample_start_params() -> StartParams {
             latency_ms: 2000,
             latency_max_ms: Some(8000),
             reduced_packet_size: Some(false),
+            fec: Some("fec,layout:staircase,rows:10,cols:10,arq:onreq".into()),
+            receiver_supports_fec: true,
         },
         bitrate: BitrateConfig {
             min_bitrate: 500,
@@ -360,6 +362,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 default: 1500,
                 max: 5000,
             }),
+            fec_capable: Some(true),
         },
     );
 

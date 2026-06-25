@@ -173,6 +173,35 @@ fn set_latency_flag(
     Ok(resolved.applied)
 }
 
+/// Apply the FEC packet filter on the egress socket — capability-gated.
+///
+/// FEC is set ONLY when [`TransportConfig::fec_active`] holds: a filter config is
+/// present AND the receiver is affirmatively known to support FEC. The device is
+/// the SRT initiator, so setting `SRTO_PACKETFILTER` against an unknown/manual
+/// receiver risks a hard `SRT_REJ_FILTER` reject; gating on the receiver
+/// capability avoids that (G2). When gated off this is a no-op and the socket is
+/// never touched, so a non-FEC receiver is never rejected.
+///
+/// When applied, `SRTO_PAYLOADSIZE` is reduced first (via `set_payload`) to leave
+/// room for the FEC extra header (`packet-filtering-and-fec.md` §828-837), then
+/// the full sender config is handed to `SRTO_PACKETFILTER` (via `set_filter`).
+/// Both effects are injectable so the gate + values are unit-testable without a
+/// real libsrt socket. Returns the filter actually applied (`None` ⇒ gated off).
+fn set_fec_filter(
+    cfg: &TransportConfig,
+    set_payload: impl FnOnce(i32) -> Result<(), i32>,
+    set_filter: impl FnOnce(&str) -> Result<(), i32>,
+) -> Result<Option<String>, i32> {
+    match cfg.fec_filter() {
+        Some(filter) => {
+            set_payload(cfg.effective_payload_size() as i32)?;
+            set_filter(filter)?;
+            Ok(Some(filter.to_string()))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Open an SRT connection mirroring `srt_client_connect`. Returns the live socket,
 /// or a [`TransportError::Connect`] carrying the SRT reject reason (or a negative
 /// local-setup code: `-1` resolve, `-2` socket create, `-4` sockopt) so the
@@ -220,6 +249,24 @@ pub fn connect(cfg: &TransportConfig) -> Result<ffi::SRTSOCKET, TransportError> 
             // SRTO_RETRANSMITALGO = 1 (reduced retransmission).
             let algo: i32 = 1;
             set_flag(sock, ffi::SRT_SOCKOPT_SRTO_RETRANSMITALGO, &algo)?;
+            set_fec_filter(
+                cfg,
+                |plsize| set_flag(sock, ffi::SRT_SOCKOPT_SRTO_PAYLOADSIZE, &plsize),
+                |filter| {
+                    let bytes = filter.as_bytes();
+                    let rc = ffi::srt_setsockflag(
+                        sock,
+                        ffi::SRT_SOCKOPT_SRTO_PACKETFILTER,
+                        bytes.as_ptr().cast::<c_void>(),
+                        bytes.len() as c_int,
+                    );
+                    if rc == 0 {
+                        Ok(())
+                    } else {
+                        Err(rc)
+                    }
+                },
+            )?;
             Ok(())
         })();
         if setup.is_err() {
@@ -446,6 +493,108 @@ mod latency_tests {
             .with_latency_max_ms(3500);
         let err = set_latency_flag(&cfg, |_| Err(-7)).unwrap_err();
         assert_eq!(err, -7, "a failed srt_setsockflag surfaces its error code");
+    }
+}
+
+#[cfg(test)]
+mod fec_tests {
+    use super::*;
+    use crate::transport::{PAYLOAD_FULL, TS_PACKET_BYTES};
+    use std::cell::Cell;
+    use std::cell::RefCell;
+
+    const SENDER_FEC: &str = "fec,layout:staircase,rows:10,cols:10,arq:onreq";
+
+    // `connect` applies the FEC packet filter through `set_fec_filter`, so these
+    // inject recording closures to assert the exact gate decision + values that
+    // reach `SRTO_PACKETFILTER` / `SRTO_PAYLOADSIZE` without a real libsrt socket
+    // — the same FFI-seam pattern as `set_latency_flag`.
+
+    #[test]
+    fn fec_applied_when_receiver_supports_fec() {
+        let cfg = TransportConfig::new("relay", 8890)
+            .with_fec(SENDER_FEC)
+            .with_receiver_supports_fec(true);
+        let seen_payload = Cell::new(None);
+        let seen_filter = RefCell::new(None);
+        let applied = set_fec_filter(
+            &cfg,
+            |pl| {
+                seen_payload.set(Some(pl));
+                Ok(())
+            },
+            |f| {
+                *seen_filter.borrow_mut() = Some(f.to_string());
+                Ok(())
+            },
+        )
+        .expect("setters succeed");
+
+        assert_eq!(
+            applied.as_deref(),
+            Some(SENDER_FEC),
+            "the full sender FEC config is applied"
+        );
+        assert_eq!(seen_filter.borrow().as_deref(), Some(SENDER_FEC));
+        let pl = seen_payload.get().expect("SRTO_PAYLOADSIZE is set for FEC");
+        assert!(
+            pl < PAYLOAD_FULL as i32,
+            "payload {pl} must be reduced below the {PAYLOAD_FULL}-byte default to leave room for FEC overhead"
+        );
+        assert_eq!(
+            pl % TS_PACKET_BYTES as i32,
+            0,
+            "payload stays a whole multiple of 188 (TS packet)"
+        );
+    }
+
+    #[test]
+    fn fec_not_applied_when_receiver_not_fec() {
+        // FEC profile (filter present) but the receiver is NOT known FEC-capable:
+        // the filter must NOT be set — neither sockopt is touched — so the
+        // device-as-initiator is never SRT_REJ_FILTER-rejected (G2).
+        let cfg = TransportConfig::new("relay", 8890)
+            .with_fec(SENDER_FEC)
+            .with_receiver_supports_fec(false);
+        let applied = set_fec_filter(
+            &cfg,
+            |_| panic!("SRTO_PAYLOADSIZE must not be set when the receiver is not FEC-capable"),
+            |_| panic!("SRTO_PACKETFILTER must not be set when the receiver is not FEC-capable"),
+        )
+        .expect("gated-off is not an error");
+        assert!(
+            applied.is_none(),
+            "no filter applied ⇒ no connection rejection risk"
+        );
+    }
+
+    #[test]
+    fn fec_off_by_default() {
+        let cfg = TransportConfig::new("relay", 8890);
+        let applied = set_fec_filter(
+            &cfg,
+            |_| panic!("no payload change when FEC is off"),
+            |_| panic!("no filter set when FEC is off"),
+        )
+        .expect("FEC-off is not an error");
+        assert!(applied.is_none());
+        assert_eq!(
+            cfg.effective_payload_size(),
+            PAYLOAD_FULL,
+            "FEC-off payload is byte-identical to the default"
+        );
+    }
+
+    #[test]
+    fn fec_filter_failure_propagates() {
+        let cfg = TransportConfig::new("relay", 8890)
+            .with_fec(SENDER_FEC)
+            .with_receiver_supports_fec(true);
+        let err = set_fec_filter(&cfg, |_| Ok(()), |_| Err(-14)).unwrap_err();
+        assert_eq!(
+            err, -14,
+            "a failed SRTO_PACKETFILTER surfaces its error code"
+        );
     }
 }
 

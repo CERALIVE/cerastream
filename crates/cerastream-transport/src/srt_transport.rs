@@ -287,7 +287,10 @@ impl SrtTransport {
 
 impl Transport for SrtTransport {
     fn start(&self, cfg: &TransportConfig) -> Result<(), TransportError> {
-        let payload_size = cfg.payload_size;
+        // FEC reduces the per-packet payload to leave room for its extra header;
+        // the chunk size must match what `connect` hands SRTO_PAYLOADSIZE. With
+        // FEC off this is the configured `payload_size` unchanged.
+        let payload_size = cfg.effective_payload_size();
         self.start_inner(|| {
             let socket = srt::connect(cfg)?;
             Ok(SrtHandle::Live {

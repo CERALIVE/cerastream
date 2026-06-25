@@ -221,6 +221,7 @@ export const getCapabilitiesResultSchema = z.object({
 	sources: z.array(videoSourceCapSchema),
 	audio_live_switch: z.boolean().optional(),
 	latency_range: latencyRangeCapsSchema.optional(),
+	fec_capable: z.boolean().optional(), // engine can encode FEC on egress (SRTO_PACKETFILTER)
 });
 export type GetCapabilitiesResult = z.infer<typeof getCapabilitiesResultSchema>;
 

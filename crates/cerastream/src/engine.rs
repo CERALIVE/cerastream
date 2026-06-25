@@ -616,6 +616,11 @@ impl Engine {
         if params.srt.reduced_packet_size == Some(true) {
             cfg = cfg.reduced_packet_size();
         }
+        if let Some(filter) = &params.srt.fec {
+            cfg = cfg
+                .with_fec(filter.clone())
+                .with_receiver_supports_fec(params.srt.receiver_supports_fec);
+        }
         cfg
     }
 
@@ -1380,6 +1385,7 @@ impl EngineControl for Engine {
                 default: cerastream_ipc::constants::LATENCY_DEFAULT_MS,
                 max: cerastream_ipc::constants::LATENCY_MAX_MS,
             }),
+            fec_capable: Some(false),
         })
     }
 }
@@ -2033,6 +2039,8 @@ mod tests {
                 latency_ms: 200,
                 latency_max_ms: None,
                 reduced_packet_size: None,
+                fec: None,
+                receiver_supports_fec: false,
             },
             bitrate: IpcBitrate {
                 min_bitrate: 500,

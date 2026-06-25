@@ -102,6 +102,7 @@ cargo test   -p cerastream-transport  --features rist          # sender↔receiv
 | Process supervision, watchdog, in-process reconnect on send failure | [`docs/adr/ADR-0005-supervision.md`](docs/adr/ADR-0005-supervision.md) |
 | RTMP(S) egress (TS→FLV via `rtmp2sink`) | `crates/cerastream-transport/src/rtmp.rs` (`Rtmp`, `RtmpConfig`, `make_rtmp`); H.264+AAC only, no H.265-over-RTMP |
 | RIST simple-profile egress (librist FFI, no MITM) | `crates/cerastream-transport/src/rist.rs` (`Rist`, `imp` module) + `src/rist_ffi.rs` + `build.rs::generate_rist_bindings`; behind the `rist` feature. Reached as `relay_protocol = rist` via `make_transport`. Even data port required (RTCP on port+1). |
+| SRT FEC encode (capability-gated `SRTO_PACKETFILTER`) | `crates/cerastream-transport/src/srt.rs::set_fec_filter` (G2 gate + `SRTO_PAYLOADSIZE` reduction) + `TransportConfig::{fec,receiver_supports_fec,fec_filter,effective_payload_size}` in `src/transport.rs`; IPC `SrtConfig.{fec,receiver_supports_fec}` + `GetCapabilitiesResult.fec_capable` in `crates/cerastream-ipc/src/messages.rs`; `DEFAULT_FEC_CONFIG` in `constants.rs`; forwarded by `engine.rs::transport_config` |
 | GStreamer element availability gate (feeds Task 37 `.deb` Depends) | `crates/cerastream-transport/tests/check-gst-plugins.sh` (fail-closed on the required RTMP-egress chain) |
 | aarch64 cross-compile (reproducible sysroot: gcc-aarch64 + GStreamer + libsrt) | `ci/cross/` (`Dockerfile.aarch64` · `build-cross.sh` · [`README.md`](ci/cross/README.md)); CI job `cross-aarch64` in `.github/workflows/ci.yml` |
 | Per-platform hardware encoder validation (HAL property mapping + real encode) | [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) + `tests/hw-smoke.sh` (per-board: PASS / gated exit 77 / FAIL) |
@@ -197,6 +198,22 @@ new value). When `start.srt.latency_max_ms` (a receiver-advertised ceiling) is s
 `TransportConfig::resolve_latency` clamps the request down to it before the
 sockopt and reports the clamp. Both `latency_max_ms` and `latency_range` are
 additive-optional; legacy producers/callers omit them.
+
+**SRT FEC encode (additive, capability-gated).** `get-capabilities` carries an
+additive optional `fec_capable: bool` (currently `false` — Todo 10 flips it true
+once the receiver descriptor lands). FEC is **device-side and sender-gated**:
+`start.srt.fec` carries the sender full-config string (default canonical
+`fec,layout:staircase,rows:10,cols:10,arq:onreq`, `DEFAULT_FEC_CONFIG` in
+`crates/cerastream-ipc/src/constants.rs`), set on the egress socket's
+`SRTO_PACKETFILTER` in `crates/cerastream-transport/src/srt.rs::set_fec_filter`
+on (re)connect. **G2 guardrail:** the filter is applied ONLY when
+`start.srt.receiver_supports_fec` is `true` — the device is the SRT initiator, so
+a packet filter against an unknown/manual receiver risks a hard `SRT_REJ_FILTER`
+reject (a filter-config conflict, proved one-sided in srtla Todo 7). When FEC is
+applied, `TransportConfig::effective_payload_size` reduces `SRTO_PAYLOADSIZE` (and
+the `srt_send` chunk size) to the largest whole-TS payload that leaves room for the
+FEC extra header (extraSize 4×32-bit = 16 bytes). `fec`, `receiver_supports_fec`,
+and `fec_capable` are all additive-optional; legacy producers/callers omit them.
 
 **`InputKind::UvcH265` [PARTIAL]** — added to `crates/cerastream-core/src/sources/spec.rs`.
 Reuses the dual-codec `libuvch264src` element (negotiated to `video/x-h265`), parses

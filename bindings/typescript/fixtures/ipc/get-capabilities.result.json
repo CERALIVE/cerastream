@@ -30,5 +30,6 @@
     "min": 100,
     "default": 1500,
     "max": 5000
-  }
+  },
+  "fec_capable": true
 }

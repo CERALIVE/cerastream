@@ -6,7 +6,9 @@
     "streamid": "publish/live/cera",
     "latency_ms": 2000,
     "latency_max_ms": 8000,
-    "reduced_packet_size": false
+    "reduced_packet_size": false,
+    "fec": "fec,layout:staircase,rows:10,cols:10,arq:onreq",
+    "receiver_supports_fec": true
   },
   "bitrate": {
     "min_bitrate": 500,

@@ -50,6 +50,15 @@ export const LATENCY_MIN_MS = 100;
 export const LATENCY_DEFAULT_MS = 1500;
 export const LATENCY_MAX_MS = 5000;
 
+/**
+ * Recommended SRT FEC sender full-config string for `srtConfig.fec`. The sender
+ * defines the complete matrix (staircase 10×10, ARQ on-request); a CeraLive
+ * receiver sets just `fec` and adopts it (one-sided negotiation). The device
+ * applies it to `SRTO_PACKETFILTER` ONLY against a known FEC-capable receiver.
+ * Mirrors the Rust `DEFAULT_FEC_CONFIG`.
+ */
+export const DEFAULT_FEC_CONFIG = "fec,layout:staircase,rows:10,cols:10,arq:onreq" as const;
+
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */
 export const CERASTREAM_BIN = "cerastream" as const;
 

@@ -115,6 +115,8 @@ export const startParamsSchema = z.object({
     latency_ms: z.number().int().min(100).max(10_000),         // continuous; SRTO_LATENCY, applied on (re)connect
     latency_max_ms: z.number().int().min(100).max(10_000).optional(), // receiver cap; clamps latency_ms (additive)
     reduced_packet_size: z.boolean().optional(),
+    fec: z.string().optional(),                  // SRTO_PACKETFILTER sender config; gated on receiver_supports_fec (additive)
+    receiver_supports_fec: z.boolean().optional(), // G2 gate: set fec only against a known FEC-capable receiver (additive)
   }),
   bitrate: z.object({
     min_bitrate: z.number().int().min(1),
@@ -348,6 +350,7 @@ export const getCapabilitiesResultSchema = z.object({
   sources: z.array(videoSourceCapSchema),
   audio_live_switch: z.boolean().optional(),        // additive (0.3.0): live audio switch support
   latency_range: latencyRangeCapsSchema.optional(), // additive: device-side SRT latency control bounds
+  fec_capable: z.boolean().optional(),              // additive: engine can encode FEC on egress (SRTO_PACKETFILTER)
 });
 ```
 
@@ -358,6 +361,17 @@ device-side SRT receive-latency control — CeraUI renders it as a slider wired 
 `start.srt.latency_max_ms` is set (a receiver-advertised ceiling) the engine clamps
 `latency_ms` down to it. Legacy producers omit `latency_range`; consumers treat its
 absence as "no advertised range".
+
+The additive `fec_capable` flag advertises whether the engine can encode SRT FEC on
+the egress socket (`SRTO_PACKETFILTER`). FEC is **device-side and capability-gated**:
+`start.srt.fec` carries the sender full-config string (e.g.
+`fec,layout:staircase,rows:10,cols:10,arq:onreq`), but it is applied to
+`SRTO_PACKETFILTER` only when `start.srt.receiver_supports_fec` is `true`. The device
+is the SRT initiator, so setting a packet filter against an unknown/manual receiver
+risks a hard `SRT_REJ_FILTER` reject — the `receiver_supports_fec` gate (G2) prevents
+that. When FEC is applied, `SRTO_PAYLOADSIZE` is reduced to leave room for the FEC
+extra header. Legacy producers omit `fec_capable`; consumers treat its absence as
+"unknown".
 
 ### 10. `switch-audio` — client → server (request/response)
 

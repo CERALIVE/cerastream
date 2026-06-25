@@ -9,6 +9,14 @@ use std::fmt;
 pub const PAYLOAD_FULL: usize = 1316;
 /// Reduced SRT payload: 6 MPEG-TS packets (188 × 6). ceracoder's `-r` mode.
 pub const PAYLOAD_REDUCED: usize = 1128;
+/// One MPEG-TS packet. The SRT payload stays a whole multiple of this so a TS
+/// packet is never split across two SRT packets.
+pub const TS_PACKET_BYTES: usize = 188;
+/// SRT FEC packet-filter header overhead, in bytes. The FEC filter's
+/// `extraSize()` returns 4 (count of 32-bit words) — 16 bytes — which `libsrt`
+/// subtracts from the allowed `SRTO_PAYLOADSIZE` when a packet filter is set
+/// (`srt/docs/features/packet-filtering-and-fec.md` §828-837).
+pub const FEC_OVERHEAD_BYTES: usize = 16;
 /// Default SRT latency, matching ceracoder's `-l` default.
 pub const DEFAULT_LATENCY_MS: i32 = 2000;
 
@@ -56,6 +64,16 @@ pub struct TransportConfig {
     /// `None` ⇒ no cap (the operator value is used verbatim).
     pub latency_max_ms: Option<u32>,
     pub payload_size: usize,
+    /// SRT FEC packet-filter config string (the sender full config, e.g.
+    /// `fec,layout:staircase,rows:10,cols:10,arq:onreq`). `None` ⇒ FEC off.
+    /// Applied to `SRTO_PACKETFILTER` ONLY when [`Self::receiver_supports_fec`]
+    /// is also `true` (see [`Self::fec_filter`]).
+    pub fec: Option<String>,
+    /// Whether the receiver is affirmatively known to support FEC. The device is
+    /// the SRT initiator, so a packet filter set against an unknown/manual
+    /// receiver risks a hard `SRT_REJ_FILTER` reject — FEC is therefore gated on
+    /// this capability flag (G2). Default `false`.
+    pub receiver_supports_fec: bool,
 }
 
 impl TransportConfig {
@@ -70,6 +88,8 @@ impl TransportConfig {
             latency_ms: DEFAULT_LATENCY_MS,
             latency_max_ms: None,
             payload_size: PAYLOAD_FULL,
+            fec: None,
+            receiver_supports_fec: false,
         }
     }
 
@@ -131,6 +151,55 @@ impl TransportConfig {
     pub fn reduced_packet_size(mut self) -> Self {
         self.payload_size = PAYLOAD_REDUCED;
         self
+    }
+
+    /// Set the SRT FEC packet-filter config (the sender full config string).
+    #[must_use]
+    pub fn with_fec(mut self, filter: impl Into<String>) -> Self {
+        self.fec = Some(filter.into());
+        self
+    }
+
+    /// Mark the receiver as affirmatively FEC-capable, unlocking the FEC gate.
+    #[must_use]
+    pub fn with_receiver_supports_fec(mut self, supported: bool) -> Self {
+        self.receiver_supports_fec = supported;
+        self
+    }
+
+    /// `true` only when a FEC filter is configured AND the receiver is known to
+    /// support FEC. This is the single G2 gate: FEC is never applied against an
+    /// unknown/manual receiver, where the device-as-initiator would be hard
+    /// `SRT_REJ_FILTER`-rejected.
+    #[must_use]
+    pub fn fec_active(&self) -> bool {
+        self.fec.is_some() && self.receiver_supports_fec
+    }
+
+    /// The FEC filter string to hand `SRTO_PACKETFILTER`, or `None` when FEC is
+    /// off or gated (receiver not known FEC-capable).
+    #[must_use]
+    pub fn fec_filter(&self) -> Option<&str> {
+        if self.fec_active() {
+            self.fec.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// The `srt_send` chunk size (and `SRTO_PAYLOADSIZE`) to use. With FEC active
+    /// the payload is reduced to the largest whole-TS-packet size that still
+    /// leaves room for the FEC extra header within the configured budget
+    /// (`packet-filtering-and-fec.md` §828-837); otherwise it is the configured
+    /// [`Self::payload_size`] unchanged (the non-FEC path is byte-identical).
+    #[must_use]
+    pub fn effective_payload_size(&self) -> usize {
+        if self.fec_active() {
+            let budget = self.payload_size.saturating_sub(FEC_OVERHEAD_BYTES);
+            ((budget / TS_PACKET_BYTES) * TS_PACKET_BYTES).max(TS_PACKET_BYTES)
+        } else {
+            self.payload_size
+        }
     }
 }
 

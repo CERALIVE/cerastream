@@ -52,6 +52,13 @@ pub const LATENCY_MIN_MS: u32 = 100;
 pub const LATENCY_DEFAULT_MS: u32 = 1500;
 pub const LATENCY_MAX_MS: u32 = 5000;
 
+/// Recommended SRT FEC sender full-config string for `SrtConfig.fec`. The sender
+/// defines the complete matrix (staircase 10×10, ARQ on-request); a CeraLive
+/// receiver sets just `fec` and adopts it (one-sided negotiation). Set on the
+/// egress socket's `SRTO_PACKETFILTER` ONLY against a known FEC-capable receiver.
+/// Mirrors `DEFAULT_FEC_CONFIG` in the TS bindings.
+pub const DEFAULT_FEC_CONFIG: &str = "fec,layout:staircase,rows:10,cols:10,arq:onreq";
+
 #[cfg(test)]
 mod tests {
     use super::*;
