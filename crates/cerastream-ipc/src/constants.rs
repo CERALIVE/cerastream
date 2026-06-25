@@ -59,6 +59,25 @@ pub const LATENCY_MAX_MS: u32 = 5000;
 /// Mirrors `DEFAULT_FEC_CONFIG` in the TS bindings.
 pub const DEFAULT_FEC_CONFIG: &str = "fec,layout:staircase,rows:10,cols:10,arq:onreq";
 
+/// The v1 SRT receive-profile catalog: the preset ids `get-capabilities`
+/// advertises in `supported_profiles`. A profile is a named preset CeraUI expands
+/// to an SRT/bitrate config; the resolver and the Stream Tuning card read this
+/// list to gate which presets the device offers. Mirrors `SUPPORTED_PROFILES` in
+/// the TS bindings.
+pub const SUPPORTED_PROFILES: [&str; 5] = [
+    "balanced",
+    "low-latency",
+    "resilient",
+    "classic",
+    "low-latency-fec",
+];
+
+/// Version of the profile catalog [`SUPPORTED_PROFILES`] comes from (semver),
+/// echoed by `get-capabilities` as `profile_catalog_version`. Bumped when the
+/// preset set or any preset's meaning changes, so a consumer can detect a catalog
+/// it does not understand. Mirrors `PROFILE_CATALOG_VERSION` in the TS bindings.
+pub const PROFILE_CATALOG_VERSION: &str = "1.0.0";
+
 #[cfg(test)]
 mod tests {
     use super::*;

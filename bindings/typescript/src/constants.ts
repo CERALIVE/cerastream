@@ -59,6 +59,27 @@ export const LATENCY_MAX_MS = 5000;
  */
 export const DEFAULT_FEC_CONFIG = "fec,layout:staircase,rows:10,cols:10,arq:onreq" as const;
 
+/**
+ * The v1 SRT receive-profile catalog: the preset ids `get-capabilities`
+ * advertises in `supported_profiles`. A profile is a named preset CeraUI expands
+ * to an SRT/bitrate config; the resolver and the Stream Tuning card read this list
+ * to gate which presets the device offers. Mirrors the Rust `SUPPORTED_PROFILES`.
+ */
+export const SUPPORTED_PROFILES = [
+	"balanced",
+	"low-latency",
+	"resilient",
+	"classic",
+	"low-latency-fec",
+] as const;
+
+/**
+ * Version of the profile catalog {@link SUPPORTED_PROFILES} comes from (semver),
+ * echoed by `get-capabilities` as `profile_catalog_version`. Bumped when the preset
+ * set or any preset's meaning changes. Mirrors the Rust `PROFILE_CATALOG_VERSION`.
+ */
+export const PROFILE_CATALOG_VERSION = "1.0.0" as const;
+
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */
 export const CERASTREAM_BIN = "cerastream" as const;
 

@@ -17,10 +17,12 @@ import {
 const seq = z.number().int().nonnegative();
 
 /**
- * `status` event — stream state change + heartbeat. The four `buffering*` /
- * `spooled_bytes` / `data_headroom_bytes` / `disk_warning` fields are additive
- * (Task 32 egress-spool telemetry): absent on a plain heartbeat, present only on
- * a spool engage/drain transition or disk-usage warning.
+ * `status` event — stream state change + heartbeat. The trailing fields are
+ * additive: the `buffering*` / `spooled_bytes` / `data_headroom_bytes` /
+ * `disk_warning` egress-spool telemetry (Task 32) is absent on a plain heartbeat
+ * and present only on a spool engage/drain transition or disk-usage warning;
+ * `active_profile` (srt-receive-profiles) reports the profile/config the stream is
+ * running under and is absent on a legacy emitter or a bare state-only heartbeat.
  */
 export const statusEventSchema = z.object({
 	type: z.literal("status"),
@@ -28,6 +30,7 @@ export const statusEventSchema = z.object({
 	state: streamStateSchema,
 	streaming: z.boolean(),
 	active_input: z.string().optional(),
+	active_profile: z.string().optional(),
 	buffering: z.boolean().optional(),
 	spooled_bytes: z.number().int().nonnegative().optional(),
 	data_headroom_bytes: z.number().int().nonnegative().optional(),

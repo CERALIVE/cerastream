@@ -363,6 +363,14 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 max: 5000,
             }),
             fec_capable: Some(true),
+            supported_profiles: Some(vec![
+                "balanced".into(),
+                "low-latency".into(),
+                "resilient".into(),
+                "classic".into(),
+                "low-latency-fec".into(),
+            ]),
+            profile_catalog_version: Some("1.0.0".into()),
         },
     );
 
@@ -374,6 +382,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             state: StreamState::Streaming,
             streaming: true,
             active_input: Some("video0".into()),
+            active_profile: Some("balanced".into()),
             buffering: None,
             spooled_bytes: None,
             data_headroom_bytes: None,

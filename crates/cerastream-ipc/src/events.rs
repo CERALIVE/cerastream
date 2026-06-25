@@ -25,15 +25,22 @@ pub enum DeviceChange {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Event {
-    /// Stream state change + heartbeat. The four trailing fields are additive
-    /// (Task 32 egress-spool telemetry): absent on a plain heartbeat, present
-    /// only on a spool engage/drain transition or disk-usage warning.
+    /// Stream state change + heartbeat. The trailing fields are additive: the
+    /// egress-spool telemetry (Task 32) is absent on a plain heartbeat and present
+    /// only on a spool engage/drain transition or disk-usage warning;
+    /// `active_profile` (srt-receive-profiles) reports the profile/config the
+    /// stream is running under and is absent on legacy emitters.
     Status {
         seq: u64,
         state: StreamState,
         streaming: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_input: Option<String>,
+        /// The active SRT receive profile / config the stream is running under
+        /// (the `pipeline`/profile name `start` was called with). Absent on a
+        /// legacy emitter or a bare state-only heartbeat.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_profile: Option<String>,
         /// `true` while buffering to `/data` (all links down); `false` on drain.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         buffering: Option<bool>,
@@ -105,6 +112,31 @@ impl Event {
             state,
             streaming,
             active_input,
+            active_profile: None,
+            buffering: None,
+            spooled_bytes: None,
+            data_headroom_bytes: None,
+            disk_warning: None,
+        }
+    }
+
+    /// A `Status` heartbeat that also reports the currently-active profile/config
+    /// (the `pipeline`/profile name the stream was started with), in addition to
+    /// the optional active input. `seq` is filled by the bus at publish time;
+    /// `active_profile` is additive (a plain [`Self::status`] omits it).
+    #[must_use]
+    pub fn status_with_profile(
+        state: StreamState,
+        streaming: bool,
+        active_input: Option<String>,
+        active_profile: Option<String>,
+    ) -> Self {
+        Self::Status {
+            seq: 0,
+            state,
+            streaming,
+            active_input,
+            active_profile,
             buffering: None,
             spooled_bytes: None,
             data_headroom_bytes: None,
@@ -127,6 +159,7 @@ impl Event {
             state: StreamState::Streaming,
             streaming: true,
             active_input: None,
+            active_profile: None,
             buffering: Some(buffering),
             spooled_bytes: Some(spooled_bytes),
             data_headroom_bytes: Some(data_headroom_bytes),
@@ -269,6 +302,40 @@ mod tests {
         let wire = serde_json::to_string(&buffering).unwrap();
         let back: Event = serde_json::from_str(&wire).unwrap();
         assert_eq!(back, buffering);
+    }
+
+    #[test]
+    fn status_active_profile_is_additive_and_back_compat() {
+        // A plain heartbeat omits active_profile (skip_serializing_if), so a
+        // legacy consumer sees byte-identical state-only status.
+        let plain = Event::status(StreamState::Streaming, true, Some("video0".into()));
+        let v = serde_json::to_value(&plain).unwrap();
+        assert!(
+            v.get("active_profile").is_none(),
+            "absent active_profile must not serialize"
+        );
+
+        // A profile-carrying status reports it and round-trips.
+        let mut ev =
+            Event::status_with_profile(StreamState::Streaming, true, None, Some("balanced".into()));
+        ev.set_seq(7);
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["type"], "status");
+        assert_eq!(v["active_profile"], "balanced");
+        assert!(v.get("active_input").is_none());
+        let back: Event = serde_json::from_value(v).unwrap();
+        assert_eq!(back, ev, "active_profile round-trips");
+
+        // A legacy status without active_profile decodes with None.
+        let legacy = json!({ "type": "status", "seq": 1, "state": "streaming", "streaming": true });
+        let decoded: Event = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(
+            decoded,
+            Event::Status {
+                active_profile: None,
+                ..
+            }
+        ));
     }
 
     #[test]

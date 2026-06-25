@@ -200,8 +200,8 @@ sockopt and reports the clamp. Both `latency_max_ms` and `latency_range` are
 additive-optional; legacy producers/callers omit them.
 
 **SRT FEC encode (additive, capability-gated).** `get-capabilities` carries an
-additive optional `fec_capable: bool` (currently `false` — Todo 10 flips it true
-once the receiver descriptor lands). FEC is **device-side and sender-gated**:
+additive optional `fec_capable: bool` (now `Some(true)` — the engine offers FEC
+encode). FEC is **device-side and sender-gated**:
 `start.srt.fec` carries the sender full-config string (default canonical
 `fec,layout:staircase,rows:10,cols:10,arq:onreq`, `DEFAULT_FEC_CONFIG` in
 `crates/cerastream-ipc/src/constants.rs`), set on the egress socket's
@@ -214,6 +214,18 @@ applied, `TransportConfig::effective_payload_size` reduces `SRTO_PAYLOADSIZE` (a
 the `srt_send` chunk size) to the largest whole-TS payload that leaves room for the
 FEC extra header (extraSize 4×32-bit = 16 bytes). `fec`, `receiver_supports_fec`,
 and `fec_capable` are all additive-optional; legacy producers/callers omit them.
+
+**SRT receive profiles (additive).** `get-capabilities` carries an additive
+optional `supported_profiles: string[]` (the v1 preset catalog — `balanced`,
+`low-latency`, `resilient`, `classic`, `low-latency-fec`, from
+`SUPPORTED_PROFILES` in `crates/cerastream-ipc/src/constants.rs`) plus a
+`profile_catalog_version` semver (`PROFILE_CATALOG_VERSION`, `1.0.0`). A profile is
+a named preset CeraUI expands to an SRT/bitrate config; the resolver and the Stream
+Tuning card gate which presets they show on these. The active preset the running
+stream is under is echoed on the `status` event as `active_profile` (sourced from
+`start.pipeline`), emitted on the streaming status at start and on reconnect/drain
+resume. `supported_profiles`, `profile_catalog_version`, and `active_profile` are
+all additive-optional; legacy producers/callers omit them.
 
 **`InputKind::UvcH265` [PARTIAL]** — added to `crates/cerastream-core/src/sources/spec.rs`.
 Reuses the dual-codec `libuvch264src` element (negotiated to `video/x-h265`), parses

@@ -31,5 +31,13 @@
     "default": 1500,
     "max": 5000
   },
-  "fec_capable": true
+  "fec_capable": true,
+  "supported_profiles": [
+    "balanced",
+    "low-latency",
+    "resilient",
+    "classic",
+    "low-latency-fec"
+  ],
+  "profile_catalog_version": "1.0.0"
 }

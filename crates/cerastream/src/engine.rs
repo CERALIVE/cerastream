@@ -251,6 +251,10 @@ struct Session {
     bus_thread: Option<JoinHandle<()>>,
     session_id: String,
     active: String,
+    /// The active SRT receive profile / config the stream is running under (the
+    /// `start.pipeline` profile name), reported on the streaming `Status` stream
+    /// so CeraUI can show the operative config.
+    active_profile: String,
     /// Disk-backed egress spool ring (Task 29), present only when `[spool]
     /// enabled`. `None` ⇒ flag OFF ⇒ the appsink→transport path is byte-identical
     /// to a build without the spool. While online the ring is bypassed and stays
@@ -334,6 +338,7 @@ impl Session {
             bus_thread: None,
             session_id: String::new(),
             active: LEG_A.0.to_string(),
+            active_profile: String::new(),
             spool: None,
             draining: false,
             drain_first_packet: false,
@@ -598,6 +603,7 @@ impl Engine {
             bus_thread: None,
             session_id: String::new(),
             active: initial,
+            active_profile: params.pipeline.clone(),
             spool,
             draining: false,
             drain_first_packet: false,
@@ -809,7 +815,7 @@ impl Engine {
     /// supervision loop (no extra thread); the backoff sleeps run WITHOUT holding
     /// `inner` so the watchdog ping and other IPC calls keep progressing.
     pub fn reconnect_tick(&self) {
-        let (transport, cfg, mut controller, liveness, spool) = {
+        let (transport, cfg, mut controller, liveness, spool, active_profile) = {
             let inner = self.inner.lock();
             let Some(session) = inner.session.as_ref() else {
                 return;
@@ -828,6 +834,7 @@ impl Engine {
                 session.reconnect,
                 Arc::clone(&session.liveness),
                 session.spool.clone(),
+                session.active_profile.clone(),
             )
         };
 
@@ -859,7 +866,12 @@ impl Engine {
 
         match outcome {
             ReconnectOutcome::Reconnected { .. } => {
-                self.publish(Event::status(StreamState::Streaming, true, None));
+                self.publish(Event::status_with_profile(
+                    StreamState::Streaming,
+                    true,
+                    None,
+                    Some(active_profile),
+                ));
             }
             ReconnectOutcome::Exhausted { .. } | ReconnectOutcome::Permanent { .. } => {
                 self.publish(Event::Error {
@@ -885,7 +897,7 @@ impl Engine {
     /// (set by `reconnect_tick` on recovery). The blocking `transport.send`s run
     /// WITHOUT holding `inner`, mirroring `reconnect_tick`.
     pub fn drain_tick(&self) {
-        let (transport, spool, mut first_packet) = {
+        let (transport, spool, mut first_packet, active_profile) = {
             let inner = self.inner.lock();
             let Some(session) = inner.session.as_ref() else {
                 return;
@@ -900,6 +912,7 @@ impl Engine {
                 Arc::clone(&session.transport),
                 spool,
                 session.drain_first_packet,
+                session.active_profile.clone(),
             )
         };
 
@@ -945,7 +958,12 @@ impl Engine {
         }
 
         if matches!(result, DrainBatch::Done | DrainBatch::ReadFailed) {
-            self.publish(Event::status(StreamState::Streaming, true, None));
+            self.publish(Event::status_with_profile(
+                StreamState::Streaming,
+                true,
+                None,
+                Some(active_profile),
+            ));
         }
     }
 
@@ -1112,6 +1130,7 @@ impl EngineControl for Engine {
         self.spawn_threads(&mut session, algo);
 
         let active = session.active.clone();
+        let active_profile = session.active_profile.clone();
         let session_id;
         {
             let mut inner = self.inner.lock();
@@ -1122,7 +1141,12 @@ impl EngineControl for Engine {
             inner.state = StreamState::Streaming;
         }
 
-        self.publish(Event::status(StreamState::Streaming, true, Some(active)));
+        self.publish(Event::status_with_profile(
+            StreamState::Streaming,
+            true,
+            Some(active),
+            Some(active_profile),
+        ));
 
         Ok(StartResult {
             session_id,
@@ -1385,7 +1409,16 @@ impl EngineControl for Engine {
                 default: cerastream_ipc::constants::LATENCY_DEFAULT_MS,
                 max: cerastream_ipc::constants::LATENCY_MAX_MS,
             }),
-            fec_capable: Some(false),
+            fec_capable: Some(true),
+            supported_profiles: Some(
+                cerastream_ipc::constants::SUPPORTED_PROFILES
+                    .iter()
+                    .map(|id| (*id).to_owned())
+                    .collect(),
+            ),
+            profile_catalog_version: Some(
+                cerastream_ipc::constants::PROFILE_CATALOG_VERSION.to_owned(),
+            ),
         })
     }
 }
@@ -2166,6 +2199,38 @@ mod tests {
         let engine = Engine::new(Config::default());
         let result = engine.list_devices(None).await.expect("list-devices ok");
         assert!(result.devices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_capabilities_emits_profiles_fec_and_latency_range() {
+        let engine = Engine::new(Config::default());
+        let caps = engine
+            .get_capabilities()
+            .await
+            .expect("get-capabilities ok");
+
+        assert_eq!(caps.fec_capable, Some(true), "FEC encode is now offered");
+        assert_eq!(
+            caps.supported_profiles.as_deref(),
+            Some(
+                [
+                    "balanced".to_string(),
+                    "low-latency".to_string(),
+                    "resilient".to_string(),
+                    "classic".to_string(),
+                    "low-latency-fec".to_string(),
+                ]
+                .as_slice()
+            ),
+            "the five v1 presets are advertised"
+        );
+        assert_eq!(
+            caps.profile_catalog_version.as_deref(),
+            Some(cerastream_ipc::constants::PROFILE_CATALOG_VERSION)
+        );
+        let range = caps.latency_range.expect("latency range present");
+        assert_eq!(range.min, cerastream_ipc::constants::LATENCY_MIN_MS);
+        assert_eq!(range.max, cerastream_ipc::constants::LATENCY_MAX_MS);
     }
 
     #[test]

@@ -222,6 +222,8 @@ export const getCapabilitiesResultSchema = z.object({
 	audio_live_switch: z.boolean().optional(),
 	latency_range: latencyRangeCapsSchema.optional(),
 	fec_capable: z.boolean().optional(), // engine can encode FEC on egress (SRTO_PACKETFILTER)
+	supported_profiles: z.array(z.string()).optional(), // SRT receive presets the device offers
+	profile_catalog_version: z.string().optional(), // semver of the supported_profiles catalog
 });
 export type GetCapabilitiesResult = z.infer<typeof getCapabilitiesResultSchema>;
 

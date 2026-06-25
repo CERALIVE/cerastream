@@ -542,6 +542,10 @@ pub struct VideoSourceCap {
 ///
 /// Additive (Phase 1.5): `audio_live_switch` flag indicates the engine supports
 /// live audio switching (Task 20). Absent on legacy producers.
+///
+/// Additive (srt-receive-profiles): `supported_profiles` lists the SRT receive
+/// presets this engine offers and `profile_catalog_version` versions that list, so
+/// CeraUI can gate which presets it shows and detect a catalog it does not know.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetCapabilitiesResult {
     /// Tier-1 platform-level capabilities.
@@ -563,6 +567,16 @@ pub struct GetCapabilitiesResult {
     /// `Some(true)` ⇒ FEC encode available; `None` ⇒ legacy producer (unknown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fec_capable: Option<bool>,
+    /// Additive: the SRT receive profiles this engine offers, as preset id strings
+    /// (the v1 catalog: `balanced`, `low-latency`, `resilient`, `classic`,
+    /// `low-latency-fec`). Absent on legacy producers (treat as "unknown — offer
+    /// none").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_profiles: Option<Vec<String>>,
+    /// Additive: semver of the profile catalog [`Self::supported_profiles`] comes
+    /// from. Absent on legacy producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_catalog_version: Option<String>,
 }
 
 #[cfg(test)]
@@ -725,6 +739,14 @@ mod tests {
                 max: 5000,
             }),
             fec_capable: Some(true),
+            supported_profiles: Some(vec![
+                "balanced".into(),
+                "low-latency".into(),
+                "resilient".into(),
+                "classic".into(),
+                "low-latency-fec".into(),
+            ]),
+            profile_catalog_version: Some("1.0.0".into()),
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -738,6 +760,10 @@ mod tests {
         assert_eq!(v["latency_range"]["max"], 5000);
 
         assert_eq!(v["fec_capable"], true);
+
+        assert_eq!(v["supported_profiles"][0], "balanced");
+        assert_eq!(v["supported_profiles"][4], "low-latency-fec");
+        assert_eq!(v["profile_catalog_version"], "1.0.0");
 
         assert_eq!(v["platform"]["supports_h265"], true);
         assert_eq!(v["platform"]["hardware_accelerated"], true);
@@ -786,6 +812,8 @@ mod tests {
             audio_live_switch: Some(true),
             latency_range: None,
             fec_capable: None,
+            supported_profiles: None,
+            profile_catalog_version: None,
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -828,6 +856,8 @@ mod tests {
             audio_live_switch: Some(true),
             latency_range: None,
             fec_capable: None,
+            supported_profiles: None,
+            profile_catalog_version: None,
         };
 
         let wire = serde_json::to_string(&r).unwrap();
@@ -962,5 +992,38 @@ mod tests {
         assert_eq!(v["fec_capable"], true);
         let back: GetCapabilitiesResult = serde_json::from_value(v).unwrap();
         assert_eq!(back.fec_capable, Some(true), "fec_capable round-trips");
+    }
+
+    #[test]
+    fn get_capabilities_profiles_are_additive_and_back_compat() {
+        let legacy = r#"{"platform":{"supports_h265":true,"hardware_accelerated":true,"max_resolution":"1920x1080"},"encoder":{"codecs":["h264"],"bitrate_range":{"min":500,"max":6000,"unit":"kbps"}},"sources":[]}"#;
+        let decoded: GetCapabilitiesResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.supported_profiles, None);
+        assert_eq!(decoded.profile_catalog_version, None);
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(
+            !reencoded.contains("supported_profiles"),
+            "absent supported_profiles must not serialize"
+        );
+        assert!(
+            !reencoded.contains("profile_catalog_version"),
+            "absent profile_catalog_version must not serialize"
+        );
+
+        let mut caps = decoded;
+        caps.supported_profiles = Some(vec![
+            "balanced".into(),
+            "low-latency".into(),
+            "resilient".into(),
+            "classic".into(),
+            "low-latency-fec".into(),
+        ]);
+        caps.profile_catalog_version = Some("1.0.0".into());
+        let v = serde_json::to_value(&caps).unwrap();
+        assert_eq!(v["supported_profiles"][0], "balanced");
+        assert_eq!(v["supported_profiles"][4], "low-latency-fec");
+        assert_eq!(v["profile_catalog_version"], "1.0.0");
+        let back: GetCapabilitiesResult = serde_json::from_value(v).unwrap();
+        assert_eq!(back, caps, "profile fields round-trip");
     }
 }
