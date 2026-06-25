@@ -78,7 +78,14 @@ jobs:
       - name: clippy -D warnings
         run: cargo clippy --all-targets -- -D warnings
 
+      # PR-fast vs release-full soak gating. The long lifecycle soaks (e2e_stream's
+      # 60 s run, store_and_forward's settle windows) read CERASTREAM_E2E_SECS. On a
+      # pull_request we set 5 s for a fast gate; on push to main (the release-full
+      # path) the expression yields "" — the tests parse that as absent and run the
+      # full-duration soak. Both invocations are preserved; coverage is unchanged.
       - name: test (incl. golden-fixture integrity guard)
+        env:
+          CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
         run: cargo test --all
 
   bindings:

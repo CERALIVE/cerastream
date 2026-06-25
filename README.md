@@ -35,6 +35,11 @@ cargo clippy -- -D warnings
 cargo fmt --check
 ```
 
+The two long lifecycle soaks (`tests/e2e_stream.rs`, `tests/store_and_forward.rs`)
+honor `CERASTREAM_E2E_SECS`: PR CI sets a short value (`5`) for a fast gate, release
+CI leaves it unset for the full 60 s soak. The env var only shortens deliberate soak
+sleeps — every assertion runs in both modes (see `AGENTS.md` "Soak gating").
+
 The TypeScript bindings (`@ceralive/cerastream`, the public IPC contract) build and
 test with Bun:
 

@@ -29,6 +29,11 @@
 //! Requires `srt-live-transmit`, `ffprobe`, and the GStreamer x264/mpegts elements
 //! — present on the dev/CI host and in the device image. Disk is bounded (a small
 //! ring budget) and the spool dir is torn down at the end.
+//!
+//! The deliberate pre-/post-roll settle windows soak full in release CI and are
+//! trimmed in PR CI via `CERASTREAM_E2E_SECS` (`common::soak_settle`; see AGENTS.md
+//! "Soak gating"). The `wait_until` budgets are safety ceilings that return early,
+//! so they are never gated — coverage is identical in both modes.
 
 mod common;
 
@@ -182,8 +187,9 @@ fn store_and_forward_drop_spill_reconnect_drain_ffprobe_clean() {
         "pre-outage SRT egress never flowed\n{}",
         read_log(&dir)
     );
-    // A short pre-roll so the reassembled stream has a real leading segment.
-    std::thread::sleep(Duration::from_secs(2));
+    // Pre-roll for a real leading segment — a deliberate soak window, so it is
+    // gated full/release vs short/PR via CERASTREAM_E2E_SECS (`soak_settle`).
+    std::thread::sleep(soak_settle(Duration::from_secs(2)));
     let pre_len = file_len(&pre);
 
     // --- 2. Outage: kill the receiver. The caller's send fails, the ring engages
@@ -212,8 +218,9 @@ fn store_and_forward_drop_spill_reconnect_drain_ffprobe_clean() {
         spool_bytes(&spool_dir),
         read_log(&dir)
     );
-    // Post-roll so the drain finishes and live pass-through resumes cleanly.
-    std::thread::sleep(Duration::from_secs(3));
+    // Post-roll so the drain finishes and live pass-through resumes cleanly — a
+    // deliberate soak window, gated full/release vs short/PR (`soak_settle`).
+    std::thread::sleep(soak_settle(Duration::from_secs(3)));
 
     // --- Graceful teardown of the engine + receiver. ---
     let stopped = client.call("stop", None);
@@ -286,6 +293,11 @@ fn store_and_forward_drop_spill_reconnect_drain_ffprobe_clean() {
     );
 
     eprintln!("store-and-forward PASS (Task 33)");
+    eprintln!(
+        "  soak settle        : pre {:?} / post {:?} (CERASTREAM_E2E_SECS gating)",
+        soak_settle(Duration::from_secs(2)),
+        soak_settle(Duration::from_secs(3))
+    );
     eprintln!("  pre-outage capture : {pre_len} bytes");
     eprintln!("  spilled to /data   : {spilled} bytes (ring engaged)");
     eprintln!("  drained capture    : {} bytes", post_bytes.len());

@@ -8,10 +8,11 @@
 //! ≤2-frame (67 ms) budget, the process exits 0, and the received file is
 //! ffprobe-clean.
 //!
-//! Default run is 60 s (the milestone duration); override with `CERASTREAM_E2E_SECS`
-//! for a quicker local loop. Requires `srt-live-transmit`, `ffprobe`, and the
-//! GStreamer x264/mpegts elements — present in the device image and on the
-//! dev/CI host.
+//! Default run is 60 s (the milestone duration); `CERASTREAM_E2E_SECS` shortens the
+//! soak — PR CI sets it (e.g. `5`) for a fast gate, release CI leaves it unset for
+//! the full duration (`common::soak_secs`; see AGENTS.md "Soak gating"). Requires
+//! `srt-live-transmit`, `ffprobe`, and the GStreamer x264/mpegts elements — present
+//! in the device image and on the dev/CI host.
 
 mod common;
 
@@ -31,10 +32,7 @@ fn is_status(e: &Value, state: &str) -> bool {
 
 #[test]
 fn e2e_lifecycle_stream_bitrate_switch_stop_clean() {
-    let secs: u64 = std::env::var("CERASTREAM_E2E_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(60);
+    let secs = soak_secs(SOAK_FULL_SECS);
 
     let dir = TestDir::new("e2e");
     let out = dir.join("received.ts");
