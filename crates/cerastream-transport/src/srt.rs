@@ -150,6 +150,29 @@ unsafe fn set_flag<T>(sock: ffi::SRTSOCKET, opt: ffi::SRT_SOCKOPT, value: &T) ->
     }
 }
 
+/// Resolve the operator-requested SRT latency against the receiver-advertised
+/// maximum and apply it through `set`, returning the value handed to
+/// `SRTO_LATENCY` (post-clamp). A clamped request is reported to operator logs.
+///
+/// `SRTO_LATENCY` is an **apply-on-reconnect** option: it is set once here, at
+/// connect time, before `srt_connect`. There is NO live mid-stream mutation of
+/// socket latency — changing it requires a transport reconnect (the engine drives
+/// `stop` → `start`, which re-enters this path with the new value).
+fn set_latency_flag(
+    cfg: &TransportConfig,
+    set: impl FnOnce(i32) -> Result<(), i32>,
+) -> Result<i32, i32> {
+    let resolved = cfg.resolve_latency();
+    set(resolved.applied)?;
+    if resolved.clamped {
+        eprintln!(
+            "cerastream-transport: SRT latency {} ms exceeds receiver max; clamped to {} ms",
+            resolved.requested, resolved.applied
+        );
+    }
+    Ok(resolved.applied)
+}
+
 /// Open an SRT connection mirroring `srt_client_connect`. Returns the live socket,
 /// or a [`TransportError::Connect`] carrying the SRT reject reason (or a negative
 /// local-setup code: `-1` resolve, `-2` socket create, `-4` sockopt) so the
@@ -181,8 +204,7 @@ pub fn connect(cfg: &TransportConfig) -> Result<ffi::SRTSOCKET, TransportError> 
             set_flag(sock, ffi::SRT_SOCKOPT_SRTO_MAXBW, &max_bw)?;
             let ohead: i32 = SRT_MAX_OHEAD;
             set_flag(sock, ffi::SRT_SOCKOPT_SRTO_OHEADBW, &ohead)?;
-            let latency: i32 = cfg.latency_ms;
-            set_flag(sock, ffi::SRT_SOCKOPT_SRTO_LATENCY, &latency)?;
+            set_latency_flag(cfg, |ms| set_flag(sock, ffi::SRT_SOCKOPT_SRTO_LATENCY, &ms))?;
             if let Some(stream_id) = &cfg.stream_id {
                 let bytes = stream_id.as_bytes();
                 let rc = ffi::srt_setsockflag(
@@ -356,6 +378,74 @@ mod startup_tests {
     fn already_started_return_of_zero_is_success() {
         let res = try_startup(|| 0, || 0, || panic!("cleanup must not run on success"));
         assert!(res.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    // `connect` applies SRTO_LATENCY through `set_latency_flag`, so these inject a
+    // recording setter to assert the exact value that reaches `srt_setsockflag`,
+    // without a real libsrt socket — the same FFI-seam pattern as `try_startup`.
+
+    #[test]
+    fn configured_latency_reaches_setsockflag_verbatim() {
+        let cfg = TransportConfig::new("relay", 8890).with_latency_ms(500);
+        let seen = Cell::new(None);
+        let applied = set_latency_flag(&cfg, |ms| {
+            seen.set(Some(ms));
+            Ok(())
+        })
+        .expect("setter succeeds");
+        assert_eq!(applied, 500);
+        assert_eq!(
+            seen.get(),
+            Some(500),
+            "the operator latency is the value handed to SRTO_LATENCY"
+        );
+    }
+
+    #[test]
+    fn latency_above_receiver_max_is_clamped_and_reported() {
+        let cfg = TransportConfig::new("relay", 8890)
+            .with_latency_ms(10_000)
+            .with_latency_max_ms(3500);
+        let seen = Cell::new(None);
+        let applied = set_latency_flag(&cfg, |ms| {
+            seen.set(Some(ms));
+            Ok(())
+        })
+        .expect("setter succeeds");
+        assert_eq!(applied, 3500, "request is clamped to the receiver max");
+        assert_eq!(
+            seen.get(),
+            Some(3500),
+            "the clamped value — not the 10000 request — reaches SRTO_LATENCY"
+        );
+        let resolved = cfg.resolve_latency();
+        assert!(resolved.clamped, "the clamp is reported on the resolution");
+        assert_eq!(resolved.requested, 10_000);
+    }
+
+    #[test]
+    fn latency_within_receiver_max_passes_through() {
+        let cfg = TransportConfig::new("relay", 8890)
+            .with_latency_ms(1500)
+            .with_latency_max_ms(3500);
+        let resolved = cfg.resolve_latency();
+        assert_eq!(resolved.applied, 1500, "a value under the cap is untouched");
+        assert!(!resolved.clamped);
+    }
+
+    #[test]
+    fn setter_failure_propagates() {
+        let cfg = TransportConfig::new("relay", 8890)
+            .with_latency_ms(10_000)
+            .with_latency_max_ms(3500);
+        let err = set_latency_flag(&cfg, |_| Err(-7)).unwrap_err();
+        assert_eq!(err, -7, "a failed srt_setsockflag surfaces its error code");
     }
 }
 

@@ -42,6 +42,16 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// in the TS bindings and CeraUI's `AUDIO_DELAY_MAX` (`streaming.schema.ts`).
 pub const AUDIO_DELAY_MAX_MS: u32 = 2000;
 
+/// SRT receive-latency capability range (ms) reported by `get-capabilities`
+/// (`latency_range`). Latency is a CONTINUOUS operator control wired to
+/// `SRTO_LATENCY`, applied on (re)connect; CeraUI renders these as a slider's
+/// min / default / max. `MAX` is the device-side recommended ceiling — an actual
+/// receiver may advertise a lower cap, which clamps the applied value. Mirrors
+/// `LATENCY_MIN_MS` / `LATENCY_DEFAULT_MS` / `LATENCY_MAX_MS` in the TS bindings.
+pub const LATENCY_MIN_MS: u32 = 100;
+pub const LATENCY_DEFAULT_MS: u32 = 1500;
+pub const LATENCY_MAX_MS: u32 = 5000;
+
 #[cfg(test)]
 mod tests {
     use super::*;

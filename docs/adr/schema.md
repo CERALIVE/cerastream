@@ -112,7 +112,8 @@ export const startParamsSchema = z.object({
     host: z.string(),
     port: z.number().int().min(1).max(65535),
     streamid: z.string().optional(),
-    latency_ms: z.number().int().min(100).max(10_000),
+    latency_ms: z.number().int().min(100).max(10_000),         // continuous; SRTO_LATENCY, applied on (re)connect
+    latency_max_ms: z.number().int().min(100).max(10_000).optional(), // receiver cap; clamps latency_ms (additive)
     reduced_packet_size: z.boolean().optional(),
   }),
   bitrate: z.object({
@@ -320,6 +321,12 @@ export const bitrateRangeCapsSchema = z.object({
   unit: z.string(),                       // "bps" or "kbps"
 });
 
+export const latencyRangeCapsSchema = z.object({  // SRT latency slider bounds (ms); continuous, not buckets
+  min: z.number().int(),
+  default: z.number().int(),
+  max: z.number().int(),
+});
+
 export const encoderCapsSchema = z.object({
   codecs: z.array(z.string()),            // e.g. ["h264", "h265"]
   bitrate_range: bitrateRangeCapsSchema,
@@ -339,8 +346,18 @@ export const getCapabilitiesResultSchema = z.object({
   platform: platformCapsSchema,
   encoder: encoderCapsSchema,
   sources: z.array(videoSourceCapSchema),
+  audio_live_switch: z.boolean().optional(),        // additive (0.3.0): live audio switch support
+  latency_range: latencyRangeCapsSchema.optional(), // additive: device-side SRT latency control bounds
 });
 ```
+
+The additive `latency_range` (continuous min/default/max, ms) advertises the
+device-side SRT receive-latency control — CeraUI renders it as a slider wired to
+`start.srt.latency_ms` / `reload-config.srt.latency_ms`. `latency_ms` is applied to
+`SRTO_LATENCY` on (re)connect (NOT a live mid-stream mutation); when
+`start.srt.latency_max_ms` is set (a receiver-advertised ceiling) the engine clamps
+`latency_ms` down to it. Legacy producers omit `latency_range`; consumers treat its
+absence as "no advertised range".
 
 ### 10. `switch-audio` — client → server (request/response)
 

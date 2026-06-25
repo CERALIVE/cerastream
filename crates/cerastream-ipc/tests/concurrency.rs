@@ -106,6 +106,7 @@ impl EngineControl for NoopEngine {
             },
             sources: vec![],
             audio_live_switch: Some(true),
+            latency_range: None,
         })
     }
 }

@@ -12,6 +12,19 @@ pub const PAYLOAD_REDUCED: usize = 1128;
 /// Default SRT latency, matching ceracoder's `-l` default.
 pub const DEFAULT_LATENCY_MS: i32 = 2000;
 
+/// The operator-requested SRT latency resolved against the receiver-advertised
+/// maximum (`min(requested, latency_max_ms)`). `clamped` is `true` when the
+/// request exceeded the cap, so the connect path can report the negotiation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedLatency {
+    /// The operator-requested latency (ms).
+    pub requested: i32,
+    /// The latency actually applied to `SRTO_LATENCY` (ms), post-clamp.
+    pub applied: i32,
+    /// `true` when the request was clamped down to the receiver max.
+    pub clamped: bool,
+}
+
 /// Distilled congestion snapshot the bitrate controller consumes. Modelled on the
 /// SRT `CBytePerfMon` (`SRT_TRACEBSTATS`) fields ceracoder's balancers already use;
 /// a field a transport cannot supply is `None` (e.g. RTMP has no SRT send buffer).
@@ -38,6 +51,10 @@ pub struct TransportConfig {
     pub port: u16,
     pub stream_id: Option<String>,
     pub latency_ms: i32,
+    /// Receiver-advertised latency ceiling (ms). When `Some`, `latency_ms` is
+    /// clamped to it before reaching `SRTO_LATENCY` (see [`Self::resolve_latency`]).
+    /// `None` ⇒ no cap (the operator value is used verbatim).
+    pub latency_max_ms: Option<u32>,
     pub payload_size: usize,
 }
 
@@ -51,6 +68,7 @@ impl TransportConfig {
             port,
             stream_id: None,
             latency_ms: DEFAULT_LATENCY_MS,
+            latency_max_ms: None,
             payload_size: PAYLOAD_FULL,
         }
     }
@@ -74,6 +92,38 @@ impl TransportConfig {
     pub fn with_latency_ms(mut self, latency_ms: i32) -> Self {
         self.latency_ms = latency_ms;
         self
+    }
+
+    /// Set the receiver-advertised latency ceiling (ms). A configured
+    /// `latency_ms` above this is clamped down to it at connect time.
+    #[must_use]
+    pub fn with_latency_max_ms(mut self, max_ms: u32) -> Self {
+        self.latency_max_ms = Some(max_ms);
+        self
+    }
+
+    /// Resolve the operator-requested `latency_ms` against `latency_max_ms`.
+    ///
+    /// Latency is a CONTINUOUS value (not a discrete bucket): any `latency_ms`
+    /// passes through unchanged unless a receiver cap is set and the request
+    /// exceeds it, in which case it is clamped to the cap. This is the single
+    /// place the clamp decision is made, so both the connect path and tests read
+    /// the same result.
+    #[must_use]
+    pub fn resolve_latency(&self) -> ResolvedLatency {
+        let requested = self.latency_ms;
+        match self.latency_max_ms {
+            Some(max) if requested > max as i32 => ResolvedLatency {
+                requested,
+                applied: max as i32,
+                clamped: true,
+            },
+            _ => ResolvedLatency {
+                requested,
+                applied: requested,
+                clamped: false,
+            },
+        }
     }
 
     /// Use the reduced 1128-byte payload (6 TS packets) — ceracoder's `-r`.

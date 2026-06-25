@@ -27,12 +27,12 @@ use cerastream_ipc::events::{DeviceChange, Event, EventEnvelope};
 use cerastream_ipc::messages::{
     AppliedBitrate, BalancerAlgorithm, BitrateConfig, BitrateRangeCaps, CaptureCap, CaptureDevice,
     EncoderCaps, EventTopic, GetCapabilitiesResult, HelloParams, HelloResult, InputMode,
-    ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps, PreviewSessionParams,
-    PreviewSessionResult, PreviewTier, PreviewTransport, ReloadAudioConfig, ReloadBitrate,
-    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, SrtConfig,
-    StartParams, StartResult, StopParams, StopResult, StreamState, SubscribeEventsParams,
-    SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
-    SwitchInputResult, VideoSourceCap,
+    LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
+    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadAudioConfig,
+    ReloadBitrate, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
+    SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
+    SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult,
+    SwitchInputParams, SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 
@@ -150,6 +150,7 @@ fn sample_start_params() -> StartParams {
             port: 8890,
             streamid: Some("publish/live/cera".into()),
             latency_ms: 2000,
+            latency_max_ms: Some(8000),
             reduced_packet_size: Some(false),
         },
         bitrate: BitrateConfig {
@@ -354,6 +355,11 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 default_framerate: 30,
             }],
             audio_live_switch: Some(true),
+            latency_range: Some(LatencyRangeCaps {
+                min: 100,
+                default: 1500,
+                max: 5000,
+            }),
         },
     );
 

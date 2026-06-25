@@ -52,11 +52,11 @@ use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
     AppliedBitrate, BalancerAlgorithm, BitrateRangeCaps, CaptureCap, CaptureDevice, EncoderCaps,
-    GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
-    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams,
-    ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
-    StopResult, StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
-    SwitchInputResult, VideoSourceCap,
+    GetCapabilitiesResult, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass,
+    PlatformCaps, PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport,
+    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams,
+    StartResult, StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult,
+    SwitchInputParams, SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::{
@@ -607,6 +607,9 @@ impl Engine {
     fn transport_config(&self, params: &StartParams) -> TransportConfig {
         let mut cfg = TransportConfig::new(params.srt.host.clone(), params.srt.port)
             .with_latency_ms(params.srt.latency_ms as i32);
+        if let Some(max) = params.srt.latency_max_ms {
+            cfg = cfg.with_latency_max_ms(max);
+        }
         if let Some(id) = &params.srt.streamid {
             cfg = cfg.with_stream_id(id.clone());
         }
@@ -1372,6 +1375,11 @@ impl EngineControl for Engine {
                 })
                 .collect(),
             audio_live_switch: Some(true),
+            latency_range: Some(LatencyRangeCaps {
+                min: cerastream_ipc::constants::LATENCY_MIN_MS,
+                default: cerastream_ipc::constants::LATENCY_DEFAULT_MS,
+                max: cerastream_ipc::constants::LATENCY_MAX_MS,
+            }),
         })
     }
 }
@@ -2023,6 +2031,7 @@ mod tests {
                 port: 9000,
                 streamid: None,
                 latency_ms: 200,
+                latency_max_ms: None,
                 reduced_packet_size: None,
             },
             bitrate: IpcBitrate {

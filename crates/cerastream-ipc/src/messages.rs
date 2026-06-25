@@ -100,8 +100,14 @@ pub struct SrtConfig {
     /// Optional SRT stream id (`SRTO_STREAMID`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streamid: Option<String>,
-    /// SRT receive latency in milliseconds.
+    /// SRT receive latency in milliseconds. Continuous operator control wired to
+    /// `SRTO_LATENCY`, applied on (re)connect (NOT a live mid-stream mutation).
     pub latency_ms: u32,
+    /// Receiver-advertised latency ceiling (ms). When present, `latency_ms` is
+    /// clamped to it before reaching `SRTO_LATENCY`. Additive (v1); absent on
+    /// legacy callers ⇒ no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_max_ms: Option<u32>,
     /// Use the reduced (1128-byte) payload size instead of the full 1316.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduced_packet_size: Option<bool>,
@@ -466,6 +472,20 @@ pub struct BitrateRangeCaps {
     pub unit: String,
 }
 
+/// SRT receive-latency capability range (`latencyRangeCapsSchema`), in
+/// milliseconds. A CONTINUOUS control (not discrete buckets): CeraUI renders it
+/// as a slider with these bounds and default. `max` is the device-recommended
+/// ceiling; a receiver may advertise a lower cap that clamps the applied value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyRangeCaps {
+    /// Minimum selectable latency (ms).
+    pub min: u32,
+    /// Default latency (ms) — the slider's initial value.
+    pub default: u32,
+    /// Maximum recommended latency (ms).
+    pub max: u32,
+}
+
 /// Tier-3 encoder capabilities (`encoderCapsSchema`). `codecs` carries the codec
 /// id strings (e.g. `"h264"`, `"h265"`) the platform can encode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -515,6 +535,10 @@ pub struct GetCapabilitiesResult {
     /// Absent on legacy producers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_live_switch: Option<bool>,
+    /// Additive: SRT receive-latency range for the device-side latency control.
+    /// Absent on legacy producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_range: Option<LatencyRangeCaps>,
 }
 
 #[cfg(test)]
@@ -671,6 +695,11 @@ mod tests {
                 },
             ],
             audio_live_switch: Some(true),
+            latency_range: Some(LatencyRangeCaps {
+                min: 100,
+                default: 1500,
+                max: 5000,
+            }),
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -678,6 +707,10 @@ mod tests {
         assert!(v["platform"].is_object());
         assert!(v["encoder"].is_object());
         assert!(v["sources"].is_array());
+
+        assert_eq!(v["latency_range"]["min"], 100);
+        assert_eq!(v["latency_range"]["default"], 1500);
+        assert_eq!(v["latency_range"]["max"], 5000);
 
         assert_eq!(v["platform"]["supports_h265"], true);
         assert_eq!(v["platform"]["hardware_accelerated"], true);
@@ -724,6 +757,7 @@ mod tests {
                 default_framerate: 30,
             }],
             audio_live_switch: Some(true),
+            latency_range: None,
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -764,6 +798,7 @@ mod tests {
             },
             sources: vec![],
             audio_live_switch: Some(true),
+            latency_range: None,
         };
 
         let wire = serde_json::to_string(&r).unwrap();
@@ -792,5 +827,56 @@ mod tests {
             !reencoded.contains("audio_live_switch"),
             "None must not serialize (skip_serializing_if)"
         );
+    }
+
+    #[test]
+    fn get_capabilities_latency_range_is_additive_and_back_compat() {
+        let legacy = r#"{"platform":{"supports_h265":true,"hardware_accelerated":true,"max_resolution":"1920x1080"},"encoder":{"codecs":["h264"],"bitrate_range":{"min":500,"max":6000,"unit":"kbps"}},"sources":[]}"#;
+        let decoded: GetCapabilitiesResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            decoded.latency_range, None,
+            "legacy result without latency_range deserializes with None"
+        );
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(
+            !reencoded.contains("latency_range"),
+            "absent latency_range must not serialize"
+        );
+
+        let range = LatencyRangeCaps {
+            min: 100,
+            default: 1500,
+            max: 5000,
+        };
+        let wire = serde_json::to_value(&range).unwrap();
+        assert_eq!(wire, json!({ "min": 100, "default": 1500, "max": 5000 }));
+        let back: LatencyRangeCaps = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, range, "latency_range round-trips");
+    }
+
+    #[test]
+    fn srt_config_latency_max_ms_is_additive() {
+        // Legacy callers omit latency_max_ms entirely; it must still deserialize.
+        let legacy: SrtConfig =
+            serde_json::from_value(json!({ "host": "relay", "port": 8890, "latency_ms": 2000 }))
+                .unwrap();
+        assert_eq!(legacy.latency_max_ms, None);
+        let reencoded = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !reencoded.contains("latency_max_ms"),
+            "absent latency_max_ms must not serialize"
+        );
+
+        let capped: SrtConfig = serde_json::from_value(
+            json!({ "host": "relay", "port": 8890, "latency_ms": 2000, "latency_max_ms": 3500 }),
+        )
+        .unwrap();
+        assert_eq!(
+            capped.latency_max_ms,
+            Some(3500),
+            "latency_max_ms round-trips"
+        );
+        let v = serde_json::to_value(&capped).unwrap();
+        assert_eq!(v["latency_max_ms"], 3500);
     }
 }

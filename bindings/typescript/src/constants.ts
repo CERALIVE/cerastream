@@ -39,6 +39,17 @@ export const MAX_LINE_BYTES = 1024 * 1024; // 1 MiB
 /** Upper bound (ms) for `reload-config.audio.delay_ms`. Mirrors the Rust `AUDIO_DELAY_MAX_MS` and CeraUI's `AUDIO_DELAY_MAX`. */
 export const AUDIO_DELAY_MAX_MS = 2000;
 
+/**
+ * SRT receive-latency capability range (ms) reported by `get-capabilities`
+ * (`latency_range`). Latency is a CONTINUOUS control wired to `SRTO_LATENCY`,
+ * applied on (re)connect; CeraUI renders these as the slider's min/default/max.
+ * `MAX` is the device-recommended ceiling; a receiver may advertise a lower cap.
+ * Mirror the Rust `LATENCY_MIN_MS` / `LATENCY_DEFAULT_MS` / `LATENCY_MAX_MS`.
+ */
+export const LATENCY_MIN_MS = 100;
+export const LATENCY_DEFAULT_MS = 1500;
+export const LATENCY_MAX_MS = 5000;
+
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */
 export const CERASTREAM_BIN = "cerastream" as const;
 

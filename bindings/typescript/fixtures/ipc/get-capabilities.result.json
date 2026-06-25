@@ -25,5 +25,10 @@
       "default_framerate": 30
     }
   ],
-  "audio_live_switch": true
+  "audio_live_switch": true,
+  "latency_range": {
+    "min": 100,
+    "default": 1500,
+    "max": 5000
+  }
 }

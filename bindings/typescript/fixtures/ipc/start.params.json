@@ -5,6 +5,7 @@
     "port": 8890,
     "streamid": "publish/live/cera",
     "latency_ms": 2000,
+    "latency_max_ms": 8000,
     "reduced_packet_size": false
   },
   "bitrate": {

@@ -186,6 +186,18 @@ post-hello JSON-RPC method (one new dispatch arm — additive only; `hello` and
   `usb_mjpeg` and `v4l_mjpeg` both map to `InputKind::Mjpeg` (many-to-one).
   Generic H.265 is offered with a "software encode — high CPU" warning badge.
 
+**SRT latency control (additive).** `get-capabilities` carries an additive optional
+`latency_range { min, default, max }` (ms: `100 / 1500 / 5000`, constants in
+`crates/cerastream-ipc/src/constants.rs`) — a **continuous** device-side control
+(NOT discrete buckets) CeraUI renders as a slider. `start.srt.latency_ms` (and
+`reload-config.srt.latency_ms`) drives `SRTO_LATENCY`, set once at connect time in
+`crates/cerastream-transport/src/srt.rs::set_latency_flag` — **apply-on-reconnect,
+never a live mid-stream mutation** (a reconnect re-enters the connect path with the
+new value). When `start.srt.latency_max_ms` (a receiver-advertised ceiling) is set,
+`TransportConfig::resolve_latency` clamps the request down to it before the
+sockopt and reports the clamp. Both `latency_max_ms` and `latency_range` are
+additive-optional; legacy producers/callers omit them.
+
 **`InputKind::UvcH265` [PARTIAL]** — added to `crates/cerastream-core/src/sources/spec.rs`.
 Reuses the dual-codec `libuvch264src` element (negotiated to `video/x-h265`), parses
 with `h265parse`, decodes with the platform decoder, and re-encodes with the board's
