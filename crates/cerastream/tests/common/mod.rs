@@ -68,6 +68,32 @@ pub fn free_udp_port() -> u16 {
     sock.local_addr().expect("local addr").port()
 }
 
+/// The full release-CI soak length (seconds) for the long engine lifecycle tests.
+/// PR CI sets `CERASTREAM_E2E_SECS` to a short value to trim the soak; release CI
+/// (and a default local run) leaves it unset to soak for the full duration.
+pub const SOAK_FULL_SECS: u64 = 60;
+
+/// PR-fast vs release-full soak length, in seconds. Reads the shared
+/// `CERASTREAM_E2E_SECS` knob: a parseable value shortens the soak (PR CI), an
+/// unset/blank/garbage value falls back to `full` (release CI). One knob, read by
+/// every soak test, so the two modes stay in lockstep. See AGENTS.md "Soak gating".
+pub fn soak_secs(full: u64) -> u64 {
+    std::env::var("CERASTREAM_E2E_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(full)
+}
+
+/// A deliberate "settle" sleep for a soak test, scaled by the shared soak knob
+/// against the [`SOAK_FULL_SECS`] reference. Release CI (knob unset) returns `full`
+/// unchanged; a short PR-CI value scales it down proportionally with a 500 ms floor
+/// — trimmed, never dropped. (The `wait_until` budgets are safety ceilings that
+/// return early, not soaks, so they stay fixed regardless.)
+pub fn soak_settle(full: Duration) -> Duration {
+    let scale = (soak_secs(SOAK_FULL_SECS) as f64 / SOAK_FULL_SECS as f64).min(1.0);
+    full.mul_f64(scale).max(Duration::from_millis(500))
+}
+
 /// Spawn `srt-live-transmit` as an SRT listener writing the received stream to
 /// `out_path` (`file://con` → our captured stdout).
 pub fn spawn_srt_receiver(port: u16, out_path: &Path) -> Child {

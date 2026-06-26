@@ -30,10 +30,22 @@ Six crates (the approved set — see [`docs/CRATES.md`](docs/CRATES.md)):
 
 ```bash
 cargo build              # build the whole workspace
-cargo test               # unit tests + the golden-fixture integrity guard
+cargo nextest run --all  # primary runner — unit tests + golden-fixture integrity guard
+cargo test --all         # fallback runner (also covers doctests; nextest does not)
 cargo clippy -- -D warnings
 cargo fmt --check
 ```
+
+The primary test runner is [cargo-nextest](https://nexte.st) (`cargo install
+cargo-nextest --locked`): it runs test binaries in parallel and is configured in
+[`.config/nextest.toml`](.config/nextest.toml) (timing-sensitive engine soaks are
+pinned to a single-threaded group and retried). `cargo test --all` is the documented
+fallback and the doctest path. Same run set in both — see `AGENTS.md` "BUILD".
+
+The two long lifecycle soaks (`tests/e2e_stream.rs`, `tests/store_and_forward.rs`)
+honor `CERASTREAM_E2E_SECS`: PR CI sets a short value (`5`) for a fast gate, release
+CI leaves it unset for the full 60 s soak. The env var only shortens deliberate soak
+sleeps — every assertion runs in both modes (see `AGENTS.md` "Soak gating").
 
 The TypeScript bindings (`@ceralive/cerastream`, the public IPC contract) build and
 test with Bun:

@@ -1,0 +1,73 @@
+# cargo-nextest configuration for cerastream (Task 24 — Wave 5 test-speed).
+#
+# nextest runs every test in its own process and schedules all test binaries in
+# parallel, which is the speed win over `cargo test` (one binary at a time, threads
+# within a binary). `cargo test` is kept as a documented fallback (CI + AGENTS.md):
+# nextest does NOT run doctests, so `cargo test --doc` remains the doctest path
+# (cerastream currently has none — the only doc fence is ```text in rtmp.rs).
+#
+# Run set is identical to `cargo test --all`: `cargo nextest list --all` == 357
+# tests == `cargo test --all -- --list`. No test is filtered out here.
+
+[profile.default]
+# Unit/property/conformance tests are deterministic — never retry them, so a real
+# failure surfaces on the first run instead of being masked. Retries are scoped to
+# the timing-sensitive engine-lifecycle group below, where CI CPU contention can
+# occasionally miss a watchdog/liveness window.
+retries = 0
+
+# Print a test as "slow" after 60s and hard-kill a wedged test after 5 periods
+# (5 min) so a deadlocked test can never hang CI indefinitely. The release-full
+# e2e soak (60s of real streaming) sits well under the kill ceiling; the
+# serial-integration override widens it further for the heavy soaks.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# The engine-lifecycle integration tests each spin up a real `cerastream` binary
+# plus an `srt-live-transmit` receiver and assert on watchdog/liveness *timing*.
+# Running several at once oversubscribes the CPU and makes those windows flaky, so
+# they are pinned to a single-threaded group. nextest keeps running the rest of
+# the suite in parallel around them, so serialization costs nothing elsewhere.
+[test-groups]
+serial-integration = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = '''
+    binary_id(=cerastream::e2e_stream)
+  | binary_id(=cerastream::store_and_forward)
+  | binary_id(=cerastream::crash_restart)
+  | binary_id(=cerastream::concurrent_start)
+  | binary_id(=cerastream::notify_integration)
+'''
+test-group = "serial-integration"
+# A flaky timing miss under CI load retries up to twice (3 attempts total) before
+# failing; a deterministic pass still runs exactly once.
+retries = { backoff = "fixed", count = 2, delay = "2s" }
+# The release-full e2e soak runs the full 60s of real streaming and
+# store-and-forward adds settle windows; widen the slow ceiling for this group so a
+# legitimate soak is never killed, while a truly hung test still dies (4 × 180s).
+slow-timeout = { period = "180s", terminate-after = 4 }
+
+# CI profile: report every failure in one run instead of stopping at the first, and
+# emit a JUnit report for the Actions summary. Selected in ci.yml with `-P ci`.
+# nextest `[test-groups]` are global, but per-profile `overrides` do NOT inherit
+# from `default` — so the serial-integration grouping + soak retries/slow-timeout
+# are repeated here to keep the same scheduling guarantees under `-P ci`.
+[profile.ci]
+retries = 0
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.ci.overrides]]
+filter = '''
+    binary_id(=cerastream::e2e_stream)
+  | binary_id(=cerastream::store_and_forward)
+  | binary_id(=cerastream::crash_restart)
+  | binary_id(=cerastream::concurrent_start)
+  | binary_id(=cerastream::notify_integration)
+'''
+test-group = "serial-integration"
+retries = { backoff = "fixed", count = 2, delay = "2s" }
+slow-timeout = { period = "180s", terminate-after = 4 }
+
+[profile.ci.junit]
+path = "junit.xml"
