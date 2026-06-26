@@ -69,7 +69,7 @@ cd bindings/typescript && bun install && bun test
 **Test runner: cargo-nextest (Task 24).** `cargo nextest run --all` is the primary
 test runner; it executes each test in its own process and schedules all test
 binaries in parallel, cutting the local suite ~73s → ~27s (PR-fast mode, measured
-before/after — `.omo/evidence/task-24-device-completeness-test-speed.txt`).
+before/after in the local run ledger).
 Config lives in [`.config/nextest.toml`](.config/nextest.toml): the timing-sensitive
 engine-lifecycle soaks (`e2e_stream`, `store_and_forward`, `crash_restart`,
 `concurrent_start`, `notify_integration`) are pinned to a single-threaded
