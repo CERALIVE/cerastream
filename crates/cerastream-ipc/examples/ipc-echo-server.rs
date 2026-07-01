@@ -142,6 +142,7 @@ impl EngineControl for DemoEngine {
             fec_capable: None,
             supported_profiles: None,
             profile_catalog_version: None,
+            preview: None,
         })
     }
 }

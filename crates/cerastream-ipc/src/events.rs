@@ -18,6 +18,28 @@ pub enum DeviceChange {
     Removed,
 }
 
+/// The engine's RESOLVED runtime encode state (`activeEncodeSchema`), reported on
+/// the `status` event as `active_encode`. Additive (0.4.0): the engine is the
+/// reporter of record — this is the encode actually running (realized graph), not
+/// the requested params. `decoder` names the runtime-selected decode element for a
+/// compressed capture (observability); both `active_input` and `decoder` are
+/// optional. Absent on a legacy emitter or a bare state-only heartbeat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveEncode {
+    /// The egress codec actually encoding (e.g. `"h264"`, `"h265"`).
+    pub codec: String,
+    /// The resolution in effect as `"WxH"` pixels (e.g. `"1920x1080"`).
+    pub resolution: String,
+    /// The framerate in effect, in fps (e.g. `29.97`).
+    pub framerate: f64,
+    /// The active input id feeding the encode, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_input: Option<String>,
+    /// The runtime-selected decode element for a compressed capture, when transcoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoder: Option<String>,
+}
+
 /// The inner `params` of an `event` notification — one variant per topic,
 /// internally tagged by `type` (mirrors `eventParamsSchema`). The `seq` field is
 /// assigned at publish time by the [`crate::EventBus`]; constructors below take
@@ -53,6 +75,11 @@ pub enum Event {
         /// `true` when spool usage crossed the disk-usage warning threshold.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         disk_warning: Option<bool>,
+        /// Additive (0.4.0): the engine's resolved runtime encode state (codec,
+        /// resolution, framerate, active input, decoder). Absent on a legacy
+        /// emitter or a bare state-only heartbeat.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_encode: Option<ActiveEncode>,
     },
     /// Active input changed (manual or failover). `media_class` is additive
     /// (absent on legacy video-only emitters); a `switch-audio` switch sets it to
@@ -117,6 +144,7 @@ impl Event {
             spooled_bytes: None,
             data_headroom_bytes: None,
             disk_warning: None,
+            active_encode: None,
         }
     }
 
@@ -141,6 +169,7 @@ impl Event {
             spooled_bytes: None,
             data_headroom_bytes: None,
             disk_warning: None,
+            active_encode: None,
         }
     }
 
@@ -164,6 +193,7 @@ impl Event {
             spooled_bytes: Some(spooled_bytes),
             data_headroom_bytes: Some(data_headroom_bytes),
             disk_warning: Some(disk_warning),
+            active_encode: None,
         }
     }
 
@@ -336,6 +366,66 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn status_active_encode_is_additive_and_back_compat() {
+        let plain = Event::status(StreamState::Streaming, true, Some("video0".into()));
+        let v = serde_json::to_value(&plain).unwrap();
+        assert!(
+            v.get("active_encode").is_none(),
+            "absent active_encode must not serialize"
+        );
+
+        let legacy = json!({ "type": "status", "seq": 1, "state": "streaming", "streaming": true });
+        let decoded: Event = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(
+            decoded,
+            Event::Status {
+                active_encode: None,
+                ..
+            }
+        ));
+
+        let mut ev = Event::status(StreamState::Streaming, true, Some("video0".into()));
+        if let Event::Status {
+            ref mut active_encode,
+            ..
+        } = ev
+        {
+            *active_encode = Some(ActiveEncode {
+                codec: "h265".into(),
+                resolution: "1920x1080".into(),
+                framerate: 29.97,
+                active_input: Some("video0".into()),
+                decoder: Some("mppvideodec".into()),
+            });
+        }
+        ev.set_seq(3);
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["active_encode"]["codec"], "h265");
+        assert_eq!(v["active_encode"]["resolution"], "1920x1080");
+        assert_eq!(v["active_encode"]["framerate"], 29.97);
+        assert_eq!(v["active_encode"]["active_input"], "video0");
+        assert_eq!(v["active_encode"]["decoder"], "mppvideodec");
+        let back: Event = serde_json::from_value(v).unwrap();
+        assert_eq!(back, ev, "active_encode round-trips");
+    }
+
+    #[test]
+    fn active_encode_optional_fields_omit_when_absent() {
+        let ae = ActiveEncode {
+            codec: "h264".into(),
+            resolution: "1280x720".into(),
+            framerate: 30.0,
+            active_input: None,
+            decoder: None,
+        };
+        let v = serde_json::to_value(&ae).unwrap();
+        assert!(v.get("active_input").is_none());
+        assert!(v.get("decoder").is_none());
+        let back: ActiveEncode = serde_json::from_value(v).unwrap();
+        assert_eq!(back, ae);
     }
 
     #[test]

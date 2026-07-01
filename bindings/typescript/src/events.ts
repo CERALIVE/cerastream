@@ -17,12 +17,30 @@ import {
 const seq = z.number().int().nonnegative();
 
 /**
+ * The engine's RESOLVED runtime encode state (0.4.0, additive), reported on the
+ * `status` event as `active_encode`. Engine = reporter of record: this is the
+ * encode actually running (realized graph), not the requested params. `decoder`
+ * names the runtime-selected decode element for a compressed capture. Absent on a
+ * legacy emitter or a bare state-only heartbeat.
+ */
+export const activeEncodeSchema = z.object({
+	codec: z.string(), // egress codec actually encoding, e.g. "h264"/"h265"
+	resolution: z.string(), // "WxH" pixels in effect, e.g. "1920x1080"
+	framerate: z.number(), // fps in effect, e.g. 29.97
+	active_input: z.string().optional(), // active input id feeding the encode
+	decoder: z.string().optional(), // runtime-selected decode element when transcoding
+});
+export type ActiveEncode = z.infer<typeof activeEncodeSchema>;
+
+/**
  * `status` event — stream state change + heartbeat. The trailing fields are
  * additive: the `buffering*` / `spooled_bytes` / `data_headroom_bytes` /
  * `disk_warning` egress-spool telemetry (Task 32) is absent on a plain heartbeat
  * and present only on a spool engage/drain transition or disk-usage warning;
  * `active_profile` (srt-receive-profiles) reports the profile/config the stream is
- * running under and is absent on a legacy emitter or a bare state-only heartbeat.
+ * running under and is absent on a legacy emitter or a bare state-only heartbeat;
+ * `active_encode` (0.4.0) reports the resolved runtime encode and is absent on a
+ * legacy emitter or a bare state-only heartbeat.
  */
 export const statusEventSchema = z.object({
 	type: z.literal("status"),
@@ -35,6 +53,7 @@ export const statusEventSchema = z.object({
 	spooled_bytes: z.number().int().nonnegative().optional(),
 	data_headroom_bytes: z.number().int().nonnegative().optional(),
 	disk_warning: z.boolean().optional(),
+	active_encode: activeEncodeSchema.optional(),
 });
 /** Payload of a {@link statusEventSchema} event. */
 export type StatusEvent = z.infer<typeof statusEventSchema>;

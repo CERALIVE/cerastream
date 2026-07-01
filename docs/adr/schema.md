@@ -398,8 +398,20 @@ export const getCapabilitiesResultSchema = z.object({
   fec_capable: z.boolean().optional(),              // additive: engine can encode FEC on egress (SRTO_PACKETFILTER)
   supported_profiles: z.array(z.string()).optional(),   // additive: SRT receive presets the device offers
   profile_catalog_version: z.string().optional(),       // additive: semver of the supported_profiles catalog
+  preview: z.object({                                   // additive (0.4.0): preview-server availability
+    enabled: z.boolean(),
+    port: z.number().int().min(1).max(65535).optional(),
+    bound: z.boolean(),
+  }).optional(),
 });
 ```
+
+The additive (0.4.0) `preview` reports the preview-server availability
+(`enabled` / `port` / `bound`) so the UI can distinguish "engine up but preview
+unbound / port-conflicted" (`enabled:true, bound:false`) from "engine down" (no
+capabilities at all) — rendering "preview unavailable" instead of dialing
+forever. `port` is present when a listener is (or would be) bound. Legacy
+producers omit it.
 
 The additive `latency_range` (continuous min/default/max, ms) advertises the
 device-side SRT receive-latency control — CeraUI renders it as a slider wired to
@@ -464,7 +476,7 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 
 | `type` | Trigger | Key fields |
 |--------|---------|-----------|
-| `status` | stream state change + heartbeat; egress-spool buffering transition / disk-usage warning | `state`, `streaming`, `active_input?`, `active_profile?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?` |
+| `status` | stream state change + heartbeat; egress-spool buffering transition / disk-usage warning; resolved encode | `state`, `streaming`, `active_input?`, `active_profile?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?`, `active_encode?` |
 | `switch` | active input changed (manual or failover) | `active_input`, `mode`, `reason`, `media_class?` |
 | `device` | `GstDeviceMonitor` hotplug | `change: "added"\|"removed"`, `device` |
 | `bitrate` | adaptive controller adjusted encode bitrate | `current_bitrate`, `max_bitrate` |
@@ -472,7 +484,21 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 | `error` | runtime error (replaces stderr scraping) | `code` (Tier 2), `reason?`, `source` |
 | `preview` | preview session lifecycle | `session_id`, `phase` |
 
+The additive (0.4.0) `status.active_encode` reports the engine's RESOLVED runtime
+encode — the encode actually running (realized graph), not the requested params
+(engine = reporter of record). Absent on a legacy emitter or a bare state-only
+heartbeat.
+
 ```ts
+export const activeEncodeSchema = z.object({
+  codec: z.string(),                      // egress codec actually encoding, e.g. "h264"/"h265"
+  resolution: z.string(),                 // "WxH" pixels in effect, e.g. "1920x1080"
+  framerate: z.number(),                  // fps in effect, e.g. 29.97
+  active_input: z.string().optional(),    // active input id feeding the encode
+  decoder: z.string().optional(),         // runtime-selected decode element when transcoding
+});
+// ...carried on statusEventSchema as: active_encode: activeEncodeSchema.optional()
+
 export const runtimeErrorEventSchema = z.object({
   type: z.literal("error"),
   seq: z.number().int().nonnegative(),

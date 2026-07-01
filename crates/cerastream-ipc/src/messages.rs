@@ -635,6 +635,23 @@ pub struct VideoSourceCap {
     pub default_framerate: u32,
 }
 
+/// Preview-server availability (`previewAvailabilitySchema`), reported on
+/// `get-capabilities` as `preview`. Additive (0.4.0): lets the UI distinguish
+/// "engine up but preview unbound / port-conflicted" (`enabled:true, bound:false`)
+/// from "engine down" (no capabilities at all) so it renders "preview
+/// unavailable" instead of dialing forever. `port` is present when a listener is
+/// (or would be) bound. Absent on a legacy producer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewAvailability {
+    /// Whether the preview server is enabled by config.
+    pub enabled: bool,
+    /// The preview server port, when a listener is (or would be) bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Whether the preview server actually bound its listener.
+    pub bound: bool,
+}
+
 /// `get-capabilities` result (`getCapabilitiesResultSchema`) — the single source
 /// of truth for the capability contract. Three tiers only: Tier-1 `platform`,
 /// Tier-3 `encoder`, and the supported `sources`. Tier-2 per-device caps stay in
@@ -678,6 +695,11 @@ pub struct GetCapabilitiesResult {
     /// from. Absent on legacy producers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_catalog_version: Option<String>,
+    /// Additive (0.4.0): preview-server availability (enabled / port / bound), so
+    /// the UI can tell an unbound/port-conflicted preview from a down engine.
+    /// Absent on legacy producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PreviewAvailability>,
 }
 
 #[cfg(test)]
@@ -1006,6 +1028,7 @@ mod tests {
                 "low-latency-fec".into(),
             ]),
             profile_catalog_version: Some("1.0.0".into()),
+            preview: None,
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -1073,6 +1096,7 @@ mod tests {
             fec_capable: None,
             supported_profiles: None,
             profile_catalog_version: None,
+            preview: None,
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -1117,6 +1141,7 @@ mod tests {
             fec_capable: None,
             supported_profiles: None,
             profile_catalog_version: None,
+            preview: None,
         };
 
         let wire = serde_json::to_string(&r).unwrap();
@@ -1251,6 +1276,49 @@ mod tests {
         assert_eq!(v["fec_capable"], true);
         let back: GetCapabilitiesResult = serde_json::from_value(v).unwrap();
         assert_eq!(back.fec_capable, Some(true), "fec_capable round-trips");
+    }
+
+    #[test]
+    fn get_capabilities_preview_is_additive_and_back_compat() {
+        let legacy = r#"{"platform":{"supports_h265":true,"hardware_accelerated":true,"max_resolution":"1920x1080"},"encoder":{"codecs":["h264"],"bitrate_range":{"min":500,"max":6000,"unit":"kbps"}},"sources":[]}"#;
+        let decoded: GetCapabilitiesResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            decoded.preview, None,
+            "legacy result without preview deserializes with None"
+        );
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(
+            !reencoded.contains("preview"),
+            "absent preview must not serialize"
+        );
+
+        let mut caps = decoded;
+        caps.preview = Some(PreviewAvailability {
+            enabled: true,
+            port: Some(9997),
+            bound: true,
+        });
+        let v = serde_json::to_value(&caps).unwrap();
+        assert_eq!(v["preview"]["enabled"], true);
+        assert_eq!(v["preview"]["port"], 9997);
+        assert_eq!(v["preview"]["bound"], true);
+        let back: GetCapabilitiesResult = serde_json::from_value(v).unwrap();
+        assert_eq!(back.preview, caps.preview, "preview round-trips");
+    }
+
+    #[test]
+    fn preview_availability_port_omits_when_absent() {
+        let unbound = PreviewAvailability {
+            enabled: true,
+            port: None,
+            bound: false,
+        };
+        let v = serde_json::to_value(&unbound).unwrap();
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["bound"], false);
+        assert!(v.get("port").is_none(), "absent port must not serialize");
+        let back: PreviewAvailability = serde_json::from_value(v).unwrap();
+        assert_eq!(back, unbound);
     }
 
     #[test]

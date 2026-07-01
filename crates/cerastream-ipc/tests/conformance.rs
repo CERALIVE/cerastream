@@ -377,6 +377,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 "low-latency-fec".into(),
             ]),
             profile_catalog_version: Some("1.0.0".into()),
+            preview: None,
         },
     );
 
@@ -393,6 +394,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             spooled_bytes: None,
             data_headroom_bytes: None,
             disk_warning: None,
+            active_encode: None,
         }),
     );
     e.event(

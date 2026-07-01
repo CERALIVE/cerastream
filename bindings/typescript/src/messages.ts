@@ -216,6 +216,15 @@ export const platformCapsSchema = z.object({
 });
 export type PlatformCaps = z.infer<typeof platformCapsSchema>;
 
+// Preview-server availability (0.4.0, additive). Lets the UI tell an unbound /
+// port-conflicted preview (enabled:true, bound:false) from a down engine.
+export const previewAvailabilitySchema = z.object({
+	enabled: z.boolean(),
+	port: z.number().int().min(1).max(65535).optional(), // present when a listener is (or would be) bound
+	bound: z.boolean(),
+});
+export type PreviewAvailability = z.infer<typeof previewAvailabilitySchema>;
+
 export const getCapabilitiesResultSchema = z.object({
 	platform: platformCapsSchema,
 	encoder: encoderCapsSchema,
@@ -225,6 +234,7 @@ export const getCapabilitiesResultSchema = z.object({
 	fec_capable: z.boolean().optional(), // engine can encode FEC on egress (SRTO_PACKETFILTER)
 	supported_profiles: z.array(z.string()).optional(), // SRT receive presets the device offers
 	profile_catalog_version: z.string().optional(), // semver of the supported_profiles catalog
+	preview: previewAvailabilitySchema.optional(), // preview-server availability (unbound vs down)
 });
 export type GetCapabilitiesResult = z.infer<typeof getCapabilitiesResultSchema>;
 

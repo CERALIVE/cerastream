@@ -1420,6 +1420,7 @@ impl EngineControl for Engine {
             profile_catalog_version: Some(
                 cerastream_ipc::constants::PROFILE_CATALOG_VERSION.to_owned(),
             ),
+            preview: None,
         })
     }
 }

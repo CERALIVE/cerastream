@@ -15,6 +15,7 @@ import {
 } from "../src/envelope.js";
 import { cerastreamEventSchema, eventParamsSchema } from "../src/events.js";
 import { PROTOCOL_VERSION, PREVIEW_SOCKET_PATH } from "../src/constants.js";
+import { activeEncodeSchema } from "../src/events.js";
 import {
 	audioConfigSchema,
 	captureDeviceKindSchema,
@@ -22,6 +23,7 @@ import {
 	videoCodecSchema,
 } from "../src/types.js";
 import {
+	getCapabilitiesResultSchema,
 	listDevicesParamsSchema,
 	listDevicesResultSchema,
 	previewSessionParamsSchema,
@@ -387,5 +389,95 @@ describe("0.4.0 additive audio config + signed reload delay", () => {
 		expect(
 			reloadConfigParamsSchema.safeParse({ audio: { delay_ms: -1 } }).success,
 		).toBe(false);
+	});
+});
+
+describe("0.4.0 additive active_encode status + preview availability", () => {
+	test("status event carries active_encode and round-trips", () => {
+		const parsed = eventParamsSchema.parse({
+			type: "status",
+			seq: 3,
+			state: "streaming",
+			streaming: true,
+			active_input: "video0",
+			active_encode: {
+				codec: "h265",
+				resolution: "1920x1080",
+				framerate: 29.97,
+				active_input: "video0",
+				decoder: "mppvideodec",
+			},
+		});
+		expect(eventParamsSchema.parse(parsed)).toEqual(parsed);
+	});
+
+	test("status event without active_encode still parses (back-compat)", () => {
+		const parsed = eventParamsSchema.parse({
+			type: "status",
+			seq: 1,
+			state: "streaming",
+			streaming: true,
+		});
+		expect((parsed as { active_encode?: unknown }).active_encode).toBeUndefined();
+	});
+
+	test("active_encode optional fields are omissible", () => {
+		const parsed = activeEncodeSchema.parse({
+			codec: "h264",
+			resolution: "1280x720",
+			framerate: 30,
+		});
+		expect(parsed.active_input).toBeUndefined();
+		expect(parsed.decoder).toBeUndefined();
+	});
+
+	test("get-capabilities carries preview availability and round-trips", () => {
+		const parsed = getCapabilitiesResultSchema.parse({
+			platform: {
+				supports_h265: true,
+				hardware_accelerated: true,
+				max_resolution: "1920x1080",
+			},
+			encoder: {
+				codecs: ["h264", "h265"],
+				bitrate_range: { min: 500, max: 6000, unit: "kbps" },
+			},
+			sources: [],
+			preview: { enabled: true, port: 9997, bound: true },
+		});
+		expect(parsed.preview).toEqual({ enabled: true, port: 9997, bound: true });
+		expect(getCapabilitiesResultSchema.parse(parsed)).toEqual(parsed);
+	});
+
+	test("get-capabilities without preview still parses; unbound omits port", () => {
+		const legacy = getCapabilitiesResultSchema.parse({
+			platform: {
+				supports_h265: false,
+				hardware_accelerated: false,
+				max_resolution: "1920x1080",
+			},
+			encoder: {
+				codecs: ["h264"],
+				bitrate_range: { min: 500, max: 6000, unit: "kbps" },
+			},
+			sources: [],
+		});
+		expect(legacy.preview).toBeUndefined();
+
+		const unbound = getCapabilitiesResultSchema.parse({
+			platform: {
+				supports_h265: false,
+				hardware_accelerated: false,
+				max_resolution: "1920x1080",
+			},
+			encoder: {
+				codecs: ["h264"],
+				bitrate_range: { min: 500, max: 6000, unit: "kbps" },
+			},
+			sources: [],
+			preview: { enabled: true, bound: false },
+		});
+		expect(unbound.preview?.port).toBeUndefined();
+		expect(unbound.preview?.bound).toBe(false);
 	});
 });
