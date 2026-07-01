@@ -161,6 +161,9 @@ fn sample_start_params() -> StartParams {
             balancer: BalancerAlgorithm::Adaptive,
         },
         input_id: Some("video0".into()),
+        codec: None,
+        resolution: None,
+        framerate: None,
     }
 }
 
@@ -176,6 +179,7 @@ fn sample_device() -> CaptureDevice {
             framerate: Some("30/1".into()),
             media_type: Some("video/x-h265".into()),
         }]),
+        kind: None,
     }
 }
 

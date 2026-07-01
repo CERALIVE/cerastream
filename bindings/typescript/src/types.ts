@@ -31,6 +31,27 @@ export type MediaClass = z.infer<typeof mediaClassSchema>;
 export const previewTierSchema = z.enum(["webcodecs", "webrtc"]);
 export type PreviewTier = z.infer<typeof previewTierSchema>;
 
+// Requested egress video codec (0.4.0, additive). Absent ⇒ the engine picks its
+// platform default. Wire values are the codec id strings the encoder caps also
+// advertise ("h264"/"h265") — never an encoder element name.
+export const videoCodecSchema = z.enum(["h264", "h265"]);
+export type VideoCodec = z.infer<typeof videoCodecSchema>;
+
+// Engine-typed capture-device family (0.4.0, additive). CeraUI groups a device
+// by the engine's resolved kind (a UVC/USB dongle is uvc_h264/mjpeg, never
+// mislabeled HDMI). Absent ⇒ CeraUI falls back to a bus/name heuristic.
+export const captureDeviceKindSchema = z.enum([
+	"hdmi",
+	"uvc_h264",
+	"uvc_h265",
+	"mjpeg",
+	"camlink",
+	"audio",
+	"test",
+	"network",
+]);
+export type CaptureDeviceKind = z.infer<typeof captureDeviceKindSchema>;
+
 // ---- config sub-schemas (canonical; reused by `start` + the unified config) ----
 
 /** SRT transport config. Mirrors schema.md `start.srt` exactly. */
@@ -76,6 +97,9 @@ export const cerastreamConfigSchema = z.object({
 	srt: srtConfigSchema,
 	bitrate: bitrateConfigSchema,
 	input_id: z.string().optional(), // initial active input; defaults to primary
+	codec: videoCodecSchema.optional(), // additive (0.4.0): egress codec; absent ⇒ platform default
+	resolution: z.string().optional(), // additive (0.4.0): "WxH" pixel form (never a UI token)
+	framerate: z.number().optional(), // additive (0.4.0): fps as a number, e.g. 29.97
 });
 export type CerastreamConfig = z.infer<typeof cerastreamConfigSchema>;
 export type PartialCerastreamConfig = z.input<typeof cerastreamConfigSchema>;
@@ -104,6 +128,7 @@ export const captureDeviceSchema = z.object({
 	display_name: z.string(),
 	media_class: mediaClassSchema,
 	caps: z.array(captureCapSchema).optional(),
+	kind: captureDeviceKindSchema.optional(), // additive (0.4.0): engine-typed device family; absent on legacy producers
 });
 export type CaptureDevice = z.infer<typeof captureDeviceSchema>;
 

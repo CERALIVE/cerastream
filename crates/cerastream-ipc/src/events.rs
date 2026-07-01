@@ -423,6 +423,7 @@ mod tests {
                 display_name: "USB Capture".into(),
                 media_class: crate::messages::MediaClass::Video,
                 caps: None,
+                kind: None,
             },
         };
         ev.set_seq(42);

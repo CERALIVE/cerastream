@@ -13,6 +13,7 @@
 //! ceracoder magic element names.
 
 pub mod builder;
+pub mod config_mapping;
 pub mod error;
 pub mod registry;
 pub mod signature;
@@ -22,6 +23,9 @@ pub mod spec;
 pub mod realize;
 
 pub use builder::build;
+pub use config_mapping::{
+    framerate_from_wire, framerate_to_wire, resolution_from_wire, resolution_to_wire, ParamsInvalid,
+};
 pub use error::GraphError;
 pub use registry::RoleRegistry;
 pub use signature::{GraphSignature, SigEdge, SigNode};

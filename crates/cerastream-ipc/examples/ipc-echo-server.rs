@@ -96,6 +96,7 @@ impl EngineControl for DemoEngine {
                     framerate: Some("30/1".into()),
                     media_type: Some("video/x-h265".into()),
                 }]),
+                kind: None,
             }],
         })
     }

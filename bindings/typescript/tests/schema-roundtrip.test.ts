@@ -16,6 +16,11 @@ import {
 import { cerastreamEventSchema, eventParamsSchema } from "../src/events.js";
 import { PROTOCOL_VERSION, PREVIEW_SOCKET_PATH } from "../src/constants.js";
 import {
+	captureDeviceKindSchema,
+	captureDeviceSchema,
+	videoCodecSchema,
+} from "../src/types.js";
+import {
 	listDevicesParamsSchema,
 	listDevicesResultSchema,
 	previewSessionParamsSchema,
@@ -258,5 +263,65 @@ describe("event payload round-trip", () => {
 	test("emit round-trip log for evidence capture", () => {
 		// All schemas verified via the roundTrip helper calls above.
 		expect(log.length).toBeGreaterThanOrEqual(30);
+	});
+});
+
+describe("0.4.0 additive video-encode fields + device kind", () => {
+	test("start config carries codec/resolution/framerate and round-trips", () => {
+		const parsed = startParamsSchema.parse({
+			pipeline: "hdmi",
+			srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+			bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+			codec: "h265",
+			resolution: "1920x1080",
+			framerate: 29.97,
+		});
+		expect(parsed.codec).toBe("h265");
+		expect(parsed.resolution).toBe("1920x1080");
+		expect(parsed.framerate).toBe(29.97);
+		expect(startParamsSchema.parse(parsed)).toEqual(parsed);
+	});
+
+	test("start config without the 0.4.0 fields still parses (back-compat)", () => {
+		const parsed = startParamsSchema.parse({
+			pipeline: "hdmi",
+			srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+			bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+		});
+		expect(parsed.codec).toBeUndefined();
+		expect(parsed.resolution).toBeUndefined();
+		expect(parsed.framerate).toBeUndefined();
+	});
+
+	test("an unknown codec is rejected", () => {
+		expect(videoCodecSchema.safeParse("vp9").success).toBe(false);
+		expect(
+			startParamsSchema.safeParse({
+				pipeline: "hdmi",
+				srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+				bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+				codec: "vp9",
+			}).success,
+		).toBe(false);
+	});
+
+	test("capture device kind parses every engine family and is optional", () => {
+		for (const kind of captureDeviceKindSchema.options) {
+			const parsed = captureDeviceSchema.parse({
+				input_id: "video0",
+				device_path: "/dev/video0",
+				display_name: "RØDE HDMI to USB-C",
+				media_class: "video",
+				kind,
+			});
+			expect(parsed.kind).toBe(kind);
+		}
+		const legacy = captureDeviceSchema.parse({
+			input_id: "video0",
+			device_path: "/dev/video0",
+			display_name: "USB Capture",
+			media_class: "video",
+		});
+		expect(legacy.kind).toBeUndefined();
 	});
 });

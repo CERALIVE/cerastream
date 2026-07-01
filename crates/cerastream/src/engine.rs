@@ -165,6 +165,7 @@ fn map_device(device: &DiscoveredDevice) -> CaptureDevice {
             DeviceKind::Audio => MediaClass::Audio,
         },
         caps: caps_for(&device.caps_summary),
+        kind: None,
     }
 }
 
@@ -2081,6 +2082,9 @@ mod tests {
                 balancer: BalancerAlgorithm::Adaptive,
             },
             input_id: None,
+            codec: None,
+            resolution: None,
+            framerate: None,
         }
     }
 

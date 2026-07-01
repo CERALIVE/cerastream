@@ -124,6 +124,9 @@ export const startParamsSchema = z.object({
     balancer: balancerAlgorithmSchema.default("adaptive"),
   }),
   input_id: z.string().optional(),        // initial active input; defaults to primary
+  codec: z.enum(["h264", "h265"]).optional(), // additive (0.4.0): egress codec; absent ⇒ platform default
+  resolution: z.string().optional(),      // additive (0.4.0): "WxH" pixel form, e.g. "1920x1080" (never a UI token)
+  framerate: z.number().optional(),       // additive (0.4.0): fps, e.g. 29.97
 });
 
 export const startResultSchema = z.object({
@@ -131,6 +134,18 @@ export const startResultSchema = z.object({
   state: streamStateSchema,               // "starting" | "streaming"
 });
 ```
+
+The additive (0.4.0) `codec` / `resolution` / `framerate` fields carry the
+operator's egress-encode picks; all three are absent on a legacy caller (the
+engine keeps its own default — H.265 on hardware profiles, H.264 generic).
+`resolution` is the pixel form `"WxH"` (e.g. `"1920x1080"`), never a UI token
+like `"1080p"`; `framerate` is a number (e.g. `29.97`). Both are constrained to
+the graph's realizable surface: a value the engine cannot realize is rejected
+with `cerastream.params.invalid`, never silently nearest-fit. The single wire ↔
+graph conversion site is `cerastream_core::graph::config_mapping`
+(`resolution_from_wire` maps `"WxH"` onto a `Resolution` preset;
+`framerate_from_wire` maps the number onto a `Framerate` preset — 29.97 →
+`7013/234`, 59.94 → `60000/1001`).
 
 ### 2. `stop` — client → server (request/response)
 
@@ -226,6 +241,9 @@ export const captureDeviceSchema = z.object({
     framerate: z.string().optional(),     // e.g. "30/1"
     media_type: z.string().optional(),    // e.g. "video/x-h265"; additive, absent on legacy producers
   })).optional(),
+  kind: z.enum([                          // additive (0.4.0): engine-typed device family; absent on legacy producers
+    "hdmi", "uvc_h264", "uvc_h265", "mjpeg", "camlink", "audio", "test", "network",
+  ]).optional(),
 });
 
 export const listDevicesParamsSchema = z.object({
@@ -236,6 +254,12 @@ export const listDevicesResultSchema = z.object({
   devices: z.array(captureDeviceSchema),
 });
 ```
+
+The additive (0.4.0) `kind` reports the engine's resolved device family
+(`hdmi | uvc_h264 | uvc_h265 | mjpeg | camlink | audio | test | network`) so
+CeraUI groups a device by what the engine says it is — a UVC/USB capture dongle
+is `uvc_h264`/`mjpeg`, never mislabeled HDMI by a name heuristic. Legacy
+producers omit it; consumers fall back to their bus-probe / name heuristic.
 
 ### 7. `subscribe-events` — client → server (request) → server → client (notification stream)
 

@@ -117,13 +117,17 @@ impl Resolution {
 }
 
 /// Frame rate. Carries the exact GStreamer fraction the corpus uses (29.97 is
-/// `7013/234`, not `30000/1001`).
+/// `7013/234`, not `30000/1001`). `F5994` (59.94 fps) is additive (0.4.0): the
+/// golden corpus defines no 59.94 fixture, so it adopts the standard broadcast
+/// fraction `60000/1001` (the corpus's legacy 29.97 → `7013/234` mapping is
+/// deliberately NOT mirrored for 59.94 — no fixture pins it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Framerate {
     F25,
     F2997,
     F30,
     F50,
+    F5994,
     F60,
 }
 
@@ -136,18 +140,19 @@ impl Framerate {
             Framerate::F2997 => "7013/234",
             Framerate::F30 => "30/1",
             Framerate::F50 => "50/1",
+            Framerate::F5994 => "60000/1001",
             Framerate::F60 => "60/1",
         }
     }
 
-    /// Integer fps used for GOP math (29.97 rounds to 30).
+    /// Integer fps used for GOP math (29.97 rounds to 30, 59.94 rounds to 60).
     #[must_use]
     pub fn fps_int(self) -> u32 {
         match self {
             Framerate::F25 => 25,
             Framerate::F2997 | Framerate::F30 => 30,
             Framerate::F50 => 50,
-            Framerate::F60 => 60,
+            Framerate::F5994 | Framerate::F60 => 60,
         }
     }
 }

@@ -145,10 +145,31 @@ pub struct BitrateConfig {
     pub balancer: BalancerAlgorithm,
 }
 
+/// Requested egress video codec (`videoCodecSchema`). Additive (0.4.0): absent
+/// ⇒ the engine picks its platform default (H.265 on hardware profiles, H.264
+/// generic). The wire values are the codec id strings the encoder capabilities
+/// also advertise (`"h264"`, `"h265"`) — never an encoder element name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    /// H.264 / AVC.
+    H264,
+    /// H.265 / HEVC.
+    H265,
+}
+
 // ---- 1. start ----
 
 /// `start` params == the unified engine config (`cerastreamConfigSchema`), so the
 /// wire shape and the persisted profile can never drift.
+///
+/// Additive (0.4.0): the optional `codec` / `resolution` / `framerate`
+/// video-encode fields let CeraUI forward the operator's encode picks. All are
+/// absent on a legacy caller (the engine keeps its own defaults). `resolution`
+/// is the pixel form `"WxH"` (e.g. `"1920x1080"`, never a UI token like
+/// `"1080p"`); `framerate` is an `f64` (e.g. `29.97`). Both are constrained to
+/// the graph's realizable surface — a value the engine cannot realize is a typed
+/// `cerastream.params.invalid`, never a silent nearest-fit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StartParams {
     /// Pipeline id / profile name (NOT a Rust graph).
@@ -160,6 +181,17 @@ pub struct StartParams {
     /// Initial active input; defaults to the primary input when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_id: Option<String>,
+    /// Additive (0.4.0): requested egress video codec; absent ⇒ platform default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<VideoCodec>,
+    /// Additive (0.4.0): requested capture/encode resolution as `"WxH"` pixels;
+    /// absent ⇒ source/platform default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    /// Additive (0.4.0): requested capture/encode framerate in fps; absent ⇒
+    /// source/platform default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framerate: Option<f64>,
 }
 
 /// `start` result (`startResultSchema`).
@@ -334,6 +366,32 @@ pub struct CaptureCap {
     pub media_type: Option<String>,
 }
 
+/// Engine-typed capture-device family (`captureDeviceKindSchema`). Additive
+/// (0.4.0): the engine's resolved `InputKind` so CeraUI groups a device by what
+/// the engine says it is (a UVC/USB dongle is `uvc_h264`/`mjpeg`, never mislabeled
+/// HDMI by a name heuristic). Absent on a legacy producer ⇒ CeraUI falls back to
+/// its bus-probe / regex heuristic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureDeviceKind {
+    /// HDMI capture (`/dev/hdmirx`, raw).
+    Hdmi,
+    /// UVC camera delivering hardware-compressed H.264.
+    UvcH264,
+    /// UVC camera delivering hardware-compressed H.265.
+    UvcH265,
+    /// USB capture delivering MJPEG.
+    Mjpeg,
+    /// Elgato Cam Link (raw YUY2).
+    Camlink,
+    /// An audio capture device.
+    Audio,
+    /// The `videotestsrc` test-pattern program.
+    Test,
+    /// A network ingest source (RTMP/SRT re-ingest).
+    Network,
+}
+
 /// A capture device (`captureDeviceSchema`) — used by `list-devices` + `device` events.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureDevice {
@@ -348,6 +406,10 @@ pub struct CaptureDevice {
     /// Supported capture formats, when probed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<Vec<CaptureCap>>,
+    /// Additive (0.4.0): the engine's typed device family; absent on a legacy
+    /// producer (CeraUI then falls back to a name/bus heuristic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CaptureDeviceKind>,
 }
 
 /// `list-devices` params (`listDevicesParamsSchema`, optional).
@@ -624,6 +686,91 @@ mod tests {
         assert_eq!(v["bitrate"]["balancer"], "adaptive");
         assert!(v["srt"].get("streamid").is_none());
         assert!(v.get("input_id").is_none());
+        assert!(p.codec.is_none());
+        assert!(p.resolution.is_none());
+        assert!(p.framerate.is_none());
+        assert!(v.get("codec").is_none());
+        assert!(v.get("resolution").is_none());
+        assert!(v.get("framerate").is_none());
+    }
+
+    #[test]
+    fn start_params_video_encode_fields_are_additive_and_round_trip() {
+        let p: StartParams = serde_json::from_value(json!({
+            "pipeline": "hdmi",
+            "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+            "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 },
+            "codec": "h265",
+            "resolution": "1920x1080",
+            "framerate": 29.97
+        }))
+        .unwrap();
+        assert_eq!(p.codec, Some(VideoCodec::H265));
+        assert_eq!(p.resolution.as_deref(), Some("1920x1080"));
+        assert_eq!(p.framerate, Some(29.97));
+
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["codec"], "h265");
+        assert_eq!(v["resolution"], "1920x1080");
+        assert_eq!(v["framerate"], 29.97);
+        let back: StartParams = serde_json::from_value(v).unwrap();
+        assert_eq!(back, p);
+    }
+
+    #[test]
+    fn start_params_reject_unknown_codec() {
+        let err = serde_json::from_value::<StartParams>(json!({
+            "pipeline": "hdmi",
+            "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+            "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 },
+            "codec": "vp9"
+        }));
+        assert!(err.is_err(), "an unknown codec is a typed parse reject");
+    }
+
+    #[test]
+    fn capture_device_kind_is_additive_and_back_compat() {
+        let legacy: CaptureDevice = serde_json::from_value(json!({
+            "input_id": "video0",
+            "device_path": "/dev/video0",
+            "display_name": "USB Capture",
+            "media_class": "video"
+        }))
+        .unwrap();
+        assert!(legacy.kind.is_none());
+        let reencoded = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !reencoded.contains("kind"),
+            "absent kind must not serialize"
+        );
+
+        let typed: CaptureDevice = serde_json::from_value(json!({
+            "input_id": "video0",
+            "device_path": "/dev/video0",
+            "display_name": "RØDE HDMI to USB-C",
+            "media_class": "video",
+            "kind": "uvc_h264"
+        }))
+        .unwrap();
+        assert_eq!(typed.kind, Some(CaptureDeviceKind::UvcH264));
+        let v = serde_json::to_value(&typed).unwrap();
+        assert_eq!(v["kind"], "uvc_h264");
+    }
+
+    #[test]
+    fn capture_device_kind_wire_strings() {
+        for (kind, wire) in [
+            (CaptureDeviceKind::Hdmi, "hdmi"),
+            (CaptureDeviceKind::UvcH264, "uvc_h264"),
+            (CaptureDeviceKind::UvcH265, "uvc_h265"),
+            (CaptureDeviceKind::Mjpeg, "mjpeg"),
+            (CaptureDeviceKind::Camlink, "camlink"),
+            (CaptureDeviceKind::Audio, "audio"),
+            (CaptureDeviceKind::Test, "test"),
+            (CaptureDeviceKind::Network, "network"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+        }
     }
 
     #[test]
