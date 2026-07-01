@@ -31,10 +31,13 @@ import {
 	PROTOCOL_VERSION,
 	processErrorCodeSchema,
 	rpcErrorCodeSchema,
+	SCHEMA_VERSION,
 } from "../src/index.js";
 import {
-	EVENT_TOPICS,
+	captureDeviceSchema,
 	eventParamsSchema,
+	EVENT_TOPICS,
+	getCapabilitiesResultSchema,
 	requestSchemas,
 	startParamsSchema,
 	V1_METHODS,
@@ -54,6 +57,65 @@ describe("cerastream bindings version-skew guard", () => {
 		expect(PROTOCOL_VERSION).toBe("cerastream-ipc/1");
 		expect(CONTROL_SOCKET_PATH).toBe("/run/cerastream/control.sock");
 		expect(PREVIEW_SOCKET_PATH).toBe("/run/cerastream/preview.sock");
+	});
+
+	test("schema version is at the additive 0.4.0 contract line", () => {
+		expect(SCHEMA_VERSION).toBe("0.4.0");
+	});
+
+	test("the 0.4.0 additive fields are on the surface consumers depend on", () => {
+		// start config: codec/resolution/framerate + audio section.
+		const start = startParamsSchema.parse({
+			pipeline: "hdmi",
+			srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+			bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+			codec: "h265",
+			resolution: "1920x1080",
+			framerate: 29.97,
+			audio: { device: "hw:1,0", codec: "aac", delay_ms: -500 },
+		});
+		expect(start.codec).toBe("h265");
+		expect(start.resolution).toBe("1920x1080");
+		expect(start.framerate).toBe(29.97);
+		expect(start.audio?.delay_ms).toBe(-500);
+
+		// list-devices: engine-typed device kind.
+		const device = captureDeviceSchema.parse({
+			input_id: "video0",
+			device_path: "/dev/video0",
+			display_name: "RØDE HDMI to USB-C",
+			media_class: "video",
+			kind: "uvc_h264",
+		});
+		expect(device.kind).toBe("uvc_h264");
+
+		// status: active_encode; capabilities: preview availability.
+		const status = eventParamsSchema.parse({
+			type: "status",
+			seq: 1,
+			state: "streaming",
+			streaming: true,
+			active_encode: {
+				codec: "h265",
+				resolution: "1920x1080",
+				framerate: 29.97,
+			},
+		});
+		expect(status.type).toBe("status");
+		const caps = getCapabilitiesResultSchema.parse({
+			platform: {
+				supports_h265: true,
+				hardware_accelerated: true,
+				max_resolution: "1920x1080",
+			},
+			encoder: {
+				codecs: ["h264", "h265"],
+				bitrate_range: { min: 500, max: 6000, unit: "kbps" },
+			},
+			sources: [],
+			preview: { enabled: true, port: 9997, bound: true },
+		});
+		expect(caps.preview?.bound).toBe(true);
 	});
 
 	test("the eight v1 methods each expose params + result schemas", () => {

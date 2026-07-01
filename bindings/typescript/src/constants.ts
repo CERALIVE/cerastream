@@ -13,7 +13,7 @@ export const PROTOCOL_VERSION = "cerastream-ipc/1" as const;
  * additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); this value
  * only moves when the wire schema itself does, in lockstep across both languages.
  */
-export const SCHEMA_VERSION = "0.3.0" as const;
+export const SCHEMA_VERSION = "0.4.0" as const;
 
 /** Runtime dir holding both control + preview sockets. systemd `RuntimeDirectory=cerastream`. */
 export const DEFAULT_IPC_DIR = "/run/cerastream" as const;
