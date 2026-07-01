@@ -58,7 +58,8 @@ export const reloadConfigParamsSchema = z.object({
 		.optional(),
 	audio: z
 		.object({
-			delay_ms: z.number().int().min(0).max(AUDIO_DELAY_MAX_MS).optional(),
+			delay_ms: z.number().int().min(0).max(AUDIO_DELAY_MAX_MS).optional(), // legacy unsigned; kept for 0.3.0 callers
+			delay_ms_signed: z.number().int().optional(), // signed sibling; clamped at apply, so unbounded
 		})
 		.optional(),
 });

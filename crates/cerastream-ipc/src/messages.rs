@@ -12,6 +12,16 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Clamp a signed audio A/V-sync delay to `±AUDIO_DELAY_MAX_MS`. The signed
+/// `audio.delay_ms` / `reload-config.audio.delay_ms_signed` fields (0.4.0) allow a
+/// negative delay (audio earlier); this bounds either direction to the same
+/// magnitude the legacy unsigned `reload-config.audio.delay_ms` caps at.
+#[must_use]
+pub fn clamp_audio_delay_ms_signed(delay_ms: i32) -> i32 {
+    let max = crate::constants::AUDIO_DELAY_MAX_MS as i32;
+    delay_ms.clamp(-max, max)
+}
+
 // ---- shared domain enums (schema.md "v1 messages" shared fragments) ----
 
 /// Stream lifecycle state (`streamStateSchema`).
@@ -158,6 +168,25 @@ pub enum VideoCodec {
     H265,
 }
 
+/// Audio config section of the unified engine config (`audioConfigSchema`).
+/// Additive (0.4.0): every field is optional, so a legacy caller omits the whole
+/// `audio` section and a 0.3.0 engine ignores it. `delay_ms` is the A/V-sync
+/// delay in milliseconds, signed from birth — positive shifts audio later,
+/// negative earlier — and is clamped to `±AUDIO_DELAY_MAX_MS`
+/// ([`clamp_audio_delay_ms_signed`]) when applied.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AudioConfig {
+    /// ALSA capture device id for the audio leg; absent ⇒ test-tone fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// Audio encoder codec id (e.g. `"aac"`, `"opus"`); absent ⇒ engine default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    /// Signed A/V-sync delay in milliseconds (clamped to `±AUDIO_DELAY_MAX_MS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i32>,
+}
+
 // ---- 1. start ----
 
 /// `start` params == the unified engine config (`cerastreamConfigSchema`), so the
@@ -192,6 +221,10 @@ pub struct StartParams {
     /// source/platform default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framerate: Option<f64>,
+    /// Additive (0.4.0): audio config section (device / codec / signed delay);
+    /// absent ⇒ engine audio defaults (test-tone fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioConfig>,
 }
 
 /// `start` result (`startResultSchema`).
@@ -250,9 +283,15 @@ pub struct ReloadSrt {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ReloadAudioConfig {
     /// A/V-sync delay in milliseconds, clamped to
-    /// [`crate::constants::AUDIO_DELAY_MAX_MS`]; unchanged when absent.
+    /// [`crate::constants::AUDIO_DELAY_MAX_MS`]; unchanged when absent. The legacy
+    /// unsigned field — NEVER retyped (a 0.3.0 caller keeps sending it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ms: Option<u32>,
+    /// Additive (0.4.0): the signed A/V-sync delay sibling of [`Self::delay_ms`]
+    /// (clamped to `±AUDIO_DELAY_MAX_MS`, negative = audio earlier). A 0.4.0
+    /// engine prefers this when present, else the legacy unsigned `delay_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms_signed: Option<i32>,
 }
 
 /// `reload-config` params (`reloadConfigParamsSchema`).
@@ -790,6 +829,79 @@ mod tests {
         );
         let back = serde_json::to_value(&with_audio).unwrap();
         assert_eq!(back["audio"]["delay_ms"], 120);
+    }
+
+    #[test]
+    fn reload_audio_delay_ms_signed_is_additive_and_legacy_byte_identical() {
+        for prior in [0_u32, 1, 120, 2000] {
+            let legacy: ReloadAudioConfig =
+                serde_json::from_value(json!({ "delay_ms": prior })).unwrap();
+            assert_eq!(legacy.delay_ms, Some(prior));
+            assert!(legacy.delay_ms_signed.is_none());
+            let wire = serde_json::to_value(&legacy).unwrap();
+            assert_eq!(wire, json!({ "delay_ms": prior }));
+        }
+
+        let signed: ReloadAudioConfig =
+            serde_json::from_value(json!({ "delay_ms_signed": -1500 })).unwrap();
+        assert_eq!(signed.delay_ms_signed, Some(-1500));
+        assert!(signed.delay_ms.is_none());
+        let wire = serde_json::to_value(&signed).unwrap();
+        assert_eq!(wire, json!({ "delay_ms_signed": -1500 }));
+    }
+
+    #[test]
+    fn reload_audio_both_delay_fields_parse_independently() {
+        let both: ReloadAudioConfig =
+            serde_json::from_value(json!({ "delay_ms": 500, "delay_ms_signed": -500 })).unwrap();
+        assert_eq!(both.delay_ms, Some(500));
+        assert_eq!(both.delay_ms_signed, Some(-500));
+        let wire = serde_json::to_value(&both).unwrap();
+        assert_eq!(wire["delay_ms"], 500);
+        assert_eq!(wire["delay_ms_signed"], -500);
+        let back: ReloadAudioConfig = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, both);
+    }
+
+    #[test]
+    fn start_params_audio_section_is_additive_and_round_trips() {
+        let bare: StartParams = serde_json::from_value(json!({
+            "pipeline": "hdmi",
+            "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+            "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 }
+        }))
+        .unwrap();
+        assert!(bare.audio.is_none());
+        assert!(serde_json::to_value(&bare).unwrap().get("audio").is_none());
+
+        for delay in [-2000_i32, 0, 2000] {
+            let p: StartParams = serde_json::from_value(json!({
+                "pipeline": "hdmi",
+                "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+                "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 },
+                "audio": { "device": "hw:1,0", "codec": "aac", "delay_ms": delay }
+            }))
+            .unwrap();
+            let audio = p.audio.as_ref().unwrap();
+            assert_eq!(audio.device.as_deref(), Some("hw:1,0"));
+            assert_eq!(audio.codec.as_deref(), Some("aac"));
+            assert_eq!(audio.delay_ms, Some(delay));
+            let back: StartParams =
+                serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+            assert_eq!(back, p);
+        }
+    }
+
+    #[test]
+    fn audio_delay_signed_clamps_to_bounds() {
+        let max = crate::constants::AUDIO_DELAY_MAX_MS as i32;
+        assert_eq!(clamp_audio_delay_ms_signed(0), 0);
+        assert_eq!(clamp_audio_delay_ms_signed(1500), 1500);
+        assert_eq!(clamp_audio_delay_ms_signed(-1500), -1500);
+        assert_eq!(clamp_audio_delay_ms_signed(max), max);
+        assert_eq!(clamp_audio_delay_ms_signed(-max), -max);
+        assert_eq!(clamp_audio_delay_ms_signed(999_999), max);
+        assert_eq!(clamp_audio_delay_ms_signed(-999_999), -max);
     }
 
     #[test]

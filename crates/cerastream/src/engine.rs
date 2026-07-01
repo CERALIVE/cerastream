@@ -2085,6 +2085,7 @@ mod tests {
             codec: None,
             resolution: None,
             framerate: None,
+            audio: None,
         }
     }
 
@@ -2278,6 +2279,7 @@ mod tests {
                 srt: None,
                 audio: Some(ReloadAudioConfig {
                     delay_ms: Some(999_999),
+                    delay_ms_signed: None,
                 }),
             })
             .await
@@ -2298,6 +2300,7 @@ mod tests {
                 srt: None,
                 audio: Some(ReloadAudioConfig {
                     delay_ms: Some(120),
+                    delay_ms_signed: None,
                 }),
             })
             .await

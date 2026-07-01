@@ -164,6 +164,7 @@ fn sample_start_params() -> StartParams {
         codec: None,
         resolution: None,
         framerate: None,
+        audio: None,
     }
 }
 
@@ -238,6 +239,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         srt: None,
         audio: Some(ReloadAudioConfig {
             delay_ms: Some(120),
+            delay_ms_signed: None,
         }),
     };
     e.method_params("reload-config", &reload);

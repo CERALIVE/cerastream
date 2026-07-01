@@ -127,6 +127,11 @@ export const startParamsSchema = z.object({
   codec: z.enum(["h264", "h265"]).optional(), // additive (0.4.0): egress codec; absent ⇒ platform default
   resolution: z.string().optional(),      // additive (0.4.0): "WxH" pixel form, e.g. "1920x1080" (never a UI token)
   framerate: z.number().optional(),       // additive (0.4.0): fps, e.g. 29.97
+  audio: z.object({                       // additive (0.4.0): audio device/codec/signed delay
+    device: z.string().optional(),        // ALSA capture device id; absent ⇒ test-tone fallback
+    codec: z.string().optional(),         // audio encoder codec id, e.g. "aac", "opus"
+    delay_ms: z.number().int().optional(),// signed A/V-sync delay; clamped to ±AUDIO_DELAY_MAX_MS at apply
+  }).optional(),
 });
 
 export const startResultSchema = z.object({
@@ -146,6 +151,14 @@ graph conversion site is `cerastream_core::graph::config_mapping`
 (`resolution_from_wire` maps `"WxH"` onto a `Resolution` preset;
 `framerate_from_wire` maps the number onto a `Framerate` preset — 29.97 →
 `7013/234`, 59.94 → `60000/1001`).
+
+The additive (0.4.0) `audio` section carries the operator's audio picks; every
+field is optional, so a legacy caller omits the whole section and a 0.3.0 engine
+ignores it via serde. `audio.delay_ms` is **signed from birth** (positive =
+audio later, negative = earlier) and is clamped to `±AUDIO_DELAY_MAX_MS`
+(`clamp_audio_delay_ms_signed`) when applied — never rejected, so the schema
+does not bound it. This is distinct from the legacy unsigned
+`reload-config.audio.delay_ms` (below), which is NOT retyped.
 
 ### 2. `stop` — client → server (request/response)
 
@@ -178,7 +191,8 @@ export const reloadConfigParamsSchema = z.object({
     latency_ms: z.number().int().min(100).max(10_000).optional(),
   }).optional(),
   audio: z.object({                       // additive (Phase 1.5)
-    delay_ms: z.number().int().min(0).max(AUDIO_DELAY_MAX_MS).optional(),
+    delay_ms: z.number().int().min(0).max(AUDIO_DELAY_MAX_MS).optional(),  // legacy unsigned; NOT retyped
+    delay_ms_signed: z.number().int().optional(),  // additive (0.4.0): signed sibling; clamped at apply
   }).optional(),
 });
 
@@ -186,6 +200,13 @@ export const reloadConfigResultSchema = z.object({
   applied: reloadConfigParamsSchema,      // post-clamp values actually applied
 });
 ```
+
+The additive (0.4.0) `audio.delay_ms_signed` is the signed sibling of the legacy
+unsigned `audio.delay_ms`: it allows a negative delay (audio earlier) and is
+clamped to `±AUDIO_DELAY_MAX_MS` (`clamp_audio_delay_ms_signed`) at apply. A 0.4.0
+engine prefers `delay_ms_signed` when present, else the legacy `delay_ms`. The
+legacy `delay_ms` (`Option<u32>`) is **NEVER retyped** — a 0.3.0 caller keeps
+sending it unchanged (byte-identical), preserving the 0.3.0 reload path.
 
 The optional `audio.delay_ms` (Phase 1.5, additive) sets the live A/V-sync delay on
 the `Role::AudioDelay` element, clamped to `AUDIO_DELAY_MAX_MS` (2000 ms; mirrors

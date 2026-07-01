@@ -16,6 +16,7 @@ import {
 import { cerastreamEventSchema, eventParamsSchema } from "../src/events.js";
 import { PROTOCOL_VERSION, PREVIEW_SOCKET_PATH } from "../src/constants.js";
 import {
+	audioConfigSchema,
 	captureDeviceKindSchema,
 	captureDeviceSchema,
 	videoCodecSchema,
@@ -323,5 +324,68 @@ describe("0.4.0 additive video-encode fields + device kind", () => {
 			media_class: "video",
 		});
 		expect(legacy.kind).toBeUndefined();
+	});
+});
+
+describe("0.4.0 additive audio config + signed reload delay", () => {
+	test("start config carries the audio section and round-trips signed delays", () => {
+		for (const delay of [-2000, 0, 2000]) {
+			const parsed = startParamsSchema.parse({
+				pipeline: "hdmi",
+				srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+				bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+				audio: { device: "hw:1,0", codec: "aac", delay_ms: delay },
+			});
+			expect(parsed.audio?.device).toBe("hw:1,0");
+			expect(parsed.audio?.codec).toBe("aac");
+			expect(parsed.audio?.delay_ms).toBe(delay);
+			expect(startParamsSchema.parse(parsed)).toEqual(parsed);
+		}
+	});
+
+	test("audio section is optional (legacy config parses)", () => {
+		const parsed = startParamsSchema.parse({
+			pipeline: "hdmi",
+			srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+			bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+		});
+		expect(parsed.audio).toBeUndefined();
+	});
+
+	test("audio.delay_ms is unbounded (clamped at apply, never rejected)", () => {
+		const parsed = audioConfigSchema.parse({ delay_ms: 999999 });
+		expect(parsed.delay_ms).toBe(999999);
+		expect(audioConfigSchema.parse({ delay_ms: -999999 }).delay_ms).toBe(-999999);
+	});
+
+	test("reload-config audio: legacy delay_ms preserved, delay_ms_signed additive", () => {
+		for (const prior of [0, 1, 120, 2000]) {
+			const parsed = reloadConfigParamsSchema.parse({ audio: { delay_ms: prior } });
+			expect(parsed.audio?.delay_ms).toBe(prior);
+			expect(parsed.audio?.delay_ms_signed).toBeUndefined();
+		}
+		const signed = reloadConfigParamsSchema.parse({
+			audio: { delay_ms_signed: -1500 },
+		});
+		expect(signed.audio?.delay_ms_signed).toBe(-1500);
+		expect(signed.audio?.delay_ms).toBeUndefined();
+	});
+
+	test("reload-config audio: both delay fields parse independently", () => {
+		const both = reloadConfigParamsSchema.parse({
+			audio: { delay_ms: 500, delay_ms_signed: -500 },
+		});
+		expect(both.audio?.delay_ms).toBe(500);
+		expect(both.audio?.delay_ms_signed).toBe(-500);
+		expect(reloadConfigParamsSchema.parse(both)).toEqual(both);
+	});
+
+	test("reload-config legacy delay_ms still rejects out-of-range (0.3.0 path intact)", () => {
+		expect(
+			reloadConfigParamsSchema.safeParse({ audio: { delay_ms: 2001 } }).success,
+		).toBe(false);
+		expect(
+			reloadConfigParamsSchema.safeParse({ audio: { delay_ms: -1 } }).success,
+		).toBe(false);
 	});
 });
