@@ -9,6 +9,7 @@ consumed by `image-building-pipeline` (`v2/lib/fetch-debs.sh` `REPOS`).
 |------|------|
 | `systemd/cerastream.service` | `Type=notify` unit (`WatchdogSec=90`), installed to `/usr/lib/systemd/system/`. |
 | `postinst` | fpm `--after-install`: one-time `ceracoder.conf` → `cerastream.toml` migration + `daemon-reload`. |
+| `cerastream.toml.example` | Commented reference config (the `/etc/cerastream.toml` schema, every key optional). Documents the additive `[platform] hardware` selector. |
 | `../.github/workflows/publish-release.yml` | CalVer build (per arch) → fpm `.deb` → signed apt repo → R2 + GitHub release. |
 
 ## What the `.deb` ships
@@ -68,6 +69,24 @@ itself was fully retired from the image on 2026-06-11; see
 `docs/boot-parity-gate.md` §Disposition). A failed migration is a
 warning, not an install failure: the engine then starts on built-in defaults until
 a native config is written.
+
+## Config template + `[platform]` hardware selector
+
+`cerastream.toml.example` is the commented reference for `/etc/cerastream.toml`
+(every key optional; validate a real config with `cerastream check-config <path>`).
+
+It documents the additive `[platform]` section (Todo 38):
+
+```toml
+[platform]
+hardware = "rk3588"   # rk3588 | jetson | n100 | generic
+```
+
+Leave the section out to let the engine **auto-detect** the board at start — it
+probes `/proc/device-tree/model` + DMI and fails safe to the `generic` (software)
+profile on an unknown/unreadable host (never a guessed hardware profile). Set it
+only to pin the platform explicitly; an unknown value fails `check-config`. The
+accepted vocabulary mirrors CeraUI's `setup.hw` string space.
 
 ## Version
 

@@ -28,7 +28,7 @@ use cerastream_core::config::Config;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
 
-use crate::engine::Engine;
+use crate::engine::{resolve_hardware_kind, Engine, HardwareProbes};
 use crate::notify::{self, Notifier, State};
 use crate::watchdog;
 
@@ -58,7 +58,9 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let engine = Arc::new(Engine::new(cfg));
+    let platform = resolve_hardware_kind(&cfg, &HardwareProbes::real());
+    eprintln!("hardware platform: {platform:?}");
+    let engine = Arc::new(Engine::new(cfg, platform));
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

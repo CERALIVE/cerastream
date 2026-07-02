@@ -85,6 +85,74 @@ const MAX_BITRATE_CEILING_KBPS: u32 = 100_000;
 /// builder via `identity_named("a_delay", Role::AudioDelay)`).
 const AUDIO_DELAY_ELEMENT: &str = "a_delay";
 
+/// Injectable hardware-detection inputs (Todo 38).
+///
+/// [`HardwareProbes::real`] reads `/proc/device-tree/model` and
+/// `/sys/class/dmi/id/product_name` fail-safe (any read failure yields `None`);
+/// tests supply fixture closures so [`resolve_hardware_kind`] is exercised without
+/// touching the host filesystem.
+pub struct HardwareProbes {
+    /// `/proc/device-tree/model` contents (NUL/whitespace-trimmed), or `None`.
+    pub device_tree_model: Box<dyn Fn() -> Option<String>>,
+    /// `/sys/class/dmi/id/product_name` contents (trimmed), or `None`.
+    pub dmi_product_name: Box<dyn Fn() -> Option<String>>,
+}
+
+impl HardwareProbes {
+    /// Production probes reading the real device-tree + DMI paths, failing safe to
+    /// `None` on any read error (absent file, permission, non-UTF-8).
+    #[must_use]
+    pub fn real() -> Self {
+        Self {
+            device_tree_model: Box::new(|| read_probe_file("/proc/device-tree/model")),
+            dmi_product_name: Box::new(|| read_probe_file("/sys/class/dmi/id/product_name")),
+        }
+    }
+}
+
+/// Read a hardware-identity sysfs/procfs file, trimming the trailing NUL that
+/// device-tree property strings carry plus surrounding whitespace. Any error maps
+/// to `None` so a missing/unreadable path never propagates.
+fn read_probe_file(path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim_end_matches('\0').trim().to_string())
+}
+
+/// Resolve the engine's hardware platform (Todo 38): an explicit `[platform]
+/// hardware` config key wins; otherwise auto-detect from the injected probes.
+///
+/// NEVER panics and NEVER selects a non-generic profile on an unknown/unreadable
+/// host — [`HardwareKind::Generic`] is the floor (mirrors CeraUI's `isRealDevice`
+/// fail-safe contract in `apps/backend/src/modules/system/device-detection.ts`).
+#[must_use]
+pub fn resolve_hardware_kind(cfg: &Config, probes: &HardwareProbes) -> HardwareKind {
+    if let Some(token) = cfg.platform.hardware.as_deref() {
+        return HardwareKind::from_identity(token).unwrap_or(HardwareKind::Generic);
+    }
+    detect_hardware_kind(probes)
+}
+
+/// Auto-detect the platform from device-tree / DMI markers, failing safe to
+/// [`HardwareKind::Generic`] on an unreadable or unrecognised host.
+fn detect_hardware_kind(probes: &HardwareProbes) -> HardwareKind {
+    if let Some(model) = (probes.device_tree_model)() {
+        let model = model.to_ascii_lowercase();
+        if model.contains("rockchip") || model.contains("rk3588") {
+            return HardwareKind::Rk3588;
+        }
+        if model.contains("jetson") || model.contains("tegra") {
+            return HardwareKind::Jetson;
+        }
+    }
+    if let Some(product) = (probes.dmi_product_name)() {
+        if product.to_ascii_lowercase().contains("n100") {
+            return HardwareKind::N100;
+        }
+    }
+    HardwareKind::Generic
+}
+
 fn make(factory: &str) -> Result<gst::Element, EngineError> {
     if gst::ElementFactory::find(factory).is_none() {
         return Err(EngineError::Internal(format!(
@@ -416,10 +484,12 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Build an idle engine around a loaded config. The generic (x264enc) profile
-    /// drives the first-boot test-pattern path.
+    /// Build an idle engine around a loaded config and a resolved hardware
+    /// platform (Todo 38). Production callers pass
+    /// [`resolve_hardware_kind`]'s result; the `Generic` (x264enc) profile drives
+    /// the software first-boot test-pattern path.
     #[must_use]
-    pub fn new(cfg: Config) -> Self {
+    pub fn new(cfg: Config, platform: HardwareKind) -> Self {
         let stun = match cfg.preview.stun_server.clone() {
             Some(uri) => StunConfig::new(uri),
             None => StunConfig::disabled(),
@@ -427,7 +497,7 @@ impl Engine {
         let max_remote = cfg.preview.max_remote_sessions.max(1);
         Self {
             cfg: Mutex::new(cfg),
-            platform: HardwareKind::Generic,
+            platform,
             inner: Mutex::new(Inner {
                 session: None,
                 state: StreamState::Idle,
@@ -1972,6 +2042,7 @@ mod tests {
     use cerastream_core::sources::{
         CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink,
     };
+    use cerastream_hal::HardwareKind;
     use cerastream_ipc::engine::EngineControl;
     use cerastream_ipc::error::EngineError;
     use cerastream_ipc::messages::{
@@ -1980,7 +2051,10 @@ mod tests {
     use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
     use tokio::sync::Notify;
 
-    use super::{Engine, Session, SessionFactory};
+    use super::{
+        detect_hardware_kind, resolve_hardware_kind, Engine, HardwareProbes, Session,
+        SessionFactory,
+    };
 
     /// A registry holding `device` as a committed entry, hardware-free: a
     /// zero-debounce window so a single observe+flush commits immediately.
@@ -2100,7 +2174,7 @@ mod tests {
             eprintln!("SKIP long_start_does_not_block_list_devices: gstreamer init failed");
             return;
         }
-        let engine = Arc::new(Engine::new(Config::default()));
+        let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
         let (probe, factory) = lifecycle_probe(Duration::from_millis(500));
         engine.set_test_session_factory(factory);
 
@@ -2143,7 +2217,7 @@ mod tests {
             eprintln!("SKIP start_and_stop_blocking_sections_cannot_interleave: gst init failed");
             return;
         }
-        let engine = Arc::new(Engine::new(Config::default()));
+        let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
         let (probe, factory) = lifecycle_probe(Duration::from_millis(300));
         engine.set_test_session_factory(factory);
 
@@ -2179,7 +2253,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_devices_maps_registry_device_with_media_type() {
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let caps = CapsSummary::from_entries(&[CapsEntry::new("video/x-h265")
             .dims(1920, 1080)
             .framerate("30/1")]);
@@ -2202,14 +2276,14 @@ mod tests {
 
     #[tokio::test]
     async fn list_devices_empty_registry_returns_empty() {
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let result = engine.list_devices(None).await.expect("list-devices ok");
         assert!(result.devices.is_empty());
     }
 
     #[tokio::test]
     async fn get_capabilities_emits_profiles_fec_and_latency_range() {
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let caps = engine
             .get_capabilities()
             .await
@@ -2273,7 +2347,7 @@ mod tests {
     #[tokio::test]
     async fn reload_config_clamps_audio_delay_in_applied() {
         use cerastream_ipc::messages::{ReloadAudioConfig, ReloadConfigParams};
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let res = engine
             .reload_config(ReloadConfigParams {
                 bitrate: None,
@@ -2294,7 +2368,7 @@ mod tests {
     #[tokio::test]
     async fn reload_config_preserves_in_range_audio_delay() {
         use cerastream_ipc::messages::{ReloadAudioConfig, ReloadConfigParams};
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let res = engine
             .reload_config(ReloadConfigParams {
                 bitrate: None,
@@ -2352,7 +2426,7 @@ mod tests {
 
     #[tokio::test]
     async fn panic_while_holding_inner_lock_does_not_poison_the_engine() {
-        let engine = Arc::new(Engine::new(Config::default()));
+        let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
 
         let poisoner = Arc::clone(&engine);
         let handle = thread::spawn(move || {
@@ -2548,6 +2622,100 @@ mod tests {
         }
     }
 
+    fn probes(model: Option<&str>, dmi: Option<&str>) -> HardwareProbes {
+        let model = model.map(str::to_string);
+        let dmi = dmi.map(str::to_string);
+        HardwareProbes {
+            device_tree_model: Box::new(move || model.clone()),
+            dmi_product_name: Box::new(move || dmi.clone()),
+        }
+    }
+
+    fn cfg_with_hardware(token: &str) -> Config {
+        let mut cfg = Config::default();
+        cfg.platform.hardware = Some(token.to_string());
+        cfg
+    }
+
+    #[test]
+    fn config_hardware_key_wins_without_probing_hardware() {
+        let panicking = HardwareProbes {
+            device_tree_model: Box::new(|| panic!("config key must win without probing hardware")),
+            dmi_product_name: Box::new(|| panic!("config key must win without probing hardware")),
+        };
+        assert_eq!(
+            resolve_hardware_kind(&cfg_with_hardware("rk3588"), &panicking),
+            HardwareKind::Rk3588
+        );
+    }
+
+    #[test]
+    fn config_rk3588_builds_engine_with_rk_encoder_profile() {
+        let platform = resolve_hardware_kind(&cfg_with_hardware("rk3588"), &probes(None, None));
+        let engine = Engine::new(Config::default(), platform);
+        assert_eq!(engine.platform, HardwareKind::Rk3588);
+        let profile = cerastream_hal::profile(engine.platform);
+        assert!(profile.capabilities().hardware_accelerated);
+        assert_eq!(profile.h265_encoder().element, "mpph265enc");
+    }
+
+    #[test]
+    fn autodetect_rockchip_device_tree_resolves_rk3588() {
+        let resolved = resolve_hardware_kind(
+            &Config::default(),
+            &probes(Some("Rockchip RK3588 EVB"), None),
+        );
+        assert_eq!(resolved, HardwareKind::Rk3588);
+    }
+
+    #[test]
+    fn autodetect_jetson_device_tree_resolves_jetson() {
+        let p = probes(Some("NVIDIA Jetson Orin Nano Developer Kit"), None);
+        assert_eq!(detect_hardware_kind(&p), HardwareKind::Jetson);
+    }
+
+    #[test]
+    fn autodetect_n100_dmi_resolves_n100() {
+        let p = probes(Some("Default string"), Some("Intel N100 Mini PC"));
+        assert_eq!(detect_hardware_kind(&p), HardwareKind::N100);
+    }
+
+    #[test]
+    fn autodetect_unknown_host_resolves_generic() {
+        let p = probes(Some("Acme Board v2"), Some("Acme Desktop"));
+        assert_eq!(
+            resolve_hardware_kind(&Config::default(), &p),
+            HardwareKind::Generic
+        );
+    }
+
+    #[test]
+    fn autodetect_unreadable_probes_resolve_generic() {
+        assert_eq!(
+            detect_hardware_kind(&probes(None, None)),
+            HardwareKind::Generic
+        );
+    }
+
+    #[test]
+    fn config_generic_key_overrides_device_tree_markers() {
+        let p = probes(Some("Rockchip RK3588 EVB"), None);
+        assert_eq!(
+            resolve_hardware_kind(&cfg_with_hardware("generic"), &p),
+            HardwareKind::Generic
+        );
+    }
+
+    #[test]
+    fn config_hardware_tokens_lockstep_with_hal_parser() {
+        for token in cerastream_core::config::PLATFORM_HARDWARE_TOKENS {
+            assert!(
+                HardwareKind::from_identity(token).is_ok(),
+                "hal must accept config token {token:?}"
+            );
+        }
+    }
+
     mod reconnect {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -2691,7 +2859,7 @@ mod tests {
 
     #[test]
     fn spool_flag_off_yields_no_spool_so_egress_is_unchanged() {
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let spool = engine.build_spool().expect("build_spool ok");
         assert!(
             spool.is_none(),
@@ -2705,7 +2873,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.spool.enabled = true;
         cfg.spool.dir = dir.to_string_lossy().into_owned();
-        let engine = Engine::new(cfg);
+        let engine = Engine::new(cfg, HardwareKind::Generic);
 
         let spool = engine
             .build_spool()
@@ -2930,6 +3098,7 @@ mod spool_coordination_tests {
 
     use cerastream_core::config::Config;
     use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
+    use cerastream_hal::HardwareKind;
     use cerastream_ipc::messages::StreamState;
     use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
@@ -3292,7 +3461,7 @@ mod spool_coordination_tests {
 
         let link = Arc::new(LinkTransport::new(true));
         let transport: Arc<dyn Transport> = link.clone();
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let mut session = Session::fake(transport);
         session.spool = Some(Arc::clone(&spool));
         session.reconnect_request.store(true, Ordering::Release);
@@ -3362,7 +3531,7 @@ mod spool_coordination_tests {
         spool.write_chunk(&ts_chunk(0)).expect("buffer one chunk");
 
         let transport: Arc<dyn Transport> = Arc::new(LinkTransport::new(true));
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         engine.set_bus(bus);

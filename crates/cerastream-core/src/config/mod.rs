@@ -248,6 +248,43 @@ impl Default for SpoolConfig {
     }
 }
 
+/// Accepted `[platform] hardware` tokens, in the CeraUI `setup.hw` vocabulary.
+///
+/// This list is the single source of truth for the config vocabulary and MUST
+/// stay in lockstep with `cerastream_hal::HardwareKind::from_identity`.
+/// `cerastream-core` cannot depend on `cerastream-hal` (the dependency points the
+/// other way — hal → core), so the vocabulary is mirrored here as plain tokens and
+/// the `cerastream` bin maps a validated token onto a `HardwareKind` via the hal
+/// parser. A lockstep test in the bin asserts hal accepts every token below.
+pub const PLATFORM_HARDWARE_TOKENS: &[&str] = &["rk3588", "jetson", "n100", "generic"];
+
+/// Hardware-platform selector (ADR-0002 additive `[platform]` section, Todo 38).
+///
+/// `hardware = None` (the key/section absent) means "auto-detect at engine start"
+/// — the `cerastream` bin probes `/proc/device-tree/model` + DMI and fails safe to
+/// the `generic` (software) profile on an unknown/unreadable host. A present value
+/// MUST be one of [`PLATFORM_HARDWARE_TOKENS`] (case-insensitive, whitespace
+/// trimmed) or config load fails with a typed `platform.hardware` field error —
+/// never a silent generic fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlatformConfig {
+    /// Explicit hardware selector token, or `None` to auto-detect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
+}
+
+impl PlatformConfig {
+    /// Whether the section carries no explicit selection (auto-detect mode). Used
+    /// as the `skip_serializing_if` predicate on [`Config::platform`] so a default
+    /// config omits the `[platform]` table entirely, keeping serialized output
+    /// byte-stable with pre-Todo-38 configs.
+    #[must_use]
+    fn is_unset(&self) -> bool {
+        self.hardware.is_none()
+    }
+}
+
 /// Full engine configuration. Each field is a TOML table; missing tables/keys
 /// resolve to their `Default` (ceracoder missing-key semantics).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -261,6 +298,10 @@ pub struct Config {
     pub preview: PreviewConfig,
     pub switching: SwitchingConfig,
     pub spool: SpoolConfig,
+    /// Hardware-platform selector (Todo 38). Serialization is skipped when unset so
+    /// a default/auto-detect config emits no `[platform]` table (byte-stable).
+    #[serde(skip_serializing_if = "PlatformConfig::is_unset")]
+    pub platform: PlatformConfig,
 }
 
 impl Config {
@@ -421,6 +462,19 @@ impl Config {
             }
             if self.spool.dir.trim().is_empty() {
                 errs.push("spool.dir", "must not be empty when spool is enabled");
+            }
+        }
+
+        if let Some(hw) = &self.platform.hardware {
+            let token = hw.trim().to_ascii_lowercase();
+            if !PLATFORM_HARDWARE_TOKENS.contains(&token.as_str()) {
+                errs.push(
+                    "platform.hardware",
+                    format!(
+                        "must be one of {}, got {hw:?}",
+                        PLATFORM_HARDWARE_TOKENS.join("|")
+                    ),
+                );
             }
         }
     }

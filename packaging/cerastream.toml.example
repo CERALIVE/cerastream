@@ -1,0 +1,56 @@
+# cerastream reference configuration (native TOML).
+#
+# Install target: /etc/cerastream.toml. Every key is OPTIONAL — an absent table or
+# key resolves to its built-in default (ceracoder missing-key semantics), so a
+# minimal file only needs the values you want to override. A present-but-invalid
+# value is a typed load error (validate with `cerastream check-config <path>`),
+# never a silent default. See docs/config.md for the full schema + semantics.
+
+[general]
+min_bitrate = 300         # Kbps  (default 300)
+max_bitrate = 6000        # Kbps  (default 6000; min_bitrate <= max_bitrate)
+balancer    = "adaptive"  # adaptive | fixed | aimd
+
+[srt]
+latency        = 2000     # ms    (default 2000; range 100..=10000)
+relay_protocol = "srt"    # srtla | srt | rist  (rist needs a --features rist build)
+
+[adaptive]
+incr_step      = 30       # Kbps
+decr_step      = 100      # Kbps
+incr_interval  = 500      # ms
+decr_interval  = 200      # ms
+loss_threshold = 0.5      # 0.0..=1.0
+
+[aimd]
+incr_step     = 50        # Kbps
+decr_mult     = 0.75      # (0.0, 1.0]
+incr_interval = 500       # ms
+decr_interval = 200       # ms
+
+[ipc]
+socket_dir = "/run/cerastream"   # control.sock / preview.sock live here
+
+[preview]
+enabled             = true
+tier                = "webcodecs"                      # webcodecs | webrtc
+stun_server         = "stun://stun.l.google.com:19302" # remote (webrtc) tier only
+max_remote_sessions = 2
+
+[switching]
+mode = "manual"           # manual | auto
+
+[spool]
+enabled            = false        # egress store-and-forward ring (off = zero live-path impact)
+max_bytes          = 1073741824   # 1 GiB
+data_reserve_bytes = 536870912    # 512 MiB /data floor the ring never crosses
+dir                = "/data/ceralive/spool"
+
+# Hardware-platform selector. LEAVE THIS SECTION OUT to let the engine auto-detect
+# the board at start (it probes /proc/device-tree/model + DMI and falls back to the
+# "generic" software profile on an unknown/unreadable host — it never guesses a
+# hardware profile). Set it only to pin the platform explicitly; an unknown value
+# fails `check-config`.
+#
+# [platform]
+# hardware = "rk3588"      # rk3588 | jetson | n100 | generic
