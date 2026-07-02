@@ -52,7 +52,7 @@ use cerastream_core::switching::{
 use cerastream_hal::{BitrateUnit, Codec, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
-use cerastream_ipc::events::Event;
+use cerastream_ipc::events::{ActiveEncode, Event};
 use cerastream_ipc::messages::{
     clamp_audio_delay_ms_signed, AppliedBitrate, AudioConfig, BalancerAlgorithm, BitrateRangeCaps,
     CaptureCap, CaptureDevice, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps,
@@ -259,6 +259,44 @@ fn leg_output_caps(overrides: &Overrides) -> String {
     let (w, h) = overrides.resolution.map_or((640, 480), Resolution::dims);
     let fraction = overrides.framerate.map_or("30/1", Framerate::fraction);
     format!("video/x-raw,format=I420,width={w},height={h},framerate={fraction}")
+}
+
+/// The realized encode resolution/framerate as `active_encode` wire values, using
+/// the SAME defaults [`leg_output_caps`] bakes into the leg caps (`640x480` @ `30`
+/// when unset) so the reported state matches the realized graph exactly. An
+/// explicit override goes through the [`config_mapping`] reverse conversions.
+fn resolved_encode_wire(overrides: &Overrides) -> (String, f64) {
+    let resolution = overrides
+        .resolution
+        .map_or_else(|| "640x480".to_string(), config_mapping::resolution_to_wire);
+    let framerate = overrides
+        .framerate
+        .map_or(30.0, config_mapping::framerate_to_wire);
+    (resolution, framerate)
+}
+
+/// Build a session-bearing streaming `Status` carrying the resolved `active_encode`
+/// payload (the reporter-of-record contract, Todo 10). Mirrors
+/// [`Event::status_with_profile`] but also reports the realized encode state; a
+/// bare heartbeat with no active session keeps using [`Event::status`]
+/// (`active_encode: None`).
+fn streaming_status(
+    active_input: Option<String>,
+    active_profile: String,
+    active_encode: ActiveEncode,
+) -> Event {
+    Event::Status {
+        seq: 0,
+        state: StreamState::Streaming,
+        streaming: true,
+        active_input,
+        active_profile: Some(active_profile),
+        buffering: None,
+        spooled_bytes: None,
+        data_headroom_bytes: None,
+        disk_warning: None,
+        active_encode: Some(active_encode),
+    }
 }
 
 /// The encoder's dynamic-bitrate unit, read from the graph builder's named
@@ -570,6 +608,22 @@ struct Session {
     /// `start.pipeline` profile name), reported on the streaming `Status` stream
     /// so CeraUI can show the operative config.
     active_profile: String,
+    /// RESOLVED egress codec label (`"h264"`/`"h265"`) actually encoding, from the
+    /// graph-resolved [`VideoCodec`] — reported as `active_encode.codec`, never the
+    /// requested `StartParams.codec`. The reporter-of-record contract (Todo 10):
+    /// the whole `encode_*` group mirrors the realized graph, set once in
+    /// `build_session`.
+    encode_codec: String,
+    /// Realized resolution as wire `"WxH"` pixels (the [`leg_output_caps`] value,
+    /// default `640x480` when unset) — `active_encode.resolution`.
+    encode_resolution: String,
+    /// Realized framerate in fps (the leg caps, default `30.0`) —
+    /// `active_encode.framerate`.
+    encode_framerate: f64,
+    /// Runtime-selected decode element when transcoding a compressed capture
+    /// (Todo 8's decoder-selection result); `None` for a source needing no decode.
+    /// Reported as `active_encode.decoder`.
+    encode_decoder: Option<String>,
     /// Disk-backed egress spool ring (Task 29), present only when `[spool]
     /// enabled`. `None` ⇒ flag OFF ⇒ the appsink→transport path is byte-identical
     /// to a build without the spool. While online the ring is bypassed and stays
@@ -591,6 +645,20 @@ struct Session {
 impl Session {
     fn leg_pad(&self, id: &str) -> Option<&gst::Pad> {
         self.legs.iter().find(|l| l.id == id).map(|l| &l.sink_pad)
+    }
+
+    /// The session's RESOLVED runtime encode state for `active_encode` reporting:
+    /// the realized codec/resolution/framerate (never the requested params), the
+    /// current `active` input, and the transcode decoder when present. Every
+    /// session-bearing `Status` carries this (the engine is the reporter of record).
+    fn active_encode(&self) -> ActiveEncode {
+        ActiveEncode {
+            codec: self.encode_codec.clone(),
+            resolution: self.encode_resolution.clone(),
+            framerate: self.encode_framerate,
+            active_input: Some(self.active.clone()),
+            decoder: self.encode_decoder.clone(),
+        }
     }
 
     /// Tear the session down in the ADR-0005 order: stop the bitrate loop, bring
@@ -654,6 +722,10 @@ impl Session {
             session_id: String::new(),
             active: LEG_A.0.to_string(),
             active_profile: String::new(),
+            encode_codec: "h264".to_string(),
+            encode_resolution: "640x480".to_string(),
+            encode_framerate: 30.0,
+            encode_decoder: None,
             spool: None,
             draining: false,
             drain_first_packet: false,
@@ -915,6 +987,9 @@ impl Engine {
         let audio_switch = build_audio_switch(params.audio.as_ref());
         let active_audio = audio_switch.as_ref().and_then(AudioSwitchGraph::active_id);
 
+        let encode_codec = video_codec_label(video).to_string();
+        let (encode_resolution, encode_framerate) = resolved_encode_wire(&overrides);
+
         Ok(Session {
             pipeline,
             switch,
@@ -939,6 +1014,10 @@ impl Engine {
             session_id: String::new(),
             active: initial,
             active_profile: params.pipeline.clone(),
+            encode_codec,
+            encode_resolution,
+            encode_framerate,
+            encode_decoder: None,
             spool,
             draining: false,
             drain_first_packet: false,
@@ -1150,7 +1229,7 @@ impl Engine {
     /// supervision loop (no extra thread); the backoff sleeps run WITHOUT holding
     /// `inner` so the watchdog ping and other IPC calls keep progressing.
     pub fn reconnect_tick(&self) {
-        let (transport, cfg, mut controller, liveness, spool, active_profile) = {
+        let (transport, cfg, mut controller, liveness, spool, active_profile, active_encode) = {
             let inner = self.inner.lock();
             let Some(session) = inner.session.as_ref() else {
                 return;
@@ -1170,6 +1249,7 @@ impl Engine {
                 Arc::clone(&session.liveness),
                 session.spool.clone(),
                 session.active_profile.clone(),
+                session.active_encode(),
             )
         };
 
@@ -1201,12 +1281,7 @@ impl Engine {
 
         match outcome {
             ReconnectOutcome::Reconnected { .. } => {
-                self.publish(Event::status_with_profile(
-                    StreamState::Streaming,
-                    true,
-                    None,
-                    Some(active_profile),
-                ));
+                self.publish(streaming_status(None, active_profile, active_encode));
             }
             ReconnectOutcome::Exhausted { .. } | ReconnectOutcome::Permanent { .. } => {
                 self.publish(Event::Error {
@@ -1232,7 +1307,7 @@ impl Engine {
     /// (set by `reconnect_tick` on recovery). The blocking `transport.send`s run
     /// WITHOUT holding `inner`, mirroring `reconnect_tick`.
     pub fn drain_tick(&self) {
-        let (transport, spool, mut first_packet, active_profile) = {
+        let (transport, spool, mut first_packet, active_profile, active_encode) = {
             let inner = self.inner.lock();
             let Some(session) = inner.session.as_ref() else {
                 return;
@@ -1248,6 +1323,7 @@ impl Engine {
                 spool,
                 session.drain_first_packet,
                 session.active_profile.clone(),
+                session.active_encode(),
             )
         };
 
@@ -1293,12 +1369,7 @@ impl Engine {
         }
 
         if matches!(result, DrainBatch::Done | DrainBatch::ReadFailed) {
-            self.publish(Event::status_with_profile(
-                StreamState::Streaming,
-                true,
-                None,
-                Some(active_profile),
-            ));
+            self.publish(streaming_status(None, active_profile, active_encode));
         }
     }
 
@@ -1466,6 +1537,7 @@ impl EngineControl for Engine {
 
         let active = session.active.clone();
         let active_profile = session.active_profile.clone();
+        let active_encode = session.active_encode();
         let session_id;
         {
             let mut inner = self.inner.lock();
@@ -1476,11 +1548,10 @@ impl EngineControl for Engine {
             inner.state = StreamState::Streaming;
         }
 
-        self.publish(Event::status_with_profile(
-            StreamState::Streaming,
-            true,
+        self.publish(streaming_status(
             Some(active),
-            Some(active_profile),
+            active_profile,
+            active_encode,
         ));
 
         Ok(StartResult {
@@ -2409,8 +2480,9 @@ mod tests {
     use super::{
         build_encode_tail_spec, default_video_codec, detect_hardware_kind, encoder_bitrate_unit,
         leg_output_caps, resolve_hardware_kind, resolve_overrides, resolve_session_encode,
-        resolve_video_codec, source_kind_from_pipeline, Engine, HardwareProbes, ResolvedEncode,
-        Session, SessionFactory, OUTPUT_CAPS,
+        resolve_video_codec, resolved_encode_wire, source_kind_from_pipeline, streaming_status,
+        video_codec_label, ActiveEncode, Engine, Event, HardwareProbes, ResolvedEncode, Session,
+        SessionFactory, OUTPUT_CAPS,
     };
 
     /// A registry holding `device` as a committed entry, hardware-free: a
@@ -2615,6 +2687,63 @@ mod tests {
             encoder_bitrate_unit(&resolved.base),
             BitrateUnit::KilobitsPerSecond
         );
+    }
+
+    #[test]
+    fn active_encode_wire_reflects_resolved_codec_and_dimensions() {
+        let mut params = race_start_params();
+        params.codec = Some(WireVideoCodec::H264);
+        let resolved =
+            resolve_session_encode(HardwareKind::Generic, &params).expect("h264 resolves");
+        assert_eq!(
+            video_codec_label(resolved.video),
+            "h264",
+            "reports the resolved codec, not the request"
+        );
+        assert_eq!(
+            resolved_encode_wire(&resolved.overrides),
+            ("640x480".to_string(), 30.0),
+            "no override → the realized leg-caps default is reported"
+        );
+
+        let mut params = race_start_params();
+        params.codec = Some(WireVideoCodec::H265);
+        params.resolution = Some("1920x1080".to_string());
+        params.framerate = Some(29.97);
+        let resolved =
+            resolve_session_encode(HardwareKind::Rk3588, &params).expect("h265 resolves");
+        assert_eq!(video_codec_label(resolved.video), "h265");
+        let (res, fps) = resolved_encode_wire(&resolved.overrides);
+        assert_eq!(res, "1920x1080", "override reported via config_mapping");
+        assert!((fps - 29.97).abs() < f64::EPSILON, "override fps {fps}");
+    }
+
+    #[test]
+    fn streaming_status_carries_active_encode_payload() {
+        let ae = ActiveEncode {
+            codec: "h265".to_string(),
+            resolution: "1920x1080".to_string(),
+            framerate: 29.97,
+            active_input: Some("b".to_string()),
+            decoder: Some("mppvideodec".to_string()),
+        };
+        match streaming_status(Some("b".to_string()), "balanced".to_string(), ae.clone()) {
+            Event::Status {
+                state,
+                streaming,
+                active_input,
+                active_profile,
+                active_encode,
+                ..
+            } => {
+                assert_eq!(state, StreamState::Streaming);
+                assert!(streaming);
+                assert_eq!(active_input.as_deref(), Some("b"));
+                assert_eq!(active_profile.as_deref(), Some("balanced"));
+                assert_eq!(active_encode, Some(ae));
+            }
+            other => panic!("expected a streaming Status, got {other:?}"),
+        }
     }
 
     #[test]
@@ -4257,5 +4386,157 @@ mod spool_coordination_tests {
             other => panic!("expected a recovery Status, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Todo 10: a session-bearing streaming Status reports the RESOLVED encode
+    // (codec/res/fps + transcode decoder) and its active input; the NEXT status
+    // frame after a switch-input reports the new active input.
+    #[tokio::test]
+    async fn streaming_status_reports_resolved_active_encode_and_follows_switch() {
+        use cerastream_ipc::events::Event;
+        use cerastream_ipc::EventBus;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP streaming_status_reports_resolved_active_encode: gst init failed");
+            return;
+        }
+        let dir = temp_dir("active-encode-status");
+        let spool = Arc::new(open_spool(dir.clone(), 1 << 20, 0, 1 << 30));
+        spool.set_engaged(true);
+        for i in 0..4u8 {
+            spool.write_chunk(&ts_chunk(i)).expect("buffer chunk");
+        }
+
+        let transport: Arc<dyn Transport> = Arc::new(LinkTransport::new(true));
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        engine.set_bus(bus);
+
+        let mut session = Session::fake(transport);
+        session.spool = Some(Arc::clone(&spool));
+        session.reconnect_request.store(true, Ordering::Release);
+        session.encode_codec = "h264".to_string();
+        session.encode_resolution = "1920x1080".to_string();
+        session.encode_framerate = 29.97;
+        session.encode_decoder = Some("mppvideodec".to_string());
+        session.active = "a".to_string();
+        {
+            let mut inner = engine.inner.lock();
+            inner.session = Some(session);
+            inner.state = StreamState::Streaming;
+        }
+
+        engine.reconnect_tick();
+        let env = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("a streaming status within 2s")
+            .expect("event channel open");
+        match &env.params {
+            Event::Status {
+                streaming,
+                active_encode,
+                ..
+            } => {
+                assert!(*streaming);
+                let ae = active_encode
+                    .as_ref()
+                    .expect("a session-bearing status carries active_encode");
+                assert_eq!(ae.codec, "h264", "resolved codec, not the request");
+                assert_eq!(ae.resolution, "1920x1080");
+                assert!((ae.framerate - 29.97).abs() < f64::EPSILON);
+                assert_eq!(
+                    ae.decoder.as_deref(),
+                    Some("mppvideodec"),
+                    "a transcoding session reports its decode element"
+                );
+                assert_eq!(ae.active_input.as_deref(), Some("a"));
+            }
+            other => panic!("expected a streaming Status, got {other:?}"),
+        }
+
+        {
+            let mut inner = engine.inner.lock();
+            inner.session.as_mut().unwrap().active = "b".to_string();
+        }
+        let mut switched = None;
+        for _ in 0..100 {
+            engine.drain_tick();
+            while let Ok(env) = rx.try_recv() {
+                if let Event::Status {
+                    active_encode: Some(ae),
+                    ..
+                } = &env.params
+                {
+                    switched = Some(ae.clone());
+                }
+            }
+            let still = engine
+                .inner
+                .lock()
+                .session
+                .as_ref()
+                .is_some_and(|s| s.draining);
+            if !still {
+                break;
+            }
+        }
+        let ae = switched.expect("a streaming status after the switch");
+        assert_eq!(
+            ae.active_input.as_deref(),
+            Some("b"),
+            "the next status frame follows the switch-input"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Todo 10: a bare status with no active session (the terminal Idle after stop)
+    // never reports encode state — active_encode stays None.
+    #[tokio::test]
+    async fn idle_status_after_stop_carries_no_active_encode() {
+        use cerastream_ipc::engine::EngineControl;
+        use cerastream_ipc::events::Event;
+        use cerastream_ipc::EventBus;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP idle_status_after_stop_carries_no_active_encode: gst init failed");
+            return;
+        }
+        let transport: Arc<dyn Transport> = Arc::new(LinkTransport::new(true));
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        engine.set_bus(bus);
+
+        let mut session = Session::fake(transport);
+        session.encode_decoder = Some("mppvideodec".to_string());
+        {
+            let mut inner = engine.inner.lock();
+            inner.session = Some(session);
+            inner.state = StreamState::Streaming;
+        }
+
+        engine.stop(None).await.expect("stop succeeds");
+
+        let mut saw_idle = false;
+        while let Ok(env) = rx.try_recv() {
+            if let Event::Status {
+                state,
+                streaming,
+                active_encode,
+                ..
+            } = &env.params
+            {
+                if *state == StreamState::Idle {
+                    saw_idle = true;
+                    assert!(!*streaming);
+                    assert!(
+                        active_encode.is_none(),
+                        "an idle status must not carry active_encode"
+                    );
+                }
+            }
+        }
+        assert!(saw_idle, "stop() publishes a terminal Idle status");
     }
 }
