@@ -29,6 +29,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use parking_lot::Mutex;
+use tokio::sync::broadcast;
 
 use cerastream_bitrate::{
     AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig, LinkStats,
@@ -40,8 +41,8 @@ use cerastream_core::graph::{
 };
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::preview::{
-    IceCandidate, RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput,
-    StunConfig,
+    splice_preview, AccessUnit, IceCandidate, LegControl, PreviewEvent, PreviewLeg, PreviewLegSpec,
+    RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput, StunConfig,
 };
 use cerastream_core::sources::{
     CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec,
@@ -1085,6 +1086,66 @@ struct BufferingState {
     last_publish_ms: u64,
 }
 
+/// Bridges the preview WebSocket server's [`LegControl`] to the live [`PreviewLeg`]
+/// a session installs. The server toggles activation on the first/last consumer;
+/// the engine installs the realized leg at `build_session` and clears it on
+/// teardown. The desired-active flag survives across installs, so a consumer that
+/// connected before the session started activates the leg the moment it lands.
+#[derive(Default)]
+struct SharedPreviewLeg {
+    state: Mutex<SharedPreviewLegState>,
+}
+
+#[derive(Default)]
+struct SharedPreviewLegState {
+    leg: Option<PreviewLeg>,
+    active: bool,
+}
+
+impl SharedPreviewLeg {
+    /// Install the realized session leg, applying the current desired-active state
+    /// (so an already-connected consumer resumes the instant the session starts).
+    fn install(&self, mut leg: PreviewLeg) {
+        let mut state = self.state.lock();
+        if state.active {
+            leg.activate();
+        } else {
+            leg.deactivate();
+        }
+        state.leg = Some(leg);
+    }
+
+    /// Drop the leg on session teardown; the desired-active flag is kept so a
+    /// still-connected consumer reactivates the next session's leg.
+    fn clear(&self) {
+        self.state.lock().leg = None;
+    }
+
+    #[cfg(test)]
+    fn desired_active(&self) -> bool {
+        self.state.lock().active
+    }
+
+    #[cfg(test)]
+    fn has_leg(&self) -> bool {
+        self.state.lock().leg.is_some()
+    }
+}
+
+impl LegControl for SharedPreviewLeg {
+    fn set_active(&self, active: bool) {
+        let mut state = self.state.lock();
+        state.active = active;
+        if let Some(leg) = state.leg.as_mut() {
+            if active {
+                leg.activate();
+            } else {
+                leg.deactivate();
+            }
+        }
+    }
+}
+
 /// The engine: holds the loaded config, the (at most one) live session, the event
 /// bus, and a monotonic origin clock the watchdog gate reads.
 pub struct Engine {
@@ -1102,6 +1163,14 @@ pub struct Engine {
     /// `run.rs` after it attempts the bind, and reported verbatim on
     /// `get-capabilities` (Todo 13). Unset (tests, no server) reports `None`.
     preview_availability: OnceLock<PreviewAvailability>,
+    /// Access-unit bus the spliced preview leg pushes onto (Todo 14). Set once by
+    /// `run.rs` to the preview server's publisher; unset (tests, no server) means
+    /// `build_session` splices no preview leg at all (byte-identical CI path).
+    preview_publisher: OnceLock<broadcast::Sender<PreviewEvent>>,
+    /// Shared activation bridge between the preview server's `LegControl` and the
+    /// per-session live `PreviewLeg` (Todo 14). Created once; the same handle is
+    /// handed to the server in `run.rs` and populated per session here.
+    preview_leg: Arc<SharedPreviewLeg>,
     /// Committed snapshot `list-devices` reads. The hotplug `GstDeviceMonitor`
     /// (`cerastream-core::sources`) feeds it; the engine only reads — it never
     /// probes hardware, and reports an empty list until a monitor commits.
@@ -1152,6 +1221,8 @@ impl Engine {
             remote_preview: Mutex::new(RemoteSessionManager::with_capacity(max_remote)),
             stun,
             preview_availability: OnceLock::new(),
+            preview_publisher: OnceLock::new(),
+            preview_leg: Arc::new(SharedPreviewLeg::default()),
             device_registry: Mutex::new(DeviceRegistry::new(Arc::new(NullSink))),
             buffering: Mutex::new(BufferingState::default()),
             lifecycle: tokio::sync::Mutex::new(()),
@@ -1171,6 +1242,21 @@ impl Engine {
     /// reports `bound: false` (never blocks `READY=1`).
     pub fn set_preview_availability(&self, availability: PreviewAvailability) {
         let _ = self.preview_availability.set(availability);
+    }
+
+    /// The shared preview-leg activation handle handed to the preview server as its
+    /// `LegControl` (Todo 14). The server toggles it on the first/last consumer;
+    /// the engine installs the live leg into the same handle at `build_session`.
+    #[must_use]
+    pub fn preview_leg_control(&self) -> Arc<dyn LegControl> {
+        Arc::clone(&self.preview_leg) as Arc<dyn LegControl>
+    }
+
+    /// Attach the preview server's access-unit publisher (Todo 14). Once set,
+    /// `build_session` splices the fixed-H.264 preview leg and pumps its appsink
+    /// onto this bus; unset (no server) leaves the session preview-free.
+    pub fn set_preview_publisher(&self, publisher: broadcast::Sender<PreviewEvent>) {
+        let _ = self.preview_publisher.set(publisher);
     }
 
     fn publish(&self, event: Event) {
@@ -1214,6 +1300,9 @@ impl Engine {
         if let Some(session) = session {
             teardown_off_worker(session).await;
         }
+        // Drop the now-dead preview leg (its elements belong to the torn-down
+        // pipeline); the server's desired-active flag is kept for the next session.
+        self.preview_leg.clear();
         self.inner.lock().state = StreamState::Idle;
     }
 
@@ -1247,7 +1336,17 @@ impl Engine {
 
         // The graph builder produces no multi-leg fallbackswitch, so the engine
         // realizes the field-driven encode tail and splices the switch legs on.
-        let tail = build_encode_tail_spec(&base, video)?;
+        let mut tail = build_encode_tail_spec(&base, video)?;
+        // Splice the on-demand preview tap ONLY when a preview server is bound
+        // (`run.rs` set the publisher). The tap is a fixed-H.264 640x360 downscale
+        // off the raw video feeding the program encoder — independent of the egress
+        // `video` codec (Gap 12). Splice can only fail without a program encoder,
+        // which the tail always has, so a failure is a real internal error.
+        let preview_publisher = self.preview_publisher.get().cloned();
+        if preview_publisher.is_some() {
+            splice_preview(&mut tail, &PreviewLegSpec::default())
+                .map_err(|e| EngineError::Internal(format!("preview leg splice: {e}")))?;
+        }
         let bitrate_unit = encoder_bitrate_unit(&base);
         let realized =
             RealizedGraph::realize(&tail).map_err(|e| map_graph_error(e, profile, video))?;
@@ -1347,6 +1446,17 @@ impl Engine {
             self.origin,
             spool.clone(),
         )?;
+
+        // Recover the spliced preview leg (if the tee splice ran), pump its appsink
+        // onto the preview bus, and install it into the shared activation handle.
+        // It stays idle (encoder below PLAYING, zero cost) until a WS consumer
+        // connects — the server flips `LegControl` then.
+        if let Some(publisher) = preview_publisher {
+            if let Some(leg) = PreviewLeg::from_pipeline(&pipeline) {
+                attach_preview_publisher(leg.sink(), publisher);
+                self.preview_leg.install(leg);
+            }
+        }
 
         let audio_switch = build_audio_switch(params.audio.as_ref());
         let active_audio = audio_switch.as_ref().and_then(AudioSwitchGraph::active_id);
@@ -1954,6 +2064,9 @@ impl EngineControl for Engine {
         if let Some(session) = session {
             teardown_off_worker(session).await;
         }
+        // Drop the now-dead preview leg (its elements belong to the torn-down
+        // pipeline); the server's desired-active flag is kept for the next session.
+        self.preview_leg.clear();
         {
             let mut inner = self.inner.lock();
             inner.state = StreamState::Idle;
@@ -2481,6 +2594,36 @@ fn attach_appsink(
     Ok(())
 }
 
+/// Pump the preview leg's H.264 appsink onto the shared preview bus: each buffer
+/// becomes a [`PreviewEvent::Au`] carrying its keyframe flag (a non-`DELTA_UNIT`
+/// buffer is a keyframe) and µs PTS. A send with no subscribers is dropped
+/// (leaky preview semantics) — never an error on the streaming thread.
+fn attach_preview_publisher(sink: &gst_app::AppSink, publisher: broadcast::Sender<PreviewEvent>) {
+    sink.set_property("emit-signals", false);
+    sink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                if let Some(buffer) = sample.buffer() {
+                    let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                    let pts_us = buffer
+                        .pts()
+                        .map(|t| i64::try_from(t.useconds()).unwrap_or(i64::MAX))
+                        .unwrap_or(0);
+                    if let Ok(map) = buffer.map_readable() {
+                        let _ = publisher.send(PreviewEvent::Au(AccessUnit::new(
+                            keyframe,
+                            pts_us,
+                            map.as_slice().to_vec(),
+                        )));
+                    }
+                }
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+}
+
 /// Egress one encoded MPEG-TS chunk from the appsink, never blocking on disk I/O
 /// beyond a single synchronous segment write (sub-ms for the tens-of-KB chunks
 /// mpegtsmux emits to eMMC — cheaper than threading it off and the GStreamer
@@ -2827,7 +2970,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use cerastream_core::config::Config;
-    use cerastream_core::graph::{Overrides, PlatformProfile, Role, SourceKind, VideoCodec};
+    use cerastream_core::graph::{
+        self, AudioCodec, EncodeSpec, Overrides, PlatformProfile, Role, SourceKind, VideoCodec,
+    };
     use cerastream_core::sources::{
         CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink,
     };
@@ -2835,8 +2980,8 @@ mod tests {
     use cerastream_ipc::engine::EngineControl;
     use cerastream_ipc::error::EngineError;
     use cerastream_ipc::messages::{
-        BalancerAlgorithm, BitrateConfig as IpcBitrate, SrtConfig, StartParams, StreamState,
-        VideoCodec as WireVideoCodec,
+        BalancerAlgorithm, BitrateConfig as IpcBitrate, PreviewAvailability, SrtConfig,
+        StartParams, StreamState, VideoCodec as WireVideoCodec,
     };
     use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
     use tokio::sync::Notify;
@@ -2844,9 +2989,10 @@ mod tests {
     use super::{
         build_encode_tail_spec, default_video_codec, detect_hardware_kind, encoder_bitrate_unit,
         leg_output_caps, resolve_hardware_kind, resolve_overrides, resolve_session_encode,
-        resolve_video_codec, resolved_encode_wire, source_kind_from_pipeline, streaming_status,
-        video_codec_label, ActiveEncode, Engine, Event, HardwareProbes, ResolvedEncode, Session,
-        SessionFactory, OUTPUT_CAPS,
+        resolve_video_codec, resolved_encode_wire, source_kind_from_pipeline, splice_preview,
+        streaming_status, video_codec_label, ActiveEncode, Engine, Event, HardwareProbes,
+        LegControl, PreviewLegSpec, ResolvedEncode, Session, SessionFactory, SharedPreviewLeg,
+        OUTPUT_CAPS,
     };
 
     /// A registry holding `device` as a committed entry, hardware-free: a
@@ -3350,6 +3496,94 @@ mod tests {
         let range = caps.latency_range.expect("latency range present");
         assert_eq!(range.min, cerastream_ipc::constants::LATENCY_MIN_MS);
         assert_eq!(range.max, cerastream_ipc::constants::LATENCY_MAX_MS);
+    }
+
+    fn preview_encoder_factory(video: VideoCodec, platform: PlatformProfile) -> String {
+        let base = graph::build(
+            platform,
+            SourceKind::TestPattern,
+            EncodeSpec::new(video, AudioCodec::Aac),
+            &Overrides::default(),
+        )
+        .expect("base encode graph");
+        let mut tail = build_encode_tail_spec(&base, video).expect("encode tail");
+        splice_preview(&mut tail, &PreviewLegSpec::default()).expect("splice preview leg");
+        tail.elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some("preview_enc"))
+            .map(|e| e.factory.clone())
+            .expect("preview encoder element present")
+    }
+
+    #[test]
+    fn preview_leg_encode_is_h264_regardless_of_egress_codec() {
+        assert_eq!(
+            preview_encoder_factory(VideoCodec::H265, PlatformProfile::Rk3588),
+            "x264enc",
+            "H.265 egress still taps a software x264 preview"
+        );
+        assert_eq!(
+            preview_encoder_factory(VideoCodec::H264, PlatformProfile::Generic),
+            "x264enc"
+        );
+
+        let base = graph::build(
+            PlatformProfile::Rk3588,
+            SourceKind::TestPattern,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &Overrides::default(),
+        )
+        .expect("rk3588 h265 base");
+        let mut tail = build_encode_tail_spec(&base, VideoCodec::H265).expect("tail");
+        splice_preview(&mut tail, &PreviewLegSpec::default()).expect("splice");
+        assert!(
+            tail.elements
+                .iter()
+                .any(|e| e.name.as_deref() == Some("preview_parse") && e.factory == "h264parse"),
+            "preview parser is h264parse regardless of egress codec"
+        );
+    }
+
+    #[test]
+    fn shared_preview_leg_tracks_desired_active_without_a_leg() {
+        let leg = SharedPreviewLeg::default();
+        assert!(!leg.desired_active());
+        assert!(!leg.has_leg());
+
+        leg.set_active(true);
+        assert!(leg.desired_active(), "activation intent is remembered");
+        assert!(!leg.has_leg(), "set_active never conjures a leg");
+
+        leg.set_active(false);
+        assert!(!leg.desired_active());
+    }
+
+    #[tokio::test]
+    async fn get_capabilities_reports_set_preview_availability() {
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        assert!(
+            engine
+                .get_capabilities()
+                .await
+                .expect("caps")
+                .preview
+                .is_none(),
+            "an unbound preview reports no block (legacy-tolerant)"
+        );
+
+        engine.set_preview_availability(PreviewAvailability {
+            enabled: true,
+            port: Some(9997),
+            bound: true,
+        });
+        let preview = engine
+            .get_capabilities()
+            .await
+            .expect("caps")
+            .preview
+            .expect("preview availability reported");
+        assert!(preview.enabled && preview.bound);
+        assert_eq!(preview.port, Some(9997));
     }
 
     #[test]

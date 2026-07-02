@@ -109,7 +109,12 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     let preview_serve = match preview_bind_port(preview_enabled, preview_port) {
         Some(port) => match runtime.block_on(TcpListener::bind(("0.0.0.0", port))) {
             Ok(listener) => {
-                let server = Arc::new(PreviewServer::new(PREVIEW_WIDTH, PREVIEW_HEIGHT));
+                let server = Arc::new(PreviewServer::with_leg(
+                    PREVIEW_WIDTH,
+                    PREVIEW_HEIGHT,
+                    engine.preview_leg_control(),
+                ));
+                engine.set_preview_publisher(server.publisher());
                 engine.set_preview_availability(PreviewAvailability {
                     enabled: preview_enabled,
                     port: Some(port),
