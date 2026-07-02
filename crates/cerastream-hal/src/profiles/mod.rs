@@ -61,3 +61,77 @@ pub fn profile(kind: HardwareKind) -> Box<dyn PlatformProfile> {
 pub fn profile_for(identity: &str) -> Result<Box<dyn PlatformProfile>, UnknownPlatform> {
     HardwareKind::from_identity(identity).map(profile)
 }
+
+#[cfg(test)]
+mod encoder_lockstep {
+    use super::*;
+    use cerastream_core::graph::{
+        video_encoder_factory, PlatformProfile as CoreProfile, VideoCodec,
+    };
+
+    fn core_platform(kind: HardwareKind) -> CoreProfile {
+        match kind {
+            HardwareKind::Generic => CoreProfile::Generic,
+            HardwareKind::Jetson => CoreProfile::Jetson,
+            HardwareKind::N100 => CoreProfile::N100,
+            HardwareKind::Rk3588 => CoreProfile::Rk3588,
+        }
+    }
+
+    /// Every HAL `PlatformProfile::h264_encoder` element MUST equal the
+    /// `cerastream-core::graph::video_encoder_factory(platform, H264)` result.
+    /// A drift here means the graph builder would place a different encoder
+    /// element than the one HAL declares canonical — a silent regression the
+    /// golden fixture corpus cannot catch (no `mpph264enc`/`qsvh264enc`/
+    /// `nvv4l2h264enc` fixtures exist).
+    #[test]
+    fn h264_encoder_element_matches_core_video_encoder_factory() {
+        for kind in [
+            HardwareKind::Generic,
+            HardwareKind::Jetson,
+            HardwareKind::N100,
+            HardwareKind::Rk3588,
+        ] {
+            let hal_element = profile(kind).h264_encoder().element;
+            let core_element = video_encoder_factory(core_platform(kind), VideoCodec::H264)
+                .unwrap_or_else(|| panic!("{kind:?}: core surface must define an H.264 encoder"));
+            assert_eq!(
+                hal_element, core_element,
+                "{kind:?} H.264 encoder drift: HAL `{hal_element}` vs core `{core_element}`"
+            );
+        }
+    }
+
+    /// The same lockstep for H.265: HAL's `h265_encoder().element` equals the
+    /// core surface's `video_encoder_factory(_, H265)` on every hardware
+    /// platform. Generic + H265 is deliberately typed-unsupported in core (no
+    /// golden fixture pins `x265enc`), and this test asserts the mismatch is
+    /// intentional — HAL still lists `x265enc` for symmetry.
+    #[test]
+    fn h265_encoder_element_matches_core_video_encoder_factory() {
+        for kind in [
+            HardwareKind::Jetson,
+            HardwareKind::N100,
+            HardwareKind::Rk3588,
+        ] {
+            let hal_element = profile(kind).h265_encoder().element;
+            let core_element = video_encoder_factory(core_platform(kind), VideoCodec::H265)
+                .unwrap_or_else(|| panic!("{kind:?}: core surface must define an H.265 encoder"));
+            assert_eq!(
+                hal_element, core_element,
+                "{kind:?} H.265 encoder drift: HAL `{hal_element}` vs core `{core_element}`"
+            );
+        }
+        // Generic is the deliberate mismatch — HAL says `x265enc` for symmetry,
+        // core says `None` because no golden fixture pins it.
+        assert_eq!(
+            profile(HardwareKind::Generic).h265_encoder().element,
+            "x265enc"
+        );
+        assert_eq!(
+            video_encoder_factory(CoreProfile::Generic, VideoCodec::H265),
+            None,
+            "Generic + H265 must stay typed-unsupported in core (no fixture pins x265enc)"
+        );
+    }
+}

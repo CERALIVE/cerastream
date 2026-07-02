@@ -14,9 +14,11 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cerastream_core::preview::framing::decode_au_frame;
+use base64::Engine as _;
+use cerastream_core::preview::framing::{decode_au_frame, AU_HEADER_LEN, FLAG_KEYFRAME};
 use cerastream_core::preview::{
-    AccessUnit, AudioLevel, CodecConfig, LegControl, LevelThrottle, PreviewEvent, PreviewServer,
+    preview_bind_port, AccessUnit, AudioLevel, CodecConfig, LegControl, LevelThrottle,
+    PreviewEvent, PreviewServer,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
@@ -328,4 +330,242 @@ async fn preview_ws_session_contract() {
     if let Ok(path) = std::env::var("CERASTREAM_EVIDENCE_WS") {
         std::fs::write(path, evidence).expect("write evidence");
     }
+}
+
+/// Todo 13: `run.rs` resolves the bind port from `[preview] {enabled, port}` via
+/// `preview_bind_port`, then serves on it. A disabled preview (`enabled=false`,
+/// `port=None`/`0`) resolves to no listener; an enabled port serves a WebCodecs
+/// client its codec-config text frame before any binary access unit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_server_serves_config_first_on_resolved_port() {
+    assert_eq!(preview_bind_port(false, Some(9997)), None);
+    assert_eq!(preview_bind_port(true, None), None);
+    assert_eq!(preview_bind_port(true, Some(0)), None);
+
+    let server = Arc::new(PreviewServer::new(640, 360));
+    spawn_producer(server.publisher());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    assert_eq!(
+        preview_bind_port(true, Some(port)),
+        Some(port),
+        "an enabled config resolves to its configured port"
+    );
+    tokio::spawn(Arc::clone(&server).serve(listener));
+
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/"))
+        .await
+        .expect("connect");
+    let (mut write, mut read) = ws.split();
+    write
+        .send(Message::text(
+            r#"{"action":"start","tier":"webcodecs"}"#.to_string(),
+        ))
+        .await
+        .expect("send start");
+
+    // audio-level JSON frames may interleave before the first keyframe; the
+    // contract is only that codec-config precedes any binary access unit.
+    let mut config: Option<serde_json::Value> = None;
+    while let Some(msg) = recv_timeout(&mut read).await {
+        match msg {
+            Message::Text(text) => {
+                let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+                if value["type"] == "codec-config" {
+                    config = Some(value);
+                    break;
+                }
+            }
+            Message::Binary(_) => panic!("a binary access unit arrived before codec-config"),
+            _ => {}
+        }
+    }
+    let config = config.expect("codec-config text frame received");
+    assert_eq!(config["type"], "codec-config");
+    assert_eq!(config["tier"], "webcodecs");
+}
+
+/// Todo 15: byte-for-byte wire parity with CeraUI's `PreviewCanvas` parser. This
+/// LOCKS the CURRENT framing (`preview/framing.rs`, `levels.rs`) against the
+/// documented contract — the engine is the source of truth; a future frontend
+/// wave adapts to THIS, so any drift here is a real regression.
+///
+/// WebCodecs tier:
+///   * first text frame is `codec-config` with `codec` = `avc1.<PPCCLL>`,
+///     base64 `description` decoding to an `avcC` record (configurationVersion
+///     byte `0x01`), and `coded_width`/`coded_height`;
+///   * binary access units are `[flags:u8][pts_us:i64 BE]` (9-byte header) +
+///     payload, keyframe-first (the first AU's flag bit 0 is set);
+///   * `audio-level` frames carry `rms_db`/`peak_db` arrays at ≤10 Hz.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_ws_byte_level_parity_with_previewcanvas() {
+    let server = Arc::new(PreviewServer::with_leg(
+        640,
+        360,
+        Arc::new(MockLeg::default()),
+    ));
+    spawn_producer(server.publisher());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(Arc::clone(&server).serve(listener));
+
+    // --- WebCodecs tier --------------------------------------------------
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .expect("connect");
+    let (mut write, mut read) = ws.split();
+    write
+        .send(Message::text(
+            r#"{"action":"start","tier":"webcodecs"}"#.to_string(),
+        ))
+        .await
+        .expect("send start");
+
+    let mut config: Option<serde_json::Value> = None;
+    let mut first_au: Option<Vec<u8>> = None;
+    let mut level_ptss: Vec<i64> = Vec::new();
+    let mut level_shape_ok = false;
+
+    while config.is_none() || first_au.is_none() || level_ptss.len() < 3 {
+        let Some(msg) = recv_timeout(&mut read).await else {
+            break;
+        };
+        match msg {
+            Message::Text(text) => {
+                let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+                match value["type"].as_str() {
+                    Some("codec-config") => config = Some(value),
+                    Some("audio-level") => {
+                        level_ptss.push(value["pts_us"].as_i64().expect("pts_us is i64"));
+                        let rms = value["rms_db"].as_array().expect("rms_db array");
+                        let peak = value["peak_db"].as_array().expect("peak_db array");
+                        level_shape_ok = !rms.is_empty()
+                            && rms.len() == peak.len()
+                            && rms.iter().chain(peak).all(serde_json::Value::is_number);
+                    }
+                    _ => {}
+                }
+            }
+            Message::Binary(bytes) => {
+                // codec-config MUST arrive before any access unit.
+                assert!(config.is_some(), "codec-config precedes any access unit");
+                if first_au.is_none() {
+                    first_au = Some(bytes.to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // codec-config byte-level contract.
+    let config = config.expect("codec-config received");
+    assert_eq!(config["type"], "codec-config");
+    assert_eq!(config["tier"], "webcodecs");
+    assert_eq!(config["coded_width"], 640);
+    assert_eq!(config["coded_height"], 360);
+    let codec = config["codec"].as_str().expect("codec string");
+    assert!(
+        codec.starts_with("avc1."),
+        "WebCodecs codec is avc1.<PPCCLL>: {codec}"
+    );
+    let description = base64::engine::general_purpose::STANDARD
+        .decode(config["description"].as_str().expect("description string"))
+        .expect("description is base64");
+    assert_eq!(
+        description.first().copied(),
+        Some(1),
+        "description is an avcC record (configurationVersion byte 0x01)"
+    );
+
+    // Access-unit frame byte-level contract: [flags:u8][pts_us:i64 BE] + payload.
+    let au = first_au.expect("received an access unit");
+    assert!(
+        au.len() > AU_HEADER_LEN,
+        "AU frame carries a {AU_HEADER_LEN}-byte header plus payload"
+    );
+    assert_eq!(AU_HEADER_LEN, 9, "the header is exactly 9 bytes");
+    assert_eq!(
+        au[0] & FLAG_KEYFRAME,
+        FLAG_KEYFRAME,
+        "the first AU to a new consumer is keyframe-first (flag bit 0 set)"
+    );
+    let manual_pts = i64::from_be_bytes(au[1..9].try_into().unwrap());
+    // decode_au_frame MUST agree with the manual big-endian parse — this pins the
+    // exact header layout the browser reads.
+    let (keyframe, pts, payload) = decode_au_frame(&au).expect("decode AU frame");
+    assert!(keyframe, "first AU is a keyframe");
+    assert_eq!(pts, manual_pts, "pts is a big-endian i64 at bytes[1..9]");
+    assert_eq!(
+        payload,
+        &au[AU_HEADER_LEN..],
+        "payload follows the 9-byte header"
+    );
+
+    // audio-level cadence + shape.
+    assert!(level_shape_ok, "audio-level carries rms_db/peak_db arrays");
+    let min_spacing = level_ptss
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .min()
+        .expect("at least two levels");
+    assert!(
+        min_spacing >= 100_000,
+        "audio levels are <=10 Hz (min spacing {min_spacing} us)"
+    );
+
+    // --- MSE tier --------------------------------------------------------
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .expect("connect mse");
+    let (mut write, mut read) = ws.split();
+    write
+        .send(Message::text(
+            r#"{"action":"start","tier":"mse"}"#.to_string(),
+        ))
+        .await
+        .expect("send mse start");
+
+    let mut mse_config: Option<serde_json::Value> = None;
+    let mut mse_segments = 0usize;
+    while mse_config.is_none() || mse_segments < 2 {
+        let Some(msg) = recv_timeout(&mut read).await else {
+            break;
+        };
+        match msg {
+            Message::Text(text) => {
+                let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+                if value["type"] == "codec-config" {
+                    mse_config = Some(value);
+                }
+            }
+            Message::Binary(_) => {
+                assert!(
+                    mse_config.is_some(),
+                    "MSE init segment (codec-config) precedes media segments"
+                );
+                mse_segments += 1;
+            }
+            _ => {}
+        }
+    }
+    let mse_config = mse_config.expect("mse codec-config received");
+    assert_eq!(mse_config["tier"], "mse");
+    assert!(
+        mse_config["mime"]
+            .as_str()
+            .expect("mime string")
+            .contains("avc1"),
+        "MSE mime names the avc1 codec"
+    );
+    base64::engine::general_purpose::STANDARD
+        .decode(
+            mse_config["init_segment"]
+                .as_str()
+                .expect("init_segment string"),
+        )
+        .expect("init_segment is base64");
+    assert!(
+        mse_segments >= 2,
+        "fMP4 media segments follow the init segment"
+    );
 }

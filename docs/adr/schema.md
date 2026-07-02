@@ -124,6 +124,14 @@ export const startParamsSchema = z.object({
     balancer: balancerAlgorithmSchema.default("adaptive"),
   }),
   input_id: z.string().optional(),        // initial active input; defaults to primary
+  codec: z.enum(["h264", "h265"]).optional(), // additive (0.4.0): egress codec; absent ⇒ platform default
+  resolution: z.string().optional(),      // additive (0.4.0): "WxH" pixel form, e.g. "1920x1080" (never a UI token)
+  framerate: z.number().optional(),       // additive (0.4.0): fps, e.g. 29.97
+  audio: z.object({                       // additive (0.4.0): audio device/codec/signed delay
+    device: z.string().optional(),        // ALSA capture device id; absent ⇒ test-tone fallback
+    codec: z.string().optional(),         // audio encoder codec id, e.g. "aac", "opus"
+    delay_ms: z.number().int().optional(),// signed A/V-sync delay; clamped to ±AUDIO_DELAY_MAX_MS at apply
+  }).optional(),
 });
 
 export const startResultSchema = z.object({
@@ -131,6 +139,26 @@ export const startResultSchema = z.object({
   state: streamStateSchema,               // "starting" | "streaming"
 });
 ```
+
+The additive (0.4.0) `codec` / `resolution` / `framerate` fields carry the
+operator's egress-encode picks; all three are absent on a legacy caller (the
+engine keeps its own default — H.265 on hardware profiles, H.264 generic).
+`resolution` is the pixel form `"WxH"` (e.g. `"1920x1080"`), never a UI token
+like `"1080p"`; `framerate` is a number (e.g. `29.97`). Both are constrained to
+the graph's realizable surface: a value the engine cannot realize is rejected
+with `cerastream.params.invalid`, never silently nearest-fit. The single wire ↔
+graph conversion site is `cerastream_core::graph::config_mapping`
+(`resolution_from_wire` maps `"WxH"` onto a `Resolution` preset;
+`framerate_from_wire` maps the number onto a `Framerate` preset — 29.97 →
+`7013/234`, 59.94 → `60000/1001`).
+
+The additive (0.4.0) `audio` section carries the operator's audio picks; every
+field is optional, so a legacy caller omits the whole section and a 0.3.0 engine
+ignores it via serde. `audio.delay_ms` is **signed from birth** (positive =
+audio later, negative = earlier) and is clamped to `±AUDIO_DELAY_MAX_MS`
+(`clamp_audio_delay_ms_signed`) when applied — never rejected, so the schema
+does not bound it. This is distinct from the legacy unsigned
+`reload-config.audio.delay_ms` (below), which is NOT retyped.
 
 ### 2. `stop` — client → server (request/response)
 
@@ -163,7 +191,8 @@ export const reloadConfigParamsSchema = z.object({
     latency_ms: z.number().int().min(100).max(10_000).optional(),
   }).optional(),
   audio: z.object({                       // additive (Phase 1.5)
-    delay_ms: z.number().int().min(0).max(AUDIO_DELAY_MAX_MS).optional(),
+    delay_ms: z.number().int().min(0).max(AUDIO_DELAY_MAX_MS).optional(),  // legacy unsigned; NOT retyped
+    delay_ms_signed: z.number().int().optional(),  // additive (0.4.0): signed sibling; clamped at apply
   }).optional(),
 });
 
@@ -171,6 +200,13 @@ export const reloadConfigResultSchema = z.object({
   applied: reloadConfigParamsSchema,      // post-clamp values actually applied
 });
 ```
+
+The additive (0.4.0) `audio.delay_ms_signed` is the signed sibling of the legacy
+unsigned `audio.delay_ms`: it allows a negative delay (audio earlier) and is
+clamped to `±AUDIO_DELAY_MAX_MS` (`clamp_audio_delay_ms_signed`) at apply. A 0.4.0
+engine prefers `delay_ms_signed` when present, else the legacy `delay_ms`. The
+legacy `delay_ms` (`Option<u32>`) is **NEVER retyped** — a 0.3.0 caller keeps
+sending it unchanged (byte-identical), preserving the 0.3.0 reload path.
 
 The optional `audio.delay_ms` (Phase 1.5, additive) sets the live A/V-sync delay on
 the `Role::AudioDelay` element, clamped to `AUDIO_DELAY_MAX_MS` (2000 ms; mirrors
@@ -226,6 +262,9 @@ export const captureDeviceSchema = z.object({
     framerate: z.string().optional(),     // e.g. "30/1"
     media_type: z.string().optional(),    // e.g. "video/x-h265"; additive, absent on legacy producers
   })).optional(),
+  kind: z.enum([                          // additive (0.4.0): engine-typed device family; absent on legacy producers
+    "hdmi", "uvc_h264", "uvc_h265", "mjpeg", "camlink", "audio", "test", "network",
+  ]).optional(),
 });
 
 export const listDevicesParamsSchema = z.object({
@@ -236,6 +275,12 @@ export const listDevicesResultSchema = z.object({
   devices: z.array(captureDeviceSchema),
 });
 ```
+
+The additive (0.4.0) `kind` reports the engine's resolved device family
+(`hdmi | uvc_h264 | uvc_h265 | mjpeg | camlink | audio | test | network`) so
+CeraUI groups a device by what the engine says it is — a UVC/USB capture dongle
+is `uvc_h264`/`mjpeg`, never mislabeled HDMI by a name heuristic. Legacy
+producers omit it; consumers fall back to their bus-probe / name heuristic.
 
 ### 7. `subscribe-events` — client → server (request) → server → client (notification stream)
 
@@ -353,8 +398,20 @@ export const getCapabilitiesResultSchema = z.object({
   fec_capable: z.boolean().optional(),              // additive: engine can encode FEC on egress (SRTO_PACKETFILTER)
   supported_profiles: z.array(z.string()).optional(),   // additive: SRT receive presets the device offers
   profile_catalog_version: z.string().optional(),       // additive: semver of the supported_profiles catalog
+  preview: z.object({                                   // additive (0.4.0): preview-server availability
+    enabled: z.boolean(),
+    port: z.number().int().min(1).max(65535).optional(),
+    bound: z.boolean(),
+  }).optional(),
 });
 ```
+
+The additive (0.4.0) `preview` reports the preview-server availability
+(`enabled` / `port` / `bound`) so the UI can distinguish "engine up but preview
+unbound / port-conflicted" (`enabled:true, bound:false`) from "engine down" (no
+capabilities at all) — rendering "preview unavailable" instead of dialing
+forever. `port` is present when a listener is (or would be) bound. Legacy
+producers omit it.
 
 The additive `latency_range` (continuous min/default/max, ms) advertises the
 device-side SRT receive-latency control — CeraUI renders it as a slider wired to
@@ -419,7 +476,7 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 
 | `type` | Trigger | Key fields |
 |--------|---------|-----------|
-| `status` | stream state change + heartbeat; egress-spool buffering transition / disk-usage warning | `state`, `streaming`, `active_input?`, `active_profile?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?` |
+| `status` | stream state change + heartbeat; egress-spool buffering transition / disk-usage warning; resolved encode | `state`, `streaming`, `active_input?`, `active_profile?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?`, `active_encode?` |
 | `switch` | active input changed (manual or failover) | `active_input`, `mode`, `reason`, `media_class?` |
 | `device` | `GstDeviceMonitor` hotplug | `change: "added"\|"removed"`, `device` |
 | `bitrate` | adaptive controller adjusted encode bitrate | `current_bitrate`, `max_bitrate` |
@@ -427,7 +484,21 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 | `error` | runtime error (replaces stderr scraping) | `code` (Tier 2), `reason?`, `source` |
 | `preview` | preview session lifecycle | `session_id`, `phase` |
 
+The additive (0.4.0) `status.active_encode` reports the engine's RESOLVED runtime
+encode — the encode actually running (realized graph), not the requested params
+(engine = reporter of record). Absent on a legacy emitter or a bare state-only
+heartbeat.
+
 ```ts
+export const activeEncodeSchema = z.object({
+  codec: z.string(),                      // egress codec actually encoding, e.g. "h264"/"h265"
+  resolution: z.string(),                 // "WxH" pixels in effect, e.g. "1920x1080"
+  framerate: z.number(),                  // fps in effect, e.g. 29.97
+  active_input: z.string().optional(),    // active input id feeding the encode
+  decoder: z.string().optional(),         // runtime-selected decode element when transcoding
+});
+// ...carried on statusEventSchema as: active_encode: activeEncodeSchema.optional()
+
 export const runtimeErrorEventSchema = z.object({
   type: z.literal("error"),
   seq: z.number().int().nonnegative(),
@@ -553,6 +624,7 @@ pinned by the bindings impl (Task 31).
 | `0.2.0` | `get-capabilities` method (additive, not in `V1_METHODS`). |
 | `0.3.0` | `switch-audio` method + `switch.media_class` on switch event + `reload-config.audio.delay_ms` + `get-capabilities.audio_live_switch` flag + `cerastream.audio.device_not_found` Tier-1 error code. All additive; `V1_METHODS` count stays at 8. npm package `@ceralive/cerastream` bumped to `2026.6.2`. |
 | `0.3.0` (cont.) | SRT receive profiles, additive-optional under the same `0.3.0` (no bump — legacy bytes still decode): `get-capabilities.{latency_range,fec_capable,supported_profiles,profile_catalog_version}` + `srt.{latency_max_ms,fec,receiver_supports_fec}` + `status.active_profile`. `supported_profiles` advertises the v1 preset catalog (`balanced`, `low-latency`, `resilient`, `classic`, `low-latency-fec`); `fec_capable` is now `true`. |
+| `0.4.0` | Live-refinement video/audio contract, all additive (legacy 0.3.0 bytes still decode; 0.3.0 consumers field-ignore the new keys): `start.{codec,resolution,framerate}` + `start.audio.{device,codec,delay_ms}` (signed `i32`, clamped to `±AUDIO_DELAY_MAX_MS` at apply) + `list-devices.device.kind` (`hdmi\|uvc_h264\|uvc_h265\|mjpeg\|camlink\|audio\|test\|network`) + `reload-config.audio.delay_ms_signed` (signed sibling; legacy unsigned `delay_ms` NOT retyped) + `status.active_encode.{codec,resolution,framerate,active_input?,decoder?}` (engine = reporter of record) + `get-capabilities.preview.{enabled,port?,bound}`. `Framerate` gains a `59.94` variant (`60000/1001`); the wire↔graph conversion lives in `cerastream_core::graph::config_mapping` (unsupported resolution/framerate → `cerastream.params.invalid`, never nearest-fit). `V1_METHODS` count stays at 8. |
 
 ---
 

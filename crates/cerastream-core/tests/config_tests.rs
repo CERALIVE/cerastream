@@ -199,3 +199,93 @@ fn load_dispatches_on_extension() {
     let _ = std::fs::remove_file(&toml_path);
     let _ = std::fs::remove_file(&ini_path);
 }
+
+// Todo 38: `[platform] hardware` — an absent section auto-detects (None); a known
+// token parses; an unknown token is a typed `platform.hardware` field error.
+#[test]
+fn platform_absent_defaults_to_auto_detect() {
+    let cfg = Config::from_toml_str("[general]\nmax_bitrate = 8000\n").expect("parse");
+    assert_eq!(cfg.platform.hardware, None);
+    assert_eq!(Config::default().platform.hardware, None);
+}
+
+#[test]
+fn platform_known_token_parses() {
+    for token in ["rk3588", "jetson", "n100", "generic"] {
+        let toml = format!("[platform]\nhardware = \"{token}\"\n");
+        let cfg =
+            Config::from_toml_str(&toml).unwrap_or_else(|e| panic!("{token} must parse: {e}"));
+        assert_eq!(cfg.platform.hardware.as_deref(), Some(token));
+    }
+}
+
+#[test]
+fn platform_token_is_case_and_whitespace_insensitive() {
+    let cfg = Config::from_toml_str("[platform]\nhardware = \"  RK3588 \"\n").expect("parse");
+    assert_eq!(cfg.platform.hardware.as_deref(), Some("  RK3588 "));
+}
+
+#[test]
+fn platform_unknown_token_is_field_error() {
+    let err =
+        Config::from_toml_str("[platform]\nhardware = \"banana\"\n").expect_err("must reject");
+    let ConfigError::Validation(errs) = err else {
+        panic!("expected a validation error, got {err:?}");
+    };
+    let field = errs
+        .field("platform.hardware")
+        .expect("error must be addressed to platform.hardware");
+    assert!(
+        field.message.contains("banana"),
+        "message should cite the bad value: {}",
+        field.message
+    );
+    assert!(
+        field.message.contains("rk3588"),
+        "message should name the accepted tokens: {}",
+        field.message
+    );
+}
+
+// Byte-stability: an auto-detect (unset) config emits no `[platform]` table, so
+// pre-Todo-38 serialized output is unchanged.
+#[test]
+fn platform_unset_is_omitted_from_serialization() {
+    let toml = Config::default().to_toml_string().expect("serialize");
+    assert!(
+        !toml.contains("[platform]"),
+        "an unset platform must not emit a [platform] table:\n{toml}"
+    );
+}
+
+#[test]
+fn platform_set_roundtrips_through_toml() {
+    let toml = Config::from_toml_str("[platform]\nhardware = \"jetson\"\n")
+        .expect("parse")
+        .to_toml_string()
+        .expect("serialize");
+    assert!(
+        toml.contains("[platform]"),
+        "set platform must emit its table"
+    );
+    let reparsed = Config::from_toml_str(&toml).expect("re-parse");
+    assert_eq!(reparsed.platform.hardware.as_deref(), Some("jetson"));
+}
+
+#[test]
+fn preview_port_defaults_to_9997() {
+    assert_eq!(Config::default().preview.port, Some(9997));
+    let cfg = Config::from_toml_str("[preview]\nenabled = true\n").expect("parse");
+    assert_eq!(cfg.preview.port, Some(9997));
+}
+
+#[test]
+fn preview_port_none_is_omitted_from_serialization() {
+    let mut cfg = Config::default();
+    cfg.preview.port = None;
+    let toml = cfg.to_toml_string().expect("serialize");
+    assert!(
+        !toml.contains("port ="),
+        "a disabled preview port must be omitted from serialization:\n{toml}"
+    );
+}

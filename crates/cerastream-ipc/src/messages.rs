@@ -12,6 +12,16 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Clamp a signed audio A/V-sync delay to `±AUDIO_DELAY_MAX_MS`. The signed
+/// `audio.delay_ms` / `reload-config.audio.delay_ms_signed` fields (0.4.0) allow a
+/// negative delay (audio earlier); this bounds either direction to the same
+/// magnitude the legacy unsigned `reload-config.audio.delay_ms` caps at.
+#[must_use]
+pub fn clamp_audio_delay_ms_signed(delay_ms: i32) -> i32 {
+    let max = crate::constants::AUDIO_DELAY_MAX_MS as i32;
+    delay_ms.clamp(-max, max)
+}
+
 // ---- shared domain enums (schema.md "v1 messages" shared fragments) ----
 
 /// Stream lifecycle state (`streamStateSchema`).
@@ -145,10 +155,50 @@ pub struct BitrateConfig {
     pub balancer: BalancerAlgorithm,
 }
 
+/// Requested egress video codec (`videoCodecSchema`). Additive (0.4.0): absent
+/// ⇒ the engine picks its platform default (H.265 on hardware profiles, H.264
+/// generic). The wire values are the codec id strings the encoder capabilities
+/// also advertise (`"h264"`, `"h265"`) — never an encoder element name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    /// H.264 / AVC.
+    H264,
+    /// H.265 / HEVC.
+    H265,
+}
+
+/// Audio config section of the unified engine config (`audioConfigSchema`).
+/// Additive (0.4.0): every field is optional, so a legacy caller omits the whole
+/// `audio` section and a 0.3.0 engine ignores it. `delay_ms` is the A/V-sync
+/// delay in milliseconds, signed from birth — positive shifts audio later,
+/// negative earlier — and is clamped to `±AUDIO_DELAY_MAX_MS`
+/// ([`clamp_audio_delay_ms_signed`]) when applied.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AudioConfig {
+    /// ALSA capture device id for the audio leg; absent ⇒ test-tone fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// Audio encoder codec id (e.g. `"aac"`, `"opus"`); absent ⇒ engine default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    /// Signed A/V-sync delay in milliseconds (clamped to `±AUDIO_DELAY_MAX_MS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i32>,
+}
+
 // ---- 1. start ----
 
 /// `start` params == the unified engine config (`cerastreamConfigSchema`), so the
 /// wire shape and the persisted profile can never drift.
+///
+/// Additive (0.4.0): the optional `codec` / `resolution` / `framerate`
+/// video-encode fields let CeraUI forward the operator's encode picks. All are
+/// absent on a legacy caller (the engine keeps its own defaults). `resolution`
+/// is the pixel form `"WxH"` (e.g. `"1920x1080"`, never a UI token like
+/// `"1080p"`); `framerate` is an `f64` (e.g. `29.97`). Both are constrained to
+/// the graph's realizable surface — a value the engine cannot realize is a typed
+/// `cerastream.params.invalid`, never a silent nearest-fit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StartParams {
     /// Pipeline id / profile name (NOT a Rust graph).
@@ -160,6 +210,21 @@ pub struct StartParams {
     /// Initial active input; defaults to the primary input when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_id: Option<String>,
+    /// Additive (0.4.0): requested egress video codec; absent ⇒ platform default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<VideoCodec>,
+    /// Additive (0.4.0): requested capture/encode resolution as `"WxH"` pixels;
+    /// absent ⇒ source/platform default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    /// Additive (0.4.0): requested capture/encode framerate in fps; absent ⇒
+    /// source/platform default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framerate: Option<f64>,
+    /// Additive (0.4.0): audio config section (device / codec / signed delay);
+    /// absent ⇒ engine audio defaults (test-tone fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioConfig>,
 }
 
 /// `start` result (`startResultSchema`).
@@ -218,9 +283,15 @@ pub struct ReloadSrt {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ReloadAudioConfig {
     /// A/V-sync delay in milliseconds, clamped to
-    /// [`crate::constants::AUDIO_DELAY_MAX_MS`]; unchanged when absent.
+    /// [`crate::constants::AUDIO_DELAY_MAX_MS`]; unchanged when absent. The legacy
+    /// unsigned field — NEVER retyped (a 0.3.0 caller keeps sending it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ms: Option<u32>,
+    /// Additive (0.4.0): the signed A/V-sync delay sibling of [`Self::delay_ms`]
+    /// (clamped to `±AUDIO_DELAY_MAX_MS`, negative = audio earlier). A 0.4.0
+    /// engine prefers this when present, else the legacy unsigned `delay_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms_signed: Option<i32>,
 }
 
 /// `reload-config` params (`reloadConfigParamsSchema`).
@@ -334,6 +405,32 @@ pub struct CaptureCap {
     pub media_type: Option<String>,
 }
 
+/// Engine-typed capture-device family (`captureDeviceKindSchema`). Additive
+/// (0.4.0): the engine's resolved `InputKind` so CeraUI groups a device by what
+/// the engine says it is (a UVC/USB dongle is `uvc_h264`/`mjpeg`, never mislabeled
+/// HDMI by a name heuristic). Absent on a legacy producer ⇒ CeraUI falls back to
+/// its bus-probe / regex heuristic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureDeviceKind {
+    /// HDMI capture (`/dev/hdmirx`, raw).
+    Hdmi,
+    /// UVC camera delivering hardware-compressed H.264.
+    UvcH264,
+    /// UVC camera delivering hardware-compressed H.265.
+    UvcH265,
+    /// USB capture delivering MJPEG.
+    Mjpeg,
+    /// Elgato Cam Link (raw YUY2).
+    Camlink,
+    /// An audio capture device.
+    Audio,
+    /// The `videotestsrc` test-pattern program.
+    Test,
+    /// A network ingest source (RTMP/SRT re-ingest).
+    Network,
+}
+
 /// A capture device (`captureDeviceSchema`) — used by `list-devices` + `device` events.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureDevice {
@@ -348,6 +445,10 @@ pub struct CaptureDevice {
     /// Supported capture formats, when probed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<Vec<CaptureCap>>,
+    /// Additive (0.4.0): the engine's typed device family; absent on a legacy
+    /// producer (CeraUI then falls back to a name/bus heuristic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CaptureDeviceKind>,
 }
 
 /// `list-devices` params (`listDevicesParamsSchema`, optional).
@@ -534,6 +635,23 @@ pub struct VideoSourceCap {
     pub default_framerate: u32,
 }
 
+/// Preview-server availability (`previewAvailabilitySchema`), reported on
+/// `get-capabilities` as `preview`. Additive (0.4.0): lets the UI distinguish
+/// "engine up but preview unbound / port-conflicted" (`enabled:true, bound:false`)
+/// from "engine down" (no capabilities at all) so it renders "preview
+/// unavailable" instead of dialing forever. `port` is present when a listener is
+/// (or would be) bound. Absent on a legacy producer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewAvailability {
+    /// Whether the preview server is enabled by config.
+    pub enabled: bool,
+    /// The preview server port, when a listener is (or would be) bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Whether the preview server actually bound its listener.
+    pub bound: bool,
+}
+
 /// `get-capabilities` result (`getCapabilitiesResultSchema`) — the single source
 /// of truth for the capability contract. Three tiers only: Tier-1 `platform`,
 /// Tier-3 `encoder`, and the supported `sources`. Tier-2 per-device caps stay in
@@ -577,6 +695,11 @@ pub struct GetCapabilitiesResult {
     /// from. Absent on legacy producers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_catalog_version: Option<String>,
+    /// Additive (0.4.0): preview-server availability (enabled / port / bound), so
+    /// the UI can tell an unbound/port-conflicted preview from a down engine.
+    /// Absent on legacy producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PreviewAvailability>,
 }
 
 #[cfg(test)]
@@ -624,6 +747,91 @@ mod tests {
         assert_eq!(v["bitrate"]["balancer"], "adaptive");
         assert!(v["srt"].get("streamid").is_none());
         assert!(v.get("input_id").is_none());
+        assert!(p.codec.is_none());
+        assert!(p.resolution.is_none());
+        assert!(p.framerate.is_none());
+        assert!(v.get("codec").is_none());
+        assert!(v.get("resolution").is_none());
+        assert!(v.get("framerate").is_none());
+    }
+
+    #[test]
+    fn start_params_video_encode_fields_are_additive_and_round_trip() {
+        let p: StartParams = serde_json::from_value(json!({
+            "pipeline": "hdmi",
+            "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+            "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 },
+            "codec": "h265",
+            "resolution": "1920x1080",
+            "framerate": 29.97
+        }))
+        .unwrap();
+        assert_eq!(p.codec, Some(VideoCodec::H265));
+        assert_eq!(p.resolution.as_deref(), Some("1920x1080"));
+        assert_eq!(p.framerate, Some(29.97));
+
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["codec"], "h265");
+        assert_eq!(v["resolution"], "1920x1080");
+        assert_eq!(v["framerate"], 29.97);
+        let back: StartParams = serde_json::from_value(v).unwrap();
+        assert_eq!(back, p);
+    }
+
+    #[test]
+    fn start_params_reject_unknown_codec() {
+        let err = serde_json::from_value::<StartParams>(json!({
+            "pipeline": "hdmi",
+            "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+            "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 },
+            "codec": "vp9"
+        }));
+        assert!(err.is_err(), "an unknown codec is a typed parse reject");
+    }
+
+    #[test]
+    fn capture_device_kind_is_additive_and_back_compat() {
+        let legacy: CaptureDevice = serde_json::from_value(json!({
+            "input_id": "video0",
+            "device_path": "/dev/video0",
+            "display_name": "USB Capture",
+            "media_class": "video"
+        }))
+        .unwrap();
+        assert!(legacy.kind.is_none());
+        let reencoded = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !reencoded.contains("kind"),
+            "absent kind must not serialize"
+        );
+
+        let typed: CaptureDevice = serde_json::from_value(json!({
+            "input_id": "video0",
+            "device_path": "/dev/video0",
+            "display_name": "RØDE HDMI to USB-C",
+            "media_class": "video",
+            "kind": "uvc_h264"
+        }))
+        .unwrap();
+        assert_eq!(typed.kind, Some(CaptureDeviceKind::UvcH264));
+        let v = serde_json::to_value(&typed).unwrap();
+        assert_eq!(v["kind"], "uvc_h264");
+    }
+
+    #[test]
+    fn capture_device_kind_wire_strings() {
+        for (kind, wire) in [
+            (CaptureDeviceKind::Hdmi, "hdmi"),
+            (CaptureDeviceKind::UvcH264, "uvc_h264"),
+            (CaptureDeviceKind::UvcH265, "uvc_h265"),
+            (CaptureDeviceKind::Mjpeg, "mjpeg"),
+            (CaptureDeviceKind::Camlink, "camlink"),
+            (CaptureDeviceKind::Audio, "audio"),
+            (CaptureDeviceKind::Test, "test"),
+            (CaptureDeviceKind::Network, "network"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+        }
     }
 
     #[test]
@@ -643,6 +851,79 @@ mod tests {
         );
         let back = serde_json::to_value(&with_audio).unwrap();
         assert_eq!(back["audio"]["delay_ms"], 120);
+    }
+
+    #[test]
+    fn reload_audio_delay_ms_signed_is_additive_and_legacy_byte_identical() {
+        for prior in [0_u32, 1, 120, 2000] {
+            let legacy: ReloadAudioConfig =
+                serde_json::from_value(json!({ "delay_ms": prior })).unwrap();
+            assert_eq!(legacy.delay_ms, Some(prior));
+            assert!(legacy.delay_ms_signed.is_none());
+            let wire = serde_json::to_value(&legacy).unwrap();
+            assert_eq!(wire, json!({ "delay_ms": prior }));
+        }
+
+        let signed: ReloadAudioConfig =
+            serde_json::from_value(json!({ "delay_ms_signed": -1500 })).unwrap();
+        assert_eq!(signed.delay_ms_signed, Some(-1500));
+        assert!(signed.delay_ms.is_none());
+        let wire = serde_json::to_value(&signed).unwrap();
+        assert_eq!(wire, json!({ "delay_ms_signed": -1500 }));
+    }
+
+    #[test]
+    fn reload_audio_both_delay_fields_parse_independently() {
+        let both: ReloadAudioConfig =
+            serde_json::from_value(json!({ "delay_ms": 500, "delay_ms_signed": -500 })).unwrap();
+        assert_eq!(both.delay_ms, Some(500));
+        assert_eq!(both.delay_ms_signed, Some(-500));
+        let wire = serde_json::to_value(&both).unwrap();
+        assert_eq!(wire["delay_ms"], 500);
+        assert_eq!(wire["delay_ms_signed"], -500);
+        let back: ReloadAudioConfig = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, both);
+    }
+
+    #[test]
+    fn start_params_audio_section_is_additive_and_round_trips() {
+        let bare: StartParams = serde_json::from_value(json!({
+            "pipeline": "hdmi",
+            "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+            "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 }
+        }))
+        .unwrap();
+        assert!(bare.audio.is_none());
+        assert!(serde_json::to_value(&bare).unwrap().get("audio").is_none());
+
+        for delay in [-2000_i32, 0, 2000] {
+            let p: StartParams = serde_json::from_value(json!({
+                "pipeline": "hdmi",
+                "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+                "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 },
+                "audio": { "device": "hw:1,0", "codec": "aac", "delay_ms": delay }
+            }))
+            .unwrap();
+            let audio = p.audio.as_ref().unwrap();
+            assert_eq!(audio.device.as_deref(), Some("hw:1,0"));
+            assert_eq!(audio.codec.as_deref(), Some("aac"));
+            assert_eq!(audio.delay_ms, Some(delay));
+            let back: StartParams =
+                serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+            assert_eq!(back, p);
+        }
+    }
+
+    #[test]
+    fn audio_delay_signed_clamps_to_bounds() {
+        let max = crate::constants::AUDIO_DELAY_MAX_MS as i32;
+        assert_eq!(clamp_audio_delay_ms_signed(0), 0);
+        assert_eq!(clamp_audio_delay_ms_signed(1500), 1500);
+        assert_eq!(clamp_audio_delay_ms_signed(-1500), -1500);
+        assert_eq!(clamp_audio_delay_ms_signed(max), max);
+        assert_eq!(clamp_audio_delay_ms_signed(-max), -max);
+        assert_eq!(clamp_audio_delay_ms_signed(999_999), max);
+        assert_eq!(clamp_audio_delay_ms_signed(-999_999), -max);
     }
 
     #[test]
@@ -747,6 +1028,7 @@ mod tests {
                 "low-latency-fec".into(),
             ]),
             profile_catalog_version: Some("1.0.0".into()),
+            preview: None,
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -814,6 +1096,7 @@ mod tests {
             fec_capable: None,
             supported_profiles: None,
             profile_catalog_version: None,
+            preview: None,
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -858,6 +1141,7 @@ mod tests {
             fec_capable: None,
             supported_profiles: None,
             profile_catalog_version: None,
+            preview: None,
         };
 
         let wire = serde_json::to_string(&r).unwrap();
@@ -992,6 +1276,49 @@ mod tests {
         assert_eq!(v["fec_capable"], true);
         let back: GetCapabilitiesResult = serde_json::from_value(v).unwrap();
         assert_eq!(back.fec_capable, Some(true), "fec_capable round-trips");
+    }
+
+    #[test]
+    fn get_capabilities_preview_is_additive_and_back_compat() {
+        let legacy = r#"{"platform":{"supports_h265":true,"hardware_accelerated":true,"max_resolution":"1920x1080"},"encoder":{"codecs":["h264"],"bitrate_range":{"min":500,"max":6000,"unit":"kbps"}},"sources":[]}"#;
+        let decoded: GetCapabilitiesResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            decoded.preview, None,
+            "legacy result without preview deserializes with None"
+        );
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(
+            !reencoded.contains("preview"),
+            "absent preview must not serialize"
+        );
+
+        let mut caps = decoded;
+        caps.preview = Some(PreviewAvailability {
+            enabled: true,
+            port: Some(9997),
+            bound: true,
+        });
+        let v = serde_json::to_value(&caps).unwrap();
+        assert_eq!(v["preview"]["enabled"], true);
+        assert_eq!(v["preview"]["port"], 9997);
+        assert_eq!(v["preview"]["bound"], true);
+        let back: GetCapabilitiesResult = serde_json::from_value(v).unwrap();
+        assert_eq!(back.preview, caps.preview, "preview round-trips");
+    }
+
+    #[test]
+    fn preview_availability_port_omits_when_absent() {
+        let unbound = PreviewAvailability {
+            enabled: true,
+            port: None,
+            bound: false,
+        };
+        let v = serde_json::to_value(&unbound).unwrap();
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["bound"], false);
+        assert!(v.get("port").is_none(), "absent port must not serialize");
+        let back: PreviewAvailability = serde_json::from_value(v).unwrap();
+        assert_eq!(back, unbound);
     }
 
     #[test]

@@ -31,6 +31,27 @@ export type MediaClass = z.infer<typeof mediaClassSchema>;
 export const previewTierSchema = z.enum(["webcodecs", "webrtc"]);
 export type PreviewTier = z.infer<typeof previewTierSchema>;
 
+// Requested egress video codec (0.4.0, additive). Absent ⇒ the engine picks its
+// platform default. Wire values are the codec id strings the encoder caps also
+// advertise ("h264"/"h265") — never an encoder element name.
+export const videoCodecSchema = z.enum(["h264", "h265"]);
+export type VideoCodec = z.infer<typeof videoCodecSchema>;
+
+// Engine-typed capture-device family (0.4.0, additive). CeraUI groups a device
+// by the engine's resolved kind (a UVC/USB dongle is uvc_h264/mjpeg, never
+// mislabeled HDMI). Absent ⇒ CeraUI falls back to a bus/name heuristic.
+export const captureDeviceKindSchema = z.enum([
+	"hdmi",
+	"uvc_h264",
+	"uvc_h265",
+	"mjpeg",
+	"camlink",
+	"audio",
+	"test",
+	"network",
+]);
+export type CaptureDeviceKind = z.infer<typeof captureDeviceKindSchema>;
+
 // ---- config sub-schemas (canonical; reused by `start` + the unified config) ----
 
 /** SRT transport config. Mirrors schema.md `start.srt` exactly. */
@@ -66,6 +87,20 @@ export const bitrateConfigSchema = z
 export type BitrateConfig = z.infer<typeof bitrateConfigSchema>;
 
 /**
+ * Audio config section of the unified engine config (0.4.0, additive). Every
+ * field is optional, so a legacy caller omits the whole `audio` section and a
+ * 0.3.0 engine ignores it. `delay_ms` is signed from birth (positive = audio
+ * later, negative = earlier); it is clamped to ±AUDIO_DELAY_MAX_MS when applied,
+ * never rejected — so the schema does NOT bound it.
+ */
+export const audioConfigSchema = z.object({
+	device: z.string().optional(), // ALSA capture device id; absent ⇒ test-tone fallback
+	codec: z.string().optional(), // audio encoder codec id (e.g. "aac", "opus")
+	delay_ms: z.number().int().optional(), // signed A/V-sync delay (clamped at apply)
+});
+export type AudioConfig = z.infer<typeof audioConfigSchema>;
+
+/**
  * Unified cerastream engine config — the complete shape needed to `start` a
  * stream and the canonical persisted profile. `start` params ARE this config
  * (messages.ts re-exports it), so the wire contract and the stored config can
@@ -76,6 +111,10 @@ export const cerastreamConfigSchema = z.object({
 	srt: srtConfigSchema,
 	bitrate: bitrateConfigSchema,
 	input_id: z.string().optional(), // initial active input; defaults to primary
+	codec: videoCodecSchema.optional(), // additive (0.4.0): egress codec; absent ⇒ platform default
+	resolution: z.string().optional(), // additive (0.4.0): "WxH" pixel form (never a UI token)
+	framerate: z.number().optional(), // additive (0.4.0): fps as a number, e.g. 29.97
+	audio: audioConfigSchema.optional(), // additive (0.4.0): audio device/codec/signed delay
 });
 export type CerastreamConfig = z.infer<typeof cerastreamConfigSchema>;
 export type PartialCerastreamConfig = z.input<typeof cerastreamConfigSchema>;
@@ -104,6 +143,7 @@ export const captureDeviceSchema = z.object({
 	display_name: z.string(),
 	media_class: mediaClassSchema,
 	caps: z.array(captureCapSchema).optional(),
+	kind: captureDeviceKindSchema.optional(), // additive (0.4.0): engine-typed device family; absent on legacy producers
 });
 export type CaptureDevice = z.infer<typeof captureDeviceSchema>;
 

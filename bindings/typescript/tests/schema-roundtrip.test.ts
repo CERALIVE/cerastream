@@ -15,7 +15,15 @@ import {
 } from "../src/envelope.js";
 import { cerastreamEventSchema, eventParamsSchema } from "../src/events.js";
 import { PROTOCOL_VERSION, PREVIEW_SOCKET_PATH } from "../src/constants.js";
+import { activeEncodeSchema } from "../src/events.js";
 import {
+	audioConfigSchema,
+	captureDeviceKindSchema,
+	captureDeviceSchema,
+	videoCodecSchema,
+} from "../src/types.js";
+import {
+	getCapabilitiesResultSchema,
 	listDevicesParamsSchema,
 	listDevicesResultSchema,
 	previewSessionParamsSchema,
@@ -258,5 +266,218 @@ describe("event payload round-trip", () => {
 	test("emit round-trip log for evidence capture", () => {
 		// All schemas verified via the roundTrip helper calls above.
 		expect(log.length).toBeGreaterThanOrEqual(30);
+	});
+});
+
+describe("0.4.0 additive video-encode fields + device kind", () => {
+	test("start config carries codec/resolution/framerate and round-trips", () => {
+		const parsed = startParamsSchema.parse({
+			pipeline: "hdmi",
+			srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+			bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+			codec: "h265",
+			resolution: "1920x1080",
+			framerate: 29.97,
+		});
+		expect(parsed.codec).toBe("h265");
+		expect(parsed.resolution).toBe("1920x1080");
+		expect(parsed.framerate).toBe(29.97);
+		expect(startParamsSchema.parse(parsed)).toEqual(parsed);
+	});
+
+	test("start config without the 0.4.0 fields still parses (back-compat)", () => {
+		const parsed = startParamsSchema.parse({
+			pipeline: "hdmi",
+			srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+			bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+		});
+		expect(parsed.codec).toBeUndefined();
+		expect(parsed.resolution).toBeUndefined();
+		expect(parsed.framerate).toBeUndefined();
+	});
+
+	test("an unknown codec is rejected", () => {
+		expect(videoCodecSchema.safeParse("vp9").success).toBe(false);
+		expect(
+			startParamsSchema.safeParse({
+				pipeline: "hdmi",
+				srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+				bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+				codec: "vp9",
+			}).success,
+		).toBe(false);
+	});
+
+	test("capture device kind parses every engine family and is optional", () => {
+		for (const kind of captureDeviceKindSchema.options) {
+			const parsed = captureDeviceSchema.parse({
+				input_id: "video0",
+				device_path: "/dev/video0",
+				display_name: "RØDE HDMI to USB-C",
+				media_class: "video",
+				kind,
+			});
+			expect(parsed.kind).toBe(kind);
+		}
+		const legacy = captureDeviceSchema.parse({
+			input_id: "video0",
+			device_path: "/dev/video0",
+			display_name: "USB Capture",
+			media_class: "video",
+		});
+		expect(legacy.kind).toBeUndefined();
+	});
+});
+
+describe("0.4.0 additive audio config + signed reload delay", () => {
+	test("start config carries the audio section and round-trips signed delays", () => {
+		for (const delay of [-2000, 0, 2000]) {
+			const parsed = startParamsSchema.parse({
+				pipeline: "hdmi",
+				srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+				bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+				audio: { device: "hw:1,0", codec: "aac", delay_ms: delay },
+			});
+			expect(parsed.audio?.device).toBe("hw:1,0");
+			expect(parsed.audio?.codec).toBe("aac");
+			expect(parsed.audio?.delay_ms).toBe(delay);
+			expect(startParamsSchema.parse(parsed)).toEqual(parsed);
+		}
+	});
+
+	test("audio section is optional (legacy config parses)", () => {
+		const parsed = startParamsSchema.parse({
+			pipeline: "hdmi",
+			srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+			bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+		});
+		expect(parsed.audio).toBeUndefined();
+	});
+
+	test("audio.delay_ms is unbounded (clamped at apply, never rejected)", () => {
+		const parsed = audioConfigSchema.parse({ delay_ms: 999999 });
+		expect(parsed.delay_ms).toBe(999999);
+		expect(audioConfigSchema.parse({ delay_ms: -999999 }).delay_ms).toBe(-999999);
+	});
+
+	test("reload-config audio: legacy delay_ms preserved, delay_ms_signed additive", () => {
+		for (const prior of [0, 1, 120, 2000]) {
+			const parsed = reloadConfigParamsSchema.parse({ audio: { delay_ms: prior } });
+			expect(parsed.audio?.delay_ms).toBe(prior);
+			expect(parsed.audio?.delay_ms_signed).toBeUndefined();
+		}
+		const signed = reloadConfigParamsSchema.parse({
+			audio: { delay_ms_signed: -1500 },
+		});
+		expect(signed.audio?.delay_ms_signed).toBe(-1500);
+		expect(signed.audio?.delay_ms).toBeUndefined();
+	});
+
+	test("reload-config audio: both delay fields parse independently", () => {
+		const both = reloadConfigParamsSchema.parse({
+			audio: { delay_ms: 500, delay_ms_signed: -500 },
+		});
+		expect(both.audio?.delay_ms).toBe(500);
+		expect(both.audio?.delay_ms_signed).toBe(-500);
+		expect(reloadConfigParamsSchema.parse(both)).toEqual(both);
+	});
+
+	test("reload-config legacy delay_ms still rejects out-of-range (0.3.0 path intact)", () => {
+		expect(
+			reloadConfigParamsSchema.safeParse({ audio: { delay_ms: 2001 } }).success,
+		).toBe(false);
+		expect(
+			reloadConfigParamsSchema.safeParse({ audio: { delay_ms: -1 } }).success,
+		).toBe(false);
+	});
+});
+
+describe("0.4.0 additive active_encode status + preview availability", () => {
+	test("status event carries active_encode and round-trips", () => {
+		const parsed = eventParamsSchema.parse({
+			type: "status",
+			seq: 3,
+			state: "streaming",
+			streaming: true,
+			active_input: "video0",
+			active_encode: {
+				codec: "h265",
+				resolution: "1920x1080",
+				framerate: 29.97,
+				active_input: "video0",
+				decoder: "mppvideodec",
+			},
+		});
+		expect(eventParamsSchema.parse(parsed)).toEqual(parsed);
+	});
+
+	test("status event without active_encode still parses (back-compat)", () => {
+		const parsed = eventParamsSchema.parse({
+			type: "status",
+			seq: 1,
+			state: "streaming",
+			streaming: true,
+		});
+		expect((parsed as { active_encode?: unknown }).active_encode).toBeUndefined();
+	});
+
+	test("active_encode optional fields are omissible", () => {
+		const parsed = activeEncodeSchema.parse({
+			codec: "h264",
+			resolution: "1280x720",
+			framerate: 30,
+		});
+		expect(parsed.active_input).toBeUndefined();
+		expect(parsed.decoder).toBeUndefined();
+	});
+
+	test("get-capabilities carries preview availability and round-trips", () => {
+		const parsed = getCapabilitiesResultSchema.parse({
+			platform: {
+				supports_h265: true,
+				hardware_accelerated: true,
+				max_resolution: "1920x1080",
+			},
+			encoder: {
+				codecs: ["h264", "h265"],
+				bitrate_range: { min: 500, max: 6000, unit: "kbps" },
+			},
+			sources: [],
+			preview: { enabled: true, port: 9997, bound: true },
+		});
+		expect(parsed.preview).toEqual({ enabled: true, port: 9997, bound: true });
+		expect(getCapabilitiesResultSchema.parse(parsed)).toEqual(parsed);
+	});
+
+	test("get-capabilities without preview still parses; unbound omits port", () => {
+		const legacy = getCapabilitiesResultSchema.parse({
+			platform: {
+				supports_h265: false,
+				hardware_accelerated: false,
+				max_resolution: "1920x1080",
+			},
+			encoder: {
+				codecs: ["h264"],
+				bitrate_range: { min: 500, max: 6000, unit: "kbps" },
+			},
+			sources: [],
+		});
+		expect(legacy.preview).toBeUndefined();
+
+		const unbound = getCapabilitiesResultSchema.parse({
+			platform: {
+				supports_h265: false,
+				hardware_accelerated: false,
+				max_resolution: "1920x1080",
+			},
+			encoder: {
+				codecs: ["h264"],
+				bitrate_range: { min: 500, max: 6000, unit: "kbps" },
+			},
+			sources: [],
+			preview: { enabled: true, bound: false },
+		});
+		expect(unbound.preview?.port).toBeUndefined();
+		expect(unbound.preview?.bound).toBe(false);
 	});
 });

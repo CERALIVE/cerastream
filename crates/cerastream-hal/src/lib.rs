@@ -13,10 +13,15 @@
 //! GUARDRAIL: trait objects + `match` only. No registry, no dynamic plugin
 //! loading, no capability-negotiation protocol (`docs/ARCHITECTURE.md` §8).
 
+mod decoder_selection;
 mod profiles;
 mod source_kinds;
 mod types;
 
+pub use decoder_selection::{
+    preference_hint, select_decoder, DecoderClass, DecoderCodec, DecoderSelectionError,
+    DecoderSpec, DetectedDecoder,
+};
 pub use profiles::{profile, profile_for, Generic, Jetson, Rk3588, N100};
 pub use source_kinds::id_to_input_kind;
 pub use types::{

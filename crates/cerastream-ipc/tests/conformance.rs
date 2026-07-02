@@ -161,6 +161,10 @@ fn sample_start_params() -> StartParams {
             balancer: BalancerAlgorithm::Adaptive,
         },
         input_id: Some("video0".into()),
+        codec: None,
+        resolution: None,
+        framerate: None,
+        audio: None,
     }
 }
 
@@ -176,6 +180,7 @@ fn sample_device() -> CaptureDevice {
             framerate: Some("30/1".into()),
             media_type: Some("video/x-h265".into()),
         }]),
+        kind: None,
     }
 }
 
@@ -234,6 +239,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         srt: None,
         audio: Some(ReloadAudioConfig {
             delay_ms: Some(120),
+            delay_ms_signed: None,
         }),
     };
     e.method_params("reload-config", &reload);
@@ -371,6 +377,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 "low-latency-fec".into(),
             ]),
             profile_catalog_version: Some("1.0.0".into()),
+            preview: None,
         },
     );
 
@@ -387,6 +394,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             spooled_bytes: None,
             data_headroom_bytes: None,
             disk_warning: None,
+            active_encode: None,
         }),
     );
     e.event(

@@ -25,10 +25,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cerastream_core::config::Config;
+use cerastream_core::preview::{preview_bind_port, PreviewServer, PREVIEW_HEIGHT, PREVIEW_WIDTH};
 use cerastream_ipc::engine::EngineControl;
+use cerastream_ipc::messages::PreviewAvailability;
 use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
+use tokio::net::TcpListener;
 
-use crate::engine::Engine;
+use crate::engine::{resolve_hardware_kind, Engine, HardwareProbes};
 use crate::notify::{self, Notifier, State};
 use crate::watchdog;
 
@@ -58,7 +61,11 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let engine = Arc::new(Engine::new(cfg));
+    let platform = resolve_hardware_kind(&cfg, &HardwareProbes::real());
+    eprintln!("hardware platform: {platform:?}");
+    let preview_enabled = cfg.preview.enabled;
+    let preview_port = cfg.preview.port;
+    let engine = Arc::new(Engine::new(cfg, platform));
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -94,6 +101,48 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         }
     };
     eprintln!("control plane listening at {}", path.display());
+
+    // Local preview WebSocket (Todo 13): bind on the configured port when enabled.
+    // A bind failure NEVER blocks READY=1 — it is reported as `bound: false` on
+    // get-capabilities and the engine stays up. It is closed LAST at shutdown
+    // (IPC stop -> pipeline NULL -> transport close -> preview close).
+    let preview_serve = match preview_bind_port(preview_enabled, preview_port) {
+        Some(port) => match runtime.block_on(TcpListener::bind(("0.0.0.0", port))) {
+            Ok(listener) => {
+                let server = Arc::new(PreviewServer::with_leg(
+                    PREVIEW_WIDTH,
+                    PREVIEW_HEIGHT,
+                    engine.preview_leg_control(),
+                ));
+                engine.set_preview_publisher(server.publisher());
+                engine.set_preview_availability(PreviewAvailability {
+                    enabled: preview_enabled,
+                    port: Some(port),
+                    bound: true,
+                });
+                eprintln!("preview WebSocket listening on 0.0.0.0:{port}");
+                Some(runtime.spawn(server.serve(listener)))
+            }
+            Err(e) => {
+                eprintln!("preview WebSocket bind failed on port {port}: {e}; preview unavailable");
+                engine.set_preview_availability(PreviewAvailability {
+                    enabled: preview_enabled,
+                    port: Some(port),
+                    bound: false,
+                });
+                None
+            }
+        },
+        None => {
+            engine.set_preview_availability(PreviewAvailability {
+                enabled: preview_enabled,
+                port: preview_port,
+                bound: false,
+            });
+            eprintln!("preview WebSocket disabled");
+            None
+        }
+    };
 
     let term = Arc::new(AtomicBool::new(false));
     let stall = watchdog::StallHook::new(env::var("CERASTREAM_DEBUG_STALL").as_deref() == Ok("1"));
@@ -143,14 +192,18 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         thread::sleep(Duration::from_millis(loop_tick));
     }
 
-    // Shutdown ordering (ADR-0005): IPC stop → pipeline NULL → transport close → notify.
-    // shutdown() is async (it takes the engine `lifecycle` lock and offloads the
-    // blocking teardown), so block_on lets an in-flight start() finish and commit
-    // its session FIRST — shutdown then tears that session down instead of racing
-    // past it. shutdown_timeout afterward reaps the aborted server task. (systemd's
-    // TimeoutStopSec, not the 500 ms runtime drain, bounds the stop.)
+    // Shutdown ordering (ADR-0005): IPC stop → pipeline NULL → transport close →
+    // preview close → notify. shutdown() is async (it takes the engine `lifecycle`
+    // lock and offloads the blocking teardown), so block_on lets an in-flight
+    // start() finish and commit its session FIRST — shutdown then tears that
+    // session down instead of racing past it. The preview server is aborted AFTER
+    // the transport closes; shutdown_timeout afterward reaps the aborted server
+    // tasks. (systemd's TimeoutStopSec, not the 500 ms runtime drain, bounds stop.)
     serve.abort();
     runtime.block_on(engine.shutdown());
+    if let Some(preview_serve) = preview_serve {
+        preview_serve.abort();
+    }
     runtime.shutdown_timeout(Duration::from_millis(500));
     let _ = std::fs::remove_file(&path);
 

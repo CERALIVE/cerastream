@@ -23,6 +23,20 @@ use super::session::{LegState, PreviewTier, SessionRegistry};
 /// silently skipped — preview tolerates dropped frames (leaky semantics).
 const BROADCAST_CAPACITY: usize = 256;
 
+/// The port the local preview WebSocket server should bind, or `None` when the
+/// bind is disabled. Preview is off when config disables it (`enabled = false`)
+/// or gives no usable port (`None`/`0`), so `run.rs` opens no listener then.
+#[must_use]
+pub fn preview_bind_port(enabled: bool, port: Option<u16>) -> Option<u16> {
+    if !enabled {
+        return None;
+    }
+    match port {
+        Some(p) if p != 0 => Some(p),
+        _ => None,
+    }
+}
+
 /// One item on the shared preview bus.
 #[derive(Debug, Clone)]
 pub enum PreviewEvent {
@@ -256,4 +270,23 @@ where
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_bind_port;
+
+    #[test]
+    fn enabled_with_port_binds_that_port() {
+        assert_eq!(preview_bind_port(true, Some(9997)), Some(9997));
+        assert_eq!(preview_bind_port(true, Some(1)), Some(1));
+    }
+
+    #[test]
+    fn disabled_or_no_port_skips_the_bind() {
+        assert_eq!(preview_bind_port(false, Some(9997)), None);
+        assert_eq!(preview_bind_port(true, None), None);
+        assert_eq!(preview_bind_port(true, Some(0)), None);
+        assert_eq!(preview_bind_port(false, None), None);
+    }
 }

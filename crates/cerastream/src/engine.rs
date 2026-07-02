@@ -29,34 +29,41 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use parking_lot::Mutex;
+use tokio::sync::broadcast;
 
 use cerastream_bitrate::{
     AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig, LinkStats,
 };
 use cerastream_core::config::{Config, RelayProtocol};
+use cerastream_core::graph::{
+    self, config_mapping, AudioCodec, ElementSpec, EncodeSpec, Framerate, GraphError, GraphSpec,
+    Overrides, PlatformProfile, RealizedGraph, Resolution, Role, SourceKind, VideoCodec,
+};
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::preview::{
-    IceCandidate, RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput,
-    StunConfig,
+    splice_preview, AccessUnit, IceCandidate, LegControl, PreviewEvent, PreviewLeg, PreviewLegSpec,
+    RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput, StunConfig,
 };
 use cerastream_core::sources::{
-    CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, NullSink,
+    CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec,
 };
 use cerastream_core::switching::{
-    AudioSwitchGraph, AudioSwitchGraphBuilder, SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS,
-    DEFAULT_FAILOVER_TIMEOUT_MS,
+    AudioSwitchGraph, SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS,
 };
-use cerastream_hal::{BitrateUnit, Codec, EncoderSpec, HardwareKind};
+use cerastream_hal::{
+    select_decoder, BitrateUnit, Codec, DecoderClass, DecoderCodec, DetectedDecoder, HardwareKind,
+};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
-use cerastream_ipc::events::Event;
+use cerastream_ipc::events::{ActiveEncode, Event};
 use cerastream_ipc::messages::{
-    AppliedBitrate, BalancerAlgorithm, BitrateRangeCaps, CaptureCap, CaptureDevice, EncoderCaps,
-    GetCapabilitiesResult, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass,
-    PlatformCaps, PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport,
+    clamp_audio_delay_ms_signed, AppliedBitrate, AudioConfig, BalancerAlgorithm, BitrateRangeCaps,
+    CaptureCap, CaptureDevice, CaptureDeviceKind, EncoderCaps, GetCapabilitiesResult,
+    LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
+    PreviewAvailability, PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport,
     ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams,
     StartResult, StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult,
-    SwitchInputParams, SwitchInputResult, VideoSourceCap,
+    SwitchInputParams, SwitchInputResult, VideoCodec as WireVideoCodec, VideoSourceCap,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::{
@@ -84,6 +91,347 @@ const MAX_BITRATE_CEILING_KBPS: u32 = 100_000;
 /// GStreamer name of the `Role::AudioDelay` identity element (set by the graph
 /// builder via `identity_named("a_delay", Role::AudioDelay)`).
 const AUDIO_DELAY_ELEMENT: &str = "a_delay";
+
+/// Injectable hardware-detection inputs (Todo 38).
+///
+/// [`HardwareProbes::real`] reads `/proc/device-tree/model` and
+/// `/sys/class/dmi/id/product_name` fail-safe (any read failure yields `None`);
+/// tests supply fixture closures so [`resolve_hardware_kind`] is exercised without
+/// touching the host filesystem.
+pub struct HardwareProbes {
+    /// `/proc/device-tree/model` contents (NUL/whitespace-trimmed), or `None`.
+    pub device_tree_model: Box<dyn Fn() -> Option<String>>,
+    /// `/sys/class/dmi/id/product_name` contents (trimmed), or `None`.
+    pub dmi_product_name: Box<dyn Fn() -> Option<String>>,
+}
+
+impl HardwareProbes {
+    /// Production probes reading the real device-tree + DMI paths, failing safe to
+    /// `None` on any read error (absent file, permission, non-UTF-8).
+    #[must_use]
+    pub fn real() -> Self {
+        Self {
+            device_tree_model: Box::new(|| read_probe_file("/proc/device-tree/model")),
+            dmi_product_name: Box::new(|| read_probe_file("/sys/class/dmi/id/product_name")),
+        }
+    }
+}
+
+/// Read a hardware-identity sysfs/procfs file, trimming the trailing NUL that
+/// device-tree property strings carry plus surrounding whitespace. Any error maps
+/// to `None` so a missing/unreadable path never propagates.
+fn read_probe_file(path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim_end_matches('\0').trim().to_string())
+}
+
+/// Resolve the engine's hardware platform (Todo 38): an explicit `[platform]
+/// hardware` config key wins; otherwise auto-detect from the injected probes.
+///
+/// NEVER panics and NEVER selects a non-generic profile on an unknown/unreadable
+/// host — [`HardwareKind::Generic`] is the floor (mirrors CeraUI's `isRealDevice`
+/// fail-safe contract in `apps/backend/src/modules/system/device-detection.ts`).
+#[must_use]
+pub fn resolve_hardware_kind(cfg: &Config, probes: &HardwareProbes) -> HardwareKind {
+    if let Some(token) = cfg.platform.hardware.as_deref() {
+        return HardwareKind::from_identity(token).unwrap_or(HardwareKind::Generic);
+    }
+    detect_hardware_kind(probes)
+}
+
+/// Auto-detect the platform from device-tree / DMI markers, failing safe to
+/// [`HardwareKind::Generic`] on an unreadable or unrecognised host.
+fn detect_hardware_kind(probes: &HardwareProbes) -> HardwareKind {
+    if let Some(model) = (probes.device_tree_model)() {
+        let model = model.to_ascii_lowercase();
+        if model.contains("rockchip") || model.contains("rk3588") {
+            return HardwareKind::Rk3588;
+        }
+        if model.contains("jetson") || model.contains("tegra") {
+            return HardwareKind::Jetson;
+        }
+    }
+    if let Some(product) = (probes.dmi_product_name)() {
+        if product.to_ascii_lowercase().contains("n100") {
+            return HardwareKind::N100;
+        }
+    }
+    HardwareKind::Generic
+}
+
+/// GStreamer name of the video `fallbackswitch` the encode tail is spliced onto,
+/// so `build_session` can recover it from the realized pipeline (the graph module
+/// exposes no switch role handle — switching stays engine-owned).
+const VIDEO_SWITCH_NAME: &str = "video_switch";
+
+/// Legacy `start.pipeline` aliases the engine has always realized as the
+/// test-pattern program, kept working verbatim for existing callers.
+const TEST_PATTERN_ALIASES: [&str; 4] = ["", "test", "test_pattern", "generic_test_pattern"];
+
+const ALL_SOURCE_KINDS: [SourceKind; 11] = [
+    SourceKind::Camlink,
+    SourceKind::Hdmi,
+    SourceKind::V4lMjpeg,
+    SourceKind::UsbMjpeg,
+    SourceKind::LibuvcH264,
+    SourceKind::UvcH265,
+    SourceKind::RtmpLocalhost,
+    SourceKind::SrtPort4000,
+    SourceKind::TestPattern,
+    SourceKind::Decklink,
+    SourceKind::AudioOnly,
+];
+
+fn platform_profile(platform: HardwareKind) -> PlatformProfile {
+    match platform {
+        HardwareKind::Generic => PlatformProfile::Generic,
+        HardwareKind::Jetson => PlatformProfile::Jetson,
+        HardwareKind::N100 => PlatformProfile::N100,
+        HardwareKind::Rk3588 => PlatformProfile::Rk3588,
+    }
+}
+
+/// The platform's default egress codec when `start.codec` is absent: H.264 on the
+/// software `Generic` floor, H.265 on the hardware profiles — the same policy as
+/// the HAL `default_encoder()` (Generic overrides to H.264, hardware defaults to
+/// H.265).
+fn default_video_codec(profile: PlatformProfile) -> VideoCodec {
+    match profile {
+        PlatformProfile::Generic => VideoCodec::H264,
+        _ => VideoCodec::H265,
+    }
+}
+
+/// Resolve the graph video codec for a `start` request: an explicit wire codec
+/// maps 1:1 (`h264`/`h265`), an absent codec falls to the platform default.
+fn resolve_video_codec(wire: Option<WireVideoCodec>, profile: PlatformProfile) -> VideoCodec {
+    match wire {
+        Some(WireVideoCodec::H264) => VideoCodec::H264,
+        Some(WireVideoCodec::H265) => VideoCodec::H265,
+        None => default_video_codec(profile),
+    }
+}
+
+/// Reverse-map a wire `pipeline` id onto a [`SourceKind`]. The legacy
+/// test-pattern aliases plus the canonical `test_pattern` resolve to
+/// [`SourceKind::TestPattern`]; any other id is matched against
+/// [`SourceKind::as_str`]. An id matching none is a typed reject — never a silent
+/// test-pattern fallback for a garbage id.
+fn source_kind_from_pipeline(pipeline: &str) -> Result<SourceKind, EngineError> {
+    if TEST_PATTERN_ALIASES.contains(&pipeline) {
+        return Ok(SourceKind::TestPattern);
+    }
+    ALL_SOURCE_KINDS
+        .into_iter()
+        .find(|kind| kind.as_str() == pipeline)
+        .ok_or_else(|| EngineError::ParamsInvalid(format!("unknown pipeline id '{pipeline}'")))
+}
+
+/// Resolve wire resolution/framerate overrides into the graph's [`Overrides`]
+/// through the single [`config_mapping`] conversion site, surfacing an
+/// unrealizable value as [`EngineError::ParamsInvalid`].
+fn resolve_overrides(params: &StartParams) -> Result<Overrides, EngineError> {
+    let resolution = match params.resolution.as_deref() {
+        Some(wire) => Some(config_mapping::resolution_from_wire(wire).map_err(map_params_invalid)?),
+        None => None,
+    };
+    let framerate = match params.framerate {
+        Some(fps) => Some(config_mapping::framerate_from_wire(fps).map_err(map_params_invalid)?),
+        None => None,
+    };
+    Ok(Overrides {
+        resolution,
+        framerate,
+        ..Default::default()
+    })
+}
+
+fn map_params_invalid(err: config_mapping::ParamsInvalid) -> EngineError {
+    EngineError::ParamsInvalid(err.to_string())
+}
+
+/// The switch-normalized caps every test-pattern leg is reconciled to. Both legs
+/// share one caps so a switch never renegotiates the encoder (the ≤2-frame switch
+/// contract). Resolution/framerate come from the [`config_mapping`] conversion;
+/// absent fields keep the historical [`OUTPUT_CAPS`] default byte-for-byte.
+fn leg_output_caps(overrides: &Overrides) -> String {
+    if overrides.resolution.is_none() && overrides.framerate.is_none() {
+        return OUTPUT_CAPS.to_string();
+    }
+    let (w, h) = overrides.resolution.map_or((640, 480), Resolution::dims);
+    let fraction = overrides.framerate.map_or("30/1", Framerate::fraction);
+    format!("video/x-raw,format=I420,width={w},height={h},framerate={fraction}")
+}
+
+/// The realized encode resolution/framerate as `active_encode` wire values, using
+/// the SAME defaults [`leg_output_caps`] bakes into the leg caps (`640x480` @ `30`
+/// when unset) so the reported state matches the realized graph exactly. An
+/// explicit override goes through the [`config_mapping`] reverse conversions.
+fn resolved_encode_wire(overrides: &Overrides) -> (String, f64) {
+    let resolution = overrides
+        .resolution
+        .map_or_else(|| "640x480".to_string(), config_mapping::resolution_to_wire);
+    let framerate = overrides
+        .framerate
+        .map_or(30.0, config_mapping::framerate_to_wire);
+    (resolution, framerate)
+}
+
+/// Build a session-bearing streaming `Status` carrying the resolved `active_encode`
+/// payload (the reporter-of-record contract, Todo 10). Mirrors
+/// [`Event::status_with_profile`] but also reports the realized encode state; a
+/// bare heartbeat with no active session keeps using [`Event::status`]
+/// (`active_encode: None`).
+fn streaming_status(
+    active_input: Option<String>,
+    active_profile: String,
+    active_encode: ActiveEncode,
+) -> Event {
+    Event::Status {
+        seq: 0,
+        state: StreamState::Streaming,
+        streaming: true,
+        active_input,
+        active_profile: Some(active_profile),
+        buffering: None,
+        spooled_bytes: None,
+        data_headroom_bytes: None,
+        disk_warning: None,
+        active_encode: Some(active_encode),
+    }
+}
+
+/// The encoder's dynamic-bitrate unit, read from the graph builder's named
+/// handle: `venc_kbps` ⇒ kbps, `venc_bps` ⇒ bps (the HAL `BitrateProperty`
+/// contract — the element name doubles as the unit signal).
+fn encoder_bitrate_unit(base: &GraphSpec) -> BitrateUnit {
+    let name = base
+        .role_index(Role::Encoder)
+        .and_then(|i| base.elements[i].name.as_deref());
+    match name {
+        Some("venc_kbps") => BitrateUnit::KilobitsPerSecond,
+        _ => BitrateUnit::BitsPerSecond,
+    }
+}
+
+fn video_parser_spec(video: VideoCodec) -> ElementSpec {
+    match video {
+        VideoCodec::X264 | VideoCodec::H264 => {
+            ElementSpec::new("h264parse").prop("config-interval", "-1")
+        }
+        VideoCodec::H265 => ElementSpec::new("h265parse").prop("config-interval", "-1"),
+    }
+}
+
+/// Assemble the field-driven encode tail: the switcher output feeds the
+/// graph-resolved encoder → parser → MPEG-TS mux → program appsink. The encoder
+/// element and its rate-control props are taken verbatim from the graph builder
+/// (the single encoder authority); only `x264enc` gains `tune=zerolatency`, the
+/// live low-latency setting the hand-built terminal always applied.
+fn build_encode_tail_spec(base: &GraphSpec, video: VideoCodec) -> Result<GraphSpec, EngineError> {
+    let enc_idx = base
+        .role_index(Role::Encoder)
+        .ok_or_else(|| EngineError::Internal("graph builder produced no encoder".to_string()))?;
+    let mut encoder = base.elements[enc_idx].clone();
+    if encoder.factory == "x264enc" {
+        encoder
+            .props
+            .push(("tune".to_string(), "zerolatency".to_string()));
+    }
+
+    let timeout_ns = DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000;
+    let mut switch = ElementSpec::new("fallbackswitch")
+        .prop("auto-switch", "false")
+        .prop("timeout", timeout_ns.to_string());
+    switch.name = Some(VIDEO_SWITCH_NAME.to_string());
+
+    let mut tail = GraphSpec::new();
+    let switch_i = tail.push(switch);
+    let queue_i = tail.push(ElementSpec::new("queue"));
+    let enc_i = tail.push(encoder);
+    let parse_i = tail.push(video_parser_spec(video));
+    let mux_i = tail.push(
+        ElementSpec::new("mpegtsmux")
+            .prop("alignment", "7")
+            .named("mux", Role::Mux),
+    );
+    let sink_i = tail.push(ElementSpec::new("appsink").named("appsink", Role::ProgramSink));
+    tail.link(switch_i, queue_i);
+    tail.link(queue_i, enc_i);
+    tail.link(enc_i, parse_i);
+    tail.link(parse_i, mux_i);
+    tail.link(mux_i, sink_i);
+    Ok(tail)
+}
+
+/// Map a graph build/realize failure onto an engine error: an unsupported
+/// `(platform, codec)` — e.g. Generic + H.265 — is a typed params reject naming
+/// the platform and codec (never a silent H.264 stream), every other realize
+/// failure is engine-internal.
+fn map_graph_error(err: GraphError, profile: PlatformProfile, video: VideoCodec) -> EngineError {
+    match err {
+        GraphError::UnsupportedSource { .. } | GraphError::Unsupported(_) => {
+            EngineError::ParamsInvalid(format!(
+                "platform '{}' has no {} encode path",
+                profile.as_str(),
+                video_codec_label(video)
+            ))
+        }
+        other => EngineError::Internal(format!("graph realize: {other}")),
+    }
+}
+
+fn video_codec_label(video: VideoCodec) -> &'static str {
+    match video {
+        VideoCodec::X264 | VideoCodec::H264 => "h264",
+        VideoCodec::H265 => "h265",
+    }
+}
+
+/// The resolved encode inputs for a `start` request: the platform profile, the
+/// graph video codec, the wire-derived overrides, and the graph builder's
+/// validated test-pattern spec (the encoder authority `build_session` splices its
+/// switch legs onto). Pure — no GStreamer — so the field→encoder resolution is
+/// unit-testable without hardware.
+#[derive(Debug)]
+struct ResolvedEncode {
+    profile: PlatformProfile,
+    video: VideoCodec,
+    overrides: Overrides,
+    base: GraphSpec,
+    intent: CaptureIntent,
+}
+
+/// Resolve the field-driven encode graph for a `start` request: reverse-map the
+/// pipeline id (typed-reject a garbage id), resolve the codec (explicit or
+/// platform default) and the resolution/framerate overrides, then build the
+/// graph spec — which validates the `(platform, codec)` path (Generic + H.265 is
+/// a typed reject). This todo realizes only the test-pattern legs; Todo 8
+/// branches recognized real sources.
+fn resolve_session_encode(
+    platform: HardwareKind,
+    params: &StartParams,
+) -> Result<ResolvedEncode, EngineError> {
+    let profile = platform_profile(platform);
+    let intent = capture_intent_from_pipeline(&params.pipeline)?;
+    let video = resolve_video_codec(params.codec, profile);
+    let overrides = resolve_overrides(params)?;
+    let base = graph::build(
+        profile,
+        SourceKind::TestPattern,
+        EncodeSpec::new(video, AudioCodec::Aac),
+        &overrides,
+    )
+    .map_err(|e| map_graph_error(e, profile, video))?;
+    Ok(ResolvedEncode {
+        profile,
+        video,
+        overrides,
+        base,
+        intent,
+    })
+}
 
 fn make(factory: &str) -> Result<gst::Element, EngineError> {
     if gst::ElementFactory::find(factory).is_none() {
@@ -131,6 +479,15 @@ fn set_audio_delay(pipeline: &gst::Pipeline, delay_ms: u32) {
     }
 }
 
+/// Signed variant of [`set_audio_delay`] for the start-path `AudioConfig.delay_ms`:
+/// a negative `ts-offset` (i64 ns) shifts audio earlier. No-op without an
+/// `a_delay` element, same as its sibling.
+fn set_audio_delay_signed(pipeline: &gst::Pipeline, delay_ms: i32) {
+    if let Some(a_delay) = pipeline.by_name(AUDIO_DELAY_ELEMENT) {
+        a_delay.set_property("ts-offset", i64::from(delay_ms) * 1_000_000);
+    }
+}
+
 fn codec_str(codec: Codec) -> &'static str {
     match codec {
         Codec::H265 => "h265",
@@ -165,6 +522,7 @@ fn map_device(device: &DiscoveredDevice) -> CaptureDevice {
             DeviceKind::Audio => MediaClass::Audio,
         },
         caps: caps_for(&device.caps_summary),
+        kind: Some(device_capture_kind(device)),
     }
 }
 
@@ -202,6 +560,324 @@ fn caps_for(summary: &CapsSummary) -> Option<Vec<CaptureCap>> {
             })
             .collect(),
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureFamily {
+    UvcH265,
+    UvcH264,
+    Mjpeg,
+    Raw,
+}
+
+/// Resolve a device's capture family from its probed [`CapsSummary`], preferring
+/// hardware-compressed UVC H.265 → H.264 (least USB bandwidth) → MJPEG → raw(YUY2)
+/// — the DYNAMIC format resolution, never a hardcoded per-device map. `None` when
+/// the device advertises no usable video media type.
+fn capture_family_from_caps(caps: &CapsSummary) -> Option<CaptureFamily> {
+    let has = |mt: &str| caps.media_types.iter().any(|m| m == mt);
+    if has("video/x-h265") {
+        Some(CaptureFamily::UvcH265)
+    } else if has("video/x-h264") {
+        Some(CaptureFamily::UvcH264)
+    } else if has("image/jpeg") {
+        Some(CaptureFamily::Mjpeg)
+    } else if has("video/x-raw") {
+        Some(CaptureFamily::Raw)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureIntent {
+    TestPattern,
+    Auto,
+    Explicit(SourceKind),
+}
+
+const AUTO_CAPTURE_ALIASES: [&str; 2] = ["usb", "auto"];
+
+/// Reverse-map a `start.pipeline` id onto a [`CaptureIntent`]: legacy test aliases
+/// stay the test program; `usb`/`auto` request auto format resolution; every other
+/// id must be a known [`SourceKind`] (a garbage id is a typed reject).
+fn capture_intent_from_pipeline(pipeline: &str) -> Result<CaptureIntent, EngineError> {
+    if TEST_PATTERN_ALIASES.contains(&pipeline) {
+        return Ok(CaptureIntent::TestPattern);
+    }
+    if AUTO_CAPTURE_ALIASES.contains(&pipeline) {
+        return Ok(CaptureIntent::Auto);
+    }
+    Ok(CaptureIntent::Explicit(source_kind_from_pipeline(
+        pipeline,
+    )?))
+}
+
+/// Resolve the concrete ingest [`InputKind`] for one discovered device under a
+/// capture intent: an explicit format-specific intent wins over the probed caps; an
+/// `Auto` intent resolves the family from the caps.
+fn resolve_input_kind(
+    intent: CaptureIntent,
+    device: &DiscoveredDevice,
+    overrides: &Overrides,
+) -> Result<InputKind, EngineError> {
+    match intent {
+        CaptureIntent::TestPattern => Err(EngineError::ParamsInvalid(
+            "test-pattern intent has no discoverable capture device".to_string(),
+        )),
+        CaptureIntent::Auto => auto_input_kind(device, overrides),
+        CaptureIntent::Explicit(source) => explicit_input_kind(source, device, overrides),
+    }
+}
+
+fn explicit_input_kind(
+    source: SourceKind,
+    device: &DiscoveredDevice,
+    overrides: &Overrides,
+) -> Result<InputKind, EngineError> {
+    let path = device.path.clone();
+    let resolution = overrides.resolution;
+    let framerate = overrides.framerate;
+    let kind = match source {
+        SourceKind::Hdmi => InputKind::HdmiV4l2 {
+            device: path.unwrap_or_else(|| device.id.clone()),
+        },
+        SourceKind::Camlink => InputKind::Camlink { device: path },
+        SourceKind::UsbMjpeg | SourceKind::V4lMjpeg => InputKind::Mjpeg {
+            device: path,
+            resolution,
+            framerate,
+        },
+        SourceKind::LibuvcH264 => InputKind::UvcH264 {
+            index: None,
+            resolution,
+            framerate,
+            profile_high: false,
+        },
+        SourceKind::UvcH265 => InputKind::UvcH265 {
+            index: None,
+            resolution,
+            framerate,
+        },
+        SourceKind::RtmpLocalhost => InputKind::RtmpLocalhost,
+        SourceKind::SrtPort4000 => InputKind::SrtIngest { port: 4000 },
+        SourceKind::TestPattern | SourceKind::AudioOnly | SourceKind::Decklink => {
+            return Err(EngineError::ParamsInvalid(format!(
+                "pipeline '{}' is not a discoverable video capture family",
+                source.as_str()
+            )))
+        }
+    };
+    Ok(kind)
+}
+
+fn auto_input_kind(
+    device: &DiscoveredDevice,
+    overrides: &Overrides,
+) -> Result<InputKind, EngineError> {
+    let path = device.path.clone();
+    let resolution = overrides.resolution;
+    let framerate = overrides.framerate;
+    let kind = match capture_family_from_caps(&device.caps_summary) {
+        Some(CaptureFamily::UvcH265) => InputKind::UvcH265 {
+            index: None,
+            resolution,
+            framerate,
+        },
+        Some(CaptureFamily::UvcH264) => InputKind::UvcH264 {
+            index: None,
+            resolution,
+            framerate,
+            profile_high: false,
+        },
+        Some(CaptureFamily::Mjpeg) => InputKind::Mjpeg {
+            device: path,
+            resolution,
+            framerate,
+        },
+        Some(CaptureFamily::Raw) => InputKind::Camlink { device: path },
+        None => {
+            return Err(EngineError::ParamsInvalid(format!(
+                "device '{}' advertises no usable video capture format",
+                device.id
+            )))
+        }
+    };
+    Ok(kind)
+}
+
+fn input_kind_decoder_codec(kind: &InputKind) -> Option<DecoderCodec> {
+    match kind {
+        InputKind::UvcH264 { .. } => Some(DecoderCodec::H264),
+        InputKind::UvcH265 { .. } => Some(DecoderCodec::H265),
+        InputKind::Mjpeg { .. } => Some(DecoderCodec::Mjpeg),
+        _ => None,
+    }
+}
+
+/// Enumerate the GStreamer registry for decoder factories that can sink `codec`,
+/// classifying hardware/software by klass metadata and recording rank — the
+/// detection input [`select_decoder`] ranks. Runs only while building a real
+/// compressed-capture leg (a device-less CI host never reaches it).
+fn detect_decoders(codec: DecoderCodec) -> Vec<DetectedDecoder> {
+    let Ok(caps) = gst::Caps::from_str(codec.sink_caps()) else {
+        return Vec::new();
+    };
+    gst::ElementFactory::factories_with_type(gst::ElementFactoryType::DECODER, gst::Rank::MARGINAL)
+        .into_iter()
+        .filter(|factory| factory.can_sink_any_caps(&caps))
+        .map(|factory| {
+            let class = if factory.klass().contains("Hardware") {
+                DecoderClass::Hardware
+            } else {
+                DecoderClass::Software
+            };
+            DetectedDecoder::new(factory.name().to_string(), class, i32::from(factory.rank()))
+        })
+        .collect()
+}
+
+fn resolve_leg_decoder(
+    kind: &InputKind,
+    platform: HardwareKind,
+) -> Result<Option<String>, EngineError> {
+    let Some(codec) = input_kind_decoder_codec(kind) else {
+        return Ok(None);
+    };
+    let detected = detect_decoders(codec);
+    let spec = select_decoder(codec, &detected, platform)
+        .map_err(|e| EngineError::Internal(format!("decoder selection for {}: {e}", kind.tag())))?;
+    Ok(Some(spec.element))
+}
+
+fn build_capture_leg_spec(
+    kind: &InputKind,
+    out_caps: &str,
+    platform: HardwareKind,
+) -> Result<GraphSpec, EngineError> {
+    let source = SourceSpec::build(kind.clone());
+    let decoder = resolve_leg_decoder(kind, platform)?;
+    Ok(graph::build_capture_leg(
+        &source,
+        decoder.as_deref(),
+        out_caps,
+    ))
+}
+
+/// Realize a linear capture-leg spec into `pipeline` and link its tail into a fresh
+/// `fallbackswitch` sink pad (priority `index`). Rejects a spec carrying a
+/// named/dynamic pad — the discoverable capture families are all static chains.
+fn realize_capture_leg(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    leg: &GraphSpec,
+    index: usize,
+) -> Result<gst::Pad, EngineError> {
+    let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len());
+    for spec in &leg.elements {
+        let element = make(&spec.factory)?;
+        for (key, value) in &spec.props {
+            if key == "caps" {
+                let parsed = gst::Caps::from_str(value)
+                    .map_err(|e| EngineError::Internal(format!("leg caps '{value}': {e}")))?;
+                element.set_property("caps", &parsed);
+            } else {
+                element.set_property_from_str(key, value);
+            }
+        }
+        pipeline
+            .add(&element)
+            .map_err(|e| EngineError::Internal(format!("add capture leg element: {e}")))?;
+        elements.push(element);
+    }
+    for edge in &leg.links {
+        if edge.from_pad.is_some() || edge.to_pad.is_some() {
+            return Err(EngineError::Internal(
+                "capture leg spec carries a named/dynamic pad link".to_string(),
+            ));
+        }
+        let from = elements.get(edge.from).ok_or_else(|| {
+            EngineError::Internal(format!("capture leg link from {} out of range", edge.from))
+        })?;
+        let to = elements.get(edge.to).ok_or_else(|| {
+            EngineError::Internal(format!("capture leg link to {} out of range", edge.to))
+        })?;
+        link(from, to)?;
+    }
+    let tail = elements
+        .last()
+        .ok_or_else(|| EngineError::Internal("empty capture leg spec".to_string()))?;
+    let sink_pad = switch.request_pad_simple("sink_%u").ok_or_else(|| {
+        EngineError::Internal("fallbackswitch denied a capture sink pad".to_string())
+    })?;
+    sink_pad.set_property("priority", u32::try_from(index).unwrap_or(u32::MAX));
+    let tail_src = tail
+        .static_pad("src")
+        .ok_or_else(|| EngineError::Internal("capture leg tail has no src pad".to_string()))?;
+    tail_src
+        .link(&sink_pad)
+        .map_err(|e| EngineError::Internal(format!("link capture leg into switch: {e}")))?;
+    Ok(sink_pad)
+}
+
+struct CaptureLegBuild<'a> {
+    out_caps: &'a str,
+    intent: CaptureIntent,
+    overrides: &'a Overrides,
+    platform: HardwareKind,
+}
+
+/// Resolve, build, and splice one device's capture leg onto the switch. The leg id
+/// the caller records is the device id — the SAME id `list-devices` advertises and
+/// `switch-input`/`start.input_id` accept (single namespace).
+fn splice_capture_leg(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    build: &CaptureLegBuild,
+    device: &DiscoveredDevice,
+    index: usize,
+) -> Result<gst::Pad, EngineError> {
+    let kind = resolve_input_kind(build.intent, device, build.overrides)?;
+    let leg = build_capture_leg_spec(&kind, build.out_caps, build.platform)?;
+    realize_capture_leg(pipeline, switch, &leg, index)
+}
+
+fn capture_video_devices(registry: &DeviceRegistry) -> Vec<DiscoveredDevice> {
+    registry
+        .list()
+        .into_iter()
+        .filter(|d| d.kind == DeviceKind::Video)
+        .cloned()
+        .collect()
+}
+
+/// The engine's typed capture-device family for the wire `kind` field. A raw video
+/// device is `Hdmi` ONLY when its kernel driver marks HDMI-RX, else `Camlink` —
+/// never trust the display name (a USB "HDMI to USB-C" dongle carries HDMI in its
+/// NAME but is a USB capture).
+fn device_capture_kind(device: &DiscoveredDevice) -> CaptureDeviceKind {
+    if device.kind == DeviceKind::Audio {
+        return CaptureDeviceKind::Audio;
+    }
+    match capture_family_from_caps(&device.caps_summary) {
+        Some(CaptureFamily::UvcH265) => CaptureDeviceKind::UvcH265,
+        Some(CaptureFamily::UvcH264) => CaptureDeviceKind::UvcH264,
+        Some(CaptureFamily::Mjpeg) => CaptureDeviceKind::Mjpeg,
+        Some(CaptureFamily::Raw) | None => {
+            if driver_is_hdmi_rx(device) {
+                CaptureDeviceKind::Hdmi
+            } else {
+                CaptureDeviceKind::Camlink
+            }
+        }
+    }
+}
+
+fn driver_is_hdmi_rx(device: &DiscoveredDevice) -> bool {
+    device.platform_hints.driver.as_deref().is_some_and(|d| {
+        let d = d.to_ascii_lowercase();
+        d.contains("hdmirx") || d.contains("hdmi_rx") || d.contains("rk_hdmi")
+    })
 }
 
 /// One measured manual switch: the inter-buffer gap at the `fallbackswitch` src
@@ -255,6 +931,22 @@ struct Session {
     /// `start.pipeline` profile name), reported on the streaming `Status` stream
     /// so CeraUI can show the operative config.
     active_profile: String,
+    /// RESOLVED egress codec label (`"h264"`/`"h265"`) actually encoding, from the
+    /// graph-resolved [`VideoCodec`] — reported as `active_encode.codec`, never the
+    /// requested `StartParams.codec`. The reporter-of-record contract (Todo 10):
+    /// the whole `encode_*` group mirrors the realized graph, set once in
+    /// `build_session`.
+    encode_codec: String,
+    /// Realized resolution as wire `"WxH"` pixels (the [`leg_output_caps`] value,
+    /// default `640x480` when unset) — `active_encode.resolution`.
+    encode_resolution: String,
+    /// Realized framerate in fps (the leg caps, default `30.0`) —
+    /// `active_encode.framerate`.
+    encode_framerate: f64,
+    /// Runtime-selected decode element when transcoding a compressed capture
+    /// (Todo 8's decoder-selection result); `None` for a source needing no decode.
+    /// Reported as `active_encode.decoder`.
+    encode_decoder: Option<String>,
     /// Disk-backed egress spool ring (Task 29), present only when `[spool]
     /// enabled`. `None` ⇒ flag OFF ⇒ the appsink→transport path is byte-identical
     /// to a build without the spool. While online the ring is bypassed and stays
@@ -276,6 +968,20 @@ struct Session {
 impl Session {
     fn leg_pad(&self, id: &str) -> Option<&gst::Pad> {
         self.legs.iter().find(|l| l.id == id).map(|l| &l.sink_pad)
+    }
+
+    /// The session's RESOLVED runtime encode state for `active_encode` reporting:
+    /// the realized codec/resolution/framerate (never the requested params), the
+    /// current `active` input, and the transcode decoder when present. Every
+    /// session-bearing `Status` carries this (the engine is the reporter of record).
+    fn active_encode(&self) -> ActiveEncode {
+        ActiveEncode {
+            codec: self.encode_codec.clone(),
+            resolution: self.encode_resolution.clone(),
+            framerate: self.encode_framerate,
+            active_input: Some(self.active.clone()),
+            decoder: self.encode_decoder.clone(),
+        }
     }
 
     /// Tear the session down in the ADR-0005 order: stop the bitrate loop, bring
@@ -339,6 +1045,10 @@ impl Session {
             session_id: String::new(),
             active: LEG_A.0.to_string(),
             active_profile: String::new(),
+            encode_codec: "h264".to_string(),
+            encode_resolution: "640x480".to_string(),
+            encode_framerate: 30.0,
+            encode_decoder: None,
             spool: None,
             draining: false,
             drain_first_packet: false,
@@ -376,6 +1086,66 @@ struct BufferingState {
     last_publish_ms: u64,
 }
 
+/// Bridges the preview WebSocket server's [`LegControl`] to the live [`PreviewLeg`]
+/// a session installs. The server toggles activation on the first/last consumer;
+/// the engine installs the realized leg at `build_session` and clears it on
+/// teardown. The desired-active flag survives across installs, so a consumer that
+/// connected before the session started activates the leg the moment it lands.
+#[derive(Default)]
+struct SharedPreviewLeg {
+    state: Mutex<SharedPreviewLegState>,
+}
+
+#[derive(Default)]
+struct SharedPreviewLegState {
+    leg: Option<PreviewLeg>,
+    active: bool,
+}
+
+impl SharedPreviewLeg {
+    /// Install the realized session leg, applying the current desired-active state
+    /// (so an already-connected consumer resumes the instant the session starts).
+    fn install(&self, mut leg: PreviewLeg) {
+        let mut state = self.state.lock();
+        if state.active {
+            leg.activate();
+        } else {
+            leg.deactivate();
+        }
+        state.leg = Some(leg);
+    }
+
+    /// Drop the leg on session teardown; the desired-active flag is kept so a
+    /// still-connected consumer reactivates the next session's leg.
+    fn clear(&self) {
+        self.state.lock().leg = None;
+    }
+
+    #[cfg(test)]
+    fn desired_active(&self) -> bool {
+        self.state.lock().active
+    }
+
+    #[cfg(test)]
+    fn has_leg(&self) -> bool {
+        self.state.lock().leg.is_some()
+    }
+}
+
+impl LegControl for SharedPreviewLeg {
+    fn set_active(&self, active: bool) {
+        let mut state = self.state.lock();
+        state.active = active;
+        if let Some(leg) = state.leg.as_mut() {
+            if active {
+                leg.activate();
+            } else {
+                leg.deactivate();
+            }
+        }
+    }
+}
+
 /// The engine: holds the loaded config, the (at most one) live session, the event
 /// bus, and a monotonic origin clock the watchdog gate reads.
 pub struct Engine {
@@ -389,6 +1159,18 @@ pub struct Engine {
     remote_preview: Mutex<RemoteSessionManager>,
     /// STUN config the remote tier hands to `webrtcbin` (from the unified config).
     stun: StunConfig,
+    /// Local preview WebSocket availability (enabled/port/bound), set once by
+    /// `run.rs` after it attempts the bind, and reported verbatim on
+    /// `get-capabilities` (Todo 13). Unset (tests, no server) reports `None`.
+    preview_availability: OnceLock<PreviewAvailability>,
+    /// Access-unit bus the spliced preview leg pushes onto (Todo 14). Set once by
+    /// `run.rs` to the preview server's publisher; unset (tests, no server) means
+    /// `build_session` splices no preview leg at all (byte-identical CI path).
+    preview_publisher: OnceLock<broadcast::Sender<PreviewEvent>>,
+    /// Shared activation bridge between the preview server's `LegControl` and the
+    /// per-session live `PreviewLeg` (Todo 14). Created once; the same handle is
+    /// handed to the server in `run.rs` and populated per session here.
+    preview_leg: Arc<SharedPreviewLeg>,
     /// Committed snapshot `list-devices` reads. The hotplug `GstDeviceMonitor`
     /// (`cerastream-core::sources`) feeds it; the engine only reads — it never
     /// probes hardware, and reports an empty list until a monitor commits.
@@ -415,10 +1197,12 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Build an idle engine around a loaded config. The generic (x264enc) profile
-    /// drives the first-boot test-pattern path.
+    /// Build an idle engine around a loaded config and a resolved hardware
+    /// platform (Todo 38). Production callers pass
+    /// [`resolve_hardware_kind`]'s result; the `Generic` (x264enc) profile drives
+    /// the software first-boot test-pattern path.
     #[must_use]
-    pub fn new(cfg: Config) -> Self {
+    pub fn new(cfg: Config, platform: HardwareKind) -> Self {
         let stun = match cfg.preview.stun_server.clone() {
             Some(uri) => StunConfig::new(uri),
             None => StunConfig::disabled(),
@@ -426,7 +1210,7 @@ impl Engine {
         let max_remote = cfg.preview.max_remote_sessions.max(1);
         Self {
             cfg: Mutex::new(cfg),
-            platform: HardwareKind::Generic,
+            platform,
             inner: Mutex::new(Inner {
                 session: None,
                 state: StreamState::Idle,
@@ -436,6 +1220,9 @@ impl Engine {
             origin: Instant::now(),
             remote_preview: Mutex::new(RemoteSessionManager::with_capacity(max_remote)),
             stun,
+            preview_availability: OnceLock::new(),
+            preview_publisher: OnceLock::new(),
+            preview_leg: Arc::new(SharedPreviewLeg::default()),
             device_registry: Mutex::new(DeviceRegistry::new(Arc::new(NullSink))),
             buffering: Mutex::new(BufferingState::default()),
             lifecycle: tokio::sync::Mutex::new(()),
@@ -448,6 +1235,28 @@ impl Engine {
     /// once, after the server is built and before it serves.
     pub fn set_bus(&self, bus: EventBus) {
         let _ = self.bus.set(bus);
+    }
+
+    /// Record the local preview WebSocket bind outcome so `get-capabilities`
+    /// reports it (Todo 13). Called once by `run.rs`; a failed/absent bind still
+    /// reports `bound: false` (never blocks `READY=1`).
+    pub fn set_preview_availability(&self, availability: PreviewAvailability) {
+        let _ = self.preview_availability.set(availability);
+    }
+
+    /// The shared preview-leg activation handle handed to the preview server as its
+    /// `LegControl` (Todo 14). The server toggles it on the first/last consumer;
+    /// the engine installs the live leg into the same handle at `build_session`.
+    #[must_use]
+    pub fn preview_leg_control(&self) -> Arc<dyn LegControl> {
+        Arc::clone(&self.preview_leg) as Arc<dyn LegControl>
+    }
+
+    /// Attach the preview server's access-unit publisher (Todo 14). Once set,
+    /// `build_session` splices the fixed-H.264 preview leg and pumps its appsink
+    /// onto this bus; unset (no server) leaves the session preview-free.
+    pub fn set_preview_publisher(&self, publisher: broadcast::Sender<PreviewEvent>) {
+        let _ = self.preview_publisher.set(publisher);
     }
 
     fn publish(&self, event: Event) {
@@ -491,6 +1300,9 @@ impl Engine {
         if let Some(session) = session {
             teardown_off_worker(session).await;
         }
+        // Drop the now-dead preview leg (its elements belong to the torn-down
+        // pipeline); the server's desired-active flag is kept for the next session.
+        self.preview_leg.clear();
         self.inner.lock().state = StreamState::Idle;
     }
 
@@ -514,23 +1326,80 @@ impl Engine {
     }
 
     fn build_session(&self, params: &StartParams) -> Result<Session, EngineError> {
-        let profile = cerastream_hal::profile(self.platform);
-        let enc_spec: EncoderSpec = profile.default_encoder();
+        let ResolvedEncode {
+            profile,
+            video,
+            overrides,
+            base,
+            intent,
+        } = resolve_session_encode(self.platform, params)?;
 
-        let pipeline = gst::Pipeline::new();
-        let switch = make("fallbackswitch")?;
-        switch.set_property("auto-switch", false);
-        switch.set_property("timeout", DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000);
-        pipeline
-            .add(&switch)
-            .map_err(|e| EngineError::Internal(format!("add fallbackswitch: {e}")))?;
+        // The graph builder produces no multi-leg fallbackswitch, so the engine
+        // realizes the field-driven encode tail and splices the switch legs on.
+        let mut tail = build_encode_tail_spec(&base, video)?;
+        // Splice the on-demand preview tap ONLY when a preview server is bound
+        // (`run.rs` set the publisher). The tap is a fixed-H.264 640x360 downscale
+        // off the raw video feeding the program encoder — independent of the egress
+        // `video` codec (Gap 12). Splice can only fail without a program encoder,
+        // which the tail always has, so a failure is a real internal error.
+        let preview_publisher = self.preview_publisher.get().cloned();
+        if preview_publisher.is_some() {
+            splice_preview(&mut tail, &PreviewLegSpec::default())
+                .map_err(|e| EngineError::Internal(format!("preview leg splice: {e}")))?;
+        }
+        let bitrate_unit = encoder_bitrate_unit(&base);
+        let realized =
+            RealizedGraph::realize(&tail).map_err(|e| map_graph_error(e, profile, video))?;
+        let pipeline = realized.pipeline().clone();
+        let encoder = realized
+            .encoder()
+            .ok_or_else(|| EngineError::Internal("realized graph has no encoder".to_string()))?
+            .element()
+            .clone();
+        let appsink = realized
+            .program_sink()
+            .ok_or_else(|| EngineError::Internal("realized graph has no program sink".to_string()))?
+            .element()
+            .clone();
+        drop(realized);
+        let switch = pipeline.by_name(VIDEO_SWITCH_NAME).ok_or_else(|| {
+            EngineError::Internal("realized graph has no video switch".to_string())
+        })?;
 
-        let caps = gst::Caps::from_str(OUTPUT_CAPS)
+        let out_caps = leg_output_caps(&overrides);
+        let caps = gst::Caps::from_str(&out_caps)
             .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
 
         let mut legs = Vec::new();
-        for (index, (id, pattern)) in [LEG_A, LEG_B].into_iter().enumerate() {
-            let pad = build_leg(&pipeline, &switch, &caps, index, pattern)?;
+        // Real capture legs — one per discovered video device — spliced onto the
+        // same fallbackswitch, so every `list-devices` id is a valid switch-input
+        // target (single id namespace). A test-pattern intent (or a device-less
+        // host) builds none, so the CI path stays exactly the two test legs.
+        if !matches!(intent, CaptureIntent::TestPattern) {
+            let devices = capture_video_devices(&self.device_registry.lock());
+            let selected = params.input_id.as_deref();
+            let build = CaptureLegBuild {
+                out_caps: &out_caps,
+                intent,
+                overrides: &overrides,
+                platform: self.platform,
+            };
+            for device in &devices {
+                match splice_capture_leg(&pipeline, &switch, &build, device, legs.len()) {
+                    Ok(pad) => legs.push(Leg {
+                        id: device.id.clone(),
+                        sink_pad: pad,
+                    }),
+                    Err(e) if selected == Some(device.id.as_str()) => return Err(e),
+                    Err(e) => {
+                        eprintln!("capture device '{}' unavailable, skipping: {e}", device.id)
+                    }
+                }
+            }
+        }
+        // Test-pattern fallback legs (always present behind the same switch).
+        for (id, pattern) in [LEG_A, LEG_B] {
+            let pad = build_leg(&pipeline, &switch, &caps, legs.len(), pattern)?;
             legs.push(Leg {
                 id: id.to_string(),
                 sink_pad: pad,
@@ -538,12 +1407,13 @@ impl Engine {
         }
 
         let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
-        let (encoder, appsink) = build_terminal(&pipeline, &switch, &enc_spec, &metrics)?;
+        attach_switch_metrics(&switch, &metrics)?;
 
-        let initial = params
-            .input_id
-            .clone()
-            .unwrap_or_else(|| LEG_A.0.to_string());
+        let initial = params.input_id.clone().unwrap_or_else(|| {
+            legs.first()
+                .map(|l| l.id.clone())
+                .unwrap_or_else(|| LEG_A.0.to_string())
+        });
         let initial_pad = legs
             .iter()
             .find(|l| l.id == initial)
@@ -564,7 +1434,7 @@ impl Engine {
 
         let transport = self.make_transport_unconnected()?;
         let transport_cfg = self.transport_config(params);
-        set_encoder_bitrate(&encoder, enc_spec.bitrate.unit, params.bitrate.max_bitrate);
+        set_encoder_bitrate(&encoder, bitrate_unit, params.bitrate.max_bitrate);
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
         let reconnect_request = Arc::new(AtomicBool::new(false));
         let spool = self.build_spool()?;
@@ -577,14 +1447,28 @@ impl Engine {
             spool.clone(),
         )?;
 
-        let audio_switch = build_audio_switch();
+        // Recover the spliced preview leg (if the tee splice ran), pump its appsink
+        // onto the preview bus, and install it into the shared activation handle.
+        // It stays idle (encoder below PLAYING, zero cost) until a WS consumer
+        // connects — the server flips `LegControl` then.
+        if let Some(publisher) = preview_publisher {
+            if let Some(leg) = PreviewLeg::from_pipeline(&pipeline) {
+                attach_preview_publisher(leg.sink(), publisher);
+                self.preview_leg.install(leg);
+            }
+        }
+
+        let audio_switch = build_audio_switch(params.audio.as_ref());
         let active_audio = audio_switch.as_ref().and_then(AudioSwitchGraph::active_id);
+
+        let encode_codec = video_codec_label(video).to_string();
+        let (encode_resolution, encode_framerate) = resolved_encode_wire(&overrides);
 
         Ok(Session {
             pipeline,
             switch,
             encoder,
-            bitrate_unit: enc_spec.bitrate.unit,
+            bitrate_unit,
             legs,
             transport,
             transport_cfg,
@@ -604,6 +1488,10 @@ impl Engine {
             session_id: String::new(),
             active: initial,
             active_profile: params.pipeline.clone(),
+            encode_codec,
+            encode_resolution,
+            encode_framerate,
+            encode_decoder: None,
             spool,
             draining: false,
             drain_first_packet: false,
@@ -815,7 +1703,7 @@ impl Engine {
     /// supervision loop (no extra thread); the backoff sleeps run WITHOUT holding
     /// `inner` so the watchdog ping and other IPC calls keep progressing.
     pub fn reconnect_tick(&self) {
-        let (transport, cfg, mut controller, liveness, spool, active_profile) = {
+        let (transport, cfg, mut controller, liveness, spool, active_profile, active_encode) = {
             let inner = self.inner.lock();
             let Some(session) = inner.session.as_ref() else {
                 return;
@@ -835,6 +1723,7 @@ impl Engine {
                 Arc::clone(&session.liveness),
                 session.spool.clone(),
                 session.active_profile.clone(),
+                session.active_encode(),
             )
         };
 
@@ -866,12 +1755,7 @@ impl Engine {
 
         match outcome {
             ReconnectOutcome::Reconnected { .. } => {
-                self.publish(Event::status_with_profile(
-                    StreamState::Streaming,
-                    true,
-                    None,
-                    Some(active_profile),
-                ));
+                self.publish(streaming_status(None, active_profile, active_encode));
             }
             ReconnectOutcome::Exhausted { .. } | ReconnectOutcome::Permanent { .. } => {
                 self.publish(Event::Error {
@@ -897,7 +1781,7 @@ impl Engine {
     /// (set by `reconnect_tick` on recovery). The blocking `transport.send`s run
     /// WITHOUT holding `inner`, mirroring `reconnect_tick`.
     pub fn drain_tick(&self) {
-        let (transport, spool, mut first_packet, active_profile) = {
+        let (transport, spool, mut first_packet, active_profile, active_encode) = {
             let inner = self.inner.lock();
             let Some(session) = inner.session.as_ref() else {
                 return;
@@ -913,6 +1797,7 @@ impl Engine {
                 spool,
                 session.drain_first_packet,
                 session.active_profile.clone(),
+                session.active_encode(),
             )
         };
 
@@ -958,12 +1843,7 @@ impl Engine {
         }
 
         if matches!(result, DrainBatch::Done | DrainBatch::ReadFailed) {
-            self.publish(Event::status_with_profile(
-                StreamState::Streaming,
-                true,
-                None,
-                Some(active_profile),
-            ));
+            self.publish(streaming_status(None, active_profile, active_encode));
         }
     }
 
@@ -1131,6 +2011,7 @@ impl EngineControl for Engine {
 
         let active = session.active.clone();
         let active_profile = session.active_profile.clone();
+        let active_encode = session.active_encode();
         let session_id;
         {
             let mut inner = self.inner.lock();
@@ -1141,11 +2022,10 @@ impl EngineControl for Engine {
             inner.state = StreamState::Streaming;
         }
 
-        self.publish(Event::status_with_profile(
-            StreamState::Streaming,
-            true,
+        self.publish(streaming_status(
             Some(active),
-            Some(active_profile),
+            active_profile,
+            active_encode,
         ));
 
         Ok(StartResult {
@@ -1184,6 +2064,9 @@ impl EngineControl for Engine {
         if let Some(session) = session {
             teardown_off_worker(session).await;
         }
+        // Drop the now-dead preview leg (its elements belong to the torn-down
+        // pipeline); the server's desired-active flag is kept for the next session.
+        self.preview_leg.clear();
         {
             let mut inner = self.inner.lock();
             inner.state = StreamState::Idle;
@@ -1419,6 +2302,7 @@ impl EngineControl for Engine {
             profile_catalog_version: Some(
                 cerastream_ipc::constants::PROFILE_CATALOG_VERSION.to_owned(),
             ),
+            preview: self.preview_availability.get().cloned(),
         })
     }
 }
@@ -1461,18 +2345,131 @@ fn parse_ice_candidate(ice: &serde_json::Value) -> Option<IceCandidate> {
 const AUDIO_LEG_A: (&str, &str) = ("a", "sine");
 const AUDIO_LEG_B: (&str, &str) = ("b", "ticks");
 
-/// Build the live audio `fallbackswitch` graph best-effort. Returns `None` when
-/// the audio plugins are absent (so a board without them keeps a video-only
-/// program rather than failing `start`); the returned graph is caps-locked, so a
-/// switch never renegotiates the audio encoder (PTS continuity, Task 17).
-fn build_audio_switch() -> Option<AudioSwitchGraph> {
-    let built = AudioSwitchGraph::builder(DEFAULT_AUDIO_CAPS)
-        .timeout_ms(DEFAULT_FAILOVER_TIMEOUT_MS)
-        .add_test_tone(AUDIO_LEG_A.0, AUDIO_LEG_A.1)
-        .and_then(|b| b.add_test_tone(AUDIO_LEG_B.0, AUDIO_LEG_B.1))
-        .and_then(AudioSwitchGraphBuilder::build);
-    match built {
-        Ok(graph) => Some(graph),
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AudioLegSource {
+    TestTone { wave: String },
+    Alsa { device: String },
+}
+
+/// The resolved audio side of a session (legs, muxed-program encoder element,
+/// clamped signed delay). Pure — no GStreamer — so the device-leg, codec, and
+/// delay resolution is asserted headless, with no ALSA hardware.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AudioSwitchPlan {
+    legs: Vec<(String, AudioLegSource)>,
+    encoder: &'static str,
+    delay_ms: i32,
+}
+
+/// Resolve the wire audio-codec id onto the graph `AudioCodec`. An unknown id
+/// falls back to AAC (audio is best-effort — it never fails `start`) with a log,
+/// per the same "audio plugin absence must not fail start" rule.
+fn resolve_audio_codec(codec: Option<&str>) -> AudioCodec {
+    match codec.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+        Some("opus") => AudioCodec::Opus,
+        None | Some("aac") => AudioCodec::Aac,
+        Some(other) => {
+            eprintln!("unknown audio codec {other:?}; falling back to AAC");
+            AudioCodec::Aac
+        }
+    }
+}
+
+/// Plan the audio side of a session from the optional `audio` config: `device`
+/// present ⇒ a primary `alsasrc` capture leg (`InputKind::Audio`) plus a
+/// test-tone failover leg (the switch's ≥2-leg gate); absent ⇒ the two legacy
+/// test tones, byte-identical to the pre-0.4.0 session. The encoder is resolved
+/// through the graph builder's `audio_encoder_element`.
+fn plan_audio_switch(audio: Option<&AudioConfig>) -> AudioSwitchPlan {
+    let codec = resolve_audio_codec(audio.and_then(|a| a.codec.as_deref()));
+    let encoder = graph::builder::audio_encoder_element(codec, false);
+    let delay_ms = clamp_audio_delay_ms_signed(audio.and_then(|a| a.delay_ms).unwrap_or(0));
+
+    let device = audio
+        .and_then(|a| a.device.as_deref())
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    let legs = match device {
+        Some(device) => vec![
+            (
+                AUDIO_LEG_A.0.to_string(),
+                AudioLegSource::Alsa {
+                    device: device.to_string(),
+                },
+            ),
+            (
+                AUDIO_LEG_B.0.to_string(),
+                AudioLegSource::TestTone {
+                    wave: AUDIO_LEG_B.1.to_string(),
+                },
+            ),
+        ],
+        None => vec![
+            (
+                AUDIO_LEG_A.0.to_string(),
+                AudioLegSource::TestTone {
+                    wave: AUDIO_LEG_A.1.to_string(),
+                },
+            ),
+            (
+                AUDIO_LEG_B.0.to_string(),
+                AudioLegSource::TestTone {
+                    wave: AUDIO_LEG_B.1.to_string(),
+                },
+            ),
+        ],
+    };
+
+    AudioSwitchPlan {
+        legs,
+        encoder,
+        delay_ms,
+    }
+}
+
+fn make_alsa_leg(device: &str) -> Result<gst::Element, EngineError> {
+    let src = make("alsasrc")?;
+    src.set_property("device", device);
+    Ok(src)
+}
+
+/// Build the live audio `fallbackswitch` graph best-effort from `audio`. Returns
+/// `None` when the audio plugins/device are absent (so a board without them keeps
+/// a video-only program rather than failing `start`); the returned graph is
+/// caps-locked, so a switch never renegotiates the audio encoder (PTS
+/// continuity, Task 17). The initial signed A/V-sync delay is applied to the
+/// realized graph's `a_delay` element.
+fn build_audio_switch(audio: Option<&AudioConfig>) -> Option<AudioSwitchGraph> {
+    let plan = plan_audio_switch(audio);
+    let mut builder =
+        AudioSwitchGraph::builder(DEFAULT_AUDIO_CAPS).timeout_ms(DEFAULT_FAILOVER_TIMEOUT_MS);
+    for (id, source) in &plan.legs {
+        builder = match source {
+            AudioLegSource::TestTone { wave } => match builder.add_test_tone(id, wave) {
+                Ok(next) => next,
+                Err(e) => {
+                    eprintln!(
+                        "audio test-tone leg '{id}' unavailable, audio switching disabled: {e}"
+                    );
+                    return None;
+                }
+            },
+            AudioLegSource::Alsa { device } => match make_alsa_leg(device) {
+                Ok(head) => builder.add_leg(id, head),
+                Err(e) => {
+                    eprintln!(
+                        "audio capture leg '{id}' ({device}) unavailable, audio switching disabled: {e}"
+                    );
+                    return None;
+                }
+            },
+        };
+    }
+    match builder.build() {
+        Ok(graph) => {
+            set_audio_delay_signed(graph.pipeline(), plan.delay_ms);
+            Some(graph)
+        }
         Err(e) => {
             eprintln!("audio switch graph unavailable, audio switching disabled: {e}");
             None
@@ -1532,12 +2529,13 @@ fn build_leg(
     Ok(sink_pad)
 }
 
-fn build_terminal(
-    pipeline: &gst::Pipeline,
+/// Meter the ≤2-frame switch gap: a buffer probe on the realized switcher's src
+/// pad records the inter-buffer gap across a pending manual switch (the same
+/// probe the hand-built terminal installed).
+fn attach_switch_metrics(
     switch: &gst::Element,
-    enc_spec: &EncoderSpec,
     metrics: &Arc<Mutex<SwitchMetrics>>,
-) -> Result<(gst::Element, gst::Element), EngineError> {
+) -> Result<(), EngineError> {
     let switch_src = switch
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("fallbackswitch has no src pad".to_string()))?;
@@ -1552,32 +2550,7 @@ fn build_terminal(
         m.last_buffer = Some(now);
         gst::PadProbeReturn::Ok
     });
-
-    let queue = make("queue")?;
-    let encoder = make(enc_spec.element)?;
-    for (k, v) in enc_spec.static_properties {
-        encoder.set_property_from_str(k, v);
-    }
-    if enc_spec.element == "x264enc" {
-        encoder.set_property_from_str("tune", "zerolatency");
-    }
-    let parse = make("h264parse")?;
-    let mux = make("mpegtsmux")?;
-    mux.set_property("alignment", 7i32);
-    let sink = make("appsink")?;
-
-    let tail = [&queue, &encoder, &parse, &mux, &sink];
-    for e in tail {
-        pipeline
-            .add(e)
-            .map_err(|err| EngineError::Internal(format!("add terminal element: {err}")))?;
-    }
-    link(switch, &queue)?;
-    link(&queue, &encoder)?;
-    link(&encoder, &parse)?;
-    link(&parse, &mux)?;
-    link(&mux, &sink)?;
-    Ok((encoder, sink))
+    Ok(())
 }
 
 fn attach_appsink(
@@ -1619,6 +2592,36 @@ fn attach_appsink(
             .build(),
     );
     Ok(())
+}
+
+/// Pump the preview leg's H.264 appsink onto the shared preview bus: each buffer
+/// becomes a [`PreviewEvent::Au`] carrying its keyframe flag (a non-`DELTA_UNIT`
+/// buffer is a keyframe) and µs PTS. A send with no subscribers is dropped
+/// (leaky preview semantics) — never an error on the streaming thread.
+fn attach_preview_publisher(sink: &gst_app::AppSink, publisher: broadcast::Sender<PreviewEvent>) {
+    sink.set_property("emit-signals", false);
+    sink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                if let Some(buffer) = sample.buffer() {
+                    let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                    let pts_us = buffer
+                        .pts()
+                        .map(|t| i64::try_from(t.useconds()).unwrap_or(i64::MAX))
+                        .unwrap_or(0);
+                    if let Ok(map) = buffer.map_readable() {
+                        let _ = publisher.send(PreviewEvent::Au(AccessUnit::new(
+                            keyframe,
+                            pts_us,
+                            map.as_slice().to_vec(),
+                        )));
+                    }
+                }
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
 }
 
 /// Egress one encoded MPEG-TS chunk from the appsink, never blocking on disk I/O
@@ -1967,18 +2970,30 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use cerastream_core::config::Config;
+    use cerastream_core::graph::{
+        self, AudioCodec, EncodeSpec, Overrides, PlatformProfile, Role, SourceKind, VideoCodec,
+    };
     use cerastream_core::sources::{
         CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink,
     };
+    use cerastream_hal::{BitrateUnit, HardwareKind};
     use cerastream_ipc::engine::EngineControl;
     use cerastream_ipc::error::EngineError;
     use cerastream_ipc::messages::{
-        BalancerAlgorithm, BitrateConfig as IpcBitrate, SrtConfig, StartParams, StreamState,
+        BalancerAlgorithm, BitrateConfig as IpcBitrate, PreviewAvailability, SrtConfig,
+        StartParams, StreamState, VideoCodec as WireVideoCodec,
     };
     use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
     use tokio::sync::Notify;
 
-    use super::{Engine, Session, SessionFactory};
+    use super::{
+        build_encode_tail_spec, default_video_codec, detect_hardware_kind, encoder_bitrate_unit,
+        leg_output_caps, resolve_hardware_kind, resolve_overrides, resolve_session_encode,
+        resolve_video_codec, resolved_encode_wire, source_kind_from_pipeline, splice_preview,
+        streaming_status, video_codec_label, ActiveEncode, Engine, Event, HardwareProbes,
+        LegControl, PreviewLegSpec, ResolvedEncode, Session, SessionFactory, SharedPreviewLeg,
+        OUTPUT_CAPS,
+    };
 
     /// A registry holding `device` as a committed entry, hardware-free: a
     /// zero-debounce window so a single observe+flush commits immediately.
@@ -2081,7 +3096,257 @@ mod tests {
                 balancer: BalancerAlgorithm::Adaptive,
             },
             input_id: None,
+            codec: None,
+            resolution: None,
+            framerate: None,
+            audio: None,
         }
+    }
+
+    fn encoder_factory(resolved: &ResolvedEncode) -> String {
+        let idx = resolved
+            .base
+            .role_index(Role::Encoder)
+            .expect("graph builder produced an encoder");
+        resolved.base.elements[idx].factory.clone()
+    }
+
+    #[test]
+    fn codec_field_selects_hw_encoder_per_resolved_platform() {
+        let h264 = [
+            (HardwareKind::Rk3588, "mpph264enc"),
+            (HardwareKind::N100, "qsvh264enc"),
+            (HardwareKind::Jetson, "nvv4l2h264enc"),
+            (HardwareKind::Generic, "x264enc"),
+        ];
+        for (platform, expected) in h264 {
+            let mut params = race_start_params();
+            params.codec = Some(WireVideoCodec::H264);
+            let resolved = resolve_session_encode(platform, &params).expect("h264 encode resolves");
+            assert_eq!(encoder_factory(&resolved), expected, "{platform:?} h264");
+        }
+
+        let hw_h265 = [
+            (HardwareKind::Rk3588, "mpph265enc"),
+            (HardwareKind::N100, "qsvh265enc"),
+            (HardwareKind::Jetson, "nvv4l2h265enc"),
+        ];
+        for (platform, expected) in hw_h265 {
+            let mut params = race_start_params();
+            params.codec = Some(WireVideoCodec::H265);
+            let resolved = resolve_session_encode(platform, &params).expect("h265 encode resolves");
+            assert_eq!(encoder_factory(&resolved), expected, "{platform:?} h265");
+        }
+    }
+
+    #[test]
+    fn resolution_framerate_overrides_reach_leg_caps_via_config_mapping() {
+        let mut params = race_start_params();
+        params.resolution = Some("1920x1080".to_string());
+        params.framerate = Some(29.97);
+        let overrides = resolve_overrides(&params).expect("supported res/fps");
+        let caps = leg_output_caps(&overrides);
+        assert!(caps.contains("width=1920"), "{caps}");
+        assert!(caps.contains("height=1080"), "{caps}");
+        assert!(
+            caps.contains("framerate=7013/234"),
+            "29.97 lands as the exact corpus fraction: {caps}"
+        );
+
+        let mut params = race_start_params();
+        params.framerate = Some(59.94);
+        let overrides = resolve_overrides(&params).expect("supported fps");
+        assert!(
+            leg_output_caps(&overrides).contains("framerate=60000/1001"),
+            "59.94 lands as 60000/1001"
+        );
+    }
+
+    #[test]
+    fn unsupported_resolution_or_framerate_is_typed_params_invalid() {
+        let mut params = race_start_params();
+        params.resolution = Some("1024x768".to_string());
+        assert!(matches!(
+            resolve_overrides(&params),
+            Err(EngineError::ParamsInvalid(_))
+        ));
+
+        let mut params = race_start_params();
+        params.framerate = Some(24.0);
+        match resolve_overrides(&params) {
+            Err(EngineError::ParamsInvalid(_)) => {}
+            other => panic!("expected ParamsInvalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn absent_encode_fields_keep_prior_defaults() {
+        assert_eq!(leg_output_caps(&Overrides::default()), OUTPUT_CAPS);
+        assert_eq!(
+            default_video_codec(PlatformProfile::Generic),
+            VideoCodec::H264
+        );
+        let resolved = resolve_session_encode(HardwareKind::Generic, &race_start_params())
+            .expect("generic default encode resolves");
+        assert_eq!(
+            encoder_factory(&resolved),
+            "x264enc",
+            "generic default encoder stays x264enc"
+        );
+        assert_eq!(
+            encoder_bitrate_unit(&resolved.base),
+            BitrateUnit::KilobitsPerSecond
+        );
+    }
+
+    #[test]
+    fn active_encode_wire_reflects_resolved_codec_and_dimensions() {
+        let mut params = race_start_params();
+        params.codec = Some(WireVideoCodec::H264);
+        let resolved =
+            resolve_session_encode(HardwareKind::Generic, &params).expect("h264 resolves");
+        assert_eq!(
+            video_codec_label(resolved.video),
+            "h264",
+            "reports the resolved codec, not the request"
+        );
+        assert_eq!(
+            resolved_encode_wire(&resolved.overrides),
+            ("640x480".to_string(), 30.0),
+            "no override → the realized leg-caps default is reported"
+        );
+
+        let mut params = race_start_params();
+        params.codec = Some(WireVideoCodec::H265);
+        params.resolution = Some("1920x1080".to_string());
+        params.framerate = Some(29.97);
+        let resolved =
+            resolve_session_encode(HardwareKind::Rk3588, &params).expect("h265 resolves");
+        assert_eq!(video_codec_label(resolved.video), "h265");
+        let (res, fps) = resolved_encode_wire(&resolved.overrides);
+        assert_eq!(res, "1920x1080", "override reported via config_mapping");
+        assert!((fps - 29.97).abs() < f64::EPSILON, "override fps {fps}");
+    }
+
+    #[test]
+    fn streaming_status_carries_active_encode_payload() {
+        let ae = ActiveEncode {
+            codec: "h265".to_string(),
+            resolution: "1920x1080".to_string(),
+            framerate: 29.97,
+            active_input: Some("b".to_string()),
+            decoder: Some("mppvideodec".to_string()),
+        };
+        match streaming_status(Some("b".to_string()), "balanced".to_string(), ae.clone()) {
+            Event::Status {
+                state,
+                streaming,
+                active_input,
+                active_profile,
+                active_encode,
+                ..
+            } => {
+                assert_eq!(state, StreamState::Streaming);
+                assert!(streaming);
+                assert_eq!(active_input.as_deref(), Some("b"));
+                assert_eq!(active_profile.as_deref(), Some("balanced"));
+                assert_eq!(active_encode, Some(ae));
+            }
+            other => panic!("expected a streaming Status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn generic_h265_is_typed_reject_not_silent_h264() {
+        let mut params = race_start_params();
+        params.codec = Some(WireVideoCodec::H265);
+        match resolve_session_encode(HardwareKind::Generic, &params) {
+            Err(EngineError::ParamsInvalid(msg)) => {
+                assert!(msg.contains("generic"), "reason names the platform: {msg}");
+                assert!(msg.contains("h265"), "reason names the codec: {msg}");
+            }
+            other => panic!("expected ParamsInvalid for Generic+H265, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pipeline_reverse_map_resolves_aliases_and_typed_rejects_garbage() {
+        for alias in ["", "test", "test_pattern", "generic_test_pattern"] {
+            assert_eq!(
+                source_kind_from_pipeline(alias).unwrap(),
+                SourceKind::TestPattern,
+                "{alias}"
+            );
+        }
+        assert_eq!(source_kind_from_pipeline("hdmi").unwrap(), SourceKind::Hdmi);
+        assert_eq!(
+            source_kind_from_pipeline("libuvc_h264").unwrap(),
+            SourceKind::LibuvcH264
+        );
+        assert!(matches!(
+            source_kind_from_pipeline("totally-bogus-id"),
+            Err(EngineError::ParamsInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn wire_codec_maps_1to1_and_defaults_by_platform() {
+        assert_eq!(
+            resolve_video_codec(Some(WireVideoCodec::H264), PlatformProfile::Rk3588),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            resolve_video_codec(Some(WireVideoCodec::H265), PlatformProfile::Rk3588),
+            VideoCodec::H265
+        );
+        assert_eq!(
+            resolve_video_codec(None, PlatformProfile::Generic),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            resolve_video_codec(None, PlatformProfile::Rk3588),
+            VideoCodec::H265
+        );
+    }
+
+    #[test]
+    fn encode_tail_spec_uses_codec_parser_and_preserves_terminal_shape() {
+        let generic = resolve_session_encode(HardwareKind::Generic, &race_start_params()).unwrap();
+        let tail = build_encode_tail_spec(&generic.base, generic.video).unwrap();
+        let factories: Vec<&str> = tail.elements.iter().map(|e| e.factory.as_str()).collect();
+        for expected in [
+            "fallbackswitch",
+            "queue",
+            "h264parse",
+            "mpegtsmux",
+            "appsink",
+        ] {
+            assert!(factories.contains(&expected), "tail missing {expected}");
+        }
+        let enc = &tail.elements[tail.role_index(Role::Encoder).unwrap()];
+        assert!(
+            enc.props
+                .iter()
+                .any(|(k, v)| k == "tune" && v == "zerolatency"),
+            "x264enc keeps the live zerolatency tuning"
+        );
+        let mux = &tail.elements[tail.role_index(Role::Mux).unwrap()];
+        assert!(
+            mux.props.iter().any(|(k, v)| k == "alignment" && v == "7"),
+            "mpegtsmux keeps alignment=7 for SRT payload sizing"
+        );
+
+        let mut params = race_start_params();
+        params.codec = Some(WireVideoCodec::H265);
+        let rk = resolve_session_encode(HardwareKind::Rk3588, &params).unwrap();
+        let tail = build_encode_tail_spec(&rk.base, rk.video).unwrap();
+        let factories: Vec<&str> = tail.elements.iter().map(|e| e.factory.as_str()).collect();
+        assert!(factories.contains(&"h265parse"), "h265 tail uses h265parse");
+        assert_eq!(
+            encoder_bitrate_unit(&rk.base),
+            BitrateUnit::BitsPerSecond,
+            "rk3588 hardware encoder is bps-unit (venc_bps)"
+        );
     }
 
     /// C4 (a): while a `start()` is parked in its offloaded connect, an unrelated
@@ -2094,7 +3359,7 @@ mod tests {
             eprintln!("SKIP long_start_does_not_block_list_devices: gstreamer init failed");
             return;
         }
-        let engine = Arc::new(Engine::new(Config::default()));
+        let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
         let (probe, factory) = lifecycle_probe(Duration::from_millis(500));
         engine.set_test_session_factory(factory);
 
@@ -2137,7 +3402,7 @@ mod tests {
             eprintln!("SKIP start_and_stop_blocking_sections_cannot_interleave: gst init failed");
             return;
         }
-        let engine = Arc::new(Engine::new(Config::default()));
+        let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
         let (probe, factory) = lifecycle_probe(Duration::from_millis(300));
         engine.set_test_session_factory(factory);
 
@@ -2173,7 +3438,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_devices_maps_registry_device_with_media_type() {
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let caps = CapsSummary::from_entries(&[CapsEntry::new("video/x-h265")
             .dims(1920, 1080)
             .framerate("30/1")]);
@@ -2196,14 +3461,14 @@ mod tests {
 
     #[tokio::test]
     async fn list_devices_empty_registry_returns_empty() {
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let result = engine.list_devices(None).await.expect("list-devices ok");
         assert!(result.devices.is_empty());
     }
 
     #[tokio::test]
     async fn get_capabilities_emits_profiles_fec_and_latency_range() {
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let caps = engine
             .get_capabilities()
             .await
@@ -2231,6 +3496,94 @@ mod tests {
         let range = caps.latency_range.expect("latency range present");
         assert_eq!(range.min, cerastream_ipc::constants::LATENCY_MIN_MS);
         assert_eq!(range.max, cerastream_ipc::constants::LATENCY_MAX_MS);
+    }
+
+    fn preview_encoder_factory(video: VideoCodec, platform: PlatformProfile) -> String {
+        let base = graph::build(
+            platform,
+            SourceKind::TestPattern,
+            EncodeSpec::new(video, AudioCodec::Aac),
+            &Overrides::default(),
+        )
+        .expect("base encode graph");
+        let mut tail = build_encode_tail_spec(&base, video).expect("encode tail");
+        splice_preview(&mut tail, &PreviewLegSpec::default()).expect("splice preview leg");
+        tail.elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some("preview_enc"))
+            .map(|e| e.factory.clone())
+            .expect("preview encoder element present")
+    }
+
+    #[test]
+    fn preview_leg_encode_is_h264_regardless_of_egress_codec() {
+        assert_eq!(
+            preview_encoder_factory(VideoCodec::H265, PlatformProfile::Rk3588),
+            "x264enc",
+            "H.265 egress still taps a software x264 preview"
+        );
+        assert_eq!(
+            preview_encoder_factory(VideoCodec::H264, PlatformProfile::Generic),
+            "x264enc"
+        );
+
+        let base = graph::build(
+            PlatformProfile::Rk3588,
+            SourceKind::TestPattern,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &Overrides::default(),
+        )
+        .expect("rk3588 h265 base");
+        let mut tail = build_encode_tail_spec(&base, VideoCodec::H265).expect("tail");
+        splice_preview(&mut tail, &PreviewLegSpec::default()).expect("splice");
+        assert!(
+            tail.elements
+                .iter()
+                .any(|e| e.name.as_deref() == Some("preview_parse") && e.factory == "h264parse"),
+            "preview parser is h264parse regardless of egress codec"
+        );
+    }
+
+    #[test]
+    fn shared_preview_leg_tracks_desired_active_without_a_leg() {
+        let leg = SharedPreviewLeg::default();
+        assert!(!leg.desired_active());
+        assert!(!leg.has_leg());
+
+        leg.set_active(true);
+        assert!(leg.desired_active(), "activation intent is remembered");
+        assert!(!leg.has_leg(), "set_active never conjures a leg");
+
+        leg.set_active(false);
+        assert!(!leg.desired_active());
+    }
+
+    #[tokio::test]
+    async fn get_capabilities_reports_set_preview_availability() {
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        assert!(
+            engine
+                .get_capabilities()
+                .await
+                .expect("caps")
+                .preview
+                .is_none(),
+            "an unbound preview reports no block (legacy-tolerant)"
+        );
+
+        engine.set_preview_availability(PreviewAvailability {
+            enabled: true,
+            port: Some(9997),
+            bound: true,
+        });
+        let preview = engine
+            .get_capabilities()
+            .await
+            .expect("caps")
+            .preview
+            .expect("preview availability reported");
+        assert!(preview.enabled && preview.bound);
+        assert_eq!(preview.port, Some(9997));
     }
 
     #[test]
@@ -2267,13 +3620,14 @@ mod tests {
     #[tokio::test]
     async fn reload_config_clamps_audio_delay_in_applied() {
         use cerastream_ipc::messages::{ReloadAudioConfig, ReloadConfigParams};
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let res = engine
             .reload_config(ReloadConfigParams {
                 bitrate: None,
                 srt: None,
                 audio: Some(ReloadAudioConfig {
                     delay_ms: Some(999_999),
+                    delay_ms_signed: None,
                 }),
             })
             .await
@@ -2287,13 +3641,14 @@ mod tests {
     #[tokio::test]
     async fn reload_config_preserves_in_range_audio_delay() {
         use cerastream_ipc::messages::{ReloadAudioConfig, ReloadConfigParams};
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let res = engine
             .reload_config(ReloadConfigParams {
                 bitrate: None,
                 srt: None,
                 audio: Some(ReloadAudioConfig {
                     delay_ms: Some(120),
+                    delay_ms_signed: None,
                 }),
             })
             .await
@@ -2331,7 +3686,7 @@ mod tests {
             eprintln!("SKIP drive_audio_switch: gstreamer init failed");
             return;
         }
-        let Some(graph) = super::build_audio_switch() else {
+        let Some(graph) = super::build_audio_switch(None) else {
             eprintln!("SKIP drive_audio_switch: audio plugins unavailable");
             return;
         };
@@ -2342,9 +3697,131 @@ mod tests {
         graph.stop();
     }
 
+    #[test]
+    fn audio_plan_absent_is_test_tones_identical_to_legacy() {
+        let plan = super::plan_audio_switch(None);
+        assert_eq!(
+            plan.legs,
+            vec![
+                (
+                    "a".to_string(),
+                    super::AudioLegSource::TestTone {
+                        wave: "sine".to_string()
+                    }
+                ),
+                (
+                    "b".to_string(),
+                    super::AudioLegSource::TestTone {
+                        wave: "ticks".to_string()
+                    }
+                ),
+            ]
+        );
+        assert_eq!(plan.delay_ms, 0);
+        assert_eq!(plan.encoder, "voaacenc");
+    }
+
+    #[test]
+    fn audio_plan_with_device_has_alsasrc_leg() {
+        use cerastream_core::sources::{InputKind, SourceSpec};
+        use cerastream_ipc::messages::AudioConfig;
+
+        let audio = AudioConfig {
+            device: Some("hw:5".to_string()),
+            codec: None,
+            delay_ms: None,
+        };
+        let plan = super::plan_audio_switch(Some(&audio));
+
+        assert_eq!(
+            plan.legs[0],
+            (
+                "a".to_string(),
+                super::AudioLegSource::Alsa {
+                    device: "hw:5".to_string()
+                }
+            )
+        );
+        assert!(
+            plan.legs.len() >= 2,
+            "device leg keeps a failover leg for the switch's >=2-leg gate"
+        );
+        assert!(matches!(
+            plan.legs[1].1,
+            super::AudioLegSource::TestTone { .. }
+        ));
+
+        let canonical = SourceSpec::build(InputKind::Audio {
+            device: "hw:5".to_string(),
+        });
+        assert_eq!(canonical.factories(), vec!["alsasrc"]);
+    }
+
+    #[test]
+    fn audio_codec_unknown_falls_back_to_aac() {
+        use cerastream_core::graph::AudioCodec;
+        use cerastream_ipc::messages::AudioConfig;
+
+        assert_eq!(super::resolve_audio_codec(Some("opus")), AudioCodec::Opus);
+        assert_eq!(super::resolve_audio_codec(Some("AAC")), AudioCodec::Aac);
+        assert_eq!(super::resolve_audio_codec(None), AudioCodec::Aac);
+        assert_eq!(super::resolve_audio_codec(Some("flac")), AudioCodec::Aac);
+
+        let opus = super::plan_audio_switch(Some(&AudioConfig {
+            device: None,
+            codec: Some("opus".to_string()),
+            delay_ms: None,
+        }));
+        assert_eq!(opus.encoder, "opusenc");
+
+        let unknown = super::plan_audio_switch(Some(&AudioConfig {
+            device: None,
+            codec: Some("weird-codec".to_string()),
+            delay_ms: None,
+        }));
+        assert_eq!(unknown.encoder, "voaacenc");
+    }
+
+    #[test]
+    fn audio_delay_signed_sets_ts_offset_and_clamps() {
+        use cerastream_ipc::messages::AudioConfig;
+        use gstreamer::prelude::*;
+        gstreamer::init().expect("gst init");
+        let pipeline = gstreamer::Pipeline::new();
+        let a_delay = gstreamer::ElementFactory::make("identity")
+            .name(super::AUDIO_DELAY_ELEMENT)
+            .build()
+            .expect("identity");
+        pipeline.add(&a_delay).expect("add a_delay");
+
+        super::set_audio_delay_signed(&pipeline, -120);
+        assert_eq!(a_delay.property::<i64>("ts-offset"), -120 * 1_000_000);
+
+        let max = i32::try_from(cerastream_ipc::constants::AUDIO_DELAY_MAX_MS).unwrap();
+
+        let over = super::plan_audio_switch(Some(&AudioConfig {
+            device: None,
+            codec: None,
+            delay_ms: Some(999_999),
+        }));
+        assert_eq!(over.delay_ms, max);
+        super::set_audio_delay_signed(&pipeline, over.delay_ms);
+        assert_eq!(
+            a_delay.property::<i64>("ts-offset"),
+            i64::from(max) * 1_000_000
+        );
+
+        let under = super::plan_audio_switch(Some(&AudioConfig {
+            device: None,
+            codec: None,
+            delay_ms: Some(-999_999),
+        }));
+        assert_eq!(under.delay_ms, -max);
+    }
+
     #[tokio::test]
     async fn panic_while_holding_inner_lock_does_not_poison_the_engine() {
-        let engine = Arc::new(Engine::new(Config::default()));
+        let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
 
         let poisoner = Arc::clone(&engine);
         let handle = thread::spawn(move || {
@@ -2540,6 +4017,100 @@ mod tests {
         }
     }
 
+    fn probes(model: Option<&str>, dmi: Option<&str>) -> HardwareProbes {
+        let model = model.map(str::to_string);
+        let dmi = dmi.map(str::to_string);
+        HardwareProbes {
+            device_tree_model: Box::new(move || model.clone()),
+            dmi_product_name: Box::new(move || dmi.clone()),
+        }
+    }
+
+    fn cfg_with_hardware(token: &str) -> Config {
+        let mut cfg = Config::default();
+        cfg.platform.hardware = Some(token.to_string());
+        cfg
+    }
+
+    #[test]
+    fn config_hardware_key_wins_without_probing_hardware() {
+        let panicking = HardwareProbes {
+            device_tree_model: Box::new(|| panic!("config key must win without probing hardware")),
+            dmi_product_name: Box::new(|| panic!("config key must win without probing hardware")),
+        };
+        assert_eq!(
+            resolve_hardware_kind(&cfg_with_hardware("rk3588"), &panicking),
+            HardwareKind::Rk3588
+        );
+    }
+
+    #[test]
+    fn config_rk3588_builds_engine_with_rk_encoder_profile() {
+        let platform = resolve_hardware_kind(&cfg_with_hardware("rk3588"), &probes(None, None));
+        let engine = Engine::new(Config::default(), platform);
+        assert_eq!(engine.platform, HardwareKind::Rk3588);
+        let profile = cerastream_hal::profile(engine.platform);
+        assert!(profile.capabilities().hardware_accelerated);
+        assert_eq!(profile.h265_encoder().element, "mpph265enc");
+    }
+
+    #[test]
+    fn autodetect_rockchip_device_tree_resolves_rk3588() {
+        let resolved = resolve_hardware_kind(
+            &Config::default(),
+            &probes(Some("Rockchip RK3588 EVB"), None),
+        );
+        assert_eq!(resolved, HardwareKind::Rk3588);
+    }
+
+    #[test]
+    fn autodetect_jetson_device_tree_resolves_jetson() {
+        let p = probes(Some("NVIDIA Jetson Orin Nano Developer Kit"), None);
+        assert_eq!(detect_hardware_kind(&p), HardwareKind::Jetson);
+    }
+
+    #[test]
+    fn autodetect_n100_dmi_resolves_n100() {
+        let p = probes(Some("Default string"), Some("Intel N100 Mini PC"));
+        assert_eq!(detect_hardware_kind(&p), HardwareKind::N100);
+    }
+
+    #[test]
+    fn autodetect_unknown_host_resolves_generic() {
+        let p = probes(Some("Acme Board v2"), Some("Acme Desktop"));
+        assert_eq!(
+            resolve_hardware_kind(&Config::default(), &p),
+            HardwareKind::Generic
+        );
+    }
+
+    #[test]
+    fn autodetect_unreadable_probes_resolve_generic() {
+        assert_eq!(
+            detect_hardware_kind(&probes(None, None)),
+            HardwareKind::Generic
+        );
+    }
+
+    #[test]
+    fn config_generic_key_overrides_device_tree_markers() {
+        let p = probes(Some("Rockchip RK3588 EVB"), None);
+        assert_eq!(
+            resolve_hardware_kind(&cfg_with_hardware("generic"), &p),
+            HardwareKind::Generic
+        );
+    }
+
+    #[test]
+    fn config_hardware_tokens_lockstep_with_hal_parser() {
+        for token in cerastream_core::config::PLATFORM_HARDWARE_TOKENS {
+            assert!(
+                HardwareKind::from_identity(token).is_ok(),
+                "hal must accept config token {token:?}"
+            );
+        }
+    }
+
     mod reconnect {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -2683,7 +4254,7 @@ mod tests {
 
     #[test]
     fn spool_flag_off_yields_no_spool_so_egress_is_unchanged() {
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let spool = engine.build_spool().expect("build_spool ok");
         assert!(
             spool.is_none(),
@@ -2697,7 +4268,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.spool.enabled = true;
         cfg.spool.dir = dir.to_string_lossy().into_owned();
-        let engine = Engine::new(cfg);
+        let engine = Engine::new(cfg, HardwareKind::Generic);
 
         let spool = engine
             .build_spool()
@@ -2922,6 +4493,7 @@ mod spool_coordination_tests {
 
     use cerastream_core::config::Config;
     use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
+    use cerastream_hal::HardwareKind;
     use cerastream_ipc::messages::StreamState;
     use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
@@ -3284,7 +4856,7 @@ mod spool_coordination_tests {
 
         let link = Arc::new(LinkTransport::new(true));
         let transport: Arc<dyn Transport> = link.clone();
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let mut session = Session::fake(transport);
         session.spool = Some(Arc::clone(&spool));
         session.reconnect_request.store(true, Ordering::Release);
@@ -3354,7 +4926,7 @@ mod spool_coordination_tests {
         spool.write_chunk(&ts_chunk(0)).expect("buffer one chunk");
 
         let transport: Arc<dyn Transport> = Arc::new(LinkTransport::new(true));
-        let engine = Engine::new(Config::default());
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         engine.set_bus(bus);
@@ -3412,5 +4984,474 @@ mod spool_coordination_tests {
             other => panic!("expected a recovery Status, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Todo 10: a session-bearing streaming Status reports the RESOLVED encode
+    // (codec/res/fps + transcode decoder) and its active input; the NEXT status
+    // frame after a switch-input reports the new active input.
+    #[tokio::test]
+    async fn streaming_status_reports_resolved_active_encode_and_follows_switch() {
+        use cerastream_ipc::events::Event;
+        use cerastream_ipc::EventBus;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP streaming_status_reports_resolved_active_encode: gst init failed");
+            return;
+        }
+        let dir = temp_dir("active-encode-status");
+        let spool = Arc::new(open_spool(dir.clone(), 1 << 20, 0, 1 << 30));
+        spool.set_engaged(true);
+        for i in 0..4u8 {
+            spool.write_chunk(&ts_chunk(i)).expect("buffer chunk");
+        }
+
+        let transport: Arc<dyn Transport> = Arc::new(LinkTransport::new(true));
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        engine.set_bus(bus);
+
+        let mut session = Session::fake(transport);
+        session.spool = Some(Arc::clone(&spool));
+        session.reconnect_request.store(true, Ordering::Release);
+        session.encode_codec = "h264".to_string();
+        session.encode_resolution = "1920x1080".to_string();
+        session.encode_framerate = 29.97;
+        session.encode_decoder = Some("mppvideodec".to_string());
+        session.active = "a".to_string();
+        {
+            let mut inner = engine.inner.lock();
+            inner.session = Some(session);
+            inner.state = StreamState::Streaming;
+        }
+
+        engine.reconnect_tick();
+        let env = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("a streaming status within 2s")
+            .expect("event channel open");
+        match &env.params {
+            Event::Status {
+                streaming,
+                active_encode,
+                ..
+            } => {
+                assert!(*streaming);
+                let ae = active_encode
+                    .as_ref()
+                    .expect("a session-bearing status carries active_encode");
+                assert_eq!(ae.codec, "h264", "resolved codec, not the request");
+                assert_eq!(ae.resolution, "1920x1080");
+                assert!((ae.framerate - 29.97).abs() < f64::EPSILON);
+                assert_eq!(
+                    ae.decoder.as_deref(),
+                    Some("mppvideodec"),
+                    "a transcoding session reports its decode element"
+                );
+                assert_eq!(ae.active_input.as_deref(), Some("a"));
+            }
+            other => panic!("expected a streaming Status, got {other:?}"),
+        }
+
+        {
+            let mut inner = engine.inner.lock();
+            inner.session.as_mut().unwrap().active = "b".to_string();
+        }
+        let mut switched = None;
+        for _ in 0..100 {
+            engine.drain_tick();
+            while let Ok(env) = rx.try_recv() {
+                if let Event::Status {
+                    active_encode: Some(ae),
+                    ..
+                } = &env.params
+                {
+                    switched = Some(ae.clone());
+                }
+            }
+            let still = engine
+                .inner
+                .lock()
+                .session
+                .as_ref()
+                .is_some_and(|s| s.draining);
+            if !still {
+                break;
+            }
+        }
+        let ae = switched.expect("a streaming status after the switch");
+        assert_eq!(
+            ae.active_input.as_deref(),
+            Some("b"),
+            "the next status frame follows the switch-input"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Todo 10: a bare status with no active session (the terminal Idle after stop)
+    // never reports encode state — active_encode stays None.
+    #[tokio::test]
+    async fn idle_status_after_stop_carries_no_active_encode() {
+        use cerastream_ipc::engine::EngineControl;
+        use cerastream_ipc::events::Event;
+        use cerastream_ipc::EventBus;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP idle_status_after_stop_carries_no_active_encode: gst init failed");
+            return;
+        }
+        let transport: Arc<dyn Transport> = Arc::new(LinkTransport::new(true));
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        engine.set_bus(bus);
+
+        let mut session = Session::fake(transport);
+        session.encode_decoder = Some("mppvideodec".to_string());
+        {
+            let mut inner = engine.inner.lock();
+            inner.session = Some(session);
+            inner.state = StreamState::Streaming;
+        }
+
+        engine.stop(None).await.expect("stop succeeds");
+
+        let mut saw_idle = false;
+        while let Ok(env) = rx.try_recv() {
+            if let Event::Status {
+                state,
+                streaming,
+                active_encode,
+                ..
+            } = &env.params
+            {
+                if *state == StreamState::Idle {
+                    saw_idle = true;
+                    assert!(!*streaming);
+                    assert!(
+                        active_encode.is_none(),
+                        "an idle status must not carry active_encode"
+                    );
+                }
+            }
+        }
+        assert!(saw_idle, "stop() publishes a terminal Idle status");
+    }
+}
+
+/// Todo 8 — dynamic capture-format resolution + canonical input ids. Pure and
+/// hardware-free: the format matrix, the explicit-override rule, the intent
+/// reverse-map, the engine-typed device kind, and the `list-devices` ⊆
+/// `switch-input` id-namespace contract (no GStreamer, no devices required).
+#[cfg(test)]
+mod capture_source_tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use cerastream_core::config::Config;
+    use cerastream_core::graph::{
+        self, AudioCodec, EncodeSpec, Overrides, PlatformProfile, Resolution, Role, SourceKind,
+        VideoCodec,
+    };
+    use cerastream_core::sources::{
+        CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, InputKind, NullSink,
+        PlatformHints, SourceSpec,
+    };
+    use cerastream_hal::{DecoderCodec, HardwareKind};
+    use cerastream_ipc::engine::EngineControl;
+    use cerastream_ipc::error::EngineError;
+    use cerastream_ipc::messages::{CaptureDeviceKind, MediaClass};
+
+    use super::{
+        auto_input_kind, build_encode_tail_spec, capture_family_from_caps,
+        capture_intent_from_pipeline, capture_video_devices, device_capture_kind,
+        explicit_input_kind, input_kind_decoder_codec, leg_output_caps, resolve_input_kind,
+        CaptureFamily, CaptureIntent, Engine,
+    };
+
+    fn caps_with(media: &[&str]) -> CapsSummary {
+        let entries: Vec<CapsEntry> = media
+            .iter()
+            .map(|m| CapsEntry::new(m).dims(1920, 1080).framerate("30/1"))
+            .collect();
+        CapsSummary::from_entries(&entries)
+    }
+
+    fn video(name: &str, path: &str, media: &[&str]) -> DiscoveredDevice {
+        DiscoveredDevice::video(name, path).with_caps(caps_with(media))
+    }
+
+    fn registry_with_all(devices: Vec<DiscoveredDevice>) -> DeviceRegistry {
+        let mut r = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        let now = Instant::now();
+        for d in devices {
+            r.observe_added(d, now);
+        }
+        r.flush(now);
+        r
+    }
+
+    #[test]
+    fn format_matrix_prefers_uvc_h265_then_h264_then_mjpeg_then_raw() {
+        use CaptureFamily::{Mjpeg, Raw, UvcH264, UvcH265};
+        let cases: &[(&[&str], Option<CaptureFamily>)] = &[
+            (
+                &["video/x-h265", "video/x-h264", "image/jpeg", "video/x-raw"],
+                Some(UvcH265),
+            ),
+            (
+                &["video/x-h264", "image/jpeg", "video/x-raw"],
+                Some(UvcH264),
+            ),
+            (&["image/jpeg", "video/x-raw"], Some(Mjpeg)),
+            (&["video/x-h265", "video/x-raw"], Some(UvcH265)),
+            (&["video/x-h264"], Some(UvcH264)),
+            (&["image/jpeg"], Some(Mjpeg)),
+            (&["video/x-raw"], Some(Raw)),
+            (&[], None),
+            (&["audio/x-raw"], None),
+        ];
+        for (media, want) in cases {
+            assert_eq!(
+                capture_family_from_caps(&caps_with(media)),
+                *want,
+                "{media:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_pipeline_id_overrides_auto_format_resolution() {
+        let device = video(
+            "USB Capture",
+            "/dev/video0",
+            &["video/x-h265", "image/jpeg", "video/x-raw"],
+        );
+        let ovr = Overrides::default();
+
+        let auto = auto_input_kind(&device, &ovr).expect("auto resolves");
+        assert!(
+            matches!(auto, InputKind::UvcH265 { .. }),
+            "auto picks the best-compression family: {auto:?}"
+        );
+
+        let forced = explicit_input_kind(SourceKind::UsbMjpeg, &device, &ovr).expect("explicit");
+        assert!(
+            matches!(forced, InputKind::Mjpeg { .. }),
+            "explicit usb_mjpeg id overrides the caps-preferred family: {forced:?}"
+        );
+
+        let via_intent = resolve_input_kind(
+            CaptureIntent::Explicit(SourceKind::LibuvcH264),
+            &device,
+            &ovr,
+        )
+        .expect("explicit via intent");
+        assert!(
+            matches!(via_intent, InputKind::UvcH264 { .. }),
+            "{via_intent:?}"
+        );
+    }
+
+    #[test]
+    fn auto_input_kind_typed_errors_without_usable_video_caps() {
+        let device = video("Cam", "/dev/video0", &["audio/x-raw"]);
+        assert!(matches!(
+            auto_input_kind(&device, &Overrides::default()),
+            Err(EngineError::ParamsInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn capture_intent_maps_test_auto_explicit_and_rejects_garbage() {
+        for alias in ["", "test", "test_pattern", "generic_test_pattern"] {
+            assert_eq!(
+                capture_intent_from_pipeline(alias).unwrap(),
+                CaptureIntent::TestPattern,
+                "{alias}"
+            );
+        }
+        for alias in ["usb", "auto"] {
+            assert_eq!(
+                capture_intent_from_pipeline(alias).unwrap(),
+                CaptureIntent::Auto,
+                "{alias}"
+            );
+        }
+        assert_eq!(
+            capture_intent_from_pipeline("usb_mjpeg").unwrap(),
+            CaptureIntent::Explicit(SourceKind::UsbMjpeg)
+        );
+        assert_eq!(
+            capture_intent_from_pipeline("libuvc_h264").unwrap(),
+            CaptureIntent::Explicit(SourceKind::LibuvcH264)
+        );
+        assert!(matches!(
+            capture_intent_from_pipeline("totally-bogus-id"),
+            Err(EngineError::ParamsInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn decoder_codec_maps_compressed_families_only() {
+        let h264 = InputKind::UvcH264 {
+            index: None,
+            resolution: None,
+            framerate: None,
+            profile_high: false,
+        };
+        let h265 = InputKind::UvcH265 {
+            index: None,
+            resolution: None,
+            framerate: None,
+        };
+        let mjpeg = InputKind::Mjpeg {
+            device: None,
+            resolution: None,
+            framerate: None,
+        };
+        assert_eq!(input_kind_decoder_codec(&h264), Some(DecoderCodec::H264));
+        assert_eq!(input_kind_decoder_codec(&h265), Some(DecoderCodec::H265));
+        assert_eq!(input_kind_decoder_codec(&mjpeg), Some(DecoderCodec::Mjpeg));
+        assert_eq!(
+            input_kind_decoder_codec(&InputKind::Camlink { device: None }),
+            None
+        );
+        assert_eq!(
+            input_kind_decoder_codec(&InputKind::HdmiV4l2 {
+                device: "/dev/hdmirx".into()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn device_kind_classifies_by_caps_and_driver_never_the_name() {
+        assert_eq!(
+            device_capture_kind(&video("Cam", "/dev/video0", &["video/x-h265"])),
+            CaptureDeviceKind::UvcH265
+        );
+        assert_eq!(
+            device_capture_kind(&video("Cam", "/dev/video0", &["video/x-h264"])),
+            CaptureDeviceKind::UvcH264
+        );
+        assert_eq!(
+            device_capture_kind(&video("Cam", "/dev/video0", &["image/jpeg"])),
+            CaptureDeviceKind::Mjpeg
+        );
+
+        // A USB "HDMI to USB-C" dongle delivering raw: HDMI is in the NAME but with
+        // no hdmirx kernel driver it must be classified USB (Camlink), not HDMI.
+        let rode = video("RODE HDMI to USB-C", "/dev/video0", &["video/x-raw"]);
+        assert_eq!(device_capture_kind(&rode), CaptureDeviceKind::Camlink);
+
+        // A real HDMI-RX capture is identified by its kernel driver.
+        let hdmi =
+            video("HDMI Capture", "/dev/video0", &["video/x-raw"]).with_hints(PlatformHints {
+                driver: Some("rk_hdmirx".into()),
+                ..Default::default()
+            });
+        assert_eq!(device_capture_kind(&hdmi), CaptureDeviceKind::Hdmi);
+
+        assert_eq!(
+            device_capture_kind(&DiscoveredDevice::audio("Mic", "hw:1")),
+            CaptureDeviceKind::Audio
+        );
+    }
+
+    #[tokio::test]
+    async fn list_devices_ids_are_all_accepted_switch_input_targets() {
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let devices = vec![
+            video("Cam H264", "/dev/video0", &["video/x-h264"]),
+            video("Cam MJPEG", "/dev/video2", &["image/jpeg"]),
+            video("Cam Raw", "/dev/video4", &["video/x-raw"]),
+            DiscoveredDevice::audio("Mic", "hw:1"),
+        ];
+        *engine.device_registry.lock() = registry_with_all(devices);
+
+        let listed = engine.list_devices(None).await.expect("list-devices ok");
+
+        // The switch-input / start.input_id targets a real-capture session accepts:
+        // every discovered video device id, plus the built-in test-pattern legs.
+        let mut accepted: std::collections::HashSet<String> =
+            capture_video_devices(&engine.device_registry.lock())
+                .iter()
+                .map(|d| d.id.clone())
+                .collect();
+        accepted.insert("a".to_string());
+        accepted.insert("b".to_string());
+
+        let video_ids: Vec<String> = listed
+            .devices
+            .iter()
+            .filter(|d| d.media_class == MediaClass::Video)
+            .map(|d| d.input_id.clone())
+            .collect();
+        assert_eq!(video_ids.len(), 3, "three video devices advertised");
+        for id in &video_ids {
+            assert!(
+                accepted.contains(id),
+                "list-devices id {id} is not an accepted switch-input target"
+            );
+        }
+        assert!(video_ids.contains(&"/dev/video0".to_string()));
+        assert!(video_ids.contains(&"/dev/video4".to_string()));
+    }
+
+    #[test]
+    fn uvc_h264_capture_leg_plus_encode_tail_is_source_decode_ladder_encode() {
+        let out = leg_output_caps(&Overrides::default());
+        let leg = graph::build_capture_leg(
+            &SourceSpec::build(InputKind::UvcH264 {
+                index: Some(0),
+                resolution: Some(Resolution::P1080),
+                framerate: None,
+                profile_high: false,
+            }),
+            Some("mppvideodec"),
+            &out,
+        );
+        let lf: Vec<&str> = leg.elements.iter().map(|e| e.factory.as_str()).collect();
+        let src = lf
+            .iter()
+            .position(|&e| e == "libuvch264src")
+            .expect("source");
+        let dec = lf
+            .iter()
+            .position(|&e| e == "mppvideodec")
+            .expect("ladder decoder");
+        assert!(src < dec, "source precedes the ladder decoder: {lf:?}");
+
+        let base = graph::build(
+            PlatformProfile::Rk3588,
+            SourceKind::TestPattern,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &Overrides::default(),
+        )
+        .expect("rk3588 encode base builds");
+        let tail = build_encode_tail_spec(&base, VideoCodec::H265).expect("encode tail");
+        let enc = tail
+            .role_index(Role::Encoder)
+            .expect("tail carries the encoder");
+        assert_eq!(
+            tail.elements[enc].factory, "mpph265enc",
+            "the leg feeds the shared hardware H.265 encoder through the switch"
+        );
+    }
+
+    #[test]
+    fn raw_family_leg_carries_no_decoder() {
+        let leg = graph::build_capture_leg(
+            &SourceSpec::build(InputKind::Camlink { device: None }),
+            None,
+            "video/x-raw,format=I420,width=640,height=480,framerate=30/1",
+        );
+        let lf: Vec<&str> = leg.elements.iter().map(|e| e.factory.as_str()).collect();
+        assert_eq!(lf.first(), Some(&"v4l2src"), "{lf:?}");
+        assert!(
+            !lf.iter().any(|&e| e.ends_with("dec")),
+            "no decode stage: {lf:?}"
+        );
     }
 }

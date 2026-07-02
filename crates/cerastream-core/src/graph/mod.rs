@@ -13,6 +13,7 @@
 //! ceracoder magic element names.
 
 pub mod builder;
+pub mod config_mapping;
 pub mod error;
 pub mod registry;
 pub mod signature;
@@ -21,13 +22,16 @@ pub mod spec;
 #[cfg(feature = "gst")]
 pub mod realize;
 
-pub use builder::build;
+pub use builder::{build, build_capture_leg};
+pub use config_mapping::{
+    framerate_from_wire, framerate_to_wire, resolution_from_wire, resolution_to_wire, ParamsInvalid,
+};
 pub use error::GraphError;
 pub use registry::RoleRegistry;
 pub use signature::{GraphSignature, SigEdge, SigNode};
 pub use spec::{
-    AudioCodec, ElementSpec, EncodeSpec, Framerate, GraphSpec, Link, Overrides, PlatformProfile,
-    Resolution, Role, SourceKind, VideoCodec,
+    video_encoder_factory, AudioCodec, ElementSpec, EncodeSpec, Framerate, GraphSpec, Link,
+    Overrides, PlatformProfile, Resolution, Role, SourceKind, VideoCodec,
 };
 
 #[cfg(feature = "gst")]
