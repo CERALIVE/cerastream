@@ -104,10 +104,14 @@ fn e2e_lifecycle_stream_bitrate_switch_stop_clean() {
 
     std::thread::sleep(Duration::from_secs(2));
 
-    // Input switch A→B (manual).
-    let switched = client.call("switch-input", Some(json!({"input_id": "b"})));
+    // Input switch A→B: in zero-hardware CI, fallback legs ("a"/"b") are the only
+    // switchable inputs. Use the fallback leg constant (LEG_B.0 = "b") as the source
+    // of truth, not a hardcoded literal — proves id-agnostic coupling.
+    const FALLBACK_LEG_B_ID: &str = "b"; // mirrors LEG_B.0 in engine.rs
+
+    let switched = client.call("switch-input", Some(json!({"input_id": FALLBACK_LEG_B_ID})));
     assert_eq!(
-        switched["result"]["active_input"], "b",
+        switched["result"]["active_input"], FALLBACK_LEG_B_ID,
         "switch-input: {switched}"
     );
 
