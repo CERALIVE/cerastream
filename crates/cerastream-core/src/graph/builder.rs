@@ -177,6 +177,19 @@ fn nvenc_h265(ctx: &Ctx) -> ElementSpec {
         .named("venc_bps", Role::Encoder)
 }
 
+/// Jetson hardware H.264 encoder — mirrors HAL's `Jetson::h264_encoder`
+/// (`cerastream-hal/src/profiles/jetson.rs`). Deliberately shorter static-prop
+/// set than `nvenc_h265`: HAL identifies H.264 by three properties
+/// (`control-rate`, `maxperf-enable`, `insert-sps-pps`) rather than seven, so
+/// the builder emits the same three characteristic props here.
+fn nvenc_h264(_ctx: &Ctx) -> ElementSpec {
+    ElementSpec::new("nvv4l2h264enc")
+        .prop("control-rate", "1")
+        .prop("maxperf-enable", "true")
+        .prop("insert-sps-pps", "true")
+        .named("venc_bps", Role::Encoder)
+}
+
 fn jetson_qp_range(ctx: &Ctx) -> &'static str {
     if ctx.res == Some(Resolution::P480) {
         "28,50:0,50:0,50"
@@ -204,6 +217,25 @@ fn mpph265(ctx: &Ctx, with_dims: bool) -> ElementSpec {
     e.named("venc_bps", Role::Encoder)
 }
 
+/// RK3588 hardware H.264 encoder — mirrors HAL's `Rk3588::h264_encoder`
+/// (`cerastream-hal/src/profiles/rk3588.rs`). `with_dims` requests hardware
+/// scaling inside the encoder (used by `rk_hdmi` where no separate scaler sits
+/// in the chain); the rest of the RK3588 templates decode-scale and pass
+/// `with_dims=false`, matching the `mpph265` structure.
+fn mpph264(ctx: &Ctx, with_dims: bool) -> ElementSpec {
+    let mut e = ElementSpec::new("mpph264enc")
+        .prop("zero-copy-pkt", "0")
+        .prop("qp-max", "51")
+        .prop("gop", ctx.gop().to_string());
+    if with_dims {
+        if let Some(res) = ctx.res {
+            let (w, h) = res.dims();
+            e = e.prop("width", w.to_string()).prop("height", h.to_string());
+        }
+    }
+    e.named("venc_bps", Role::Encoder)
+}
+
 fn qsvh265(ctx: &Ctx) -> ElementSpec {
     ElementSpec::new("qsvh265enc")
         .prop("gop-size", ctx.gop().to_string())
@@ -211,6 +243,59 @@ fn qsvh265(ctx: &Ctx) -> ElementSpec {
         .prop("target-usage", "7")
         .prop("low-latency", "true")
         .named("venc_kbps", Role::Encoder)
+}
+
+/// N100 hardware H.264 encoder — mirrors HAL's `N100::h264_encoder`
+/// (`cerastream-hal/src/profiles/n100.rs`). HAL identifies H.264 by
+/// `rate-control` + `target-usage` + `low-latency` only (no `gop-size`), so the
+/// builder emits the same three characteristic props.
+fn qsvh264(_ctx: &Ctx) -> ElementSpec {
+    ElementSpec::new("qsvh264enc")
+        .prop("rate-control", "1")
+        .prop("target-usage", "7")
+        .prop("low-latency", "true")
+        .named("venc_kbps", Role::Encoder)
+}
+
+/// The hardware video encoder for the current `(platform, codec)`.
+///
+/// - `VideoCodec::X264` → `x264enc` on every platform (force-software H.264 —
+///   preserves the golden `x264_*` fixtures).
+/// - `VideoCodec::H264` → `x264enc` (Generic), `nvv4l2h264enc` (Jetson),
+///   `qsvh264enc` (N100), `mpph264enc` (RK3588).
+/// - `VideoCodec::H265` → `nvv4l2h265enc` (Jetson), `qsvh265enc` (N100),
+///   `mpph265enc` (RK3588); Generic + H265 is rejected upfront in [`build`].
+///
+/// `with_dims=true` requests hardware scaling inside the RK3588 `mpp*`
+/// encoders (used by `rk_hdmi`). It is a no-op on every other platform.
+fn platform_video_encoder(ctx: &Ctx, with_dims: bool) -> ElementSpec {
+    match (ctx.platform, ctx.video) {
+        // Force-software H.264 — same element on every platform (matches the
+        // jetson `x264_*` corpus, which uses `x264enc` on Jetson explicitly).
+        (_, VideoCodec::X264) => x264enc(ctx),
+        // Platform-preferred H.264.
+        (PlatformProfile::Generic, VideoCodec::H264) => x264enc(ctx),
+        (PlatformProfile::Jetson, VideoCodec::H264) => nvenc_h264(ctx),
+        (PlatformProfile::N100, VideoCodec::H264) => qsvh264(ctx),
+        (PlatformProfile::Rk3588, VideoCodec::H264) => mpph264(ctx, with_dims),
+        // Platform-preferred H.265.
+        (PlatformProfile::Jetson, VideoCodec::H265) => nvenc_h265(ctx),
+        (PlatformProfile::N100, VideoCodec::H265) => qsvh265(ctx),
+        (PlatformProfile::Rk3588, VideoCodec::H265) => mpph265(ctx, with_dims),
+        // Rejected upfront in build() — see UnsupportedSource guard.
+        (PlatformProfile::Generic, VideoCodec::H265) => {
+            unreachable!("build() rejects (Generic, H265) before dispatch")
+        }
+    }
+}
+
+/// The elementary-stream parser that follows the video encoder — `h264parse`
+/// for H.264 (both software and hardware) and `h265parse` for H.265.
+fn video_parser(ctx: &Ctx) -> ElementSpec {
+    match ctx.video {
+        VideoCodec::X264 | VideoCodec::H264 => h264parse(),
+        VideoCodec::H265 => h265parse(),
+    }
 }
 
 // --- caps helpers ----------------------------------------------------------
@@ -354,13 +439,23 @@ fn mux_and_sink(g: &mut GraphSpec) -> usize {
 /// Build a [`GraphSpec`] for the requested platform/source/encode/overrides.
 ///
 /// # Errors
-/// [`GraphError::UnsupportedSource`] if the platform does not support the source.
+/// [`GraphError::UnsupportedSource`] if the platform does not support the source
+/// (or the platform has no realizable path for the requested codec — Generic +
+/// [`VideoCodec::H265`] carries no golden fixture, so it is deliberately typed
+/// as unsupported rather than emit an untested `x265enc` pipeline).
 pub fn build(
     platform: PlatformProfile,
     source: SourceKind,
     encode: super::spec::EncodeSpec,
     overrides: &super::spec::Overrides,
 ) -> Result<GraphSpec, GraphError> {
+    if super::spec::video_encoder_factory(platform, encode.video).is_none() {
+        return Err(GraphError::UnsupportedSource {
+            platform,
+            kind: source,
+        });
+    }
+
     let ctx = Ctx {
         platform,
         source,
@@ -542,8 +637,8 @@ fn jetson_camlink(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         if let Some(res) = ctx.res {
             s.caps(&raw_dims_caps(res, true));
         }
-        s.push(nvenc_h265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -594,8 +689,8 @@ fn jetson_libuvc(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(identity_named("v_delay", Role::VideoDelay));
         push_overlay(ctx, &mut s);
         s.push(nvvidconv_im());
-        s.push(nvenc_h265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -627,8 +722,8 @@ fn jetson_libuvc_h265(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(identity_named("v_delay", Role::VideoDelay));
         push_overlay(ctx, &mut s);
         s.push(nvvidconv_im());
-        s.push(nvenc_h265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -649,8 +744,8 @@ fn jetson_v4l_mjpeg(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(ElementSpec::new("nvvidconv"));
         push_overlay(ctx, &mut s);
         s.push(nvvidconv_im());
-        s.push(nvenc_h265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -678,8 +773,8 @@ fn jetson_rtmp(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         }
         push_overlay(ctx, &mut s);
         s.push(nvvidconv_im());
-        s.push(nvenc_h265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -722,8 +817,8 @@ fn jetson_srt(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         }
         push_overlay(ctx, &mut s);
         s.push(nvvidconv_im());
-        s.push(nvenc_h265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -754,8 +849,8 @@ fn jetson_test(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(pqueue());
         push_overlay(ctx, &mut s);
         s.push(nvvidconv_im());
-        s.push(nvenc_h265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -789,8 +884,8 @@ fn n100_libuvc(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.caps("video/x-raw,format=NV12");
         s.push(ElementSpec::new("videoconvert"));
         push_overlay(ctx, &mut s);
-        s.push(qsvh265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -812,8 +907,8 @@ fn n100_libuvc_h265(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.caps("video/x-raw,format=NV12");
         s.push(ElementSpec::new("videoconvert"));
         push_overlay(ctx, &mut s);
-        s.push(qsvh265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -831,8 +926,8 @@ fn n100_v4l_mjpeg(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.caps("video/x-raw,format=NV12");
         s.push(ElementSpec::new("videoconvert"));
         push_overlay(ctx, &mut s);
-        s.push(qsvh265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -858,8 +953,8 @@ fn n100_decklink(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(ElementSpec::new("vapostproc"));
         s.caps("video/x-raw,format=NV12");
         push_overlay(ctx, &mut s);
-        s.push(qsvh265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -887,8 +982,8 @@ fn n100_rtmp(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
             fps.fraction()
         ));
         push_overlay(ctx, &mut s);
-        s.push(qsvh265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -921,8 +1016,8 @@ fn n100_test(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         ));
         s.push(pqueue());
         push_overlay(ctx, &mut s);
-        s.push(qsvh265(ctx));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -955,8 +1050,8 @@ fn rk_hdmi(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
             s.caps(&framerate_caps(fps));
         }
         push_overlay(ctx, &mut s);
-        s.push(mpph265(ctx, true));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, true));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -993,8 +1088,8 @@ fn rk_libuvc(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(dec);
         s.push(identity_named("v_delay", Role::VideoDelay));
         push_overlay(ctx, &mut s);
-        s.push(mpph265(ctx, false));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -1032,8 +1127,8 @@ fn rk_libuvc_h265(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(dec);
         s.push(identity_named("v_delay", Role::VideoDelay));
         push_overlay(ctx, &mut s);
-        s.push(mpph265(ctx, false));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -1056,8 +1151,8 @@ fn rk_usb_mjpeg(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(identity_named("v_delay", Role::VideoDelay));
         s.push(ElementSpec::new("mppjpegdec"));
         push_overlay(ctx, &mut s);
-        s.push(mpph265(ctx, false));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }
@@ -1086,8 +1181,8 @@ fn rk_rtmp(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
             fps.fraction()
         ));
         push_overlay(ctx, &mut s);
-        s.push(mpph265(ctx, false));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.join(mux);
     }
     {
@@ -1129,8 +1224,8 @@ fn rk_srt(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
             fps.fraction()
         ));
         push_overlay(ctx, &mut s);
-        s.push(mpph265(ctx, false));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.join(mux);
     }
     {
@@ -1160,8 +1255,8 @@ fn rk_test(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         ));
         s.push(pqueue());
         push_overlay(ctx, &mut s);
-        s.push(mpph265(ctx, false));
-        s.push(h265parse());
+        s.push(platform_video_encoder(ctx, false));
+        s.push(video_parser(ctx));
         s.push(vqueue());
         s.join(mux);
     }

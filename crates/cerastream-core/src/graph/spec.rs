@@ -75,12 +75,67 @@ impl SourceKind {
 }
 
 /// Output video codec / encoder family.
+///
+/// - [`VideoCodec::X264`] forces the software `x264enc` encoder on every platform
+///   and preserves the golden corpus's `x264_*` fixtures (jetson exercises the
+///   software path explicitly for the historic ceracoder x264 pipelines).
+/// - [`VideoCodec::H264`] resolves to the platform's preferred H.264 encoder —
+///   `x264enc` on Generic (no hardware) but the hardware encoder
+///   (`nvv4l2h264enc` / `qsvh264enc` / `mpph264enc`) on Jetson / N100 / RK3588.
+/// - [`VideoCodec::H265`] resolves to the platform's preferred H.265 encoder —
+///   the hardware element on every hardware platform. Generic has no realizable
+///   H.265 path in the golden corpus (HAL lists `x265enc` for symmetry, but no
+///   fixture pins it, so the builder returns [`super::error::GraphError::UnsupportedSource`]
+///   rather than emit an untested pipeline).
+///
+/// Single source of truth for the encoder-factory table:
+/// [`video_encoder_factory`]. Both the graph builder and the encoder-matrix
+/// test read from it; `cerastream-hal` mirrors it in a lockstep test that
+/// asserts each [`PlatformProfile`]'s HAL `EncoderSpec::element` matches this
+/// table (see `cerastream-hal/src/profiles/mod.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoCodec {
-    /// Software `x264enc` (`name=venc_kbps`).
+    /// Software `x264enc` (`name=venc_kbps`). Force-software H.264 — pins the
+    /// jetson `x264_*` golden fixtures.
     X264,
-    /// Platform hardware H.265 encoder (`name=venc_bps`/`venc_kbps`).
+    /// Platform-preferred H.264 encoder: `x264enc` (Generic),
+    /// `nvv4l2h264enc` (Jetson), `qsvh264enc` (N100), `mpph264enc` (RK3588).
+    H264,
+    /// Platform-preferred H.265 encoder: `nvv4l2h265enc` (Jetson),
+    /// `qsvh265enc` (N100), `mpph265enc` (RK3588). Generic returns
+    /// [`super::error::GraphError::UnsupportedSource`] (no golden fixture).
     H265,
+}
+
+/// The encoder factory (GStreamer element name) the builder emits for a
+/// `(platform, codec)` request — the single canonical table both the builder
+/// and the encoder-matrix test read from. `None` marks a combination the
+/// builder deliberately rejects (Generic + H265: HAL lists `x265enc` for
+/// symmetry, but no golden fixture pins it, so the builder surfaces the typed
+/// [`super::error::GraphError::UnsupportedSource`] rather than emit an untested
+/// pipeline).
+///
+/// The `cerastream-hal` crate mirrors this table with a lockstep test that
+/// verifies each platform's `PlatformProfile::{h264_encoder, h265_encoder}`
+/// element matches this function's result — the two crates are locked to the
+/// same encoder identity without introducing a `core → hal` dep.
+#[must_use]
+pub fn video_encoder_factory(platform: PlatformProfile, codec: VideoCodec) -> Option<&'static str> {
+    match (platform, codec) {
+        // Force-software H.264 — same element on every platform (the jetson
+        // corpus exercises this explicitly on `jetson_camlink_x264`).
+        (_, VideoCodec::X264) => Some("x264enc"),
+        // Platform-preferred H.264.
+        (PlatformProfile::Generic, VideoCodec::H264) => Some("x264enc"),
+        (PlatformProfile::Jetson, VideoCodec::H264) => Some("nvv4l2h264enc"),
+        (PlatformProfile::N100, VideoCodec::H264) => Some("qsvh264enc"),
+        (PlatformProfile::Rk3588, VideoCodec::H264) => Some("mpph264enc"),
+        // Platform-preferred H.265 (Generic deliberately unsupported).
+        (PlatformProfile::Generic, VideoCodec::H265) => None,
+        (PlatformProfile::Jetson, VideoCodec::H265) => Some("nvv4l2h265enc"),
+        (PlatformProfile::N100, VideoCodec::H265) => Some("qsvh265enc"),
+        (PlatformProfile::Rk3588, VideoCodec::H265) => Some("mpph265enc"),
+    }
 }
 
 /// Output audio codec. v1 ships AAC (the only codec the golden corpus exercises);

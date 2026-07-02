@@ -30,8 +30,8 @@ pub use error::GraphError;
 pub use registry::RoleRegistry;
 pub use signature::{GraphSignature, SigEdge, SigNode};
 pub use spec::{
-    AudioCodec, ElementSpec, EncodeSpec, Framerate, GraphSpec, Link, Overrides, PlatformProfile,
-    Resolution, Role, SourceKind, VideoCodec,
+    video_encoder_factory, AudioCodec, ElementSpec, EncodeSpec, Framerate, GraphSpec, Link,
+    Overrides, PlatformProfile, Resolution, Role, SourceKind, VideoCodec,
 };
 
 #[cfg(feature = "gst")]
