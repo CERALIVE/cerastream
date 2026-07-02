@@ -54,8 +54,11 @@ fn assert_grows(path: &std::path::Path, dir: &TestDir) {
 #[test]
 fn kill9_leaves_stale_socket_restart_streams_again() {
     let dir = TestDir::new("crash");
+    // Preview off: its FIXED port 9997 races concurrent engines under parallel
+    // nextest, and the graceful "preview unavailable; Address already in use"
+    // log line would false-trip the control-socket bind assertion below.
     dir.write_config(
-        "[general]\nmin_bitrate = 500\nmax_bitrate = 6000\nbalancer = \"adaptive\"\n\n[srt]\nlatency = 200\n",
+        "[general]\nmin_bitrate = 500\nmax_bitrate = 6000\nbalancer = \"adaptive\"\n\n[srt]\nlatency = 200\n\n[preview]\nenabled = false\n",
     );
 
     // --- First instance: stream, then die ungracefully (kill -9). ---
