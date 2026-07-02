@@ -162,6 +162,11 @@ pub enum EngineError {
     /// `start` was called while already streaming.
     #[error("already streaming")]
     AlreadyStreaming,
+    /// A request parameter has no realizable graph mapping (unsupported
+    /// resolution/framerate, unknown pipeline id, or a codec the platform cannot
+    /// encode — e.g. Generic + H.265). Maps to `cerastream.params.invalid`.
+    #[error("invalid params: {0}")]
+    ParamsInvalid(String),
     /// `switch-input` referenced an unknown input id.
     #[error("device not found: {0}")]
     DeviceNotFound(String),
@@ -187,6 +192,7 @@ impl EngineError {
         match self {
             Self::NotStreaming => RpcErrorCode::StateNotStreaming,
             Self::AlreadyStreaming => RpcErrorCode::StateAlreadyStreaming,
+            Self::ParamsInvalid(_) => RpcErrorCode::ParamsInvalid,
             Self::DeviceNotFound(_) => RpcErrorCode::DeviceNotFound,
             Self::AudioDeviceNotFound(_) => RpcErrorCode::AudioDeviceNotFound,
             Self::BitrateOutOfRange { .. } => RpcErrorCode::BitrateOutOfRange,
@@ -257,6 +263,10 @@ mod tests {
             }
             .rpc_code(),
             RpcErrorCode::BitrateOutOfRange
+        );
+        assert_eq!(
+            EngineError::ParamsInvalid("unsupported framerate 24 fps".to_string()).rpc_code(),
+            RpcErrorCode::ParamsInvalid
         );
     }
 }

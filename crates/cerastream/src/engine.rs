@@ -34,6 +34,10 @@ use cerastream_bitrate::{
     AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig, LinkStats,
 };
 use cerastream_core::config::{Config, RelayProtocol};
+use cerastream_core::graph::{
+    self, config_mapping, AudioCodec, ElementSpec, EncodeSpec, Framerate, GraphError, GraphSpec,
+    Overrides, PlatformProfile, RealizedGraph, Resolution, Role, SourceKind, VideoCodec,
+};
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::preview::{
     IceCandidate, RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput,
@@ -46,7 +50,7 @@ use cerastream_core::switching::{
     AudioSwitchGraph, AudioSwitchGraphBuilder, SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS,
     DEFAULT_FAILOVER_TIMEOUT_MS,
 };
-use cerastream_hal::{BitrateUnit, Codec, EncoderSpec, HardwareKind};
+use cerastream_hal::{BitrateUnit, Codec, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::Event;
@@ -56,7 +60,7 @@ use cerastream_ipc::messages::{
     PlatformCaps, PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport,
     ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams,
     StartResult, StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult,
-    SwitchInputParams, SwitchInputResult, VideoSourceCap,
+    SwitchInputParams, SwitchInputResult, VideoCodec as WireVideoCodec, VideoSourceCap,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::{
@@ -151,6 +155,239 @@ fn detect_hardware_kind(probes: &HardwareProbes) -> HardwareKind {
         }
     }
     HardwareKind::Generic
+}
+
+/// GStreamer name of the video `fallbackswitch` the encode tail is spliced onto,
+/// so `build_session` can recover it from the realized pipeline (the graph module
+/// exposes no switch role handle — switching stays engine-owned).
+const VIDEO_SWITCH_NAME: &str = "video_switch";
+
+/// Legacy `start.pipeline` aliases the engine has always realized as the
+/// test-pattern program, kept working verbatim for existing callers.
+const TEST_PATTERN_ALIASES: [&str; 4] = ["", "test", "test_pattern", "generic_test_pattern"];
+
+const ALL_SOURCE_KINDS: [SourceKind; 11] = [
+    SourceKind::Camlink,
+    SourceKind::Hdmi,
+    SourceKind::V4lMjpeg,
+    SourceKind::UsbMjpeg,
+    SourceKind::LibuvcH264,
+    SourceKind::UvcH265,
+    SourceKind::RtmpLocalhost,
+    SourceKind::SrtPort4000,
+    SourceKind::TestPattern,
+    SourceKind::Decklink,
+    SourceKind::AudioOnly,
+];
+
+fn platform_profile(platform: HardwareKind) -> PlatformProfile {
+    match platform {
+        HardwareKind::Generic => PlatformProfile::Generic,
+        HardwareKind::Jetson => PlatformProfile::Jetson,
+        HardwareKind::N100 => PlatformProfile::N100,
+        HardwareKind::Rk3588 => PlatformProfile::Rk3588,
+    }
+}
+
+/// The platform's default egress codec when `start.codec` is absent: H.264 on the
+/// software `Generic` floor, H.265 on the hardware profiles — the same policy as
+/// the HAL `default_encoder()` (Generic overrides to H.264, hardware defaults to
+/// H.265).
+fn default_video_codec(profile: PlatformProfile) -> VideoCodec {
+    match profile {
+        PlatformProfile::Generic => VideoCodec::H264,
+        _ => VideoCodec::H265,
+    }
+}
+
+/// Resolve the graph video codec for a `start` request: an explicit wire codec
+/// maps 1:1 (`h264`/`h265`), an absent codec falls to the platform default.
+fn resolve_video_codec(wire: Option<WireVideoCodec>, profile: PlatformProfile) -> VideoCodec {
+    match wire {
+        Some(WireVideoCodec::H264) => VideoCodec::H264,
+        Some(WireVideoCodec::H265) => VideoCodec::H265,
+        None => default_video_codec(profile),
+    }
+}
+
+/// Reverse-map a wire `pipeline` id onto a [`SourceKind`]. The legacy
+/// test-pattern aliases plus the canonical `test_pattern` resolve to
+/// [`SourceKind::TestPattern`]; any other id is matched against
+/// [`SourceKind::as_str`]. An id matching none is a typed reject — never a silent
+/// test-pattern fallback for a garbage id.
+fn source_kind_from_pipeline(pipeline: &str) -> Result<SourceKind, EngineError> {
+    if TEST_PATTERN_ALIASES.contains(&pipeline) {
+        return Ok(SourceKind::TestPattern);
+    }
+    ALL_SOURCE_KINDS
+        .into_iter()
+        .find(|kind| kind.as_str() == pipeline)
+        .ok_or_else(|| EngineError::ParamsInvalid(format!("unknown pipeline id '{pipeline}'")))
+}
+
+/// Resolve wire resolution/framerate overrides into the graph's [`Overrides`]
+/// through the single [`config_mapping`] conversion site, surfacing an
+/// unrealizable value as [`EngineError::ParamsInvalid`].
+fn resolve_overrides(params: &StartParams) -> Result<Overrides, EngineError> {
+    let resolution = match params.resolution.as_deref() {
+        Some(wire) => Some(config_mapping::resolution_from_wire(wire).map_err(map_params_invalid)?),
+        None => None,
+    };
+    let framerate = match params.framerate {
+        Some(fps) => Some(config_mapping::framerate_from_wire(fps).map_err(map_params_invalid)?),
+        None => None,
+    };
+    Ok(Overrides {
+        resolution,
+        framerate,
+        ..Default::default()
+    })
+}
+
+fn map_params_invalid(err: config_mapping::ParamsInvalid) -> EngineError {
+    EngineError::ParamsInvalid(err.to_string())
+}
+
+/// The switch-normalized caps every test-pattern leg is reconciled to. Both legs
+/// share one caps so a switch never renegotiates the encoder (the ≤2-frame switch
+/// contract). Resolution/framerate come from the [`config_mapping`] conversion;
+/// absent fields keep the historical [`OUTPUT_CAPS`] default byte-for-byte.
+fn leg_output_caps(overrides: &Overrides) -> String {
+    if overrides.resolution.is_none() && overrides.framerate.is_none() {
+        return OUTPUT_CAPS.to_string();
+    }
+    let (w, h) = overrides.resolution.map_or((640, 480), Resolution::dims);
+    let fraction = overrides.framerate.map_or("30/1", Framerate::fraction);
+    format!("video/x-raw,format=I420,width={w},height={h},framerate={fraction}")
+}
+
+/// The encoder's dynamic-bitrate unit, read from the graph builder's named
+/// handle: `venc_kbps` ⇒ kbps, `venc_bps` ⇒ bps (the HAL `BitrateProperty`
+/// contract — the element name doubles as the unit signal).
+fn encoder_bitrate_unit(base: &GraphSpec) -> BitrateUnit {
+    let name = base
+        .role_index(Role::Encoder)
+        .and_then(|i| base.elements[i].name.as_deref());
+    match name {
+        Some("venc_kbps") => BitrateUnit::KilobitsPerSecond,
+        _ => BitrateUnit::BitsPerSecond,
+    }
+}
+
+fn video_parser_spec(video: VideoCodec) -> ElementSpec {
+    match video {
+        VideoCodec::X264 | VideoCodec::H264 => {
+            ElementSpec::new("h264parse").prop("config-interval", "-1")
+        }
+        VideoCodec::H265 => ElementSpec::new("h265parse").prop("config-interval", "-1"),
+    }
+}
+
+/// Assemble the field-driven encode tail: the switcher output feeds the
+/// graph-resolved encoder → parser → MPEG-TS mux → program appsink. The encoder
+/// element and its rate-control props are taken verbatim from the graph builder
+/// (the single encoder authority); only `x264enc` gains `tune=zerolatency`, the
+/// live low-latency setting the hand-built terminal always applied.
+fn build_encode_tail_spec(base: &GraphSpec, video: VideoCodec) -> Result<GraphSpec, EngineError> {
+    let enc_idx = base
+        .role_index(Role::Encoder)
+        .ok_or_else(|| EngineError::Internal("graph builder produced no encoder".to_string()))?;
+    let mut encoder = base.elements[enc_idx].clone();
+    if encoder.factory == "x264enc" {
+        encoder
+            .props
+            .push(("tune".to_string(), "zerolatency".to_string()));
+    }
+
+    let timeout_ns = DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000;
+    let mut switch = ElementSpec::new("fallbackswitch")
+        .prop("auto-switch", "false")
+        .prop("timeout", timeout_ns.to_string());
+    switch.name = Some(VIDEO_SWITCH_NAME.to_string());
+
+    let mut tail = GraphSpec::new();
+    let switch_i = tail.push(switch);
+    let queue_i = tail.push(ElementSpec::new("queue"));
+    let enc_i = tail.push(encoder);
+    let parse_i = tail.push(video_parser_spec(video));
+    let mux_i = tail.push(
+        ElementSpec::new("mpegtsmux")
+            .prop("alignment", "7")
+            .named("mux", Role::Mux),
+    );
+    let sink_i = tail.push(ElementSpec::new("appsink").named("appsink", Role::ProgramSink));
+    tail.link(switch_i, queue_i);
+    tail.link(queue_i, enc_i);
+    tail.link(enc_i, parse_i);
+    tail.link(parse_i, mux_i);
+    tail.link(mux_i, sink_i);
+    Ok(tail)
+}
+
+/// Map a graph build/realize failure onto an engine error: an unsupported
+/// `(platform, codec)` — e.g. Generic + H.265 — is a typed params reject naming
+/// the platform and codec (never a silent H.264 stream), every other realize
+/// failure is engine-internal.
+fn map_graph_error(err: GraphError, profile: PlatformProfile, video: VideoCodec) -> EngineError {
+    match err {
+        GraphError::UnsupportedSource { .. } | GraphError::Unsupported(_) => {
+            EngineError::ParamsInvalid(format!(
+                "platform '{}' has no {} encode path",
+                profile.as_str(),
+                video_codec_label(video)
+            ))
+        }
+        other => EngineError::Internal(format!("graph realize: {other}")),
+    }
+}
+
+fn video_codec_label(video: VideoCodec) -> &'static str {
+    match video {
+        VideoCodec::X264 | VideoCodec::H264 => "h264",
+        VideoCodec::H265 => "h265",
+    }
+}
+
+/// The resolved encode inputs for a `start` request: the platform profile, the
+/// graph video codec, the wire-derived overrides, and the graph builder's
+/// validated test-pattern spec (the encoder authority `build_session` splices its
+/// switch legs onto). Pure — no GStreamer — so the field→encoder resolution is
+/// unit-testable without hardware.
+#[derive(Debug)]
+struct ResolvedEncode {
+    profile: PlatformProfile,
+    video: VideoCodec,
+    overrides: Overrides,
+    base: GraphSpec,
+}
+
+/// Resolve the field-driven encode graph for a `start` request: reverse-map the
+/// pipeline id (typed-reject a garbage id), resolve the codec (explicit or
+/// platform default) and the resolution/framerate overrides, then build the
+/// graph spec — which validates the `(platform, codec)` path (Generic + H.265 is
+/// a typed reject). This todo realizes only the test-pattern legs; Todo 8
+/// branches recognized real sources.
+fn resolve_session_encode(
+    platform: HardwareKind,
+    params: &StartParams,
+) -> Result<ResolvedEncode, EngineError> {
+    let profile = platform_profile(platform);
+    source_kind_from_pipeline(&params.pipeline)?;
+    let video = resolve_video_codec(params.codec, profile);
+    let overrides = resolve_overrides(params)?;
+    let base = graph::build(
+        profile,
+        SourceKind::TestPattern,
+        EncodeSpec::new(video, AudioCodec::Aac),
+        &overrides,
+    )
+    .map_err(|e| map_graph_error(e, profile, video))?;
+    Ok(ResolvedEncode {
+        profile,
+        video,
+        overrides,
+        base,
+    })
 }
 
 fn make(factory: &str) -> Result<gst::Element, EngineError> {
@@ -585,18 +822,36 @@ impl Engine {
     }
 
     fn build_session(&self, params: &StartParams) -> Result<Session, EngineError> {
-        let profile = cerastream_hal::profile(self.platform);
-        let enc_spec: EncoderSpec = profile.default_encoder();
+        let ResolvedEncode {
+            profile,
+            video,
+            overrides,
+            base,
+        } = resolve_session_encode(self.platform, params)?;
 
-        let pipeline = gst::Pipeline::new();
-        let switch = make("fallbackswitch")?;
-        switch.set_property("auto-switch", false);
-        switch.set_property("timeout", DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000);
-        pipeline
-            .add(&switch)
-            .map_err(|e| EngineError::Internal(format!("add fallbackswitch: {e}")))?;
+        // The graph builder produces no multi-leg fallbackswitch, so the engine
+        // realizes the field-driven encode tail and splices the switch legs on.
+        let tail = build_encode_tail_spec(&base, video)?;
+        let bitrate_unit = encoder_bitrate_unit(&base);
+        let realized =
+            RealizedGraph::realize(&tail).map_err(|e| map_graph_error(e, profile, video))?;
+        let pipeline = realized.pipeline().clone();
+        let encoder = realized
+            .encoder()
+            .ok_or_else(|| EngineError::Internal("realized graph has no encoder".to_string()))?
+            .element()
+            .clone();
+        let appsink = realized
+            .program_sink()
+            .ok_or_else(|| EngineError::Internal("realized graph has no program sink".to_string()))?
+            .element()
+            .clone();
+        drop(realized);
+        let switch = pipeline.by_name(VIDEO_SWITCH_NAME).ok_or_else(|| {
+            EngineError::Internal("realized graph has no video switch".to_string())
+        })?;
 
-        let caps = gst::Caps::from_str(OUTPUT_CAPS)
+        let caps = gst::Caps::from_str(&leg_output_caps(&overrides))
             .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
 
         let mut legs = Vec::new();
@@ -609,7 +864,7 @@ impl Engine {
         }
 
         let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
-        let (encoder, appsink) = build_terminal(&pipeline, &switch, &enc_spec, &metrics)?;
+        attach_switch_metrics(&switch, &metrics)?;
 
         let initial = params
             .input_id
@@ -635,7 +890,7 @@ impl Engine {
 
         let transport = self.make_transport_unconnected()?;
         let transport_cfg = self.transport_config(params);
-        set_encoder_bitrate(&encoder, enc_spec.bitrate.unit, params.bitrate.max_bitrate);
+        set_encoder_bitrate(&encoder, bitrate_unit, params.bitrate.max_bitrate);
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
         let reconnect_request = Arc::new(AtomicBool::new(false));
         let spool = self.build_spool()?;
@@ -655,7 +910,7 @@ impl Engine {
             pipeline,
             switch,
             encoder,
-            bitrate_unit: enc_spec.bitrate.unit,
+            bitrate_unit,
             legs,
             transport,
             transport_cfg,
@@ -1604,12 +1859,13 @@ fn build_leg(
     Ok(sink_pad)
 }
 
-fn build_terminal(
-    pipeline: &gst::Pipeline,
+/// Meter the ≤2-frame switch gap: a buffer probe on the realized switcher's src
+/// pad records the inter-buffer gap across a pending manual switch (the same
+/// probe the hand-built terminal installed).
+fn attach_switch_metrics(
     switch: &gst::Element,
-    enc_spec: &EncoderSpec,
     metrics: &Arc<Mutex<SwitchMetrics>>,
-) -> Result<(gst::Element, gst::Element), EngineError> {
+) -> Result<(), EngineError> {
     let switch_src = switch
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("fallbackswitch has no src pad".to_string()))?;
@@ -1624,32 +1880,7 @@ fn build_terminal(
         m.last_buffer = Some(now);
         gst::PadProbeReturn::Ok
     });
-
-    let queue = make("queue")?;
-    let encoder = make(enc_spec.element)?;
-    for (k, v) in enc_spec.static_properties {
-        encoder.set_property_from_str(k, v);
-    }
-    if enc_spec.element == "x264enc" {
-        encoder.set_property_from_str("tune", "zerolatency");
-    }
-    let parse = make("h264parse")?;
-    let mux = make("mpegtsmux")?;
-    mux.set_property("alignment", 7i32);
-    let sink = make("appsink")?;
-
-    let tail = [&queue, &encoder, &parse, &mux, &sink];
-    for e in tail {
-        pipeline
-            .add(e)
-            .map_err(|err| EngineError::Internal(format!("add terminal element: {err}")))?;
-    }
-    link(switch, &queue)?;
-    link(&queue, &encoder)?;
-    link(&encoder, &parse)?;
-    link(&parse, &mux)?;
-    link(&mux, &sink)?;
-    Ok((encoder, sink))
+    Ok(())
 }
 
 fn attach_appsink(
@@ -2039,21 +2270,25 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use cerastream_core::config::Config;
+    use cerastream_core::graph::{Overrides, PlatformProfile, Role, SourceKind, VideoCodec};
     use cerastream_core::sources::{
         CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink,
     };
-    use cerastream_hal::HardwareKind;
+    use cerastream_hal::{BitrateUnit, HardwareKind};
     use cerastream_ipc::engine::EngineControl;
     use cerastream_ipc::error::EngineError;
     use cerastream_ipc::messages::{
         BalancerAlgorithm, BitrateConfig as IpcBitrate, SrtConfig, StartParams, StreamState,
+        VideoCodec as WireVideoCodec,
     };
     use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
     use tokio::sync::Notify;
 
     use super::{
-        detect_hardware_kind, resolve_hardware_kind, Engine, HardwareProbes, Session,
-        SessionFactory,
+        build_encode_tail_spec, default_video_codec, detect_hardware_kind, encoder_bitrate_unit,
+        leg_output_caps, resolve_hardware_kind, resolve_overrides, resolve_session_encode,
+        resolve_video_codec, source_kind_from_pipeline, Engine, HardwareProbes, ResolvedEncode,
+        Session, SessionFactory, OUTPUT_CAPS,
     };
 
     /// A registry holding `device` as a committed entry, hardware-free: a
@@ -2162,6 +2397,195 @@ mod tests {
             framerate: None,
             audio: None,
         }
+    }
+
+    fn encoder_factory(resolved: &ResolvedEncode) -> String {
+        let idx = resolved
+            .base
+            .role_index(Role::Encoder)
+            .expect("graph builder produced an encoder");
+        resolved.base.elements[idx].factory.clone()
+    }
+
+    #[test]
+    fn codec_field_selects_hw_encoder_per_resolved_platform() {
+        let h264 = [
+            (HardwareKind::Rk3588, "mpph264enc"),
+            (HardwareKind::N100, "qsvh264enc"),
+            (HardwareKind::Jetson, "nvv4l2h264enc"),
+            (HardwareKind::Generic, "x264enc"),
+        ];
+        for (platform, expected) in h264 {
+            let mut params = race_start_params();
+            params.codec = Some(WireVideoCodec::H264);
+            let resolved = resolve_session_encode(platform, &params).expect("h264 encode resolves");
+            assert_eq!(encoder_factory(&resolved), expected, "{platform:?} h264");
+        }
+
+        let hw_h265 = [
+            (HardwareKind::Rk3588, "mpph265enc"),
+            (HardwareKind::N100, "qsvh265enc"),
+            (HardwareKind::Jetson, "nvv4l2h265enc"),
+        ];
+        for (platform, expected) in hw_h265 {
+            let mut params = race_start_params();
+            params.codec = Some(WireVideoCodec::H265);
+            let resolved = resolve_session_encode(platform, &params).expect("h265 encode resolves");
+            assert_eq!(encoder_factory(&resolved), expected, "{platform:?} h265");
+        }
+    }
+
+    #[test]
+    fn resolution_framerate_overrides_reach_leg_caps_via_config_mapping() {
+        let mut params = race_start_params();
+        params.resolution = Some("1920x1080".to_string());
+        params.framerate = Some(29.97);
+        let overrides = resolve_overrides(&params).expect("supported res/fps");
+        let caps = leg_output_caps(&overrides);
+        assert!(caps.contains("width=1920"), "{caps}");
+        assert!(caps.contains("height=1080"), "{caps}");
+        assert!(
+            caps.contains("framerate=7013/234"),
+            "29.97 lands as the exact corpus fraction: {caps}"
+        );
+
+        let mut params = race_start_params();
+        params.framerate = Some(59.94);
+        let overrides = resolve_overrides(&params).expect("supported fps");
+        assert!(
+            leg_output_caps(&overrides).contains("framerate=60000/1001"),
+            "59.94 lands as 60000/1001"
+        );
+    }
+
+    #[test]
+    fn unsupported_resolution_or_framerate_is_typed_params_invalid() {
+        let mut params = race_start_params();
+        params.resolution = Some("1024x768".to_string());
+        assert!(matches!(
+            resolve_overrides(&params),
+            Err(EngineError::ParamsInvalid(_))
+        ));
+
+        let mut params = race_start_params();
+        params.framerate = Some(24.0);
+        match resolve_overrides(&params) {
+            Err(EngineError::ParamsInvalid(_)) => {}
+            other => panic!("expected ParamsInvalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn absent_encode_fields_keep_prior_defaults() {
+        assert_eq!(leg_output_caps(&Overrides::default()), OUTPUT_CAPS);
+        assert_eq!(
+            default_video_codec(PlatformProfile::Generic),
+            VideoCodec::H264
+        );
+        let resolved = resolve_session_encode(HardwareKind::Generic, &race_start_params())
+            .expect("generic default encode resolves");
+        assert_eq!(
+            encoder_factory(&resolved),
+            "x264enc",
+            "generic default encoder stays x264enc"
+        );
+        assert_eq!(
+            encoder_bitrate_unit(&resolved.base),
+            BitrateUnit::KilobitsPerSecond
+        );
+    }
+
+    #[test]
+    fn generic_h265_is_typed_reject_not_silent_h264() {
+        let mut params = race_start_params();
+        params.codec = Some(WireVideoCodec::H265);
+        match resolve_session_encode(HardwareKind::Generic, &params) {
+            Err(EngineError::ParamsInvalid(msg)) => {
+                assert!(msg.contains("generic"), "reason names the platform: {msg}");
+                assert!(msg.contains("h265"), "reason names the codec: {msg}");
+            }
+            other => panic!("expected ParamsInvalid for Generic+H265, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pipeline_reverse_map_resolves_aliases_and_typed_rejects_garbage() {
+        for alias in ["", "test", "test_pattern", "generic_test_pattern"] {
+            assert_eq!(
+                source_kind_from_pipeline(alias).unwrap(),
+                SourceKind::TestPattern,
+                "{alias}"
+            );
+        }
+        assert_eq!(source_kind_from_pipeline("hdmi").unwrap(), SourceKind::Hdmi);
+        assert_eq!(
+            source_kind_from_pipeline("libuvc_h264").unwrap(),
+            SourceKind::LibuvcH264
+        );
+        assert!(matches!(
+            source_kind_from_pipeline("totally-bogus-id"),
+            Err(EngineError::ParamsInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn wire_codec_maps_1to1_and_defaults_by_platform() {
+        assert_eq!(
+            resolve_video_codec(Some(WireVideoCodec::H264), PlatformProfile::Rk3588),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            resolve_video_codec(Some(WireVideoCodec::H265), PlatformProfile::Rk3588),
+            VideoCodec::H265
+        );
+        assert_eq!(
+            resolve_video_codec(None, PlatformProfile::Generic),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            resolve_video_codec(None, PlatformProfile::Rk3588),
+            VideoCodec::H265
+        );
+    }
+
+    #[test]
+    fn encode_tail_spec_uses_codec_parser_and_preserves_terminal_shape() {
+        let generic = resolve_session_encode(HardwareKind::Generic, &race_start_params()).unwrap();
+        let tail = build_encode_tail_spec(&generic.base, generic.video).unwrap();
+        let factories: Vec<&str> = tail.elements.iter().map(|e| e.factory.as_str()).collect();
+        for expected in [
+            "fallbackswitch",
+            "queue",
+            "h264parse",
+            "mpegtsmux",
+            "appsink",
+        ] {
+            assert!(factories.contains(&expected), "tail missing {expected}");
+        }
+        let enc = &tail.elements[tail.role_index(Role::Encoder).unwrap()];
+        assert!(
+            enc.props
+                .iter()
+                .any(|(k, v)| k == "tune" && v == "zerolatency"),
+            "x264enc keeps the live zerolatency tuning"
+        );
+        let mux = &tail.elements[tail.role_index(Role::Mux).unwrap()];
+        assert!(
+            mux.props.iter().any(|(k, v)| k == "alignment" && v == "7"),
+            "mpegtsmux keeps alignment=7 for SRT payload sizing"
+        );
+
+        let mut params = race_start_params();
+        params.codec = Some(WireVideoCodec::H265);
+        let rk = resolve_session_encode(HardwareKind::Rk3588, &params).unwrap();
+        let tail = build_encode_tail_spec(&rk.base, rk.video).unwrap();
+        let factories: Vec<&str> = tail.elements.iter().map(|e| e.factory.as_str()).collect();
+        assert!(factories.contains(&"h265parse"), "h265 tail uses h265parse");
+        assert_eq!(
+            encoder_bitrate_unit(&rk.base),
+            BitrateUnit::BitsPerSecond,
+            "rk3588 hardware encoder is bps-unit (venc_bps)"
+        );
     }
 
     /// C4 (a): while a `start()` is parked in its offloaded connect, an unrelated
