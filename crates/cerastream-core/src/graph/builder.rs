@@ -369,18 +369,27 @@ fn h265_caps(res: Option<Resolution>, fps: Option<Framerate>) -> Option<String> 
 
 // --- audio chains ----------------------------------------------------------
 
-fn audio_encoder(ctx: &Ctx, generic_aac: bool) -> ElementSpec {
-    match ctx.audio {
-        AudioCodec::Opus => ElementSpec::new("opusenc")
-            .prop("bitrate", ctx.audio_bitrate().to_string())
-            .with_role(Role::AudioEncoder),
-        AudioCodec::Aac if generic_aac => ElementSpec::new("avenc_aac")
-            .prop("bitrate", "131072")
-            .with_role(Role::AudioEncoder),
-        AudioCodec::Aac => ElementSpec::new("voaacenc")
-            .prop("bitrate", ctx.audio_bitrate().to_string())
-            .with_role(Role::AudioEncoder),
+/// The audio encoder element factory for `codec` — the single source of truth
+/// the graph builder and the engine's audio-session plan both resolve through.
+/// `generic_aac` selects the libav `avenc_aac` software path over `voaacenc`.
+#[must_use]
+pub fn audio_encoder_element(codec: AudioCodec, generic_aac: bool) -> &'static str {
+    match codec {
+        AudioCodec::Opus => "opusenc",
+        AudioCodec::Aac if generic_aac => "avenc_aac",
+        AudioCodec::Aac => "voaacenc",
     }
+}
+
+fn audio_encoder(ctx: &Ctx, generic_aac: bool) -> ElementSpec {
+    let element = audio_encoder_element(ctx.audio, generic_aac);
+    let bitrate = match ctx.audio {
+        AudioCodec::Aac if generic_aac => "131072".to_string(),
+        AudioCodec::Aac | AudioCodec::Opus => ctx.audio_bitrate().to_string(),
+    };
+    ElementSpec::new(element)
+        .prop("bitrate", bitrate)
+        .with_role(Role::AudioEncoder)
 }
 
 fn audio_parser(ctx: &Ctx) -> ElementSpec {

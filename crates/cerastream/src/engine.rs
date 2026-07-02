@@ -47,20 +47,20 @@ use cerastream_core::sources::{
     CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, NullSink,
 };
 use cerastream_core::switching::{
-    AudioSwitchGraph, AudioSwitchGraphBuilder, SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS,
-    DEFAULT_FAILOVER_TIMEOUT_MS,
+    AudioSwitchGraph, SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS,
 };
 use cerastream_hal::{BitrateUnit, Codec, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
-    AppliedBitrate, BalancerAlgorithm, BitrateRangeCaps, CaptureCap, CaptureDevice, EncoderCaps,
-    GetCapabilitiesResult, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass,
-    PlatformCaps, PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport,
-    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams,
-    StartResult, StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult,
-    SwitchInputParams, SwitchInputResult, VideoCodec as WireVideoCodec, VideoSourceCap,
+    clamp_audio_delay_ms_signed, AppliedBitrate, AudioConfig, BalancerAlgorithm, BitrateRangeCaps,
+    CaptureCap, CaptureDevice, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps,
+    ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps, PreviewSessionParams,
+    PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams, ReloadConfigResult,
+    SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams, StopResult,
+    StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult,
+    VideoCodec as WireVideoCodec, VideoSourceCap,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::{
@@ -431,6 +431,15 @@ fn clamp_audio_delay_ms(delay_ms: u32) -> u32 {
 /// buffer timestamps (`ts-offset`, in nanoseconds). A no-op when the active graph
 /// has no audio-delay element (e.g. the generic test-pattern profile).
 fn set_audio_delay(pipeline: &gst::Pipeline, delay_ms: u32) {
+    if let Some(a_delay) = pipeline.by_name(AUDIO_DELAY_ELEMENT) {
+        a_delay.set_property("ts-offset", i64::from(delay_ms) * 1_000_000);
+    }
+}
+
+/// Signed variant of [`set_audio_delay`] for the start-path `AudioConfig.delay_ms`:
+/// a negative `ts-offset` (i64 ns) shifts audio earlier. No-op without an
+/// `a_delay` element, same as its sibling.
+fn set_audio_delay_signed(pipeline: &gst::Pipeline, delay_ms: i32) {
     if let Some(a_delay) = pipeline.by_name(AUDIO_DELAY_ELEMENT) {
         a_delay.set_property("ts-offset", i64::from(delay_ms) * 1_000_000);
     }
@@ -903,7 +912,7 @@ impl Engine {
             spool.clone(),
         )?;
 
-        let audio_switch = build_audio_switch();
+        let audio_switch = build_audio_switch(params.audio.as_ref());
         let active_audio = audio_switch.as_ref().and_then(AudioSwitchGraph::active_id);
 
         Ok(Session {
@@ -1788,18 +1797,131 @@ fn parse_ice_candidate(ice: &serde_json::Value) -> Option<IceCandidate> {
 const AUDIO_LEG_A: (&str, &str) = ("a", "sine");
 const AUDIO_LEG_B: (&str, &str) = ("b", "ticks");
 
-/// Build the live audio `fallbackswitch` graph best-effort. Returns `None` when
-/// the audio plugins are absent (so a board without them keeps a video-only
-/// program rather than failing `start`); the returned graph is caps-locked, so a
-/// switch never renegotiates the audio encoder (PTS continuity, Task 17).
-fn build_audio_switch() -> Option<AudioSwitchGraph> {
-    let built = AudioSwitchGraph::builder(DEFAULT_AUDIO_CAPS)
-        .timeout_ms(DEFAULT_FAILOVER_TIMEOUT_MS)
-        .add_test_tone(AUDIO_LEG_A.0, AUDIO_LEG_A.1)
-        .and_then(|b| b.add_test_tone(AUDIO_LEG_B.0, AUDIO_LEG_B.1))
-        .and_then(AudioSwitchGraphBuilder::build);
-    match built {
-        Ok(graph) => Some(graph),
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AudioLegSource {
+    TestTone { wave: String },
+    Alsa { device: String },
+}
+
+/// The resolved audio side of a session (legs, muxed-program encoder element,
+/// clamped signed delay). Pure — no GStreamer — so the device-leg, codec, and
+/// delay resolution is asserted headless, with no ALSA hardware.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AudioSwitchPlan {
+    legs: Vec<(String, AudioLegSource)>,
+    encoder: &'static str,
+    delay_ms: i32,
+}
+
+/// Resolve the wire audio-codec id onto the graph `AudioCodec`. An unknown id
+/// falls back to AAC (audio is best-effort — it never fails `start`) with a log,
+/// per the same "audio plugin absence must not fail start" rule.
+fn resolve_audio_codec(codec: Option<&str>) -> AudioCodec {
+    match codec.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+        Some("opus") => AudioCodec::Opus,
+        None | Some("aac") => AudioCodec::Aac,
+        Some(other) => {
+            eprintln!("unknown audio codec {other:?}; falling back to AAC");
+            AudioCodec::Aac
+        }
+    }
+}
+
+/// Plan the audio side of a session from the optional `audio` config: `device`
+/// present ⇒ a primary `alsasrc` capture leg (`InputKind::Audio`) plus a
+/// test-tone failover leg (the switch's ≥2-leg gate); absent ⇒ the two legacy
+/// test tones, byte-identical to the pre-0.4.0 session. The encoder is resolved
+/// through the graph builder's `audio_encoder_element`.
+fn plan_audio_switch(audio: Option<&AudioConfig>) -> AudioSwitchPlan {
+    let codec = resolve_audio_codec(audio.and_then(|a| a.codec.as_deref()));
+    let encoder = graph::builder::audio_encoder_element(codec, false);
+    let delay_ms = clamp_audio_delay_ms_signed(audio.and_then(|a| a.delay_ms).unwrap_or(0));
+
+    let device = audio
+        .and_then(|a| a.device.as_deref())
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    let legs = match device {
+        Some(device) => vec![
+            (
+                AUDIO_LEG_A.0.to_string(),
+                AudioLegSource::Alsa {
+                    device: device.to_string(),
+                },
+            ),
+            (
+                AUDIO_LEG_B.0.to_string(),
+                AudioLegSource::TestTone {
+                    wave: AUDIO_LEG_B.1.to_string(),
+                },
+            ),
+        ],
+        None => vec![
+            (
+                AUDIO_LEG_A.0.to_string(),
+                AudioLegSource::TestTone {
+                    wave: AUDIO_LEG_A.1.to_string(),
+                },
+            ),
+            (
+                AUDIO_LEG_B.0.to_string(),
+                AudioLegSource::TestTone {
+                    wave: AUDIO_LEG_B.1.to_string(),
+                },
+            ),
+        ],
+    };
+
+    AudioSwitchPlan {
+        legs,
+        encoder,
+        delay_ms,
+    }
+}
+
+fn make_alsa_leg(device: &str) -> Result<gst::Element, EngineError> {
+    let src = make("alsasrc")?;
+    src.set_property("device", device);
+    Ok(src)
+}
+
+/// Build the live audio `fallbackswitch` graph best-effort from `audio`. Returns
+/// `None` when the audio plugins/device are absent (so a board without them keeps
+/// a video-only program rather than failing `start`); the returned graph is
+/// caps-locked, so a switch never renegotiates the audio encoder (PTS
+/// continuity, Task 17). The initial signed A/V-sync delay is applied to the
+/// realized graph's `a_delay` element.
+fn build_audio_switch(audio: Option<&AudioConfig>) -> Option<AudioSwitchGraph> {
+    let plan = plan_audio_switch(audio);
+    let mut builder =
+        AudioSwitchGraph::builder(DEFAULT_AUDIO_CAPS).timeout_ms(DEFAULT_FAILOVER_TIMEOUT_MS);
+    for (id, source) in &plan.legs {
+        builder = match source {
+            AudioLegSource::TestTone { wave } => match builder.add_test_tone(id, wave) {
+                Ok(next) => next,
+                Err(e) => {
+                    eprintln!(
+                        "audio test-tone leg '{id}' unavailable, audio switching disabled: {e}"
+                    );
+                    return None;
+                }
+            },
+            AudioLegSource::Alsa { device } => match make_alsa_leg(device) {
+                Ok(head) => builder.add_leg(id, head),
+                Err(e) => {
+                    eprintln!(
+                        "audio capture leg '{id}' ({device}) unavailable, audio switching disabled: {e}"
+                    );
+                    return None;
+                }
+            },
+        };
+    }
+    match builder.build() {
+        Ok(graph) => {
+            set_audio_delay_signed(graph.pipeline(), plan.delay_ms);
+            Some(graph)
+        }
         Err(e) => {
             eprintln!("audio switch graph unavailable, audio switching disabled: {e}");
             None
@@ -2837,7 +2959,7 @@ mod tests {
             eprintln!("SKIP drive_audio_switch: gstreamer init failed");
             return;
         }
-        let Some(graph) = super::build_audio_switch() else {
+        let Some(graph) = super::build_audio_switch(None) else {
             eprintln!("SKIP drive_audio_switch: audio plugins unavailable");
             return;
         };
@@ -2846,6 +2968,128 @@ mod tests {
         let err = super::drive_audio_switch(&graph, "ghost-audio").unwrap_err();
         assert!(matches!(err, EngineError::AudioDeviceNotFound(_)));
         graph.stop();
+    }
+
+    #[test]
+    fn audio_plan_absent_is_test_tones_identical_to_legacy() {
+        let plan = super::plan_audio_switch(None);
+        assert_eq!(
+            plan.legs,
+            vec![
+                (
+                    "a".to_string(),
+                    super::AudioLegSource::TestTone {
+                        wave: "sine".to_string()
+                    }
+                ),
+                (
+                    "b".to_string(),
+                    super::AudioLegSource::TestTone {
+                        wave: "ticks".to_string()
+                    }
+                ),
+            ]
+        );
+        assert_eq!(plan.delay_ms, 0);
+        assert_eq!(plan.encoder, "voaacenc");
+    }
+
+    #[test]
+    fn audio_plan_with_device_has_alsasrc_leg() {
+        use cerastream_core::sources::{InputKind, SourceSpec};
+        use cerastream_ipc::messages::AudioConfig;
+
+        let audio = AudioConfig {
+            device: Some("hw:5".to_string()),
+            codec: None,
+            delay_ms: None,
+        };
+        let plan = super::plan_audio_switch(Some(&audio));
+
+        assert_eq!(
+            plan.legs[0],
+            (
+                "a".to_string(),
+                super::AudioLegSource::Alsa {
+                    device: "hw:5".to_string()
+                }
+            )
+        );
+        assert!(
+            plan.legs.len() >= 2,
+            "device leg keeps a failover leg for the switch's >=2-leg gate"
+        );
+        assert!(matches!(
+            plan.legs[1].1,
+            super::AudioLegSource::TestTone { .. }
+        ));
+
+        let canonical = SourceSpec::build(InputKind::Audio {
+            device: "hw:5".to_string(),
+        });
+        assert_eq!(canonical.factories(), vec!["alsasrc"]);
+    }
+
+    #[test]
+    fn audio_codec_unknown_falls_back_to_aac() {
+        use cerastream_core::graph::AudioCodec;
+        use cerastream_ipc::messages::AudioConfig;
+
+        assert_eq!(super::resolve_audio_codec(Some("opus")), AudioCodec::Opus);
+        assert_eq!(super::resolve_audio_codec(Some("AAC")), AudioCodec::Aac);
+        assert_eq!(super::resolve_audio_codec(None), AudioCodec::Aac);
+        assert_eq!(super::resolve_audio_codec(Some("flac")), AudioCodec::Aac);
+
+        let opus = super::plan_audio_switch(Some(&AudioConfig {
+            device: None,
+            codec: Some("opus".to_string()),
+            delay_ms: None,
+        }));
+        assert_eq!(opus.encoder, "opusenc");
+
+        let unknown = super::plan_audio_switch(Some(&AudioConfig {
+            device: None,
+            codec: Some("weird-codec".to_string()),
+            delay_ms: None,
+        }));
+        assert_eq!(unknown.encoder, "voaacenc");
+    }
+
+    #[test]
+    fn audio_delay_signed_sets_ts_offset_and_clamps() {
+        use cerastream_ipc::messages::AudioConfig;
+        use gstreamer::prelude::*;
+        gstreamer::init().expect("gst init");
+        let pipeline = gstreamer::Pipeline::new();
+        let a_delay = gstreamer::ElementFactory::make("identity")
+            .name(super::AUDIO_DELAY_ELEMENT)
+            .build()
+            .expect("identity");
+        pipeline.add(&a_delay).expect("add a_delay");
+
+        super::set_audio_delay_signed(&pipeline, -120);
+        assert_eq!(a_delay.property::<i64>("ts-offset"), -120 * 1_000_000);
+
+        let max = i32::try_from(cerastream_ipc::constants::AUDIO_DELAY_MAX_MS).unwrap();
+
+        let over = super::plan_audio_switch(Some(&AudioConfig {
+            device: None,
+            codec: None,
+            delay_ms: Some(999_999),
+        }));
+        assert_eq!(over.delay_ms, max);
+        super::set_audio_delay_signed(&pipeline, over.delay_ms);
+        assert_eq!(
+            a_delay.property::<i64>("ts-offset"),
+            i64::from(max) * 1_000_000
+        );
+
+        let under = super::plan_audio_switch(Some(&AudioConfig {
+            device: None,
+            codec: None,
+            delay_ms: Some(-999_999),
+        }));
+        assert_eq!(under.delay_ms, -max);
     }
 
     #[tokio::test]
