@@ -12,6 +12,7 @@ use super::spec::{
     AudioCodec, ElementSpec, Framerate, GraphSpec, PlatformProfile, Resolution, Role, SourceKind,
     VideoCodec,
 };
+use crate::sources::spec::{InputKind, SourceSpec};
 
 /// Resolved per-build parameters shared by the templates.
 struct Ctx {
@@ -519,6 +520,66 @@ pub fn build(
     }
 
     Ok(g)
+}
+
+/// Build a capture-source leg spec for the engine's input `fallbackswitch`: the
+/// discovered ingest source (from [`SourceSpec::build`]) followed — for a
+/// compressed family — by the runtime-selected decode ladder (`decoder`, the
+/// element resolved by `cerastream_hal::decoder_selection::select_decoder`), then
+/// a raw normalization tail (`videoconvert → videoscale → videorate`) reconciled
+/// to `out_caps` (the switch-normalized caps every leg shares so a switch never
+/// renegotiates the shared encoder).
+///
+/// This is the additive per-family dispatch the engine consumes for real capture:
+/// it emits neither an encoder, a mux, nor an audio chain (the engine owns the
+/// shared encode tail). The per-platform aspect flows through the injected
+/// `decoder` — the ladder is platform-aware, so `mppvideodec` / `qsvh264dec` /
+/// `nvv4l2decoder` / `mppjpegdec` / `vajpegdec` / `jpegdec` are all selected
+/// upstream. A raw family (HDMI / Cam Link) passes `decoder: None` and carries no
+/// decode stage. The resulting leg is a straight chain of static pads, so the
+/// engine can realize it into the live pipeline and link its tail into a
+/// `fallbackswitch` sink pad.
+#[must_use]
+pub fn build_capture_leg(source: &SourceSpec, decoder: Option<&str>, out_caps: &str) -> GraphSpec {
+    let mut g = GraphSpec::new();
+    let taps = source.push_into(&mut g);
+    {
+        let mut s = Seq::new(&mut g);
+        match &taps.video {
+            Some(t) => s.branch(t.element, t.pad.as_deref()),
+            None => s.branch(0, None),
+        }
+        match &source.kind {
+            InputKind::UvcH264 { .. } => {
+                s.push(h264parse());
+                push_decoder(&mut s, decoder);
+            }
+            InputKind::UvcH265 { .. } => {
+                s.push(h265parse());
+                push_decoder(&mut s, decoder);
+            }
+            InputKind::Mjpeg { .. } => {
+                s.push(ElementSpec::new("jpegparse"));
+                push_decoder(&mut s, decoder);
+            }
+            // Raw (HDMI / Cam Link) and network families carry no decode stage.
+            _ => {}
+        }
+        s.push(ElementSpec::new("videoconvert"));
+        s.push(ElementSpec::new("videoscale"));
+        s.push(ElementSpec::new("videorate"));
+        s.caps(out_caps);
+        s.push(pqueue());
+    }
+    g
+}
+
+/// Append the ladder-selected decode element; a `None` decoder is a no-op (the
+/// engine surfaces the typed selection error, never a `decodebin` fallback).
+fn push_decoder(s: &mut Seq, decoder: Option<&str>) {
+    if let Some(dec) = decoder {
+        s.push(ElementSpec::new(dec));
+    }
 }
 
 fn push_overlay(ctx: &Ctx, s: &mut Seq) {
@@ -1345,6 +1406,112 @@ mod tests {
             "the H.265 path negotiates no H.264 caps"
         );
     }
+
+    fn leg_factories(g: &GraphSpec) -> Vec<&str> {
+        g.elements.iter().map(|e| e.factory.as_str()).collect()
+    }
+
+    #[test]
+    fn uvc_h264_capture_leg_is_source_parse_ladder_normalize() {
+        let source = SourceSpec::build(InputKind::UvcH264 {
+            index: Some(0),
+            resolution: Some(Resolution::P1080),
+            framerate: Some(Framerate::F30),
+            profile_high: false,
+        });
+        let g = build_capture_leg(&source, Some("mppvideodec"), OUT_CAPS);
+        let f = leg_factories(&g);
+
+        let src = f
+            .iter()
+            .position(|&e| e == "libuvch264src")
+            .expect("source");
+        let dec = f
+            .iter()
+            .position(|&e| e == "mppvideodec")
+            .expect("ladder decoder");
+        let conv = f
+            .iter()
+            .position(|&e| e == "videoconvert")
+            .expect("normalize");
+        assert!(
+            f.contains(&"h264parse"),
+            "H.264 leg parses the stream: {f:?}"
+        );
+        assert!(
+            src < dec && dec < conv,
+            "source -> decode(ladder) -> normalize order: {f:?}"
+        );
+        assert_eq!(
+            f.last(),
+            Some(&"queue"),
+            "leg ends in a queue to feed the switch"
+        );
+        assert!(
+            g.elements
+                .iter()
+                .any(|e| e.prop_value("caps") == Some(OUT_CAPS)),
+            "leg is reconciled to the switch-normalized caps"
+        );
+    }
+
+    #[test]
+    fn uvc_h265_capture_leg_uses_h265parse_and_injected_decoder() {
+        let source = SourceSpec::build(InputKind::UvcH265 {
+            index: None,
+            resolution: Some(Resolution::P1080),
+            framerate: Some(Framerate::F30),
+        });
+        let g = build_capture_leg(&source, Some("nvv4l2decoder"), OUT_CAPS);
+        let f = leg_factories(&g);
+        assert!(
+            f.contains(&"libuvch264src"),
+            "H.265 reuses the dual-codec source: {f:?}"
+        );
+        assert!(f.contains(&"h265parse"), "H.265 leg parses HEVC: {f:?}");
+        assert!(!f.contains(&"h264parse"), "no stray H.264 parser: {f:?}");
+        let dec = f
+            .iter()
+            .position(|&e| e == "nvv4l2decoder")
+            .expect("ladder decoder");
+        let conv = f
+            .iter()
+            .position(|&e| e == "videoconvert")
+            .expect("normalize");
+        assert!(dec < conv, "decode precedes normalize: {f:?}");
+    }
+
+    #[test]
+    fn mjpeg_capture_leg_jpegparses_and_decodes() {
+        let source = SourceSpec::build(InputKind::Mjpeg {
+            device: Some("/dev/video0".into()),
+            resolution: None,
+            framerate: None,
+        });
+        let g = build_capture_leg(&source, Some("jpegdec"), OUT_CAPS);
+        let f = leg_factories(&g);
+        assert!(f.contains(&"jpegparse") && f.contains(&"jpegdec"), "{f:?}");
+    }
+
+    #[test]
+    fn raw_capture_leg_has_no_parser_or_decoder() {
+        let source = SourceSpec::build(InputKind::Camlink { device: None });
+        let g = build_capture_leg(&source, None, OUT_CAPS);
+        let f = leg_factories(&g);
+        assert_eq!(
+            f.first(),
+            Some(&"v4l2src"),
+            "raw leg keeps the bare v4l2 source: {f:?}"
+        );
+        assert!(
+            !f.iter()
+                .any(|&e| e.ends_with("parse") || e.ends_with("dec")),
+            "a raw family carries no parse/decode stage: {f:?}"
+        );
+        assert!(f.contains(&"videoconvert"), "{f:?}");
+    }
+
+    const OUT_CAPS: &str = "video/x-raw,format=I420,width=640,height=480,framerate=30/1";
 
     #[cfg(feature = "gst")]
     #[test]

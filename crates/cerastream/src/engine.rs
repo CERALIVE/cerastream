@@ -44,23 +44,25 @@ use cerastream_core::preview::{
     StunConfig,
 };
 use cerastream_core::sources::{
-    CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, NullSink,
+    CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec,
 };
 use cerastream_core::switching::{
     AudioSwitchGraph, SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS,
 };
-use cerastream_hal::{BitrateUnit, Codec, HardwareKind};
+use cerastream_hal::{
+    select_decoder, BitrateUnit, Codec, DecoderClass, DecoderCodec, DetectedDecoder, HardwareKind,
+};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{ActiveEncode, Event};
 use cerastream_ipc::messages::{
     clamp_audio_delay_ms_signed, AppliedBitrate, AudioConfig, BalancerAlgorithm, BitrateRangeCaps,
-    CaptureCap, CaptureDevice, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps,
-    ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps, PreviewSessionParams,
-    PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams, ReloadConfigResult,
-    SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams, StopResult,
-    StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult,
-    VideoCodec as WireVideoCodec, VideoSourceCap,
+    CaptureCap, CaptureDevice, CaptureDeviceKind, EncoderCaps, GetCapabilitiesResult,
+    LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
+    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams,
+    ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
+    StopResult, StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    SwitchInputResult, VideoCodec as WireVideoCodec, VideoSourceCap,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::{
@@ -397,6 +399,7 @@ struct ResolvedEncode {
     video: VideoCodec,
     overrides: Overrides,
     base: GraphSpec,
+    intent: CaptureIntent,
 }
 
 /// Resolve the field-driven encode graph for a `start` request: reverse-map the
@@ -410,7 +413,7 @@ fn resolve_session_encode(
     params: &StartParams,
 ) -> Result<ResolvedEncode, EngineError> {
     let profile = platform_profile(platform);
-    source_kind_from_pipeline(&params.pipeline)?;
+    let intent = capture_intent_from_pipeline(&params.pipeline)?;
     let video = resolve_video_codec(params.codec, profile);
     let overrides = resolve_overrides(params)?;
     let base = graph::build(
@@ -425,6 +428,7 @@ fn resolve_session_encode(
         video,
         overrides,
         base,
+        intent,
     })
 }
 
@@ -517,7 +521,7 @@ fn map_device(device: &DiscoveredDevice) -> CaptureDevice {
             DeviceKind::Audio => MediaClass::Audio,
         },
         caps: caps_for(&device.caps_summary),
-        kind: None,
+        kind: Some(device_capture_kind(device)),
     }
 }
 
@@ -555,6 +559,324 @@ fn caps_for(summary: &CapsSummary) -> Option<Vec<CaptureCap>> {
             })
             .collect(),
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureFamily {
+    UvcH265,
+    UvcH264,
+    Mjpeg,
+    Raw,
+}
+
+/// Resolve a device's capture family from its probed [`CapsSummary`], preferring
+/// hardware-compressed UVC H.265 → H.264 (least USB bandwidth) → MJPEG → raw(YUY2)
+/// — the DYNAMIC format resolution, never a hardcoded per-device map. `None` when
+/// the device advertises no usable video media type.
+fn capture_family_from_caps(caps: &CapsSummary) -> Option<CaptureFamily> {
+    let has = |mt: &str| caps.media_types.iter().any(|m| m == mt);
+    if has("video/x-h265") {
+        Some(CaptureFamily::UvcH265)
+    } else if has("video/x-h264") {
+        Some(CaptureFamily::UvcH264)
+    } else if has("image/jpeg") {
+        Some(CaptureFamily::Mjpeg)
+    } else if has("video/x-raw") {
+        Some(CaptureFamily::Raw)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureIntent {
+    TestPattern,
+    Auto,
+    Explicit(SourceKind),
+}
+
+const AUTO_CAPTURE_ALIASES: [&str; 2] = ["usb", "auto"];
+
+/// Reverse-map a `start.pipeline` id onto a [`CaptureIntent`]: legacy test aliases
+/// stay the test program; `usb`/`auto` request auto format resolution; every other
+/// id must be a known [`SourceKind`] (a garbage id is a typed reject).
+fn capture_intent_from_pipeline(pipeline: &str) -> Result<CaptureIntent, EngineError> {
+    if TEST_PATTERN_ALIASES.contains(&pipeline) {
+        return Ok(CaptureIntent::TestPattern);
+    }
+    if AUTO_CAPTURE_ALIASES.contains(&pipeline) {
+        return Ok(CaptureIntent::Auto);
+    }
+    Ok(CaptureIntent::Explicit(source_kind_from_pipeline(
+        pipeline,
+    )?))
+}
+
+/// Resolve the concrete ingest [`InputKind`] for one discovered device under a
+/// capture intent: an explicit format-specific intent wins over the probed caps; an
+/// `Auto` intent resolves the family from the caps.
+fn resolve_input_kind(
+    intent: CaptureIntent,
+    device: &DiscoveredDevice,
+    overrides: &Overrides,
+) -> Result<InputKind, EngineError> {
+    match intent {
+        CaptureIntent::TestPattern => Err(EngineError::ParamsInvalid(
+            "test-pattern intent has no discoverable capture device".to_string(),
+        )),
+        CaptureIntent::Auto => auto_input_kind(device, overrides),
+        CaptureIntent::Explicit(source) => explicit_input_kind(source, device, overrides),
+    }
+}
+
+fn explicit_input_kind(
+    source: SourceKind,
+    device: &DiscoveredDevice,
+    overrides: &Overrides,
+) -> Result<InputKind, EngineError> {
+    let path = device.path.clone();
+    let resolution = overrides.resolution;
+    let framerate = overrides.framerate;
+    let kind = match source {
+        SourceKind::Hdmi => InputKind::HdmiV4l2 {
+            device: path.unwrap_or_else(|| device.id.clone()),
+        },
+        SourceKind::Camlink => InputKind::Camlink { device: path },
+        SourceKind::UsbMjpeg | SourceKind::V4lMjpeg => InputKind::Mjpeg {
+            device: path,
+            resolution,
+            framerate,
+        },
+        SourceKind::LibuvcH264 => InputKind::UvcH264 {
+            index: None,
+            resolution,
+            framerate,
+            profile_high: false,
+        },
+        SourceKind::UvcH265 => InputKind::UvcH265 {
+            index: None,
+            resolution,
+            framerate,
+        },
+        SourceKind::RtmpLocalhost => InputKind::RtmpLocalhost,
+        SourceKind::SrtPort4000 => InputKind::SrtIngest { port: 4000 },
+        SourceKind::TestPattern | SourceKind::AudioOnly | SourceKind::Decklink => {
+            return Err(EngineError::ParamsInvalid(format!(
+                "pipeline '{}' is not a discoverable video capture family",
+                source.as_str()
+            )))
+        }
+    };
+    Ok(kind)
+}
+
+fn auto_input_kind(
+    device: &DiscoveredDevice,
+    overrides: &Overrides,
+) -> Result<InputKind, EngineError> {
+    let path = device.path.clone();
+    let resolution = overrides.resolution;
+    let framerate = overrides.framerate;
+    let kind = match capture_family_from_caps(&device.caps_summary) {
+        Some(CaptureFamily::UvcH265) => InputKind::UvcH265 {
+            index: None,
+            resolution,
+            framerate,
+        },
+        Some(CaptureFamily::UvcH264) => InputKind::UvcH264 {
+            index: None,
+            resolution,
+            framerate,
+            profile_high: false,
+        },
+        Some(CaptureFamily::Mjpeg) => InputKind::Mjpeg {
+            device: path,
+            resolution,
+            framerate,
+        },
+        Some(CaptureFamily::Raw) => InputKind::Camlink { device: path },
+        None => {
+            return Err(EngineError::ParamsInvalid(format!(
+                "device '{}' advertises no usable video capture format",
+                device.id
+            )))
+        }
+    };
+    Ok(kind)
+}
+
+fn input_kind_decoder_codec(kind: &InputKind) -> Option<DecoderCodec> {
+    match kind {
+        InputKind::UvcH264 { .. } => Some(DecoderCodec::H264),
+        InputKind::UvcH265 { .. } => Some(DecoderCodec::H265),
+        InputKind::Mjpeg { .. } => Some(DecoderCodec::Mjpeg),
+        _ => None,
+    }
+}
+
+/// Enumerate the GStreamer registry for decoder factories that can sink `codec`,
+/// classifying hardware/software by klass metadata and recording rank — the
+/// detection input [`select_decoder`] ranks. Runs only while building a real
+/// compressed-capture leg (a device-less CI host never reaches it).
+fn detect_decoders(codec: DecoderCodec) -> Vec<DetectedDecoder> {
+    let Ok(caps) = gst::Caps::from_str(codec.sink_caps()) else {
+        return Vec::new();
+    };
+    gst::ElementFactory::factories_with_type(gst::ElementFactoryType::DECODER, gst::Rank::MARGINAL)
+        .into_iter()
+        .filter(|factory| factory.can_sink_any_caps(&caps))
+        .map(|factory| {
+            let class = if factory.klass().contains("Hardware") {
+                DecoderClass::Hardware
+            } else {
+                DecoderClass::Software
+            };
+            DetectedDecoder::new(factory.name().to_string(), class, i32::from(factory.rank()))
+        })
+        .collect()
+}
+
+fn resolve_leg_decoder(
+    kind: &InputKind,
+    platform: HardwareKind,
+) -> Result<Option<String>, EngineError> {
+    let Some(codec) = input_kind_decoder_codec(kind) else {
+        return Ok(None);
+    };
+    let detected = detect_decoders(codec);
+    let spec = select_decoder(codec, &detected, platform)
+        .map_err(|e| EngineError::Internal(format!("decoder selection for {}: {e}", kind.tag())))?;
+    Ok(Some(spec.element))
+}
+
+fn build_capture_leg_spec(
+    kind: &InputKind,
+    out_caps: &str,
+    platform: HardwareKind,
+) -> Result<GraphSpec, EngineError> {
+    let source = SourceSpec::build(kind.clone());
+    let decoder = resolve_leg_decoder(kind, platform)?;
+    Ok(graph::build_capture_leg(
+        &source,
+        decoder.as_deref(),
+        out_caps,
+    ))
+}
+
+/// Realize a linear capture-leg spec into `pipeline` and link its tail into a fresh
+/// `fallbackswitch` sink pad (priority `index`). Rejects a spec carrying a
+/// named/dynamic pad — the discoverable capture families are all static chains.
+fn realize_capture_leg(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    leg: &GraphSpec,
+    index: usize,
+) -> Result<gst::Pad, EngineError> {
+    let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len());
+    for spec in &leg.elements {
+        let element = make(&spec.factory)?;
+        for (key, value) in &spec.props {
+            if key == "caps" {
+                let parsed = gst::Caps::from_str(value)
+                    .map_err(|e| EngineError::Internal(format!("leg caps '{value}': {e}")))?;
+                element.set_property("caps", &parsed);
+            } else {
+                element.set_property_from_str(key, value);
+            }
+        }
+        pipeline
+            .add(&element)
+            .map_err(|e| EngineError::Internal(format!("add capture leg element: {e}")))?;
+        elements.push(element);
+    }
+    for edge in &leg.links {
+        if edge.from_pad.is_some() || edge.to_pad.is_some() {
+            return Err(EngineError::Internal(
+                "capture leg spec carries a named/dynamic pad link".to_string(),
+            ));
+        }
+        let from = elements.get(edge.from).ok_or_else(|| {
+            EngineError::Internal(format!("capture leg link from {} out of range", edge.from))
+        })?;
+        let to = elements.get(edge.to).ok_or_else(|| {
+            EngineError::Internal(format!("capture leg link to {} out of range", edge.to))
+        })?;
+        link(from, to)?;
+    }
+    let tail = elements
+        .last()
+        .ok_or_else(|| EngineError::Internal("empty capture leg spec".to_string()))?;
+    let sink_pad = switch.request_pad_simple("sink_%u").ok_or_else(|| {
+        EngineError::Internal("fallbackswitch denied a capture sink pad".to_string())
+    })?;
+    sink_pad.set_property("priority", u32::try_from(index).unwrap_or(u32::MAX));
+    let tail_src = tail
+        .static_pad("src")
+        .ok_or_else(|| EngineError::Internal("capture leg tail has no src pad".to_string()))?;
+    tail_src
+        .link(&sink_pad)
+        .map_err(|e| EngineError::Internal(format!("link capture leg into switch: {e}")))?;
+    Ok(sink_pad)
+}
+
+struct CaptureLegBuild<'a> {
+    out_caps: &'a str,
+    intent: CaptureIntent,
+    overrides: &'a Overrides,
+    platform: HardwareKind,
+}
+
+/// Resolve, build, and splice one device's capture leg onto the switch. The leg id
+/// the caller records is the device id — the SAME id `list-devices` advertises and
+/// `switch-input`/`start.input_id` accept (single namespace).
+fn splice_capture_leg(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    build: &CaptureLegBuild,
+    device: &DiscoveredDevice,
+    index: usize,
+) -> Result<gst::Pad, EngineError> {
+    let kind = resolve_input_kind(build.intent, device, build.overrides)?;
+    let leg = build_capture_leg_spec(&kind, build.out_caps, build.platform)?;
+    realize_capture_leg(pipeline, switch, &leg, index)
+}
+
+fn capture_video_devices(registry: &DeviceRegistry) -> Vec<DiscoveredDevice> {
+    registry
+        .list()
+        .into_iter()
+        .filter(|d| d.kind == DeviceKind::Video)
+        .cloned()
+        .collect()
+}
+
+/// The engine's typed capture-device family for the wire `kind` field. A raw video
+/// device is `Hdmi` ONLY when its kernel driver marks HDMI-RX, else `Camlink` —
+/// never trust the display name (a USB "HDMI to USB-C" dongle carries HDMI in its
+/// NAME but is a USB capture).
+fn device_capture_kind(device: &DiscoveredDevice) -> CaptureDeviceKind {
+    if device.kind == DeviceKind::Audio {
+        return CaptureDeviceKind::Audio;
+    }
+    match capture_family_from_caps(&device.caps_summary) {
+        Some(CaptureFamily::UvcH265) => CaptureDeviceKind::UvcH265,
+        Some(CaptureFamily::UvcH264) => CaptureDeviceKind::UvcH264,
+        Some(CaptureFamily::Mjpeg) => CaptureDeviceKind::Mjpeg,
+        Some(CaptureFamily::Raw) | None => {
+            if driver_is_hdmi_rx(device) {
+                CaptureDeviceKind::Hdmi
+            } else {
+                CaptureDeviceKind::Camlink
+            }
+        }
+    }
+}
+
+fn driver_is_hdmi_rx(device: &DiscoveredDevice) -> bool {
+    device.platform_hints.driver.as_deref().is_some_and(|d| {
+        let d = d.to_ascii_lowercase();
+        d.contains("hdmirx") || d.contains("hdmi_rx") || d.contains("rk_hdmi")
+    })
 }
 
 /// One measured manual switch: the inter-buffer gap at the `fallbackswitch` src
@@ -908,6 +1230,7 @@ impl Engine {
             video,
             overrides,
             base,
+            intent,
         } = resolve_session_encode(self.platform, params)?;
 
         // The graph builder produces no multi-leg fallbackswitch, so the engine
@@ -932,12 +1255,40 @@ impl Engine {
             EngineError::Internal("realized graph has no video switch".to_string())
         })?;
 
-        let caps = gst::Caps::from_str(&leg_output_caps(&overrides))
+        let out_caps = leg_output_caps(&overrides);
+        let caps = gst::Caps::from_str(&out_caps)
             .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
 
         let mut legs = Vec::new();
-        for (index, (id, pattern)) in [LEG_A, LEG_B].into_iter().enumerate() {
-            let pad = build_leg(&pipeline, &switch, &caps, index, pattern)?;
+        // Real capture legs — one per discovered video device — spliced onto the
+        // same fallbackswitch, so every `list-devices` id is a valid switch-input
+        // target (single id namespace). A test-pattern intent (or a device-less
+        // host) builds none, so the CI path stays exactly the two test legs.
+        if !matches!(intent, CaptureIntent::TestPattern) {
+            let devices = capture_video_devices(&self.device_registry.lock());
+            let selected = params.input_id.as_deref();
+            let build = CaptureLegBuild {
+                out_caps: &out_caps,
+                intent,
+                overrides: &overrides,
+                platform: self.platform,
+            };
+            for device in &devices {
+                match splice_capture_leg(&pipeline, &switch, &build, device, legs.len()) {
+                    Ok(pad) => legs.push(Leg {
+                        id: device.id.clone(),
+                        sink_pad: pad,
+                    }),
+                    Err(e) if selected == Some(device.id.as_str()) => return Err(e),
+                    Err(e) => {
+                        eprintln!("capture device '{}' unavailable, skipping: {e}", device.id)
+                    }
+                }
+            }
+        }
+        // Test-pattern fallback legs (always present behind the same switch).
+        for (id, pattern) in [LEG_A, LEG_B] {
+            let pad = build_leg(&pipeline, &switch, &caps, legs.len(), pattern)?;
             legs.push(Leg {
                 id: id.to_string(),
                 sink_pad: pad,
@@ -947,10 +1298,11 @@ impl Engine {
         let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
         attach_switch_metrics(&switch, &metrics)?;
 
-        let initial = params
-            .input_id
-            .clone()
-            .unwrap_or_else(|| LEG_A.0.to_string());
+        let initial = params.input_id.clone().unwrap_or_else(|| {
+            legs.first()
+                .map(|l| l.id.clone())
+                .unwrap_or_else(|| LEG_A.0.to_string())
+        });
         let initial_pad = legs
             .iter()
             .find(|l| l.id == initial)
@@ -4538,5 +4890,322 @@ mod spool_coordination_tests {
             }
         }
         assert!(saw_idle, "stop() publishes a terminal Idle status");
+    }
+}
+
+/// Todo 8 — dynamic capture-format resolution + canonical input ids. Pure and
+/// hardware-free: the format matrix, the explicit-override rule, the intent
+/// reverse-map, the engine-typed device kind, and the `list-devices` ⊆
+/// `switch-input` id-namespace contract (no GStreamer, no devices required).
+#[cfg(test)]
+mod capture_source_tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use cerastream_core::config::Config;
+    use cerastream_core::graph::{
+        self, AudioCodec, EncodeSpec, Overrides, PlatformProfile, Resolution, Role, SourceKind,
+        VideoCodec,
+    };
+    use cerastream_core::sources::{
+        CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, InputKind, NullSink,
+        PlatformHints, SourceSpec,
+    };
+    use cerastream_hal::{DecoderCodec, HardwareKind};
+    use cerastream_ipc::engine::EngineControl;
+    use cerastream_ipc::error::EngineError;
+    use cerastream_ipc::messages::{CaptureDeviceKind, MediaClass};
+
+    use super::{
+        auto_input_kind, build_encode_tail_spec, capture_family_from_caps,
+        capture_intent_from_pipeline, capture_video_devices, device_capture_kind,
+        explicit_input_kind, input_kind_decoder_codec, leg_output_caps, resolve_input_kind,
+        CaptureFamily, CaptureIntent, Engine,
+    };
+
+    fn caps_with(media: &[&str]) -> CapsSummary {
+        let entries: Vec<CapsEntry> = media
+            .iter()
+            .map(|m| CapsEntry::new(m).dims(1920, 1080).framerate("30/1"))
+            .collect();
+        CapsSummary::from_entries(&entries)
+    }
+
+    fn video(name: &str, path: &str, media: &[&str]) -> DiscoveredDevice {
+        DiscoveredDevice::video(name, path).with_caps(caps_with(media))
+    }
+
+    fn registry_with_all(devices: Vec<DiscoveredDevice>) -> DeviceRegistry {
+        let mut r = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        let now = Instant::now();
+        for d in devices {
+            r.observe_added(d, now);
+        }
+        r.flush(now);
+        r
+    }
+
+    #[test]
+    fn format_matrix_prefers_uvc_h265_then_h264_then_mjpeg_then_raw() {
+        use CaptureFamily::{Mjpeg, Raw, UvcH264, UvcH265};
+        let cases: &[(&[&str], Option<CaptureFamily>)] = &[
+            (
+                &["video/x-h265", "video/x-h264", "image/jpeg", "video/x-raw"],
+                Some(UvcH265),
+            ),
+            (
+                &["video/x-h264", "image/jpeg", "video/x-raw"],
+                Some(UvcH264),
+            ),
+            (&["image/jpeg", "video/x-raw"], Some(Mjpeg)),
+            (&["video/x-h265", "video/x-raw"], Some(UvcH265)),
+            (&["video/x-h264"], Some(UvcH264)),
+            (&["image/jpeg"], Some(Mjpeg)),
+            (&["video/x-raw"], Some(Raw)),
+            (&[], None),
+            (&["audio/x-raw"], None),
+        ];
+        for (media, want) in cases {
+            assert_eq!(
+                capture_family_from_caps(&caps_with(media)),
+                *want,
+                "{media:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_pipeline_id_overrides_auto_format_resolution() {
+        let device = video(
+            "USB Capture",
+            "/dev/video0",
+            &["video/x-h265", "image/jpeg", "video/x-raw"],
+        );
+        let ovr = Overrides::default();
+
+        let auto = auto_input_kind(&device, &ovr).expect("auto resolves");
+        assert!(
+            matches!(auto, InputKind::UvcH265 { .. }),
+            "auto picks the best-compression family: {auto:?}"
+        );
+
+        let forced = explicit_input_kind(SourceKind::UsbMjpeg, &device, &ovr).expect("explicit");
+        assert!(
+            matches!(forced, InputKind::Mjpeg { .. }),
+            "explicit usb_mjpeg id overrides the caps-preferred family: {forced:?}"
+        );
+
+        let via_intent = resolve_input_kind(
+            CaptureIntent::Explicit(SourceKind::LibuvcH264),
+            &device,
+            &ovr,
+        )
+        .expect("explicit via intent");
+        assert!(
+            matches!(via_intent, InputKind::UvcH264 { .. }),
+            "{via_intent:?}"
+        );
+    }
+
+    #[test]
+    fn auto_input_kind_typed_errors_without_usable_video_caps() {
+        let device = video("Cam", "/dev/video0", &["audio/x-raw"]);
+        assert!(matches!(
+            auto_input_kind(&device, &Overrides::default()),
+            Err(EngineError::ParamsInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn capture_intent_maps_test_auto_explicit_and_rejects_garbage() {
+        for alias in ["", "test", "test_pattern", "generic_test_pattern"] {
+            assert_eq!(
+                capture_intent_from_pipeline(alias).unwrap(),
+                CaptureIntent::TestPattern,
+                "{alias}"
+            );
+        }
+        for alias in ["usb", "auto"] {
+            assert_eq!(
+                capture_intent_from_pipeline(alias).unwrap(),
+                CaptureIntent::Auto,
+                "{alias}"
+            );
+        }
+        assert_eq!(
+            capture_intent_from_pipeline("usb_mjpeg").unwrap(),
+            CaptureIntent::Explicit(SourceKind::UsbMjpeg)
+        );
+        assert_eq!(
+            capture_intent_from_pipeline("libuvc_h264").unwrap(),
+            CaptureIntent::Explicit(SourceKind::LibuvcH264)
+        );
+        assert!(matches!(
+            capture_intent_from_pipeline("totally-bogus-id"),
+            Err(EngineError::ParamsInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn decoder_codec_maps_compressed_families_only() {
+        let h264 = InputKind::UvcH264 {
+            index: None,
+            resolution: None,
+            framerate: None,
+            profile_high: false,
+        };
+        let h265 = InputKind::UvcH265 {
+            index: None,
+            resolution: None,
+            framerate: None,
+        };
+        let mjpeg = InputKind::Mjpeg {
+            device: None,
+            resolution: None,
+            framerate: None,
+        };
+        assert_eq!(input_kind_decoder_codec(&h264), Some(DecoderCodec::H264));
+        assert_eq!(input_kind_decoder_codec(&h265), Some(DecoderCodec::H265));
+        assert_eq!(input_kind_decoder_codec(&mjpeg), Some(DecoderCodec::Mjpeg));
+        assert_eq!(
+            input_kind_decoder_codec(&InputKind::Camlink { device: None }),
+            None
+        );
+        assert_eq!(
+            input_kind_decoder_codec(&InputKind::HdmiV4l2 {
+                device: "/dev/hdmirx".into()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn device_kind_classifies_by_caps_and_driver_never_the_name() {
+        assert_eq!(
+            device_capture_kind(&video("Cam", "/dev/video0", &["video/x-h265"])),
+            CaptureDeviceKind::UvcH265
+        );
+        assert_eq!(
+            device_capture_kind(&video("Cam", "/dev/video0", &["video/x-h264"])),
+            CaptureDeviceKind::UvcH264
+        );
+        assert_eq!(
+            device_capture_kind(&video("Cam", "/dev/video0", &["image/jpeg"])),
+            CaptureDeviceKind::Mjpeg
+        );
+
+        // A USB "HDMI to USB-C" dongle delivering raw: HDMI is in the NAME but with
+        // no hdmirx kernel driver it must be classified USB (Camlink), not HDMI.
+        let rode = video("RODE HDMI to USB-C", "/dev/video0", &["video/x-raw"]);
+        assert_eq!(device_capture_kind(&rode), CaptureDeviceKind::Camlink);
+
+        // A real HDMI-RX capture is identified by its kernel driver.
+        let hdmi =
+            video("HDMI Capture", "/dev/video0", &["video/x-raw"]).with_hints(PlatformHints {
+                driver: Some("rk_hdmirx".into()),
+                ..Default::default()
+            });
+        assert_eq!(device_capture_kind(&hdmi), CaptureDeviceKind::Hdmi);
+
+        assert_eq!(
+            device_capture_kind(&DiscoveredDevice::audio("Mic", "hw:1")),
+            CaptureDeviceKind::Audio
+        );
+    }
+
+    #[tokio::test]
+    async fn list_devices_ids_are_all_accepted_switch_input_targets() {
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let devices = vec![
+            video("Cam H264", "/dev/video0", &["video/x-h264"]),
+            video("Cam MJPEG", "/dev/video2", &["image/jpeg"]),
+            video("Cam Raw", "/dev/video4", &["video/x-raw"]),
+            DiscoveredDevice::audio("Mic", "hw:1"),
+        ];
+        *engine.device_registry.lock() = registry_with_all(devices);
+
+        let listed = engine.list_devices(None).await.expect("list-devices ok");
+
+        // The switch-input / start.input_id targets a real-capture session accepts:
+        // every discovered video device id, plus the built-in test-pattern legs.
+        let mut accepted: std::collections::HashSet<String> =
+            capture_video_devices(&engine.device_registry.lock())
+                .iter()
+                .map(|d| d.id.clone())
+                .collect();
+        accepted.insert("a".to_string());
+        accepted.insert("b".to_string());
+
+        let video_ids: Vec<String> = listed
+            .devices
+            .iter()
+            .filter(|d| d.media_class == MediaClass::Video)
+            .map(|d| d.input_id.clone())
+            .collect();
+        assert_eq!(video_ids.len(), 3, "three video devices advertised");
+        for id in &video_ids {
+            assert!(
+                accepted.contains(id),
+                "list-devices id {id} is not an accepted switch-input target"
+            );
+        }
+        assert!(video_ids.contains(&"/dev/video0".to_string()));
+        assert!(video_ids.contains(&"/dev/video4".to_string()));
+    }
+
+    #[test]
+    fn uvc_h264_capture_leg_plus_encode_tail_is_source_decode_ladder_encode() {
+        let out = leg_output_caps(&Overrides::default());
+        let leg = graph::build_capture_leg(
+            &SourceSpec::build(InputKind::UvcH264 {
+                index: Some(0),
+                resolution: Some(Resolution::P1080),
+                framerate: None,
+                profile_high: false,
+            }),
+            Some("mppvideodec"),
+            &out,
+        );
+        let lf: Vec<&str> = leg.elements.iter().map(|e| e.factory.as_str()).collect();
+        let src = lf
+            .iter()
+            .position(|&e| e == "libuvch264src")
+            .expect("source");
+        let dec = lf
+            .iter()
+            .position(|&e| e == "mppvideodec")
+            .expect("ladder decoder");
+        assert!(src < dec, "source precedes the ladder decoder: {lf:?}");
+
+        let base = graph::build(
+            PlatformProfile::Rk3588,
+            SourceKind::TestPattern,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &Overrides::default(),
+        )
+        .expect("rk3588 encode base builds");
+        let tail = build_encode_tail_spec(&base, VideoCodec::H265).expect("encode tail");
+        let enc = tail
+            .role_index(Role::Encoder)
+            .expect("tail carries the encoder");
+        assert_eq!(
+            tail.elements[enc].factory, "mpph265enc",
+            "the leg feeds the shared hardware H.265 encoder through the switch"
+        );
+    }
+
+    #[test]
+    fn raw_family_leg_carries_no_decoder() {
+        let leg = graph::build_capture_leg(
+            &SourceSpec::build(InputKind::Camlink { device: None }),
+            None,
+            "video/x-raw,format=I420,width=640,height=480,framerate=30/1",
+        );
+        let lf: Vec<&str> = leg.elements.iter().map(|e| e.factory.as_str()).collect();
+        assert_eq!(lf.first(), Some(&"v4l2src"), "{lf:?}");
+        assert!(
+            !lf.iter().any(|&e| e.ends_with("dec")),
+            "no decode stage: {lf:?}"
+        );
     }
 }

@@ -22,7 +22,7 @@ pub mod spec;
 #[cfg(feature = "gst")]
 pub mod realize;
 
-pub use builder::build;
+pub use builder::{build, build_capture_leg};
 pub use config_mapping::{
     framerate_from_wire, framerate_to_wire, resolution_from_wire, resolution_to_wire, ParamsInvalid,
 };
