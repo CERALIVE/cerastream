@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use cerastream_core::preview::framing::decode_au_frame;
 use cerastream_core::preview::{
-    AccessUnit, AudioLevel, CodecConfig, LegControl, LevelThrottle, PreviewEvent, PreviewServer,
+    preview_bind_port, AccessUnit, AudioLevel, CodecConfig, LegControl, LevelThrottle,
+    PreviewEvent, PreviewServer,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
@@ -328,4 +329,57 @@ async fn preview_ws_session_contract() {
     if let Ok(path) = std::env::var("CERASTREAM_EVIDENCE_WS") {
         std::fs::write(path, evidence).expect("write evidence");
     }
+}
+
+/// Todo 13: `run.rs` resolves the bind port from `[preview] {enabled, port}` via
+/// `preview_bind_port`, then serves on it. A disabled preview (`enabled=false`,
+/// `port=None`/`0`) resolves to no listener; an enabled port serves a WebCodecs
+/// client its codec-config text frame before any binary access unit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_server_serves_config_first_on_resolved_port() {
+    assert_eq!(preview_bind_port(false, Some(9997)), None);
+    assert_eq!(preview_bind_port(true, None), None);
+    assert_eq!(preview_bind_port(true, Some(0)), None);
+
+    let server = Arc::new(PreviewServer::new(640, 360));
+    spawn_producer(server.publisher());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    assert_eq!(
+        preview_bind_port(true, Some(port)),
+        Some(port),
+        "an enabled config resolves to its configured port"
+    );
+    tokio::spawn(Arc::clone(&server).serve(listener));
+
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/"))
+        .await
+        .expect("connect");
+    let (mut write, mut read) = ws.split();
+    write
+        .send(Message::text(
+            r#"{"action":"start","tier":"webcodecs"}"#.to_string(),
+        ))
+        .await
+        .expect("send start");
+
+    // audio-level JSON frames may interleave before the first keyframe; the
+    // contract is only that codec-config precedes any binary access unit.
+    let mut config: Option<serde_json::Value> = None;
+    while let Some(msg) = recv_timeout(&mut read).await {
+        match msg {
+            Message::Text(text) => {
+                let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+                if value["type"] == "codec-config" {
+                    config = Some(value);
+                    break;
+                }
+            }
+            Message::Binary(_) => panic!("a binary access unit arrived before codec-config"),
+            _ => {}
+        }
+    }
+    let config = config.expect("codec-config text frame received");
+    assert_eq!(config["type"], "codec-config");
+    assert_eq!(config["tier"], "webcodecs");
 }

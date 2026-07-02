@@ -24,7 +24,7 @@ pub mod webrtc;
 pub use framing::{AccessUnit, CodecConfig};
 pub use leg::{splice_preview, PreviewEncode, PreviewLegSpec, PREVIEW_HEIGHT, PREVIEW_WIDTH};
 pub use levels::{AudioLevel, LevelThrottle};
-pub use server::{LegControl, NoopLeg, PreviewEvent, PreviewServer};
+pub use server::{preview_bind_port, LegControl, NoopLeg, PreviewEvent, PreviewServer};
 pub use session::{LegState, PreviewTier, SessionId, SessionRegistry};
 pub use webrtc::{
     IceCandidate, PreviewFailureReason, RemoteSessionError, RemoteSessionEvent,

@@ -271,3 +271,21 @@ fn platform_set_roundtrips_through_toml() {
     let reparsed = Config::from_toml_str(&toml).expect("re-parse");
     assert_eq!(reparsed.platform.hardware.as_deref(), Some("jetson"));
 }
+
+#[test]
+fn preview_port_defaults_to_9997() {
+    assert_eq!(Config::default().preview.port, Some(9997));
+    let cfg = Config::from_toml_str("[preview]\nenabled = true\n").expect("parse");
+    assert_eq!(cfg.preview.port, Some(9997));
+}
+
+#[test]
+fn preview_port_none_is_omitted_from_serialization() {
+    let mut cfg = Config::default();
+    cfg.preview.port = None;
+    let toml = cfg.to_toml_string().expect("serialize");
+    assert!(
+        !toml.contains("port ="),
+        "a disabled preview port must be omitted from serialization:\n{toml}"
+    );
+}

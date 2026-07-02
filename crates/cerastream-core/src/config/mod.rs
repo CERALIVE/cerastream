@@ -192,10 +192,21 @@ pub const DEF_PREVIEW_STUN_SERVER: &str = "stun://stun.l.google.com:19302";
 /// Default cap on concurrent remote (webrtc) preview sessions.
 pub const DEF_MAX_REMOTE_PREVIEWS: usize = 2;
 
+/// Default TCP port the local WebCodecs/MSE preview WebSocket server binds
+/// (`run.rs`, Todo 13). Mirrors CeraUI's `DEFAULT_PREVIEW_PORT` in
+/// `apps/frontend/src/lib/env/index.ts` (the browser dials `ws://<host>:9997`).
+/// `port = None` (or `0`) disables the bind entirely; `enabled = false` does too.
+pub const DEF_PREVIEW_PORT: u16 = 9997;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PreviewConfig {
     pub enabled: bool,
+    /// TCP port for the local preview WebSocket server. `None`/`0` skips the bind
+    /// (as does `enabled = false`); defaults to [`DEF_PREVIEW_PORT`]. Additive
+    /// (Todo 13) — an old config without the key keeps the default via serde.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     pub tier: PreviewTier,
     /// STUN URI for the remote (webrtc) tier; `None` is host-candidate-only.
     pub stun_server: Option<String>,
@@ -207,6 +218,7 @@ impl Default for PreviewConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            port: Some(DEF_PREVIEW_PORT),
             tier: PreviewTier::default(),
             stun_server: Some(DEF_PREVIEW_STUN_SERVER.to_string()),
             max_remote_sessions: DEF_MAX_REMOTE_PREVIEWS,

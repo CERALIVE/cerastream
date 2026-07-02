@@ -33,6 +33,7 @@ socket_dir = "/run/cerastream"   # control.sock / preview.sock live here
 
 [preview]
 enabled             = true
+port                = 9997                             # local preview WS port (None/0 or enabled=false disables the bind)
 tier                = "webcodecs"                      # webcodecs | webrtc
 stun_server         = "stun://stun.l.google.com:19302" # remote (webrtc) tier only
 max_remote_sessions = 2

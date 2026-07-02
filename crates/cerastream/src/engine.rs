@@ -59,10 +59,10 @@ use cerastream_ipc::messages::{
     clamp_audio_delay_ms_signed, AppliedBitrate, AudioConfig, BalancerAlgorithm, BitrateRangeCaps,
     CaptureCap, CaptureDevice, CaptureDeviceKind, EncoderCaps, GetCapabilitiesResult,
     LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
-    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams,
-    ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
-    StopResult, StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
-    SwitchInputResult, VideoCodec as WireVideoCodec, VideoSourceCap,
+    PreviewAvailability, PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport,
+    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams,
+    StartResult, StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult,
+    SwitchInputParams, SwitchInputResult, VideoCodec as WireVideoCodec, VideoSourceCap,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::{
@@ -1098,6 +1098,10 @@ pub struct Engine {
     remote_preview: Mutex<RemoteSessionManager>,
     /// STUN config the remote tier hands to `webrtcbin` (from the unified config).
     stun: StunConfig,
+    /// Local preview WebSocket availability (enabled/port/bound), set once by
+    /// `run.rs` after it attempts the bind, and reported verbatim on
+    /// `get-capabilities` (Todo 13). Unset (tests, no server) reports `None`.
+    preview_availability: OnceLock<PreviewAvailability>,
     /// Committed snapshot `list-devices` reads. The hotplug `GstDeviceMonitor`
     /// (`cerastream-core::sources`) feeds it; the engine only reads — it never
     /// probes hardware, and reports an empty list until a monitor commits.
@@ -1147,6 +1151,7 @@ impl Engine {
             origin: Instant::now(),
             remote_preview: Mutex::new(RemoteSessionManager::with_capacity(max_remote)),
             stun,
+            preview_availability: OnceLock::new(),
             device_registry: Mutex::new(DeviceRegistry::new(Arc::new(NullSink))),
             buffering: Mutex::new(BufferingState::default()),
             lifecycle: tokio::sync::Mutex::new(()),
@@ -1159,6 +1164,13 @@ impl Engine {
     /// once, after the server is built and before it serves.
     pub fn set_bus(&self, bus: EventBus) {
         let _ = self.bus.set(bus);
+    }
+
+    /// Record the local preview WebSocket bind outcome so `get-capabilities`
+    /// reports it (Todo 13). Called once by `run.rs`; a failed/absent bind still
+    /// reports `bound: false` (never blocks `READY=1`).
+    pub fn set_preview_availability(&self, availability: PreviewAvailability) {
+        let _ = self.preview_availability.set(availability);
     }
 
     fn publish(&self, event: Event) {
@@ -2177,7 +2189,7 @@ impl EngineControl for Engine {
             profile_catalog_version: Some(
                 cerastream_ipc::constants::PROFILE_CATALOG_VERSION.to_owned(),
             ),
-            preview: None,
+            preview: self.preview_availability.get().cloned(),
         })
     }
 }
