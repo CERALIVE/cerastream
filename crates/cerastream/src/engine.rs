@@ -872,6 +872,286 @@ fn splice_capture_leg(
     realize_capture_leg(pipeline, switch, &leg, index)
 }
 
+/// The network ingest source of a capture intent, if any: rtmp/srt map to their
+/// [`InputKind`] (and the [`SourceKind`] that names the leg); every other intent
+/// is `None` (handled by the hardware/test-pattern path).
+fn network_leg(intent: CaptureIntent) -> Option<(SourceKind, InputKind)> {
+    match intent {
+        CaptureIntent::Explicit(kind @ SourceKind::RtmpLocalhost) => {
+            Some((kind, InputKind::RtmpLocalhost))
+        }
+        CaptureIntent::Explicit(kind @ SourceKind::SrtPort4000) => {
+            Some((kind, InputKind::SrtIngest { port: 4000 }))
+        }
+        _ => None,
+    }
+}
+
+/// Whether to route a network source's embedded audio into the program mux: a
+/// network ingest kind AND no configured `audio.device`. An explicit ALSA device
+/// keeps the existing ALSA/test-tone path, byte-identical to today.
+fn network_embedded_audio_enabled(kind: &InputKind, audio: Option<&AudioConfig>) -> bool {
+    let is_network = matches!(kind, InputKind::RtmpLocalhost | InputKind::SrtIngest { .. });
+    let has_device = audio
+        .and_then(|a| a.device.as_deref())
+        .map(str::trim)
+        .is_some_and(|d| !d.is_empty());
+    is_network && !has_device
+}
+
+/// The engine-default audio encode chain for a network embedded-audio branch: the
+/// codec's encoder + parser factories, resolved through the same
+/// [`graph::builder::audio_encoder_element`] authority the ALSA path uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NetworkAudioBranch {
+    encoder: &'static str,
+    parser: &'static str,
+}
+
+fn resolve_network_audio_branch(audio: Option<&AudioConfig>) -> NetworkAudioBranch {
+    let codec = resolve_audio_codec(audio.and_then(|a| a.codec.as_deref()));
+    NetworkAudioBranch {
+        encoder: graph::builder::audio_encoder_element(codec, false),
+        parser: match codec {
+            AudioCodec::Opus => "opusparse",
+            AudioCodec::Aac => "aacparse",
+        },
+    }
+}
+
+/// Media kind of a demuxer src pad, classified by pad name (flvdemux `video`/
+/// `audio`) then by caps (decodebin's caps-typed `src_%u`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetworkMedia {
+    Video,
+    Audio,
+    Unknown,
+}
+
+fn network_pad_media(pad: &gst::Pad) -> NetworkMedia {
+    let name = pad.name();
+    if name.starts_with("video") {
+        return NetworkMedia::Video;
+    }
+    if name.starts_with("audio") {
+        return NetworkMedia::Audio;
+    }
+    let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+    match caps.structure(0).map(gst::structure::StructureRef::name) {
+        Some(n) if n.starts_with("video/") => NetworkMedia::Video,
+        Some(n) if n.starts_with("audio/") => NetworkMedia::Audio,
+        _ => NetworkMedia::Unknown,
+    }
+}
+
+/// Whether the first structure of `caps` is a raw (already-decoded) media type.
+fn caps_is_raw(caps: &gst::Caps) -> bool {
+    caps.structure(0).is_some_and(|s| {
+        let name = s.name();
+        name.starts_with("video/x-raw") || name.starts_with("audio/x-raw")
+    })
+}
+
+/// Build the source + demuxer head for a network ingest kind, mirroring
+/// [`SourceSpec`]'s rtmp (`rtmpsrc ! flvdemux`) and srt (`udpsrc ! decodebin`) legs.
+fn network_source_elements(kind: &InputKind) -> Result<(gst::Element, gst::Element), EngineError> {
+    match kind {
+        InputKind::RtmpLocalhost => {
+            let src = make("rtmpsrc")?;
+            src.set_property_from_str("location", "rtmp://127.0.0.1/publish/live");
+            Ok((src, make("flvdemux")?))
+        }
+        InputKind::SrtIngest { port } => {
+            let src = make("udpsrc")?;
+            src.set_property_from_str("uri", &format!("udp://127.0.0.1:{port}"));
+            src.set_property_from_str("buffer-size", "8388608");
+            Ok((src, make("decodebin")?))
+        }
+        _ => Err(EngineError::Internal(
+            "network_source_elements called with a non-network kind".to_string(),
+        )),
+    }
+}
+
+/// Pre-build the network video branch into a fresh `fallbackswitch` sink pad
+/// (`videoconvert → videoscale → videorate → capsfilter → queue`), returning the
+/// branch head's sink pad (where the demux video pad links, after a decode step
+/// when compressed) and the switch sink pad (the leg id).
+fn build_network_video_branch(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    caps: &gst::Caps,
+    index: usize,
+) -> Result<(gst::Pad, gst::Pad), EngineError> {
+    let convert = make("videoconvert")?;
+    let scale = make("videoscale")?;
+    let rate = make("videorate")?;
+    let capsfilter = make("capsfilter")?;
+    capsfilter.set_property("caps", caps);
+    let queue = make("queue")?;
+
+    for e in [&convert, &scale, &rate, &capsfilter, &queue] {
+        pipeline
+            .add(e)
+            .map_err(|err| EngineError::Internal(format!("add network video element: {err}")))?;
+    }
+    link(&convert, &scale)?;
+    link(&scale, &rate)?;
+    link(&rate, &capsfilter)?;
+    link(&capsfilter, &queue)?;
+
+    let sink_pad = switch.request_pad_simple("sink_%u").ok_or_else(|| {
+        EngineError::Internal("fallbackswitch denied a network video sink pad".to_string())
+    })?;
+    sink_pad.set_property("priority", u32::try_from(index).unwrap_or(u32::MAX));
+    let queue_src = queue
+        .static_pad("src")
+        .ok_or_else(|| EngineError::Internal("network video queue has no src pad".to_string()))?;
+    queue_src
+        .link(&sink_pad)
+        .map_err(|e| EngineError::Internal(format!("link network video into switch: {e}")))?;
+
+    let head_sink = convert
+        .static_pad("sink")
+        .ok_or_else(|| EngineError::Internal("videoconvert has no sink pad".to_string()))?;
+    Ok((head_sink, sink_pad))
+}
+
+/// Splice the embedded-audio encode chain into the program mux when a network
+/// source's audio pad appears: `(decode when compressed →) audioconvert →
+/// audioresample → capsfilter → encoder → parser → mpegtsmux.sink_%d`. Built
+/// lazily on pad-added so a video-only publish never leaves the mux a stalled,
+/// buffer-less audio request pad. Returns the mux request sink pad.
+fn attach_embedded_audio(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    branch: &NetworkAudioBranch,
+    src_pad: &gst::Pad,
+) -> Result<gst::Pad, EngineError> {
+    let convert = make("audioconvert")?;
+    let resample = make("audioresample")?;
+    let capsfilter = make("capsfilter")?;
+    let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS)
+        .map_err(|e| EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}")))?;
+    capsfilter.set_property("caps", &caps);
+    let encoder = make(branch.encoder)?;
+    let parser = make(branch.parser)?;
+
+    for e in [&convert, &resample, &capsfilter, &encoder, &parser] {
+        pipeline
+            .add(e)
+            .map_err(|err| EngineError::Internal(format!("add embedded audio element: {err}")))?;
+        e.sync_state_with_parent()
+            .map_err(|err| EngineError::Internal(format!("sync embedded audio element: {err}")))?;
+    }
+    link(&convert, &resample)?;
+    link(&resample, &capsfilter)?;
+    link(&capsfilter, &encoder)?;
+    link(&encoder, &parser)?;
+
+    let mux_sink = mux.request_pad_simple("sink_%d").ok_or_else(|| {
+        EngineError::Internal("mpegtsmux denied an embedded audio sink pad".to_string())
+    })?;
+    let parser_src = parser
+        .static_pad("src")
+        .ok_or_else(|| EngineError::Internal("audio parser has no src pad".to_string()))?;
+    parser_src
+        .link(&mux_sink)
+        .map_err(|e| EngineError::Internal(format!("link embedded audio into mux: {e}")))?;
+
+    let head_sink = convert
+        .static_pad("sink")
+        .ok_or_else(|| EngineError::Internal("audioconvert has no sink pad".to_string()))?;
+    link_dynamic_source_pad(pipeline, src_pad, &head_sink)?;
+    Ok(mux_sink)
+}
+
+/// Link a dynamic demuxer src `pad` into `dest` (a branch head sink pad),
+/// inserting a `decodebin` decode step first when the pad carries a compressed
+/// format (flvdemux audio/video pads); a raw pad (srt's `decodebin` already
+/// decoded) links straight through.
+fn link_dynamic_source_pad(
+    pipeline: &gst::Pipeline,
+    pad: &gst::Pad,
+    dest: &gst::Pad,
+) -> Result<(), EngineError> {
+    let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+    if caps_is_raw(&caps) {
+        pad.link(dest)
+            .map_err(|e| EngineError::Internal(format!("link raw source pad: {e}")))?;
+        return Ok(());
+    }
+    let decode = make("decodebin")?;
+    pipeline
+        .add(&decode)
+        .map_err(|e| EngineError::Internal(format!("add audio decodebin: {e}")))?;
+    decode
+        .sync_state_with_parent()
+        .map_err(|e| EngineError::Internal(format!("sync audio decodebin: {e}")))?;
+    let decode_sink = decode
+        .static_pad("sink")
+        .ok_or_else(|| EngineError::Internal("decodebin has no sink pad".to_string()))?;
+    pad.link(&decode_sink)
+        .map_err(|e| EngineError::Internal(format!("link compressed source pad: {e}")))?;
+    let dest = dest.clone();
+    decode.connect_pad_added(move |_, decoded| {
+        let _ = decoded.link(&dest);
+    });
+    Ok(())
+}
+
+/// Realize a network ingest source (rtmp/srt) onto the program pipeline: add the
+/// source + demuxer, pre-build the video branch into a fresh switch sink pad, and
+/// install a demuxer `pad-added` handler routing the dynamic video pad into that
+/// branch and — in embedded-audio mode — the dynamic audio pad into a lazily-built
+/// encode chain terminating in an `mpegtsmux` request pad. Returns the switch sink
+/// pad (the leg's id pad). The handler weak-holds the pipeline so the closure never
+/// forms a parent-child reference cycle with it.
+fn splice_network_leg(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    mux: &gst::Element,
+    kind: &InputKind,
+    caps: &gst::Caps,
+    index: usize,
+    audio: Option<NetworkAudioBranch>,
+) -> Result<gst::Pad, EngineError> {
+    let (source, demux) = network_source_elements(kind)?;
+    for e in [&source, &demux] {
+        pipeline
+            .add(e)
+            .map_err(|err| EngineError::Internal(format!("add network source element: {err}")))?;
+    }
+    link(&source, &demux)?;
+
+    let (video_head, switch_pad) = build_network_video_branch(pipeline, switch, caps, index)?;
+
+    let pipeline_weak = pipeline.downgrade();
+    let mux = mux.clone();
+    demux.connect_pad_added(move |_demux, pad| {
+        let Some(pipeline) = pipeline_weak.upgrade() else {
+            return;
+        };
+        match network_pad_media(pad) {
+            NetworkMedia::Video => {
+                if let Err(e) = link_dynamic_source_pad(&pipeline, pad, &video_head) {
+                    eprintln!("network video pad link failed: {e}");
+                }
+            }
+            NetworkMedia::Audio => {
+                if let Some(branch) = audio.as_ref() {
+                    if let Err(e) = attach_embedded_audio(&pipeline, &mux, branch, pad) {
+                        eprintln!("embedded audio pad link failed: {e}");
+                    }
+                }
+            }
+            NetworkMedia::Unknown => {}
+        }
+    });
+
+    Ok(switch_pad)
+}
+
 fn capture_video_devices(registry: &DeviceRegistry) -> Vec<DiscoveredDevice> {
     registry
         .list()
@@ -1395,17 +1675,45 @@ impl Engine {
         let switch = pipeline.by_name(VIDEO_SWITCH_NAME).ok_or_else(|| {
             EngineError::Internal("realized graph has no video switch".to_string())
         })?;
+        let mux = pipeline
+            .by_name("mux")
+            .ok_or_else(|| EngineError::Internal("realized graph has no program mux".to_string()))?;
 
         let out_caps = leg_output_caps(&overrides);
         let caps = gst::Caps::from_str(&out_caps)
             .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
 
         let mut legs = Vec::new();
-        // Real capture legs — one per discovered video device — spliced onto the
-        // same fallbackswitch, so every `list-devices` id is a valid switch-input
-        // target (single id namespace). A test-pattern intent (or a device-less
-        // host) builds none, so the CI path stays exactly the two test legs.
-        if !matches!(intent, CaptureIntent::TestPattern) {
+        // A network ingest source (rtmp/srt) is one dynamic-pad leg spliced onto the
+        // same fallbackswitch; in embedded-audio mode its demuxed audio also feeds
+        // the program mux (Todo 21). A splice failure (missing plugin) degrades to
+        // the test-pattern fallback — start never fails on a best-effort leg.
+        if let Some((source_kind, net_kind)) = network_leg(intent) {
+            let audio_branch = network_embedded_audio_enabled(&net_kind, params.audio.as_ref())
+                .then(|| resolve_network_audio_branch(params.audio.as_ref()));
+            match splice_network_leg(
+                &pipeline,
+                &switch,
+                &mux,
+                &net_kind,
+                &caps,
+                legs.len(),
+                audio_branch,
+            ) {
+                Ok(pad) => legs.push(Leg {
+                    id: source_kind.as_str().to_string(),
+                    sink_pad: pad,
+                }),
+                Err(e) => eprintln!(
+                    "network ingest '{}' unavailable, skipping: {e}",
+                    source_kind.as_str()
+                ),
+            }
+        } else if !matches!(intent, CaptureIntent::TestPattern) {
+            // Real capture legs — one per discovered video device — spliced onto the
+            // same fallbackswitch, so every `list-devices` id is a valid switch-input
+            // target (single id namespace). A test-pattern intent (or a device-less
+            // host) builds none, so the CI path stays exactly the two test legs.
             let devices = capture_video_devices(&self.device_registry.lock());
             let selected = params.input_id.as_deref();
             let build = CaptureLegBuild {
@@ -2333,6 +2641,7 @@ impl EngineControl for Engine {
                 cerastream_ipc::constants::PROFILE_CATALOG_VERSION.to_owned(),
             ),
             preview: self.preview_availability.get().cloned(),
+            network_embedded_audio: Some(true),
         })
     }
 }
@@ -3993,6 +4302,128 @@ mod tests {
     }
 
     #[test]
+    fn embedded_audio_pad_links_into_mpegtsmux_request_pad() {
+        use std::str::FromStr;
+
+        use gstreamer::prelude::*;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP embedded_audio_pad_links_into_mpegtsmux: gstreamer init failed");
+            return;
+        }
+        for f in [
+            "mpegtsmux",
+            "audiotestsrc",
+            "capsfilter",
+            "audioconvert",
+            "audioresample",
+            "opusenc",
+            "opusparse",
+        ] {
+            if gstreamer::ElementFactory::find(f).is_none() {
+                eprintln!("SKIP embedded_audio_pad_links_into_mpegtsmux: '{f}' unavailable");
+                return;
+            }
+        }
+
+        let pipeline = gstreamer::Pipeline::new();
+        let mux = gstreamer::ElementFactory::make("mpegtsmux")
+            .build()
+            .expect("mpegtsmux");
+        pipeline.add(&mux).expect("add mux");
+
+        let src = gstreamer::ElementFactory::make("audiotestsrc")
+            .build()
+            .expect("audiotestsrc");
+        let caps_el = gstreamer::ElementFactory::make("capsfilter")
+            .build()
+            .expect("capsfilter");
+        let caps = gstreamer::Caps::from_str(super::DEFAULT_AUDIO_CAPS).expect("audio caps");
+        caps_el.set_property("caps", &caps);
+        pipeline.add(&src).expect("add audiotestsrc");
+        pipeline.add(&caps_el).expect("add capsfilter");
+        src.link(&caps_el).expect("link audiotestsrc -> capsfilter");
+        let audio_pad = caps_el.static_pad("src").expect("capsfilter src pad");
+
+        let before = mux.sink_pads().len();
+        let branch = super::NetworkAudioBranch {
+            encoder: "opusenc",
+            parser: "opusparse",
+        };
+        let mux_sink = super::attach_embedded_audio(&pipeline, &mux, &branch, &audio_pad)
+            .expect("embedded audio splices into the mux");
+
+        assert_eq!(
+            mux.sink_pads().len(),
+            before + 1,
+            "the program mux gained exactly one audio request sink pad"
+        );
+        assert!(
+            mux.sink_pads().iter().any(|p| p.name() == mux_sink.name()),
+            "the returned pad is the muxer's new audio sink pad"
+        );
+        assert!(
+            audio_pad.is_linked(),
+            "the source audio pad linked into the encode branch"
+        );
+
+        let _ = pipeline.set_state(gstreamer::State::Null);
+    }
+
+    #[test]
+    fn network_video_branch_requests_a_switch_sink_pad() {
+        use std::str::FromStr;
+
+        use gstreamer::prelude::*;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP network_video_branch: gstreamer init failed");
+            return;
+        }
+        for f in [
+            "fallbackswitch",
+            "videoconvert",
+            "videoscale",
+            "videorate",
+            "capsfilter",
+            "queue",
+        ] {
+            if gstreamer::ElementFactory::find(f).is_none() {
+                eprintln!("SKIP network_video_branch: '{f}' unavailable");
+                return;
+            }
+        }
+
+        let pipeline = gstreamer::Pipeline::new();
+        let switch = gstreamer::ElementFactory::make("fallbackswitch")
+            .build()
+            .expect("fallbackswitch");
+        pipeline.add(&switch).expect("add switch");
+        let caps = gstreamer::Caps::from_str(OUTPUT_CAPS).expect("output caps");
+
+        let before = switch.sink_pads().len();
+        let (head, switch_pad) = super::build_network_video_branch(&pipeline, &switch, &caps, 0)
+            .expect("network video branch splices into the switch");
+
+        assert_eq!(
+            switch.sink_pads().len(),
+            before + 1,
+            "the switch gained exactly one network video sink pad"
+        );
+        assert!(
+            switch.sink_pads().iter().any(|p| p.name() == switch_pad.name()),
+            "the returned pad is the switch's new sink pad"
+        );
+        assert_eq!(
+            head.direction(),
+            gstreamer::PadDirection::Sink,
+            "the branch head sink pad awaits the demux video pad"
+        );
+
+        let _ = pipeline.set_state(gstreamer::State::Null);
+    }
+
+    #[test]
     fn audio_plan_absent_is_test_tones_identical_to_legacy() {
         let plan = super::plan_audio_switch(None);
         assert_eq!(
@@ -5455,13 +5886,14 @@ mod capture_source_tests {
     use cerastream_hal::{DecoderCodec, HardwareKind};
     use cerastream_ipc::engine::EngineControl;
     use cerastream_ipc::error::EngineError;
-    use cerastream_ipc::messages::{CaptureDeviceKind, MediaClass};
+    use cerastream_ipc::messages::{AudioConfig, CaptureDeviceKind, MediaClass};
 
     use super::{
         auto_input_kind, build_encode_tail_spec, capture_family_from_caps,
         capture_intent_from_pipeline, capture_video_devices, device_capture_kind,
-        explicit_input_kind, input_kind_decoder_codec, leg_output_caps, resolve_input_kind,
-        CaptureFamily, CaptureIntent, Engine,
+        explicit_input_kind, input_kind_decoder_codec, leg_output_caps, network_embedded_audio_enabled,
+        network_leg, resolve_input_kind, resolve_network_audio_branch, CaptureFamily, CaptureIntent,
+        Engine,
     };
 
     fn caps_with(media: &[&str]) -> CapsSummary {
@@ -5748,5 +6180,74 @@ mod capture_source_tests {
             !lf.iter().any(|&e| e.ends_with("dec")),
             "no decode stage: {lf:?}"
         );
+    }
+
+    #[test]
+    fn network_leg_maps_only_rtmp_and_srt_intents() {
+        assert_eq!(
+            network_leg(CaptureIntent::Explicit(SourceKind::RtmpLocalhost)),
+            Some((SourceKind::RtmpLocalhost, InputKind::RtmpLocalhost))
+        );
+        assert_eq!(
+            network_leg(CaptureIntent::Explicit(SourceKind::SrtPort4000)),
+            Some((SourceKind::SrtPort4000, InputKind::SrtIngest { port: 4000 }))
+        );
+        assert_eq!(network_leg(CaptureIntent::Explicit(SourceKind::Hdmi)), None);
+        assert_eq!(network_leg(CaptureIntent::TestPattern), None);
+        assert_eq!(network_leg(CaptureIntent::Auto), None);
+    }
+
+    #[test]
+    fn embedded_audio_gates_on_network_kind_and_absent_device() {
+        let rtmp = InputKind::RtmpLocalhost;
+        let srt = InputKind::SrtIngest { port: 4000 };
+        let hdmi = InputKind::HdmiV4l2 {
+            device: "/dev/hdmirx".into(),
+        };
+
+        assert!(network_embedded_audio_enabled(&rtmp, None));
+        assert!(network_embedded_audio_enabled(&srt, None));
+        assert!(network_embedded_audio_enabled(
+            &rtmp,
+            Some(&AudioConfig::default())
+        ));
+        // A blank/whitespace device is not a real ALSA selection — still embedded.
+        assert!(network_embedded_audio_enabled(
+            &rtmp,
+            Some(&AudioConfig {
+                device: Some("  ".into()),
+                ..Default::default()
+            })
+        ));
+
+        assert!(!network_embedded_audio_enabled(
+            &rtmp,
+            Some(&AudioConfig {
+                device: Some("hw:1".into()),
+                ..Default::default()
+            })
+        ));
+        assert!(!network_embedded_audio_enabled(&hdmi, None));
+    }
+
+    #[test]
+    fn network_audio_branch_resolves_encoder_and_parser_by_codec() {
+        let default = resolve_network_audio_branch(None);
+        assert_eq!(default.encoder, "voaacenc");
+        assert_eq!(default.parser, "aacparse");
+
+        let opus = resolve_network_audio_branch(Some(&AudioConfig {
+            codec: Some("opus".into()),
+            ..Default::default()
+        }));
+        assert_eq!(opus.encoder, "opusenc");
+        assert_eq!(opus.parser, "opusparse");
+
+        let aac = resolve_network_audio_branch(Some(&AudioConfig {
+            codec: Some("aac".into()),
+            ..Default::default()
+        }));
+        assert_eq!(aac.encoder, "voaacenc");
+        assert_eq!(aac.parser, "aacparse");
     }
 }

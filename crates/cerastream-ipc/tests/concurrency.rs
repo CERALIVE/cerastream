@@ -111,6 +111,7 @@ impl EngineControl for NoopEngine {
             supported_profiles: None,
             profile_catalog_version: None,
             preview: None,
+            network_embedded_audio: None,
         })
     }
 }
