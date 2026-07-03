@@ -12,7 +12,7 @@
 //! (`docs/ARCHITECTURE.md` §8).
 
 use cerastream_core::graph::{Framerate, Resolution};
-use cerastream_core::sources::InputKind;
+use cerastream_core::sources::{InputKind, SRT_INGEST_DEFAULT_PORT};
 
 use crate::types::VideoSourceDescriptor;
 
@@ -25,9 +25,6 @@ use crate::types::VideoSourceDescriptor;
 /// device classification keys on the kernel driver, not the product name (see
 /// `cerastream/src/engine.rs::device_capture_kind`).
 const HDMI_DEFAULT_NODE: &str = "/dev/hdmirx";
-
-/// Default SRT loopback re-ingest port (CeraUI's "SRT ingest on port 4000").
-const SRT_INGEST_DEFAULT_PORT: u16 = 4000;
 
 /// A 1080p, audio-capable source descriptor. Every source in CeraUI's
 /// `pipeline-sources.ts` is audio-capable with a `1080p` default resolution;

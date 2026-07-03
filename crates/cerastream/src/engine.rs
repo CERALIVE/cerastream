@@ -45,8 +45,8 @@ use cerastream_core::preview::{
     RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput, StunConfig,
 };
 use cerastream_core::sources::{
-    CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, InputKind, NullSink,
-    SourceSpec,
+    srt_ingest_uri, CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, InputKind,
+    NullSink, SourceSpec, SRT_INGEST_DEFAULT_PORT,
 };
 use cerastream_core::switching::{
     AudioSwitchGraph, SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS,
@@ -690,7 +690,9 @@ fn explicit_input_kind(
             framerate,
         },
         SourceKind::RtmpLocalhost => InputKind::RtmpLocalhost,
-        SourceKind::SrtPort4000 => InputKind::SrtIngest { port: 4000 },
+        SourceKind::SrtPort4000 => InputKind::SrtIngest {
+            port: SRT_INGEST_DEFAULT_PORT,
+        },
         SourceKind::TestPattern | SourceKind::AudioOnly | SourceKind::Decklink => {
             return Err(EngineError::ParamsInvalid(format!(
                 "pipeline '{}' is not a discoverable video capture family",
@@ -880,9 +882,12 @@ fn network_leg(intent: CaptureIntent) -> Option<(SourceKind, InputKind)> {
         CaptureIntent::Explicit(kind @ SourceKind::RtmpLocalhost) => {
             Some((kind, InputKind::RtmpLocalhost))
         }
-        CaptureIntent::Explicit(kind @ SourceKind::SrtPort4000) => {
-            Some((kind, InputKind::SrtIngest { port: 4000 }))
-        }
+        CaptureIntent::Explicit(kind @ SourceKind::SrtPort4000) => Some((
+            kind,
+            InputKind::SrtIngest {
+                port: SRT_INGEST_DEFAULT_PORT,
+            },
+        )),
         _ => None,
     }
 }
@@ -953,7 +958,11 @@ fn caps_is_raw(caps: &gst::Caps) -> bool {
 }
 
 /// Build the source + demuxer head for a network ingest kind, mirroring
-/// [`SourceSpec`]'s rtmp (`rtmpsrc ! flvdemux`) and srt (`udpsrc ! decodebin`) legs.
+/// [`SourceSpec`]'s rtmp (`rtmpsrc ! flvdemux`) and srt (`srtsrc ! decodebin`) legs.
+/// The SRT leg is an `srtsrc` CALLER pulling the pinned loopback MediaMTX URI —
+/// `auto-reconnect` on and `wait-for-connection` off so a down/absent publisher
+/// never blocks PLAYING; `decodebin` demuxes the muxed MPEG-TS so embedded audio
+/// survives into the program mux.
 fn network_source_elements(kind: &InputKind) -> Result<(gst::Element, gst::Element), EngineError> {
     match kind {
         InputKind::RtmpLocalhost => {
@@ -962,9 +971,11 @@ fn network_source_elements(kind: &InputKind) -> Result<(gst::Element, gst::Eleme
             Ok((src, make("flvdemux")?))
         }
         InputKind::SrtIngest { port } => {
-            let src = make("udpsrc")?;
-            src.set_property_from_str("uri", &format!("udp://127.0.0.1:{port}"));
-            src.set_property_from_str("buffer-size", "8388608");
+            let src = make("srtsrc")?;
+            src.set_property_from_str("uri", &srt_ingest_uri(*port));
+            src.set_property_from_str("mode", "caller");
+            src.set_property_from_str("auto-reconnect", "true");
+            src.set_property_from_str("wait-for-connection", "false");
             Ok((src, make("decodebin")?))
         }
         _ => Err(EngineError::Internal(
@@ -5881,7 +5892,7 @@ mod capture_source_tests {
     };
     use cerastream_core::sources::{
         CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, InputKind, NullSink,
-        PlatformHints, SourceSpec,
+        PlatformHints, SourceSpec, SRT_INGEST_DEFAULT_PORT,
     };
     use cerastream_hal::{DecoderCodec, HardwareKind};
     use cerastream_ipc::engine::EngineControl;
@@ -5892,8 +5903,8 @@ mod capture_source_tests {
         auto_input_kind, build_encode_tail_spec, capture_family_from_caps,
         capture_intent_from_pipeline, capture_video_devices, device_capture_kind,
         explicit_input_kind, input_kind_decoder_codec, leg_output_caps, network_embedded_audio_enabled,
-        network_leg, resolve_input_kind, resolve_network_audio_branch, CaptureFamily, CaptureIntent,
-        Engine,
+        network_leg, network_source_elements, resolve_input_kind, resolve_network_audio_branch,
+        CaptureFamily, CaptureIntent, Engine,
     };
 
     fn caps_with(media: &[&str]) -> CapsSummary {
@@ -6190,7 +6201,12 @@ mod capture_source_tests {
         );
         assert_eq!(
             network_leg(CaptureIntent::Explicit(SourceKind::SrtPort4000)),
-            Some((SourceKind::SrtPort4000, InputKind::SrtIngest { port: 4000 }))
+            Some((
+                SourceKind::SrtPort4000,
+                InputKind::SrtIngest {
+                    port: SRT_INGEST_DEFAULT_PORT
+                }
+            ))
         );
         assert_eq!(network_leg(CaptureIntent::Explicit(SourceKind::Hdmi)), None);
         assert_eq!(network_leg(CaptureIntent::TestPattern), None);
@@ -6200,7 +6216,9 @@ mod capture_source_tests {
     #[test]
     fn embedded_audio_gates_on_network_kind_and_absent_device() {
         let rtmp = InputKind::RtmpLocalhost;
-        let srt = InputKind::SrtIngest { port: 4000 };
+        let srt = InputKind::SrtIngest {
+            port: SRT_INGEST_DEFAULT_PORT,
+        };
         let hdmi = InputKind::HdmiV4l2 {
             device: "/dev/hdmirx".into(),
         };
@@ -6249,5 +6267,37 @@ mod capture_source_tests {
         }));
         assert_eq!(aac.encoder, "voaacenc");
         assert_eq!(aac.parser, "aacparse");
+    }
+
+    #[test]
+    fn network_source_elements_builds_srtsrc_caller_for_srt_ingest() {
+        use gstreamer::prelude::*;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP network_source_elements_builds_srtsrc_caller: gstreamer init failed");
+            return;
+        }
+        for f in ["srtsrc", "decodebin"] {
+            if gstreamer::ElementFactory::find(f).is_none() {
+                eprintln!("SKIP network_source_elements_builds_srtsrc_caller: '{f}' unavailable");
+                return;
+            }
+        }
+
+        let (source, demux) = network_source_elements(&InputKind::SrtIngest {
+            port: SRT_INGEST_DEFAULT_PORT,
+        })
+        .expect("srt ingest source elements");
+
+        assert_eq!(source.factory().expect("factory").name(), "srtsrc");
+        assert_eq!(demux.factory().expect("factory").name(), "decodebin");
+        assert_eq!(
+            source.property::<String>("uri"),
+            "srt://127.0.0.1:4001?streamid=read:publish/live"
+        );
+        assert!(
+            !source.property::<bool>("wait-for-connection"),
+            "wait-for-connection must be off so a down publisher never blocks PLAYING"
+        );
     }
 }
