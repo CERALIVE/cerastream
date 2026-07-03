@@ -3004,25 +3004,25 @@ mod tests {
         self, AudioCodec, EncodeSpec, Overrides, PlatformProfile, Role, SourceKind, VideoCodec,
     };
     use cerastream_core::sources::{
-        CapsEntry, DeviceRegistry, DiscoveredDevice, NullSink,
+        CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink, PlatformHints,
     };
     use cerastream_hal::{BitrateUnit, HardwareKind};
     use cerastream_ipc::engine::EngineControl;
     use cerastream_ipc::error::EngineError;
     use cerastream_ipc::messages::{
-        BalancerAlgorithm, BitrateConfig as IpcBitrate, PreviewAvailability, SrtConfig,
-        StartParams, StreamState, VideoCodec as WireVideoCodec,
+        BalancerAlgorithm, BitrateConfig as IpcBitrate, CaptureDeviceKind, PreviewAvailability,
+        SrtConfig, StartParams, StreamState, VideoCodec as WireVideoCodec,
     };
     use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
     use tokio::sync::Notify;
 
     use super::{
-        build_encode_tail_spec, default_video_codec, detect_hardware_kind, encoder_bitrate_unit,
-        leg_output_caps, resolve_hardware_kind, resolve_overrides, resolve_session_encode,
-        resolve_video_codec, resolved_encode_wire, source_kind_from_pipeline, splice_preview,
-        streaming_status, video_codec_label, ActiveEncode, Engine, Event, HardwareProbes,
-        LegControl, PreviewLegSpec, ResolvedEncode, Session, SessionFactory, SharedPreviewLeg,
-        OUTPUT_CAPS,
+        build_encode_tail_spec, default_video_codec, detect_hardware_kind, device_capture_kind,
+        driver_is_hdmi_rx, encoder_bitrate_unit, leg_output_caps, resolve_hardware_kind,
+        resolve_overrides, resolve_session_encode, resolve_video_codec, resolved_encode_wire,
+        source_kind_from_pipeline, splice_preview, streaming_status, video_codec_label,
+        ActiveEncode, Engine, Event, HardwareProbes, LegControl, PreviewLegSpec, ResolvedEncode,
+        Session, SessionFactory, SharedPreviewLeg, OUTPUT_CAPS,
     };
 
     /// A registry holding `device` as a committed entry, hardware-free: a
@@ -3500,6 +3500,135 @@ mod tests {
         let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let result = engine.list_devices(None).await.expect("list-devices ok");
         assert!(result.devices.is_empty());
+    }
+
+    /// A UVC capture dongle whose PRODUCT STRING contains "HDMI" (e.g. a RØDE
+    /// HDMI-to-USB-C or an Elgato Cam Link) must be classified by its probed media
+    /// type / kernel driver — NEVER promoted to the `Hdmi` family by a name
+    /// heuristic. `Hdmi` denotes the SoC's dedicated hdmirx port ONLY (see
+    /// [`device_capture_kind`] / [`driver_is_hdmi_rx`]). Regression lock for the
+    /// capability-first-live-experience truthfulness contract (Todo 8).
+    #[test]
+    fn uvc_dongle_named_hdmi_is_never_classified_hdmi() {
+        // A USB-attached capture dongle: kernel driver `uvcvideo`, NOT the SoC's
+        // hdmirx driver — regardless of what its marketing name says.
+        let uvc_hints = || PlatformHints {
+            driver: Some("uvcvideo".to_string()),
+            ..PlatformHints::default()
+        };
+
+        // 1. RØDE HDMI-to-USB-C delivers hardware H.264 → uvc_h264, not hdmi.
+        let h264 = DiscoveredDevice::video("RØDE HDMI-to-USB-C", "/dev/video0")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-h264")
+                .dims(1920, 1080)
+                .framerate("30/1")]))
+            .with_hints(uvc_hints());
+        assert_eq!(device_capture_kind(&h264), CaptureDeviceKind::UvcH264);
+
+        // 2. A UVC dongle delivering H.265 → uvc_h265.
+        let h265 = DiscoveredDevice::video("Generic HDMI Capture", "/dev/video1")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-h265")]))
+            .with_hints(uvc_hints());
+        assert_eq!(device_capture_kind(&h265), CaptureDeviceKind::UvcH265);
+
+        // 3. A UVC dongle delivering MJPEG → mjpeg.
+        let mjpeg = DiscoveredDevice::video("HDMI To USB 2.0 Video", "/dev/video2")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("image/jpeg")]))
+            .with_hints(uvc_hints());
+        assert_eq!(device_capture_kind(&mjpeg), CaptureDeviceKind::Mjpeg);
+
+        // 4. An Elgato Cam Link-style raw-YUY2 USB dongle (name says HDMI, driver
+        //    is `uvcvideo` NOT hdmirx) → camlink, never hdmi.
+        let raw = DiscoveredDevice::video("Cam Link 4K (HDMI)", "/dev/video3")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-raw")]))
+            .with_hints(uvc_hints());
+        assert_eq!(device_capture_kind(&raw), CaptureDeviceKind::Camlink);
+
+        // 5. A raw USB dongle with NO driver hint at all still must not become hdmi
+        //    off its name — an unknown driver defaults away from the SoC port.
+        let raw_no_hint = DiscoveredDevice::video("HDMI Capture", "/dev/video4")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-raw")]));
+        assert_eq!(device_capture_kind(&raw_no_hint), CaptureDeviceKind::Camlink);
+    }
+
+    /// The ONLY device that classifies `Hdmi` is the SoC's dedicated hdmirx port —
+    /// identified by its KERNEL DRIVER (`rk_hdmirx` / `hdmirx` / `hdmi_rx`), never
+    /// by its display name. Complements
+    /// [`uvc_dongle_named_hdmi_is_never_classified_hdmi`] from the other side.
+    #[test]
+    fn only_soc_hdmirx_kernel_driver_classifies_hdmi() {
+        for driver in ["rk_hdmirx", "hdmirx", "rockchip-hdmi_rx"] {
+            let dev = DiscoveredDevice::video("HDMI", "/dev/hdmirx")
+                .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-raw")
+                    .dims(1920, 1080)
+                    .framerate("60/1")]))
+                .with_hints(PlatformHints {
+                    driver: Some(driver.to_string()),
+                    ..PlatformHints::default()
+                });
+            assert!(driver_is_hdmi_rx(&dev), "driver {driver:?} marks hdmirx");
+            assert_eq!(
+                device_capture_kind(&dev),
+                CaptureDeviceKind::Hdmi,
+                "the SoC hdmirx port (driver {driver:?}) is the only Hdmi source"
+            );
+        }
+
+        // A `uvcvideo`-driven node named "HDMI" is NOT the SoC hdmirx port.
+        let uvc = DiscoveredDevice::video("HDMI", "/dev/video0").with_hints(PlatformHints {
+            driver: Some("uvcvideo".to_string()),
+            ..PlatformHints::default()
+        });
+        assert!(!driver_is_hdmi_rx(&uvc));
+    }
+
+    /// The full `list-devices` wire path: the engine-typed `kind` field advertised
+    /// for an HDMI-named UVC dongle is `uvc_h264`, proving the name never leaks into
+    /// the family the whole discovery → map_device → wire chain produces (Todo 8).
+    #[tokio::test]
+    async fn list_devices_kind_for_hdmi_named_uvc_dongle_is_uvc_h264() {
+        let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+        let device = DiscoveredDevice::video("RØDE HDMI-to-USB-C", "/dev/video0")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-h264")
+                .dims(1920, 1080)
+                .framerate("30/1")]))
+            .with_hints(PlatformHints {
+                driver: Some("uvcvideo".to_string()),
+                ..PlatformHints::default()
+            });
+        *engine.device_registry.lock() = registry_with(device);
+
+        let result = engine.list_devices(None).await.expect("list-devices ok");
+        assert_eq!(result.devices.len(), 1);
+        assert_eq!(
+            result.devices[0].kind,
+            Some(CaptureDeviceKind::UvcH264),
+            "an HDMI-named UVC dongle is uvc_h264 on the wire, never hdmi"
+        );
+    }
+
+    /// The get-capabilities `sources[]` an RK3588 engine advertises must report
+    /// `supports_audio: true` for both `rtmp` and `srt`: a network publish carries
+    /// its OWN muxed audio (RTMP `flvdemux` exposes an audio pad; the SRT loopback
+    /// re-ingest `decodebin` demuxes A/V), so the caps must say so truthfully (Todo 8).
+    #[tokio::test]
+    async fn get_capabilities_network_sources_advertise_embedded_audio() {
+        let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+        let caps = engine
+            .get_capabilities()
+            .await
+            .expect("get-capabilities ok");
+        for id in ["rtmp", "srt"] {
+            let src = caps
+                .sources
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap_or_else(|| panic!("rk3588 caps must advertise the {id} source"));
+            assert!(
+                src.supports_audio,
+                "network source {id} carries embedded/muxed audio and must advertise it"
+            );
+        }
     }
 
     /// A fake v4l2 enumerator standing in for the ioctl chain the GStreamer v4l2
