@@ -45,7 +45,8 @@ use cerastream_core::preview::{
     RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput, StunConfig,
 };
 use cerastream_core::sources::{
-    CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec,
+    CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, InputKind, NullSink,
+    SourceSpec,
 };
 use cerastream_core::switching::{
     AudioSwitchGraph, SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS,
@@ -521,45 +522,74 @@ fn map_device(device: &DiscoveredDevice) -> CaptureDevice {
             DeviceKind::Video => MediaClass::Video,
             DeviceKind::Audio => MediaClass::Audio,
         },
-        caps: caps_for(&device.caps_summary),
+        caps: caps_for(&device.caps_entries),
         kind: Some(device_capture_kind(device)),
     }
 }
 
-/// Project a probed [`CapsSummary`] onto the flat `CaptureCap` list `list-devices`
-/// returns: one cap per advertised media type, each tagged with the device's
-/// headline (largest, highest) resolution and frame rate. A device whose caps
-/// carry no media type keeps the `media_type: None` fallback rather than dropping
-/// the cap; a device with no probed caps reports `caps: None`.
-fn caps_for(summary: &CapsSummary) -> Option<Vec<CaptureCap>> {
-    if summary.is_empty() {
-        return None;
+/// The most modes any one device reports in `list-devices`. Bounds the wire
+/// payload (and the per-device projection cost) so a broken or pathological
+/// device advertising thousands of `VIDIOC_ENUM_FRAMEINTERVALS` combinations can
+/// never bloat the response or slow the enumeration of the OTHER devices.
+const MAX_CAPS_PER_DEVICE: usize = 64;
+
+/// Project a device's raw per-structure probed modes ([`CapsEntry`], one per
+/// advertised media type = one v4l2 `VIDIOC_ENUM_FMT` format) onto the flat
+/// `CaptureCap` list `list-devices` returns: ONE cap per real
+/// `{media_type × width×height × framerate}` mode — the true
+/// `VIDIOC_ENUM_FRAMESIZES` × `VIDIOC_ENUM_FRAMEINTERVALS` cross-product a v4l2
+/// node enumerates, which the resolution/framerate-collapsing [`CapsSummary`]
+/// cannot reconstruct. Duplicate modes are dropped and the list is bounded by
+/// [`MAX_CAPS_PER_DEVICE`]; a device with no probed caps reports `caps: None`.
+fn caps_for(entries: &[CapsEntry]) -> Option<Vec<CaptureCap>> {
+    let mut caps: Vec<CaptureCap> = Vec::new();
+    for entry in entries {
+        let media_type = if entry.media_type.is_empty() {
+            None
+        } else {
+            Some(entry.media_type.clone())
+        };
+        if entry.framerates.is_empty() {
+            push_unique_cap(
+                &mut caps,
+                CaptureCap {
+                    width: entry.width,
+                    height: entry.height,
+                    framerate: None,
+                    media_type: media_type.clone(),
+                },
+            );
+        } else {
+            for framerate in &entry.framerates {
+                push_unique_cap(
+                    &mut caps,
+                    CaptureCap {
+                        width: entry.width,
+                        height: entry.height,
+                        framerate: Some(framerate.clone()),
+                        media_type: media_type.clone(),
+                    },
+                );
+            }
+        }
+        if caps.len() >= MAX_CAPS_PER_DEVICE {
+            caps.truncate(MAX_CAPS_PER_DEVICE);
+            break;
+        }
     }
-    let (width, height) = summary
-        .resolutions
-        .first()
-        .map_or((None, None), |&(w, h)| (Some(w), Some(h)));
-    let framerate = summary.framerates.first().cloned();
-    if summary.media_types.is_empty() {
-        return Some(vec![CaptureCap {
-            width,
-            height,
-            framerate,
-            media_type: None,
-        }]);
+    if caps.is_empty() {
+        None
+    } else {
+        Some(caps)
     }
-    Some(
-        summary
-            .media_types
-            .iter()
-            .map(|media_type| CaptureCap {
-                width,
-                height,
-                framerate: framerate.clone(),
-                media_type: Some(media_type.clone()),
-            })
-            .collect(),
-    )
+}
+
+/// Append `cap` unless the same mode is already present, dropping a mode a device
+/// advertises twice (e.g. surfaced by two GStreamer providers).
+fn push_unique_cap(caps: &mut Vec<CaptureCap>, cap: CaptureCap) {
+    if !caps.contains(&cap) {
+        caps.push(cap);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2974,7 +3004,7 @@ mod tests {
         self, AudioCodec, EncodeSpec, Overrides, PlatformProfile, Role, SourceKind, VideoCodec,
     };
     use cerastream_core::sources::{
-        CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink,
+        CapsEntry, DeviceRegistry, DiscoveredDevice, NullSink,
     };
     use cerastream_hal::{BitrateUnit, HardwareKind};
     use cerastream_ipc::engine::EngineControl;
@@ -2998,9 +3028,15 @@ mod tests {
     /// A registry holding `device` as a committed entry, hardware-free: a
     /// zero-debounce window so a single observe+flush commits immediately.
     fn registry_with(device: DiscoveredDevice) -> DeviceRegistry {
+        registry_with_devices(vec![device])
+    }
+
+    fn registry_with_devices(devices: Vec<DiscoveredDevice>) -> DeviceRegistry {
         let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
         let now = Instant::now();
-        registry.observe_added(device, now);
+        for device in devices {
+            registry.observe_added(device, now);
+        }
         registry.flush(now);
         registry
     }
@@ -3439,10 +3475,10 @@ mod tests {
     #[tokio::test]
     async fn list_devices_maps_registry_device_with_media_type() {
         let engine = Engine::new(Config::default(), HardwareKind::Generic);
-        let caps = CapsSummary::from_entries(&[CapsEntry::new("video/x-h265")
-            .dims(1920, 1080)
-            .framerate("30/1")]);
-        let device = DiscoveredDevice::video("HDMI Capture", "/dev/video0").with_caps(caps);
+        let device = DiscoveredDevice::video("HDMI Capture", "/dev/video0")
+            .with_caps_entries(vec![CapsEntry::new("video/x-h265")
+                .dims(1920, 1080)
+                .framerate("30/1")]);
         *engine.device_registry.lock() = registry_with(device);
 
         let result = engine.list_devices(None).await.expect("list-devices ok");
@@ -3464,6 +3500,136 @@ mod tests {
         let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let result = engine.list_devices(None).await.expect("list-devices ok");
         assert!(result.devices.is_empty());
+    }
+
+    /// A fake v4l2 enumerator standing in for the ioctl chain the GStreamer v4l2
+    /// provider drives on a real device: `VIDIOC_ENUM_FMT` (one media type) →
+    /// `VIDIOC_ENUM_FRAMESIZES` (`sizes`) → `VIDIOC_ENUM_FRAMEINTERVALS`
+    /// (`intervals`). It yields one [`CapsEntry`] per size — exactly the
+    /// per-structure shape the monitor hands the engine — so the projection under
+    /// test runs against realistic enumerated modes without any hardware.
+    fn fake_v4l2_enumerate(media_type: &str, sizes: &[(u32, u32)], intervals: &[&str]) -> CapsEntry {
+        let mut entry = CapsEntry::new(media_type);
+        for &(w, h) in sizes {
+            entry = entry.dims(w, h);
+        }
+        for fr in intervals {
+            entry = entry.framerate(fr);
+        }
+        entry
+    }
+
+    /// Tier-2 caps population from an enumerated device: 2 sizes × 2 intervals of
+    /// one media type project into the full 4-mode `caps[]` cross-product, each
+    /// carrying the correct media type — the real per-mode data, not a single
+    /// headline summary row. Prints the populated payload for the evidence file.
+    #[tokio::test]
+    async fn list_devices_populates_caps_from_v4l2_enumeration() {
+        let sizes = [(1920, 1080), (1280, 720)];
+        let intervals = ["60/1", "30/1"];
+        let entries = vec![
+            fake_v4l2_enumerate("video/x-h265", &[sizes[0]], &intervals),
+            fake_v4l2_enumerate("video/x-h265", &[sizes[1]], &intervals),
+        ];
+
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let device =
+            DiscoveredDevice::video("UVC HDMI Capture", "/dev/video0").with_caps_entries(entries);
+        *engine.device_registry.lock() = registry_with(device);
+
+        let result = engine.list_devices(None).await.expect("list-devices ok");
+        let dev = &result.devices[0];
+        let caps = dev.caps.as_ref().expect("caps present");
+
+        println!(
+            "EVIDENCE list-devices caps[] payload:\n{}",
+            serde_json::to_string_pretty(&result).expect("serialize list-devices result")
+        );
+
+        assert_eq!(caps.len(), 4, "2 sizes × 2 intervals → 4 enumerated modes");
+        assert!(
+            caps.iter()
+                .all(|c| c.media_type.as_deref() == Some("video/x-h265")),
+            "every enumerated mode carries its media type"
+        );
+        let modes: Vec<(Option<u32>, Option<u32>, Option<&str>)> = caps
+            .iter()
+            .map(|c| (c.width, c.height, c.framerate.as_deref()))
+            .collect();
+        for &(w, h) in &sizes {
+            for fr in &intervals {
+                assert!(
+                    modes.contains(&(Some(w), Some(h), Some(fr))),
+                    "missing enumerated mode {w}x{h}@{fr}"
+                );
+            }
+        }
+    }
+
+    /// A device whose enumeration yielded nothing (a broken/slow node the monitor
+    /// probed to empty caps) is emitted WITHOUT caps — never dropped, never an
+    /// error — and a healthy device in the SAME registry still reports its full
+    /// enumerated modes. One device's failure cannot suppress the others.
+    #[tokio::test]
+    async fn list_devices_failed_enumeration_emits_no_caps_and_spares_others() {
+        let healthy = DiscoveredDevice::video("Healthy UVC", "/dev/video0").with_caps_entries(vec![
+            fake_v4l2_enumerate("image/jpeg", &[(1280, 720)], &["30/1", "60/1"]),
+        ]);
+        let broken = DiscoveredDevice::video("Broken Capture", "/dev/video1");
+
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        *engine.device_registry.lock() = registry_with_devices(vec![healthy, broken]);
+
+        let result = engine.list_devices(None).await.expect("list-devices ok");
+        let by_path = |p: &str| {
+            result
+                .devices
+                .iter()
+                .find(|d| d.device_path == p)
+                .unwrap_or_else(|| panic!("device {p} present"))
+        };
+
+        assert_eq!(result.devices.len(), 2, "both devices are listed");
+        assert_eq!(
+            by_path("/dev/video0")
+                .caps
+                .as_ref()
+                .expect("healthy device keeps its caps")
+                .len(),
+            2,
+            "the healthy device still enumerates 1 size × 2 intervals",
+        );
+        assert!(
+            by_path("/dev/video1").caps.is_none(),
+            "the failed device is emitted with caps: None, not an error",
+        );
+    }
+
+    /// The per-device mode list is bounded so a pathological device advertising a
+    /// huge enumeration can never bloat the wire payload (or slow the projection
+    /// of the OTHER devices).
+    #[tokio::test]
+    async fn list_devices_bounds_caps_per_device() {
+        let intervals: Vec<String> = (1..=200).map(|n| format!("{n}/1")).collect();
+        let interval_refs: Vec<&str> = intervals.iter().map(String::as_str).collect();
+        let entries = vec![fake_v4l2_enumerate(
+            "video/x-raw",
+            &[(1920, 1080)],
+            &interval_refs,
+        )];
+
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let device = DiscoveredDevice::video("Pathological", "/dev/video0").with_caps_entries(entries);
+        *engine.device_registry.lock() = registry_with(device);
+
+        let result = engine.list_devices(None).await.expect("list-devices ok");
+        let caps = result.devices[0].caps.as_ref().expect("caps present");
+        let bound = super::MAX_CAPS_PER_DEVICE;
+        assert!(
+            caps.len() <= bound,
+            "caps count {} exceeds the per-device bound {bound}",
+            caps.len(),
+        );
     }
 
     #[tokio::test]

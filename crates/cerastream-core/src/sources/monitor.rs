@@ -271,10 +271,11 @@ fn to_discovered(device: &gst::Device, config: &MonitorConfig) -> Option<Discove
         .or_else(|| serial.clone())
         .unwrap_or_else(|| display_name.clone());
 
-    let caps_summary = device
+    let caps_entries = device
         .caps()
-        .map(|caps| CapsSummary::from_entries(&caps_to_entries(&caps)))
+        .map(|caps| caps_to_entries(&caps))
         .unwrap_or_default();
+    let caps_summary = CapsSummary::from_entries(&caps_entries);
 
     Some(DiscoveredDevice {
         id,
@@ -283,6 +284,7 @@ fn to_discovered(device: &gst::Device, config: &MonitorConfig) -> Option<Discove
         path,
         serial,
         caps_summary,
+        caps_entries,
         platform_hints: platform_hints(props.as_ref(), kind, object_path),
     })
 }

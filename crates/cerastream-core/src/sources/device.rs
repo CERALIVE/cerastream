@@ -191,6 +191,13 @@ pub struct DiscoveredDevice {
     /// Hardware serial when the provider exposes a stable one.
     pub serial: Option<String>,
     pub caps_summary: CapsSummary,
+    /// The raw per-structure probed modes, one [`CapsEntry`] per advertised
+    /// media type (= one v4l2 `VIDIOC_ENUM_FMT` format). Kept ungrouped so the
+    /// IPC layer can emit the true per-mode `{width, height, framerate,
+    /// media_type}` cross-product `list-devices` reports, which the
+    /// resolution/framerate-collapsing [`caps_summary`](Self::caps_summary)
+    /// cannot reconstruct. Empty when the device advertised no probeable caps.
+    pub caps_entries: Vec<CapsEntry>,
     pub platform_hints: PlatformHints,
 }
 
@@ -215,6 +222,7 @@ impl DiscoveredDevice {
             path,
             serial,
             caps_summary: CapsSummary::default(),
+            caps_entries: Vec::new(),
             platform_hints: PlatformHints::default(),
         }
     }
@@ -244,6 +252,18 @@ impl DiscoveredDevice {
     #[must_use]
     pub fn with_caps(mut self, caps_summary: CapsSummary) -> Self {
         self.caps_summary = caps_summary;
+        self
+    }
+
+    /// Attach the raw per-structure probed modes and derive the flattened
+    /// [`CapsSummary`] from them in one step, keeping both consistent. This is
+    /// the "device with probed caps" builder — the monitor and tests use it so a
+    /// device always carries both the per-mode entries (for the wire caps list)
+    /// and the summary (for format-family classification).
+    #[must_use]
+    pub fn with_caps_entries(mut self, caps_entries: Vec<CapsEntry>) -> Self {
+        self.caps_summary = CapsSummary::from_entries(&caps_entries);
+        self.caps_entries = caps_entries;
         self
     }
 
