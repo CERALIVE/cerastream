@@ -144,6 +144,7 @@ export const captureDeviceSchema = z.object({
 	media_class: mediaClassSchema,
 	caps: z.array(captureCapSchema).optional(),
 	kind: captureDeviceKindSchema.optional(), // additive (0.4.0): engine-typed device family; absent on legacy producers
+	alsa_card_id: z.string().optional(), // additive: ALSA card id for media_class:audio devices only; absent on video + legacy producers
 });
 export type CaptureDevice = z.infer<typeof captureDeviceSchema>;
 

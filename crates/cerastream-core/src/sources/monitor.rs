@@ -259,6 +259,11 @@ fn to_discovered(device: &gst::Device, config: &MonitorConfig) -> Option<Discove
     if kind == DeviceKind::Audio && config.is_excluded_audio(&card_ids) {
         return None;
     }
+    let alsa_card_id = if kind == DeviceKind::Audio {
+        card_ids.iter().find(|id| !id.is_empty()).cloned()
+    } else {
+        None
+    };
 
     let path = device_path(props.as_ref());
     let object_path = prop_str(props.as_ref(), "object.path");
@@ -286,6 +291,7 @@ fn to_discovered(device: &gst::Device, config: &MonitorConfig) -> Option<Discove
         caps_summary,
         caps_entries,
         platform_hints: platform_hints(props.as_ref(), kind, object_path),
+        alsa_card_id,
     })
 }
 

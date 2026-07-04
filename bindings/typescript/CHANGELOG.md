@@ -30,6 +30,23 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
+## Unreleased — additive `alsa_card_id` on `captureDeviceSchema`
+
+Additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); pinned
+cross-language with the Rust engine and the conformance fixtures. Legacy producers
+and all `0.4.0` consumers stay wire-compatible (the field is optional + omitted
+when absent).
+
+### Added
+
+- **`captureDeviceSchema.alsa_card_id`** (`z.string().optional()`) — the ALSA card
+  id, populated for `media_class: "audio"` devices ONLY (from the GStreamer props
+  `alsa.id` / `alsa.card_name` / `api.alsa.card.name`, first non-empty wins).
+  Absent on video devices and on legacy producers. Rides both the `list-devices`
+  result and the `device` hotplug event. Distinct from `display_name`, which is
+  GStreamer's generic `device.display_name()` and whose accuracy as a card name is
+  unverified on ALSA monitors (see `docs/adr/schema.md` §6 provenance note).
+
 ## Unreleased — wire-schema `0.3.0-stub`
 
 Additive wire-schema MINOR bump (`SCHEMA_VERSION` `0.2.0-stub` → `0.3.0-stub`),

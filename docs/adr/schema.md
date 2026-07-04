@@ -265,6 +265,7 @@ export const captureDeviceSchema = z.object({
   kind: z.enum([                          // additive (0.4.0): engine-typed device family; absent on legacy producers
     "hdmi", "uvc_h264", "uvc_h265", "mjpeg", "camlink", "audio", "test", "network",
   ]).optional(),
+  alsa_card_id: z.string().optional(),    // additive: ALSA card id for media_class:audio devices ONLY; absent on video + legacy producers
 });
 
 export const listDevicesParamsSchema = z.object({
@@ -290,6 +291,26 @@ NEVER `hdmi`, even though its product string contains "HDMI". The engine resolve
 `kind` from the probed media type and the kernel driver
 (`device_capture_kind`/`driver_is_hdmi_rx` in `cerastream/src/engine.rs`), never
 from the display name.
+
+The additive `alsa_card_id` is populated for `media_class: audio` devices ONLY —
+the ALSA card identity extracted in the monitor (`to_discovered` in
+`cerastream-core/src/sources/monitor.rs`) from the FIRST non-empty of the same
+three GStreamer device props the card-exclusion path already reads:
+`alsa.id` → `alsa.card_name` → `api.alsa.card.name` (`audio_card_ids`). It is
+absent (`skip_serializing_if`) on video devices and on legacy producers. It rides
+BOTH this `list-devices` result and the `device` hotplug event (same
+`CaptureDevice` struct).
+
+**Provenance note — audio `display_name` quality is UNVERIFIED.** An audio
+device's `display_name` comes from GStreamer's generic `device.display_name()`
+(`monitor.rs`), NOT proven to be the human-readable ALSA card name. `alsa_card_id`
+and `display_name` are INDEPENDENT fields (locked by
+`alsa_card_id_and_display_name_are_independent_fields` in `device.rs`): the former
+is the stable card handle, the latter an arbitrary GStreamer label whose accuracy
+as an ALSA card name is not guaranteed on ALSA monitors. Downstream consumers that
+render an audio-device label MUST defend against a low-quality `display_name` with
+their own label-quality heuristic (CeraUI's T4 label-quality heuristic is the
+load-bearing defense) rather than trusting either field to be a clean card name.
 
 ### 7. `subscribe-events` — client → server (request) → server → client (notification stream)
 

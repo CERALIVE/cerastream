@@ -13,6 +13,14 @@
           "media_type": "video/x-h265"
         }
       ]
+    },
+    {
+      "input_id": "audio0",
+      "device_path": "hw:1,0",
+      "display_name": "USB Audio Device",
+      "media_class": "audio",
+      "kind": "audio",
+      "alsa_card_id": "Device"
     }
   ]
 }

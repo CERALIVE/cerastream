@@ -514,6 +514,7 @@ mod tests {
                 media_class: crate::messages::MediaClass::Video,
                 caps: None,
                 kind: None,
+                alsa_card_id: None,
             },
         };
         ev.set_seq(42);

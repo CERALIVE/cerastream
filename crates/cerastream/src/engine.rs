@@ -524,6 +524,7 @@ fn map_device(device: &DiscoveredDevice) -> CaptureDevice {
         },
         caps: caps_for(&device.caps_entries),
         kind: Some(device_capture_kind(device)),
+        alsa_card_id: device.alsa_card_id.clone(),
     }
 }
 
