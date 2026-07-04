@@ -29,6 +29,7 @@ export const activeEncodeSchema = z.object({
 	framerate: z.number(), // fps in effect, e.g. 29.97
 	active_input: z.string().optional(), // active input id feeding the encode
 	decoder: z.string().optional(), // runtime-selected decode element when transcoding
+	input_codec: z.string().optional(), // incoming pre-decode codec token: "h264"/"h265"/"mjpeg"
 });
 export type ActiveEncode = z.infer<typeof activeEncodeSchema>;
 

@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 
 use cerastream_ipc::constants::{PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VERSION};
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
-use cerastream_ipc::events::{DeviceChange, Event, EventEnvelope};
+use cerastream_ipc::events::{ActiveEncode, DeviceChange, Event, EventEnvelope};
 use cerastream_ipc::messages::{
     AppliedBitrate, BalancerAlgorithm, BitrateConfig, BitrateRangeCaps, CaptureCap, CaptureDevice,
     CaptureDeviceKind, EncoderCaps, EventTopic, GetCapabilitiesResult, HelloParams, HelloResult,
@@ -408,7 +408,14 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             spooled_bytes: None,
             data_headroom_bytes: None,
             disk_warning: None,
-            active_encode: None,
+            active_encode: Some(ActiveEncode {
+                codec: "h265".into(),
+                resolution: "1920x1080".into(),
+                framerate: 29.97,
+                active_input: Some("video0".into()),
+                decoder: Some("mppvideodec".into()),
+                input_codec: Some("h264".into()),
+            }),
         }),
     );
     e.event(

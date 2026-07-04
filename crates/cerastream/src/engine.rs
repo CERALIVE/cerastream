@@ -748,6 +748,102 @@ fn input_kind_decoder_codec(kind: &InputKind) -> Option<DecoderCodec> {
     }
 }
 
+/// The clean incoming-codec token (`"h264"`/`"h265"`/`"mjpeg"`) for a compressed
+/// capture leg, from the static [`input_kind_decoder_codec`] mapping. `None` for a
+/// raw capture (no decode step), reported as `active_encode.input_codec`.
+fn capture_input_codec_token(kind: &InputKind) -> Option<String> {
+    input_kind_decoder_codec(kind).map(|codec| decoder_codec_token(codec).to_string())
+}
+
+fn decoder_codec_token(codec: DecoderCodec) -> &'static str {
+    match codec {
+        DecoderCodec::H264 => "h264",
+        DecoderCodec::H265 => "h265",
+        DecoderCodec::Mjpeg => "mjpeg",
+    }
+}
+
+/// The clean incoming-codec token for a network leg's PRE-DECODE caps — the
+/// encoded media type a demuxer exposes before any decode step (RTMP `flvdemux`
+/// video pad; SRT `decodebin` autoplug caps). `None` for a raw or unrecognised
+/// structure, so the raw-pad path (already-decoded `video/x-raw`) is never
+/// mistaken for a codec. Reported as `active_encode.input_codec`.
+fn network_input_codec_token(caps: &gst::Caps) -> Option<String> {
+    let name = caps.structure(0)?.name();
+    if name.starts_with("video/x-h264") {
+        return Some("h264".to_string());
+    }
+    if name.starts_with("video/x-h265") {
+        return Some("h265".to_string());
+    }
+    if name.starts_with("image/jpeg") || name.starts_with("video/mjpeg") {
+        return Some("mjpeg".to_string());
+    }
+    None
+}
+
+/// Session-scoped resolver for a NETWORK leg's incoming (pre-decode) codec.
+///
+/// A network demux exposes its encoded media type only once the remote publisher
+/// connects — possibly AFTER the initial streaming status was already published
+/// (`splice_network_leg` only links pads; nothing re-publishes on its own). This
+/// cell lets the demux pad handler (a GStreamer streaming thread with no engine
+/// handle) record the token ONCE into the shared session-level `input_codec` and
+/// publish exactly ONE fresh streaming status carrying it — self-repairing the
+/// late-resolution gap. Later status ticks read the same shared slot.
+struct NetworkCodecCell {
+    input_codec: Arc<Mutex<Option<String>>>,
+    published: AtomicBool,
+    bus: Option<EventBus>,
+    active_input: Option<String>,
+    active_profile: String,
+    encode: ActiveEncode,
+}
+
+impl NetworkCodecCell {
+    fn new(
+        input_codec: Arc<Mutex<Option<String>>>,
+        bus: Option<EventBus>,
+        active_input: Option<String>,
+        active_profile: String,
+        encode: ActiveEncode,
+    ) -> Self {
+        Self {
+            input_codec,
+            published: AtomicBool::new(false),
+            bus,
+            active_input,
+            active_profile,
+            encode,
+        }
+    }
+
+    /// Record `token` as the session's incoming codec and, on the FIRST
+    /// resolution, publish exactly one fresh streaming status carrying it.
+    /// Idempotent — a later pad is a no-op once the slot is set.
+    fn resolve(&self, token: String) {
+        {
+            let mut slot = self.input_codec.lock();
+            if slot.is_some() {
+                return;
+            }
+            *slot = Some(token.clone());
+        }
+        if self.published.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(bus) = self.bus.as_ref() {
+            let mut encode = self.encode.clone();
+            encode.input_codec = Some(token);
+            bus.publish(streaming_status(
+                self.active_input.clone(),
+                self.active_profile.clone(),
+                encode,
+            ));
+        }
+    }
+}
+
 /// Enumerate the GStreamer registry for decoder factories that can sink `codec`,
 /// classifying hardware/software by klass metadata and recording rank — the
 /// detection input [`select_decoder`] ranks. Runs only while building a real
@@ -1119,6 +1215,7 @@ fn link_dynamic_source_pad(
 /// encode chain terminating in an `mpegtsmux` request pad. Returns the switch sink
 /// pad (the leg's id pad). The handler weak-holds the pipeline so the closure never
 /// forms a parent-child reference cycle with it.
+#[allow(clippy::too_many_arguments)]
 fn splice_network_leg(
     pipeline: &gst::Pipeline,
     switch: &gst::Element,
@@ -1127,6 +1224,7 @@ fn splice_network_leg(
     caps: &gst::Caps,
     index: usize,
     audio: Option<NetworkAudioBranch>,
+    codec_cell: Option<Arc<NetworkCodecCell>>,
 ) -> Result<gst::Pad, EngineError> {
     let (source, demux) = network_source_elements(kind)?;
     for e in [&source, &demux] {
@@ -1135,6 +1233,15 @@ fn splice_network_leg(
             .map_err(|err| EngineError::Internal(format!("add network source element: {err}")))?;
     }
     link(&source, &demux)?;
+
+    // SRT ingest demuxes through `decodebin`, whose pad-added exposes DECODED (raw)
+    // pads — the encoded media type is invisible there. Capture it PRE-DECODE via
+    // decodebin's `autoplug-continue`, so `input_codec` is the true incoming codec.
+    if let Some(cell) = codec_cell.as_ref() {
+        if matches!(kind, InputKind::SrtIngest { .. }) {
+            install_predecode_codec_sniffer(&demux, cell);
+        }
+    }
 
     let (video_head, switch_pad) = build_network_video_branch(pipeline, switch, caps, index)?;
 
@@ -1146,6 +1253,15 @@ fn splice_network_leg(
         };
         match network_pad_media(pad) {
             NetworkMedia::Video => {
+                // RTMP `flvdemux` exposes the ENCODED video pad directly, so its
+                // caps ARE the pre-decode codec — record it here. An SRT raw pad
+                // yields None (handled by the autoplug sniffer installed above).
+                if let Some(cell) = codec_cell.as_ref() {
+                    let pad_caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+                    if let Some(token) = network_input_codec_token(&pad_caps) {
+                        cell.resolve(token);
+                    }
+                }
                 if let Err(e) = link_dynamic_source_pad(&pipeline, pad, &video_head) {
                     eprintln!("network video pad link failed: {e}");
                 }
@@ -1162,6 +1278,23 @@ fn splice_network_leg(
     });
 
     Ok(switch_pad)
+}
+
+/// Hook `decodebin`'s `autoplug-continue` to capture the PRE-DECODE encoded media
+/// type of an SRT ingest (decodebin's pad-added exposes only raw pads). The signal
+/// fires with each candidate pad's caps as decodebin autoplugs the chain; the first
+/// encoded token resolves the cell. Always returns `true` so autoplugging is
+/// unchanged.
+fn install_predecode_codec_sniffer(demux: &gst::Element, cell: &Arc<NetworkCodecCell>) {
+    let cell = Arc::clone(cell);
+    demux.connect("autoplug-continue", false, move |args| {
+        if let Some(caps) = args.get(2).and_then(|v| v.get::<gst::Caps>().ok()) {
+            if let Some(token) = network_input_codec_token(&caps) {
+                cell.resolve(token);
+            }
+        }
+        Some(true.to_value())
+    });
 }
 
 fn capture_video_devices(registry: &DeviceRegistry) -> Vec<DiscoveredDevice> {
@@ -1241,6 +1374,12 @@ struct Session {
     /// `active-pad`. `None` ⇒ no switchable audio program (generic first-boot).
     audio_switch: Option<AudioSwitchGraph>,
     active_audio: Option<String>,
+    /// The incoming (pre-decode) codec token of the active source, reported as
+    /// `active_encode.input_codec`. Shared behind a mutex so a network leg's pad
+    /// handler (a GStreamer streaming thread with no engine handle) can resolve it
+    /// after the initial status publish; a compressed capture seeds it statically
+    /// at build, a raw capture leaves it `None`.
+    input_codec: Arc<Mutex<Option<String>>>,
     min_kbps: u32,
     max_bps: Arc<AtomicI32>,
     bitrate_stop: Arc<AtomicBool>,
@@ -1303,6 +1442,7 @@ impl Session {
             framerate: self.encode_framerate,
             active_input: Some(self.active.clone()),
             decoder: self.encode_decoder.clone(),
+            input_codec: self.input_codec.lock().clone(),
         }
     }
 
@@ -1358,6 +1498,7 @@ impl Session {
             liveness: Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, 0)),
             audio_switch: None,
             active_audio: None,
+            input_codec: Arc::new(Mutex::new(None)),
             min_kbps: 500,
             max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(6000))),
             bitrate_stop: Arc::new(AtomicBool::new(false)),
@@ -1656,6 +1797,15 @@ impl Engine {
             intent,
         } = resolve_session_encode(self.platform, params)?;
 
+        // Resolved encode group (reporter-of-record, Todo 10) computed up front so
+        // a network leg's codec resolver can snapshot it; reused verbatim below.
+        let encode_codec = video_codec_label(video).to_string();
+        let (encode_resolution, encode_framerate) = resolved_encode_wire(&overrides);
+        // Session-level incoming-codec slot (active_encode.input_codec): seeded
+        // statically for a compressed capture, resolved asynchronously for a
+        // network leg, absent for a raw capture.
+        let input_codec: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
         // The graph builder produces no multi-leg fallbackswitch, so the engine
         // realizes the field-driven encode tail and splices the switch legs on.
         let mut tail = build_encode_tail_spec(&base, video)?;
@@ -1703,6 +1853,27 @@ impl Engine {
         if let Some((source_kind, net_kind)) = network_leg(intent) {
             let audio_branch = network_embedded_audio_enabled(&net_kind, params.audio.as_ref())
                 .then(|| resolve_network_audio_branch(params.audio.as_ref()));
+            // The network leg's incoming codec is unknown until the demux exposes
+            // its first pad (after the publisher connects); the cell records it and
+            // self-repairs the initial status with ONE fresh publish.
+            let net_active = params
+                .input_id
+                .clone()
+                .unwrap_or_else(|| source_kind.as_str().to_string());
+            let codec_cell = Arc::new(NetworkCodecCell::new(
+                Arc::clone(&input_codec),
+                self.bus.get().cloned(),
+                Some(net_active.clone()),
+                params.pipeline.clone(),
+                ActiveEncode {
+                    codec: encode_codec.clone(),
+                    resolution: encode_resolution.clone(),
+                    framerate: encode_framerate,
+                    active_input: Some(net_active),
+                    decoder: None,
+                    input_codec: None,
+                },
+            ));
             match splice_network_leg(
                 &pipeline,
                 &switch,
@@ -1711,6 +1882,7 @@ impl Engine {
                 &caps,
                 legs.len(),
                 audio_branch,
+                Some(codec_cell),
             ) {
                 Ok(pad) => legs.push(Leg {
                     id: source_kind.as_str().to_string(),
@@ -1744,6 +1916,17 @@ impl Engine {
                     Err(e) => {
                         eprintln!("capture device '{}' unavailable, skipping: {e}", device.id)
                     }
+                }
+            }
+            // Seed the incoming codec for a compressed capture (static mapping); a
+            // raw capture leaves it absent. The active device is the caller's
+            // selection, else the first discovered device (the default active leg).
+            let active_device = selected
+                .and_then(|id| devices.iter().find(|d| d.id == id))
+                .or_else(|| devices.first());
+            if let Some(device) = active_device {
+                if let Ok(kind) = resolve_input_kind(intent, device, &overrides) {
+                    *input_codec.lock() = capture_input_codec_token(&kind);
                 }
             }
         }
@@ -1811,9 +1994,6 @@ impl Engine {
         let audio_switch = build_audio_switch(params.audio.as_ref());
         let active_audio = audio_switch.as_ref().and_then(AudioSwitchGraph::active_id);
 
-        let encode_codec = video_codec_label(video).to_string();
-        let (encode_resolution, encode_framerate) = resolved_encode_wire(&overrides);
-
         Ok(Session {
             pipeline,
             switch,
@@ -1829,6 +2009,7 @@ impl Engine {
             liveness,
             audio_switch,
             active_audio,
+            input_codec,
             min_kbps: params.bitrate.min_bitrate,
             max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(params.bitrate.max_bitrate))),
             bitrate_stop: Arc::new(AtomicBool::new(false)),
@@ -3593,6 +3774,7 @@ mod tests {
             framerate: 29.97,
             active_input: Some("b".to_string()),
             decoder: Some("mppvideodec".to_string()),
+            input_codec: Some("h264".to_string()),
         };
         match streaming_status(Some("b".to_string()), "balanced".to_string(), ae.clone()) {
             Event::Status {
@@ -5249,7 +5431,9 @@ mod spool_coordination_tests {
     use cerastream_ipc::messages::StreamState;
     use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
-    use super::{egress_chunk, mark_chunk_discontinuous, Engine, Session};
+    use super::{
+        egress_chunk, mark_chunk_discontinuous, streaming_status, Engine, NetworkCodecCell, Session,
+    };
     use crate::spool::{DiskSpool, DrainStep, FreeSpaceProbe, SpoolBudget, SEGMENT_BYTES};
 
     const TS_PACKET_LEN: usize = 188;
@@ -5889,6 +6073,133 @@ mod spool_coordination_tests {
         }
         assert!(saw_idle, "stop() publishes a terminal Idle status");
     }
+
+    // T3: a network session's incoming codec resolves AFTER the initial streaming
+    // status. The resolver records it into the shared session slot and publishes
+    // exactly ONE fresh status carrying it — self-repairing the late-resolution gap.
+    #[test]
+    fn network_input_codec_late_resolution_publishes_once_and_self_repairs() {
+        use cerastream_ipc::events::Event;
+        use cerastream_ipc::EventBus;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP network_input_codec_late_resolution: gst init failed");
+            return;
+        }
+
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+
+        let mut session = Session::fake(Arc::new(LinkTransport::new(true)));
+        session.encode_codec = "h265".to_string();
+        session.active = "srt".to_string();
+        let slot = Arc::clone(&session.input_codec);
+
+        let initial = session.active_encode();
+        assert!(
+            initial.input_codec.is_none(),
+            "initial status has no input_codec before the caps resolve"
+        );
+        bus.publish(streaming_status(
+            Some(session.active.clone()),
+            "srt".to_string(),
+            initial,
+        ));
+        let first = rx.try_recv().expect("initial status published");
+        match &first.params {
+            Event::Status { active_encode, .. } => assert!(
+                active_encode.as_ref().unwrap().input_codec.is_none(),
+                "the initial status must omit input_codec"
+            ),
+            other => panic!("expected a status, got {other:?}"),
+        }
+
+        let cell = NetworkCodecCell::new(
+            Arc::clone(&slot),
+            Some(bus.clone()),
+            Some("srt".to_string()),
+            "srt".to_string(),
+            session.active_encode(),
+        );
+        cell.resolve("h264".to_string());
+
+        let mut repairs = Vec::new();
+        while let Ok(env) = rx.try_recv() {
+            if let Event::Status {
+                active_encode: Some(ae),
+                ..
+            } = &env.params
+            {
+                repairs.push(ae.clone());
+            }
+        }
+        assert_eq!(repairs.len(), 1, "exactly one self-repair status publish");
+        assert_eq!(repairs[0].input_codec.as_deref(), Some("h264"));
+
+        assert_eq!(
+            session.active_encode().input_codec.as_deref(),
+            Some("h264"),
+            "the session slot now reports the resolved incoming codec"
+        );
+
+        cell.resolve("h265".to_string());
+        assert!(
+            rx.try_recv().is_err(),
+            "a second resolution must not publish again"
+        );
+        assert_eq!(slot.lock().clone(), Some("h264".to_string()));
+    }
+
+    // T3 QA-failure guard: a raw (v4l2) capture leaves input_codec absent and
+    // installs no network resolver, so no self-repair status is ever published.
+    #[test]
+    fn raw_capture_reports_no_input_codec_and_no_extra_publish() {
+        use cerastream_ipc::events::Event;
+        use cerastream_ipc::EventBus;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP raw_capture_reports_no_input_codec: gst init failed");
+            return;
+        }
+
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        engine.set_bus(bus);
+
+        let session = Session::fake(Arc::new(LinkTransport::new(true)));
+        assert!(
+            session.active_encode().input_codec.is_none(),
+            "a raw capture must not report an input_codec"
+        );
+        session.reconnect_request.store(true, Ordering::Release);
+        {
+            let mut inner = engine.inner.lock();
+            inner.session = Some(session);
+            inner.state = StreamState::Streaming;
+        }
+
+        engine.reconnect_tick();
+
+        let mut statuses = 0;
+        while let Ok(env) = rx.try_recv() {
+            if let Event::Status {
+                active_encode: Some(ae),
+                ..
+            } = &env.params
+            {
+                statuses += 1;
+                assert!(
+                    ae.input_codec.is_none(),
+                    "a raw capture status must never carry input_codec"
+                );
+            }
+        }
+        assert_eq!(
+            statuses, 1,
+            "only the reconnect status — no self-repair publish for a raw capture"
+        );
+    }
 }
 
 /// Todo 8 — dynamic capture-format resolution + canonical input ids. Pure and
@@ -5916,10 +6227,11 @@ mod capture_source_tests {
 
     use super::{
         auto_input_kind, build_encode_tail_spec, capture_family_from_caps,
-        capture_intent_from_pipeline, capture_video_devices, device_capture_kind,
-        explicit_input_kind, input_kind_decoder_codec, leg_output_caps,
-        network_embedded_audio_enabled, network_leg, network_source_elements, resolve_input_kind,
-        resolve_network_audio_branch, CaptureFamily, CaptureIntent, Engine,
+        capture_input_codec_token, capture_intent_from_pipeline, capture_video_devices,
+        device_capture_kind, explicit_input_kind, input_kind_decoder_codec,
+        install_predecode_codec_sniffer, leg_output_caps, make, network_embedded_audio_enabled,
+        network_input_codec_token, network_leg, network_source_elements, resolve_input_kind,
+        resolve_network_audio_branch, CaptureFamily, CaptureIntent, Engine, NetworkCodecCell,
     };
 
     fn caps_with(media: &[&str]) -> CapsSummary {
@@ -6075,6 +6387,141 @@ mod capture_source_tests {
                 device: "/dev/hdmirx".into()
             }),
             None
+        );
+    }
+
+    // T3: the compressed-capture leg reports its incoming codec from the static
+    // input-kind mapping; a raw capture (Camlink/HDMI) reports none.
+    #[test]
+    fn capture_input_codec_token_maps_compressed_and_absent_for_raw() {
+        let h264 = InputKind::UvcH264 {
+            index: None,
+            resolution: None,
+            framerate: None,
+            profile_high: false,
+        };
+        let h265 = InputKind::UvcH265 {
+            index: None,
+            resolution: None,
+            framerate: None,
+        };
+        let mjpeg = InputKind::Mjpeg {
+            device: None,
+            resolution: None,
+            framerate: None,
+        };
+        assert_eq!(capture_input_codec_token(&h264).as_deref(), Some("h264"));
+        assert_eq!(capture_input_codec_token(&h265).as_deref(), Some("h265"));
+        assert_eq!(capture_input_codec_token(&mjpeg).as_deref(), Some("mjpeg"));
+        assert_eq!(
+            capture_input_codec_token(&InputKind::Camlink { device: None }),
+            None
+        );
+        assert_eq!(
+            capture_input_codec_token(&InputKind::HdmiV4l2 {
+                device: "/dev/hdmirx".into()
+            }),
+            None
+        );
+    }
+
+    // T3: the network pre-decode token maps encoded media types to a clean codec
+    // token and REJECTS raw/container caps — so a decoded raw pad is never mistaken
+    // for a codec (the SRT trap).
+    #[test]
+    fn network_input_codec_token_maps_encoded_and_rejects_raw() {
+        use std::str::FromStr;
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP network_input_codec_token: gst init failed");
+            return;
+        }
+        let cases: &[(&str, Option<&str>)] = &[
+            ("video/x-h264", Some("h264")),
+            ("video/x-h265", Some("h265")),
+            ("image/jpeg", Some("mjpeg")),
+            ("video/mjpeg", Some("mjpeg")),
+            ("video/x-raw", None),
+            ("audio/x-raw", None),
+            ("video/mpegts", None),
+        ];
+        for (caps_str, expected) in cases {
+            let caps = gstreamer::Caps::from_str(caps_str).expect("caps parse");
+            assert_eq!(
+                network_input_codec_token(&caps).as_deref(),
+                *expected,
+                "{caps_str}"
+            );
+        }
+    }
+
+    // T3 crux: the SRT leg is `srtsrc -> decodebin`, whose pad-added exposes only
+    // DECODED pads. This proves the pre-decode `autoplug-continue` sniffer captures
+    // the encoded token for BOTH codecs (a hardcoded token would fail one case) and
+    // never resolves on a raw pad.
+    #[test]
+    fn srt_predecode_sniffer_captures_both_codecs_not_raw() {
+        use std::str::FromStr;
+
+        use cerastream_ipc::events::ActiveEncode;
+        use gstreamer::prelude::*;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP srt_predecode_sniffer: gst init failed");
+            return;
+        }
+        for f in ["srtsrc", "decodebin", "identity"] {
+            if gstreamer::ElementFactory::find(f).is_none() {
+                eprintln!("SKIP srt_predecode_sniffer: '{f}' unavailable");
+                return;
+            }
+        }
+
+        let base_encode = ActiveEncode {
+            codec: "h264".to_string(),
+            resolution: "1920x1080".to_string(),
+            framerate: 30.0,
+            active_input: Some("srt".to_string()),
+            decoder: None,
+            input_codec: None,
+        };
+
+        let emit = |caps_str: &str| -> Option<String> {
+            let (_src, demux) = network_source_elements(&InputKind::SrtIngest {
+                port: SRT_INGEST_DEFAULT_PORT,
+            })
+            .expect("srt ingest elements");
+            assert_eq!(demux.factory().expect("factory").name(), "decodebin");
+            let slot = Arc::new(parking_lot::Mutex::new(None));
+            let cell = Arc::new(NetworkCodecCell::new(
+                Arc::clone(&slot),
+                None,
+                None,
+                String::new(),
+                base_encode.clone(),
+            ));
+            install_predecode_codec_sniffer(&demux, &cell);
+            let dummy = make("identity").expect("identity element");
+            let pad = dummy.static_pad("src").expect("identity src pad");
+            let caps = gstreamer::Caps::from_str(caps_str).expect("caps parse");
+            let _cont: bool = demux.emit_by_name("autoplug-continue", &[&pad, &caps]);
+            let token = slot.lock().clone();
+            token
+        };
+
+        assert_eq!(
+            emit("video/x-h264").as_deref(),
+            Some("h264"),
+            "SRT H.264 resolves pre-decode"
+        );
+        assert_eq!(
+            emit("video/x-h265").as_deref(),
+            Some("h265"),
+            "SRT H.265 resolves pre-decode"
+        );
+        assert_eq!(
+            emit("video/x-raw"),
+            None,
+            "a decoded raw pad must never resolve input_codec"
         );
     }
 

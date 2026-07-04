@@ -30,11 +30,11 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
-## Unreleased — additive `alsa_card_id` on `captureDeviceSchema`
+## Unreleased — additive `alsa_card_id` on `captureDeviceSchema` + `input_codec` on `activeEncodeSchema`
 
 Additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); pinned
 cross-language with the Rust engine and the conformance fixtures. Legacy producers
-and all `0.4.0` consumers stay wire-compatible (the field is optional + omitted
+and all `0.4.0` consumers stay wire-compatible (both fields are optional + omitted
 when absent).
 
 ### Added
@@ -46,6 +46,13 @@ when absent).
   result and the `device` hotplug event. Distinct from `display_name`, which is
   GStreamer's generic `device.display_name()` and whose accuracy as a card name is
   unverified on ALSA monitors (see `docs/adr/schema.md` §6 provenance note).
+- **`activeEncodeSchema.input_codec`** (`z.string().optional()`) — the incoming
+  PRE-DECODE codec token of the source feeding the encode (`"h264"`/`"h265"`/
+  `"mjpeg"`). Populated for a compressed capture (static input-kind mapping) or a
+  network leg (RTMP demuxed pad; SRT captured pre-decode via decodebin's
+  `autoplug-continue`, never the raw pad). Absent for a raw capture or before a
+  network leg's caps resolve. Distinct from `decoder` (the runtime decode *element*
+  name); the two coexist. Rides the `status` event's `active_encode`.
 
 ## Unreleased — wire-schema `0.3.0-stub`
 

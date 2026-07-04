@@ -38,6 +38,15 @@ pub struct ActiveEncode {
     /// The runtime-selected decode element for a compressed capture, when transcoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoder: Option<String>,
+    /// The incoming (pre-decode) media codec token of the source feeding this
+    /// encode: `"h264"`, `"h265"`, or `"mjpeg"`. Populated for a compressed
+    /// capture (the static input-kind mapping) or a network leg (from the
+    /// demuxed / pre-decode caps, resolved at pad-link time). Absent for a raw
+    /// capture, or while a network leg's caps have not yet resolved. Distinct
+    /// from `decoder` (the runtime GStreamer decode *element* name) — this is a
+    /// clean codec token, and the two fields coexist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_codec: Option<String>,
 }
 
 /// The inner `params` of an `event` notification — one variant per topic,
@@ -399,6 +408,7 @@ mod tests {
                 framerate: 29.97,
                 active_input: Some("video0".into()),
                 decoder: Some("mppvideodec".into()),
+                input_codec: Some("h264".into()),
             });
         }
         ev.set_seq(3);
@@ -408,6 +418,7 @@ mod tests {
         assert_eq!(v["active_encode"]["framerate"], 29.97);
         assert_eq!(v["active_encode"]["active_input"], "video0");
         assert_eq!(v["active_encode"]["decoder"], "mppvideodec");
+        assert_eq!(v["active_encode"]["input_codec"], "h264");
         let back: Event = serde_json::from_value(v).unwrap();
         assert_eq!(back, ev, "active_encode round-trips");
     }
@@ -420,10 +431,12 @@ mod tests {
             framerate: 30.0,
             active_input: None,
             decoder: None,
+            input_codec: None,
         };
         let v = serde_json::to_value(&ae).unwrap();
         assert!(v.get("active_input").is_none());
         assert!(v.get("decoder").is_none());
+        assert!(v.get("input_codec").is_none());
         let back: ActiveEncode = serde_json::from_value(v).unwrap();
         assert_eq!(back, ae);
     }
