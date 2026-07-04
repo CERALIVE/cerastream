@@ -45,8 +45,8 @@ use cerastream_core::preview::{
     RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput, StunConfig,
 };
 use cerastream_core::sources::{
-    srt_ingest_uri, CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, InputKind,
-    NullSink, SourceSpec, SRT_INGEST_DEFAULT_PORT,
+    srt_ingest_uri, CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice,
+    InputKind, NullSink, SourceSpec, SRT_INGEST_DEFAULT_PORT,
 };
 use cerastream_core::switching::{
     AudioSwitchGraph, SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS,
@@ -1686,9 +1686,9 @@ impl Engine {
         let switch = pipeline.by_name(VIDEO_SWITCH_NAME).ok_or_else(|| {
             EngineError::Internal("realized graph has no video switch".to_string())
         })?;
-        let mux = pipeline
-            .by_name("mux")
-            .ok_or_else(|| EngineError::Internal("realized graph has no program mux".to_string()))?;
+        let mux = pipeline.by_name("mux").ok_or_else(|| {
+            EngineError::Internal("realized graph has no program mux".to_string())
+        })?;
 
         let out_caps = leg_output_caps(&overrides);
         let caps = gst::Caps::from_str(&out_caps)
@@ -3795,10 +3795,12 @@ mod tests {
     #[tokio::test]
     async fn list_devices_maps_registry_device_with_media_type() {
         let engine = Engine::new(Config::default(), HardwareKind::Generic);
-        let device = DiscoveredDevice::video("HDMI Capture", "/dev/video0")
-            .with_caps_entries(vec![CapsEntry::new("video/x-h265")
-                .dims(1920, 1080)
-                .framerate("30/1")]);
+        let device =
+            DiscoveredDevice::video("HDMI Capture", "/dev/video0").with_caps_entries(vec![
+                CapsEntry::new("video/x-h265")
+                    .dims(1920, 1080)
+                    .framerate("30/1"),
+            ]);
         *engine.device_registry.lock() = registry_with(device);
 
         let result = engine.list_devices(None).await.expect("list-devices ok");
@@ -3868,7 +3870,10 @@ mod tests {
         //    off its name — an unknown driver defaults away from the SoC port.
         let raw_no_hint = DiscoveredDevice::video("HDMI Capture", "/dev/video4")
             .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-raw")]));
-        assert_eq!(device_capture_kind(&raw_no_hint), CaptureDeviceKind::Camlink);
+        assert_eq!(
+            device_capture_kind(&raw_no_hint),
+            CaptureDeviceKind::Camlink
+        );
     }
 
     /// The ONLY device that classifies `Hdmi` is the SoC's dedicated hdmirx port —
@@ -3957,7 +3962,11 @@ mod tests {
     /// (`intervals`). It yields one [`CapsEntry`] per size — exactly the
     /// per-structure shape the monitor hands the engine — so the projection under
     /// test runs against realistic enumerated modes without any hardware.
-    fn fake_v4l2_enumerate(media_type: &str, sizes: &[(u32, u32)], intervals: &[&str]) -> CapsEntry {
+    fn fake_v4l2_enumerate(
+        media_type: &str,
+        sizes: &[(u32, u32)],
+        intervals: &[&str],
+    ) -> CapsEntry {
         let mut entry = CapsEntry::new(media_type);
         for &(w, h) in sizes {
             entry = entry.dims(w, h);
@@ -4021,9 +4030,10 @@ mod tests {
     /// enumerated modes. One device's failure cannot suppress the others.
     #[tokio::test]
     async fn list_devices_failed_enumeration_emits_no_caps_and_spares_others() {
-        let healthy = DiscoveredDevice::video("Healthy UVC", "/dev/video0").with_caps_entries(vec![
-            fake_v4l2_enumerate("image/jpeg", &[(1280, 720)], &["30/1", "60/1"]),
-        ]);
+        let healthy =
+            DiscoveredDevice::video("Healthy UVC", "/dev/video0").with_caps_entries(vec![
+                fake_v4l2_enumerate("image/jpeg", &[(1280, 720)], &["30/1", "60/1"]),
+            ]);
         let broken = DiscoveredDevice::video("Broken Capture", "/dev/video1");
 
         let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -4068,7 +4078,8 @@ mod tests {
         )];
 
         let engine = Engine::new(Config::default(), HardwareKind::Generic);
-        let device = DiscoveredDevice::video("Pathological", "/dev/video0").with_caps_entries(entries);
+        let device =
+            DiscoveredDevice::video("Pathological", "/dev/video0").with_caps_entries(entries);
         *engine.device_registry.lock() = registry_with(device);
 
         let result = engine.list_devices(None).await.expect("list-devices ok");
@@ -4422,7 +4433,10 @@ mod tests {
             "the switch gained exactly one network video sink pad"
         );
         assert!(
-            switch.sink_pads().iter().any(|p| p.name() == switch_pad.name()),
+            switch
+                .sink_pads()
+                .iter()
+                .any(|p| p.name() == switch_pad.name()),
             "the returned pad is the switch's new sink pad"
         );
         assert_eq!(
@@ -5902,9 +5916,9 @@ mod capture_source_tests {
     use super::{
         auto_input_kind, build_encode_tail_spec, capture_family_from_caps,
         capture_intent_from_pipeline, capture_video_devices, device_capture_kind,
-        explicit_input_kind, input_kind_decoder_codec, leg_output_caps, network_embedded_audio_enabled,
-        network_leg, network_source_elements, resolve_input_kind, resolve_network_audio_branch,
-        CaptureFamily, CaptureIntent, Engine,
+        explicit_input_kind, input_kind_decoder_codec, leg_output_caps,
+        network_embedded_audio_enabled, network_leg, network_source_elements, resolve_input_kind,
+        resolve_network_audio_branch, CaptureFamily, CaptureIntent, Engine,
     };
 
     fn caps_with(media: &[&str]) -> CapsSummary {

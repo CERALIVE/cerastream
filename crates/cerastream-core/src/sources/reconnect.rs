@@ -137,7 +137,9 @@ where
         attempt += 1;
         clock.sleep(policy.backoff_for(attempt));
         match start_source() {
-            SourceStartAttempt::Up => return SourceReconnectOutcome::Recovered { attempts: attempt },
+            SourceStartAttempt::Up => {
+                return SourceReconnectOutcome::Recovered { attempts: attempt }
+            }
             SourceStartAttempt::Down => {
                 if attempt >= policy.max_attempts() {
                     return SourceReconnectOutcome::Exhausted { attempts: attempt };

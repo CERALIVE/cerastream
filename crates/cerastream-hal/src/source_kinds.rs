@@ -178,9 +178,18 @@ mod tests {
         // an audio pad; the SRT loopback re-ingest `decodebin` demuxes A/V), so a
         // network source MUST advertise supports_audio truthfully — never gate the
         // embedded audio off on a network ingest.
-        for profile in [Jetson.supported_source_kinds(), Rk3588.supported_source_kinds()] {
-            assert!(find(profile, "rtmp").supports_audio, "rtmp carries embedded audio");
-            assert!(find(profile, "srt").supports_audio, "srt carries embedded audio");
+        for profile in [
+            Jetson.supported_source_kinds(),
+            Rk3588.supported_source_kinds(),
+        ] {
+            assert!(
+                find(profile, "rtmp").supports_audio,
+                "rtmp carries embedded audio"
+            );
+            assert!(
+                find(profile, "srt").supports_audio,
+                "srt carries embedded audio"
+            );
         }
         // N100 offers rtmp (no srt); its rtmp must also carry embedded audio.
         assert!(find(N100.supported_source_kinds(), "rtmp").supports_audio);
