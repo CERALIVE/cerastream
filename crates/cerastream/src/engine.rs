@@ -45,7 +45,8 @@ use cerastream_core::preview::{
     RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput, StunConfig,
 };
 use cerastream_core::sources::{
-    CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec,
+    srt_ingest_uri, CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice,
+    InputKind, NullSink, SourceSpec, SRT_INGEST_DEFAULT_PORT,
 };
 use cerastream_core::switching::{
     AudioSwitchGraph, SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS,
@@ -521,45 +522,74 @@ fn map_device(device: &DiscoveredDevice) -> CaptureDevice {
             DeviceKind::Video => MediaClass::Video,
             DeviceKind::Audio => MediaClass::Audio,
         },
-        caps: caps_for(&device.caps_summary),
+        caps: caps_for(&device.caps_entries),
         kind: Some(device_capture_kind(device)),
     }
 }
 
-/// Project a probed [`CapsSummary`] onto the flat `CaptureCap` list `list-devices`
-/// returns: one cap per advertised media type, each tagged with the device's
-/// headline (largest, highest) resolution and frame rate. A device whose caps
-/// carry no media type keeps the `media_type: None` fallback rather than dropping
-/// the cap; a device with no probed caps reports `caps: None`.
-fn caps_for(summary: &CapsSummary) -> Option<Vec<CaptureCap>> {
-    if summary.is_empty() {
-        return None;
+/// The most modes any one device reports in `list-devices`. Bounds the wire
+/// payload (and the per-device projection cost) so a broken or pathological
+/// device advertising thousands of `VIDIOC_ENUM_FRAMEINTERVALS` combinations can
+/// never bloat the response or slow the enumeration of the OTHER devices.
+const MAX_CAPS_PER_DEVICE: usize = 64;
+
+/// Project a device's raw per-structure probed modes ([`CapsEntry`], one per
+/// advertised media type = one v4l2 `VIDIOC_ENUM_FMT` format) onto the flat
+/// `CaptureCap` list `list-devices` returns: ONE cap per real
+/// `{media_type × width×height × framerate}` mode — the true
+/// `VIDIOC_ENUM_FRAMESIZES` × `VIDIOC_ENUM_FRAMEINTERVALS` cross-product a v4l2
+/// node enumerates, which the resolution/framerate-collapsing [`CapsSummary`]
+/// cannot reconstruct. Duplicate modes are dropped and the list is bounded by
+/// [`MAX_CAPS_PER_DEVICE`]; a device with no probed caps reports `caps: None`.
+fn caps_for(entries: &[CapsEntry]) -> Option<Vec<CaptureCap>> {
+    let mut caps: Vec<CaptureCap> = Vec::new();
+    for entry in entries {
+        let media_type = if entry.media_type.is_empty() {
+            None
+        } else {
+            Some(entry.media_type.clone())
+        };
+        if entry.framerates.is_empty() {
+            push_unique_cap(
+                &mut caps,
+                CaptureCap {
+                    width: entry.width,
+                    height: entry.height,
+                    framerate: None,
+                    media_type: media_type.clone(),
+                },
+            );
+        } else {
+            for framerate in &entry.framerates {
+                push_unique_cap(
+                    &mut caps,
+                    CaptureCap {
+                        width: entry.width,
+                        height: entry.height,
+                        framerate: Some(framerate.clone()),
+                        media_type: media_type.clone(),
+                    },
+                );
+            }
+        }
+        if caps.len() >= MAX_CAPS_PER_DEVICE {
+            caps.truncate(MAX_CAPS_PER_DEVICE);
+            break;
+        }
     }
-    let (width, height) = summary
-        .resolutions
-        .first()
-        .map_or((None, None), |&(w, h)| (Some(w), Some(h)));
-    let framerate = summary.framerates.first().cloned();
-    if summary.media_types.is_empty() {
-        return Some(vec![CaptureCap {
-            width,
-            height,
-            framerate,
-            media_type: None,
-        }]);
+    if caps.is_empty() {
+        None
+    } else {
+        Some(caps)
     }
-    Some(
-        summary
-            .media_types
-            .iter()
-            .map(|media_type| CaptureCap {
-                width,
-                height,
-                framerate: framerate.clone(),
-                media_type: Some(media_type.clone()),
-            })
-            .collect(),
-    )
+}
+
+/// Append `cap` unless the same mode is already present, dropping a mode a device
+/// advertises twice (e.g. surfaced by two GStreamer providers).
+fn push_unique_cap(caps: &mut Vec<CaptureCap>, cap: CaptureCap) {
+    if !caps.contains(&cap) {
+        caps.push(cap);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -660,7 +690,9 @@ fn explicit_input_kind(
             framerate,
         },
         SourceKind::RtmpLocalhost => InputKind::RtmpLocalhost,
-        SourceKind::SrtPort4000 => InputKind::SrtIngest { port: 4000 },
+        SourceKind::SrtPort4000 => InputKind::SrtIngest {
+            port: SRT_INGEST_DEFAULT_PORT,
+        },
         SourceKind::TestPattern | SourceKind::AudioOnly | SourceKind::Decklink => {
             return Err(EngineError::ParamsInvalid(format!(
                 "pipeline '{}' is not a discoverable video capture family",
@@ -840,6 +872,295 @@ fn splice_capture_leg(
     let kind = resolve_input_kind(build.intent, device, build.overrides)?;
     let leg = build_capture_leg_spec(&kind, build.out_caps, build.platform)?;
     realize_capture_leg(pipeline, switch, &leg, index)
+}
+
+/// The network ingest source of a capture intent, if any: rtmp/srt map to their
+/// [`InputKind`] (and the [`SourceKind`] that names the leg); every other intent
+/// is `None` (handled by the hardware/test-pattern path).
+fn network_leg(intent: CaptureIntent) -> Option<(SourceKind, InputKind)> {
+    match intent {
+        CaptureIntent::Explicit(kind @ SourceKind::RtmpLocalhost) => {
+            Some((kind, InputKind::RtmpLocalhost))
+        }
+        CaptureIntent::Explicit(kind @ SourceKind::SrtPort4000) => Some((
+            kind,
+            InputKind::SrtIngest {
+                port: SRT_INGEST_DEFAULT_PORT,
+            },
+        )),
+        _ => None,
+    }
+}
+
+/// Whether to route a network source's embedded audio into the program mux: a
+/// network ingest kind AND no configured `audio.device`. An explicit ALSA device
+/// keeps the existing ALSA/test-tone path, byte-identical to today.
+fn network_embedded_audio_enabled(kind: &InputKind, audio: Option<&AudioConfig>) -> bool {
+    let is_network = matches!(kind, InputKind::RtmpLocalhost | InputKind::SrtIngest { .. });
+    let has_device = audio
+        .and_then(|a| a.device.as_deref())
+        .map(str::trim)
+        .is_some_and(|d| !d.is_empty());
+    is_network && !has_device
+}
+
+/// The engine-default audio encode chain for a network embedded-audio branch: the
+/// codec's encoder + parser factories, resolved through the same
+/// [`graph::builder::audio_encoder_element`] authority the ALSA path uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NetworkAudioBranch {
+    encoder: &'static str,
+    parser: &'static str,
+}
+
+fn resolve_network_audio_branch(audio: Option<&AudioConfig>) -> NetworkAudioBranch {
+    let codec = resolve_audio_codec(audio.and_then(|a| a.codec.as_deref()));
+    NetworkAudioBranch {
+        encoder: graph::builder::audio_encoder_element(codec, false),
+        parser: match codec {
+            AudioCodec::Opus => "opusparse",
+            AudioCodec::Aac => "aacparse",
+        },
+    }
+}
+
+/// Media kind of a demuxer src pad, classified by pad name (flvdemux `video`/
+/// `audio`) then by caps (decodebin's caps-typed `src_%u`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetworkMedia {
+    Video,
+    Audio,
+    Unknown,
+}
+
+fn network_pad_media(pad: &gst::Pad) -> NetworkMedia {
+    let name = pad.name();
+    if name.starts_with("video") {
+        return NetworkMedia::Video;
+    }
+    if name.starts_with("audio") {
+        return NetworkMedia::Audio;
+    }
+    let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+    match caps.structure(0).map(gst::structure::StructureRef::name) {
+        Some(n) if n.starts_with("video/") => NetworkMedia::Video,
+        Some(n) if n.starts_with("audio/") => NetworkMedia::Audio,
+        _ => NetworkMedia::Unknown,
+    }
+}
+
+/// Whether the first structure of `caps` is a raw (already-decoded) media type.
+fn caps_is_raw(caps: &gst::Caps) -> bool {
+    caps.structure(0).is_some_and(|s| {
+        let name = s.name();
+        name.starts_with("video/x-raw") || name.starts_with("audio/x-raw")
+    })
+}
+
+/// Build the source + demuxer head for a network ingest kind, mirroring
+/// [`SourceSpec`]'s rtmp (`rtmpsrc ! flvdemux`) and srt (`srtsrc ! decodebin`) legs.
+/// The SRT leg is an `srtsrc` CALLER pulling the pinned loopback MediaMTX URI —
+/// `auto-reconnect` on and `wait-for-connection` off so a down/absent publisher
+/// never blocks PLAYING; `decodebin` demuxes the muxed MPEG-TS so embedded audio
+/// survives into the program mux.
+fn network_source_elements(kind: &InputKind) -> Result<(gst::Element, gst::Element), EngineError> {
+    match kind {
+        InputKind::RtmpLocalhost => {
+            let src = make("rtmpsrc")?;
+            src.set_property_from_str("location", "rtmp://127.0.0.1/publish/live");
+            Ok((src, make("flvdemux")?))
+        }
+        InputKind::SrtIngest { port } => {
+            let src = make("srtsrc")?;
+            src.set_property_from_str("uri", &srt_ingest_uri(*port));
+            src.set_property_from_str("mode", "caller");
+            src.set_property_from_str("auto-reconnect", "true");
+            src.set_property_from_str("wait-for-connection", "false");
+            Ok((src, make("decodebin")?))
+        }
+        _ => Err(EngineError::Internal(
+            "network_source_elements called with a non-network kind".to_string(),
+        )),
+    }
+}
+
+/// Pre-build the network video branch into a fresh `fallbackswitch` sink pad
+/// (`videoconvert → videoscale → videorate → capsfilter → queue`), returning the
+/// branch head's sink pad (where the demux video pad links, after a decode step
+/// when compressed) and the switch sink pad (the leg id).
+fn build_network_video_branch(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    caps: &gst::Caps,
+    index: usize,
+) -> Result<(gst::Pad, gst::Pad), EngineError> {
+    let convert = make("videoconvert")?;
+    let scale = make("videoscale")?;
+    let rate = make("videorate")?;
+    let capsfilter = make("capsfilter")?;
+    capsfilter.set_property("caps", caps);
+    let queue = make("queue")?;
+
+    for e in [&convert, &scale, &rate, &capsfilter, &queue] {
+        pipeline
+            .add(e)
+            .map_err(|err| EngineError::Internal(format!("add network video element: {err}")))?;
+    }
+    link(&convert, &scale)?;
+    link(&scale, &rate)?;
+    link(&rate, &capsfilter)?;
+    link(&capsfilter, &queue)?;
+
+    let sink_pad = switch.request_pad_simple("sink_%u").ok_or_else(|| {
+        EngineError::Internal("fallbackswitch denied a network video sink pad".to_string())
+    })?;
+    sink_pad.set_property("priority", u32::try_from(index).unwrap_or(u32::MAX));
+    let queue_src = queue
+        .static_pad("src")
+        .ok_or_else(|| EngineError::Internal("network video queue has no src pad".to_string()))?;
+    queue_src
+        .link(&sink_pad)
+        .map_err(|e| EngineError::Internal(format!("link network video into switch: {e}")))?;
+
+    let head_sink = convert
+        .static_pad("sink")
+        .ok_or_else(|| EngineError::Internal("videoconvert has no sink pad".to_string()))?;
+    Ok((head_sink, sink_pad))
+}
+
+/// Splice the embedded-audio encode chain into the program mux when a network
+/// source's audio pad appears: `(decode when compressed →) audioconvert →
+/// audioresample → capsfilter → encoder → parser → mpegtsmux.sink_%d`. Built
+/// lazily on pad-added so a video-only publish never leaves the mux a stalled,
+/// buffer-less audio request pad. Returns the mux request sink pad.
+fn attach_embedded_audio(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    branch: &NetworkAudioBranch,
+    src_pad: &gst::Pad,
+) -> Result<gst::Pad, EngineError> {
+    let convert = make("audioconvert")?;
+    let resample = make("audioresample")?;
+    let capsfilter = make("capsfilter")?;
+    let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS)
+        .map_err(|e| EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}")))?;
+    capsfilter.set_property("caps", &caps);
+    let encoder = make(branch.encoder)?;
+    let parser = make(branch.parser)?;
+
+    for e in [&convert, &resample, &capsfilter, &encoder, &parser] {
+        pipeline
+            .add(e)
+            .map_err(|err| EngineError::Internal(format!("add embedded audio element: {err}")))?;
+        e.sync_state_with_parent()
+            .map_err(|err| EngineError::Internal(format!("sync embedded audio element: {err}")))?;
+    }
+    link(&convert, &resample)?;
+    link(&resample, &capsfilter)?;
+    link(&capsfilter, &encoder)?;
+    link(&encoder, &parser)?;
+
+    let mux_sink = mux.request_pad_simple("sink_%d").ok_or_else(|| {
+        EngineError::Internal("mpegtsmux denied an embedded audio sink pad".to_string())
+    })?;
+    let parser_src = parser
+        .static_pad("src")
+        .ok_or_else(|| EngineError::Internal("audio parser has no src pad".to_string()))?;
+    parser_src
+        .link(&mux_sink)
+        .map_err(|e| EngineError::Internal(format!("link embedded audio into mux: {e}")))?;
+
+    let head_sink = convert
+        .static_pad("sink")
+        .ok_or_else(|| EngineError::Internal("audioconvert has no sink pad".to_string()))?;
+    link_dynamic_source_pad(pipeline, src_pad, &head_sink)?;
+    Ok(mux_sink)
+}
+
+/// Link a dynamic demuxer src `pad` into `dest` (a branch head sink pad),
+/// inserting a `decodebin` decode step first when the pad carries a compressed
+/// format (flvdemux audio/video pads); a raw pad (srt's `decodebin` already
+/// decoded) links straight through.
+fn link_dynamic_source_pad(
+    pipeline: &gst::Pipeline,
+    pad: &gst::Pad,
+    dest: &gst::Pad,
+) -> Result<(), EngineError> {
+    let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+    if caps_is_raw(&caps) {
+        pad.link(dest)
+            .map_err(|e| EngineError::Internal(format!("link raw source pad: {e}")))?;
+        return Ok(());
+    }
+    let decode = make("decodebin")?;
+    pipeline
+        .add(&decode)
+        .map_err(|e| EngineError::Internal(format!("add audio decodebin: {e}")))?;
+    decode
+        .sync_state_with_parent()
+        .map_err(|e| EngineError::Internal(format!("sync audio decodebin: {e}")))?;
+    let decode_sink = decode
+        .static_pad("sink")
+        .ok_or_else(|| EngineError::Internal("decodebin has no sink pad".to_string()))?;
+    pad.link(&decode_sink)
+        .map_err(|e| EngineError::Internal(format!("link compressed source pad: {e}")))?;
+    let dest = dest.clone();
+    decode.connect_pad_added(move |_, decoded| {
+        let _ = decoded.link(&dest);
+    });
+    Ok(())
+}
+
+/// Realize a network ingest source (rtmp/srt) onto the program pipeline: add the
+/// source + demuxer, pre-build the video branch into a fresh switch sink pad, and
+/// install a demuxer `pad-added` handler routing the dynamic video pad into that
+/// branch and — in embedded-audio mode — the dynamic audio pad into a lazily-built
+/// encode chain terminating in an `mpegtsmux` request pad. Returns the switch sink
+/// pad (the leg's id pad). The handler weak-holds the pipeline so the closure never
+/// forms a parent-child reference cycle with it.
+fn splice_network_leg(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    mux: &gst::Element,
+    kind: &InputKind,
+    caps: &gst::Caps,
+    index: usize,
+    audio: Option<NetworkAudioBranch>,
+) -> Result<gst::Pad, EngineError> {
+    let (source, demux) = network_source_elements(kind)?;
+    for e in [&source, &demux] {
+        pipeline
+            .add(e)
+            .map_err(|err| EngineError::Internal(format!("add network source element: {err}")))?;
+    }
+    link(&source, &demux)?;
+
+    let (video_head, switch_pad) = build_network_video_branch(pipeline, switch, caps, index)?;
+
+    let pipeline_weak = pipeline.downgrade();
+    let mux = mux.clone();
+    demux.connect_pad_added(move |_demux, pad| {
+        let Some(pipeline) = pipeline_weak.upgrade() else {
+            return;
+        };
+        match network_pad_media(pad) {
+            NetworkMedia::Video => {
+                if let Err(e) = link_dynamic_source_pad(&pipeline, pad, &video_head) {
+                    eprintln!("network video pad link failed: {e}");
+                }
+            }
+            NetworkMedia::Audio => {
+                if let Some(branch) = audio.as_ref() {
+                    if let Err(e) = attach_embedded_audio(&pipeline, &mux, branch, pad) {
+                        eprintln!("embedded audio pad link failed: {e}");
+                    }
+                }
+            }
+            NetworkMedia::Unknown => {}
+        }
+    });
+
+    Ok(switch_pad)
 }
 
 fn capture_video_devices(registry: &DeviceRegistry) -> Vec<DiscoveredDevice> {
@@ -1365,17 +1686,45 @@ impl Engine {
         let switch = pipeline.by_name(VIDEO_SWITCH_NAME).ok_or_else(|| {
             EngineError::Internal("realized graph has no video switch".to_string())
         })?;
+        let mux = pipeline.by_name("mux").ok_or_else(|| {
+            EngineError::Internal("realized graph has no program mux".to_string())
+        })?;
 
         let out_caps = leg_output_caps(&overrides);
         let caps = gst::Caps::from_str(&out_caps)
             .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
 
         let mut legs = Vec::new();
-        // Real capture legs — one per discovered video device — spliced onto the
-        // same fallbackswitch, so every `list-devices` id is a valid switch-input
-        // target (single id namespace). A test-pattern intent (or a device-less
-        // host) builds none, so the CI path stays exactly the two test legs.
-        if !matches!(intent, CaptureIntent::TestPattern) {
+        // A network ingest source (rtmp/srt) is one dynamic-pad leg spliced onto the
+        // same fallbackswitch; in embedded-audio mode its demuxed audio also feeds
+        // the program mux (Todo 21). A splice failure (missing plugin) degrades to
+        // the test-pattern fallback — start never fails on a best-effort leg.
+        if let Some((source_kind, net_kind)) = network_leg(intent) {
+            let audio_branch = network_embedded_audio_enabled(&net_kind, params.audio.as_ref())
+                .then(|| resolve_network_audio_branch(params.audio.as_ref()));
+            match splice_network_leg(
+                &pipeline,
+                &switch,
+                &mux,
+                &net_kind,
+                &caps,
+                legs.len(),
+                audio_branch,
+            ) {
+                Ok(pad) => legs.push(Leg {
+                    id: source_kind.as_str().to_string(),
+                    sink_pad: pad,
+                }),
+                Err(e) => eprintln!(
+                    "network ingest '{}' unavailable, skipping: {e}",
+                    source_kind.as_str()
+                ),
+            }
+        } else if !matches!(intent, CaptureIntent::TestPattern) {
+            // Real capture legs — one per discovered video device — spliced onto the
+            // same fallbackswitch, so every `list-devices` id is a valid switch-input
+            // target (single id namespace). A test-pattern intent (or a device-less
+            // host) builds none, so the CI path stays exactly the two test legs.
             let devices = capture_video_devices(&self.device_registry.lock());
             let selected = params.input_id.as_deref();
             let build = CaptureLegBuild {
@@ -2303,6 +2652,7 @@ impl EngineControl for Engine {
                 cerastream_ipc::constants::PROFILE_CATALOG_VERSION.to_owned(),
             ),
             preview: self.preview_availability.get().cloned(),
+            network_embedded_audio: Some(true),
         })
     }
 }
@@ -2974,33 +3324,39 @@ mod tests {
         self, AudioCodec, EncodeSpec, Overrides, PlatformProfile, Role, SourceKind, VideoCodec,
     };
     use cerastream_core::sources::{
-        CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink,
+        CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink, PlatformHints,
     };
     use cerastream_hal::{BitrateUnit, HardwareKind};
     use cerastream_ipc::engine::EngineControl;
     use cerastream_ipc::error::EngineError;
     use cerastream_ipc::messages::{
-        BalancerAlgorithm, BitrateConfig as IpcBitrate, PreviewAvailability, SrtConfig,
-        StartParams, StreamState, VideoCodec as WireVideoCodec,
+        BalancerAlgorithm, BitrateConfig as IpcBitrate, CaptureDeviceKind, PreviewAvailability,
+        SrtConfig, StartParams, StreamState, VideoCodec as WireVideoCodec,
     };
     use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
     use tokio::sync::Notify;
 
     use super::{
-        build_encode_tail_spec, default_video_codec, detect_hardware_kind, encoder_bitrate_unit,
-        leg_output_caps, resolve_hardware_kind, resolve_overrides, resolve_session_encode,
-        resolve_video_codec, resolved_encode_wire, source_kind_from_pipeline, splice_preview,
-        streaming_status, video_codec_label, ActiveEncode, Engine, Event, HardwareProbes,
-        LegControl, PreviewLegSpec, ResolvedEncode, Session, SessionFactory, SharedPreviewLeg,
-        OUTPUT_CAPS,
+        build_encode_tail_spec, default_video_codec, detect_hardware_kind, device_capture_kind,
+        driver_is_hdmi_rx, encoder_bitrate_unit, leg_output_caps, resolve_hardware_kind,
+        resolve_overrides, resolve_session_encode, resolve_video_codec, resolved_encode_wire,
+        source_kind_from_pipeline, splice_preview, streaming_status, video_codec_label,
+        ActiveEncode, Engine, Event, HardwareProbes, LegControl, PreviewLegSpec, ResolvedEncode,
+        Session, SessionFactory, SharedPreviewLeg, OUTPUT_CAPS,
     };
 
     /// A registry holding `device` as a committed entry, hardware-free: a
     /// zero-debounce window so a single observe+flush commits immediately.
     fn registry_with(device: DiscoveredDevice) -> DeviceRegistry {
+        registry_with_devices(vec![device])
+    }
+
+    fn registry_with_devices(devices: Vec<DiscoveredDevice>) -> DeviceRegistry {
         let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
         let now = Instant::now();
-        registry.observe_added(device, now);
+        for device in devices {
+            registry.observe_added(device, now);
+        }
         registry.flush(now);
         registry
     }
@@ -3439,10 +3795,12 @@ mod tests {
     #[tokio::test]
     async fn list_devices_maps_registry_device_with_media_type() {
         let engine = Engine::new(Config::default(), HardwareKind::Generic);
-        let caps = CapsSummary::from_entries(&[CapsEntry::new("video/x-h265")
-            .dims(1920, 1080)
-            .framerate("30/1")]);
-        let device = DiscoveredDevice::video("HDMI Capture", "/dev/video0").with_caps(caps);
+        let device =
+            DiscoveredDevice::video("HDMI Capture", "/dev/video0").with_caps_entries(vec![
+                CapsEntry::new("video/x-h265")
+                    .dims(1920, 1080)
+                    .framerate("30/1"),
+            ]);
         *engine.device_registry.lock() = registry_with(device);
 
         let result = engine.list_devices(None).await.expect("list-devices ok");
@@ -3464,6 +3822,274 @@ mod tests {
         let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let result = engine.list_devices(None).await.expect("list-devices ok");
         assert!(result.devices.is_empty());
+    }
+
+    /// A UVC capture dongle whose PRODUCT STRING contains "HDMI" (e.g. a RØDE
+    /// HDMI-to-USB-C or an Elgato Cam Link) must be classified by its probed media
+    /// type / kernel driver — NEVER promoted to the `Hdmi` family by a name
+    /// heuristic. `Hdmi` denotes the SoC's dedicated hdmirx port ONLY (see
+    /// [`device_capture_kind`] / [`driver_is_hdmi_rx`]). Regression lock for the
+    /// capability-first-live-experience truthfulness contract (Todo 8).
+    #[test]
+    fn uvc_dongle_named_hdmi_is_never_classified_hdmi() {
+        // A USB-attached capture dongle: kernel driver `uvcvideo`, NOT the SoC's
+        // hdmirx driver — regardless of what its marketing name says.
+        let uvc_hints = || PlatformHints {
+            driver: Some("uvcvideo".to_string()),
+            ..PlatformHints::default()
+        };
+
+        // 1. RØDE HDMI-to-USB-C delivers hardware H.264 → uvc_h264, not hdmi.
+        let h264 = DiscoveredDevice::video("RØDE HDMI-to-USB-C", "/dev/video0")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-h264")
+                .dims(1920, 1080)
+                .framerate("30/1")]))
+            .with_hints(uvc_hints());
+        assert_eq!(device_capture_kind(&h264), CaptureDeviceKind::UvcH264);
+
+        // 2. A UVC dongle delivering H.265 → uvc_h265.
+        let h265 = DiscoveredDevice::video("Generic HDMI Capture", "/dev/video1")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-h265")]))
+            .with_hints(uvc_hints());
+        assert_eq!(device_capture_kind(&h265), CaptureDeviceKind::UvcH265);
+
+        // 3. A UVC dongle delivering MJPEG → mjpeg.
+        let mjpeg = DiscoveredDevice::video("HDMI To USB 2.0 Video", "/dev/video2")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("image/jpeg")]))
+            .with_hints(uvc_hints());
+        assert_eq!(device_capture_kind(&mjpeg), CaptureDeviceKind::Mjpeg);
+
+        // 4. An Elgato Cam Link-style raw-YUY2 USB dongle (name says HDMI, driver
+        //    is `uvcvideo` NOT hdmirx) → camlink, never hdmi.
+        let raw = DiscoveredDevice::video("Cam Link 4K (HDMI)", "/dev/video3")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-raw")]))
+            .with_hints(uvc_hints());
+        assert_eq!(device_capture_kind(&raw), CaptureDeviceKind::Camlink);
+
+        // 5. A raw USB dongle with NO driver hint at all still must not become hdmi
+        //    off its name — an unknown driver defaults away from the SoC port.
+        let raw_no_hint = DiscoveredDevice::video("HDMI Capture", "/dev/video4")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-raw")]));
+        assert_eq!(
+            device_capture_kind(&raw_no_hint),
+            CaptureDeviceKind::Camlink
+        );
+    }
+
+    /// The ONLY device that classifies `Hdmi` is the SoC's dedicated hdmirx port —
+    /// identified by its KERNEL DRIVER (`rk_hdmirx` / `hdmirx` / `hdmi_rx`), never
+    /// by its display name. Complements
+    /// [`uvc_dongle_named_hdmi_is_never_classified_hdmi`] from the other side.
+    #[test]
+    fn only_soc_hdmirx_kernel_driver_classifies_hdmi() {
+        for driver in ["rk_hdmirx", "hdmirx", "rockchip-hdmi_rx"] {
+            let dev = DiscoveredDevice::video("HDMI", "/dev/hdmirx")
+                .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-raw")
+                    .dims(1920, 1080)
+                    .framerate("60/1")]))
+                .with_hints(PlatformHints {
+                    driver: Some(driver.to_string()),
+                    ..PlatformHints::default()
+                });
+            assert!(driver_is_hdmi_rx(&dev), "driver {driver:?} marks hdmirx");
+            assert_eq!(
+                device_capture_kind(&dev),
+                CaptureDeviceKind::Hdmi,
+                "the SoC hdmirx port (driver {driver:?}) is the only Hdmi source"
+            );
+        }
+
+        // A `uvcvideo`-driven node named "HDMI" is NOT the SoC hdmirx port.
+        let uvc = DiscoveredDevice::video("HDMI", "/dev/video0").with_hints(PlatformHints {
+            driver: Some("uvcvideo".to_string()),
+            ..PlatformHints::default()
+        });
+        assert!(!driver_is_hdmi_rx(&uvc));
+    }
+
+    /// The full `list-devices` wire path: the engine-typed `kind` field advertised
+    /// for an HDMI-named UVC dongle is `uvc_h264`, proving the name never leaks into
+    /// the family the whole discovery → map_device → wire chain produces (Todo 8).
+    #[tokio::test]
+    async fn list_devices_kind_for_hdmi_named_uvc_dongle_is_uvc_h264() {
+        let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+        let device = DiscoveredDevice::video("RØDE HDMI-to-USB-C", "/dev/video0")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-h264")
+                .dims(1920, 1080)
+                .framerate("30/1")]))
+            .with_hints(PlatformHints {
+                driver: Some("uvcvideo".to_string()),
+                ..PlatformHints::default()
+            });
+        *engine.device_registry.lock() = registry_with(device);
+
+        let result = engine.list_devices(None).await.expect("list-devices ok");
+        assert_eq!(result.devices.len(), 1);
+        assert_eq!(
+            result.devices[0].kind,
+            Some(CaptureDeviceKind::UvcH264),
+            "an HDMI-named UVC dongle is uvc_h264 on the wire, never hdmi"
+        );
+    }
+
+    /// The get-capabilities `sources[]` an RK3588 engine advertises must report
+    /// `supports_audio: true` for both `rtmp` and `srt`: a network publish carries
+    /// its OWN muxed audio (RTMP `flvdemux` exposes an audio pad; the SRT loopback
+    /// re-ingest `decodebin` demuxes A/V), so the caps must say so truthfully (Todo 8).
+    #[tokio::test]
+    async fn get_capabilities_network_sources_advertise_embedded_audio() {
+        let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+        let caps = engine
+            .get_capabilities()
+            .await
+            .expect("get-capabilities ok");
+        for id in ["rtmp", "srt"] {
+            let src = caps
+                .sources
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap_or_else(|| panic!("rk3588 caps must advertise the {id} source"));
+            assert!(
+                src.supports_audio,
+                "network source {id} carries embedded/muxed audio and must advertise it"
+            );
+        }
+    }
+
+    /// A fake v4l2 enumerator standing in for the ioctl chain the GStreamer v4l2
+    /// provider drives on a real device: `VIDIOC_ENUM_FMT` (one media type) →
+    /// `VIDIOC_ENUM_FRAMESIZES` (`sizes`) → `VIDIOC_ENUM_FRAMEINTERVALS`
+    /// (`intervals`). It yields one [`CapsEntry`] per size — exactly the
+    /// per-structure shape the monitor hands the engine — so the projection under
+    /// test runs against realistic enumerated modes without any hardware.
+    fn fake_v4l2_enumerate(
+        media_type: &str,
+        sizes: &[(u32, u32)],
+        intervals: &[&str],
+    ) -> CapsEntry {
+        let mut entry = CapsEntry::new(media_type);
+        for &(w, h) in sizes {
+            entry = entry.dims(w, h);
+        }
+        for fr in intervals {
+            entry = entry.framerate(fr);
+        }
+        entry
+    }
+
+    /// Tier-2 caps population from an enumerated device: 2 sizes × 2 intervals of
+    /// one media type project into the full 4-mode `caps[]` cross-product, each
+    /// carrying the correct media type — the real per-mode data, not a single
+    /// headline summary row. Prints the populated payload for the evidence file.
+    #[tokio::test]
+    async fn list_devices_populates_caps_from_v4l2_enumeration() {
+        let sizes = [(1920, 1080), (1280, 720)];
+        let intervals = ["60/1", "30/1"];
+        let entries = vec![
+            fake_v4l2_enumerate("video/x-h265", &[sizes[0]], &intervals),
+            fake_v4l2_enumerate("video/x-h265", &[sizes[1]], &intervals),
+        ];
+
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let device =
+            DiscoveredDevice::video("UVC HDMI Capture", "/dev/video0").with_caps_entries(entries);
+        *engine.device_registry.lock() = registry_with(device);
+
+        let result = engine.list_devices(None).await.expect("list-devices ok");
+        let dev = &result.devices[0];
+        let caps = dev.caps.as_ref().expect("caps present");
+
+        println!(
+            "EVIDENCE list-devices caps[] payload:\n{}",
+            serde_json::to_string_pretty(&result).expect("serialize list-devices result")
+        );
+
+        assert_eq!(caps.len(), 4, "2 sizes × 2 intervals → 4 enumerated modes");
+        assert!(
+            caps.iter()
+                .all(|c| c.media_type.as_deref() == Some("video/x-h265")),
+            "every enumerated mode carries its media type"
+        );
+        let modes: Vec<(Option<u32>, Option<u32>, Option<&str>)> = caps
+            .iter()
+            .map(|c| (c.width, c.height, c.framerate.as_deref()))
+            .collect();
+        for &(w, h) in &sizes {
+            for fr in &intervals {
+                assert!(
+                    modes.contains(&(Some(w), Some(h), Some(fr))),
+                    "missing enumerated mode {w}x{h}@{fr}"
+                );
+            }
+        }
+    }
+
+    /// A device whose enumeration yielded nothing (a broken/slow node the monitor
+    /// probed to empty caps) is emitted WITHOUT caps — never dropped, never an
+    /// error — and a healthy device in the SAME registry still reports its full
+    /// enumerated modes. One device's failure cannot suppress the others.
+    #[tokio::test]
+    async fn list_devices_failed_enumeration_emits_no_caps_and_spares_others() {
+        let healthy =
+            DiscoveredDevice::video("Healthy UVC", "/dev/video0").with_caps_entries(vec![
+                fake_v4l2_enumerate("image/jpeg", &[(1280, 720)], &["30/1", "60/1"]),
+            ]);
+        let broken = DiscoveredDevice::video("Broken Capture", "/dev/video1");
+
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        *engine.device_registry.lock() = registry_with_devices(vec![healthy, broken]);
+
+        let result = engine.list_devices(None).await.expect("list-devices ok");
+        let by_path = |p: &str| {
+            result
+                .devices
+                .iter()
+                .find(|d| d.device_path == p)
+                .unwrap_or_else(|| panic!("device {p} present"))
+        };
+
+        assert_eq!(result.devices.len(), 2, "both devices are listed");
+        assert_eq!(
+            by_path("/dev/video0")
+                .caps
+                .as_ref()
+                .expect("healthy device keeps its caps")
+                .len(),
+            2,
+            "the healthy device still enumerates 1 size × 2 intervals",
+        );
+        assert!(
+            by_path("/dev/video1").caps.is_none(),
+            "the failed device is emitted with caps: None, not an error",
+        );
+    }
+
+    /// The per-device mode list is bounded so a pathological device advertising a
+    /// huge enumeration can never bloat the wire payload (or slow the projection
+    /// of the OTHER devices).
+    #[tokio::test]
+    async fn list_devices_bounds_caps_per_device() {
+        let intervals: Vec<String> = (1..=200).map(|n| format!("{n}/1")).collect();
+        let interval_refs: Vec<&str> = intervals.iter().map(String::as_str).collect();
+        let entries = vec![fake_v4l2_enumerate(
+            "video/x-raw",
+            &[(1920, 1080)],
+            &interval_refs,
+        )];
+
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let device =
+            DiscoveredDevice::video("Pathological", "/dev/video0").with_caps_entries(entries);
+        *engine.device_registry.lock() = registry_with(device);
+
+        let result = engine.list_devices(None).await.expect("list-devices ok");
+        let caps = result.devices[0].caps.as_ref().expect("caps present");
+        let bound = super::MAX_CAPS_PER_DEVICE;
+        assert!(
+            caps.len() <= bound,
+            "caps count {} exceeds the per-device bound {bound}",
+            caps.len(),
+        );
     }
 
     #[tokio::test]
@@ -3695,6 +4321,131 @@ mod tests {
         let err = super::drive_audio_switch(&graph, "ghost-audio").unwrap_err();
         assert!(matches!(err, EngineError::AudioDeviceNotFound(_)));
         graph.stop();
+    }
+
+    #[test]
+    fn embedded_audio_pad_links_into_mpegtsmux_request_pad() {
+        use std::str::FromStr;
+
+        use gstreamer::prelude::*;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP embedded_audio_pad_links_into_mpegtsmux: gstreamer init failed");
+            return;
+        }
+        for f in [
+            "mpegtsmux",
+            "audiotestsrc",
+            "capsfilter",
+            "audioconvert",
+            "audioresample",
+            "opusenc",
+            "opusparse",
+        ] {
+            if gstreamer::ElementFactory::find(f).is_none() {
+                eprintln!("SKIP embedded_audio_pad_links_into_mpegtsmux: '{f}' unavailable");
+                return;
+            }
+        }
+
+        let pipeline = gstreamer::Pipeline::new();
+        let mux = gstreamer::ElementFactory::make("mpegtsmux")
+            .build()
+            .expect("mpegtsmux");
+        pipeline.add(&mux).expect("add mux");
+
+        let src = gstreamer::ElementFactory::make("audiotestsrc")
+            .build()
+            .expect("audiotestsrc");
+        let caps_el = gstreamer::ElementFactory::make("capsfilter")
+            .build()
+            .expect("capsfilter");
+        let caps = gstreamer::Caps::from_str(super::DEFAULT_AUDIO_CAPS).expect("audio caps");
+        caps_el.set_property("caps", &caps);
+        pipeline.add(&src).expect("add audiotestsrc");
+        pipeline.add(&caps_el).expect("add capsfilter");
+        src.link(&caps_el).expect("link audiotestsrc -> capsfilter");
+        let audio_pad = caps_el.static_pad("src").expect("capsfilter src pad");
+
+        let before = mux.sink_pads().len();
+        let branch = super::NetworkAudioBranch {
+            encoder: "opusenc",
+            parser: "opusparse",
+        };
+        let mux_sink = super::attach_embedded_audio(&pipeline, &mux, &branch, &audio_pad)
+            .expect("embedded audio splices into the mux");
+
+        assert_eq!(
+            mux.sink_pads().len(),
+            before + 1,
+            "the program mux gained exactly one audio request sink pad"
+        );
+        assert!(
+            mux.sink_pads().iter().any(|p| p.name() == mux_sink.name()),
+            "the returned pad is the muxer's new audio sink pad"
+        );
+        assert!(
+            audio_pad.is_linked(),
+            "the source audio pad linked into the encode branch"
+        );
+
+        let _ = pipeline.set_state(gstreamer::State::Null);
+    }
+
+    #[test]
+    fn network_video_branch_requests_a_switch_sink_pad() {
+        use std::str::FromStr;
+
+        use gstreamer::prelude::*;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP network_video_branch: gstreamer init failed");
+            return;
+        }
+        for f in [
+            "fallbackswitch",
+            "videoconvert",
+            "videoscale",
+            "videorate",
+            "capsfilter",
+            "queue",
+        ] {
+            if gstreamer::ElementFactory::find(f).is_none() {
+                eprintln!("SKIP network_video_branch: '{f}' unavailable");
+                return;
+            }
+        }
+
+        let pipeline = gstreamer::Pipeline::new();
+        let switch = gstreamer::ElementFactory::make("fallbackswitch")
+            .build()
+            .expect("fallbackswitch");
+        pipeline.add(&switch).expect("add switch");
+        let caps = gstreamer::Caps::from_str(OUTPUT_CAPS).expect("output caps");
+
+        let before = switch.sink_pads().len();
+        let (head, switch_pad) = super::build_network_video_branch(&pipeline, &switch, &caps, 0)
+            .expect("network video branch splices into the switch");
+
+        assert_eq!(
+            switch.sink_pads().len(),
+            before + 1,
+            "the switch gained exactly one network video sink pad"
+        );
+        assert!(
+            switch
+                .sink_pads()
+                .iter()
+                .any(|p| p.name() == switch_pad.name()),
+            "the returned pad is the switch's new sink pad"
+        );
+        assert_eq!(
+            head.direction(),
+            gstreamer::PadDirection::Sink,
+            "the branch head sink pad awaits the demux video pad"
+        );
+
+        let _ = pipeline.set_state(gstreamer::State::Null);
     }
 
     #[test]
@@ -5155,18 +5906,19 @@ mod capture_source_tests {
     };
     use cerastream_core::sources::{
         CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, InputKind, NullSink,
-        PlatformHints, SourceSpec,
+        PlatformHints, SourceSpec, SRT_INGEST_DEFAULT_PORT,
     };
     use cerastream_hal::{DecoderCodec, HardwareKind};
     use cerastream_ipc::engine::EngineControl;
     use cerastream_ipc::error::EngineError;
-    use cerastream_ipc::messages::{CaptureDeviceKind, MediaClass};
+    use cerastream_ipc::messages::{AudioConfig, CaptureDeviceKind, MediaClass};
 
     use super::{
         auto_input_kind, build_encode_tail_spec, capture_family_from_caps,
         capture_intent_from_pipeline, capture_video_devices, device_capture_kind,
-        explicit_input_kind, input_kind_decoder_codec, leg_output_caps, resolve_input_kind,
-        CaptureFamily, CaptureIntent, Engine,
+        explicit_input_kind, input_kind_decoder_codec, leg_output_caps,
+        network_embedded_audio_enabled, network_leg, network_source_elements, resolve_input_kind,
+        resolve_network_audio_branch, CaptureFamily, CaptureIntent, Engine,
     };
 
     fn caps_with(media: &[&str]) -> CapsSummary {
@@ -5452,6 +6204,114 @@ mod capture_source_tests {
         assert!(
             !lf.iter().any(|&e| e.ends_with("dec")),
             "no decode stage: {lf:?}"
+        );
+    }
+
+    #[test]
+    fn network_leg_maps_only_rtmp_and_srt_intents() {
+        assert_eq!(
+            network_leg(CaptureIntent::Explicit(SourceKind::RtmpLocalhost)),
+            Some((SourceKind::RtmpLocalhost, InputKind::RtmpLocalhost))
+        );
+        assert_eq!(
+            network_leg(CaptureIntent::Explicit(SourceKind::SrtPort4000)),
+            Some((
+                SourceKind::SrtPort4000,
+                InputKind::SrtIngest {
+                    port: SRT_INGEST_DEFAULT_PORT
+                }
+            ))
+        );
+        assert_eq!(network_leg(CaptureIntent::Explicit(SourceKind::Hdmi)), None);
+        assert_eq!(network_leg(CaptureIntent::TestPattern), None);
+        assert_eq!(network_leg(CaptureIntent::Auto), None);
+    }
+
+    #[test]
+    fn embedded_audio_gates_on_network_kind_and_absent_device() {
+        let rtmp = InputKind::RtmpLocalhost;
+        let srt = InputKind::SrtIngest {
+            port: SRT_INGEST_DEFAULT_PORT,
+        };
+        let hdmi = InputKind::HdmiV4l2 {
+            device: "/dev/hdmirx".into(),
+        };
+
+        assert!(network_embedded_audio_enabled(&rtmp, None));
+        assert!(network_embedded_audio_enabled(&srt, None));
+        assert!(network_embedded_audio_enabled(
+            &rtmp,
+            Some(&AudioConfig::default())
+        ));
+        // A blank/whitespace device is not a real ALSA selection — still embedded.
+        assert!(network_embedded_audio_enabled(
+            &rtmp,
+            Some(&AudioConfig {
+                device: Some("  ".into()),
+                ..Default::default()
+            })
+        ));
+
+        assert!(!network_embedded_audio_enabled(
+            &rtmp,
+            Some(&AudioConfig {
+                device: Some("hw:1".into()),
+                ..Default::default()
+            })
+        ));
+        assert!(!network_embedded_audio_enabled(&hdmi, None));
+    }
+
+    #[test]
+    fn network_audio_branch_resolves_encoder_and_parser_by_codec() {
+        let default = resolve_network_audio_branch(None);
+        assert_eq!(default.encoder, "voaacenc");
+        assert_eq!(default.parser, "aacparse");
+
+        let opus = resolve_network_audio_branch(Some(&AudioConfig {
+            codec: Some("opus".into()),
+            ..Default::default()
+        }));
+        assert_eq!(opus.encoder, "opusenc");
+        assert_eq!(opus.parser, "opusparse");
+
+        let aac = resolve_network_audio_branch(Some(&AudioConfig {
+            codec: Some("aac".into()),
+            ..Default::default()
+        }));
+        assert_eq!(aac.encoder, "voaacenc");
+        assert_eq!(aac.parser, "aacparse");
+    }
+
+    #[test]
+    fn network_source_elements_builds_srtsrc_caller_for_srt_ingest() {
+        use gstreamer::prelude::*;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP network_source_elements_builds_srtsrc_caller: gstreamer init failed");
+            return;
+        }
+        for f in ["srtsrc", "decodebin"] {
+            if gstreamer::ElementFactory::find(f).is_none() {
+                eprintln!("SKIP network_source_elements_builds_srtsrc_caller: '{f}' unavailable");
+                return;
+            }
+        }
+
+        let (source, demux) = network_source_elements(&InputKind::SrtIngest {
+            port: SRT_INGEST_DEFAULT_PORT,
+        })
+        .expect("srt ingest source elements");
+
+        assert_eq!(source.factory().expect("factory").name(), "srtsrc");
+        assert_eq!(demux.factory().expect("factory").name(), "decodebin");
+        assert_eq!(
+            source.property::<String>("uri"),
+            "srt://127.0.0.1:4001?streamid=read:publish/live"
+        );
+        assert!(
+            !source.property::<bool>("wait-for-connection"),
+            "wait-for-connection must be off so a down publisher never blocks PLAYING"
         );
     }
 }

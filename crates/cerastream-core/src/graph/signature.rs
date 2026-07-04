@@ -230,7 +230,7 @@ pub fn infer_role(factory: &str, name: Option<&str>) -> Option<Role> {
         "decodebin" => Some(Role::Decode),
         "voaacenc" | "avenc_aac" | "opusenc" => Some(Role::AudioEncoder),
         "alsasrc" | "audiotestsrc" => Some(Role::AudioSource),
-        "v4l2src" | "libuvch264src" | "videotestsrc" | "rtmpsrc" | "udpsrc"
+        "v4l2src" | "libuvch264src" | "videotestsrc" | "rtmpsrc" | "udpsrc" | "srtsrc"
         | "decklinkvideosrc" => Some(Role::VideoSource),
         _ => None,
     }

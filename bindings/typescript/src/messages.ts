@@ -235,6 +235,7 @@ export const getCapabilitiesResultSchema = z.object({
 	supported_profiles: z.array(z.string()).optional(), // SRT receive presets the device offers
 	profile_catalog_version: z.string().optional(), // semver of the supported_profiles catalog
 	preview: previewAvailabilitySchema.optional(), // preview-server availability (unbound vs down)
+	network_embedded_audio: z.boolean().optional(), // engine routes network-ingest embedded audio to the mux
 });
 export type GetCapabilitiesResult = z.infer<typeof getCapabilitiesResultSchema>;
 

@@ -282,6 +282,15 @@ CeraUI groups a device by what the engine says it is — a UVC/USB capture dongl
 is `uvc_h264`/`mjpeg`, never mislabeled HDMI by a name heuristic. Legacy
 producers omit it; consumers fall back to their bus-probe / name heuristic.
 
+**`hdmi` denotes the SoC's dedicated hdmirx port ONLY** (e.g. the RK3588
+`/dev/hdmirx`, identified by its kernel driver `rk_hdmirx`/`hdmirx`). An
+HDMI-to-USB capture dongle — a RØDE HDMI-to-USB-C, an Elgato Cam Link — is a USB
+UVC/MJPEG device and is reported as `uvc_h264`/`uvc_h265`/`mjpeg`/`camlink`,
+NEVER `hdmi`, even though its product string contains "HDMI". The engine resolves
+`kind` from the probed media type and the kernel driver
+(`device_capture_kind`/`driver_is_hdmi_rx` in `cerastream/src/engine.rs`), never
+from the display name.
+
 ### 7. `subscribe-events` — client → server (request) → server → client (notification stream)
 
 Subscribe to the live event stream. The request returns the subscribed topics;

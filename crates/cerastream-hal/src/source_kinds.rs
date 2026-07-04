@@ -12,16 +12,19 @@
 //! (`docs/ARCHITECTURE.md` §8).
 
 use cerastream_core::graph::{Framerate, Resolution};
-use cerastream_core::sources::InputKind;
+use cerastream_core::sources::{InputKind, SRT_INGEST_DEFAULT_PORT};
 
 use crate::types::VideoSourceDescriptor;
 
 /// Fixed HDMI capture node (RK3588 `/dev/hdmirx`); the engine overrides it from
 /// device config when a different node is in play.
+///
+/// The `hdmi` source id denotes the SoC's dedicated hdmirx port ONLY. A
+/// USB-attached HDMI-to-USB capture dongle (RØDE HDMI-to-USB-C, Elgato Cam Link)
+/// is a UVC/MJPEG device (`libuvch264` / `usb_mjpeg` / `camlink`), never `hdmi` —
+/// device classification keys on the kernel driver, not the product name (see
+/// `cerastream/src/engine.rs::device_capture_kind`).
 const HDMI_DEFAULT_NODE: &str = "/dev/hdmirx";
-
-/// Default SRT loopback re-ingest port (CeraUI's "SRT ingest on port 4000").
-const SRT_INGEST_DEFAULT_PORT: u16 = 4000;
 
 /// A 1080p, audio-capable source descriptor. Every source in CeraUI's
 /// `pipeline-sources.ts` is audio-capable with a `1080p` default resolution;
@@ -167,6 +170,29 @@ mod tests {
         for board in boards() {
             assert!(board.iter().all(|d| d.id != "decklink"));
         }
+    }
+
+    #[test]
+    fn network_sources_advertise_supports_audio_for_embedded_audio() {
+        // An RTMP/SRT publish carries its OWN muxed audio (RTMP `flvdemux` exposes
+        // an audio pad; the SRT loopback re-ingest `decodebin` demuxes A/V), so a
+        // network source MUST advertise supports_audio truthfully — never gate the
+        // embedded audio off on a network ingest.
+        for profile in [
+            Jetson.supported_source_kinds(),
+            Rk3588.supported_source_kinds(),
+        ] {
+            assert!(
+                find(profile, "rtmp").supports_audio,
+                "rtmp carries embedded audio"
+            );
+            assert!(
+                find(profile, "srt").supports_audio,
+                "srt carries embedded audio"
+            );
+        }
+        // N100 offers rtmp (no srt); its rtmp must also carry embedded audio.
+        assert!(find(N100.supported_source_kinds(), "rtmp").supports_audio);
     }
 
     #[test]

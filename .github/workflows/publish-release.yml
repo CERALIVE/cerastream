@@ -111,12 +111,18 @@ jobs:
           sudo apt-get update
           # System GStreamer + libsrt dev for the engine FFI (ADR-0001); the plugin
           # dev stack for cargo-c to link the fallbackswitch .so against GStreamer.
+          # libsrt-gnutls-dev (NOT -openssl): matches gstreamer1.0-plugins-bad's
+          # srtsrc/srtsink, which already Depends on libsrt1.5-gnutls. Mixing
+          # -openssl and -gnutls libsrt in one process SIGSEGVs in libsrt's C++
+          # static destructor at exit (__cxa_finalize, Haivision/srt#2770) — hit
+          # the moment a GStreamer srt element is built (SRT network-ingest).
           sudo apt-get install -y --no-install-recommends \
             build-essential \
             pkg-config \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
-            libsrt-openssl-dev \
+            libsrt-gnutls-dev \
+            libgnutls28-dev \
             clang \
             libclang-dev
 
@@ -192,10 +198,15 @@ jobs:
           # provides) + the GStreamer runtime the live graph needs: -bad (rtmp2sink,
           # mpegtsmux), -ugly (x264enc generic path). NOT gstreamer1.0-plugins-rs (absent
           # on bookworm; the fallbackswitch .so is bundled above). The engine dynamically
-          # links libsrt.so.1.5 (ADR-0001), so it Depends on the system `libsrt1.5-openssl`
-          # (bookworm main, openssl backend matching the build + the image runtime layer's
-          # shared.list) — the CERALIVE `srt` fork is a BUILD-TIME vendored source, not a
-          # runtime .deb.
+          # links libsrt.so.1.5 (ADR-0001) built against the GnuTLS backend
+          # (`libsrt1.5-gnutls`, bookworm main) — NOT the openssl backend: the SRT
+          # network-ingest source (srtsrc, via gstreamer1.0-plugins-bad, which already
+          # Depends on libsrt1.5-gnutls) and this engine's own libsrt FFI must be the
+          # SAME TLS flavor, or both initialize in-process and SIGSEGV in libsrt's C++
+          # static destructor at exit (Haivision/srt#2770). libsrt1.5-gnutls is already
+          # on the device image transitively via shared.list's gstreamer1.0-plugins-bad,
+          # so no image-building-pipeline change is needed. The CERALIVE `srt` fork is a
+          # BUILD-TIME vendored source, not a runtime .deb.
           fpm -s dir -t deb \
             -n cerastream \
             -v "${VERSION}" \
@@ -205,7 +216,7 @@ jobs:
             --url "https://github.com/CERALIVE/cerastream" \
             --license "LicenseRef-Proprietary" \
             --depends "gstreamer1.0-libuvch264src" \
-            --depends "libsrt1.5-openssl" \
+            --depends "libsrt1.5-gnutls" \
             --depends "libgstreamer1.0-0" \
             --depends "libgstreamer-plugins-base1.0-0" \
             --depends "gstreamer1.0-plugins-base" \

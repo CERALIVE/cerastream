@@ -17,6 +17,7 @@
 
 pub mod device;
 pub mod event;
+pub mod reconnect;
 pub mod registry;
 pub mod spec;
 
@@ -25,8 +26,16 @@ pub mod monitor;
 
 pub use device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice, PlatformHints};
 pub use event::{DeviceEvent, EventSink, NullSink};
+pub use reconnect::{
+    drive_source_reconnect, Clock, RealClock, SourceReconnectOutcome, SourceStartAttempt,
+    SrtIngestReconnect, SRT_INGEST_RECONNECT_BASE_MS, SRT_INGEST_RECONNECT_MAX_ATTEMPTS,
+    SRT_INGEST_RECONNECT_MAX_MS,
+};
 pub use registry::{DeviceRegistry, DEFAULT_DEBOUNCE};
-pub use spec::{InputKind, SourceSpec, SpliceTaps, Tap};
+pub use spec::{
+    srt_ingest_uri, InputKind, SourceSpec, SpliceTaps, Tap, SRT_INGEST_DEFAULT_PORT,
+    SRT_INGEST_STREAMID,
+};
 
 #[cfg(feature = "gst")]
 pub use monitor::{summarize_caps, DeviceMonitor, MonitorConfig, AUDIO_CARD_EXCLUDES};

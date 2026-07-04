@@ -700,6 +700,11 @@ pub struct GetCapabilitiesResult {
     /// Absent on legacy producers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<PreviewAvailability>,
+    /// Additive: `Some(true)` when the engine routes a network ingest source's
+    /// embedded audio into the program mux while no `audio.device` is configured.
+    /// Absent on legacy producers (treat as unsupported — today's ALSA/test-tone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_embedded_audio: Option<bool>,
 }
 
 #[cfg(test)]
@@ -1029,6 +1034,7 @@ mod tests {
             ]),
             profile_catalog_version: Some("1.0.0".into()),
             preview: None,
+            network_embedded_audio: Some(true),
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -1062,6 +1068,8 @@ mod tests {
         assert_eq!(v["sources"][1]["id"], "usb_mjpeg");
         assert_eq!(v["sources"][1]["supports_audio"], false);
         assert_eq!(v["sources"][1]["supports_framerate_override"], false);
+
+        assert_eq!(v["network_embedded_audio"], true);
 
         let back: GetCapabilitiesResult = serde_json::from_value(v).unwrap();
         assert_eq!(back, r);
@@ -1097,6 +1105,7 @@ mod tests {
             supported_profiles: None,
             profile_catalog_version: None,
             preview: None,
+            network_embedded_audio: None,
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -1142,6 +1151,7 @@ mod tests {
             supported_profiles: None,
             profile_catalog_version: None,
             preview: None,
+            network_embedded_audio: None,
         };
 
         let wire = serde_json::to_string(&r).unwrap();
@@ -1168,6 +1178,60 @@ mod tests {
         let reencoded = serde_json::to_string(&decoded).unwrap();
         assert!(
             !reencoded.contains("audio_live_switch"),
+            "None must not serialize (skip_serializing_if)"
+        );
+    }
+
+    #[test]
+    fn get_capabilities_network_embedded_audio_is_additive() {
+        let r = GetCapabilitiesResult {
+            platform: PlatformCaps {
+                supports_h265: true,
+                hardware_accelerated: true,
+                max_resolution: "1920x1080".into(),
+            },
+            encoder: EncoderCaps {
+                codecs: vec!["h264".into()],
+                bitrate_range: BitrateRangeCaps {
+                    min: 500,
+                    max: 6000,
+                    unit: "kbps".into(),
+                },
+            },
+            sources: vec![],
+            audio_live_switch: Some(true),
+            latency_range: None,
+            fec_capable: None,
+            supported_profiles: None,
+            profile_catalog_version: None,
+            preview: None,
+            network_embedded_audio: Some(true),
+        };
+
+        let wire = serde_json::to_string(&r).unwrap();
+        let back: GetCapabilitiesResult = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            back.network_embedded_audio,
+            Some(true),
+            "network_embedded_audio round-trips"
+        );
+
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["network_embedded_audio"], true);
+    }
+
+    #[test]
+    fn get_capabilities_network_embedded_audio_legacy_back_compat() {
+        let legacy = r#"{"platform":{"supports_h265":true,"hardware_accelerated":true,"max_resolution":"1920x1080"},"encoder":{"codecs":["h264"],"bitrate_range":{"min":500,"max":6000,"unit":"kbps"}},"sources":[]}"#;
+        let decoded: GetCapabilitiesResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            decoded.network_embedded_audio, None,
+            "legacy result without network_embedded_audio deserializes with None"
+        );
+
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(
+            !reencoded.contains("network_embedded_audio"),
             "None must not serialize (skip_serializing_if)"
         );
     }

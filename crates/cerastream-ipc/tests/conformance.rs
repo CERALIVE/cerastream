@@ -378,6 +378,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             ]),
             profile_catalog_version: Some("1.0.0".into()),
             preview: None,
+            network_embedded_audio: None,
         },
     );
 

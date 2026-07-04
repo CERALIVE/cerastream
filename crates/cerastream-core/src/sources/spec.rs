@@ -13,6 +13,26 @@
 
 use crate::graph::spec::{ElementSpec, Framerate, GraphSpec, Link, Resolution, Role};
 
+/// Default SRT loopback ingest port — the SRT listener the on-device MediaMTX
+/// gateway (`ceralive-srt-gateway`) serves. The engine's `srtsrc` dials this as a
+/// CALLER; it is configurable through the `port` field of
+/// [`InputKind::SrtIngest`] (engine config), defaulting here.
+pub const SRT_INGEST_DEFAULT_PORT: u16 = 4001;
+
+/// The pinned SRT `streamid` the caller presents to MediaMTX to PULL the local
+/// publish path. MediaMTX maps `read:publish/live` to whatever a phone/OBS
+/// published to `publish/live`, so the engine re-ingests that program.
+pub const SRT_INGEST_STREAMID: &str = "read:publish/live";
+
+/// The pinned SRT caller URI for the loopback ingest pull:
+/// `srt://127.0.0.1:<port>?streamid=read:publish/live`. `mode=caller` is set as a
+/// separate `srtsrc` property (not in the URI) so this string stays the exact
+/// pinned contract shared with the image-building-pipeline MediaMTX gateway.
+#[must_use]
+pub fn srt_ingest_uri(port: u16) -> String {
+    format!("srt://127.0.0.1:{port}?streamid={SRT_INGEST_STREAMID}")
+}
+
 /// An ingest source family plus the parameters that shape its element chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputKind {
@@ -43,10 +63,20 @@ pub enum InputKind {
         framerate: Option<Framerate>,
     },
     /// RTMP ingest from a localhost publisher (`rtmpsrc ! flvdemux`).
+    ///
+    /// Stays on `rtmpsrc` deliberately (see `docs/notes/rtmp-srt-pull.md` for the
+    /// possible future RTMP→SRT-pull unification, a follow-up not implemented here).
     RtmpLocalhost,
-    /// SRT-on-loopback re-ingest: the cloud edge terminates SRT and feeds the
-    /// program back as UDP on loopback (`udpsrc ! decodebin`), matching the
-    /// corpus. No GStreamer `srtsink`/`srtsrc` is introduced (ADR-0001).
+    /// SRT-on-loopback re-ingest: the engine's `srtsrc` dials the on-device
+    /// MediaMTX SRT gateway as a CALLER (`srtsrc ! decodebin`), pulling the pinned
+    /// URI `srt://127.0.0.1:<port>?streamid=read:publish/live`. `auto-reconnect` is
+    /// on and `wait-for-connection` off, so a down/absent publisher never blocks
+    /// PLAYING — the caller "just waits" and connects when the publisher appears
+    /// (the old `udpsrc` passive-listener semantics, now as an active caller). The
+    /// engine NEVER opens a listening socket (option C rejected); `decodebin`
+    /// demuxes the muxed MPEG-TS A/V, so embedded audio survives the hop. Port
+    /// defaults to [`SRT_INGEST_DEFAULT_PORT`]; supervision-level
+    /// bounded-retry-with-backoff lives in [`super::reconnect`].
     SrtIngest { port: u16 },
     /// `videotestsrc` colour-bars.
     TestPattern {
@@ -199,9 +229,11 @@ impl SourceSpec {
                 }
             }
             InputKind::SrtIngest { port } => {
-                let src = ElementSpec::new("udpsrc")
-                    .prop("uri", format!("udp://127.0.0.1:{port}"))
-                    .prop("buffer-size", "8388608")
+                let src = ElementSpec::new("srtsrc")
+                    .prop("uri", srt_ingest_uri(*port))
+                    .prop("mode", "caller")
+                    .prop("auto-reconnect", "true")
+                    .prop("wait-for-connection", "false")
                     .with_role(Role::VideoSource);
                 let decode = ElementSpec::new("decodebin").named("decode", Role::Decode);
                 Self {
@@ -510,13 +542,36 @@ mod tests {
     }
 
     #[test]
-    fn srt_ingest_is_loopback_udpsrc_into_decodebin() {
-        let s = SourceSpec::build(InputKind::SrtIngest { port: 4001 });
-        assert_eq!(s.factories(), vec!["udpsrc", "decodebin"]);
-        assert_eq!(s.head().prop_value("uri"), Some("udp://127.0.0.1:4001"));
-        assert_eq!(s.head().prop_value("buffer-size"), Some("8388608"));
+    fn srt_ingest_is_loopback_srtsrc_caller_into_decodebin() {
+        let s = SourceSpec::build(InputKind::SrtIngest {
+            port: SRT_INGEST_DEFAULT_PORT,
+        });
+        assert_eq!(s.factories(), vec!["srtsrc", "decodebin"]);
+        assert_eq!(
+            s.head().prop_value("uri"),
+            Some("srt://127.0.0.1:4001?streamid=read:publish/live")
+        );
+        assert_eq!(s.head().prop_value("mode"), Some("caller"));
+        assert_eq!(s.head().prop_value("auto-reconnect"), Some("true"));
+        assert_eq!(s.head().prop_value("wait-for-connection"), Some("false"));
+        assert_eq!(s.head().role, Some(Role::VideoSource));
         assert_eq!(s.video, Some(Tap::at(1)));
+        // The `decodebin` demux keeps an audio tap: embedded MPEG-TS audio from the
+        // publisher survives the pull into the engine's audio path (todo 21 routing).
         assert_eq!(s.audio, Some(Tap::at(1)));
+    }
+
+    #[test]
+    fn srt_ingest_uri_honors_configured_port() {
+        assert_eq!(
+            srt_ingest_uri(9999),
+            "srt://127.0.0.1:9999?streamid=read:publish/live"
+        );
+        let s = SourceSpec::build(InputKind::SrtIngest { port: 7001 });
+        assert_eq!(
+            s.head().prop_value("uri"),
+            Some("srt://127.0.0.1:7001?streamid=read:publish/live")
+        );
     }
 
     #[test]

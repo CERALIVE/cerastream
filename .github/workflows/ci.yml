@@ -30,12 +30,21 @@ jobs:
       # libsrt (pkg-config srt + bindgen FFI, ADR-0001). Dev headers are required
       # to compile; runtime plugins + srt-tools/ffmpeg let the gst-dependent tests
       # run instead of self-skipping.
+      #
+      # libsrt-gnutls-dev (NOT -openssl): gstreamer1.0-plugins-bad's srtsrc/srtsink
+      # already Depends on libsrt1.5-gnutls. Linking cerastream's own bindgen FFI
+      # against the -openssl variant put BOTH TLS-flavored libsrt builds in the
+      # same process the moment a GStreamer srt element is constructed (todo 15,
+      # SRT network-ingest) — OpenSSL and GnuTLS both initializing their static
+      # state in one process SIGSEGVs in libsrt's C++ static destructor at exit
+      # (__cxa_finalize; matches Haivision/srt#2770). Same flavor everywhere
+      # eliminates the double-init. libgnutls28-dev pulls in nettle-dev.
       - name: Install GStreamer + libsrt system deps
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            libgstreamer-plugins-bad1.0-dev libsrt-openssl-dev \
+            libgstreamer-plugins-bad1.0-dev libsrt-gnutls-dev libgnutls28-dev \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice \
             gstreamer1.0-alsa srt-tools ffmpeg \
@@ -209,12 +218,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # libsrt-gnutls-dev (NOT -openssl): see the `rust` job above for why (the
+      # -openssl/-gnutls libsrt double-init SIGSEGV, Haivision/srt#2770).
       - name: Install GStreamer + libsrt system deps
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            libgstreamer-plugins-bad1.0-dev libsrt-openssl-dev \
+            libgstreamer-plugins-bad1.0-dev libsrt-gnutls-dev libgnutls28-dev \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-alsa \
             srt-tools ffmpeg
