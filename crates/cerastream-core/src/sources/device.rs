@@ -199,6 +199,9 @@ pub struct DiscoveredDevice {
     /// cannot reconstruct. Empty when the device advertised no probeable caps.
     pub caps_entries: Vec<CapsEntry>,
     pub platform_hints: PlatformHints,
+    /// ALSA card id for audio devices only, carried through to the IPC
+    /// `CaptureDevice`; `None` on video devices. Distinct from `display_name`.
+    pub alsa_card_id: Option<String>,
 }
 
 impl DiscoveredDevice {
@@ -224,6 +227,7 @@ impl DiscoveredDevice {
             caps_summary: CapsSummary::default(),
             caps_entries: Vec::new(),
             platform_hints: PlatformHints::default(),
+            alsa_card_id: None,
         }
     }
 
@@ -276,6 +280,12 @@ impl DiscoveredDevice {
     #[must_use]
     pub fn with_id(mut self, id: &str) -> Self {
         self.id = id.to_string();
+        self
+    }
+
+    #[must_use]
+    pub fn with_alsa_card_id(mut self, alsa_card_id: &str) -> Self {
+        self.alsa_card_id = Some(alsa_card_id.to_string());
         self
     }
 }
@@ -333,5 +343,23 @@ mod tests {
             .framerate("60/1")];
         let s = CapsSummary::from_entries(&entries);
         assert_eq!(s.framerates, vec!["60/1", "7013/234"]);
+    }
+
+    #[test]
+    fn alsa_card_id_and_display_name_are_independent_fields() {
+        let dev = DiscoveredDevice::audio("USB Audio Device", "hw:1,0").with_alsa_card_id("Device");
+        assert_eq!(dev.display_name, "USB Audio Device");
+        assert_eq!(dev.alsa_card_id.as_deref(), Some("Device"));
+        assert_ne!(
+            Some(dev.display_name.as_str()),
+            dev.alsa_card_id.as_deref(),
+            "alsa_card_id is not derived from display_name"
+        );
+
+        let video = DiscoveredDevice::video("Cam Link 4K", "/dev/video0");
+        assert_eq!(
+            video.alsa_card_id, None,
+            "video devices carry no alsa_card_id"
+        );
     }
 }

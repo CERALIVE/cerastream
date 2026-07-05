@@ -7,6 +7,14 @@
     "state": "streaming",
     "streaming": true,
     "active_input": "video0",
-    "active_profile": "balanced"
+    "active_profile": "balanced",
+    "active_encode": {
+      "codec": "h265",
+      "resolution": "1920x1080",
+      "framerate": 29.97,
+      "active_input": "video0",
+      "decoder": "mppvideodec",
+      "input_codec": "h264"
+    }
   }
 }

@@ -449,6 +449,12 @@ pub struct CaptureDevice {
     /// producer (CeraUI then falls back to a name/bus heuristic).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<CaptureDeviceKind>,
+    /// Additive: ALSA card id for `media_class: audio` devices ONLY, from the
+    /// GStreamer props `alsa.id` / `alsa.card_name` / `api.alsa.card.name` (first
+    /// non-empty wins). Absent on video devices and on legacy producers. Distinct
+    /// from `display_name` (which is GStreamer's generic `device.display_name()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alsa_card_id: Option<String>,
 }
 
 /// `list-devices` params (`listDevicesParamsSchema`, optional).

@@ -46,7 +46,14 @@ const ADDED_0_4_0_FIELDS = {
 	captureDevice: ["kind"],
 	audio: ["device", "codec", "delay_ms"],
 	reloadAudio: ["delay_ms_signed"],
-	activeEncode: ["codec", "resolution", "framerate", "active_input", "decoder"],
+	activeEncode: [
+		"codec",
+		"resolution",
+		"framerate",
+		"active_input",
+		"decoder",
+		"input_codec",
+	],
 	preview: ["enabled", "port", "bound"],
 } as const;
 
@@ -79,7 +86,7 @@ describe("TS Zod field set matches the Rust serde field set (0.4.0 additions)", 
 		expect(keys).toContain("delay_ms_signed"); // 0.4.0 additive sibling
 	});
 
-	test("ActiveEncode carries codec, resolution, framerate, active_input, decoder", () => {
+	test("ActiveEncode carries codec, resolution, framerate, active_input, decoder, input_codec", () => {
 		expect(Object.keys(activeEncodeSchema.shape).sort()).toEqual(
 			[...ADDED_0_4_0_FIELDS.activeEncode].sort(),
 		);

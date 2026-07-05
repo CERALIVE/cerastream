@@ -406,9 +406,14 @@ describe("0.4.0 additive active_encode status + preview availability", () => {
 				framerate: 29.97,
 				active_input: "video0",
 				decoder: "mppvideodec",
+				input_codec: "h264",
 			},
 		});
 		expect(eventParamsSchema.parse(parsed)).toEqual(parsed);
+		expect(
+			(parsed as { active_encode?: { input_codec?: string } }).active_encode
+				?.input_codec,
+		).toBe("h264");
 	});
 
 	test("status event without active_encode still parses (back-compat)", () => {
@@ -429,6 +434,7 @@ describe("0.4.0 additive active_encode status + preview availability", () => {
 		});
 		expect(parsed.active_input).toBeUndefined();
 		expect(parsed.decoder).toBeUndefined();
+		expect(parsed.input_codec).toBeUndefined();
 	});
 
 	test("get-capabilities carries preview availability and round-trips", () => {

@@ -23,11 +23,11 @@ use serde_json::{json, Value};
 
 use cerastream_ipc::constants::{PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VERSION};
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
-use cerastream_ipc::events::{DeviceChange, Event, EventEnvelope};
+use cerastream_ipc::events::{ActiveEncode, DeviceChange, Event, EventEnvelope};
 use cerastream_ipc::messages::{
     AppliedBitrate, BalancerAlgorithm, BitrateConfig, BitrateRangeCaps, CaptureCap, CaptureDevice,
-    EncoderCaps, EventTopic, GetCapabilitiesResult, HelloParams, HelloResult, InputMode,
-    LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
+    CaptureDeviceKind, EncoderCaps, EventTopic, GetCapabilitiesResult, HelloParams, HelloResult,
+    InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
     PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadAudioConfig,
     ReloadBitrate, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
     SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
@@ -181,6 +181,19 @@ fn sample_device() -> CaptureDevice {
             media_type: Some("video/x-h265".into()),
         }]),
         kind: None,
+        alsa_card_id: None,
+    }
+}
+
+fn sample_audio_device() -> CaptureDevice {
+    CaptureDevice {
+        input_id: "audio0".into(),
+        device_path: "hw:1,0".into(),
+        display_name: "USB Audio Device".into(),
+        media_class: MediaClass::Audio,
+        caps: None,
+        kind: Some(CaptureDeviceKind::Audio),
+        alsa_card_id: Some("Device".into()),
     }
 }
 
@@ -301,7 +314,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     e.method_result(
         "list-devices",
         &ListDevicesResult {
-            devices: vec![sample_device()],
+            devices: vec![sample_device(), sample_audio_device()],
         },
     );
 
@@ -395,7 +408,14 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             spooled_bytes: None,
             data_headroom_bytes: None,
             disk_warning: None,
-            active_encode: None,
+            active_encode: Some(ActiveEncode {
+                codec: "h265".into(),
+                resolution: "1920x1080".into(),
+                framerate: 29.97,
+                active_input: Some("video0".into()),
+                decoder: Some("mppvideodec".into()),
+                input_codec: Some("h264".into()),
+            }),
         }),
     );
     e.event(
@@ -508,5 +528,29 @@ fn capture_cap_media_type_is_additive() {
     assert!(
         !reencoded.contains("media_type"),
         "absent media_type must not serialize"
+    );
+}
+
+#[test]
+fn capture_device_alsa_card_id_is_additive() {
+    let audio = sample_audio_device();
+    let wire = serde_json::to_string(&audio).unwrap();
+    let back: CaptureDevice = serde_json::from_str(&wire).unwrap();
+    assert_eq!(audio, back, "alsa_card_id device round-trip");
+
+    // Legacy producers omit alsa_card_id entirely; it must still deserialize.
+    let legacy = r#"{"input_id":"video0","device_path":"/dev/video0","display_name":"Cam","media_class":"video"}"#;
+    let decoded: CaptureDevice = serde_json::from_str(legacy).unwrap();
+    assert_eq!(
+        decoded.alsa_card_id, None,
+        "legacy device has no alsa_card_id"
+    );
+
+    // None must not emit the key (skip_serializing_if), so a video device stays
+    // byte-identical to a legacy producer's payload.
+    let reencoded = serde_json::to_string(&sample_device()).unwrap();
+    assert!(
+        !reencoded.contains("alsa_card_id"),
+        "absent alsa_card_id must not serialize on video devices"
     );
 }

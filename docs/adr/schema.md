@@ -265,6 +265,7 @@ export const captureDeviceSchema = z.object({
   kind: z.enum([                          // additive (0.4.0): engine-typed device family; absent on legacy producers
     "hdmi", "uvc_h264", "uvc_h265", "mjpeg", "camlink", "audio", "test", "network",
   ]).optional(),
+  alsa_card_id: z.string().optional(),    // additive: ALSA card id for media_class:audio devices ONLY; absent on video + legacy producers
 });
 
 export const listDevicesParamsSchema = z.object({
@@ -290,6 +291,26 @@ NEVER `hdmi`, even though its product string contains "HDMI". The engine resolve
 `kind` from the probed media type and the kernel driver
 (`device_capture_kind`/`driver_is_hdmi_rx` in `cerastream/src/engine.rs`), never
 from the display name.
+
+The additive `alsa_card_id` is populated for `media_class: audio` devices ONLY —
+the ALSA card identity extracted in the monitor (`to_discovered` in
+`cerastream-core/src/sources/monitor.rs`) from the FIRST non-empty of the same
+three GStreamer device props the card-exclusion path already reads:
+`alsa.id` → `alsa.card_name` → `api.alsa.card.name` (`audio_card_ids`). It is
+absent (`skip_serializing_if`) on video devices and on legacy producers. It rides
+BOTH this `list-devices` result and the `device` hotplug event (same
+`CaptureDevice` struct).
+
+**Provenance note — audio `display_name` quality is UNVERIFIED.** An audio
+device's `display_name` comes from GStreamer's generic `device.display_name()`
+(`monitor.rs`), NOT proven to be the human-readable ALSA card name. `alsa_card_id`
+and `display_name` are INDEPENDENT fields (locked by
+`alsa_card_id_and_display_name_are_independent_fields` in `device.rs`): the former
+is the stable card handle, the latter an arbitrary GStreamer label whose accuracy
+as an ALSA card name is not guaranteed on ALSA monitors. Downstream consumers that
+render an audio-device label MUST defend against a low-quality `display_name` with
+their own label-quality heuristic (CeraUI's T4 label-quality heuristic is the
+load-bearing defense) rather than trusting either field to be a clean card name.
 
 ### 7. `subscribe-events` — client → server (request) → server → client (notification stream)
 
@@ -505,6 +526,7 @@ export const activeEncodeSchema = z.object({
   framerate: z.number(),                  // fps in effect, e.g. 29.97
   active_input: z.string().optional(),    // active input id feeding the encode
   decoder: z.string().optional(),         // runtime-selected decode element when transcoding
+  input_codec: z.string().optional(),     // incoming pre-decode codec token: "h264"/"h265"/"mjpeg"
 });
 // ...carried on statusEventSchema as: active_encode: activeEncodeSchema.optional()
 
@@ -516,6 +538,25 @@ export const runtimeErrorEventSchema = z.object({
   reason: z.string().optional(),          // structured replacement for the stderr `<reason>`
 });
 ```
+
+`active_encode.input_codec` (additive-in-0.4.0) is the incoming, PRE-DECODE media
+codec token of the source feeding the encode — a clean `"h264"`/`"h265"`/`"mjpeg"`
+value, distinct from `decoder` (the runtime GStreamer decode *element* name, e.g.
+`avdec_h264`); the two coexist. Population rules:
+
+- **Compressed capture** (uvc_h264 / uvc_h265 / mjpeg): from the static input-kind
+  mapping, seeded at session build.
+- **Network leg** (RTMP / SRT): from the demuxed / pre-decode caps at pad-link time.
+  RTMP `flvdemux` exposes the ENCODED video pad directly, so its caps are read at
+  `pad-added`. The SRT leg is `srtsrc → decodebin`, whose `pad-added` exposes only
+  DECODED (raw) pads — so the encoded type is captured PRE-DECODE via decodebin's
+  `autoplug-continue` signal (the first `video/x-h264`/`video/x-h265` caps), never
+  the raw pad. Because the caps resolve only after the publisher connects — possibly
+  after the initial streaming status — the engine holds `input_codec` as
+  session-level state and publishes exactly ONE fresh streaming status the first
+  time the caps resolve (event-driven self-repair, not a periodic tick).
+- **Raw capture** (HDMI / Camlink) and **caps-not-yet-known**: absent (never
+  fabricated).
 
 ---
 
@@ -633,7 +674,7 @@ pinned by the bindings impl (Task 31).
 | `0.2.0` | `get-capabilities` method (additive, not in `V1_METHODS`). |
 | `0.3.0` | `switch-audio` method + `switch.media_class` on switch event + `reload-config.audio.delay_ms` + `get-capabilities.audio_live_switch` flag + `cerastream.audio.device_not_found` Tier-1 error code. All additive; `V1_METHODS` count stays at 8. npm package `@ceralive/cerastream` bumped to `2026.6.2`. |
 | `0.3.0` (cont.) | SRT receive profiles, additive-optional under the same `0.3.0` (no bump — legacy bytes still decode): `get-capabilities.{latency_range,fec_capable,supported_profiles,profile_catalog_version}` + `srt.{latency_max_ms,fec,receiver_supports_fec}` + `status.active_profile`. `supported_profiles` advertises the v1 preset catalog (`balanced`, `low-latency`, `resilient`, `classic`, `low-latency-fec`); `fec_capable` is now `true`. |
-| `0.4.0` | Live-refinement video/audio contract, all additive (legacy 0.3.0 bytes still decode; 0.3.0 consumers field-ignore the new keys): `start.{codec,resolution,framerate}` + `start.audio.{device,codec,delay_ms}` (signed `i32`, clamped to `±AUDIO_DELAY_MAX_MS` at apply) + `list-devices.device.kind` (`hdmi\|uvc_h264\|uvc_h265\|mjpeg\|camlink\|audio\|test\|network`) + `reload-config.audio.delay_ms_signed` (signed sibling; legacy unsigned `delay_ms` NOT retyped) + `status.active_encode.{codec,resolution,framerate,active_input?,decoder?}` (engine = reporter of record) + `get-capabilities.preview.{enabled,port?,bound}`. `Framerate` gains a `59.94` variant (`60000/1001`); the wire↔graph conversion lives in `cerastream_core::graph::config_mapping` (unsupported resolution/framerate → `cerastream.params.invalid`, never nearest-fit). `V1_METHODS` count stays at 8. |
+| `0.4.0` | Live-refinement video/audio contract, all additive (legacy 0.3.0 bytes still decode; 0.3.0 consumers field-ignore the new keys): `start.{codec,resolution,framerate}` + `start.audio.{device,codec,delay_ms}` (signed `i32`, clamped to `±AUDIO_DELAY_MAX_MS` at apply) + `list-devices.device.kind` (`hdmi\|uvc_h264\|uvc_h265\|mjpeg\|camlink\|audio\|test\|network`) + `reload-config.audio.delay_ms_signed` (signed sibling; legacy unsigned `delay_ms` NOT retyped) + `status.active_encode.{codec,resolution,framerate,active_input?,decoder?,input_codec?}` (engine = reporter of record; `input_codec` = incoming pre-decode codec token) + `get-capabilities.preview.{enabled,port?,bound}`. `Framerate` gains a `59.94` variant (`60000/1001`); the wire↔graph conversion lives in `cerastream_core::graph::config_mapping` (unsupported resolution/framerate → `cerastream.params.invalid`, never nearest-fit). `V1_METHODS` count stays at 8. |
 
 ---
 
