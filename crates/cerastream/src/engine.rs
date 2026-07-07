@@ -4692,6 +4692,42 @@ mod tests {
     }
 
     #[test]
+    fn test_pattern_default_tone_yields_to_explicit_alsa() {
+        use cerastream_core::graph::{Framerate, Resolution};
+        use cerastream_core::sources::{InputKind, SourceSpec};
+        use cerastream_ipc::messages::AudioConfig;
+
+        let tp = SourceSpec::build(InputKind::TestPattern {
+            resolution: Resolution::P1080,
+            framerate: Framerate::F30,
+        });
+        assert!(
+            tp.factories().contains(&"audiotestsrc"),
+            "the test pattern declares a pipeline-default audio tone"
+        );
+        assert!(tp.audio.is_some(), "the test pattern declares an audio tap");
+
+        let with_device = super::plan_audio_switch(Some(&AudioConfig {
+            device: Some("hw:2".to_string()),
+            codec: None,
+            delay_ms: None,
+        }));
+        assert_eq!(
+            with_device.legs[0].1,
+            super::AudioLegSource::Alsa {
+                device: "hw:2".to_string()
+            },
+            "an explicit ALSA asrc overrides the test-pattern default tone with alsasrc"
+        );
+
+        let default = super::plan_audio_switch(None);
+        assert!(
+            matches!(default.legs[0].1, super::AudioLegSource::TestTone { .. }),
+            "with no configured device the pipeline default stays the audiotestsrc tone"
+        );
+    }
+
+    #[test]
     fn audio_codec_unknown_falls_back_to_aac() {
         use cerastream_core::graph::AudioCodec;
         use cerastream_ipc::messages::AudioConfig;

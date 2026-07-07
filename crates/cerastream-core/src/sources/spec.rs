@@ -254,12 +254,23 @@ impl SourceSpec {
                     "video/x-raw,width={w},height={h},framerate={}",
                     framerate.fraction()
                 ));
+                // Pipeline-DEFAULT audio: a live, muted-safe (silent) sine tone so
+                // the source's advertised `supports_audio: true` is truthful. An
+                // explicit ALSA `asrc` still overrides it — `plan_audio_switch`
+                // routes a configured `audio.device` to `alsasrc` instead.
+                let tone = ElementSpec::new("audiotestsrc")
+                    .prop("is-live", "true")
+                    .prop("wave", "sine")
+                    .prop("volume", "0")
+                    .with_role(Role::AudioSource);
+                let convert = ElementSpec::new("audioconvert");
+                let audio_caps = ElementSpec::caps("audio/x-raw,channels=2,rate=48000");
                 Self {
                     kind: kind.clone(),
-                    elements: vec![src, caps],
-                    links: vec![link(0, 1)],
+                    elements: vec![src, caps, tone, convert, audio_caps],
+                    links: vec![link(0, 1), link(2, 3), link(3, 4)],
                     video: Some(Tap::at(1)),
-                    audio: None,
+                    audio: Some(Tap::at(4)),
                 }
             }
             InputKind::Audio { device } => {
@@ -580,11 +591,46 @@ mod tests {
             resolution: Resolution::P1080,
             framerate: Framerate::F30,
         });
-        assert_eq!(s.factories(), vec!["videotestsrc", "capsfilter"]);
+        assert_eq!(
+            s.factories(),
+            vec![
+                "videotestsrc",
+                "capsfilter",
+                "audiotestsrc",
+                "audioconvert",
+                "capsfilter"
+            ]
+        );
         assert_eq!(
             s.elements[1].prop_value("caps"),
             Some("video/x-raw,width=1920,height=1080,framerate=30/1")
         );
+        assert_eq!(s.video, Some(Tap::at(1)));
+    }
+
+    #[test]
+    fn test_pattern_taps_a_muted_safe_audiotestsrc_default_tone() {
+        let s = SourceSpec::build(InputKind::TestPattern {
+            resolution: Resolution::P1080,
+            framerate: Framerate::F30,
+        });
+        assert_eq!(
+            s.audio,
+            Some(Tap::at(4)),
+            "the test pattern taps its default audio leg's normalized tail"
+        );
+        let tone = &s.elements[2];
+        assert_eq!(tone.factory, "audiotestsrc");
+        assert_eq!(tone.role, Some(Role::AudioSource));
+        assert_eq!(tone.prop_value("is-live"), Some("true"));
+        assert_eq!(tone.prop_value("wave"), Some("sine"));
+        assert_eq!(tone.prop_value("volume"), Some("0"));
+        assert_eq!(s.elements[3].factory, "audioconvert");
+        assert_eq!(
+            s.elements[4].prop_value("caps"),
+            Some("audio/x-raw,channels=2,rate=48000")
+        );
+        assert!(s.links.contains(&link(2, 3)) && s.links.contains(&link(3, 4)));
     }
 
     #[test]
