@@ -154,7 +154,7 @@ checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
 
 [[package]]
 name = "cerastream"
-version = "2026.7.0"
+version = "2026.7.1"
 dependencies = [
  "async-trait",
  "cerastream-bitrate",
@@ -175,14 +175,14 @@ dependencies = [
 
 [[package]]
 name = "cerastream-bitrate"
-version = "2026.7.0"
+version = "2026.7.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "cerastream-core"
-version = "2026.7.0"
+version = "2026.7.1"
 dependencies = [
  "base64",
  "futures-util",
@@ -201,14 +201,14 @@ dependencies = [
 
 [[package]]
 name = "cerastream-hal"
-version = "2026.7.0"
+version = "2026.7.1"
 dependencies = [
  "cerastream-core",
 ]
 
 [[package]]
 name = "cerastream-ipc"
-version = "2026.7.0"
+version = "2026.7.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "cerastream-transport"
-version = "2026.7.0"
+version = "2026.7.1"
 dependencies = [
  "bindgen",
  "cerastream-core",
