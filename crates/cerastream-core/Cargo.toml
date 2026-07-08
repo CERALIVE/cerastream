@@ -36,15 +36,15 @@ thiserror.workspace = true
 # Poison-free locks for the streaming-thread switch-graph pad probes (Task 9 C3):
 # a std Mutex poisoned by a probe panic cascades into the control/watchdog side.
 parking_lot = "0.12"
-# Latest gstreamer-rs (0.25), GStreamer 1.28. DeviceMonitor source discovery uses the
-# core `gstreamer` crate — no extra crate needed (supersedes the prior 0.24 MSRV pin).
-gstreamer = { version = "0.25", optional = true }
-gstreamer-app = { version = "0.25", optional = true }
+# Latest gstreamer-rs 0.25.x, with Rust API exposure capped at the device ABI:
+# GStreamer 1.22 (gst-plugins-rs fallbackswitch pin + bookworm image runtime).
+gstreamer = { version = "0.25", optional = true, features = ["v1_22"] }
+gstreamer-app = { version = "0.25", optional = true, features = ["v1_22"] }
 # WebRTC remote-preview tier (Task 30): SDP/ICE types + webrtcbin signal payloads.
 # Link against the system gstreamer-webrtc-1.0 / gstreamer-sdp-1.0 dev libs (the
 # webrtcbin *element* is a runtime gst-plugins-bad dependency, gated separately).
-gstreamer-webrtc = { version = "0.25", optional = true }
-gstreamer-sdp = { version = "0.25", optional = true }
+gstreamer-webrtc = { version = "0.25", optional = true, features = ["v1_22"] }
+gstreamer-sdp = { version = "0.25", optional = true, features = ["v1_22"] }
 serde_json = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

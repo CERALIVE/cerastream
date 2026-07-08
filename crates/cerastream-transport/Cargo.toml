@@ -30,12 +30,13 @@ libc = "0.2"
 # transitively in Cargo.lock, so no new transitive cost.
 parking_lot = "0.12"
 # RTMP(S) egress (Task 26): remux MPEG-TS -> FLV via flvmux + rtmp2sink
-# (gst-plugins-bad); the appsrc feed uses gstreamer-app. Latest gstreamer-rs
-# (0.25.2, GStreamer 1.28), matching cerastream-core. Non-optional: the engine
-# always carries GStreamer, and this crate already needs system libs (libsrt) to
-# build, so there is no hermetic-without-native build to preserve.
-gstreamer = "0.25"
-gstreamer-app = "0.25"
+# (gst-plugins-bad); the appsrc feed uses gstreamer-app. Keep gstreamer-rs on
+# 0.25.x, but expose only GStreamer 1.22 APIs to match the device ABI and bundled
+# gst-plugins-rs fallbackswitch build. Non-optional: the engine always carries
+# GStreamer, and this crate already needs system libs (libsrt) to build, so there
+# is no hermetic-without-native build to preserve.
+gstreamer = { version = "0.25", features = ["v1_22"] }
+gstreamer-app = { version = "0.25", features = ["v1_22"] }
 
 [build-dependencies]
 # Hand-rolled bindgen against the SYSTEM libsrt header (ADR-0001 §a / PoC B):
