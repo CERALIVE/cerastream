@@ -25,14 +25,14 @@ mirrors it (a drift makes Phase A fail).
 
 ## 1. Results matrix
 
-Dev-environment run (x86_64 host, GStreamer 1.28.3; no Jetson/RK3588/Intel-media
+Dev-environment run (x86_64 host, GStreamer 1.28.3; no RK3588/Intel-media
 stack). The run's evidence is captured in the orchestration evidence store outside
 this repo; the commands in §2–§3 regenerate it standalone.
 
 | Platform | Target / encoder | aarch64 cross | Emulated boot | HW property mapping | HW real encode | Status |
 |----------|------------------|---------------|---------------|---------------------|----------------|--------|
 | `generic` | x86/arm64 · `x264enc` (H.264) | ✅ builds | ✅ qemu `--version` | ✅ props verified | ✅ 503 KB H.264 TS | **VALIDATED** (x86) |
-| `jetson` | aarch64 · `nvv4l2h265enc`/`nvv4l2h264enc` | ✅ builds | ✅ qemu `--version` | ⛔ board-gated | ⛔ board-gated | **HW-GATED** |
+| `jetson` | aarch64 · `nvv4l2h265enc`/`nvv4l2h264enc` | retained historical profile | n/a | n/a | n/a | **DEFERRED — not currently planned** |
 | `rk3588` | aarch64 · `mpph265enc`/`mpph264enc` | ✅ builds | ✅ qemu `--version` | ⛔ board-gated | ⛔ board-gated | **HW-GATED** |
 | `n100` | x86_64 · `qsvh265enc`/`qsvh264enc` (VA-API) | n/a (x86) | n/a | ⛔ board-gated | ⛔ board-gated | **HW-GATED** |
 
@@ -84,7 +84,10 @@ Pre-flight (all boards):
       `gst-plugins-packaging.md`).
 - [ ] The platform's encoder element is installed (matrix `Depends`, Task 37).
 
-### 3.1 Jetson (`nvv4l2*`, NVMM, bits/second) — REQUIRED
+### 3.1 Jetson (`nvv4l2*`, NVMM, bits/second) — DEFERRED — not currently planned
+
+This checklist is retained only as dormant engineering context. It is not a
+production-launch gate unless Jetson is explicitly re-opened.
 
 HAL claims (`profiles.rs::Jetson`): H.265 `nvv4l2h265enc` {control-rate, qp-range,
 iframeinterval, preset-level, maxperf-enable, EnableTwopassCBR, insert-sps-pps};
@@ -160,7 +163,7 @@ low-latency}; convert `videoconvert`; caps `video/x-raw,format=NV12`; bitrate
       ```
 - [ ] **H.264 path:** `tests/hw-smoke.sh n100 --codec h264`.
 
-### 3.4 UVC H.265 capture path (Jetson · N100 · RK3588) — REQUIRED-BUT-UNRUN
+### 3.4 UVC H.265 capture path (RK3588 now; x86/N100 when in hand; Jetson DEFERRED — not currently planned) — REQUIRED-BUT-UNRUN
 
 The `UvcH265` source (`InputKind::UvcH265` / `SourceKind::UvcH265`) reuses the
 dual-codec `libuvch264src` element negotiated to `video/x-h265`, parses the
@@ -178,14 +181,14 @@ pending a UVC H.265 camera on each board.
 
 | Board | input decode | re-encode |
 |-------|--------------|-----------|
-| Jetson | `nvv4l2decoder` (codec from caps) | `nvv4l2h265enc` (§3.1) |
+| Jetson | `nvv4l2decoder` (codec from caps) | DEFERRED — not currently planned |
 | N100 | `qsvh265dec` | `qsvh265enc` (§3.3) |
 | RK3588 | `mppvideodec` (codec from caps) | `mpph265enc` (§3.2) |
 
 - [ ] **Camera exposes an H.265 pad:** the UVC device advertises a `video/x-h265`
       format (`libuvch264src`'s dual H.264/H.265 pad template).
 - [ ] **Input decode:** the per-board decoder ingests the camera's H.265 —
-      `qsvh265dec` must be installed on N100; the Jetson/RK decoders detect the
+      `qsvh265dec` must be installed on N100; the RK decoder detects the
       codec from caps.
 - [ ] **Real encode:** with a UVC H.265 camera attached, run the board's
       `uvc_h265` graph end-to-end and confirm an `hevc`, non-empty MPEG-TS.

@@ -1,7 +1,7 @@
 # aarch64 cross-compile sysroot
 
 Reproducible cross-compilation of the cerastream workspace for the device target
-(`aarch64-unknown-linux-gnu`: Jetson / RK3588 / N100 arm64), filling the Task 16
+(`aarch64-unknown-linux-gnu`: RK3588 arm64; Jetson is DEFERRED — not currently planned), filling the Task 16
 CI stub. See [`../../docs/notes/hardware-validation.md`](../../docs/notes/hardware-validation.md)
 for the per-platform validation matrix this build feeds.
 

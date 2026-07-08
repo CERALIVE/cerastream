@@ -59,7 +59,8 @@ bash tests/boot-parity.sh             # on the board, full 6-check gate
 ## Follow-on (not yet implemented)
 
 Identity auto-detection: `boot-parity.sh`'s `board_present()` already probes
-`/etc/nv_tegra_release` (Jetson) and `/proc/device-tree/compatible` (RK3588).
+`/proc/device-tree/compatible` (RK3588). The older Jetson probe is DEFERRED — not
+currently planned for launch hardware.
 Deriving `HardwareKind` from the same probes — instead of requiring the
 identity string in config — is a candidate improvement; keep it as a thin
 `HardwareKind::detect() -> Option<HardwareKind>` that config can override, and

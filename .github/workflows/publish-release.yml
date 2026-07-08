@@ -186,9 +186,10 @@ jobs:
 
           # Also Provides the board-agnostic `cerastream-engine` virtual: the engine
           # role is the unit of board extensibility, so a future per-board build
-          # (e.g. `cerastream-jetson`) Provides the same virtual and uses
+          # (e.g. `cerastream-rk3588`) Provides the same virtual and uses
           # Conflicts/Replaces to swap in within one arch dist — no apt board axis
           # (decisions: Provides/Conflicts naming, not a dists/ board path).
+          # Jetson variants are DEFERRED — not currently planned.
 
           # The fallbackswitch .so lands on the default GST_PLUGIN_SYSTEM_PATH, so the
           # engine finds it with no GST_PLUGIN_PATH override in cerastream.service.

@@ -25,12 +25,13 @@ until exercised on their boards.
 | Profile | Board required | Present? | Result | Notes |
 |---------|----------------|----------|--------|-------|
 | `generic` | none (x264 software) | yes | **PASS (exit 0)** | 6/6 checks PASS — cutover authorized on this profile |
-| `jetson-nano-h264` | Jetson Nano (NVENC H.264) | no | **HARDWARE-GATED** | `SKIP (hardware-gated, no board)`; excluded from predicate |
-| `jetson-nano-h265` | Jetson Nano (NVENC H.265) | no | **HARDWARE-GATED** | `SKIP (hardware-gated, no board)`; excluded from predicate |
+| `jetson-nano-h264` | Jetson Nano (NVENC H.264) | no | **DEFERRED — not currently planned** | retained historical row; not a launch gate |
+| `jetson-nano-h265` | Jetson Nano (NVENC H.265) | no | **DEFERRED — not currently planned** | retained historical row; not a launch gate |
 | `rk3588-h265` | RK3588 (RK MPP) | no | **HARDWARE-GATED** | `SKIP (hardware-gated, no board)`; excluded from predicate |
 
-Board presence is probed by `board_present()` in the gate: `/etc/nv_tegra_release`
-for Jetson, `rk3588` in `/proc/device-tree/compatible` for RK3588. A board-absent
+Board presence is probed by `board_present()` in the gate: `rk3588` in
+`/proc/device-tree/compatible` for RK3588. The old Jetson probe is DEFERRED — not
+currently planned. A board-absent
 hardware profile prints `SKIP (hardware-gated: <profile>, no board)` and exits 0
 without running the checks — the only sanctioned non-run (boot-parity-gate.md,
 "Hardware-gated exception"). It is **never** recorded as PASS.
@@ -65,7 +66,7 @@ GREEN.
 bash cerastream/tests/boot-parity.sh                       # -> exit 0, GATE GREEN
 
 # a hardware profile (runs the six checks only if its board is present)
-BOOT_PARITY_PROFILE=jetson-nano-h265 bash cerastream/tests/boot-parity.sh
+BOOT_PARITY_PROFILE=rk3588-h265 bash cerastream/tests/boot-parity.sh
 
 # fail-closed sanity check
 BOOT_PARITY_BIN=$(command -v false) bash cerastream/tests/boot-parity.sh   # -> exit 1, GATE RED
@@ -89,8 +90,8 @@ The generic-profile precondition of the REPOS-removal rule was met (GREEN
 above), and the project decided on **full retirement of `ceracoder`** on
 2026-06-11 rather than dual-shipping: `ceracoder` is out of image `REPOS`
 (now `("srtla" "cerastream" "CeraUI" "srtla-send-rs")`), out of `versions.yaml`, and out
-of `CeraUI`; the repo is retained on GitHub for history. The hardware profiles
-(Jetson/RK3588) remain **required-but-unrun** and now track as cerastream
-hardware validation (`docs/notes/hardware-validation.md`), no longer as a
+of `CeraUI`; the repo is retained on GitHub for history. RK3588 hardware profiles
+remain **required-but-unrun** and now track as cerastream hardware validation;
+Jetson profiles are DEFERRED — not currently planned (`docs/notes/hardware-validation.md`), no longer as a
 retention condition. The predicate status recorded above is preserved as the
 historical state at the time of the run.

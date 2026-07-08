@@ -273,9 +273,9 @@ re-runs `hello`, and re-issues `subscribe-events`. It must never respawn the eng
 > (`notes/boot-parity-results.md`) and the project decided on full retirement
 > of ceracoder rather than dual-shipping: ceracoder is out of image `REPOS`
 > (now `("srtla" "cerastream" "CeraUI" "srtla-send-rs")`), `versions.yaml`, and CeraUI;
-> the repo is retained on GitHub for history. The hardware-gated boot-parity
-> profiles (Jetson/RK3588) remain required-but-unrun and now track as
-> cerastream hardware validation (`notes/hardware-validation.md`). The plan
+> the repo is retained on GitHub for history. RK3588 hardware-gated boot-parity
+> profiles remain required-but-unrun and now track as cerastream hardware
+> validation; Jetson profiles are DEFERRED — not currently planned (`notes/hardware-validation.md`). The plan
 > below is preserved as the historical record of the cutover.
 
 ceracoder and cerastream were separate processes with independent `srt_startup`
@@ -302,7 +302,7 @@ flowchart TD
     end
 
     subgraph Wave6["Wave 6 — hardware + cutover gate"]
-        T35["Task 35/36: Jetson hardware QA\n(20 ms jitter probe on target)"]
+        T35["Task 35/36: RK3588 hardware QA\n(20 ms jitter probe on target)"]
         PARITY["boot-parity gate\nboot-parity.sh passes\n+ CeraUI on reload-config IPC\n+ no SIGHUP call site remaining"]
         REPOS["REPOS cutover\nremove ceracoder from image-build REPOS\nadd cerastream"]
         SIGHUP["SIGHUP shim removed\n(next cerastream release)"]

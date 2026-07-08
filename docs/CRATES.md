@@ -84,7 +84,7 @@ in `tests/fixtures/pipelines/`, parsed by `crates/cerastream-core/tests/golden_f
 
 | Encoder | Fixtures | Where | v1 |
 |---------|---------:|-------|----|
-| `voaacenc` (AAC) | 116 | hardware platforms (jetson/n100/rk3588), generic `audio_only`, every `test_pattern`, RTMP/SRT re-encode | **supported** |
+| `voaacenc` (AAC) | 116 | hardware-platform fixture labels (`rk3588`/`n100`; `jetson` DEFERRED — not currently planned), generic `audio_only`, every `test_pattern`, RTMP/SRT re-encode | **supported** |
 | `avenc_aac` (AAC, libav) | 10 | generic software path (`x264_*` camlink/v4l_mjpeg) | **supported** |
 | `opusenc` (Opus) | 0 | — | selectable, no golden coverage |
 

@@ -54,7 +54,7 @@ The `.deb` declares two virtual packages via fpm `--provides`:
 | Virtual | Source | Why |
 |---------|--------|-----|
 | `cerastream-ipc-<major>` | `PROTOCOL_VERSION` major in `crates/cerastream-ipc/src/constants.rs` (`<major>` = `2026` under CalVer) | CeraUI's `.deb` can `Depends` on the protocol major so apt refuses a cross-major IPC skew on-device (ADR-0002 §4). Derived from the single source of truth so the package name can never drift from the wire. |
-| `cerastream-engine` | static | Board-agnostic engine role — the unit of **board extensibility**. A future per-board build (e.g. `cerastream-jetson`) `Provides: cerastream-engine` and uses `Conflicts`/`Replaces` to swap in within one arch dist. Board variation rides Debian `Provides`/`Conflicts` naming, **not** an apt `dists/` board axis. |
+| `cerastream-engine` | static | Board-agnostic engine role — the unit of **board extensibility**. A future per-board build (for example an RK3588 variant) `Provides: cerastream-engine` and uses `Conflicts`/`Replaces` to swap in within one arch dist. Board variation rides Debian `Provides`/`Conflicts` naming, **not** an apt `dists/` board axis. Jetson variants are DEFERRED — not currently planned. |
 
 Keep both — `cerastream-engine` is additive to the existing protocol-major virtual,
 not a replacement.
@@ -79,7 +79,7 @@ It documents the additive `[platform]` section (Todo 38):
 
 ```toml
 [platform]
-hardware = "rk3588"   # rk3588 | jetson | n100 | generic
+hardware = "rk3588"   # rk3588 | n100 | generic; jetson is DEFERRED — not currently planned
 ```
 
 Leave the section out to let the engine **auto-detect** the board at start — it

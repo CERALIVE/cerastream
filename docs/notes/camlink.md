@@ -54,4 +54,4 @@ existing `camlink.so` shim in the cerastream `.deb` and inject it via the unit's
 environment (`LD_PRELOAD`) for the Cam Link 4K only. This is the *same* workaround
 ceracoder already ships, kept as a safety net; it does not change the primary
 decision above and would be recorded here with the observed failure that triggered
-it. Hardware verification happens in the Jetson QA wave (Task 35/36).
+it. Hardware verification happens in the RK3588 QA wave (Task 35/36).

@@ -45,7 +45,7 @@ tier    = "webcodecs"    # webcodecs | webrtc
 mode = "manual"          # manual | auto
 
 [platform]               # Todo 38 — OMIT to auto-detect (recommended)
-hardware = "rk3588"      # rk3588 | jetson | n100 | generic
+hardware = "rk3588"      # rk3588 | n100 | generic; jetson is DEFERRED — not currently planned
 ```
 
 `[general] [srt] [adaptive] [aimd]` are carried 1:1 from ceracoder. `[ipc]`,
@@ -56,11 +56,11 @@ defaults shown.
 
 `hardware` pins the HAL encode profile the engine uses. **Omit it** (the common
 case) and the engine auto-detects the board at start: it probes
-`/proc/device-tree/model` for Rockchip/RK3588 and Jetson markers and DMI
+`/proc/device-tree/model` for Rockchip/RK3588 and DMI
 (`/sys/class/dmi/id/product_name`) for N100, failing safe to the `generic`
 (software `x264enc`) profile on an unknown or unreadable host — it never guesses a
 hardware profile. Set it only to override detection. The accepted tokens
-(`rk3588 | jetson | n100 | generic`, case-insensitive) mirror CeraUI's `setup.hw`
+(`rk3588 | n100 | generic`; `jetson` DEFERRED — not currently planned, case-insensitive) mirror CeraUI's `setup.hw`
 vocabulary and `cerastream_hal::HardwareKind`; any other value is a
 `platform.hardware` field error at load. When unset the key is omitted from
 serialized output, so a migrated/default config stays byte-stable.
