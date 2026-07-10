@@ -17,6 +17,7 @@
 //! `Result=watchdog` systemd restart.
 
 use std::env;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +41,10 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+fn preview_listen_addr(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
 }
 
 /// Run the engine + control plane until `SIGTERM`. Generic over [`Notifier`] so the
@@ -107,7 +112,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     // get-capabilities and the engine stays up. It is closed LAST at shutdown
     // (IPC stop -> pipeline NULL -> transport close -> preview close).
     let preview_serve = match preview_bind_port(preview_enabled, preview_port) {
-        Some(port) => match runtime.block_on(TcpListener::bind(("0.0.0.0", port))) {
+        Some(port) => match runtime.block_on(TcpListener::bind(preview_listen_addr(port))) {
             Ok(listener) => {
                 let server = Arc::new(PreviewServer::with_leg(
                     PREVIEW_WIDTH,
@@ -120,7 +125,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
                     port: Some(port),
                     bound: true,
                 });
-                eprintln!("preview WebSocket listening on 0.0.0.0:{port}");
+                eprintln!("preview WebSocket listening on 127.0.0.1:{port}");
                 Some(runtime.spawn(server.serve(listener)))
             }
             Err(e) => {
@@ -217,4 +222,15 @@ fn install_signals(term: &Arc<AtomicBool>, stall: &watchdog::StallHook) {
     let _ = signal_hook::flag::register(SIGTERM, Arc::clone(term));
     let _ = signal_hook::flag::register(SIGINT, Arc::clone(term));
     let _ = signal_hook::flag::register(SIGUSR1, stall.flag());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_listen_addr;
+
+    #[test]
+    fn preview_listener_is_loopback_only() {
+        assert_eq!(preview_listen_addr(9997).ip().to_string(), "127.0.0.1");
+        assert_eq!(preview_listen_addr(9997).port(), 9997);
+    }
 }

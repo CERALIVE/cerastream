@@ -23,11 +23,9 @@ NotifyAccess=main
 RuntimeDirectory=cerastream
 RuntimeDirectoryMode=0750
 
-# Per-stream arguments (config path, stream id, …) are written by the CeraUI control
-# plane before it starts this unit. The "-" prefix makes the file optional so the unit
-# still validates when absent.
-EnvironmentFile=-/run/cerastream/cerastream.env
-ExecStart=/usr/bin/cerastream run
+# The package always creates /etc/cerastream.toml. Running without --config enters
+# the simulation-only supervisor and exposes no control socket or preview service.
+ExecStart=/usr/bin/cerastream run --config /etc/cerastream.toml
 
 # systemd is the SOLE process-restart authority (ADR-0005). cerastream's in-process
 # SRT reconnect absorbs transient link blips WITHOUT exiting; only a permanent failure

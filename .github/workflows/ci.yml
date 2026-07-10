@@ -26,6 +26,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Debian package contract
+        run: bash packaging/package-contract.sh
+
       # The crates link the SYSTEM GStreamer (pkg-config gstreamer-1.0) and SYSTEM
       # libsrt (pkg-config srt + bindgen FFI, ADR-0001). Dev headers are required
       # to compile; runtime plugins + srt-tools/ffmpeg let the gst-dependent tests
@@ -59,7 +62,7 @@ jobs:
           cache: false
 
       - name: Cache cargo
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -68,7 +71,7 @@ jobs:
           key: cargo-${{ runner.os }}-rust-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache fallbackswitch plugin build
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: /tmp/gst-plugins-rs-target
           key: gst-plugins-rs-${{ runner.os }}-${{ env.GST_PLUGINS_RS_REV }}
@@ -153,7 +156,7 @@ jobs:
           cache: false
 
       - name: Cache cargo
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -236,7 +239,7 @@ jobs:
           cache: false
 
       - name: Cache cargo
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -245,7 +248,7 @@ jobs:
           key: cargo-${{ runner.os }}-bootparity-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache fallbackswitch plugin build
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: /tmp/gst-plugins-rs-target
           key: gst-plugins-rs-${{ runner.os }}-${{ env.GST_PLUGINS_RS_REV }}
@@ -286,11 +289,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The GitHub runner is a generic x86 host with no Jetson/RK/Intel media
+      # The GitHub runner is a generic x86 host with no RK/Intel media
       # stack, so this validates ONLY the `generic` (x264enc) HAL profile end to
-      # end: property mapping vs the HAL + a real encode. The jetson/rk3588/n100
-      # rows are hardware-gated and print their exact on-board commands (exit 77,
-      # not a false pass). The board matrix lives in docs/notes/hardware-validation.md.
+      # end: property mapping vs the HAL + a real encode. The rk3588/n100 rows
+      # remain hardware-gated as applicable and print their exact on-board commands
+      # (exit 77, not a false pass). Jetson is DEFERRED — not currently planned.
+      # The board matrix lives in docs/notes/hardware-validation.md.
       - name: Install GStreamer + ffprobe
         run: |
           sudo apt-get update

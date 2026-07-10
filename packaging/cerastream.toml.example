@@ -13,7 +13,7 @@ balancer    = "adaptive"  # adaptive | fixed | aimd
 
 [srt]
 latency        = 2000     # ms    (default 2000; range 100..=10000)
-relay_protocol = "srt"    # srtla | srt | rist  (rist needs a --features rist build)
+relay_protocol = "srtla"  # srtla | srt | rist  (rist needs a --features rist build)
 
 [adaptive]
 incr_step      = 30       # Kbps

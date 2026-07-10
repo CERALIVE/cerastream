@@ -58,8 +58,8 @@ not physically attached to the gate runner cannot be tested — so a profile may
 - **The generic profile is always required.** It runs software encode (e.g. x264)
   and needs no special board. A skip on the generic profile is never permitted; a
   generic skip is treated as a hard FAIL (gate RED).
-- **A hardware profile runs only when its board is present.** Each hardware profile
-  (e.g. `jetson-nano-h264`, `jetson-nano-h265`, an RK3588 profile) runs the same six
+- **A hardware profile runs only when its board is present.** Each active hardware profile
+  (for example an RK3588 profile) runs the same six
   checks. When the corresponding board is **absent**, the profile is recorded as
   `SKIP (hardware-gated: <profile>, no board)` and is **excluded** from the
   removal predicate — it neither passes nor blocks. It is **never** marked PASS.
@@ -82,8 +82,8 @@ shipping an untested encoder for a board that nobody has on the bench.
 | Profile | Encode path | Board required | Always required? |
 |---------|-------------|----------------|------------------|
 | `generic` | software (x264) | none | **yes** |
-| `jetson-nano-h264` | NVENC H.264 | Jetson Nano | only when board present |
-| `jetson-nano-h265` | NVENC H.265 | Jetson Nano | only when board present |
+| `jetson-nano-h264` | NVENC H.264 | Jetson Nano | DEFERRED — not currently planned |
+| `jetson-nano-h265` | NVENC H.265 | Jetson Nano | DEFERRED — not currently planned |
 | `rk3588-*` | RK MPP | RK3588 | only when board present |
 
 The profile under test is selected with `BOOT_PARITY_PROFILE` (default `generic`).
@@ -212,8 +212,8 @@ and out of `CeraUI`; the repo is retained on GitHub
 (`github.com/CERALIVE/ceracoder`) for history. `cerastream` is the sole
 streaming engine.
 
-The hardware-gated profiles (Jetson/RK3588) **remain required-but-unrun**; they
-no longer act as a `ceracoder` retention condition and instead track as
+The RK3588 hardware-gated profiles **remain required-but-unrun**; Jetson profiles are DEFERRED — not
+currently planned. They no longer act as a `ceracoder` retention condition and instead track as
 cerastream hardware validation — see
 [`notes/hardware-validation.md`](notes/hardware-validation.md). The rule text
 above is preserved unchanged as the historical contract this disposition

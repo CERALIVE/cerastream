@@ -30,7 +30,7 @@ cerastream-bitrate = { path = "crates/cerastream-bitrate", version = "2026.7.1" 
 
 # TOML is the single native config format (no YAML/JSON); legacy INI is migrate-only.
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1.1"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 

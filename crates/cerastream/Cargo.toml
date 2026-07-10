@@ -36,9 +36,10 @@ signal-hook = "0.4"
 # and `cerastream-transport`, both of which depend on `cerastream-core` — putting the
 # `EngineControl` impl in core would form a dependency cycle, so it is the "bin-side
 # adapter" ADR-0002/engine.rs explicitly permits. The bin therefore builds the live
-# program graph directly (the same gstreamer-rs 0.25 the core graph builder uses).
-gstreamer = "0.25"
-gstreamer-app = "0.25"
+# program graph directly (same gstreamer-rs 0.25 as core, capped at GStreamer 1.22
+# API features for the device image ABI).
+gstreamer = { version = "0.25", features = ["v1_22"] }
+gstreamer-app = { version = "0.25", features = ["v1_22"] }
 # The IPC server is async (Tokio); the bin owns the runtime that serves control.sock.
 tokio = { workspace = true }
 async-trait = "0.1"

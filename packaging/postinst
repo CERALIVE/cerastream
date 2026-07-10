@@ -1,5 +1,5 @@
 #!/bin/sh
-# cerastream .deb post-install (fpm --after-install). Two jobs, both idempotent:
+# cerastream .deb post-install (fpm --after-install). Three jobs, all idempotent:
 #
 #   1. One-time config migration. cerastream is the default engine post boot-parity
 #      (docs/notes/boot-parity-results.md, generic profile GREEN), but ceracoder is
@@ -8,13 +8,15 @@
 #      has been produced yet, translate it with the engine's own migrate-config.
 #      The original ceracoder.conf is NEVER touched or removed — ceracoder must keep
 #      running off it during the transition.
-#   2. Tell systemd about the freshly-installed unit (no enable/start here: the unit
+#   2. Seed a native default config when there was no legacy config to migrate.
+#   3. Tell systemd about the freshly-installed unit (no enable/start here: the unit
 #      is enabled by the image preset / CeraUI, and cerastream is systemd-owned).
 set -e
 
 CERACODER_CONF="/etc/ceracoder.conf"
 CERASTREAM_TOML="/etc/cerastream.toml"
 CERASTREAM_BIN="/usr/bin/cerastream"
+CERASTREAM_DEFAULT_CONFIG="/usr/share/cerastream/cerastream.toml.example"
 
 case "$1" in
   configure|"")
@@ -22,8 +24,13 @@ case "$1" in
       if "$CERASTREAM_BIN" migrate-config --in "$CERACODER_CONF" --out "$CERASTREAM_TOML"; then
         echo "cerastream: migrated $CERACODER_CONF -> $CERASTREAM_TOML (original kept)"
       else
-        echo "cerastream: WARNING: could not migrate $CERACODER_CONF; cerastream will start on built-in defaults until /etc/cerastream.toml is written" >&2
+        echo "cerastream: WARNING: could not migrate $CERACODER_CONF; installing the native default config" >&2
       fi
+    fi
+
+    if [ ! -e "$CERASTREAM_TOML" ]; then
+      install -D -m 0644 "$CERASTREAM_DEFAULT_CONFIG" "$CERASTREAM_TOML"
+      echo "cerastream: installed default $CERASTREAM_TOML"
     fi
 
     if [ -d /run/systemd/system ]; then

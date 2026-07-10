@@ -96,8 +96,8 @@ The cerastream `.deb`:
 `fallbackswitch` is platform-independent (always bundled). The **encoder**
 `Depends` differ per board and come from the availability matrix
 (`check-gst-plugins.sh` report-only rows + `docs/notes/hardware-validation.md`):
-Jetson `nvv4l2*` (BSP/L4T, not apt), RK3588 `mpph26xenc`
-(`gstreamer1.0-rockchip`/BSP), N100 `qsvh26xenc` or VA-API
+RK3588 `mpph26xenc` (`gstreamer1.0-rockchip`/BSP), N100 `qsvh26xenc` or VA-API
 (`gstreamer1.0-vaapi` / `gstreamer1.0-qsv`), Generic `x264enc`
-(`gstreamer1.0-plugins-ugly`). Task 37 turns that matrix into the per-board
-`Depends`; this note only fixes the `fallbackswitch` question.
+(`gstreamer1.0-plugins-ugly`). Jetson `nvv4l2*` is DEFERRED — not currently
+planned. Task 37 turns that matrix into the per-board `Depends`; this note only
+fixes the `fallbackswitch` question.

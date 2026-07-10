@@ -8,7 +8,7 @@ consumed by `image-building-pipeline` (`v2/lib/fetch-debs.sh` `REPOS`).
 | Path | Role |
 |------|------|
 | `systemd/cerastream.service` | `Type=notify` unit (`WatchdogSec=90`), installed to `/usr/lib/systemd/system/`. |
-| `postinst` | fpm `--after-install`: one-time `ceracoder.conf` → `cerastream.toml` migration + `daemon-reload`. |
+| `postinst` | fpm `--after-install`: legacy migration or native config seed + `daemon-reload`. |
 | `cerastream.toml.example` | Commented reference config (the `/etc/cerastream.toml` schema, every key optional). Documents the additive `[platform] hardware` selector. |
 | `../.github/workflows/publish-release.yml` | CalVer build (per arch) → fpm `.deb` → signed apt repo → R2 + GitHub release. |
 
@@ -21,6 +21,8 @@ consumed by `image-building-pipeline` (`v2/lib/fetch-debs.sh` `REPOS`).
   (`docs/notes/gst-plugins-packaging.md`). It lands on the default
   `GST_PLUGIN_SYSTEM_PATH`, so `cerastream.service` needs no `GST_PLUGIN_PATH`.
 - `/usr/lib/systemd/system/cerastream.service` — the unit above.
+- `/usr/share/cerastream/cerastream.toml.example` — package-owned default used to seed
+  `/etc/cerastream.toml` on a fresh install.
 
 ## `Depends`
 
@@ -41,11 +43,9 @@ plugin `.so` + `libuvc.so` and cause a dpkg file-conflict.
 
 It does **not** `Depends: gstreamer1.0-plugins-rs` (absent on bookworm; the
 `fallbackswitch` `.so` is bundled). The engine dynamically links `libsrt.so.1.5`
-(ADR-0001), so the `.deb` `Depends: libsrt1.5-openssl` — the **system** libsrt from
-bookworm `main` (the openssl backend matches the build and the image runtime layer's
-`shared.list`). The CERALIVE `srt` fork is a **build-time vendored source** (the engine
-compiles against its pinned headers for ABI parity), **not** a runtime `.deb` — `srt`
-is reclassified as bookworm-main-only (it produces no `.deb`; not in `REPOS`).
+(ADR-0001), so the `.deb` `Depends: libsrt1.5-ceralive`. This first-party package
+is built from the CeraLive SRT fork and provides the GnuTLS-compatible SONAME alias
+that GStreamer needs, ensuring the plugin and direct FFI resolve one shared object.
 
 ## `Provides` (virtual packages)
 
@@ -54,7 +54,7 @@ The `.deb` declares two virtual packages via fpm `--provides`:
 | Virtual | Source | Why |
 |---------|--------|-----|
 | `cerastream-ipc-<major>` | `PROTOCOL_VERSION` major in `crates/cerastream-ipc/src/constants.rs` (`<major>` = `2026` under CalVer) | CeraUI's `.deb` can `Depends` on the protocol major so apt refuses a cross-major IPC skew on-device (ADR-0002 §4). Derived from the single source of truth so the package name can never drift from the wire. |
-| `cerastream-engine` | static | Board-agnostic engine role — the unit of **board extensibility**. A future per-board build (e.g. `cerastream-jetson`) `Provides: cerastream-engine` and uses `Conflicts`/`Replaces` to swap in within one arch dist. Board variation rides Debian `Provides`/`Conflicts` naming, **not** an apt `dists/` board axis. |
+| `cerastream-engine` | static | Board-agnostic engine role — the unit of **board extensibility**. A future per-board build (for example an RK3588 variant) `Provides: cerastream-engine` and uses `Conflicts`/`Replaces` to swap in within one arch dist. Board variation rides Debian `Provides`/`Conflicts` naming, **not** an apt `dists/` board axis. Jetson variants are DEFERRED — not currently planned. |
 
 Keep both — `cerastream-engine` is additive to the existing protocol-major virtual,
 not a replacement.
@@ -63,12 +63,10 @@ not a replacement.
 
 On `configure`, if `/etc/ceracoder.conf` exists and `/etc/cerastream.toml` does
 not, the script runs `cerastream migrate-config --in /etc/ceracoder.conf --out
-/etc/cerastream.toml`. The legacy `ceracoder.conf` is **never** modified or
-removed — it is left in place as the operator's historical config (`ceracoder`
-itself was fully retired from the image on 2026-06-11; see
-`docs/boot-parity-gate.md` §Disposition). A failed migration is a
-warning, not an install failure: the engine then starts on built-in defaults until
-a native config is written.
+/etc/cerastream.toml`. Otherwise it seeds `/etc/cerastream.toml` from the packaged
+native default. The legacy `ceracoder.conf` is **never** modified or removed. A failed
+migration is a warning; the package seeds the native default so the service still runs
+the real engine and exposes its control plane.
 
 ## Config template + `[platform]` hardware selector
 
@@ -79,7 +77,7 @@ It documents the additive `[platform]` section (Todo 38):
 
 ```toml
 [platform]
-hardware = "rk3588"   # rk3588 | jetson | n100 | generic
+hardware = "rk3588"   # rk3588 | n100 | generic; jetson is DEFERRED — not currently planned
 ```
 
 Leave the section out to let the engine **auto-detect** the board at start — it

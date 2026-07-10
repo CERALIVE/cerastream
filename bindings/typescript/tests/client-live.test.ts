@@ -79,6 +79,12 @@ run("client drives the live engine", () => {
 		expect(typeof client.hello.schema_version).toBe("string");
 	});
 
+	test("get-capabilities round-trips the additive capability response", async () => {
+		const capabilities = await client.getCapabilities();
+		expect(capabilities.platform.supports_h265).toBe(true);
+		expect(capabilities.sources).toHaveLength(1);
+	});
+
 	test("subscribe + start → bitrate → switch → stop round-trips", async () => {
 		const statuses: StatusEvent[] = [];
 		const sub = await client.subscribeEvents(
@@ -92,7 +98,11 @@ run("client drives the live engine", () => {
 		const started = await client.start({
 			pipeline: "h264_camlink_1080p",
 			srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
-			bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+			bitrate: {
+				min_bitrate: 500,
+				max_bitrate: 6000,
+				balancer: "adaptive",
+			},
 		});
 		expect(["starting", "streaming"]).toContain(started.state);
 		expect(typeof started.session_id).toBe("string");
@@ -100,7 +110,10 @@ run("client drives the live engine", () => {
 		const bitrate = await client.setBitrate({ max_bitrate: 4500 });
 		expect(bitrate.applied.max_bitrate).toBe(4500);
 
-		const switched = await client.switchInput({ input_id: "video0" });
+		const switched = await client.switchInput({
+			input_id: "video0",
+			mode: "manual",
+		});
 		expect(switched.active_input).toBe("video0");
 
 		const devices = await client.listDevices({ media_class: "video" });
@@ -119,7 +132,6 @@ run("client drives the live engine", () => {
 		// A second start while a malformed param is sent proves typed validation
 		// rejects before the wire; unknown params shape is caught client-side.
 		await expect(
-			// @ts-expect-error — intentionally invalid params for the negative path
 			client.setBitrate({ max_bitrate: -1 }),
 		).rejects.toBeDefined();
 	});

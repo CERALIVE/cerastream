@@ -1,6 +1,6 @@
 # Store-and-Forward Design
 
-**Status:** shipped on generic x86 (Tasks 29–32). Hardware-encoder paths (Jetson/RK3588) are required-but-unrun; see [`hardware-validation.md`](hardware-validation.md).
+**Status:** shipped on generic x86 (Tasks 29–32). The RK3588 hardware-encoder path is required-but-unrun; Jetson is DEFERRED — not currently planned; see [`hardware-validation.md`](hardware-validation.md).
 
 ---
 
@@ -120,7 +120,7 @@ CeraUI reads these fields to drive the buffering indicator in the stream status 
 
 **Generic x86 (software encode, `x264enc`):** validated end-to-end with a byte-level assertion test at `crates/cerastream/tests/store_and_forward.rs`. The test simulates a network outage, verifies chunks land on disk, reconnects, and asserts the drained stream is byte-identical to what the appsink produced — with the discontinuity bit set on exactly the first replayed packet. 57 unit tests in the spool module also pass.
 
-**Hardware-encoder paths (Jetson nvv4l2h264enc, RK3588 mpp):** required-but-unrun. The spool ring is encoder-agnostic (it operates on raw MPEG-TS bytes after `mpegtsmux`), so there is no architectural reason to expect a difference. Validation is hardware-gated; see [`hardware-validation.md`](hardware-validation.md) for the runbook.
+**Hardware-encoder paths (RK3588 mpp; Jetson DEFERRED — not currently planned):** required-but-unrun. The spool ring is encoder-agnostic (it operates on raw MPEG-TS bytes after `mpegtsmux`), so there is no architectural reason to expect a difference. Validation is hardware-gated for shipping boards; see [`hardware-validation.md`](hardware-validation.md) for the runbook.
 
 ---
 
