@@ -229,7 +229,8 @@ jobs:
             --after-install packaging/postinst \
             -p "dist/cerastream_${VERSION}_${ARCH}.deb" \
             build-output/usr/=/usr/ \
-            packaging/systemd/cerastream.service=/usr/lib/systemd/system/cerastream.service
+            packaging/systemd/cerastream.service=/usr/lib/systemd/system/cerastream.service \
+            packaging/cerastream.toml.example=/usr/share/cerastream/cerastream.toml.example
 
           # Binary archive (parity with ceracoder release assets).
           mkdir -p "tarball/cerastream-${VERSION}"

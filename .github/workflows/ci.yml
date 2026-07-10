@@ -26,6 +26,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Debian package contract
+        run: bash packaging/package-contract.sh
+
       # The crates link the SYSTEM GStreamer (pkg-config gstreamer-1.0) and SYSTEM
       # libsrt (pkg-config srt + bindgen FFI, ADR-0001). Dev headers are required
       # to compile; runtime plugins + srt-tools/ffmpeg let the gst-dependent tests

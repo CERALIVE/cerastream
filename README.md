@@ -80,6 +80,9 @@ leaves a stale `control.sock` the restart clears on bind. The engine assembly li
 `crates/cerastream/src/engine.rs`, the run lifecycle in `src/run.rs`, and the supervision
 primitives in `src/{notify,watchdog,supervise}.rs`.
 
+The Debian package always seeds `/etc/cerastream.toml` and the systemd unit always passes
+it to `run --config`; omitting the argument is reserved for simulation-only test smokes.
+
 **Robustness fixes (2026-06-19):** the transport layer and engine received five hardening
 changes. Transport lifecycle: both the RIST (`rist.rs`) and SRT (`srt_transport.rs`)
 transports now guard their native handles behind

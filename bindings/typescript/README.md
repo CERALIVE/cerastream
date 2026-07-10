@@ -10,6 +10,8 @@ engine's JSON-RPC 2.0 / NDJSON control plane over a Unix domain socket.
 - Two-tier error codes (RPC + runtime)
 - A unified engine config schema (= `start` params)
 - A `CerastreamClient` interface + `connect()` factory (UDS transport)
+- Additive `client.getCapabilities()` discovery for platform, source, encoder, and
+  local preview availability
 
 The Zod schemas, types, and constants are the frozen wire contract; `connect()`
 drives that contract over an NDJSON/UDS transport with no native dependencies.
@@ -45,6 +47,8 @@ import { connect } from "@ceralive/cerastream";
 
 const client = await connect({ autoReconnect: true }); // hello handshake runs here
 console.log(client.hello.engine_version);
+const capabilities = await client.getCapabilities();
+console.log(capabilities.preview?.bound);
 
 const sub = await client.subscribeEvents({ topics: ["status", "bitrate"] }, (ev) => {
   if (ev.type === "bitrate") console.log("bitrate", ev.current_bitrate);

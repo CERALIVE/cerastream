@@ -14,8 +14,10 @@ import {
 import { eventParamsSchema, type EventParams } from "./events.js";
 import { controlSocketPath } from "./paths.js";
 import {
+	getCapabilitiesResultSchema,
 	requestSchemas,
 	type EventTopic,
+	type GetCapabilitiesResult,
 	type ListDevicesParams,
 	type ListDevicesResult,
 	type PreviewSessionParams,
@@ -120,6 +122,12 @@ export interface CerastreamClient {
 	 * @returns The discovered capture devices.
 	 */
 	listDevices(params?: ListDevicesParams): Promise<ListDevicesResult>;
+
+	/**
+	 * Read the engine's additive capability contract, including local preview
+	 * availability. This request intentionally sits outside the frozen v1 map.
+	 */
+	getCapabilities(): Promise<GetCapabilitiesResult>;
 
 	/**
 	 * Subscribe to the live event stream; `handler` fires for each pushed event.
@@ -241,6 +249,11 @@ class ClientImpl implements CerastreamClient {
 	}
 	listDevices(params?: ListDevicesParams): Promise<ListDevicesResult> {
 		return this.call("list-devices", params);
+	}
+	async getCapabilities(): Promise<GetCapabilitiesResult> {
+		return getCapabilitiesResultSchema.parse(
+			await this.rawRequest("get-capabilities", undefined),
+		);
 	}
 	previewSession(
 		params: PreviewSessionParams,

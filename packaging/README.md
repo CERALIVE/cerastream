@@ -8,7 +8,7 @@ consumed by `image-building-pipeline` (`v2/lib/fetch-debs.sh` `REPOS`).
 | Path | Role |
 |------|------|
 | `systemd/cerastream.service` | `Type=notify` unit (`WatchdogSec=90`), installed to `/usr/lib/systemd/system/`. |
-| `postinst` | fpm `--after-install`: one-time `ceracoder.conf` → `cerastream.toml` migration + `daemon-reload`. |
+| `postinst` | fpm `--after-install`: legacy migration or native config seed + `daemon-reload`. |
 | `cerastream.toml.example` | Commented reference config (the `/etc/cerastream.toml` schema, every key optional). Documents the additive `[platform] hardware` selector. |
 | `../.github/workflows/publish-release.yml` | CalVer build (per arch) → fpm `.deb` → signed apt repo → R2 + GitHub release. |
 
@@ -21,6 +21,8 @@ consumed by `image-building-pipeline` (`v2/lib/fetch-debs.sh` `REPOS`).
   (`docs/notes/gst-plugins-packaging.md`). It lands on the default
   `GST_PLUGIN_SYSTEM_PATH`, so `cerastream.service` needs no `GST_PLUGIN_PATH`.
 - `/usr/lib/systemd/system/cerastream.service` — the unit above.
+- `/usr/share/cerastream/cerastream.toml.example` — package-owned default used to seed
+  `/etc/cerastream.toml` on a fresh install.
 
 ## `Depends`
 
@@ -63,12 +65,10 @@ not a replacement.
 
 On `configure`, if `/etc/ceracoder.conf` exists and `/etc/cerastream.toml` does
 not, the script runs `cerastream migrate-config --in /etc/ceracoder.conf --out
-/etc/cerastream.toml`. The legacy `ceracoder.conf` is **never** modified or
-removed — it is left in place as the operator's historical config (`ceracoder`
-itself was fully retired from the image on 2026-06-11; see
-`docs/boot-parity-gate.md` §Disposition). A failed migration is a
-warning, not an install failure: the engine then starts on built-in defaults until
-a native config is written.
+/etc/cerastream.toml`. Otherwise it seeds `/etc/cerastream.toml` from the packaged
+native default. The legacy `ceracoder.conf` is **never** modified or removed. A failed
+migration is a warning; the package seeds the native default so the service still runs
+the real engine and exposes its control plane.
 
 ## Config template + `[platform]` hardware selector
 
