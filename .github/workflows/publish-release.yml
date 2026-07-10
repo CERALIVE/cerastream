@@ -109,22 +109,22 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          # System GStreamer + libsrt dev for the engine FFI (ADR-0001); the plugin
-          # dev stack for cargo-c to link the fallbackswitch .so against GStreamer.
-          # libsrt-gnutls-dev (NOT -openssl): matches gstreamer1.0-plugins-bad's
-          # srtsrc/srtsink, which already Depends on libsrt1.5-gnutls. Mixing
-          # -openssl and -gnutls libsrt in one process SIGSEGVs in libsrt's C++
-          # static destructor at exit (__cxa_finalize, Haivision/srt#2770) — hit
-          # the moment a GStreamer srt element is built (SRT network-ingest).
+          # System GStreamer dev stack for the engine and bundled fallbackswitch.
+          # The SRT headers, pkg-config metadata, and runtime are installed from
+          # the checksum-pinned CERALIVE/srt release in the next step.
           sudo apt-get install -y --no-install-recommends \
             build-essential \
+            curl \
+            git \
             pkg-config \
+            libgnutls28-dev \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
-            libsrt-gnutls-dev \
-            libgnutls28-dev \
             clang \
             libclang-dev
+
+      - name: Install pinned CeraLive SRT build/runtime contract
+        run: ci/cross/install-ceralive-srt.sh "${{ matrix.arch }}"
 
       - name: Install Rust toolchain
         run: |
@@ -137,6 +137,9 @@ jobs:
           cargo build --release --locked -p cerastream
           install -Dm755 target/release/cerastream build-output/usr/bin/cerastream
           build-output/usr/bin/cerastream --version
+
+      - name: Verify CeraLive SRT provenance contract
+        run: ci/cross/verify-srt-provenance.sh
 
       - name: Cross-build the fallbackswitch plugin (.so) via cargo-c
         run: |

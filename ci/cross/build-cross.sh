@@ -34,6 +34,7 @@ echo "  TARGET=${TARGET}"
 echo "  linker=${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER}"
 echo "  PKG_CONFIG_LIBDIR=${PKG_CONFIG_LIBDIR}"
 echo "  srt=$(pkg-config --modversion srt)  gstreamer-1.0=$(pkg-config --modversion gstreamer-1.0)"
+echo "  srt-package=$(dpkg-query -W -f='${Package} ${Version} ${Architecture}' libsrt1.5-ceralive)"
 echo
 
 cargo build --locked --workspace --target "${TARGET}" --release "$@"

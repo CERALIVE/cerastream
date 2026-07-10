@@ -9,8 +9,9 @@ MPEG-TS over a bonded SRT path. Runs as `cerastream.service`; driven by CeraUI o
 JSON-RPC/UDS control plane. **Private repo** (`CERALIVE/cerastream`), canonical branch
 `main`.
 
-**Depends on (at maturity):** GStreamer 1.0 (`gstreamer-rs`), system/`CERALIVE` libsrt
-(`pkg-config srt`, SONAME `libsrt.so.1.5`, hand-rolled `bindgen` FFI — ADR-0001),
+**Depends on (at maturity):** GStreamer 1.0 (`gstreamer-rs`), checksum-pinned
+`libsrt1.5-ceralive` (`pkg-config srt`, SONAME `libsrt.so.1.5`, hand-rolled `bindgen`
+FFI — ADR-0001),
 `fallbackswitch` (gst-plugins-rs).
 **Consumed by:** CeraUI backend via the npm package `@ceralive/cerastream` — **NOT** a
 sibling `link:` (deliberate break from the ceracoder/srtla pattern; ARCHITECTURE §7).
@@ -142,7 +143,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | SRT FEC encode (capability-gated `SRTO_PACKETFILTER`) | `crates/cerastream-transport/src/srt.rs::set_fec_filter` (G2 gate + `SRTO_PAYLOADSIZE` reduction) + `TransportConfig::{fec,receiver_supports_fec,fec_filter,effective_payload_size}` in `src/transport.rs`; IPC `SrtConfig.{fec,receiver_supports_fec}` + `GetCapabilitiesResult.fec_capable` in `crates/cerastream-ipc/src/messages.rs`; `DEFAULT_FEC_CONFIG` in `constants.rs`; forwarded by `engine.rs::transport_config` |
 | Receive profiles (supported presets + active-profile status) | `GetCapabilitiesResult.{supported_profiles,profile_catalog_version}` + `Event::Status.active_profile` in `crates/cerastream-ipc/src/messages.rs` / `events.rs`; constants `SUPPORTED_PROFILES` + `PROFILE_CATALOG_VERSION` in `constants.rs`; `status_with_profile()` ctor in `events.rs`; `Session.active_profile` in `engine.rs` |
 | GStreamer element availability gate (feeds Task 37 `.deb` Depends) | `crates/cerastream-transport/tests/check-gst-plugins.sh` (fail-closed on the required RTMP-egress chain) |
-| aarch64 cross-compile (reproducible sysroot: gcc-aarch64 + GStreamer + libsrt) | `ci/cross/` (`Dockerfile.aarch64` · `build-cross.sh` · [`README.md`](ci/cross/README.md)); CI job `cross-aarch64` in `.github/workflows/ci.yml` |
+| aarch64 cross-compile (reproducible sysroot: gcc-aarch64 + GStreamer + pinned CeraLive SRT package) | `ci/cross/` (`ceralive-srt.env` · `install-ceralive-srt.sh` · `Dockerfile.aarch64` · `build-cross.sh` · [`README.md`](ci/cross/README.md)); CI job `cross-aarch64` in `.github/workflows/ci.yml` |
 | Per-platform hardware encoder validation (HAL property mapping + real encode) | [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) + `tests/hw-smoke.sh` (per-board: PASS / gated exit 77 / FAIL) |
 | Store-and-forward design (attach point, discontinuity, `/data` bounds, config, replay validation) | [`docs/notes/store-and-forward.md`](docs/notes/store-and-forward.md) |
 | `fallbackswitch` / gst-plugins-rs packaging decision (the `.deb` consequence) | [`docs/notes/gst-plugins-packaging.md`](docs/notes/gst-plugins-packaging.md) |

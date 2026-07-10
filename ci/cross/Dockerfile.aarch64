@@ -1,7 +1,7 @@
 # cerastream — reproducible aarch64 cross-compile sysroot (Task 35).
 #
 # Fills the Task 16 CI stub. The crates depend on the SYSTEM GStreamer (pkg-config
-# `gstreamer-1.0`, gstreamer-rs 0.25) and the SYSTEM libsrt (pkg-config `srt`,
+# `gstreamer-1.0`, gstreamer-rs 0.25) and the CeraLive libsrt (pkg-config `srt`,
 # hand-rolled bindgen FFI — ADR-0001), so a plain `cargo check --target aarch64`
 # no longer cross-compiles: it needs an arm64 sysroot with both dev stacks plus
 # the GNU cross linker. This image bakes that sysroot once so the cross build is
@@ -9,7 +9,7 @@
 #
 # WHY debian:bookworm-slim: the device image rootfs is Debian bookworm (Debian 12,
 # VERSION_ID=12 — image-building-pipeline). Cross-compiling against bookworm's
-# arm64 GStreamer (1.22) + libsrt (1.5.x) headers/SONAMEs matches exactly what the
+# arm64 GStreamer (1.22) + pinned CeraLive SRT headers/SONAME matches what the
 # binary links against on the Jetson/RK3588/N100 device — no ABI drift.
 #
 # Build:  docker build -t cerastream-cross-aarch64 -f ci/cross/Dockerfile.aarch64 ci/cross
@@ -38,6 +38,7 @@ RUN apt-get update \
       ca-certificates \
       curl \
       file \
+      git \
       pkg-config \
       build-essential \
       clang \
@@ -46,24 +47,23 @@ RUN apt-get update \
       g++-aarch64-linux-gnu \
  && rm -rf /var/lib/apt/lists/*
 
-# The arm64 sysroot: enable the foreign architecture, then pull the GStreamer +
-# libsrt DEV stacks for arm64. These install into the multiarch tree
+# The arm64 sysroot: enable the foreign architecture, then pull the GStreamer
+# development stack for arm64. It installs into the multiarch tree
 # (/usr/lib/aarch64-linux-gnu, /usr/lib/aarch64-linux-gnu/pkgconfig) which the
 # cross linker and a cross-aware pkg-config consume.
 #   libgstreamer1.0-dev:arm64               -> gstreamer-1.0.pc        (gstreamer-rs)
 #   libgstreamer-plugins-base1.0-dev:arm64  -> gstreamer-app-1.0.pc    (gstreamer-app)
-#   libsrt-gnutls-dev:arm64                 -> srt.pc + /usr/include/srt/srt.h (FFI)
-#     (NOT -openssl: must match gstreamer1.0-plugins-bad's srtsrc/srtsink, which
-#     Depends on libsrt1.5-gnutls — mixing flavors SIGSEGVs at process exit,
-#     Haivision/srt#2770; see the publish-release.yml runtime --depends comment)
 RUN dpkg --add-architecture arm64 \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
+      libgnutls28-dev:arm64 \
       libgstreamer1.0-dev:arm64 \
       libgstreamer-plugins-base1.0-dev:arm64 \
-      libsrt-gnutls-dev:arm64 \
-      libgnutls28-dev:arm64 \
  && rm -rf /var/lib/apt/lists/*
+
+COPY ceralive-srt.env install-ceralive-srt.sh ./
+RUN chmod +x ./install-ceralive-srt.sh
+RUN apt-get update && ./install-ceralive-srt.sh arm64 && rm -rf /var/lib/apt/lists/*
 
 # Pinned Rust toolchain + the aarch64 target (rustup std for the GNU triple).
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -81,6 +81,7 @@ RUN set -eux; \
     pkg-config --modversion gstreamer-1.0; \
     pkg-config --modversion gstreamer-app-1.0; \
     test -f "/usr/include/srt/srt.h"; \
+    dpkg-query -W -f='${Package} ${Version} ${Architecture}\n' libsrt1.5-ceralive; \
     aarch64-linux-gnu-gcc --version
 
 # qemu-user-static lets the cross artifact be BOOT-SMOKED under emulation
