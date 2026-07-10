@@ -52,33 +52,29 @@ jobs:
         env:
           RELEASE_TYPE: ${{ github.event.inputs.release_type || 'beta' }}
         run: |
-          YEAR=$(date -u +"%Y")
-          MONTH=$(date -u +"%-m")
-          IS_BETA=$([[ "$RELEASE_TYPE" == "beta" ]] && echo "true" || echo "false")
+          BASE_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ ! "$BASE_VERSION" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::workspace package version is not CalVer: $BASE_VERSION"
+            exit 1
+          fi
 
-          PREFIX="v${YEAR}.${MONTH}"
-
-          if [ "$IS_BETA" == "true" ]; then
-            LATEST_BETA=$(git tag -l "${PREFIX}.*-beta.*" | sed -E "s/.*-beta\.([0-9]+)/\1/" | sort -n | tail -1)
+          if [ "$RELEASE_TYPE" == "beta" ]; then
+            LATEST_BETA=$(git tag -l "v${BASE_VERSION}-beta.*" | sed -E 's/.*-beta\.([0-9]+)/\1/' | sort -n | tail -1)
             if [ -z "$LATEST_BETA" ]; then
               BETA_NUM=1
             else
               BETA_NUM=$((LATEST_BETA + 1))
             fi
-            LATEST_STABLE=$(git tag -l "${PREFIX}.*" | grep -v beta | sed "s/${PREFIX}\.//" | sort -n | tail -1)
-            PATCH=${LATEST_STABLE:-0}
-            NEXT_PATCH=$((PATCH + 1))
-            VERSION="${YEAR}.${MONTH}.${NEXT_PATCH}-beta.${BETA_NUM}"
+            VERSION="${BASE_VERSION}-beta.${BETA_NUM}"
             CHANNEL="beta"
           else
-            LATEST_PATCH=$(git tag -l "${PREFIX}.*" | grep -v beta | sed "s/${PREFIX}\.//" | sort -n | tail -1)
-            if [ -z "$LATEST_PATCH" ]; then
-              PATCH=0
-            else
-              PATCH=$((LATEST_PATCH + 1))
-            fi
-            VERSION="${YEAR}.${MONTH}.${PATCH}"
+            VERSION="$BASE_VERSION"
             CHANNEL="stable"
+          fi
+
+          if git rev-parse --verify --quiet "refs/tags/v${VERSION}"; then
+            echo "::error::release tag v${VERSION} already exists"
+            exit 1
           fi
 
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
