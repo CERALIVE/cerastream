@@ -8,14 +8,18 @@ for the per-platform validation matrix this build feeds.
 ## Why a sysroot is needed (not just `cargo check --target`)
 
 The crates link the **system** GStreamer (`pkg-config gstreamer-1.0`, gstreamer-rs
-0.25) and the **system** libsrt (`pkg-config srt` + a hand-rolled `bindgen` FFI,
+0.25) and the pinned **CeraLive SRT** package (`pkg-config srt` + a hand-rolled `bindgen` FFI,
 ADR-0001). A bare `cargo check --target aarch64-unknown-linux-gnu` therefore fails
 the moment `build.rs`/`system-deps` probe pkg-config: there is no arm64 GStreamer
 or libsrt on an amd64 host. Cross-compiling needs:
 
 1. the GNU **cross linker** (`gcc-aarch64-linux-gnu`), and
-2. an **arm64 sysroot** carrying the GStreamer + libsrt **dev** stacks (headers,
-   `.so`, and `.pc` files), so pkg-config and the linker resolve arm64 artifacts.
+2. an **arm64 sysroot** carrying GStreamer development files plus the checksum-pinned
+   `libsrt1.5-ceralive` package (headers, `.so`, and `.pc` files).
+
+The sysroot also carries ARM64 GnuTLS development metadata. The first-party SRT
+package owns the SRT headers and library, while its `srt.pc` declares GnuTLS and
+Nettle as private link requirements that pkg-config must resolve.
 
 [`Dockerfile.aarch64`](Dockerfile.aarch64) bakes exactly that, once, so the build
 is bit-for-bit reproducible on any host and in CI with no host assumptions.
@@ -23,9 +27,14 @@ is bit-for-bit reproducible on any host and in CI with no host assumptions.
 ## Why Debian bookworm
 
 The device image rootfs is **Debian bookworm** (Debian 12, `VERSION_ID=12` —
-image-building-pipeline). Cross-compiling against bookworm's arm64 GStreamer
-(1.22) and libsrt (1.5.x) headers/SONAMEs matches what the binary links against on
-the real device — **no ABI drift** between the cross artifact and the runtime.
+image-building-pipeline). Cross-compiling against bookworm's arm64 GStreamer (1.22)
+and the exact CeraLive SRT release package used on-device prevents header/runtime
+ABI drift.
+
+[`ceralive-srt.env`](ceralive-srt.env) pins the CERALIVE/srt tag, immutable commit,
+and per-architecture package checksums. [`install-ceralive-srt.sh`](install-ceralive-srt.sh)
+verifies the tag target and package digest before installation. The release workflow
+uses the same installer, so native release and cross builds share one provenance source.
 
 ## Build it
 

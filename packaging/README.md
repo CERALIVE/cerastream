@@ -41,6 +41,16 @@ own pinned `libuvc` fork) resolved from apt.ceralive.tv at app-layer install; it
 deliberately **not** bundled into this `.deb` — bundling would duplicate the standalone
 plugin `.so` + `libuvc.so` and cause a dpkg file-conflict.
 
+The release build compiles against the headers, `srt.pc`, and shared library extracted
+from the checksum-pinned `libsrt1.5-ceralive` release package. The pin and installer live
+in `ci/cross/ceralive-srt.env` and `ci/cross/install-ceralive-srt.sh`; the arm64 cross
+build consumes the same artifact. No sibling checkout or Debian SRT development package
+participates in release builds.
+
+Build hosts also install GnuTLS development metadata because the fork's `srt.pc`
+publishes GnuTLS and Nettle as private requirements. The SRT headers and library
+still come exclusively from `libsrt1.5-ceralive`.
+
 It does **not** `Depends: gstreamer1.0-plugins-rs` (absent on bookworm; the
 `fallbackswitch` `.so` is bundled). The engine dynamically links `libsrt.so.1.5`
 (ADR-0001), so the `.deb` `Depends: libsrt1.5-ceralive`. This first-party package
