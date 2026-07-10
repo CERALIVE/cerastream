@@ -43,11 +43,9 @@ plugin `.so` + `libuvc.so` and cause a dpkg file-conflict.
 
 It does **not** `Depends: gstreamer1.0-plugins-rs` (absent on bookworm; the
 `fallbackswitch` `.so` is bundled). The engine dynamically links `libsrt.so.1.5`
-(ADR-0001), so the `.deb` `Depends: libsrt1.5-openssl` — the **system** libsrt from
-bookworm `main` (the openssl backend matches the build and the image runtime layer's
-`shared.list`). The CERALIVE `srt` fork is a **build-time vendored source** (the engine
-compiles against its pinned headers for ABI parity), **not** a runtime `.deb` — `srt`
-is reclassified as bookworm-main-only (it produces no `.deb`; not in `REPOS`).
+(ADR-0001), so the `.deb` `Depends: libsrt1.5-ceralive`. This first-party package
+is built from the CeraLive SRT fork and provides the GnuTLS-compatible SONAME alias
+that GStreamer needs, ensuring the plugin and direct FFI resolve one shared object.
 
 ## `Provides` (virtual packages)
 
