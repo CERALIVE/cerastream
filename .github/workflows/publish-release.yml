@@ -26,13 +26,14 @@ env:
   # ABI-matched to the device GStreamer (1.22 on Debian bookworm). Keep in lockstep
   # with versions.yaml gst-plugins-rs.pin.
   GST_PLUGINS_RS_REV: "gstreamer-1.22.12"
+  GST_PLUGINS_RS_COMMIT: "a84bbc66f30573b62871db163c48afef75adf6ec"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-release-cache-serialized
   cancel-in-progress: false # NEVER cancel a publish/release mid-run
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   calculate-version:
@@ -81,9 +82,28 @@ jobs:
           echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
           echo "Version: ${VERSION} (Channel: ${CHANNEL})"
 
+  cache-maintenance:
+    name: Enforce repository cache headroom
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Inventory and evict least-recently-used caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CERASTREAM_CACHE_RETAIN_BYTES: "7000000000"
+          CERASTREAM_CACHE_MAX_INCOMING_BYTES: "2000000000"
+          CERASTREAM_CACHE_QUOTA_BYTES: "10000000000"
+        run: bash ci/enforce-actions-cache-quota.sh
+
   build:
     name: Build (${{ matrix.arch }})
-    needs: calculate-version
+    needs: [calculate-version, cache-maintenance]
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
@@ -127,6 +147,24 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
 
+      - name: Record Rust toolchain
+        id: rust_toolchain
+        run: echo "fingerprint=$(rustc -Vv | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo and reusable release targets
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+            target/gst-plugins-rs-release/release/.fingerprint
+            target/gst-plugins-rs-release/release/build
+            target/gst-plugins-rs-release/release/deps
+          key: ${{ runner.os }}-${{ matrix.arch }}-${{ matrix.rust_target }}-cargo-${{ steps.rust_toolchain.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'ci/cross/ceralive-srt.env', 'ci/cross/install-ceralive-srt.sh') }}-${{ env.GST_PLUGINS_RS_REV }}-${{ env.GST_PLUGINS_RS_COMMIT }}
+
       - name: Build cerastream (release, native ${{ matrix.arch }})
         run: |
           mkdir -p build-output/usr/bin
@@ -137,14 +175,14 @@ jobs:
       - name: Verify CeraLive SRT provenance contract
         run: ci/cross/verify-srt-provenance.sh
 
+      - name: Prepare authoritative gst-plugins-rs checkout
+        run: bash ci/prepare-gst-plugins-rs-checkout.sh
+
       - name: Cross-build the fallbackswitch plugin (.so) via cargo-c
         run: |
-          # Clone into target/ (gitignored, repo-local — never escape the checkout
-          # root, Rule D). target/ is already the Rust build dir.
           GPRS_DIR="target/gst-plugins-rs"
+          export CARGO_TARGET_DIR="${PWD}/target/gst-plugins-rs-release"
           cargo install cargo-c --locked
-          git clone --depth 1 --branch "${GST_PLUGINS_RS_REV}" \
-            https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs "${GPRS_DIR}"
           ( cd "${GPRS_DIR}" && \
             cargo cbuild   --release -p gst-plugin-fallbackswitch && \
             cargo cinstall --release -p gst-plugin-fallbackswitch \
@@ -243,10 +281,37 @@ jobs:
             dist/*.tar.gz
             dist/*.sha256
 
+      - name: Enforce complete release cache budget
+        if: always()
+        run: bash ci/enforce-release-cache-budget.sh
+
+  cache-finalize:
+    name: Reconcile repository cache quota
+    if: ${{ always() }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Inventory and evict least-recently-used caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CERASTREAM_CACHE_RETAIN_BYTES: "7000000000"
+          CERASTREAM_CACHE_MAX_INCOMING_BYTES: "2000000000"
+          CERASTREAM_CACHE_QUOTA_BYTES: "10000000000"
+        run: bash ci/enforce-actions-cache-quota.sh
+
   sign-and-publish:
     name: Sign and Publish to R2
-    needs: [calculate-version, build]
+    needs: [calculate-version, build, cache-finalize]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v8

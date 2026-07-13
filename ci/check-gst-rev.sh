@@ -9,11 +9,18 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 CI_REV=$(grep 'GST_PLUGINS_RS_REV:' "$REPO_ROOT/.github/workflows/ci.yml" | head -1 | awk '{print $2}')
 PUB_REV=$(grep 'GST_PLUGINS_RS_REV:' "$REPO_ROOT/.github/workflows/publish-release.yml" | head -1 | awk '{print $2}')
+CI_COMMIT=$(grep 'GST_PLUGINS_RS_COMMIT:' "$REPO_ROOT/.github/workflows/ci.yml" | head -1 | awk '{print $2}')
+PUB_COMMIT=$(grep 'GST_PLUGINS_RS_COMMIT:' "$REPO_ROOT/.github/workflows/publish-release.yml" | head -1 | awk '{print $2}')
 
 if [ -z "$CI_REV" ] || [ -z "$PUB_REV" ]; then
   echo "ERROR: could not read GST_PLUGINS_RS_REV from one or both workflows"
   echo "  ci.yml:              ${CI_REV:-<empty>}"
   echo "  publish-release.yml: ${PUB_REV:-<empty>}"
+  exit 1
+fi
+
+if [ -z "$CI_COMMIT" ] || [ -z "$PUB_COMMIT" ]; then
+  echo "ERROR: could not read GST_PLUGINS_RS_COMMIT from one or both workflows"
   exit 1
 fi
 
@@ -23,4 +30,10 @@ if [ "$CI_REV" != "$PUB_REV" ]; then
   echo "  publish-release.yml: $PUB_REV"
   exit 1
 fi
-echo "OK: GST_PLUGINS_RS_REV=$CI_REV (consistent across ci.yml + publish-release.yml)"
+if [ "$CI_COMMIT" != "$PUB_COMMIT" ]; then
+  echo "ERROR: GST_PLUGINS_RS_COMMIT mismatch!"
+  echo "  ci.yml:              $CI_COMMIT"
+  echo "  publish-release.yml: $PUB_COMMIT"
+  exit 1
+fi
+echo "OK: GST_PLUGINS_RS_REV=$CI_REV GST_PLUGINS_RS_COMMIT=$CI_COMMIT (consistent across ci.yml + publish-release.yml)"

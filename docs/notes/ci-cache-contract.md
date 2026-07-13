@@ -1,0 +1,88 @@
+# CI cache contract
+
+Status: `[EXISTS]`
+
+The cerastream workflows keep dependency and build caches scoped to the inputs that
+can make a restored artifact unsafe or stale.
+
+| Workflow surface | Cache | Key inputs | Required paths or mode |
+|---|---|---|---|
+| `ci.yml` Bun jobs | Bun install store | runner OS + `bindings/typescript/bun.lock` | `~/.bun/install/cache` |
+| `ci.yml` Rust jobs | Cargo and compiled targets | runner OS + job role + `Cargo.lock` | `~/.cargo/registry`, `~/.cargo/git`, `target/` |
+| `ci.yml` aarch64 cross-build | Docker layers | BuildKit GHA backend | `--cache-from type=gha`, `--cache-to type=gha,mode=max` |
+| `publish-bindings.yml` | Bun and Cargo | runner OS + lockfiles | Bun store, Cargo registry/git, `target/` |
+| `publish-release.yml` build matrix | Compressed Cargo dependency stores and reusable release targets | runner OS + arch + Rust compiler fingerprint + `Cargo.lock` + CeraLive SRT pin/installer inputs + gst-plugins-rs tag and immutable commit | `~/.cargo/registry/cache`, `~/.cargo/git/db`; selected workspace/plugin release dependency subdirectories |
+
+The release workflow never caches expanded Cargo sources/checkouts, the plugin source
+checkout, or the complete `target/` tree. After artifact upload it measures the complete
+cache payload: compressed Cargo registry archives, Cargo git databases, and every
+selected workspace/plugin target path. If the total exceeds 1,000,000,000 bytes, target
+artifacts are removed first; if Cargo stores alone still exceed the limit, those stores
+are removed too. The post-save payload is therefore at most 1 GB per lane and 2 GB for
+the current two-lane matrix.
+
+Release workflow concurrency is repository-wide rather than ref-specific, so two
+release matrices cannot write cache generations simultaneously. A single maintenance
+job inventories all repository caches and evicts least-recently-used entries to 7 GB
+before the matrix. A second maintenance job repeats that reconciliation after both
+`actions/cache` post-save operations and before publishing. The 7 GB retained ceiling
+plus at most 2 GB incoming leaves 1 GB headroom below the 10 GB repository quota.
+
+Before reusing the cached gst-plugins-rs checkout, the workflow explicitly fetches the
+pinned tag from the authoritative upstream URL into an isolated verifier repository.
+The fetched tag must peel to the immutable pinned commit. Reuse also requires cached
+checkout HEAD to equal that commit and `git status` to report no tracked, untracked, or
+ignored state. Dirty or stale content is replaced wholesale from the isolated verified
+fetch, so poisoned source/build payload cannot survive. An unavailable upstream or moved
+tag fails closed before cached content can be used.
+
+## Repository inventory and eviction
+
+The read-only inventory captured on 2026-07-12 contained 34 entries totaling
+11,136,566,123 bytes, already above the documented 10 GB quota. Inspect current state:
+
+```bash
+gh cache list --repo CERALIVE/cerastream --limit 10000 \
+  --sort last_accessed_at --order asc \
+  --json id,key,sizeInBytes,lastAccessedAt
+```
+
+The `cache-maintenance` and `cache-finalize` jobs run this tested eviction procedure
+automatically. An authorized maintainer can invoke the same least-recently-used cleanup
+without dispatching a release:
+
+```bash
+GITHUB_REPOSITORY=CERALIVE/cerastream \
+CERASTREAM_CACHE_RETAIN_BYTES=7000000000 \
+CERASTREAM_CACHE_MAX_INCOMING_BYTES=2000000000 \
+CERASTREAM_CACHE_QUOTA_BYTES=10000000000 \
+bash ci/enforce-actions-cache-quota.sh
+```
+
+The command requires `GH_TOKEN`/`gh` authorization with Actions write permission. It
+fails before deletion when retained plus incoming budgets exceed quota, deletes oldest
+cache IDs until the retained ceiling is met, then re-inventories and fails closed if the
+verified total is still too high.
+
+The release workflow is `workflow_dispatch`-only: it has no `pull_request` or push
+trigger. Workflow-level permissions are exactly `contents: read`. Job-level
+`actions: write` belongs only to `cache-maintenance` and `cache-finalize`; the build job
+cannot delete caches, and `sign-and-publish` escalates only `contents: write`. Structural
+and mutation contracts reject top-level Actions write, build-job Actions write, or any
+PR trigger before the quota helper can become reachable from an unsafe event.
+
+Run the focused contract locally with:
+
+```bash
+bash tests/ci/workflow-cache-contract.sh
+bash tests/ci/workflow-cache-mutation-contract.sh
+bash tests/ci/actions-cache-quota-contract.sh
+```
+
+Both commands run after checkout in the `rust` job of `ci.yml`. The structural contract
+ties exact cache action versions, paths, keys, and executable safeguards to their YAML
+steps; mutation coverage proves that action downgrades, missing release paths, and
+comment-only safeguards fail. It also locks exact release triggers and permission
+ownership. Behavioral shell contracts cover clean authoritative checkout
+reuse/replacement, complete archive budgeting, and least-recently-used repository
+inventory/eviction.

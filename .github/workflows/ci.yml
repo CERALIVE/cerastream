@@ -18,6 +18,7 @@ env:
   # (no distro package on Ubuntu). Keep in lockstep with versions.yaml
   # gst-plugins-rs.pin and publish-release.yml.
   GST_PLUGINS_RS_REV: "gstreamer-1.22.12"
+  GST_PLUGINS_RS_COMMIT: "a84bbc66f30573b62871db163c48afef75adf6ec"
 
 jobs:
   rust:
@@ -28,6 +29,11 @@ jobs:
 
       - name: Debian package contract
         run: bash packaging/package-contract.sh
+
+      - name: Workflow cache contract
+        run: |
+          bash tests/ci/workflow-cache-contract.sh
+          bash tests/ci/workflow-cache-mutation-contract.sh
 
       # The crates link the SYSTEM GStreamer (pkg-config gstreamer-1.0) and SYSTEM
       # libsrt (pkg-config srt + bindgen FFI, ADR-0001). Dev headers are required
@@ -74,7 +80,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /tmp/gst-plugins-rs-target
-          key: gst-plugins-rs-${{ runner.os }}-${{ env.GST_PLUGINS_RS_REV }}
+          key: gst-plugins-rs-${{ runner.os }}-${{ env.GST_PLUGINS_RS_REV }}-${{ env.GST_PLUGINS_RS_COMMIT }}
 
       # The e2e/crash tests drive the REAL live graph, which requires the
       # `fallbackswitch` element. Plain `cargo build` yields a loadable .so
@@ -133,6 +139,14 @@ jobs:
         with:
           bun-version: latest
 
+      - name: Cache Bun install
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-bindings-${{ hashFiles('bindings/typescript/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-bindings-
+
       - name: Install
         run: bun install --frozen-lockfile
 
@@ -172,6 +186,14 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+
+      - name: Cache Bun install
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-bindings-live-${{ hashFiles('bindings/typescript/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-bindings-live-
 
       - name: Install + test (live engine present)
         working-directory: bindings/typescript
