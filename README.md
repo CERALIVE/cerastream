@@ -47,6 +47,17 @@ honor `CERASTREAM_E2E_SECS`: PR CI sets a short value (`5`) for a fast gate, rel
 CI leaves it unset for the full 60 s soak. The env var only shortens deliberate soak
 sleeps — every assertion runs in both modes (see `AGENTS.md` "Soak gating").
 
+The workflow cache contract is checked by `bash tests/ci/workflow-cache-contract.sh`
+in the Rust CI gate. Bun-installing jobs cache `~/.bun/install/cache` by the Bun lockfile;
+Rust jobs cache the Cargo registry, Cargo git checkout, and build targets. The release
+matrix caches only compressed Cargo dependency stores and reusable release dependency
+artifacts, capped together at 1 GB per lane. Serialized pre/post-release maintenance
+evicts least-recently-used caches to 7 GB, reserving the two-lane matrix below GitHub's
+10 GB repository quota. Entries remain separated by architecture, compiler fingerprint,
+the CeraLive SRT build contract, and the immutable `gst-plugins-rs` source commit. The
+aarch64 cross-build uses BuildKit's GHA layer cache. Release cache eviction remains
+dispatch-only and grants Actions write permission only to its two quota jobs.
+
 The TypeScript bindings (`@ceralive/cerastream`, the public IPC contract) build and
 test with Bun:
 
@@ -226,4 +237,5 @@ part of graph identity (see `crates/cerastream-core/src/graph/signature.rs`).
 | [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) | Per-platform encoder validation matrix + aarch64 cross-compile + hardware-gated runbooks |
 | [`docs/notes/store-and-forward.md`](docs/notes/store-and-forward.md) | Store-and-forward design: attach point, discontinuity handling, `/data` bounds, config flag, replay validation |
 | [`docs/notes/gst-plugins-packaging.md`](docs/notes/gst-plugins-packaging.md) | `fallbackswitch`/gst-plugins-rs packaging decision (ship the `.so` in the cerastream `.deb`) |
+| [`docs/notes/ci-cache-contract.md`](docs/notes/ci-cache-contract.md) | CI dependency-store and build-cache contract |
 | [`ci/cross/README.md`](ci/cross/README.md) | aarch64 cross-compile sysroot (Docker-reproducible: gcc-aarch64 + GStreamer + libsrt) |

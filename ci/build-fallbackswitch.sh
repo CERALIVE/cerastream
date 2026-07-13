@@ -14,6 +14,7 @@ set -euo pipefail
 # cache makes the rebuild incremental.
 
 : "${GST_PLUGINS_RS_REV:?GST_PLUGINS_RS_REV must be set}"
+: "${GST_PLUGINS_RS_COMMIT:?GST_PLUGINS_RS_COMMIT must be set}"
 : "${GITHUB_ENV:?GITHUB_ENV must be set (this script runs inside GitHub Actions)}"
 
 src_dir="${GST_PLUGINS_RS_SRC_DIR:-/tmp/gst-plugins-rs}"
@@ -21,6 +22,11 @@ target_dir="${GST_PLUGINS_RS_TARGET_DIR:-/tmp/gst-plugins-rs-target}"
 
 git clone --depth 1 --branch "${GST_PLUGINS_RS_REV}" \
   https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git "${src_dir}"
+actual_commit="$(git -C "${src_dir}" rev-parse HEAD)"
+if [[ "$actual_commit" != "$GST_PLUGINS_RS_COMMIT" ]]; then
+  echo "ERROR: gst-plugins-rs ${GST_PLUGINS_RS_REV} resolved to ${actual_commit}, expected ${GST_PLUGINS_RS_COMMIT}" >&2
+  exit 1
+fi
 
 # Unset RUSTFLAGS so the -D warnings injected by setup-rust-toolchain does not
 # fail on pre-existing lint warnings in the upstream gst-plugins-rs source tree.
