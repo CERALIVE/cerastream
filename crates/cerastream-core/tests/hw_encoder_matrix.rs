@@ -140,6 +140,35 @@ fn builder_realizes_hal_encoder_element_for_every_hw_platform_codec_combo() {
 }
 
 #[test]
+fn rk3588_encoder_carries_venc_bps_handle_for_the_bps_property() {
+    // The RK3588 encoder the builder places is the `mpp*` family whose runtime
+    // bitrate lives on the GObject `bps` property (NOT `bitrate`) — the exact
+    // mismatch the HAL `BitrateProperty.gobject_property` field encodes. Core has
+    // no `cerastream-hal` dep, so this locks only the graph half: the encoder
+    // factory is `mpph26xenc` and the bitrate-loop lookup handle is `venc_bps`.
+    // The `gobject_property == "bps"` assertion lives in `cerastream-hal`'s
+    // `platform_profiles`/`profile_conformance` tests and the engine's
+    // `encoder_bitrate_property` test.
+    for (codec, factory) in [
+        (VideoCodec::H264, "mpph264enc"),
+        (VideoCodec::H265, "mpph265enc"),
+    ] {
+        let spec =
+            build_test_pattern(PlatformProfile::Rk3588, codec).expect("rk3588 encode builds");
+        let idx = spec
+            .role_index(Role::Encoder)
+            .expect("rk3588 graph carries an encoder");
+        let element = &spec.elements[idx];
+        assert_eq!(element.factory, factory, "rk3588 {codec:?} encoder factory");
+        assert_eq!(
+            element.name.as_deref(),
+            Some("venc_bps"),
+            "rk3588 {codec:?} bitrate-loop lookup handle"
+        );
+    }
+}
+
+#[test]
 fn generic_h265_is_typed_unsupported_on_every_source() {
     // Generic + H265 must be rejected regardless of source — the typed error
     // is what CeraUI reports back so the user knows the hardware requirement.

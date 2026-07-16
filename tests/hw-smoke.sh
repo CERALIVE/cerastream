@@ -6,8 +6,9 @@
 #
 #   A. PROPERTY MAPPING — gst-inspect the platform's encoder element and assert
 #      every static property the HAL claims (crates/cerastream-hal/src/profiles.rs)
-#      is a REAL property of that element, plus the dynamic `bitrate` knob the
-#      20 ms loop drives (crates/cerastream/src/engine.rs::set_encoder_bitrate).
+#      is a REAL property of that element, plus the dynamic bitrate knob the
+#      20 ms loop drives (crates/cerastream/src/engine.rs::set_encoder_bitrate) —
+#      `bitrate` on most encoders, `bps` on RK3588's mpp* (see hal_bitrate_prop).
 #      This is "nvv4l2 / mpph26x / qsv property mapping verified against HAL claims".
 #
 #   B. REAL ENCODE — run a genuine gst-launch encode through that element with the
@@ -52,6 +53,11 @@ hal_spec() {
     esac
 }
 
+# GObject bitrate property the 20 ms loop set_property's — `bps` on RK3588's mpp*
+# encoders, `bitrate` everywhere else. MIRRORS the HAL
+# `BitrateProperty.gobject_property`; distinct from the bps/kbps unit in hal_spec.
+hal_bitrate_prop() { [ "$1" = "rk3588" ] && echo "bps" || echo "bitrate"; }
+
 # Default codec (== HAL default_encoder): hardware platforms default to H.265,
 # generic to H.264 (x264enc — x265enc has no golden fixture).
 default_codec() { [ "$1" = "generic" ] && echo "h264" || echo "h265"; }
@@ -73,8 +79,12 @@ hal_prop_values() {
     esac
 }
 
-# Bitrate value for the encode, in the element's unit.
-bitrate_arg() { [ "$1" = "bps" ] && echo "bitrate=4000000" || echo "bitrate=4000"; }
+# Encode bitrate arg: "<gobject_property>=<value>", value in the element's unit
+# (bps → 4000000, kbps → 4000). The property name is `bps` on RK3588, else `bitrate`.
+bitrate_arg() {
+    local prop="$1" unit="$2"
+    [ "$unit" = "bps" ] && echo "${prop}=4000000" || echo "${prop}=4000"
+}
 
 # Platform input adaptation feeding the encoder (mirrors HAL convert_chain +
 # source_caps_preference).
@@ -96,7 +106,8 @@ have() { "$INSPECT" "$1" >/dev/null 2>&1; }
 encode_cmd() {
     local plat="$1" codec="$2" element="$3" unit="$4" out="$5"
     local vals; vals="$(hal_prop_values "$plat" "$codec")"
-    local br;   br="$(bitrate_arg "$unit")"
+    local prop; prop="$(hal_bitrate_prop "$plat")"
+    local br;   br="$(bitrate_arg "$prop" "$unit")"
     local feed; feed="$(encoder_infeed "$plat")"
     local parse; parse="$(parser_for "$codec")"
     printf '%s -e videotestsrc is-live=false num-buffers=%s ! videoconvert ! videoscale ! video/x-raw,width=640,height=480,framerate=30/1 ! %s ! %s %s %s ! %s ! mpegtsmux ! filesink location=%s' \
@@ -110,10 +121,11 @@ verify_platform() {
     local spec; spec="$(hal_spec "$plat" "$codec")" || { echo "FATAL: no HAL spec for $plat/$codec" >&2; return 1; }
     local element unit props
     IFS='|' read -r element unit props <<<"$spec"
+    local bprop; bprop="$(hal_bitrate_prop "$plat")"
 
     echo "================================================================"
     echo "PLATFORM=$plat  CODEC=$codec  ENCODER=$element  BITRATE_UNIT=$unit"
-    echo "HAL static props: $props ; dynamic: bitrate ($unit)"
+    echo "HAL static props: $props ; dynamic: $bprop ($unit)"
     echo "----------------------------------------------------------------"
 
     local out="$OUT_DIR/${plat}-${codec}.ts"
@@ -131,7 +143,7 @@ verify_platform() {
     echo "[A] property mapping ($element):"
     local inspect_out missing=0
     inspect_out="$("$INSPECT" "$element" 2>/dev/null)"
-    for p in $props bitrate; do
+    for p in $props $bprop; do
         if printf '%s\n' "$inspect_out" | grep -qE "^[[:space:]]+${p}[[:space:]]*:"; then
             echo "    OK   $p"
         else

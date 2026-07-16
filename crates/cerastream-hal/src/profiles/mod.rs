@@ -26,15 +26,37 @@ pub use rk3588::Rk3588;
 
 use crate::types::{BitrateProperty, BitrateUnit, HardwareKind, PlatformProfile, UnknownPlatform};
 
-/// Hardware-encoder bitrate property: bits/second (`nvv4l2*`, `mpp*`).
+/// Jetson `nvv4l2*` bitrate property: the GObject `bitrate` (in bits/second) on
+/// the `venc_bps`-named element. `gst-inspect-1.0 nvv4l2h264enc` /
+/// `nvv4l2h265enc` list a `bitrate` property (`Default: 4000000`), and NVIDIA
+/// document its unit as bits/second — unlike the kbit/s `x26x`/`qsv` encoders.
 pub(crate) const VENC_BPS: BitrateProperty = BitrateProperty {
     element_name: "venc_bps",
+    gobject_property: "bitrate",
     unit: BitrateUnit::BitsPerSecond,
 };
 
-/// Software/QSV-encoder bitrate property: kilobits/second (`x26x`, `qsv*`).
+/// RK3588 `mpp*` bitrate property: the GObject `bps` (in bits/second) on the
+/// `venc_bps`-named element. gst-rockchip's `mpph264enc`/`mpph265enc` expose
+/// their rate control as `bps` (with `bps-min`/`bps-max`) — there is NO
+/// `bitrate` property (verified on a Rock 5B+ via `gst-inspect-1.0 mpph264enc`;
+/// corroborated by Joshua-Riek/ubuntu-rockchip#972, where `bitrate` raises
+/// `g_object_set_is_valid_property`). Only the GObject property differs from
+/// Jetson; the element *instance* name stays `venc_bps` (the bitrate-loop lookup
+/// key + bits/second unit signal).
+pub(crate) const MPP_BPS: BitrateProperty = BitrateProperty {
+    element_name: "venc_bps",
+    gobject_property: "bps",
+    unit: BitrateUnit::BitsPerSecond,
+};
+
+/// Software/QSV-encoder bitrate property: the GObject `bitrate` (in
+/// kilobits/second) on the `venc_kbps`-named element. `x264enc`/`x265enc` and
+/// `qsvh264enc`/`qsvh265enc` all expose `bitrate` in kbit/s (GStreamer plugin
+/// docs: qsv `"bitrate" … Target bitrate in kbit/sec`; x264enc likewise).
 pub(crate) const VENC_KBPS: BitrateProperty = BitrateProperty {
     element_name: "venc_kbps",
+    gobject_property: "bitrate",
     unit: BitrateUnit::KilobitsPerSecond,
 };
 

@@ -19,6 +19,9 @@ fn jetson_profile_matches_fixtures() {
 
     assert_eq!(p.h265_encoder().bitrate.element_name, "venc_bps");
     assert_eq!(p.h265_encoder().bitrate.unit, BitrateUnit::BitsPerSecond);
+    // `nvv4l2h26xenc` expose the runtime bitrate as the GObject `bitrate` (bits/s).
+    assert_eq!(p.h265_encoder().bitrate.gobject_property, "bitrate");
+    assert_eq!(p.h264_encoder().bitrate.gobject_property, "bitrate");
 
     // Fixture: tests/fixtures/pipelines/jetson/h265_camlink_1080p
     //   nvv4l2h265enc control-rate=1 ... preset-level=4 maxperf-enable=true
@@ -43,6 +46,11 @@ fn rk3588_profile_matches_fixtures() {
 
     assert_eq!(p.h265_encoder().bitrate.element_name, "venc_bps");
     assert_eq!(p.h265_encoder().bitrate.unit, BitrateUnit::BitsPerSecond);
+    // RK3588's `mpph26xenc` expose the runtime bitrate as `bps`, NOT `bitrate` —
+    // the confirmed production bug this whole change fixes. Instance name stays
+    // `venc_bps`; only the GObject property differs from Jetson.
+    assert_eq!(p.h265_encoder().bitrate.gobject_property, "bps");
+    assert_eq!(p.h264_encoder().bitrate.gobject_property, "bps");
 
     // Fixture: tests/fixtures/pipelines/rk3588/h265_hdmi_1080p
     //   mpph265enc zero-copy-pkt=0 qp-max=51 gop=120 width=1920 height=1080 name=venc_bps
@@ -68,6 +76,9 @@ fn n100_profile_matches_fixtures() {
         p.h265_encoder().bitrate.unit,
         BitrateUnit::KilobitsPerSecond
     );
+    // `qsvh26xenc` expose the runtime bitrate as the GObject `bitrate` (kbit/s).
+    assert_eq!(p.h265_encoder().bitrate.gobject_property, "bitrate");
+    assert_eq!(p.h264_encoder().bitrate.gobject_property, "bitrate");
 
     // Fixture: tests/fixtures/pipelines/n100/h265_libuvc_h264_1080
     //   qsvh265enc gop-size=60 rate-control=1 target-usage=7 low-latency=true name=venc_kbps
@@ -94,6 +105,9 @@ fn generic_profile_matches_fixtures() {
         p.h264_encoder().bitrate.unit,
         BitrateUnit::KilobitsPerSecond
     );
+    // `x26xenc` expose the runtime bitrate as the GObject `bitrate` (kbit/s).
+    assert_eq!(p.h264_encoder().bitrate.gobject_property, "bitrate");
+    assert_eq!(p.h265_encoder().bitrate.gobject_property, "bitrate");
 
     // Three platform-specific properties — fixture:
     // tests/fixtures/pipelines/generic/x264_superfast_camlink
@@ -119,6 +133,34 @@ fn bitrate_unit_follows_venc_handle() {
         let enc = profile(kind).default_encoder();
         assert_eq!(enc.bitrate.element_name, "venc_kbps", "{kind:?}");
         assert_eq!(enc.bitrate.unit, BitrateUnit::KilobitsPerSecond, "{kind:?}");
+    }
+}
+
+#[test]
+fn gobject_bitrate_property_matches_encoder_family() {
+    // The real GObject property the bitrate loop writes — `bps` on RK3588's
+    // `mpp*`, `bitrate` everywhere else. This is DISTINct from the `venc_bps`
+    // instance name (both Jetson and RK3588 use `venc_bps`, yet only RK3588 uses
+    // the `bps` property); a future platform that copies the wrong value would
+    // silently no-op live bitrate control, so both codecs are pinned here.
+    let expected: &[(HardwareKind, &str)] = &[
+        (HardwareKind::Rk3588, "bps"),
+        (HardwareKind::Jetson, "bitrate"),
+        (HardwareKind::N100, "bitrate"),
+        (HardwareKind::Generic, "bitrate"),
+    ];
+    for (kind, property) in expected {
+        let p = profile(*kind);
+        assert_eq!(
+            p.h264_encoder().bitrate.gobject_property,
+            *property,
+            "{kind:?} h264"
+        );
+        assert_eq!(
+            p.h265_encoder().bitrate.gobject_property,
+            *property,
+            "{kind:?} h265"
+        );
     }
 }
 

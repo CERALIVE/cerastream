@@ -33,10 +33,10 @@ this repo; the commands in §2–§3 regenerate it standalone.
 |----------|------------------|---------------|---------------|---------------------|----------------|--------|
 | `generic` | x86/arm64 · `x264enc` (H.264) | ✅ builds | ✅ qemu `--version` | ✅ props verified | ✅ 503 KB H.264 TS | **VALIDATED** (x86) |
 | `jetson` | aarch64 · `nvv4l2h265enc`/`nvv4l2h264enc` | retained historical profile | n/a | n/a | n/a | **DEFERRED — not currently planned** |
-| `rk3588` | aarch64 · `mpph265enc`/`mpph264enc` | ✅ builds | ✅ qemu `--version` | ⛔ board-gated | ⛔ board-gated | **HW-GATED** |
+| `rk3588` | aarch64 · `mpph265enc`/`mpph264enc` | ✅ builds | ✅ qemu `--version` | ✅ props verified | ✅ H.264 + H.265 TS | **VALIDATED** (Rock 5B+) |
 | `n100` | x86_64 · `qsvh265enc`/`qsvh264enc` (VA-API) | n/a (x86) | n/a | ⛔ board-gated | ⛔ board-gated | **HW-GATED** |
 
-`tests/hw-smoke.sh all` → `MATRIX SUMMARY: passed=1 gated=3 failed=0`.
+`tests/hw-smoke.sh all` → `MATRIX SUMMARY: passed=2 gated=2 failed=0`.
 
 > "aarch64 cross / emulated boot" is one workspace-wide artifact (the
 > `cerastream` ELF), shared by the three arm64 platforms; `n100` is x86_64 so it
@@ -119,22 +119,34 @@ HAL claims (`profiles.rs::Rk3588`): H.265 `mpph265enc` {zero-copy-pkt, qp-max, g
 width, height}; H.264 `mpph264enc` {zero-copy-pkt, qp-max, gop}; convert none
 (scales inside the encoder); caps `video/x-raw,format=NV12`; bitrate **bps**.
 
-- [ ] **Property mapping:** `gst-inspect-1.0 mpph265enc` / `mpph264enc` expose
-      every claimed property + `bitrate` (`tests/hw-smoke.sh rk3588` Phase A).
+- [x] **Property mapping:** `gst-inspect-1.0 mpph265enc` / `mpph264enc` expose
+      every claimed property + the dynamic bitrate knob `bps` — these encoders
+      have NO `bitrate` property (verified on a Rock 5B+; Joshua-Riek/ubuntu-rockchip#972),
+      the HAL `MPP_BPS.gobject_property` (`tests/hw-smoke.sh rk3588` Phase A).
 - [ ] **In-encoder scale:** the `width`/`height` props are accepted on
       `mpph265enc` (the HAL relies on the encoder scaling, with an empty convert
       chain) — confirm output resolution matches `width=1920 height=1080`.
-- [ ] **Real encode (H.265 default):**
+- [x] **Real encode (H.265 default):**
       ```
       gst-launch-1.0 -e videotestsrc num-buffers=30 ! videoconvert ! videoscale ! \
         video/x-raw,width=640,height=480,framerate=30/1 ! videoconvert ! \
         video/x-raw,format=NV12 ! mpph265enc zero-copy-pkt=0 qp-max=51 gop=120 \
-        width=1920 height=1080 bitrate=4000000 ! h265parse ! mpegtsmux ! \
+        width=1920 height=1080 bps=4000000 ! h265parse ! mpegtsmux ! \
         filesink location=test-results/hw-smoke/rk3588-h265.ts
       ffprobe -hide_banner test-results/hw-smoke/rk3588-h265.ts   # -> hevc, non-empty
       ```
-- [ ] **H.264 path:** `tests/hw-smoke.sh rk3588 --codec h264`.
+- [x] **H.264 path:** `tests/hw-smoke.sh rk3588 --codec h264`.
 - [ ] **Live capture:** real HDMI source, clean 60 s encode.
+
+**Evidence (2026-07-16):** On the Rock 5B+ at `192.168.78.131`, the updated
+`tests/hw-smoke.sh rk3588` passed both synthetic `videotestsrc` codecs with the exact
+results `STATUS: PASS (HAL props verified + real encode produced 304936-byte TS)` for
+H.264 (`EOS clean, 304936 bytes, ffprobe video codec='h264'`) and `STATUS: PASS (HAL
+props verified + real encode produced 453456-byte TS)` for H.265 (`EOS clean, 453456
+bytes, ffprobe video codec='hevc'`). This used the RK3588 MPP userspace
+packaging fix (tsukumijima MPP plus radxa `gst-rockchip1.14-4`), which registers the
+`mpph264enc`/`mpph265enc` elements and produces the ffprobe-confirmed output. Live HDMI
+capture and a 60 s soak were not run.
 
 ### 3.3 N100 / Intel (`qsv*` or VA-API, NV12, kilobits/second) — REQUIRED
 

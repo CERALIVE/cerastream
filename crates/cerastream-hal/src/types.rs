@@ -66,12 +66,28 @@ pub enum Codec {
 
 /// How cerastream/ceracoder addresses the encoder's dynamic-bitrate property.
 ///
-/// `element_name` is the GStreamer `name=` handle the 20 ms bitrate loop looks
-/// up; it doubles as the unit signal (`venc_bps` vs `venc_kbps`).
+/// TWO distinct names live here, deliberately kept apart — conflating them is the
+/// exact bug this type guards against:
+///
+/// - `element_name` is the GStreamer `name=` **instance** handle the graph
+///   builder assigns (`venc_bps` / `venc_kbps`) and the 20 ms bitrate loop looks
+///   the encoder up by; it also doubles as the unit signal (`venc_bps` vs
+///   `venc_kbps`). It is NOT a GObject property name.
+/// - `gobject_property` is the real element **property** the bitrate loop
+///   `set_property`s each tick. It is `bitrate` on most encoders but NOT
+///   universal: RK3588's `mpp*` encoders expose it as `bps` (verified on a
+///   Rock 5B+ via `gst-inspect-1.0 mpph264enc`; `mpph265enc` likewise — see
+///   Joshua-Riek/ubuntu-rockchip#972). Writing the wrong name silently no-ops
+///   the live bitrate control (GLib raises `g_object_set_is_valid_property`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitrateProperty {
-    /// Named element handle — `venc_bps` or `venc_kbps`.
+    /// GStreamer `name=` instance handle — `venc_bps` or `venc_kbps`. The
+    /// bitrate-loop lookup key + unit signal; NOT the GObject property name.
     pub element_name: &'static str,
+    /// The real GObject property the runtime bitrate write targets — `bitrate`
+    /// on most encoders, `bps` on RK3588's `mpp*`. Distinct from `element_name`
+    /// (see the type doc); this is what `set_property` receives.
+    pub gobject_property: &'static str,
     /// Unit the property value is interpreted in.
     pub unit: BitrateUnit,
 }
