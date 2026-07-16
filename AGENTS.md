@@ -361,6 +361,17 @@ entry). See also [`docs/notes/hardware-validation.md`](docs/notes/hardware-valid
   the aarch64 ELF *starts*, nothing more. Hardware encoders (`nvv4l2*`/`mpp*`/`qsv*`)
   are validated ONLY on the real board (`tests/hw-smoke.sh`,
   `docs/notes/hardware-validation.md`); never promote a gated HAL claim to validated.
+- **The encoder's runtime bitrate GObject property is NOT universally `bitrate`.**
+  RK3588's `mpp*` encoders (`mpph264enc`/`mpph265enc`) expose it as `bps` (with
+  `bps-min`/`bps-max`), not `bitrate` — writing `bitrate` there silently no-ops live
+  bitrate control (GLib raises `g_object_set_is_valid_property`). The real property
+  name lives in the HAL `BitrateProperty.gobject_property`
+  (`crates/cerastream-hal/src/types.rs`: `MPP_BPS` ⇒ `bps`, `VENC_BPS`/`VENC_KBPS`
+  ⇒ `bitrate`), kept DISTINCT from the `element_name` instance handle
+  (`venc_bps`/`venc_kbps`) the graph builder assigns and the 20 ms loop looks the
+  encoder up by. `engine.rs::set_encoder_bitrate` resolves the property from the HAL
+  (`encoder_bitrate_property`); `tests/hw-smoke.sh` Phase A mirrors it. Never
+  re-hardcode `"bitrate"` at a bitrate write site.
 
 ## ROBUSTNESS FIXES (2026-06-19)
 

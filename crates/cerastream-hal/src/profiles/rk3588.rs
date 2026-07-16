@@ -1,6 +1,6 @@
 //! Rockchip RK3588 profile — `mpp*` encoders, in-encoder scaling, bits/second.
 
-use super::VENC_BPS;
+use super::MPP_BPS;
 use crate::source_kinds::RK3588_SOURCE_KINDS;
 use crate::types::{
     BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
@@ -19,7 +19,7 @@ impl PlatformProfile for Rk3588 {
         EncoderSpec {
             element: "mpph265enc",
             codec: Codec::H265,
-            bitrate: VENC_BPS,
+            bitrate: MPP_BPS,
             static_properties: &[
                 ("zero-copy-pkt", "0"),
                 ("qp-max", "51"),
@@ -33,7 +33,7 @@ impl PlatformProfile for Rk3588 {
         EncoderSpec {
             element: "mpph264enc",
             codec: Codec::H264,
-            bitrate: VENC_BPS,
+            bitrate: MPP_BPS,
             static_properties: &[("zero-copy-pkt", "0"), ("qp-max", "51"), ("gop", "120")],
         }
     }

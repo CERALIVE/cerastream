@@ -120,7 +120,9 @@ width, height}; H.264 `mpph264enc` {zero-copy-pkt, qp-max, gop}; convert none
 (scales inside the encoder); caps `video/x-raw,format=NV12`; bitrate **bps**.
 
 - [ ] **Property mapping:** `gst-inspect-1.0 mpph265enc` / `mpph264enc` expose
-      every claimed property + `bitrate` (`tests/hw-smoke.sh rk3588` Phase A).
+      every claimed property + the dynamic bitrate knob `bps` — these encoders
+      have NO `bitrate` property (verified on a Rock 5B+; Joshua-Riek/ubuntu-rockchip#972),
+      the HAL `MPP_BPS.gobject_property` (`tests/hw-smoke.sh rk3588` Phase A).
 - [ ] **In-encoder scale:** the `width`/`height` props are accepted on
       `mpph265enc` (the HAL relies on the encoder scaling, with an empty convert
       chain) — confirm output resolution matches `width=1920 height=1080`.
@@ -129,7 +131,7 @@ width, height}; H.264 `mpph264enc` {zero-copy-pkt, qp-max, gop}; convert none
       gst-launch-1.0 -e videotestsrc num-buffers=30 ! videoconvert ! videoscale ! \
         video/x-raw,width=640,height=480,framerate=30/1 ! videoconvert ! \
         video/x-raw,format=NV12 ! mpph265enc zero-copy-pkt=0 qp-max=51 gop=120 \
-        width=1920 height=1080 bitrate=4000000 ! h265parse ! mpegtsmux ! \
+        width=1920 height=1080 bps=4000000 ! h265parse ! mpegtsmux ! \
         filesink location=test-results/hw-smoke/rk3588-h265.ts
       ffprobe -hide_banner test-results/hw-smoke/rk3588-h265.ts   # -> hevc, non-empty
       ```

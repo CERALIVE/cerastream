@@ -316,6 +316,23 @@ fn encoder_bitrate_unit(base: &GraphSpec) -> BitrateUnit {
     }
 }
 
+/// The encoder's runtime GObject bitrate property name — the *real* element
+/// property the bitrate loop `set_property`s each tick, which is NOT universally
+/// `"bitrate"`: RK3588's `mpp*` encoders expose it as `bps`
+/// (`gst-inspect-1.0 mpph264enc`), while Jetson/N100/generic use `bitrate`.
+/// Resolved from the HAL [`BitrateProperty`](cerastream_hal::BitrateProperty)
+/// (the single source of truth), keyed by the active platform + graph codec.
+/// Distinct from the element *instance* name (`venc_bps`/`venc_kbps`) that
+/// [`encoder_bitrate_unit`] reads.
+fn encoder_bitrate_property(platform: HardwareKind, video: VideoCodec) -> &'static str {
+    let profile = cerastream_hal::profile(platform);
+    let spec = match video {
+        VideoCodec::H265 => profile.h265_encoder(),
+        VideoCodec::X264 | VideoCodec::H264 => profile.h264_encoder(),
+    };
+    spec.bitrate.gobject_property
+}
+
 fn video_parser_spec(video: VideoCodec) -> ElementSpec {
     match video {
         VideoCodec::X264 | VideoCodec::H264 => {
@@ -451,13 +468,21 @@ fn link(from: &gst::Element, to: &gst::Element) -> Result<(), EngineError> {
 }
 
 /// Set the encoder's bitrate, honoring the HAL's per-element unit (`x264enc` reads
-/// Kbps; the hardware encoders read bps).
-fn set_encoder_bitrate(encoder: &gst::Element, unit: BitrateUnit, target_kbps: u32) {
+/// Kbps; the hardware encoders read bps) and its real GObject property name
+/// (`bitrate` for most encoders, `bps` for RK3588's `mpp*` — see
+/// [`encoder_bitrate_property`]). Writing a hardcoded `"bitrate"` silently no-ops
+/// on `mpph264enc`/`mpph265enc`, which have no such property.
+fn set_encoder_bitrate(
+    encoder: &gst::Element,
+    property: &str,
+    unit: BitrateUnit,
+    target_kbps: u32,
+) {
     let value = match unit {
         BitrateUnit::KilobitsPerSecond => target_kbps,
         BitrateUnit::BitsPerSecond => target_kbps.saturating_mul(1000),
     };
-    encoder.set_property("bitrate", value);
+    encoder.set_property(property, value);
 }
 
 /// Floor an encoder bitrate so it is never driven to 0: the balancer rounds down
@@ -1355,6 +1380,10 @@ struct Session {
     switch: gst::Element,
     encoder: gst::Element,
     bitrate_unit: BitrateUnit,
+    /// The encoder's real GObject bitrate property name (`bitrate`, or `bps` on
+    /// RK3588's `mpp*`), resolved from the HAL at build time so every bitrate
+    /// write targets the property the element actually exposes.
+    bitrate_property: &'static str,
     legs: Vec<Leg>,
     transport: Arc<dyn Transport>,
     /// The connect parameters the appsink negotiated, kept so an in-process
@@ -1488,6 +1517,7 @@ impl Session {
             switch,
             encoder,
             bitrate_unit: BitrateUnit::KilobitsPerSecond,
+            bitrate_property: "bitrate",
             legs: Vec::new(),
             transport,
             transport_cfg: TransportConfig::loopback(9000),
@@ -1820,6 +1850,7 @@ impl Engine {
                 .map_err(|e| EngineError::Internal(format!("preview leg splice: {e}")))?;
         }
         let bitrate_unit = encoder_bitrate_unit(&base);
+        let bitrate_property = encoder_bitrate_property(self.platform, video);
         let realized =
             RealizedGraph::realize(&tail).map_err(|e| map_graph_error(e, profile, video))?;
         let pipeline = realized.pipeline().clone();
@@ -1967,7 +1998,12 @@ impl Engine {
 
         let transport = self.make_transport_unconnected()?;
         let transport_cfg = self.transport_config(params);
-        set_encoder_bitrate(&encoder, bitrate_unit, params.bitrate.max_bitrate);
+        set_encoder_bitrate(
+            &encoder,
+            bitrate_property,
+            bitrate_unit,
+            params.bitrate.max_bitrate,
+        );
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
         let reconnect_request = Arc::new(AtomicBool::new(false));
         let spool = self.build_spool()?;
@@ -1999,6 +2035,7 @@ impl Engine {
             switch,
             encoder,
             bitrate_unit,
+            bitrate_property,
             legs,
             transport,
             transport_cfg,
@@ -2105,6 +2142,7 @@ impl Engine {
         let transport = Arc::clone(&session.transport);
         let encoder = session.encoder.clone();
         let unit = session.bitrate_unit;
+        let property = session.bitrate_property;
         let max_bps = Arc::clone(&session.max_bps);
         let min_bps = kbps_to_bps_i32(session.min_kbps);
         let bus = self.bus.get().cloned();
@@ -2113,7 +2151,7 @@ impl Engine {
         session.bitrate_thread = Some(thread::spawn(move || {
             bitrate_loop(
                 transport,
-                move |kbps| set_encoder_bitrate(&encoder, unit, kbps),
+                move |kbps| set_encoder_bitrate(&encoder, property, unit, kbps),
                 runner,
                 max_bps,
                 min_bps,
@@ -2625,6 +2663,7 @@ impl EngineControl for Engine {
                         .store(kbps_to_bps_i32(max), Ordering::Relaxed);
                     set_encoder_bitrate(
                         &session.encoder,
+                        session.bitrate_property,
                         session.bitrate_unit,
                         floor_bitrate_kbps(max, session.min_kbps),
                     );
@@ -2658,14 +2697,24 @@ impl EngineControl for Engine {
             .max_bps
             .store(kbps_to_bps_i32(params.max_bitrate), Ordering::Relaxed);
         // Cap the running encode down to the new ceiling, then floor it so a stale
-        // 0/sub-floor encoder value is never written back as a 0 bitrate.
+        // 0/sub-floor encoder value is never written back as a 0 bitrate. Read back
+        // through the encoder's real property name (`bps` on RK3588, else `bitrate`).
         let current_kbps = match session.bitrate_unit {
-            BitrateUnit::KilobitsPerSecond => session.encoder.property::<u32>("bitrate"),
-            BitrateUnit::BitsPerSecond => session.encoder.property::<u32>("bitrate") / 1000,
+            BitrateUnit::KilobitsPerSecond => {
+                session.encoder.property::<u32>(session.bitrate_property)
+            }
+            BitrateUnit::BitsPerSecond => {
+                session.encoder.property::<u32>(session.bitrate_property) / 1000
+            }
         };
         let target_kbps =
             floor_bitrate_kbps(current_kbps.min(params.max_bitrate), session.min_kbps);
-        set_encoder_bitrate(&session.encoder, session.bitrate_unit, target_kbps);
+        set_encoder_bitrate(
+            &session.encoder,
+            session.bitrate_property,
+            session.bitrate_unit,
+            target_kbps,
+        );
         drop(inner);
 
         self.publish(Event::Bitrate {
@@ -3520,11 +3569,11 @@ mod tests {
 
     use super::{
         build_encode_tail_spec, default_video_codec, detect_hardware_kind, device_capture_kind,
-        driver_is_hdmi_rx, encoder_bitrate_unit, leg_output_caps, resolve_hardware_kind,
-        resolve_overrides, resolve_session_encode, resolve_video_codec, resolved_encode_wire,
-        source_kind_from_pipeline, splice_preview, streaming_status, video_codec_label,
-        ActiveEncode, Engine, Event, HardwareProbes, LegControl, PreviewLegSpec, ResolvedEncode,
-        Session, SessionFactory, SharedPreviewLeg, OUTPUT_CAPS,
+        driver_is_hdmi_rx, encoder_bitrate_property, encoder_bitrate_unit, leg_output_caps,
+        resolve_hardware_kind, resolve_overrides, resolve_session_encode, resolve_video_codec,
+        resolved_encode_wire, source_kind_from_pipeline, splice_preview, streaming_status,
+        video_codec_label, ActiveEncode, Engine, Event, HardwareProbes, LegControl, PreviewLegSpec,
+        ResolvedEncode, Session, SessionFactory, SharedPreviewLeg, OUTPUT_CAPS,
     };
 
     /// A registry holding `device` as a committed entry, hardware-free: a
@@ -3674,6 +3723,42 @@ mod tests {
             params.codec = Some(WireVideoCodec::H265);
             let resolved = resolve_session_encode(platform, &params).expect("h265 encode resolves");
             assert_eq!(encoder_factory(&resolved), expected, "{platform:?} h265");
+        }
+    }
+
+    #[test]
+    fn encoder_bitrate_property_is_the_real_gobject_name_per_platform() {
+        // The bitrate loop `set_property`s this name every tick. RK3588's `mpp*`
+        // encoders expose `bps`; every other platform uses `bitrate`. A hardcoded
+        // `"bitrate"` silently no-ops on RK3588 (mpph26xenc has no such property).
+        let expected: &[(HardwareKind, &str)] = &[
+            (HardwareKind::Rk3588, "bps"),
+            (HardwareKind::Jetson, "bitrate"),
+            (HardwareKind::N100, "bitrate"),
+            (HardwareKind::Generic, "bitrate"),
+        ];
+        for (platform, property) in expected {
+            assert_eq!(
+                encoder_bitrate_property(*platform, VideoCodec::H264),
+                *property,
+                "{platform:?} h264"
+            );
+        }
+        for platform in [
+            HardwareKind::Rk3588,
+            HardwareKind::Jetson,
+            HardwareKind::N100,
+        ] {
+            let want = if platform == HardwareKind::Rk3588 {
+                "bps"
+            } else {
+                "bitrate"
+            };
+            assert_eq!(
+                encoder_bitrate_property(platform, VideoCodec::H265),
+                want,
+                "{platform:?} h265"
+            );
         }
     }
 
