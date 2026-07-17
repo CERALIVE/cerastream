@@ -11,6 +11,7 @@ use cerastream_hal::{profile, profile_for, BitrateUnit, Codec, EncoderSpec, Hard
 /// Adding a `HardwareKind` variant without extending this list is caught by
 /// `selector_is_exhaustive` below.
 const ALL: &[(HardwareKind, &str)] = &[
+    (HardwareKind::Jetson, "jetson"),
     (HardwareKind::Rk3588, "rk3588"),
     (HardwareKind::N100, "n100"),
     (HardwareKind::Generic, "generic"),
@@ -20,8 +21,10 @@ const ALL: &[(HardwareKind, &str)] = &[
 /// match until the platform is added to `ALL` (and so to every test here).
 fn witness(kind: HardwareKind) -> HardwareKind {
     match kind {
-        HardwareKind::Rk3588 | HardwareKind::N100 | HardwareKind::Generic => kind,
-        _ => kind,
+        HardwareKind::Jetson
+        | HardwareKind::Rk3588
+        | HardwareKind::N100
+        | HardwareKind::Generic => kind,
     }
 }
 
@@ -131,7 +134,7 @@ fn every_profile_round_trips_and_is_well_formed() {
 
 #[test]
 fn unknown_identity_never_falls_back() {
-    for bogus in ["", "raspberrypi5", "generic-ish"] {
+    for bogus in ["", "raspberrypi5", "JETSON ORIN", "generic-ish"] {
         assert!(
             profile_for(bogus).is_err(),
             "identity {bogus:?} must be a typed error, not a silent profile"

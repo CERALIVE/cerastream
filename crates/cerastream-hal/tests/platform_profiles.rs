@@ -6,7 +6,34 @@
 //! fixture (cited inline). No GStreamer element is instantiated — these are
 //! pure string/property assertions against the profile data.
 
-use cerastream_hal::{profile, BitrateUnit, Generic, HardwareKind, PlatformProfile, Rk3588, N100};
+use cerastream_hal::{
+    profile, BitrateUnit, Codec, Generic, HardwareKind, Jetson, PlatformProfile, Rk3588, N100,
+};
+
+#[test]
+fn jetson_profile_matches_fixtures() {
+    let p = Jetson;
+    assert_eq!(p.h265_encoder().element, "nvv4l2h265enc");
+    assert_eq!(p.h264_encoder().element, "nvv4l2h264enc");
+    assert_eq!(p.h265_encoder().codec, Codec::H265);
+
+    assert_eq!(p.h265_encoder().bitrate.element_name, "venc_bps");
+    assert_eq!(p.h265_encoder().bitrate.unit, BitrateUnit::BitsPerSecond);
+
+    // Fixture: tests/fixtures/pipelines/jetson/h265_camlink_1080p
+    //   nvv4l2h265enc control-rate=1 ... preset-level=4 maxperf-enable=true
+    //   EnableTwopassCBR=true insert-sps-pps=true name=venc_bps
+    let e = p.h265_encoder();
+    assert!(e.has_property("control-rate", "1"));
+    assert!(e.has_property("preset-level", "4"));
+    assert!(e.has_property("maxperf-enable", "true"));
+    assert!(e.has_property("EnableTwopassCBR", "true"));
+    assert!(e.has_property("insert-sps-pps", "true"));
+
+    assert_eq!(p.convert_chain(), &["nvvidconv"]);
+    assert_eq!(p.source_caps_preference(), "video/x-raw(memory:NVMM)");
+    assert!(p.capabilities().hardware_accelerated);
+}
 
 #[test]
 fn rk3588_profile_matches_fixtures() {
@@ -91,10 +118,12 @@ fn generic_profile_matches_fixtures() {
 
 #[test]
 fn bitrate_unit_follows_venc_handle() {
-    let kind = HardwareKind::Rk3588;
-    let enc = profile(kind).default_encoder();
-    assert_eq!(enc.bitrate.element_name, "venc_bps", "{kind:?}");
-    assert_eq!(enc.bitrate.unit, BitrateUnit::BitsPerSecond, "{kind:?}");
+    // venc_bps ⇒ bits/second (Jetson, RK3588)
+    for kind in [HardwareKind::Jetson, HardwareKind::Rk3588] {
+        let enc = profile(kind).default_encoder();
+        assert_eq!(enc.bitrate.element_name, "venc_bps", "{kind:?}");
+        assert_eq!(enc.bitrate.unit, BitrateUnit::BitsPerSecond, "{kind:?}");
+    }
     // venc_kbps ⇒ kilobits/second (N100, generic)
     for kind in [HardwareKind::N100, HardwareKind::Generic] {
         let enc = profile(kind).default_encoder();
@@ -125,6 +154,16 @@ fn gobject_bitrate_property_matches_encoder_family() {
             "{kind:?} h265"
         );
     }
+}
+
+#[test]
+fn jetson_bitrate_range_valid() {
+    let p = Jetson;
+    let range = p.bitrate_range();
+    assert_eq!(range.unit, BitrateUnit::BitsPerSecond);
+    assert_eq!(range.min, 500_000);
+    assert_eq!(range.max, 20_000_000);
+    assert!(range.min < range.max);
 }
 
 #[test]
@@ -159,11 +198,13 @@ fn generic_bitrate_range_valid() {
 
 #[test]
 fn bitrate_range_unit_matches_encoder() {
-    let kind = HardwareKind::Rk3588;
-    let p = profile(kind);
-    let range = p.bitrate_range();
-    let enc = p.default_encoder();
-    assert_eq!(range.unit, enc.bitrate.unit, "{kind:?}");
+    // Jetson and RK3588 use bits/second
+    for kind in [HardwareKind::Jetson, HardwareKind::Rk3588] {
+        let p = profile(kind);
+        let range = p.bitrate_range();
+        let enc = p.default_encoder();
+        assert_eq!(range.unit, enc.bitrate.unit, "{kind:?}");
+    }
     // N100 and Generic use kilobits/second
     for kind in [HardwareKind::N100, HardwareKind::Generic] {
         let p = profile(kind);
