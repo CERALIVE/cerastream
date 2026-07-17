@@ -6,37 +6,7 @@
 //! fixture (cited inline). No GStreamer element is instantiated — these are
 //! pure string/property assertions against the profile data.
 
-use cerastream_hal::{
-    profile, BitrateUnit, Codec, Generic, HardwareKind, Jetson, PlatformProfile, Rk3588, N100,
-};
-
-#[test]
-fn jetson_profile_matches_fixtures() {
-    let p = Jetson;
-    assert_eq!(p.h265_encoder().element, "nvv4l2h265enc");
-    assert_eq!(p.h264_encoder().element, "nvv4l2h264enc");
-    assert_eq!(p.h265_encoder().codec, Codec::H265);
-
-    assert_eq!(p.h265_encoder().bitrate.element_name, "venc_bps");
-    assert_eq!(p.h265_encoder().bitrate.unit, BitrateUnit::BitsPerSecond);
-    // `nvv4l2h26xenc` expose the runtime bitrate as the GObject `bitrate` (bits/s).
-    assert_eq!(p.h265_encoder().bitrate.gobject_property, "bitrate");
-    assert_eq!(p.h264_encoder().bitrate.gobject_property, "bitrate");
-
-    // Fixture: tests/fixtures/pipelines/jetson/h265_camlink_1080p
-    //   nvv4l2h265enc control-rate=1 ... preset-level=4 maxperf-enable=true
-    //   EnableTwopassCBR=true insert-sps-pps=true name=venc_bps
-    let e = p.h265_encoder();
-    assert!(e.has_property("control-rate", "1"));
-    assert!(e.has_property("preset-level", "4"));
-    assert!(e.has_property("maxperf-enable", "true"));
-    assert!(e.has_property("EnableTwopassCBR", "true"));
-    assert!(e.has_property("insert-sps-pps", "true"));
-
-    assert_eq!(p.convert_chain(), &["nvvidconv"]);
-    assert_eq!(p.source_caps_preference(), "video/x-raw(memory:NVMM)");
-    assert!(p.capabilities().hardware_accelerated);
-}
+use cerastream_hal::{profile, BitrateUnit, Generic, HardwareKind, PlatformProfile, Rk3588, N100};
 
 #[test]
 fn rk3588_profile_matches_fixtures() {
@@ -48,7 +18,6 @@ fn rk3588_profile_matches_fixtures() {
     assert_eq!(p.h265_encoder().bitrate.unit, BitrateUnit::BitsPerSecond);
     // RK3588's `mpph26xenc` expose the runtime bitrate as `bps`, NOT `bitrate` —
     // the confirmed production bug this whole change fixes. Instance name stays
-    // `venc_bps`; only the GObject property differs from Jetson.
     assert_eq!(p.h265_encoder().bitrate.gobject_property, "bps");
     assert_eq!(p.h264_encoder().bitrate.gobject_property, "bps");
 
@@ -122,8 +91,7 @@ fn generic_profile_matches_fixtures() {
 
 #[test]
 fn bitrate_unit_follows_venc_handle() {
-    // venc_bps ⇒ bits/second (Jetson, RK3588)
-    for kind in [HardwareKind::Jetson, HardwareKind::Rk3588] {
+    for kind in [HardwareKind::Rk3588] {
         let enc = profile(kind).default_encoder();
         assert_eq!(enc.bitrate.element_name, "venc_bps", "{kind:?}");
         assert_eq!(enc.bitrate.unit, BitrateUnit::BitsPerSecond, "{kind:?}");
@@ -140,12 +108,8 @@ fn bitrate_unit_follows_venc_handle() {
 fn gobject_bitrate_property_matches_encoder_family() {
     // The real GObject property the bitrate loop writes — `bps` on RK3588's
     // `mpp*`, `bitrate` everywhere else. This is DISTINct from the `venc_bps`
-    // instance name (both Jetson and RK3588 use `venc_bps`, yet only RK3588 uses
-    // the `bps` property); a future platform that copies the wrong value would
-    // silently no-op live bitrate control, so both codecs are pinned here.
     let expected: &[(HardwareKind, &str)] = &[
         (HardwareKind::Rk3588, "bps"),
-        (HardwareKind::Jetson, "bitrate"),
         (HardwareKind::N100, "bitrate"),
         (HardwareKind::Generic, "bitrate"),
     ];
@@ -162,16 +126,6 @@ fn gobject_bitrate_property_matches_encoder_family() {
             "{kind:?} h265"
         );
     }
-}
-
-#[test]
-fn jetson_bitrate_range_valid() {
-    let p = Jetson;
-    let range = p.bitrate_range();
-    assert_eq!(range.unit, BitrateUnit::BitsPerSecond);
-    assert_eq!(range.min, 500_000);
-    assert_eq!(range.max, 20_000_000);
-    assert!(range.min < range.max);
 }
 
 #[test]
@@ -206,8 +160,7 @@ fn generic_bitrate_range_valid() {
 
 #[test]
 fn bitrate_range_unit_matches_encoder() {
-    // Jetson and RK3588 use bits/second
-    for kind in [HardwareKind::Jetson, HardwareKind::Rk3588] {
+    for kind in [HardwareKind::Rk3588] {
         let p = profile(kind);
         let range = p.bitrate_range();
         let enc = p.default_encoder();
