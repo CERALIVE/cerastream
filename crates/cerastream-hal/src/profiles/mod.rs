@@ -26,10 +26,10 @@ pub use rk3588::Rk3588;
 
 use crate::types::{BitrateProperty, BitrateUnit, HardwareKind, PlatformProfile, UnknownPlatform};
 
-/// Jetson `nvv4l2*` bitrate property: the GObject `bitrate` (in bits/second) on
-/// the `venc_bps`-named element. `gst-inspect-1.0 nvv4l2h264enc` /
-/// `nvv4l2h265enc` list a `bitrate` property (`Default: 4000000`), and NVIDIA
-/// document its unit as bits/second — unlike the kbit/s `x26x`/`qsv` encoders.
+/// Bitrate property for encoder elements that expose runtime rate control through
+/// the GObject `bitrate` property in bits/second. The `gobject_property` field
+/// names the property exposed by the encoder plugin; it is independent of the
+/// `venc_bps` element-instance name used by the bitrate-loop lookup.
 pub(crate) const VENC_BPS: BitrateProperty = BitrateProperty {
     element_name: "venc_bps",
     gobject_property: "bitrate",
@@ -37,13 +37,11 @@ pub(crate) const VENC_BPS: BitrateProperty = BitrateProperty {
 };
 
 /// RK3588 `mpp*` bitrate property: the GObject `bps` (in bits/second) on the
-/// `venc_bps`-named element. gst-rockchip's `mpph264enc`/`mpph265enc` expose
-/// their rate control as `bps` (with `bps-min`/`bps-max`) — there is NO
-/// `bitrate` property (verified on a Rock 5B+ via `gst-inspect-1.0 mpph264enc`;
-/// corroborated by Joshua-Riek/ubuntu-rockchip#972, where `bitrate` raises
-/// `g_object_set_is_valid_property`). Only the GObject property differs from
-/// Jetson; the element *instance* name stays `venc_bps` (the bitrate-loop lookup
-/// key + bits/second unit signal).
+/// `venc_bps`-named element. The `mpph264enc`/`mpph265enc` plugins expose rate
+/// control as `bps` (with `bps-min`/`bps-max`) rather than the `bitrate` property
+/// used by most other encoders (verified on a Rock 5B+ via `gst-inspect-1.0
+/// mpph264enc`; corroborated by Joshua-Riek/ubuntu-rockchip#972). The element
+/// *instance* name remains `venc_bps`, which is the bitrate-loop lookup key.
 pub(crate) const MPP_BPS: BitrateProperty = BitrateProperty {
     element_name: "venc_bps",
     gobject_property: "bps",
