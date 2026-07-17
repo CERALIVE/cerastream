@@ -319,7 +319,7 @@ fn encoder_bitrate_unit(base: &GraphSpec) -> BitrateUnit {
 /// The encoder's runtime GObject bitrate property name — the *real* element
 /// property the bitrate loop `set_property`s each tick, which is NOT universally
 /// `"bitrate"`: RK3588's `mpp*` encoders expose it as `bps`
-/// (`gst-inspect-1.0 mpph264enc`), while Jetson/N100/generic use `bitrate`.
+/// (`gst-inspect-1.0 mpph264enc`), while N100/generic use `bitrate`.
 /// Resolved from the HAL [`BitrateProperty`](cerastream_hal::BitrateProperty)
 /// (the single source of truth), keyed by the active platform + graph codec.
 /// Distinct from the element *instance* name (`venc_bps`/`venc_kbps`) that
@@ -3733,7 +3733,6 @@ mod tests {
         // `"bitrate"` silently no-ops on RK3588 (mpph26xenc has no such property).
         let expected: &[(HardwareKind, &str)] = &[
             (HardwareKind::Rk3588, "bps"),
-            (HardwareKind::Jetson, "bitrate"),
             (HardwareKind::N100, "bitrate"),
             (HardwareKind::Generic, "bitrate"),
         ];
@@ -3744,11 +3743,7 @@ mod tests {
                 "{platform:?} h264"
             );
         }
-        for platform in [
-            HardwareKind::Rk3588,
-            HardwareKind::Jetson,
-            HardwareKind::N100,
-        ] {
+        for platform in [HardwareKind::Rk3588, HardwareKind::N100] {
             let want = if platform == HardwareKind::Rk3588 {
                 "bps"
             } else {
