@@ -91,11 +91,10 @@ fn generic_profile_matches_fixtures() {
 
 #[test]
 fn bitrate_unit_follows_venc_handle() {
-    for kind in [HardwareKind::Rk3588] {
-        let enc = profile(kind).default_encoder();
-        assert_eq!(enc.bitrate.element_name, "venc_bps", "{kind:?}");
-        assert_eq!(enc.bitrate.unit, BitrateUnit::BitsPerSecond, "{kind:?}");
-    }
+    let kind = HardwareKind::Rk3588;
+    let enc = profile(kind).default_encoder();
+    assert_eq!(enc.bitrate.element_name, "venc_bps", "{kind:?}");
+    assert_eq!(enc.bitrate.unit, BitrateUnit::BitsPerSecond, "{kind:?}");
     // venc_kbps ⇒ kilobits/second (N100, generic)
     for kind in [HardwareKind::N100, HardwareKind::Generic] {
         let enc = profile(kind).default_encoder();
@@ -160,12 +159,11 @@ fn generic_bitrate_range_valid() {
 
 #[test]
 fn bitrate_range_unit_matches_encoder() {
-    for kind in [HardwareKind::Rk3588] {
-        let p = profile(kind);
-        let range = p.bitrate_range();
-        let enc = p.default_encoder();
-        assert_eq!(range.unit, enc.bitrate.unit, "{kind:?}");
-    }
+    let kind = HardwareKind::Rk3588;
+    let p = profile(kind);
+    let range = p.bitrate_range();
+    let enc = p.default_encoder();
+    assert_eq!(range.unit, enc.bitrate.unit, "{kind:?}");
     // N100 and Generic use kilobits/second
     for kind in [HardwareKind::N100, HardwareKind::Generic] {
         let p = profile(kind);
