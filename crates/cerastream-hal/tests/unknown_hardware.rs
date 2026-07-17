@@ -8,6 +8,10 @@ use cerastream_hal::{profile_for, HardwareKind, UnknownPlatform};
 #[test]
 fn known_identities_resolve_to_their_profiles() {
     assert_eq!(
+        profile_for("jetson").unwrap().hardware(),
+        HardwareKind::Jetson
+    );
+    assert_eq!(
         profile_for("rk3588").unwrap().hardware(),
         HardwareKind::Rk3588
     );
@@ -15,6 +19,11 @@ fn known_identities_resolve_to_their_profiles() {
     assert_eq!(
         profile_for("generic").unwrap().hardware(),
         HardwareKind::Generic
+    );
+    // Resolved profile carries real platform data, not a stub.
+    assert_eq!(
+        profile_for("jetson").unwrap().h265_encoder().element,
+        "nvv4l2h265enc"
     );
 }
 
@@ -39,6 +48,10 @@ fn unknown_identity_is_typed_error_not_generic_fallback() {
 
 #[test]
 fn from_identity_trims_and_is_case_insensitive() {
+    assert_eq!(
+        HardwareKind::from_identity("  Jetson ").unwrap(),
+        HardwareKind::Jetson
+    );
     assert_eq!(
         HardwareKind::from_identity("RK3588").unwrap(),
         HardwareKind::Rk3588

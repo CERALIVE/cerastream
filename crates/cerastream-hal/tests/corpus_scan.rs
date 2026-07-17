@@ -20,10 +20,10 @@ fn fixtures_root() -> PathBuf {
 
 fn platform_dir(kind: HardwareKind) -> &'static str {
     match kind {
+        HardwareKind::Jetson => "jetson",
         HardwareKind::Rk3588 => "rk3588",
         HardwareKind::N100 => "n100",
         HardwareKind::Generic => "generic",
-        _ => unreachable!("unsupported corpus platform"),
     }
 }
 
@@ -63,6 +63,7 @@ fn scan(kind: HardwareKind) -> Coverage {
 #[test]
 fn claimed_encoder_present_in_at_least_80pct_of_encode_bearing_fixtures() {
     for kind in [
+        HardwareKind::Jetson,
         HardwareKind::Rk3588,
         HardwareKind::N100,
         HardwareKind::Generic,
