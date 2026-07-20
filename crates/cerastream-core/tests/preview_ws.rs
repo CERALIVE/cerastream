@@ -18,7 +18,7 @@ use base64::Engine as _;
 use cerastream_core::preview::framing::{decode_au_frame, AU_HEADER_LEN, FLAG_KEYFRAME};
 use cerastream_core::preview::{
     preview_bind_port, AccessUnit, AudioLevel, CodecConfig, LegControl, LevelThrottle,
-    PreviewEvent, PreviewServer,
+    PreviewActivation, PreviewEvent, PreviewServer, PreviewTimings,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
@@ -33,13 +33,24 @@ struct MockLeg {
 }
 
 impl LegControl for MockLeg {
-    fn set_active(&self, active: bool) {
-        if active {
-            self.net.fetch_add(1, Ordering::SeqCst);
-            self.activations.fetch_add(1, Ordering::SeqCst);
-        } else {
-            self.net.fetch_sub(1, Ordering::SeqCst);
-        }
+    fn activate(&self, _input_id: Option<&str>) -> PreviewActivation {
+        self.net.fetch_add(1, Ordering::SeqCst);
+        self.activations.fetch_add(1, Ordering::SeqCst);
+        PreviewActivation::Active
+    }
+    fn deactivate(&self) {
+        self.net.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Short timings so the tests exercise idle teardown without waiting on the
+/// production 2 s debounce; the pong deadline stays generous so the read-only test
+/// clients are never evicted mid-assertion.
+fn fast_timings() -> PreviewTimings {
+    PreviewTimings {
+        ping_interval: Duration::from_millis(500),
+        pong_deadline: Duration::from_secs(30),
+        teardown_debounce: Duration::from_millis(50),
     }
 }
 
@@ -255,7 +266,8 @@ async fn run_mse_client(addr: std::net::SocketAddr) -> (String, usize) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preview_ws_session_contract() {
     let leg = Arc::new(MockLeg::default());
-    let server = Arc::new(PreviewServer::with_leg(640, 360, leg.clone()));
+    let server =
+        Arc::new(PreviewServer::with_leg(640, 360, leg.clone()).with_timings(fast_timings()));
     spawn_producer(server.publisher());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -272,8 +284,9 @@ async fn preview_ws_session_contract() {
         mse
     };
 
-    // Give the server a moment to finish session teardown after clients dropped.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Give the server a moment to finish the debounced idle teardown after clients
+    // dropped (fast_timings uses a 50 ms debounce, so 400 ms is ample).
+    tokio::time::sleep(Duration::from_millis(400)).await;
     let net = leg.net.load(Ordering::SeqCst);
     let activations = leg.activations.load(Ordering::SeqCst);
 
