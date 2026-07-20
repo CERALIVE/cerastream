@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::config::Config;
 use cerastream_core::preview::{preview_bind_port, PreviewServer, PREVIEW_HEIGHT, PREVIEW_WIDTH};
+use cerastream_core::sources::{DeviceMonitor, MonitorConfig};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::messages::PreviewAvailability;
 use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
@@ -71,6 +72,21 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     let preview_enabled = cfg.preview.enabled;
     let preview_port = cfg.preview.port;
     let engine = Arc::new(Engine::new(cfg, platform));
+
+    // Feed the engine's device registry from a live GstDeviceMonitor so
+    // `list-devices` reflects real capture hardware (video + ALSA audio). Without
+    // this the registry is never populated and `list-devices` always returns empty.
+    // A start failure (no device provider in this environment) degrades to an empty
+    // list and never blocks READY=1; the handle is held for the process lifetime and
+    // its worker thread is stopped when it drops at shutdown.
+    let _device_monitor =
+        match DeviceMonitor::start(engine.device_registry(), MonitorConfig::default()) {
+            Ok(monitor) => Some(monitor),
+            Err(e) => {
+                eprintln!("device monitor unavailable: {e}; list-devices will be empty");
+                None
+            }
+        };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
