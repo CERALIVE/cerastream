@@ -148,6 +148,22 @@ packaging fix (tsukumijima MPP plus radxa `gst-rockchip1.14-4`), which registers
 `mpph264enc`/`mpph265enc` elements and produces the ffprobe-confirmed output. Live HDMI
 capture and a 60 s soak were not run.
 
+**Re-validation (2026-07-20):** Re-ran on the same Rock 5B+ (`radxa,rock-5b-plus` /
+`rockchip,rk3588` in `/proc/device-tree/compatible`) against the shipped
+`cerastream 2026.7.2` binary at `/usr/bin/cerastream`. `tests/hw-smoke.sh rk3588
+--codec h264` selected encoder `mpph264enc` and returned `STATUS: PASS (HAL props
+verified + real encode produced 304936-byte TS)` (`EOS clean, 304936 bytes, ffprobe
+video codec='h264'`), exit 0; `tests/hw-smoke.sh rk3588 --codec h265` selected
+`mpph265enc` and returned `STATUS: PASS (HAL props verified + real encode produced
+453456-byte TS)` (`EOS clean, 453456 bytes, ffprobe video codec='hevc'`), exit 0.
+Both Phase-A property maps — including the RK3588 `bps` dynamic bitrate knob — verified
+against the HAL with zero drift; the byte sizes reproduce the 2026-07-16 run exactly.
+The systemd boot-parity gate also ran **GREEN (6/6)** on this board with
+`BOOT_PARITY_PROFILE=rk3588` — see
+[`boot-parity-results.md`](boot-parity-results.md) §"RK3588 profile — live board run
+(2026-07-20)". Live HDMI capture + 60 s soak remain unrun (§3.2 "Live capture",
+tracked in device-stability-wrapup Todo 8).
+
 ### 3.3 N100 / Intel (`qsv*` or VA-API, NV12, kilobits/second) — REQUIRED
 
 HAL claims (`profiles.rs::N100`): H.265 `qsvh265enc` {gop-size, rate-control,
