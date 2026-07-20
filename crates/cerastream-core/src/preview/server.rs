@@ -129,14 +129,20 @@ impl PreviewServer {
 
         let tier = read_start_tier(&mut read).await.ok_or(())?;
 
-        let session_id = {
+        let (session_id, activate) = {
             let mut reg = self.registry.lock().await;
             let id = reg.start(tier);
-            if reg.active_count() == 1 {
-                self.leg.set_active(true);
-            }
-            id
+            let activate = reg.active_count() == 1;
+            (id, activate)
         };
+        // Activation may build and start a standalone idle-preview pipeline (Todo
+        // 58) — a blocking gst operation — so run it OFF the tokio worker and
+        // outside the registry lock, keeping every other preview connection
+        // answerable while it builds.
+        if activate {
+            let leg = Arc::clone(&self.leg);
+            let _ = tokio::task::spawn_blocking(move || leg.set_active(true)).await;
+        }
 
         let mut rx = self.tx.subscribe();
         let mut sent_config = false;
@@ -173,10 +179,14 @@ impl PreviewServer {
             }
         }
 
-        let mut reg = self.registry.lock().await;
-        reg.stop(&session_id);
-        if reg.leg_state() == LegState::Idle {
-            self.leg.set_active(false);
+        let deactivate = {
+            let mut reg = self.registry.lock().await;
+            reg.stop(&session_id);
+            reg.leg_state() == LegState::Idle
+        };
+        if deactivate {
+            let leg = Arc::clone(&self.leg);
+            let _ = tokio::task::spawn_blocking(move || leg.set_active(false)).await;
         }
         Ok(())
     }

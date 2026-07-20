@@ -41,8 +41,9 @@ use cerastream_core::graph::{
 };
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::preview::{
-    splice_preview, AccessUnit, IceCandidate, LegControl, PreviewEvent, PreviewLeg, PreviewLegSpec,
-    RemoteSessionError, RemoteSessionEvent, RemoteSessionManager, SignalingInput, StunConfig,
+    build_idle_preview_spec, splice_preview, AccessUnit, IceCandidate, IdlePreviewPipeline,
+    IdlePreviewSpec, LegControl, PreviewEvent, PreviewLeg, PreviewLegSpec, RemoteSessionError,
+    RemoteSessionEvent, RemoteSessionManager, SignalingInput, StunConfig,
 };
 use cerastream_core::sources::{
     srt_ingest_uri, CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice,
@@ -1592,11 +1593,29 @@ struct BufferingState {
     last_publish_ms: u64,
 }
 
-/// Bridges the preview WebSocket server's [`LegControl`] to the live [`PreviewLeg`]
-/// a session installs. The server toggles activation on the first/last consumer;
-/// the engine installs the realized leg at `build_session` and clears it on
-/// teardown. The desired-active flag survives across installs, so a consumer that
-/// connected before the session started activates the leg the moment it lands.
+/// Builds a fresh standalone idle-preview pipeline (Todo 58) on demand — realized,
+/// publisher-attached, and PLAYING — or `None` when no capture device is
+/// discoverable / the preview publisher is unset. Set once in
+/// `set_preview_publisher` (which is when the publisher becomes known).
+type IdlePreviewBuilder = Box<dyn Fn() -> Option<IdlePreviewPipeline> + Send + Sync>;
+
+/// Directs preview frame production across the engine's two preview sources,
+/// bridging the WebSocket server's [`LegControl`] to whichever is live:
+///
+///   * **Session mode** (a stream is running): frames come from the [`PreviewLeg`]
+///     spliced off the program encoder. `set_active` toggles its valve — the
+///     original zero-idle-cost behavior.
+///   * **Idle mode** (no stream): frames come from a standalone
+///     [`IdlePreviewPipeline`] built on demand off the same capture device
+///     (Todo 58), so a preview client connecting while idle sees real video.
+///
+/// A capture device opens once, so the two sources never coexist: the engine
+/// calls [`SharedPreviewLeg::enter_session`] before a stream opens the device
+/// (tearing down the idle pipeline) and [`SharedPreviewLeg::leave_session`] after
+/// it stops (re-arming the idle pipeline if a consumer still wants it). Every
+/// method takes the one state lock, so `set_active` (WS thread) and the session
+/// transitions (engine `lifecycle`) are fully serialized — the device handoff has
+/// no race.
 #[derive(Default)]
 struct SharedPreviewLeg {
     state: Mutex<SharedPreviewLegState>,
@@ -1604,11 +1623,34 @@ struct SharedPreviewLeg {
 
 #[derive(Default)]
 struct SharedPreviewLegState {
+    /// The program-tap leg (session mode); `None` while idle.
     leg: Option<PreviewLeg>,
+    /// The standalone capture pipeline (idle mode); `None` while streaming.
+    idle: Option<IdlePreviewPipeline>,
+    /// At least one preview consumer wants frames. Survives across session
+    /// transitions so preview resumes automatically on the other side.
     active: bool,
+    /// A stream session currently holds the capture device.
+    session_active: bool,
+    builder: Option<IdlePreviewBuilder>,
 }
 
 impl SharedPreviewLeg {
+    /// Wire the idle-pipeline builder (called once the preview publisher is known).
+    fn set_idle_builder(&self, builder: IdlePreviewBuilder) {
+        self.state.lock().builder = Some(builder);
+    }
+
+    /// A stream session is about to open the capture device: mark session mode and
+    /// tear down any idle pipeline so the device is free for the program graph.
+    fn enter_session(&self) {
+        let mut state = self.state.lock();
+        state.session_active = true;
+        if let Some(idle) = state.idle.take() {
+            idle.stop();
+        }
+    }
+
     /// Install the realized session leg, applying the current desired-active state
     /// (so an already-connected consumer resumes the instant the session starts).
     fn install(&self, mut leg: PreviewLeg) {
@@ -1621,10 +1663,33 @@ impl SharedPreviewLeg {
         state.leg = Some(leg);
     }
 
-    /// Drop the leg on session teardown; the desired-active flag is kept so a
-    /// still-connected consumer reactivates the next session's leg.
-    fn clear(&self) {
-        self.state.lock().leg = None;
+    /// The stream session has fully torn down (device released): drop the program
+    /// leg, leave session mode, and re-arm the idle pipeline if a consumer is still
+    /// connected. Replaces the old `clear()` — always call this after teardown.
+    fn leave_session(&self) {
+        let mut state = self.state.lock();
+        state.leg = None;
+        state.session_active = false;
+        Self::reconcile_idle(&mut state);
+    }
+
+    /// Bring the idle-mode pipeline into agreement with the desired-active flag:
+    /// build+play one when a consumer wants frames and none runs, tear one down
+    /// when no consumer wants frames. A no-op in session mode (the program tap
+    /// serves preview then, and the device is unavailable for a second pipeline).
+    fn reconcile_idle(state: &mut SharedPreviewLegState) {
+        if state.session_active {
+            return;
+        }
+        if state.active {
+            if state.idle.is_none() {
+                if let Some(builder) = state.builder.as_ref() {
+                    state.idle = builder();
+                }
+            }
+        } else if let Some(idle) = state.idle.take() {
+            idle.stop();
+        }
     }
 
     #[cfg(test)]
@@ -1635,6 +1700,11 @@ impl SharedPreviewLeg {
     #[cfg(test)]
     fn has_leg(&self) -> bool {
         self.state.lock().leg.is_some()
+    }
+
+    #[cfg(test)]
+    fn session_active(&self) -> bool {
+        self.state.lock().session_active
     }
 }
 
@@ -1649,6 +1719,7 @@ impl LegControl for SharedPreviewLeg {
                 leg.deactivate();
             }
         }
+        Self::reconcile_idle(&mut state);
     }
 }
 
@@ -1780,7 +1851,19 @@ impl Engine {
     /// Attach the preview server's access-unit publisher (Todo 14). Once set,
     /// `build_session` splices the fixed-H.264 preview leg and pumps its appsink
     /// onto this bus; unset (no server) leaves the session preview-free.
+    ///
+    /// The same publisher also feeds the standalone idle-preview pipeline (Todo
+    /// 58): wiring it here installs the idle-pipeline builder into the director,
+    /// capturing the device registry + platform so a preview client connecting to
+    /// an idle engine gets a fresh capture→encode pipeline off the same device.
     pub fn set_preview_publisher(&self, publisher: broadcast::Sender<PreviewEvent>) {
+        let registry = Arc::clone(&self.device_registry);
+        let platform = self.platform;
+        let builder_publisher = publisher.clone();
+        self.preview_leg
+            .set_idle_builder(Box::new(move || {
+                build_idle_preview_pipeline(&registry, platform, &builder_publisher)
+            }));
         let _ = self.preview_publisher.set(publisher);
     }
 
@@ -1825,9 +1908,10 @@ impl Engine {
         if let Some(session) = session {
             teardown_off_worker(session).await;
         }
-        // Drop the now-dead preview leg (its elements belong to the torn-down
-        // pipeline); the server's desired-active flag is kept for the next session.
-        self.preview_leg.clear();
+        // Drop the now-dead program preview leg and leave session mode: the device
+        // is released, so re-arm the idle preview pipeline if a consumer is still
+        // connected (Todo 58). The desired-active flag survives the transition.
+        self.preview_leg.leave_session();
         self.inner.lock().state = StreamState::Idle;
     }
 
@@ -2541,10 +2625,18 @@ impl EngineControl for Engine {
 
         let algo = params.bitrate.balancer;
         let fail_idle = |engine: &Self, err: EngineError| {
+            // Re-arm the idle preview off the now-released device (leave_session
+            // rebuilds it if a consumer is still connected) on every start-failure
+            // path, mirroring the clean-stop teardown.
+            engine.preview_leg.leave_session();
             engine.inner.lock().state = StreamState::Idle;
             engine.publish(Event::status(StreamState::Idle, false, None));
             err
         };
+        // Release the capture device from any idle-preview pipeline BEFORE the
+        // program graph opens it (Todo 58 device handoff). Symmetric with the
+        // leave_session on stop/shutdown/failure.
+        self.preview_leg.enter_session();
         let mut session = match self.make_session(&params) {
             Ok(s) => s,
             Err(e) => return Err(fail_idle(self, e)),
@@ -2665,9 +2757,10 @@ impl EngineControl for Engine {
         if let Some(session) = session {
             teardown_off_worker(session).await;
         }
-        // Drop the now-dead preview leg (its elements belong to the torn-down
-        // pipeline); the server's desired-active flag is kept for the next session.
-        self.preview_leg.clear();
+        // Drop the now-dead program preview leg and leave session mode: the device
+        // is released, so re-arm the idle preview pipeline if a consumer is still
+        // connected (Todo 58). The desired-active flag survives the transition.
+        self.preview_leg.leave_session();
         {
             let mut inner = self.inner.lock();
             inner.state = StreamState::Idle;
@@ -3235,6 +3328,33 @@ fn attach_preview_publisher(sink: &gst_app::AppSink, publisher: broadcast::Sende
             })
             .build(),
     );
+}
+
+/// Build, publisher-attach, and start a standalone idle-preview pipeline (Todo 58)
+/// off the first discovered capture device, reusing the same device→`InputKind`
+/// resolution and decode-ladder selection the program leg uses. Returns `None`
+/// when no device is discoverable or any build step fails — the WebSocket stays
+/// silent and the client's media watchdog surfaces a calm "no video" reason, so a
+/// missing camera degrades honestly rather than erroring.
+fn build_idle_preview_pipeline(
+    registry: &std::sync::Mutex<DeviceRegistry>,
+    platform: HardwareKind,
+    publisher: &broadcast::Sender<PreviewEvent>,
+) -> Option<IdlePreviewPipeline> {
+    let devices = {
+        let guard = registry.lock().ok()?;
+        capture_video_devices(&guard)
+    };
+    let device = devices.first()?;
+    let kind = resolve_input_kind(CaptureIntent::Auto, device, &Overrides::default()).ok()?;
+    let decoder = resolve_leg_decoder(&kind, platform).ok()?;
+    let source = SourceSpec::build(kind);
+    let spec = build_idle_preview_spec(&source, decoder.as_deref(), &IdlePreviewSpec::default());
+    let pipeline = IdlePreviewPipeline::realize(&spec).ok()?;
+    let sink = pipeline.sink()?;
+    attach_preview_publisher(&sink, publisher.clone());
+    pipeline.play().ok()?;
+    Some(pipeline)
 }
 
 /// Egress one encoded MPEG-TS chunk from the appsink, never blocking on disk I/O
@@ -4477,6 +4597,73 @@ mod tests {
 
         leg.set_active(false);
         assert!(!leg.desired_active());
+    }
+
+    #[test]
+    fn idle_preview_builder_runs_only_while_idle_and_desired() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let leg = SharedPreviewLeg::default();
+        let builds = Arc::new(AtomicUsize::new(0));
+        let builds_for_closure = Arc::clone(&builds);
+        // A builder that records each invocation and yields no pipeline (so the
+        // director never holds a gst object, keeping this a pure state-machine test)
+        // — the reconcile path still runs, which is what we assert on.
+        leg.set_idle_builder(Box::new(move || {
+            builds_for_closure.fetch_add(1, Ordering::SeqCst);
+            None
+        }));
+
+        // Idle + a consumer connects → the idle builder runs.
+        leg.set_active(true);
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "idle-activate builds one idle pipeline");
+        assert!(!leg.session_active());
+
+        // A stream session starts → session mode; a re-activation must NOT build an
+        // idle pipeline (the device belongs to the program graph).
+        leg.enter_session();
+        assert!(leg.session_active());
+        leg.set_active(true);
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "no idle pipeline is built while a session holds the device"
+        );
+
+        // The session stops with the consumer still connected → idle re-arms.
+        leg.leave_session();
+        assert!(!leg.session_active());
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            2,
+            "leaving a session re-arms the idle preview for the still-connected consumer"
+        );
+
+        // The last consumer leaves → no rebuild on the next idle-activate cycle
+        // until desired flips true again.
+        leg.set_active(false);
+        assert_eq!(builds.load(Ordering::SeqCst), 2, "deactivation does not build");
+    }
+
+    #[test]
+    fn leaving_a_session_without_a_consumer_does_not_build_idle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let leg = SharedPreviewLeg::default();
+        let builds = Arc::new(AtomicUsize::new(0));
+        let builds_for_closure = Arc::clone(&builds);
+        leg.set_idle_builder(Box::new(move || {
+            builds_for_closure.fetch_add(1, Ordering::SeqCst);
+            None
+        }));
+
+        leg.enter_session();
+        leg.leave_session();
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            0,
+            "no consumer wants preview, so leaving a session builds nothing"
+        );
     }
 
     #[tokio::test]
