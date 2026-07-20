@@ -164,6 +164,52 @@ The systemd boot-parity gate also ran **GREEN (6/6)** on this board with
 (2026-07-20)". Live HDMI capture + 60 s soak remain unrun (§3.2 "Live capture",
 tracked in device-stability-wrapup Todo 8).
 
+**RØDE MJPEG capture → HW decode → HW encode (2026-07-20):** On the same Rock 5B+, the
+real UVC capture path was validated end-to-end for BOTH output codecs. The RØDE "HDMI to
+USB-C" dongle enumerates at `/dev/video1`, classified by the engine as `kind:"mjpeg"`
+with `image/jpeg` caps (1920×1080 @ 60/50/30/20/10 fps, plus 1600×1200…640×480) —
+confirmed over the control socket (`hello` → `list-devices`, engine 2026.7.2, schema
+0.4.0). The exact `builder.rs::rk_usb_mjpeg` graph
+(`v4l2src ! image/jpeg,1920x1080 ! mppjpegdec ! mpph26xenc ! h26xparse ! mp4mux`) was
+run standalone with `gst-launch-1.0 -e -v` and `GST_DEBUG=mppjpegdec:5`:
+
+- **H.265:** realized pipeline dump shows `GstMppJpegDec:mppjpegdec0` src caps
+  `video/x-raw, format=NV12, 1920×1080` → `GstMppH265Enc:mpph265enc0`; clean EOS, exit 0.
+  `ffprobe` → `codec_name=hevc`, 1920×1080, **300 frames**, duration 9.998 s.
+- **H.264:** same graph with `mpph264enc`; realized dump shows `GstMppJpegDec:mppjpegdec0`
+  → `GstMppH264Enc:mpph264enc0` (profile High); clean EOS, exit 0. `ffprobe` →
+  `codec_name=h264`, 1920×1080, **300 frames**, duration 9.998 s.
+
+**HARD PASS on the hardware decoder:** `mppjpegdec` (Rockchip MPP, Rank primary+1/257) is
+the decoder in every realized pipeline — the software `jpegdec` (Rank primary/256) never
+appears. Because the pipeline names `mppjpegdec` explicitly (no `decodebin` autoplug),
+there is zero possibility of a silent software fallback; the MPP debug proof
+(`gst_mpp_jpeg_dec_start:<mppjpegdec0> started`, `MPP is not able to generate pts`, `RGA
+enabled`) confirms the hardware path executed.
+
+**RØDE UVC re-open flakiness (finding):** the dongle wedges after a pipeline teardown —
+a subsequent `mppjpegdec` run fails at the first frame with `mppdec: failed to get
+packet` → `v4l2src: Internal data stream error (-5, EIO)`. This is a device-side UVC
+re-open issue (NOT a software `jpegdec` fallback, NOT an MPP defect); a USB unbind/bind
+restores it, after which the first capture succeeds. Back-to-back standalone captures on
+this dongle therefore need a device reset between runs.
+
+**Live product-path egress (dashboard-driven) — DEFERRED, root-caused:** the real
+CeraUI-dashboard flow (select RØDE MJPEG source → server → H.264/H.265 → Start) was
+driven via Playwright and cerastream received the start and began constructing the same
+`rk_usb_mjpeg` (mpp/RGA) graph, but a full frames-flowing egress was blocked by a stack
+of board-environment gaps unrelated to the capture→encode path, each root-caused:
+(1) the board's GStreamer lacks `gstreamer1.0-alsa`/`alsasrc`, which the `usb_mjpeg`
+pipeline's `rk_audio` leg (`hw:CARD=usbaudio`) requires unconditionally — installing it
+unblocked the audio leg; (2) the device has no configured SRTLA bonding uplink and the
+`srtla_send` → `srtla_rec` registration is rejected with `Connection registration
+failed: No group found` (a bonding-protocol concern); (3) with audio-switching enabled
+(post-`alsasrc`) cerastream builds a multi-leg capture graph that fails `v4l2src …
+not-negotiated (-4)` on the signal-less HDMI leg. The mppjpegdec HW-decode proof above
+(standalone, both codecs) is the authoritative capture→HW-encode validation; the live
+egress + a 60 s soak remain to be re-run once the `gstreamer1.0-alsa` image gap and the
+local SRTLA receiver are in place.
+
 ### 3.3 N100 / Intel (`qsv*` or VA-API, NV12, kilobits/second) — REQUIRED
 
 HAL claims (`profiles.rs::N100`): H.265 `qsvh265enc` {gop-size, rate-control,
