@@ -95,11 +95,15 @@ const AUDIO_DELAY_ELEMENT: &str = "a_delay";
 
 /// Injectable hardware-detection inputs (Todo 38).
 ///
-/// [`HardwareProbes::real`] reads `/proc/device-tree/model` and
-/// `/sys/class/dmi/id/product_name` fail-safe (any read failure yields `None`);
-/// tests supply fixture closures so [`resolve_hardware_kind`] is exercised without
-/// touching the host filesystem.
+/// [`HardwareProbes::real`] reads `/proc/device-tree/compatible`,
+/// `/proc/device-tree/model`, and `/sys/class/dmi/id/product_name` fail-safe (any
+/// read failure yields `None`); tests supply fixture closures so
+/// [`resolve_hardware_kind`] is exercised without touching the host filesystem.
 pub struct HardwareProbes {
+    /// `/proc/device-tree/compatible` contents (the SoC `compatible` string list,
+    /// NUL-separated), or `None`. This is the RELIABLE SoC marker — it always
+    /// carries `rockchip,rk3588` on an RK3588 board even when `model` omits it.
+    pub device_tree_compatible: Box<dyn Fn() -> Option<String>>,
     /// `/proc/device-tree/model` contents (NUL/whitespace-trimmed), or `None`.
     pub device_tree_model: Box<dyn Fn() -> Option<String>>,
     /// `/sys/class/dmi/id/product_name` contents (trimmed), or `None`.
@@ -112,6 +116,7 @@ impl HardwareProbes {
     #[must_use]
     pub fn real() -> Self {
         Self {
+            device_tree_compatible: Box::new(|| read_probe_file("/proc/device-tree/compatible")),
             device_tree_model: Box::new(|| read_probe_file("/proc/device-tree/model")),
             dmi_product_name: Box::new(|| read_probe_file("/sys/class/dmi/id/product_name")),
         }
@@ -143,14 +148,22 @@ pub fn resolve_hardware_kind(cfg: &Config, probes: &HardwareProbes) -> HardwareK
 
 /// Auto-detect the platform from device-tree / DMI markers, failing safe to
 /// [`HardwareKind::Generic`] on an unreadable or unrecognised host.
+///
+/// `compatible` is checked BEFORE `model` because it is the reliable SoC marker:
+/// boards like the Radxa ROCK 5B+ report `model` = "Radxa ROCK 5B+" (no SoC token)
+/// while `compatible` still carries `rockchip,rk3588`. `model` remains a
+/// belt-and-suspenders fallback for boards that name the SoC in the model string.
+/// Mirrors CeraUI `isRealDevice()`'s compatible-first rule.
 fn detect_hardware_kind(probes: &HardwareProbes) -> HardwareKind {
-    if let Some(model) = (probes.device_tree_model)() {
-        let model = model.to_ascii_lowercase();
-        if model.contains("rockchip") || model.contains("rk3588") {
-            return HardwareKind::Rk3588;
-        }
-        if model.contains("jetson") || model.contains("tegra") {
-            return HardwareKind::Jetson;
+    for probe in [&probes.device_tree_compatible, &probes.device_tree_model] {
+        if let Some(id) = probe() {
+            let id = id.to_ascii_lowercase();
+            if id.contains("rockchip") || id.contains("rk3588") {
+                return HardwareKind::Rk3588;
+            }
+            if id.contains("jetson") || id.contains("tegra") {
+                return HardwareKind::Jetson;
+            }
         }
     }
     if let Some(product) = (probes.dmi_product_name)() {
@@ -1666,8 +1679,11 @@ pub struct Engine {
     preview_leg: Arc<SharedPreviewLeg>,
     /// Committed snapshot `list-devices` reads. The hotplug `GstDeviceMonitor`
     /// (`cerastream-core::sources`) feeds it; the engine only reads — it never
-    /// probes hardware, and reports an empty list until a monitor commits.
-    device_registry: Mutex<DeviceRegistry>,
+    /// probes hardware, and reports an empty list until a monitor commits. Held as
+    /// an `Arc<std::sync::Mutex<_>>` (not the engine's parking_lot `Mutex`) so
+    /// `run.rs` can hand the SAME registry to `DeviceMonitor::start`, whose worker
+    /// thread commits discovered devices into it.
+    device_registry: Arc<std::sync::Mutex<DeviceRegistry>>,
     /// Last-published egress-spool telemetry for the rate-limited buffering
     /// `Status` stream (Task 32), owned by [`Engine::buffering_tick`].
     buffering: Mutex<BufferingState>,
@@ -1716,7 +1732,9 @@ impl Engine {
             preview_availability: OnceLock::new(),
             preview_publisher: OnceLock::new(),
             preview_leg: Arc::new(SharedPreviewLeg::default()),
-            device_registry: Mutex::new(DeviceRegistry::new(Arc::new(NullSink))),
+            device_registry: Arc::new(std::sync::Mutex::new(DeviceRegistry::new(Arc::new(
+                NullSink,
+            )))),
             buffering: Mutex::new(BufferingState::default()),
             lifecycle: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -1728,6 +1746,20 @@ impl Engine {
     /// once, after the server is built and before it serves.
     pub fn set_bus(&self, bus: EventBus) {
         let _ = self.bus.set(bus);
+    }
+
+    /// The shared device registry `list-devices` reads, handed to
+    /// `DeviceMonitor::start` in `run.rs` so the hotplug worker commits discovered
+    /// capture devices into the SAME registry the engine reports from.
+    #[must_use]
+    pub fn device_registry(&self) -> Arc<std::sync::Mutex<DeviceRegistry>> {
+        Arc::clone(&self.device_registry)
+    }
+
+    fn device_registry_guard(&self) -> std::sync::MutexGuard<'_, DeviceRegistry> {
+        self.device_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Record the local preview WebSocket bind outcome so `get-capabilities`
@@ -1929,7 +1961,7 @@ impl Engine {
             // same fallbackswitch, so every `list-devices` id is a valid switch-input
             // target (single id namespace). A test-pattern intent (or a device-less
             // host) builds none, so the CI path stays exactly the two test legs.
-            let devices = capture_video_devices(&self.device_registry.lock());
+            let devices = capture_video_devices(&self.device_registry_guard());
             let selected = params.input_id.as_deref();
             let build = CaptureLegBuild {
                 out_caps: &out_caps,
@@ -2811,7 +2843,7 @@ impl EngineControl for Engine {
         &self,
         _params: Option<ListDevicesParams>,
     ) -> Result<ListDevicesResult, EngineError> {
-        let registry = self.device_registry.lock();
+        let registry = self.device_registry_guard();
         let devices = registry.list().into_iter().map(map_device).collect();
         Ok(ListDevicesResult { devices })
     }
@@ -4064,7 +4096,7 @@ mod tests {
                     .dims(1920, 1080)
                     .framerate("30/1"),
             ]);
-        *engine.device_registry.lock() = registry_with(device);
+        *engine.device_registry.lock().unwrap() = registry_with(device);
 
         let result = engine.list_devices(None).await.expect("list-devices ok");
 
@@ -4184,7 +4216,7 @@ mod tests {
                 driver: Some("uvcvideo".to_string()),
                 ..PlatformHints::default()
             });
-        *engine.device_registry.lock() = registry_with(device);
+        *engine.device_registry.lock().unwrap() = registry_with(device);
 
         let result = engine.list_devices(None).await.expect("list-devices ok");
         assert_eq!(result.devices.len(), 1);
@@ -4256,7 +4288,7 @@ mod tests {
         let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let device =
             DiscoveredDevice::video("UVC HDMI Capture", "/dev/video0").with_caps_entries(entries);
-        *engine.device_registry.lock() = registry_with(device);
+        *engine.device_registry.lock().unwrap() = registry_with(device);
 
         let result = engine.list_devices(None).await.expect("list-devices ok");
         let dev = &result.devices[0];
@@ -4300,7 +4332,7 @@ mod tests {
         let broken = DiscoveredDevice::video("Broken Capture", "/dev/video1");
 
         let engine = Engine::new(Config::default(), HardwareKind::Generic);
-        *engine.device_registry.lock() = registry_with_devices(vec![healthy, broken]);
+        *engine.device_registry.lock().unwrap() = registry_with_devices(vec![healthy, broken]);
 
         let result = engine.list_devices(None).await.expect("list-devices ok");
         let by_path = |p: &str| {
@@ -4343,7 +4375,7 @@ mod tests {
         let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let device =
             DiscoveredDevice::video("Pathological", "/dev/video0").with_caps_entries(entries);
-        *engine.device_registry.lock() = registry_with(device);
+        *engine.device_registry.lock().unwrap() = registry_with(device);
 
         let result = engine.list_devices(None).await.expect("list-devices ok");
         let caps = result.devices[0].caps.as_ref().expect("caps present");
@@ -5068,9 +5100,19 @@ mod tests {
     }
 
     fn probes(model: Option<&str>, dmi: Option<&str>) -> HardwareProbes {
+        probes_full(None, model, dmi)
+    }
+
+    fn probes_full(
+        compatible: Option<&str>,
+        model: Option<&str>,
+        dmi: Option<&str>,
+    ) -> HardwareProbes {
+        let compatible = compatible.map(str::to_string);
         let model = model.map(str::to_string);
         let dmi = dmi.map(str::to_string);
         HardwareProbes {
+            device_tree_compatible: Box::new(move || compatible.clone()),
             device_tree_model: Box::new(move || model.clone()),
             dmi_product_name: Box::new(move || dmi.clone()),
         }
@@ -5085,6 +5127,9 @@ mod tests {
     #[test]
     fn config_hardware_key_wins_without_probing_hardware() {
         let panicking = HardwareProbes {
+            device_tree_compatible: Box::new(|| {
+                panic!("config key must win without probing hardware")
+            }),
             device_tree_model: Box::new(|| panic!("config key must win without probing hardware")),
             dmi_product_name: Box::new(|| panic!("config key must win without probing hardware")),
         };
@@ -5109,6 +5154,19 @@ mod tests {
         let resolved = resolve_hardware_kind(
             &Config::default(),
             &probes(Some("Rockchip RK3588 EVB"), None),
+        );
+        assert_eq!(resolved, HardwareKind::Rk3588);
+    }
+
+    #[test]
+    fn autodetect_rk3588_from_compatible_when_model_omits_soc() {
+        let resolved = resolve_hardware_kind(
+            &Config::default(),
+            &probes_full(
+                Some("radxa,rock-5b-plus\0rockchip,rk3588\0"),
+                Some("Radxa ROCK 5B+"),
+                None,
+            ),
         );
         assert_eq!(resolved, HardwareKind::Rk3588);
     }
@@ -6684,14 +6742,14 @@ mod capture_source_tests {
             video("Cam Raw", "/dev/video4", &["video/x-raw"]),
             DiscoveredDevice::audio("Mic", "hw:1"),
         ];
-        *engine.device_registry.lock() = registry_with_all(devices);
+        *engine.device_registry.lock().unwrap() = registry_with_all(devices);
 
         let listed = engine.list_devices(None).await.expect("list-devices ok");
 
         // The switch-input / start.input_id targets a real-capture session accepts:
         // every discovered video device id, plus the built-in test-pattern legs.
         let mut accepted: std::collections::HashSet<String> =
-            capture_video_devices(&engine.device_registry.lock())
+            capture_video_devices(&engine.device_registry.lock().unwrap())
                 .iter()
                 .map(|d| d.id.clone())
                 .collect();
