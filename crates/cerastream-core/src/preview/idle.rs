@@ -77,6 +77,15 @@ pub fn build_idle_preview_spec(
     g.link(tail, encoder);
     let parse = g.push(ElementSpec::new("h264parse").prop("config-interval", "-1"));
     g.link(encoder, parse);
+    // Force Annex-B byte-stream with in-band SPS/PPS (config-interval=-1) so the
+    // appsink carries start-code-delimited access units — the wire format the
+    // WebCodecs config derivation (`webcodecs_from_keyframe`) and the browser
+    // decoder expect. Without this the encoder negotiates `avc` (SPS/PPS in
+    // codec_data) and the preview never derives a config.
+    let annexb = g.push(ElementSpec::caps(
+        "video/x-h264,stream-format=byte-stream,alignment=au",
+    ));
+    g.link(parse, annexb);
     // Named `appsink` so `RealizedGraph::program_sink()` (which keys off the
     // inferred ProgramSink role) recovers it — the idle pipeline reuses the same
     // realizer as the program graph.
@@ -87,7 +96,7 @@ pub fn build_idle_preview_spec(
             .prop("max-buffers", "8")
             .prop("drop", "true"),
     );
-    g.link(parse, sink);
+    g.link(annexb, sink);
     g
 }
 
@@ -108,16 +117,32 @@ fn idle_preview_encoder(opts: &IdlePreviewSpec) -> ElementSpec {
 }
 
 #[cfg(feature = "gst")]
-pub use live::IdlePreviewPipeline;
+pub use live::{IdlePreviewPipeline, PlayOutcome};
 
 #[cfg(feature = "gst")]
 mod live {
+    use std::time::Duration;
+
     use gstreamer as gst;
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
 
     use crate::graph::spec::GraphSpec;
     use crate::graph::{GraphError, RealizedGraph};
+
+    /// The result of bringing the idle pipeline to PLAYING with a bounded wait —
+    /// enough to distinguish a capture that opened from a device that is held
+    /// (V4L2 `EBUSY`) or otherwise failed, so the engine can surface a typed
+    /// failure to the preview client.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PlayOutcome {
+        /// Reached (or is asynchronously prerolling toward) PLAYING with no error.
+        Playing,
+        /// The capture device is held elsewhere — a V4L2 `Busy` resource error.
+        Busy,
+        /// The pipeline errored for any other reason (missing element, caps, …).
+        Failed,
+    }
 
     /// A realized, self-contained idle-preview pipeline. Built on demand when a
     /// preview client connects to an idle engine, torn down when the last consumer
@@ -166,9 +191,73 @@ mod live {
             Ok(())
         }
 
+        /// Bring the pipeline to PLAYING and classify the outcome within `timeout`.
+        /// A confirmed PLAYING (or an async preroll with no error posted) is
+        /// [`PlayOutcome::Playing`]; a V4L2 `Busy` bus error is
+        /// [`PlayOutcome::Busy`]; any other error is [`PlayOutcome::Failed`]. The
+        /// bounded wait only lengthens how long we watch for an async open error —
+        /// a slow-prerolling capture still resolves to `Playing`, preserving the
+        /// non-blocking [`play`](Self::play) contract.
+        #[must_use]
+        pub fn play_bounded(&self, timeout: Duration) -> PlayOutcome {
+            let pipeline = self.realized.pipeline();
+            let set = pipeline.set_state(gst::State::Playing);
+            let clock = gst::ClockTime::from_nseconds(
+                u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX),
+            );
+            let (res, current, _pending) = pipeline.state(clock);
+            if set.is_ok() && res.is_ok() && current == gst::State::Playing {
+                return PlayOutcome::Playing;
+            }
+            if let Some(outcome) = self.first_bus_error() {
+                return outcome;
+            }
+            // No error posted and not yet confirmed PLAYING: an async preroll in
+            // flight — treat as Playing (a capture that never prerolls surfaces
+            // later via the client media watchdog, like `play`).
+            if set.is_ok() {
+                PlayOutcome::Playing
+            } else {
+                PlayOutcome::Failed
+            }
+        }
+
+        /// Drain the pipeline bus for the first error and classify it (V4L2 `Busy`
+        /// vs any other failure). `None` when no error is queued.
+        fn first_bus_error(&self) -> Option<PlayOutcome> {
+            let bus = self.realized.pipeline().bus()?;
+            while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+                if let gst::MessageView::Error(err) = msg.view() {
+                    if err.error().kind::<gst::ResourceError>() == Some(gst::ResourceError::Busy) {
+                        return Some(PlayOutcome::Busy);
+                    }
+                    return Some(PlayOutcome::Failed);
+                }
+            }
+            None
+        }
+
         /// Return the pipeline to NULL, releasing the capture device. Idempotent.
         pub fn stop(&self) {
             let _ = self.realized.pipeline().set_state(gst::State::Null);
+        }
+
+        /// Suspend the pipeline to NULL with a bounded join, returning `true` only
+        /// if it reached NULL (device released) within `timeout`. The NULL
+        /// transition can block on a wedged v4l2 close, so it runs on a scratch
+        /// thread joined with a deadline — on timeout the engine fails the capture
+        /// handoff closed rather than racing the program graph into an `EBUSY`
+        /// (Todo 10 item 6: bounded-NULL fail-closed).
+        #[must_use]
+        pub fn stop_bounded(&self, timeout: Duration) -> bool {
+            let pipeline = self.realized.pipeline().clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let reached = pipeline.set_state(gst::State::Null).is_ok()
+                    && pipeline.current_state() == gst::State::Null;
+                let _ = tx.send(reached);
+            });
+            matches!(rx.recv_timeout(timeout), Ok(true))
         }
     }
 
@@ -243,6 +332,28 @@ mod tests {
     }
 
     #[test]
+    fn encoded_output_is_annexb_byte_stream_for_webcodecs() {
+        // The appsink must carry start-code-delimited Annex-B with in-band SPS/PPS,
+        // or WebCodecs config derivation fails and the browser cannot decode.
+        let g = spec_for(InputKind::Mjpeg {
+            device: None,
+            resolution: None,
+            framerate: None,
+        });
+        let caps: Vec<&str> = g
+            .elements
+            .iter()
+            .filter(|e| e.factory == "capsfilter")
+            .filter_map(|e| e.prop_value("caps"))
+            .collect();
+        assert!(
+            caps.iter()
+                .any(|c| c.contains("video/x-h264") && c.contains("stream-format=byte-stream")),
+            "idle preview must force Annex-B byte-stream on the encoded output, got caps: {caps:?}"
+        );
+    }
+
+    #[test]
     fn downscales_to_the_configured_preview_resolution() {
         let g = spec_for(InputKind::Mjpeg {
             device: None,
@@ -256,7 +367,8 @@ mod tests {
             .filter_map(|e| e.prop_value("caps"))
             .collect();
         assert!(
-            caps.iter().any(|c| c.contains("width=640") && c.contains("height=360")),
+            caps.iter()
+                .any(|c| c.contains("width=640") && c.contains("height=360")),
             "idle preview must bound the raw path to 640x360, got caps: {caps:?}"
         );
     }

@@ -42,8 +42,9 @@ use cerastream_core::graph::{
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::preview::{
     build_idle_preview_spec, splice_preview, AccessUnit, IceCandidate, IdlePreviewPipeline,
-    IdlePreviewSpec, LegControl, PreviewEvent, PreviewLeg, PreviewLegSpec, RemoteSessionError,
-    RemoteSessionEvent, RemoteSessionManager, SignalingInput, StunConfig,
+    IdlePreviewSpec, LegControl, PlayOutcome, PreviewActivation, PreviewEvent, PreviewLeg,
+    PreviewLegSpec, PreviewSourceFailure, RemoteSessionError, RemoteSessionEvent,
+    RemoteSessionManager, SignalingInput, StunConfig,
 };
 use cerastream_core::sources::{
     srt_ingest_uri, CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice,
@@ -1593,11 +1594,37 @@ struct BufferingState {
     last_publish_ms: u64,
 }
 
-/// Builds a fresh standalone idle-preview pipeline (Todo 58) on demand — realized,
-/// publisher-attached, and PLAYING — or `None` when no capture device is
-/// discoverable / the preview publisher is unset. Set once in
+/// Builds a fresh standalone idle-preview pipeline (Todo 58) for a specific applied
+/// capture-device id — realized, publisher-attached, and PLAYING — or a typed
+/// failure the director surfaces to the client. Set once in
 /// `set_preview_publisher` (which is when the publisher becomes known).
-type IdlePreviewBuilder = Box<dyn Fn() -> Option<IdlePreviewPipeline> + Send + Sync>;
+type IdlePreviewBuilder = Box<dyn Fn(&str) -> IdleBuildOutcome + Send + Sync>;
+
+/// The result of one idle-pipeline build attempt for a resolved applied device id.
+enum IdleBuildOutcome {
+    /// A realized, playing, publisher-attached pipeline for the applied device.
+    Built(IdlePreviewPipeline),
+    /// A typed failure (device gone / busy / build or PLAYING error) to surface to
+    /// the connecting preview client.
+    Failed(PreviewSourceFailure),
+}
+
+/// Why the capture-lease handoff to the program graph could not complete. The
+/// idle-preview pipeline must reach NULL (release the device) before `build_session`
+/// opens the same device; if the bounded join times out the engine fails the start
+/// closed rather than racing into a probable V4L2 `EBUSY` (Todo 10 item 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureLeaseError {
+    SuspendTimeout,
+}
+
+/// The bounded join the idle pipeline is given to reach NULL when a stream session
+/// claims the capture device (Todo 10 item 6: bounded-NULL fail-closed).
+const IDLE_SUSPEND_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The bounded window `build_idle_preview_pipeline` watches for an async capture
+/// open error (V4L2 `EBUSY`) before declaring the pipeline PLAYING.
+const IDLE_PLAY_PROBE: Duration = Duration::from_millis(1500);
 
 /// Directs preview frame production across the engine's two preview sources,
 /// bridging the WebSocket server's [`LegControl`] to whichever is live:
@@ -1627,11 +1654,20 @@ struct SharedPreviewLegState {
     leg: Option<PreviewLeg>,
     /// The standalone capture pipeline (idle mode); `None` while streaming.
     idle: Option<IdlePreviewPipeline>,
+    /// The applied device id the current idle pipeline previews — used to detect a
+    /// re-apply (a new source id) so the pipeline is rebuilt for the new device.
+    idle_source: Option<String>,
+    /// The last applied capture-device id (CeraUI's `start.input_id`). Drives which
+    /// device idle preview opens; survives session transitions so a re-arm after a
+    /// stream reuses it. `None` ⇒ no source applied yet.
+    applied_source: Option<String>,
     /// At least one preview consumer wants frames. Survives across session
     /// transitions so preview resumes automatically on the other side.
     active: bool,
     /// A stream session currently holds the capture device.
     session_active: bool,
+    /// The most recent idle activation failure, surfaced to a late-joining consumer.
+    last_failure: Option<PreviewSourceFailure>,
     builder: Option<IdlePreviewBuilder>,
 }
 
@@ -1642,13 +1678,25 @@ impl SharedPreviewLeg {
     }
 
     /// A stream session is about to open the capture device: mark session mode and
-    /// tear down any idle pipeline so the device is free for the program graph.
-    fn enter_session(&self) {
-        let mut state = self.state.lock();
-        state.session_active = true;
-        if let Some(idle) = state.idle.take() {
-            idle.stop();
+    /// tear down any idle pipeline with a BOUNDED join so the device is provably
+    /// free before the program graph opens it. On a join timeout the device may not
+    /// be released, so we FAIL CLOSED — the caller aborts the start rather than
+    /// racing into a probable V4L2 `EBUSY` (Todo 10 items 2 + 6). `session_active`
+    /// is set under the lock first (blocking any concurrent idle rebuild), then the
+    /// lock is released for the possibly-blocking NULL join.
+    fn enter_session(&self) -> Result<(), CaptureLeaseError> {
+        let idle = {
+            let mut state = self.state.lock();
+            state.session_active = true;
+            state.idle_source = None;
+            state.idle.take()
+        };
+        if let Some(idle) = idle {
+            if !idle.stop_bounded(IDLE_SUSPEND_TIMEOUT) {
+                return Err(CaptureLeaseError::SuspendTimeout);
+            }
         }
+        Ok(())
     }
 
     /// Install the realized session leg, applying the current desired-active state
@@ -1670,25 +1718,56 @@ impl SharedPreviewLeg {
         let mut state = self.state.lock();
         state.leg = None;
         state.session_active = false;
-        Self::reconcile_idle(&mut state);
+        let _ = Self::reconcile_idle(&mut state);
     }
 
-    /// Bring the idle-mode pipeline into agreement with the desired-active flag:
-    /// build+play one when a consumer wants frames and none runs, tear one down
-    /// when no consumer wants frames. A no-op in session mode (the program tap
-    /// serves preview then, and the device is unavailable for a second pipeline).
-    fn reconcile_idle(state: &mut SharedPreviewLegState) {
+    /// Bring the idle-mode pipeline into agreement with the desired-active flag and
+    /// the applied source: build+play one for `applied_source` when a consumer wants
+    /// frames and none runs (or the running one previews a stale source), tear one
+    /// down when no consumer wants frames. Returns the typed failure to surface, or
+    /// `None` on success/no-op. A no-op in session mode (the program tap serves
+    /// preview then, and the device is unavailable for a second pipeline).
+    fn reconcile_idle(state: &mut SharedPreviewLegState) -> Option<PreviewSourceFailure> {
         if state.session_active {
-            return;
+            return None;
         }
-        if state.active {
-            if state.idle.is_none() {
-                if let Some(builder) = state.builder.as_ref() {
-                    state.idle = builder();
-                }
+        if !state.active {
+            if let Some(idle) = state.idle.take() {
+                idle.stop();
             }
-        } else if let Some(idle) = state.idle.take() {
+            state.idle_source = None;
+            return None;
+        }
+        // A consumer wants frames: an applied source is required.
+        let Some(id) = state.applied_source.clone() else {
+            if let Some(idle) = state.idle.take() {
+                idle.stop();
+            }
+            state.idle_source = None;
+            state.last_failure = Some(PreviewSourceFailure::NoSourceApplied);
+            return Some(PreviewSourceFailure::NoSourceApplied);
+        };
+        // Already previewing exactly this source — keep the warm pipeline.
+        if state.idle.is_some() && state.idle_source.as_deref() == Some(id.as_str()) {
+            return None;
+        }
+        // (Re)build for the applied source. Tear down any stale pipeline first.
+        if let Some(idle) = state.idle.take() {
             idle.stop();
+        }
+        state.idle_source = None;
+        let builder = state.builder.as_ref()?;
+        match builder(&id) {
+            IdleBuildOutcome::Built(pipeline) => {
+                state.idle = Some(pipeline);
+                state.idle_source = Some(id);
+                state.last_failure = None;
+                None
+            }
+            IdleBuildOutcome::Failed(failure) => {
+                state.last_failure = Some(failure);
+                Some(failure)
+            }
         }
     }
 
@@ -1706,20 +1785,44 @@ impl SharedPreviewLeg {
     fn session_active(&self) -> bool {
         self.state.lock().session_active
     }
+
+    #[cfg(test)]
+    fn has_idle(&self) -> bool {
+        self.state.lock().idle.is_some()
+    }
+
+    #[cfg(test)]
+    fn last_failure(&self) -> Option<PreviewSourceFailure> {
+        self.state.lock().last_failure
+    }
 }
 
 impl LegControl for SharedPreviewLeg {
-    fn set_active(&self, active: bool) {
+    fn activate(&self, input_id: Option<&str>) -> PreviewActivation {
         let mut state = self.state.lock();
-        state.active = active;
-        if let Some(leg) = state.leg.as_mut() {
-            if active {
-                leg.activate();
-            } else {
-                leg.deactivate();
+        if let Some(id) = input_id {
+            if state.applied_source.as_deref() != Some(id) {
+                state.applied_source = Some(id.to_owned());
             }
+            state.last_failure = None;
         }
-        Self::reconcile_idle(&mut state);
+        state.active = true;
+        if let Some(leg) = state.leg.as_mut() {
+            leg.activate();
+        }
+        match Self::reconcile_idle(&mut state) {
+            Some(failure) => PreviewActivation::Failed(failure),
+            None => PreviewActivation::Active,
+        }
+    }
+
+    fn deactivate(&self) {
+        let mut state = self.state.lock();
+        state.active = false;
+        if let Some(leg) = state.leg.as_mut() {
+            leg.deactivate();
+        }
+        let _ = Self::reconcile_idle(&mut state);
     }
 }
 
@@ -1860,10 +1963,9 @@ impl Engine {
         let registry = Arc::clone(&self.device_registry);
         let platform = self.platform;
         let builder_publisher = publisher.clone();
-        self.preview_leg
-            .set_idle_builder(Box::new(move || {
-                build_idle_preview_pipeline(&registry, platform, &builder_publisher)
-            }));
+        self.preview_leg.set_idle_builder(Box::new(move |input_id| {
+            build_idle_preview_pipeline(&registry, platform, &builder_publisher, input_id)
+        }));
         let _ = self.preview_publisher.set(publisher);
     }
 
@@ -2634,9 +2736,18 @@ impl EngineControl for Engine {
             err
         };
         // Release the capture device from any idle-preview pipeline BEFORE the
-        // program graph opens it (Todo 58 device handoff). Symmetric with the
-        // leave_session on stop/shutdown/failure.
-        self.preview_leg.enter_session();
+        // program graph opens it (Todo 58 device handoff). A bounded NULL join: if
+        // the idle pipeline does not release the device in time we fail the start
+        // closed rather than racing into a probable V4L2 EBUSY (Todo 10 items 2+6).
+        // Symmetric with the leave_session on stop/shutdown/failure.
+        if let Err(CaptureLeaseError::SuspendTimeout) = self.preview_leg.enter_session() {
+            return Err(fail_idle(
+                self,
+                EngineError::Internal(
+                    "idle preview did not release the capture device within the bound".to_string(),
+                ),
+            ));
+        }
         let mut session = match self.make_session(&params) {
             Ok(s) => s,
             Err(e) => return Err(fail_idle(self, e)),
@@ -3336,25 +3447,63 @@ fn attach_preview_publisher(sink: &gst_app::AppSink, publisher: broadcast::Sende
 /// when no device is discoverable or any build step fails — the WebSocket stays
 /// silent and the client's media watchdog surfaces a calm "no video" reason, so a
 /// missing camera degrades honestly rather than erroring.
+/// Select the applied capture device by id from the discovered set — NEVER the
+/// first discovered device (Todo 10 item 1: applied-source selection). An id
+/// matching no device is [`PreviewSourceFailure::SourceUnavailable`].
+fn select_idle_device<'a>(
+    devices: &'a [DiscoveredDevice],
+    input_id: &str,
+) -> Result<&'a DiscoveredDevice, PreviewSourceFailure> {
+    devices
+        .iter()
+        .find(|d| d.id == input_id)
+        .ok_or(PreviewSourceFailure::SourceUnavailable)
+}
+
+/// Build, publisher-attach, and start a standalone idle-preview pipeline (Todo 58)
+/// off the capture device whose id is the applied `input_id` — NEVER the first
+/// discovered device (Todo 10 item 1: applied-source selection). An unknown id or a
+/// vanished device is [`PreviewSourceFailure::SourceUnavailable`]; a device held
+/// elsewhere is [`PreviewSourceFailure::DeviceBusy`]; any other build/PLAYING error
+/// is [`PreviewSourceFailure::PipelineFailed`] — the connecting client sees a typed
+/// failure frame, never a silent first-device fallback.
 fn build_idle_preview_pipeline(
     registry: &std::sync::Mutex<DeviceRegistry>,
     platform: HardwareKind,
     publisher: &broadcast::Sender<PreviewEvent>,
-) -> Option<IdlePreviewPipeline> {
-    let devices = {
-        let guard = registry.lock().ok()?;
-        capture_video_devices(&guard)
+    input_id: &str,
+) -> IdleBuildOutcome {
+    let devices = match registry.lock() {
+        Ok(guard) => capture_video_devices(&guard),
+        Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
     };
-    let device = devices.first()?;
-    let kind = resolve_input_kind(CaptureIntent::Auto, device, &Overrides::default()).ok()?;
-    let decoder = resolve_leg_decoder(&kind, platform).ok()?;
+    let device = match select_idle_device(&devices, input_id) {
+        Ok(device) => device,
+        Err(failure) => return IdleBuildOutcome::Failed(failure),
+    };
+    let kind = match resolve_input_kind(CaptureIntent::Auto, device, &Overrides::default()) {
+        Ok(kind) => kind,
+        Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::SourceUnavailable),
+    };
+    let decoder = match resolve_leg_decoder(&kind, platform) {
+        Ok(decoder) => decoder,
+        Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
+    };
     let source = SourceSpec::build(kind);
     let spec = build_idle_preview_spec(&source, decoder.as_deref(), &IdlePreviewSpec::default());
-    let pipeline = IdlePreviewPipeline::realize(&spec).ok()?;
-    let sink = pipeline.sink()?;
+    let pipeline = match IdlePreviewPipeline::realize(&spec) {
+        Ok(pipeline) => pipeline,
+        Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
+    };
+    let Some(sink) = pipeline.sink() else {
+        return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed);
+    };
     attach_preview_publisher(&sink, publisher.clone());
-    pipeline.play().ok()?;
-    Some(pipeline)
+    match pipeline.play_bounded(IDLE_PLAY_PROBE) {
+        PlayOutcome::Playing => IdleBuildOutcome::Built(pipeline),
+        PlayOutcome::Busy => IdleBuildOutcome::Failed(PreviewSourceFailure::DeviceBusy),
+        PlayOutcome::Failed => IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
+    }
 }
 
 /// Egress one encoded MPEG-TS chunk from the appsink, never blocking on disk I/O
@@ -3723,9 +3872,11 @@ mod tests {
         build_encode_tail_spec, default_video_codec, detect_hardware_kind, device_capture_kind,
         driver_is_hdmi_rx, encoder_bitrate_property, encoder_bitrate_unit, leg_output_caps,
         resolve_hardware_kind, resolve_overrides, resolve_session_encode, resolve_video_codec,
-        resolved_encode_wire, source_kind_from_pipeline, splice_preview, streaming_status,
-        video_codec_label, ActiveEncode, Engine, Event, HardwareProbes, LegControl, PreviewLegSpec,
-        ResolvedEncode, Session, SessionFactory, SharedPreviewLeg, OUTPUT_CAPS,
+        resolved_encode_wire, select_idle_device, source_kind_from_pipeline, splice_preview,
+        streaming_status, video_codec_label, ActiveEncode, Engine, Event, HardwareProbes,
+        IdleBuildOutcome, IdlePreviewBuilder, LegControl, PreviewActivation, PreviewLegSpec,
+        PreviewSourceFailure, ResolvedEncode, Session, SessionFactory, SharedPreviewLeg,
+        OUTPUT_CAPS,
     };
 
     /// A registry holding `device` as a committed entry, hardware-free: a
@@ -4585,45 +4736,63 @@ mod tests {
         );
     }
 
+    /// A builder that counts invocations and yields the given typed failure (no
+    /// real gst object) so the director's transitions are pure-testable. Each
+    /// invocation records the applied id it was asked to build for.
+    fn counting_builder(
+        builds: Arc<std::sync::atomic::AtomicUsize>,
+        seen: Arc<parking_lot::Mutex<Vec<String>>>,
+        failure: PreviewSourceFailure,
+    ) -> IdlePreviewBuilder {
+        Box::new(move |id: &str| {
+            builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            seen.lock().push(id.to_owned());
+            IdleBuildOutcome::Failed(failure)
+        })
+    }
+
     #[test]
     fn shared_preview_leg_tracks_desired_active_without_a_leg() {
         let leg = SharedPreviewLeg::default();
         assert!(!leg.desired_active());
         assert!(!leg.has_leg());
 
-        leg.set_active(true);
+        assert_eq!(leg.activate(Some("/dev/video0")), PreviewActivation::Active);
         assert!(leg.desired_active(), "activation intent is remembered");
-        assert!(!leg.has_leg(), "set_active never conjures a leg");
+        assert!(!leg.has_leg(), "activate never conjures a program leg");
 
-        leg.set_active(false);
+        leg.deactivate();
         assert!(!leg.desired_active());
     }
 
     #[test]
     fn idle_preview_builder_runs_only_while_idle_and_desired() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::Ordering;
 
         let leg = SharedPreviewLeg::default();
-        let builds = Arc::new(AtomicUsize::new(0));
-        let builds_for_closure = Arc::clone(&builds);
-        // A builder that records each invocation and yields no pipeline (so the
-        // director never holds a gst object, keeping this a pure state-machine test)
-        // — the reconcile path still runs, which is what we assert on.
-        leg.set_idle_builder(Box::new(move || {
-            builds_for_closure.fetch_add(1, Ordering::SeqCst);
-            None
-        }));
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        leg.set_idle_builder(counting_builder(
+            Arc::clone(&builds),
+            Arc::clone(&seen),
+            PreviewSourceFailure::PipelineFailed,
+        ));
 
-        // Idle + a consumer connects → the idle builder runs.
-        leg.set_active(true);
-        assert_eq!(builds.load(Ordering::SeqCst), 1, "idle-activate builds one idle pipeline");
+        // Idle + a consumer connects with an applied source → the idle builder runs.
+        leg.activate(Some("/dev/video1"));
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "idle-activate builds one idle pipeline"
+        );
         assert!(!leg.session_active());
+        assert_eq!(seen.lock().as_slice(), ["/dev/video1"]);
 
         // A stream session starts → session mode; a re-activation must NOT build an
         // idle pipeline (the device belongs to the program graph).
-        leg.enter_session();
+        leg.enter_session().expect("no idle pipeline to suspend");
         assert!(leg.session_active());
-        leg.set_active(true);
+        leg.activate(Some("/dev/video1"));
         assert_eq!(
             builds.load(Ordering::SeqCst),
             1,
@@ -4639,30 +4808,167 @@ mod tests {
             "leaving a session re-arms the idle preview for the still-connected consumer"
         );
 
-        // The last consumer leaves → no rebuild on the next idle-activate cycle
-        // until desired flips true again.
-        leg.set_active(false);
-        assert_eq!(builds.load(Ordering::SeqCst), 2, "deactivation does not build");
+        // The last consumer leaves → no rebuild on the next cycle until a consumer
+        // reconnects.
+        leg.deactivate();
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            2,
+            "deactivation does not build"
+        );
     }
 
     #[test]
     fn leaving_a_session_without_a_consumer_does_not_build_idle() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::Ordering;
 
         let leg = SharedPreviewLeg::default();
-        let builds = Arc::new(AtomicUsize::new(0));
-        let builds_for_closure = Arc::clone(&builds);
-        leg.set_idle_builder(Box::new(move || {
-            builds_for_closure.fetch_add(1, Ordering::SeqCst);
-            None
-        }));
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        leg.set_idle_builder(counting_builder(
+            Arc::clone(&builds),
+            seen,
+            PreviewSourceFailure::PipelineFailed,
+        ));
 
-        leg.enter_session();
+        leg.enter_session().expect("nothing to suspend");
         leg.leave_session();
         assert_eq!(
             builds.load(Ordering::SeqCst),
             0,
             "no consumer wants preview, so leaving a session builds nothing"
+        );
+    }
+
+    #[test]
+    fn director_transition_table_idle_session_suspended() {
+        use std::sync::atomic::Ordering;
+
+        let leg = SharedPreviewLeg::default();
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        leg.set_idle_builder(counting_builder(
+            Arc::clone(&builds),
+            Arc::clone(&seen),
+            PreviewSourceFailure::PipelineFailed,
+        ));
+
+        // IDLE, no consumer: nothing runs.
+        assert!(!leg.session_active());
+        assert!(!leg.has_idle());
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
+
+        // IDLE → consumer connects: the idle builder is invoked for the applied id.
+        leg.activate(Some("/dev/video2"));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.lock().last().map(String::as_str), Some("/dev/video2"));
+
+        // IDLE → SESSION (enter_session): session mode, device leased away.
+        leg.enter_session().expect("no idle pipeline to suspend");
+        assert!(leg.session_active(), "entered session mode");
+        assert!(
+            !leg.has_idle(),
+            "idle pipeline suspended for the program graph"
+        );
+
+        // SESSION → IDLE (leave_session): re-arms idle for the still-connected
+        // consumer (a fresh build for the remembered applied source).
+        leg.leave_session();
+        assert!(!leg.session_active());
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            2,
+            "idle re-armed on session exit"
+        );
+        assert_eq!(
+            seen.lock().last().map(String::as_str),
+            Some("/dev/video2"),
+            "re-arm reuses the remembered applied source"
+        );
+
+        // IDLE → last consumer leaves: torn down, no rebuild.
+        leg.deactivate();
+        assert!(!leg.has_idle());
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn start_while_preview_active_suspends_before_build() {
+        use std::sync::atomic::Ordering;
+
+        // The start-while-preview-active race: a consumer is previewing idle when a
+        // stream starts. enter_session MUST take session mode + release the device
+        // BEFORE build_session opens it, and a WS-thread activate racing in during
+        // the session must NOT build a second pipeline onto the leased device.
+        let leg = SharedPreviewLeg::default();
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        leg.set_idle_builder(counting_builder(
+            Arc::clone(&builds),
+            seen,
+            PreviewSourceFailure::PipelineFailed,
+        ));
+
+        leg.activate(Some("/dev/video0"));
+        let builds_before = builds.load(Ordering::SeqCst);
+
+        leg.enter_session().expect("suspend the idle pipeline");
+        assert!(leg.session_active());
+        assert!(
+            !leg.has_idle(),
+            "device released before the program graph opens it"
+        );
+
+        // A racing WS activate during the session is absorbed as Active (program tap
+        // serves), never a second idle build contending for the leased device.
+        assert_eq!(leg.activate(Some("/dev/video0")), PreviewActivation::Active);
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            builds_before,
+            "no idle build races the program graph for the capture device"
+        );
+    }
+
+    #[test]
+    fn activate_without_applied_source_yields_no_source_applied() {
+        let leg = SharedPreviewLeg::default();
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        leg.set_idle_builder(counting_builder(
+            Arc::clone(&builds),
+            seen,
+            PreviewSourceFailure::PipelineFailed,
+        ));
+
+        // A consumer connects but CeraUI applied no source → typed failure, no build.
+        assert_eq!(
+            leg.activate(None),
+            PreviewActivation::Failed(PreviewSourceFailure::NoSourceApplied)
+        );
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            leg.last_failure(),
+            Some(PreviewSourceFailure::NoSourceApplied)
+        );
+    }
+
+    #[test]
+    fn applied_source_selection_prefers_applied_over_first_device() {
+        let devices = vec![
+            DiscoveredDevice::video("First Cam", "/dev/video0"),
+            DiscoveredDevice::video("Applied Cam", "/dev/video2"),
+        ];
+        // The applied id selects its device, NEVER the first discovered one.
+        let picked = select_idle_device(&devices, "/dev/video2").expect("applied device found");
+        assert_eq!(picked.id, "/dev/video2");
+        assert_ne!(
+            picked.id, devices[0].id,
+            "never falls back to the first device"
+        );
+        // An unknown id is a typed source-unavailable failure, not a silent fallback.
+        assert_eq!(
+            select_idle_device(&devices, "/dev/nope"),
+            Err(PreviewSourceFailure::SourceUnavailable)
         );
     }
 

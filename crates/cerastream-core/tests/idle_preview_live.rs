@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::graph::spec::{ElementSpec, GraphSpec, Link};
 use cerastream_core::graph::{Framerate, Resolution};
-use cerastream_core::preview::{build_idle_preview_spec, IdlePreviewPipeline, IdlePreviewSpec};
+use cerastream_core::preview::{
+    build_idle_preview_spec, IdlePreviewPipeline, IdlePreviewSpec, PlayOutcome,
+};
 use cerastream_core::sources::{InputKind, SourceSpec};
 
 use gstreamer as gst;
@@ -96,8 +98,12 @@ fn idle_preview_emits_real_h264_access_units_while_idle() {
     let spec = prune_to_appsink(&spec);
 
     let pipeline = IdlePreviewPipeline::realize(&spec).expect("realize idle preview pipeline");
-    let sink = pipeline.sink().expect("idle preview pipeline exposes its appsink");
-    pipeline.play().expect("idle preview pipeline reaches PLAYING");
+    let sink = pipeline
+        .sink()
+        .expect("idle preview pipeline exposes its appsink");
+    pipeline
+        .play()
+        .expect("idle preview pipeline reaches PLAYING");
 
     // Pull encoded samples until we observe a keyframe-bearing H.264 buffer, or
     // the deadline elapses. A generous deadline covers software x264 preroll.
@@ -170,8 +176,22 @@ fn idle_preview_stops_cleanly_and_is_idempotent() {
         &IdlePreviewSpec::default(),
     ));
     let pipeline = IdlePreviewPipeline::realize(&spec).expect("realize");
-    pipeline.play().expect("play");
-    pipeline.stop();
+
+    // A healthy videotestsrc pipeline reaches PLAYING (no capture to be busy) —
+    // the classification the engine maps onto the applied-source success path.
+    assert_eq!(
+        pipeline.play_bounded(Duration::from_secs(2)),
+        PlayOutcome::Playing,
+        "a healthy idle pipeline classifies as Playing, not Busy/Failed"
+    );
+
+    // The BOUNDED-NULL suspend releases the device within the join (item 6): the
+    // engine's capture-lease handoff relies on this returning true before the
+    // program graph opens the same device.
+    assert!(
+        pipeline.stop_bounded(Duration::from_secs(3)),
+        "stop_bounded reaches NULL within the bound (device released)"
+    );
     // Second stop is a no-op, not a panic — teardown/handoff can double-fire.
     pipeline.stop();
     assert_eq!(

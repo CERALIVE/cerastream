@@ -26,7 +26,10 @@ pub use framing::{AccessUnit, CodecConfig};
 pub use idle::{build_idle_preview_spec, IdlePreviewSpec};
 pub use leg::{splice_preview, PreviewEncode, PreviewLegSpec, PREVIEW_HEIGHT, PREVIEW_WIDTH};
 pub use levels::{AudioLevel, LevelThrottle};
-pub use server::{preview_bind_port, LegControl, NoopLeg, PreviewEvent, PreviewServer};
+pub use server::{
+    preview_bind_port, LegControl, NoopLeg, PreviewActivation, PreviewEvent, PreviewServer,
+    PreviewSourceFailure, PreviewTimings,
+};
 pub use session::{LegState, PreviewTier, SessionId, SessionRegistry};
 pub use webrtc::{
     IceCandidate, PreviewFailureReason, RemoteSessionError, RemoteSessionEvent,
@@ -36,7 +39,7 @@ pub use webrtc::{
 };
 
 #[cfg(feature = "gst")]
-pub use idle::IdlePreviewPipeline;
+pub use idle::{IdlePreviewPipeline, PlayOutcome};
 
 #[cfg(feature = "gst")]
 pub use leg::PreviewLeg;
