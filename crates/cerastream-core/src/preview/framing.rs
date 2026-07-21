@@ -220,9 +220,205 @@ pub fn avcc_record(sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+// --- fragmented-MP4 (MSE tier) ---------------------------------------------
+//
+// The MSE fallback tier needs a byte stream the browser can hand to a
+// `MediaSource`: one **init segment** (`ftyp`+`moov`) appended once to open the
+// `SourceBuffer`, then a run of **media segments** (`moof`+`mdat`) appended in
+// order. `mp4mux fragment-duration=…` produces exactly that shape; this splitter
+// turns its appsink output into those units, and [`mse_mime_from_init`] reads the
+// exact `avc1.PPCCLL` codec string out of the init segment so
+// `addSourceBuffer(mime)` matches the stream.
+
+/// One MSE-ready piece produced by [`Fmp4Segmenter::push`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fmp4Unit {
+    /// The `ftyp`+`moov` init segment — appended once to open the `SourceBuffer`.
+    Init(Vec<u8>),
+    /// A `moof`+`mdat` media segment — appended in order after the init.
+    Segment(Vec<u8>),
+}
+
+/// Splits a fragmented-MP4 byte stream (as emitted by `mp4mux fragment-duration`)
+/// into the init segment and the media segments a browser `SourceBuffer` needs.
+/// It buffers partial input across [`push`](Self::push) calls (the appsink hands
+/// out arbitrarily-chunked buffers) and only emits complete, top-level-box-aligned
+/// units, in order.
+#[derive(Debug, Default)]
+pub struct Fmp4Segmenter {
+    buf: Vec<u8>,
+    init_done: bool,
+}
+
+impl Fmp4Segmenter {
+    /// Append `bytes` to the internal buffer and return every complete unit now
+    /// available (zero or more), in stream order.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<Fmp4Unit> {
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while let Some(unit) = self.take_unit() {
+            out.push(unit);
+        }
+        out
+    }
+
+    /// Pop one complete unit off the front of the buffer, or `None` when more
+    /// bytes are needed.
+    fn take_unit(&mut self) -> Option<Fmp4Unit> {
+        if !self.init_done {
+            // The init segment is every box before the first `moof` (`ftyp`+`moov`,
+            // robust to a leading-box variation). We know it is complete once the
+            // `moof` box header is buffered.
+            let mut off = 0usize;
+            loop {
+                let (ty, size) = read_box(&self.buf, off)?;
+                if &ty == b"moof" {
+                    if off == 0 {
+                        return None; // no init boxes buffered yet
+                    }
+                    let init: Vec<u8> = self.buf.drain(0..off).collect();
+                    self.init_done = true;
+                    return Some(Fmp4Unit::Init(init));
+                }
+                off = off.checked_add(size)?;
+            }
+        }
+        // A media segment is a `moof` immediately followed by its `mdat`.
+        let (_moof_ty, moof_size) = read_box(&self.buf, 0)?;
+        let after_moof = moof_size;
+        let (_mdat_ty, mdat_size) = read_box(&self.buf, after_moof)?;
+        let seg_end = after_moof.checked_add(mdat_size)?;
+        if self.buf.len() < seg_end {
+            return None;
+        }
+        let seg: Vec<u8> = self.buf.drain(0..seg_end).collect();
+        Some(Fmp4Unit::Segment(seg))
+    }
+}
+
+/// Read the top-level box at `off`: `(4-byte type, total size including the
+/// 8-byte header)`. `None` when fewer than the declared bytes are buffered, or
+/// on a `size < 8` / 64-bit-largesize (`size == 1`) box `mp4mux` fragments never
+/// emit — treated as "wait for more" so the caller never spins or slices OOB.
+fn read_box(buf: &[u8], off: usize) -> Option<([u8; 4], usize)> {
+    let header_end = off.checked_add(8)?;
+    if header_end > buf.len() {
+        return None;
+    }
+    let size = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+    if size < 8 {
+        return None;
+    }
+    let mut ty = [0u8; 4];
+    ty.copy_from_slice(&buf[off + 4..off + 8]);
+    Some((ty, size))
+}
+
+/// The MSE MIME type (`video/mp4; codecs="avc1.PPCCLL"`) for an H.264 fragmented
+/// stream, with the codec string read from the init segment's `avcC` box so the
+/// browser's `addSourceBuffer(mime)` matches the actual stream. `None` when the
+/// init segment carries no `avcC` (not an H.264 fMP4).
+#[must_use]
+pub fn mse_mime_from_init(init: &[u8]) -> Option<String> {
+    // `avcC` box content: [configurationVersion:1][AVCProfileIndication:1]
+    // [profile_compatibility:1][AVCLevelIndication:1]…. The tag only appears in
+    // the `moov` of an init segment (no `mdat`), so a raw tag search is safe here.
+    let tag = init.windows(4).position(|w| w == b"avcC")?;
+    let content = tag + 4;
+    let profile = *init.get(content + 1)?;
+    let compat = *init.get(content + 2)?;
+    let level = *init.get(content + 3)?;
+    Some(format!(
+        "video/mp4; codecs=\"avc1.{profile:02x}{compat:02x}{level:02x}\""
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build a top-level MP4 box `[size:u32 BE][type][payload]`.
+    fn mp4_box(ty: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = (8 + payload.len()) as u32;
+        let mut b = Vec::with_capacity(8 + payload.len());
+        b.extend_from_slice(&size.to_be_bytes());
+        b.extend_from_slice(ty);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    /// A minimal init segment carrying an `avcC` with profile/compat/level so
+    /// [`mse_mime_from_init`] has something to parse.
+    fn synthetic_init() -> Vec<u8> {
+        let avcc = mp4_box(b"avcC", &[0x01, 0x64, 0x00, 0x28, 0xff, 0xe1]);
+        let mut moov_payload = Vec::new();
+        moov_payload.extend_from_slice(&avcc);
+        let ftyp = mp4_box(b"ftyp", b"isom");
+        let moov = mp4_box(b"moov", &moov_payload);
+        let mut init = ftyp;
+        init.extend_from_slice(&moov);
+        init
+    }
+
+    fn synthetic_fragment(marker: u8) -> Vec<u8> {
+        let moof = mp4_box(b"moof", &[marker; 4]);
+        let mdat = mp4_box(b"mdat", &[marker; 16]);
+        let mut seg = moof;
+        seg.extend_from_slice(&mdat);
+        seg
+    }
+
+    #[test]
+    fn segmenter_splits_init_then_media_segments() {
+        let init = synthetic_init();
+        let f1 = synthetic_fragment(0xa1);
+        let f2 = synthetic_fragment(0xb2);
+        let init_len = init.len();
+        let mut stream = init;
+        stream.extend_from_slice(&f1);
+        stream.extend_from_slice(&f2);
+
+        let mut seg = Fmp4Segmenter::default();
+        let units = seg.push(&stream);
+        assert_eq!(units.len(), 3, "one init + two media segments");
+        match &units[0] {
+            Fmp4Unit::Init(bytes) => assert_eq!(bytes.len(), init_len),
+            other => panic!("first unit must be the init segment, got {other:?}"),
+        }
+        assert_eq!(units[1], Fmp4Unit::Segment(f1));
+        assert_eq!(units[2], Fmp4Unit::Segment(f2));
+    }
+
+    #[test]
+    fn segmenter_reassembles_across_partial_pushes() {
+        let mut stream = synthetic_init();
+        stream.extend_from_slice(&synthetic_fragment(0xc3));
+        let mut seg = Fmp4Segmenter::default();
+        // Feed one byte at a time — a unit surfaces only once fully buffered.
+        let mut units = Vec::new();
+        for b in &stream {
+            units.extend(seg.push(std::slice::from_ref(b)));
+        }
+        assert_eq!(
+            units.len(),
+            2,
+            "init + one segment reassembled byte-by-byte"
+        );
+        assert!(matches!(units[0], Fmp4Unit::Init(_)));
+        assert!(matches!(units[1], Fmp4Unit::Segment(_)));
+    }
+
+    #[test]
+    fn mse_mime_reads_codec_from_avcc() {
+        let mime = mse_mime_from_init(&synthetic_init()).expect("mime");
+        assert_eq!(mime, "video/mp4; codecs=\"avc1.640028\"");
+    }
+
+    #[test]
+    fn mse_mime_absent_avcc_is_none() {
+        let ftyp = mp4_box(b"ftyp", b"isom");
+        assert!(mse_mime_from_init(&ftyp).is_none());
+    }
 
     /// `00 00 00 01 <sps> 00 00 00 01 <pps> 00 00 00 01 <idr>` — the shape an
     /// x264 keyframe with `config-interval=-1` emits.

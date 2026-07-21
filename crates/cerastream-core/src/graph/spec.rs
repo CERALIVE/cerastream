@@ -276,6 +276,15 @@ impl ElementSpec {
         self
     }
 
+    /// Set the GStreamer element name without assigning a semantic [`Role`] — for
+    /// an element the realizer retrieves by name (`gst::Bin::by_name`) rather than
+    /// by inferred role.
+    #[must_use]
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.name = Some(name.to_string());
+        self
+    }
+
     #[must_use]
     pub fn with_role(mut self, role: Role) -> Self {
         self.role = Some(role);

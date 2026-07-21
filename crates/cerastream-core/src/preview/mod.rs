@@ -22,8 +22,8 @@ pub mod server;
 pub mod session;
 pub mod webrtc;
 
-pub use framing::{AccessUnit, CodecConfig};
-pub use idle::{build_idle_preview_spec, IdlePreviewSpec};
+pub use framing::{mse_mime_from_init, AccessUnit, CodecConfig, Fmp4Segmenter, Fmp4Unit};
+pub use idle::{build_idle_preview_spec, mse_muxer_spec, IdlePreviewSpec};
 pub use leg::{splice_preview, PreviewEncode, PreviewLegSpec, PREVIEW_HEIGHT, PREVIEW_WIDTH};
 pub use levels::{AudioLevel, LevelThrottle};
 pub use server::{
@@ -39,7 +39,7 @@ pub use webrtc::{
 };
 
 #[cfg(feature = "gst")]
-pub use idle::{IdlePreviewPipeline, PlayOutcome};
+pub use idle::{IdleMseMuxer, IdlePreviewPipeline, PlayOutcome};
 
 #[cfg(feature = "gst")]
 pub use leg::PreviewLeg;

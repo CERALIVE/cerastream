@@ -61,8 +61,10 @@ pub fn preview_bind_port(enabled: bool, port: Option<u16>) -> Option<u16> {
 pub enum PreviewEvent {
     /// Explicit decoder init (MSE init segment, or a pre-built WebCodecs config).
     Config(CodecConfig),
-    /// An encoded access unit / media segment.
+    /// An encoded Annex-B access unit for the WebCodecs tier.
     Au(AccessUnit),
+    /// A fragmented-MP4 media segment (`moof`+`mdat`) for the MSE tier.
+    MseSegment(Vec<u8>),
     /// A per-channel audio level sample.
     Level(AudioLevel),
 }
@@ -447,37 +449,40 @@ impl PreviewServer {
                 *level_seq += 1;
                 vec![Message::text(level.to_json(*level_seq))]
             }
-            PreviewEvent::Au(au) => self.render_au(au, tier, sent_config, seen_keyframe),
+            // Annex-B access units feed the WebCodecs tier only; the MSE tier
+            // renders from `MseSegment` instead (its wire format is raw fMP4).
+            PreviewEvent::Au(au) if tier == PreviewTier::WebCodecs => {
+                self.render_au(au, sent_config, seen_keyframe)
+            }
+            PreviewEvent::Au(_) => Vec::new(),
+            // fMP4 media segments feed the MSE tier only, once its init segment
+            // (a `Config`) has opened the browser `SourceBuffer`. They are sent
+            // raw — the MSE client appends the bytes straight to the buffer.
+            PreviewEvent::MseSegment(seg) if tier == PreviewTier::Mse && *sent_config => {
+                vec![Message::binary(seg.clone())]
+            }
+            PreviewEvent::MseSegment(_) => Vec::new(),
         }
     }
 
     fn render_au(
         &self,
         au: &AccessUnit,
-        tier: PreviewTier,
         sent_config: &mut bool,
         seen_keyframe: &mut bool,
     ) -> Vec<Message> {
         let mut out = Vec::new();
         if !*sent_config {
-            match tier {
-                // Derive the WebCodecs description from the first keyframe's SPS/PPS.
-                PreviewTier::WebCodecs if au.keyframe => {
-                    if let Some(cfg) = CodecConfig::webcodecs_from_keyframe(
-                        &au.data,
-                        self.coded_width,
-                        self.coded_height,
-                    ) {
-                        out.push(Message::text(cfg.to_json()));
-                        *sent_config = true;
-                    } else {
-                        return out;
-                    }
-                }
-                // MSE must wait for the init segment (a Config event); WebCodecs
-                // must wait for a keyframe to configure from.
-                _ => return out,
+            if !au.keyframe {
+                return out;
             }
+            let Some(cfg) =
+                CodecConfig::webcodecs_from_keyframe(&au.data, self.coded_width, self.coded_height)
+            else {
+                return out;
+            };
+            out.push(Message::text(cfg.to_json()));
+            *sent_config = true;
         }
         if !*seen_keyframe {
             if au.keyframe {

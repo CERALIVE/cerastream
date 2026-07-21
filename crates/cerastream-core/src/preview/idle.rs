@@ -81,7 +81,9 @@ pub fn build_idle_preview_spec(
     // appsink carries start-code-delimited access units — the wire format the
     // WebCodecs config derivation (`webcodecs_from_keyframe`) and the browser
     // decoder expect. Without this the encoder negotiates `avc` (SPS/PPS in
-    // codec_data) and the preview never derives a config.
+    // codec_data) and the preview never derives a config. This same Annex-B
+    // stream also feeds the standalone MSE muxer (`mse_muxer_spec`) off-pipeline,
+    // so the capture path never carries the fMP4 muxer's startup latency.
     let annexb = g.push(ElementSpec::caps(
         "video/x-h264,stream-format=byte-stream,alignment=au",
     ));
@@ -97,6 +99,50 @@ pub fn build_idle_preview_spec(
             .prop("drop", "true"),
     );
     g.link(annexb, sink);
+    g
+}
+
+/// Build the standalone MSE-muxer pipeline spec: `appsrc → h264parse → mp4mux →
+/// appsink`. It is fed the SAME Annex-B access units the capture pipeline's
+/// WebCodecs appsink emits and produces the fragmented-MP4 an MSE `SourceBuffer`
+/// consumes. It runs as its OWN non-live pipeline so the fMP4 muxer's fragment
+/// buffering and aggregator startup never stall live capture or the WebCodecs
+/// tier — the reason it is not a `tee` branch of the capture graph.
+#[must_use]
+pub fn mse_muxer_spec() -> GraphSpec {
+    let mut g = GraphSpec::new();
+    let src = g.push(
+        ElementSpec::new("appsrc")
+            .with_name("mse_src")
+            .prop("is-live", "false")
+            .prop("format", "time")
+            .prop("do-timestamp", "false")
+            .prop(
+                "caps",
+                "video/x-h264,stream-format=byte-stream,alignment=au",
+            ),
+    );
+    let parse = g.push(ElementSpec::new("h264parse"));
+    g.link(src, parse);
+    let mux = g.push(
+        ElementSpec::new("mp4mux")
+            .prop("fragment-duration", "250")
+            .prop("streamable", "true"),
+    );
+    g.link(parse, mux);
+    let sink = g.push(
+        ElementSpec::new("appsink")
+            .with_name("mse_appsink")
+            .prop("sync", "false")
+            // `async=false`: the muxer is a headless non-live pipeline with no
+            // operator watching its bus, so the appsink must not gate the
+            // PAUSED→PLAYING transition on a preroll buffer — otherwise it deadlocks
+            // in PAUSED (mp4mux never aggregates → never prerolls → never PLAYING).
+            .prop("async", "false")
+            .prop("max-buffers", "16")
+            .prop("drop", "false"),
+    );
+    g.link(mux, sink);
     g
 }
 
@@ -117,7 +163,7 @@ fn idle_preview_encoder(opts: &IdlePreviewSpec) -> ElementSpec {
 }
 
 #[cfg(feature = "gst")]
-pub use live::{IdlePreviewPipeline, PlayOutcome};
+pub use live::{IdleMseMuxer, IdlePreviewPipeline, PlayOutcome};
 
 #[cfg(feature = "gst")]
 mod live {
@@ -146,9 +192,12 @@ mod live {
 
     /// A realized, self-contained idle-preview pipeline. Built on demand when a
     /// preview client connects to an idle engine, torn down when the last consumer
-    /// leaves or a stream session claims the capture device.
+    /// leaves or a stream session claims the capture device. It optionally owns a
+    /// sidecar [`IdleMseMuxer`] fed by its WebCodecs appsink, whose lifetime is
+    /// tied to this pipeline (torn down together).
     pub struct IdlePreviewPipeline {
         realized: RealizedGraph,
+        mse_muxer: Option<IdleMseMuxer>,
     }
 
     impl IdlePreviewPipeline {
@@ -162,7 +211,13 @@ mod live {
         pub fn realize(spec: &GraphSpec) -> Result<Self, GraphError> {
             Ok(Self {
                 realized: RealizedGraph::realize(spec)?,
+                mse_muxer: None,
             })
+        }
+
+        /// Attach the sidecar MSE muxer whose lifetime this pipeline owns.
+        pub fn set_mse_muxer(&mut self, muxer: IdleMseMuxer) {
+            self.mse_muxer = Some(muxer);
         }
 
         /// The underlying pipeline (state introspection / teardown checks).
@@ -238,7 +293,11 @@ mod live {
         }
 
         /// Return the pipeline to NULL, releasing the capture device. Idempotent.
+        /// Also tears down the sidecar MSE muxer so no orphan pipeline survives.
         pub fn stop(&self) {
+            if let Some(muxer) = &self.mse_muxer {
+                muxer.stop();
+            }
             let _ = self.realized.pipeline().set_state(gst::State::Null);
         }
 
@@ -250,6 +309,9 @@ mod live {
         /// (Todo 10 item 6: bounded-NULL fail-closed).
         #[must_use]
         pub fn stop_bounded(&self, timeout: Duration) -> bool {
+            if let Some(muxer) = &self.mse_muxer {
+                muxer.stop();
+            }
             let pipeline = self.realized.pipeline().clone();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -262,6 +324,68 @@ mod live {
     }
 
     impl Drop for IdlePreviewPipeline {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    /// A standalone, non-live fragmented-MP4 muxer pipeline
+    /// (`appsrc → h264parse → mp4mux → appsink`, [`super::mse_muxer_spec`]). It is
+    /// fed the Annex-B access units the capture pipeline's WebCodecs appsink
+    /// emits and produces the fMP4 an MSE `SourceBuffer` consumes. Running it as a
+    /// separate pipeline keeps the fMP4 muxer's fragment buffering and aggregator
+    /// startup off the live capture path.
+    pub struct IdleMseMuxer {
+        realized: RealizedGraph,
+        src: gst_app::AppSrc,
+    }
+
+    impl IdleMseMuxer {
+        /// Realize and START the muxer pipeline. It is non-live, so it reaches
+        /// PLAYING immediately and processes each pushed access unit on demand.
+        ///
+        /// # Errors
+        /// Propagates [`GraphError`] from realization, or returns
+        /// [`GraphError::MissingElement`] if the `appsrc` is not present.
+        pub fn start(spec: &GraphSpec) -> Result<Self, GraphError> {
+            let realized = RealizedGraph::realize(spec)?;
+            let src = realized
+                .pipeline()
+                .by_name("mse_src")
+                .and_then(|e| e.dynamic_cast::<gst_app::AppSrc>().ok())
+                .ok_or_else(|| GraphError::MissingElement("appsrc".to_string()))?;
+            realized
+                .pipeline()
+                .set_state(gst::State::Playing)
+                .map_err(|_| GraphError::MissingElement("mp4mux".to_string()))?;
+            Ok(Self { realized, src })
+        }
+
+        /// The muxer's fMP4 `appsink` — the publisher pumps its byte stream to
+        /// MSE-tier consumers.
+        #[must_use]
+        pub fn sink(&self) -> Option<gst_app::AppSink> {
+            self.realized
+                .pipeline()
+                .by_name("mse_appsink")
+                .and_then(|e| e.dynamic_cast::<gst_app::AppSink>().ok())
+        }
+
+        /// A clone of the muxer's `appsrc` — the capture pipeline's WebCodecs
+        /// appsink callback pushes Annex-B access units into it.
+        #[must_use]
+        pub fn src(&self) -> gst_app::AppSrc {
+            self.src.clone()
+        }
+
+        /// Return the muxer pipeline to NULL. Idempotent.
+        pub fn stop(&self) {
+            let _ = self.src.end_of_stream();
+            let _ = self.realized.pipeline().set_state(gst::State::Null);
+        }
+    }
+
+    impl Drop for IdleMseMuxer {
         fn drop(&mut self) {
             self.stop();
         }
@@ -380,21 +504,42 @@ mod tests {
             resolution: None,
             framerate: None,
         });
-        // Every element except the terminal appsink is the `from` of some link,
-        // and every element except the source head is the `to` of some link — a
-        // single connected linear chain with no dangling elements.
-        let sink_idx = g
-            .elements
-            .iter()
-            .position(|e| e.factory == "appsink")
-            .expect("appsink present");
-        for (i, _) in g.elements.iter().enumerate() {
-            if i != sink_idx {
+        // Every non-terminal element is the `from` of some link. The two appsinks
+        // (WebCodecs + MSE) are the terminals; every other element must feed
+        // downstream — no dangling elements across the tee'd graph.
+        for (i, e) in g.elements.iter().enumerate() {
+            if e.factory != "appsink" {
                 assert!(
                     g.links.iter().any(|l| l.from == i),
-                    "element {i} has no outgoing link"
+                    "element {i} ({}) has no outgoing link",
+                    e.factory
                 );
             }
         }
+    }
+
+    #[test]
+    fn mse_muxer_spec_is_appsrc_to_mp4mux_to_appsink() {
+        let g = mse_muxer_spec();
+        let src = g
+            .elements
+            .iter()
+            .find(|e| e.factory == "appsrc" && e.name.as_deref() == Some("mse_src"))
+            .expect("the MSE muxer is fed by a named appsrc");
+        assert_eq!(
+            src.prop_value("caps"),
+            Some("video/x-h264,stream-format=byte-stream,alignment=au"),
+            "the appsrc takes the same Annex-B the WebCodecs appsink emits"
+        );
+        assert!(
+            g.elements.iter().any(|e| e.factory == "mp4mux"),
+            "the MSE muxer needs an fMP4 muxer"
+        );
+        let sink = g
+            .elements
+            .iter()
+            .find(|e| e.factory == "appsink" && e.name.as_deref() == Some("mse_appsink"))
+            .expect("the MSE muxer terminates in an appsink named mse_appsink");
+        assert_eq!(sink.name.as_deref(), Some("mse_appsink"));
     }
 }
