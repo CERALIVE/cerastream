@@ -25,14 +25,14 @@ use cerastream_ipc::constants::{PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VE
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
 use cerastream_ipc::events::{ActiveEncode, DeviceChange, Event, EventEnvelope};
 use cerastream_ipc::messages::{
-    AppliedBitrate, BalancerAlgorithm, BitrateConfig, BitrateRangeCaps, CaptureCap, CaptureDevice,
-    CaptureDeviceKind, EncoderCaps, EventTopic, GetCapabilitiesResult, HelloParams, HelloResult,
-    InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
-    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadAudioConfig,
-    ReloadBitrate, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
-    SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
+    AppliedBitrate, BalancerAlgorithm, BitrateConfig, BitrateControl, BitrateRangeCaps, CaptureCap,
+    CaptureDevice, CaptureDeviceKind, EncoderCaps, EventTopic, GetCapabilitiesResult, HelloParams,
+    HelloResult, InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass,
+    PlatformCaps, PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport,
+    ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
+    SetBitrateResult, SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
     SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult,
-    SwitchInputParams, SwitchInputResult, VideoSourceCap,
+    SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 
@@ -165,6 +165,7 @@ fn sample_start_params() -> StartParams {
         resolution: None,
         framerate: None,
         audio: None,
+        video_passthrough: Some(VideoPassthrough::Auto),
     }
 }
 
@@ -260,6 +261,8 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         "reload-config",
         &ReloadConfigResult {
             applied: reload.clone(),
+            bitrate_control: Some(BitrateControl::Encoder),
+            reason: None,
         },
     );
 
@@ -269,6 +272,8 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         "set-bitrate",
         &SetBitrateResult {
             applied: AppliedBitrate { max_bitrate: 6000 },
+            bitrate_control: Some(BitrateControl::Encoder),
+            reason: None,
         },
     );
 
@@ -394,6 +399,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             profile_catalog_version: Some("1.0.0".into()),
             preview: None,
             network_embedded_audio: None,
+            features: Some(vec!["video-passthrough".into()]),
         },
     );
 
@@ -417,6 +423,9 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 active_input: Some("video0".into()),
                 decoder: Some("mppvideodec".into()),
                 input_codec: Some("h264".into()),
+                passthrough: Some(false),
+                gop_probe_outcome: Some("skipped".into()),
+                gop_probe_ms: None,
             }),
         }),
     );

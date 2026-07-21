@@ -1,0 +1,1 @@
+libuvch264src index=0 ! video/x-h264,width=1920,height=1080,framerate=30/1 ! h264parse config-interval=-1 ! queue ! mpegtsmux alignment=7 name=mux ! appsink name=appsink

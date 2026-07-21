@@ -37,6 +37,20 @@ export type PreviewTier = z.infer<typeof previewTierSchema>;
 export const videoCodecSchema = z.enum(["h264", "h265"]);
 export type VideoCodec = z.infer<typeof videoCodecSchema>;
 
+// Same-codec passthrough policy (0.5.0, additive). Absent ⇒ "auto". "auto" =
+// passthrough only when adaptive bitrate is inactive and eligibility holds;
+// "force" = passthrough whenever eligible (typed start failure otherwise);
+// "off" = always transcode. See schema.md and the engine's layer-C matrix.
+export const videoPassthroughSchema = z.enum(["auto", "force", "off"]);
+export type VideoPassthrough = z.infer<typeof videoPassthroughSchema>;
+
+// Which surface owns the running bitrate, reported additively on a set-bitrate /
+// reload-config response (0.5.0). "encoder" = applied; "source-fixed" = a
+// passthrough graph fixes the bitrate at the source, so the request was NOT
+// applied (paired with reason "passthrough").
+export const bitrateControlSchema = z.enum(["encoder", "source-fixed"]);
+export type BitrateControl = z.infer<typeof bitrateControlSchema>;
+
 // Engine-typed capture-device family (0.4.0, additive). CeraUI groups a device
 // by the engine's resolved kind (a UVC/USB dongle is uvc_h264/mjpeg, never
 // mislabeled HDMI). Absent ⇒ CeraUI falls back to a bus/name heuristic.
@@ -115,6 +129,7 @@ export const cerastreamConfigSchema = z.object({
 	resolution: z.string().optional(), // additive (0.4.0): "WxH" pixel form (never a UI token)
 	framerate: z.number().optional(), // additive (0.4.0): fps as a number, e.g. 29.97
 	audio: audioConfigSchema.optional(), // additive (0.4.0): audio device/codec/signed delay
+	video_passthrough: videoPassthroughSchema.optional(), // additive (0.5.0): auto|force|off; absent ⇒ auto
 });
 export type CerastreamConfig = z.infer<typeof cerastreamConfigSchema>;
 export type PartialCerastreamConfig = z.input<typeof cerastreamConfigSchema>;

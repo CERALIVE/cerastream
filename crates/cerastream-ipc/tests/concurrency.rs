@@ -50,13 +50,19 @@ impl EngineControl for NoopEngine {
         &self,
         p: ReloadConfigParams,
     ) -> Result<ReloadConfigResult, EngineError> {
-        Ok(ReloadConfigResult { applied: p })
+        Ok(ReloadConfigResult {
+            applied: p,
+            bitrate_control: None,
+            reason: None,
+        })
     }
     async fn set_bitrate(&self, p: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
         Ok(SetBitrateResult {
             applied: AppliedBitrate {
                 max_bitrate: p.max_bitrate,
             },
+            bitrate_control: None,
+            reason: None,
         })
     }
     async fn switch_input(&self, p: SwitchInputParams) -> Result<SwitchInputResult, EngineError> {
@@ -114,6 +120,7 @@ impl EngineControl for NoopEngine {
             profile_catalog_version: None,
             preview: None,
             network_embedded_audio: None,
+            features: None,
         })
     }
 }

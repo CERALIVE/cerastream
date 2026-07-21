@@ -41,5 +41,8 @@
     "classic",
     "low-latency-fec"
   ],
-  "profile_catalog_version": "1.0.0"
+  "profile_catalog_version": "1.0.0",
+  "features": [
+    "video-passthrough"
+  ]
 }

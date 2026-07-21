@@ -155,6 +155,8 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Task | Location |
 |------|----------|
 | Programmatic pipeline graph builder | `crates/cerastream-core/src/graph/` (`builder` → `GraphSpec` → `realize`) |
+| Same-codec passthrough graph (no decode/re-encode) | `crates/cerastream-core/src/graph/builder.rs::build_passthrough`; golden fixtures `tests/fixtures/passthrough/` + `crates/cerastream-core/tests/passthrough_fixtures.rs` |
+| Passthrough session mode + eligibility (layers A/B/C) | `crates/cerastream/src/engine.rs` (`SessionMode`, `libuvc_matched_kind`, `static_passthrough_eligibility`, `decide_passthrough`, `probe_gop`, `build_passthrough_session`); see "SAME-CODEC PASSTHROUGH" below |
 | Capture-source builders + hotplug device registry | `crates/cerastream-core/src/sources/` (`spec` builders · `registry` · `monitor`) |
 | Input switching + failover state machine | `crates/cerastream-core/src/switching/` (`state` FSM · `engine` policy · `policy` · `graph` live video `fallbackswitch` · `audio_graph` live audio `fallbackswitch`, gated ≥2 audio sources); spec = [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 Diagram 3. Soak/failover evidence: `cargo run --example switch-soak [-- --failover]` |
 | Graph equivalence vs the 126 golden fixtures | `crates/cerastream-core/tests/golden_fixtures.rs` + [`tests/fixtures/WAIVERS.md`](tests/fixtures/WAIVERS.md) |
@@ -305,6 +307,55 @@ listed in `get-capabilities` and must not be documented as a supported source. T
 n100 parity baseline is adjusted to exclude Decklink. Tracked follow-up: Restore
 Decklink capture in cerastream (add `InputKind::Decklink`, builder, and HAL profile
 entry). See also [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md).
+
+## SAME-CODEC PASSTHROUGH (Todo 16) [EXISTS]
+
+A same-codec passthrough graph muxes a compressed UVC capture straight into the
+program with **no decoder and no encoder** — `source → h26xparse(config-interval=-1)
+→ queue → mpegtsmux → appsink` (`graph::build_passthrough`). It replaces today's
+mandatory decode→re-encode for the H.264-device→H.264-output (and H.265→H.265) case.
+Two coordinated layers plus a schema contract:
+
+- **(A) Codec-matched capture** — for the dual-codec `libuvch264src` device the
+  engine picks the capture format matching the requested output codec
+  (`libuvc_matched_kind`): output H.265 + device offers H.265 ⇒ capture H.265; output
+  H.264 + device offers H.264 ⇒ capture H.264. This eliminates a CROSS-codec transcode
+  and enables passthrough. When the device offers only one compressed codec, that one
+  is used (a genuine cross-codec transcode if it differs from the output).
+- **(B) Passthrough SESSION MODE** — a real `SessionMode { Transcode | Passthrough }`
+  (`Session::mode`). In `Passthrough`: the encoder handle is `None`, there is no
+  `fallbackswitch`/test-pattern fallback leg (a source failure ⇒ typed session error,
+  never a silent pattern switch), the adaptive-bitrate thread is NOT started while the
+  BUS watch (error/EOS) IS (`spawn_threads` split), every `switch-input` fails with the
+  ONE machine-stable typed reason `passthrough-restart-required`, `set-bitrate` and any
+  bitrate-bearing `reload-config` return the typed non-applied result
+  (`bitrate_control: "source-fixed"` + `reason: "passthrough"`), and streaming preview
+  is unavailable (no encoder to tap) — the preview server reports `passthrough-active`.
+- **(C) Passthrough↔adaptive-bitrate policy** — config `video_passthrough:
+  "auto"|"force"|"off"` on `start` (additive; absent ⇒ `auto`). `auto` = passthrough
+  ONLY when adaptive bonded bitrate is inactive (fixed-bitrate session) AND eligibility
+  holds; with adaptive active it RESOLVES TO TRANSCODE (codec-matched, same-codec).
+  `force` = passthrough whenever eligible, else the stream start FAILS TYPED
+  (`cerastream.params.invalid` naming the reason) — never a silent transcode. `off` =
+  always transcode. Eligibility gates (`static_passthrough_eligibility` + the
+  `decide_passthrough` matrix): same codec, overlay off, requested caps ⊆ device caps,
+  compressed UVC kind, AND a MEASURED keyframe-cadence preflight — static caps cannot
+  authorize passthrough, so `probe_gop` runs a bounded (≤4 s) parse-only capture and
+  classifies ELIGIBLE (keyframe interval ≤ 2 s) / INELIGIBLE (`gop-too-long`) /
+  UNKNOWN (`gop-unknown`), fail-closed. `auto` × {ineligible,unknown} ⇒ transcode
+  (logged); `force` × {ineligible,unknown} ⇒ typed start failure naming the reason;
+  `off` ⇒ probe not run. Probe duration + outcome are reported in `active_encode`.
+- **Schema (additive, 0.5.0)** — `start.video_passthrough`; `active_encode.passthrough`
+  + `gop_probe_outcome` + `gop_probe_ms`; `set-bitrate`/`reload-config` result
+  `bitrate_control` + `reason`; `get-capabilities.features` (fail-closed negotiation,
+  `ENGINE_FEATURES = ["video-passthrough"]`). MJPEG/raw/network graphs are UNCHANGED
+  (decode+encode mandatory). The npm binding is committed but **NOT published**.
+
+Anti-patterns: never passthrough with overlay on or a forced scale/rate change; never
+let the adaptive-bitrate loop silently think it adapted during passthrough; never let
+`force` silently transcode; never add elements to the MJPEG/raw graphs; do not
+implement UVC XU bitrate control (the documented future unlock for adaptive passthrough
+— gstlibuvch264src has no bitrate property today).
 
 ## ANTI-PATTERNS
 

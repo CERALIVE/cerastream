@@ -15,5 +15,6 @@
     "max_bitrate": 6000,
     "balancer": "adaptive"
   },
-  "input_id": "video0"
+  "input_id": "video0",
+  "video_passthrough": "auto"
 }

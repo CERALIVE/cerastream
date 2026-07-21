@@ -345,7 +345,11 @@ mod tests {
             &self,
             p: ReloadConfigParams,
         ) -> Result<ReloadConfigResult, EngineError> {
-            Ok(ReloadConfigResult { applied: p })
+            Ok(ReloadConfigResult {
+                applied: p,
+                bitrate_control: None,
+                reason: None,
+            })
         }
         async fn set_bitrate(&self, p: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
             if let Some(ceiling) = self.max_bitrate_ceiling {
@@ -361,6 +365,8 @@ mod tests {
                 applied: AppliedBitrate {
                     max_bitrate: p.max_bitrate,
                 },
+                bitrate_control: None,
+                reason: None,
             })
         }
         async fn switch_input(
@@ -437,6 +443,7 @@ mod tests {
                 profile_catalog_version: None,
                 preview: None,
                 network_embedded_audio: None,
+                features: None,
             })
         }
     }

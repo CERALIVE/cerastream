@@ -3,12 +3,14 @@ import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 
-// 0.4.0 additive-contract guards. These prove the schema version moved in
-// lockstep across both languages, that every 0.4.0 field survives a full Zod
+// 0.4.0 + 0.5.0 additive-contract guards. These prove the schema version moved in
+// lockstep across both languages, that every additive field survives a full Zod
 // parse (Zod strips UNKNOWN keys — these known keys must be retained), that
-// 0.3.0 ⇆ 0.4.0 payloads interoperate both directions, and that the TS Zod field
-// set matches the Rust serde field set for every 0.4.0 addition (the drift guard
-// the `transports` raw-read footgun exists for).
+// older ⇆ newer payloads interoperate both directions, and that the TS Zod field
+// set matches the Rust serde field set for every addition (the drift guard the
+// `transports` raw-read footgun exists for). 0.5.0 adds the same-codec passthrough
+// contract (video_passthrough, features, active_encode.passthrough + GOP telemetry,
+// and the non-applied set-bitrate/reload-config fields).
 
 import { SCHEMA_VERSION } from "../src/constants.js";
 import { activeEncodeSchema, statusEventSchema } from "../src/events.js";
@@ -16,6 +18,8 @@ import {
 	getCapabilitiesResultSchema,
 	previewAvailabilitySchema,
 	reloadConfigParamsSchema,
+	reloadConfigResultSchema,
+	setBitrateResultSchema,
 } from "../src/messages.js";
 import {
 	audioConfigSchema,
@@ -25,9 +29,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, "..", "fixtures", "ipc");
 
-describe("schema version is 0.4.0 in lockstep across languages", () => {
-	test("the TS constant is 0.4.0", () => {
-		expect(SCHEMA_VERSION).toBe("0.4.0");
+describe("schema version is 0.5.0 in lockstep across languages", () => {
+	test("the TS constant is 0.5.0", () => {
+		expect(SCHEMA_VERSION).toBe("0.5.0");
 	});
 
 	test("the Rust-emitted conformance manifest agrees", () => {
@@ -53,6 +57,9 @@ const ADDED_0_4_0_FIELDS = {
 		"active_input",
 		"decoder",
 		"input_codec",
+		"passthrough",
+		"gop_probe_outcome",
+		"gop_probe_ms",
 	],
 	preview: ["enabled", "port", "bound"],
 } as const;
@@ -98,6 +105,89 @@ describe("TS Zod field set matches the Rust serde field set (0.4.0 additions)", 
 			[...ADDED_0_4_0_FIELDS.preview].sort(),
 		);
 		expect(Object.keys(getCapabilitiesResultSchema.shape)).toContain("preview");
+	});
+});
+
+// The 0.5.0 additive passthrough contract, per owning schema — the field set the
+// Rust serde types added for same-codec passthrough. These are additive-optional,
+// so a 0.4.0 payload still parses (proven below).
+describe("TS Zod field set matches the Rust serde field set (0.5.0 passthrough additions)", () => {
+	test("StartParams / cerastreamConfig carries video_passthrough", () => {
+		expect(Object.keys(cerastreamConfigSchema.shape)).toContain(
+			"video_passthrough",
+		);
+	});
+
+	test("get-capabilities carries the features negotiation array", () => {
+		expect(Object.keys(getCapabilitiesResultSchema.shape)).toContain(
+			"features",
+		);
+	});
+
+	test("ActiveEncode carries passthrough + GOP-probe telemetry", () => {
+		const keys = Object.keys(activeEncodeSchema.shape);
+		expect(keys).toContain("passthrough");
+		expect(keys).toContain("gop_probe_outcome");
+		expect(keys).toContain("gop_probe_ms");
+	});
+
+	test("set-bitrate / reload-config results carry the non-applied fields", () => {
+		expect(Object.keys(setBitrateResultSchema.shape)).toContain(
+			"bitrate_control",
+		);
+		expect(Object.keys(setBitrateResultSchema.shape)).toContain("reason");
+		expect(Object.keys(reloadConfigResultSchema.shape)).toContain(
+			"bitrate_control",
+		);
+	});
+});
+
+describe("0.5.0 passthrough fields parse and round-trip", () => {
+	test("a passthrough active_encode + non-applied set-bitrate parse", () => {
+		const status = statusEventSchema.parse({
+			type: "status",
+			seq: 1,
+			state: "streaming",
+			streaming: true,
+			active_encode: {
+				codec: "h265",
+				resolution: "1920x1080",
+				framerate: 30,
+				active_input: "video1",
+				input_codec: "h265",
+				passthrough: true,
+				gop_probe_outcome: "eligible",
+				gop_probe_ms: 1200,
+			},
+		});
+		expect(status.active_encode?.passthrough).toBe(true);
+		expect(status.active_encode?.gop_probe_outcome).toBe("eligible");
+
+		const bitrate = setBitrateResultSchema.parse({
+			applied: { max_bitrate: 6000 },
+			bitrate_control: "source-fixed",
+			reason: "passthrough",
+		});
+		expect(bitrate.bitrate_control).toBe("source-fixed");
+		expect(bitrate.reason).toBe("passthrough");
+	});
+
+	test("a 0.4.0 active_encode (no passthrough fields) still parses", () => {
+		const status = statusEventSchema.parse({
+			type: "status",
+			seq: 1,
+			state: "streaming",
+			streaming: true,
+			active_encode: {
+				codec: "h265",
+				resolution: "1920x1080",
+				framerate: 29.97,
+				active_input: "video0",
+				decoder: "mppvideodec",
+			},
+		});
+		expect(status.active_encode?.passthrough).toBeUndefined();
+		expect(status.active_encode?.gop_probe_outcome).toBeUndefined();
 	});
 });
 

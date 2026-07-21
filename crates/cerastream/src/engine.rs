@@ -61,13 +61,14 @@ use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{ActiveEncode, Event};
 use cerastream_ipc::messages::{
-    clamp_audio_delay_ms_signed, AppliedBitrate, AudioConfig, BalancerAlgorithm, BitrateRangeCaps,
-    CaptureCap, CaptureDevice, CaptureDeviceKind, EncoderCaps, GetCapabilitiesResult,
-    LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
-    PreviewAvailability, PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport,
-    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams,
-    StartResult, StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult,
-    SwitchInputParams, SwitchInputResult, VideoCodec as WireVideoCodec, VideoSourceCap,
+    clamp_audio_delay_ms_signed, AppliedBitrate, AudioConfig, BalancerAlgorithm, BitrateControl,
+    BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, EncoderCaps,
+    GetCapabilitiesResult, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass,
+    PlatformCaps, PreviewAvailability, PreviewSessionParams, PreviewSessionResult, PreviewTier,
+    PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
+    StartParams, StartResult, StopParams, StopResult, StreamState, SwitchAudioParams,
+    SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoCodec as WireVideoCodec,
+    VideoPassthrough, VideoSourceCap,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::{
@@ -702,19 +703,58 @@ fn capture_intent_from_pipeline(pipeline: &str) -> Result<CaptureIntent, EngineE
 }
 
 /// Resolve the concrete ingest [`InputKind`] for one discovered device under a
-/// capture intent: an explicit format-specific intent wins over the probed caps; an
-/// `Auto` intent resolves the family from the caps.
+/// capture intent (layer A codec-matched): an explicit format-specific intent wins
+/// over the probed caps; an `Auto` intent resolves the family from the caps. For a
+/// dual-codec `libuvch264src` device the resolved codec PREFERS the one matching
+/// the requested output `video` codec so a same-codec path (passthrough or
+/// same-codec transcode) is possible instead of a needless cross-codec transcode.
 fn resolve_input_kind(
     intent: CaptureIntent,
     device: &DiscoveredDevice,
     overrides: &Overrides,
+    video: VideoCodec,
 ) -> Result<InputKind, EngineError> {
     match intent {
         CaptureIntent::TestPattern => Err(EngineError::ParamsInvalid(
             "test-pattern intent has no discoverable capture device".to_string(),
         )),
-        CaptureIntent::Auto => auto_input_kind(device, overrides),
-        CaptureIntent::Explicit(source) => explicit_input_kind(source, device, overrides),
+        CaptureIntent::Auto => auto_input_kind(device, overrides, video),
+        CaptureIntent::Explicit(source) => explicit_input_kind(source, device, overrides, video),
+    }
+}
+
+/// Codec-matched capture selection for a dual-codec `libuvch264src` device (layer
+/// A): prefer the device format matching the requested OUTPUT `video` codec when
+/// the device advertises it, so a same-codec path is possible — output H.265 +
+/// device offers H.265 ⇒ capture H.265; output H.264 + device offers H.264 ⇒
+/// capture H.264. When the device advertises only ONE compressed codec, that one is
+/// used (a genuine cross-codec transcode when it differs from the output). H.265 is
+/// preferred as the fallback (least USB bandwidth), matching the auto policy.
+fn libuvc_matched_kind(
+    video: VideoCodec,
+    device: &DiscoveredDevice,
+    overrides: &Overrides,
+) -> InputKind {
+    let offers = |mt: &str| device.caps_summary.media_types.iter().any(|m| m == mt);
+    let offers_h265 = offers("video/x-h265");
+    let offers_h264 = offers("video/x-h264");
+    let use_h265 = match video {
+        VideoCodec::H265 => offers_h265,
+        VideoCodec::X264 | VideoCodec::H264 => !offers_h264 && offers_h265,
+    };
+    if use_h265 {
+        InputKind::UvcH265 {
+            index: None,
+            resolution: overrides.resolution,
+            framerate: overrides.framerate,
+        }
+    } else {
+        InputKind::UvcH264 {
+            index: None,
+            resolution: overrides.resolution,
+            framerate: overrides.framerate,
+            profile_high: false,
+        }
     }
 }
 
@@ -722,6 +762,7 @@ fn explicit_input_kind(
     source: SourceKind,
     device: &DiscoveredDevice,
     overrides: &Overrides,
+    video: VideoCodec,
 ) -> Result<InputKind, EngineError> {
     let path = device.path.clone();
     let resolution = overrides.resolution;
@@ -736,12 +777,9 @@ fn explicit_input_kind(
             resolution,
             framerate,
         },
-        SourceKind::LibuvcH264 => InputKind::UvcH264 {
-            index: None,
-            resolution,
-            framerate,
-            profile_high: false,
-        },
+        // The `libuvch264` source id is the dual-codec UVC camera: pick the capture
+        // codec matching the output (layer A), never a fixed H.264.
+        SourceKind::LibuvcH264 => libuvc_matched_kind(video, device, overrides),
         SourceKind::UvcH265 => InputKind::UvcH265 {
             index: None,
             resolution,
@@ -764,22 +802,16 @@ fn explicit_input_kind(
 fn auto_input_kind(
     device: &DiscoveredDevice,
     overrides: &Overrides,
+    video: VideoCodec,
 ) -> Result<InputKind, EngineError> {
     let path = device.path.clone();
     let resolution = overrides.resolution;
     let framerate = overrides.framerate;
     let kind = match capture_family_from_caps(&device.caps_summary) {
-        Some(CaptureFamily::UvcH265) => InputKind::UvcH265 {
-            index: None,
-            resolution,
-            framerate,
-        },
-        Some(CaptureFamily::UvcH264) => InputKind::UvcH264 {
-            index: None,
-            resolution,
-            framerate,
-            profile_high: false,
-        },
+        // A compressed UVC family: codec-matched to the output (layer A).
+        Some(CaptureFamily::UvcH265 | CaptureFamily::UvcH264) => {
+            libuvc_matched_kind(video, device, overrides)
+        }
         Some(CaptureFamily::Mjpeg) => InputKind::Mjpeg {
             device: path,
             resolution,
@@ -812,11 +844,327 @@ fn capture_input_codec_token(kind: &InputKind) -> Option<String> {
     input_kind_decoder_codec(kind).map(|codec| decoder_codec_token(codec).to_string())
 }
 
+/// Whether a session builds a same-codec passthrough graph or today's transcode
+/// graph. A `Passthrough` session stores no encoder, starts no bitrate thread, has
+/// no fallbackswitch, and reports `active_encode.passthrough = true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionMode {
+    Transcode,
+    Passthrough,
+}
+
+/// A static (pre-probe) passthrough ineligibility reason. Each maps to a
+/// machine-stable token the `force` typed start failure names, and the `auto` path
+/// logs before resolving to transcode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassthroughIneligible {
+    /// The source is not a compressed UVC capture (raw / MJPEG / network / test).
+    NotCompressed,
+    /// The capture codec differs from the requested output codec (layer A could
+    /// not match — the device does not offer the output codec).
+    CrossCodec,
+    /// The bitrate overlay is on, so a `textoverlay` must be composited (needs decode).
+    OverlayEnabled,
+    /// A forced scale/rate change (requested caps ⊄ the device's advertised caps).
+    CapsChange,
+    /// The MEASURED keyframe cadence exceeds 2 s (`gop-too-long`).
+    GopTooLong,
+    /// The GOP preflight could not be run/observed (`gop-unknown`).
+    GopUnknown,
+}
+
+impl PassthroughIneligible {
+    /// The machine-stable reason token CeraUI switches on.
+    fn reason(self) -> &'static str {
+        match self {
+            PassthroughIneligible::NotCompressed => "not-compressed",
+            PassthroughIneligible::CrossCodec => "cross-codec",
+            PassthroughIneligible::OverlayEnabled => "overlay-enabled",
+            PassthroughIneligible::CapsChange => "caps-change",
+            PassthroughIneligible::GopTooLong => "gop-too-long",
+            PassthroughIneligible::GopUnknown => "gop-unknown",
+        }
+    }
+}
+
+/// The outcome of the bounded GOP preflight probe. `duration_ms` is the wall-clock
+/// the probe spent observing the capture, recorded in `active_encode.gop_probe_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GopProbe {
+    /// Observed keyframe interval ≤ 2 s with in-band parameter sets — passthrough OK.
+    Eligible { duration_ms: u64 },
+    /// Observed keyframe interval > 2 s (`gop-too-long`).
+    Ineligible { duration_ms: u64 },
+    /// Could not observe a cadence (build/timeout/error) — `gop-unknown`, fail-closed.
+    Unknown { duration_ms: u64 },
+}
+
+/// The resolved passthrough decision (layer C). Either build a passthrough graph
+/// for the compressed capture `kind`, or build today's transcode graph — carrying
+/// the GOP-probe telemetry (`active_encode.gop_probe_outcome` / `gop_probe_ms`) and
+/// a human `log_reason` the engine prints. A `force`-ineligible case is NOT here —
+/// it is an `Err(PassthroughIneligible)` from [`decide_passthrough`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PassthroughDecision {
+    Passthrough {
+        kind: InputKind,
+        gop_probe_ms: u64,
+    },
+    Transcode {
+        gop_probe_outcome: &'static str,
+        gop_probe_ms: Option<u64>,
+        log_reason: &'static str,
+    },
+}
+
+/// Resolve the passthrough decision from the mode × adaptive × static-eligibility ×
+/// GOP-probe matrix (layer C). PURE: the caller injects `static_result` (the static
+/// gates) and a `probe` closure (run only when a probe could change the outcome), so
+/// the whole matrix is unit-testable without hardware.
+///
+/// - `off` ⇒ transcode, probe NOT run.
+/// - `auto`: static-ineligible ⇒ transcode (logged); adaptive active ⇒ transcode
+///   (probe NOT run); else probe — eligible ⇒ passthrough, ineligible/unknown ⇒
+///   transcode (logged with the GOP outcome).
+/// - `force`: static-ineligible ⇒ `Err(reason)` (typed start failure); else probe —
+///   eligible ⇒ passthrough, ineligible ⇒ `Err(GopTooLong)`, unknown ⇒
+///   `Err(GopUnknown)`. `force` NEVER silently transcodes.
+fn decide_passthrough(
+    mode: VideoPassthrough,
+    adaptive_active: bool,
+    static_result: Result<InputKind, PassthroughIneligible>,
+    probe: impl FnOnce() -> GopProbe,
+) -> Result<PassthroughDecision, PassthroughIneligible> {
+    let transcode = |outcome: &'static str, ms: Option<u64>, why: &'static str| {
+        Ok(PassthroughDecision::Transcode {
+            gop_probe_outcome: outcome,
+            gop_probe_ms: ms,
+            log_reason: why,
+        })
+    };
+    match mode {
+        VideoPassthrough::Off => transcode("skipped", None, "passthrough-off"),
+        VideoPassthrough::Auto => match static_result {
+            Err(reason) => transcode("skipped", None, reason.reason()),
+            Ok(_) if adaptive_active => transcode("skipped", None, "adaptive-active"),
+            Ok(kind) => match probe() {
+                GopProbe::Eligible { duration_ms } => Ok(PassthroughDecision::Passthrough {
+                    kind,
+                    gop_probe_ms: duration_ms,
+                }),
+                GopProbe::Ineligible { duration_ms } => {
+                    transcode("ineligible", Some(duration_ms), "gop-too-long")
+                }
+                GopProbe::Unknown { duration_ms } => {
+                    transcode("unknown", Some(duration_ms), "gop-unknown")
+                }
+            },
+        },
+        VideoPassthrough::Force => {
+            let kind = static_result?;
+            match probe() {
+                GopProbe::Eligible { duration_ms } => Ok(PassthroughDecision::Passthrough {
+                    kind,
+                    gop_probe_ms: duration_ms,
+                }),
+                GopProbe::Ineligible { .. } => Err(PassthroughIneligible::GopTooLong),
+                GopProbe::Unknown { .. } => Err(PassthroughIneligible::GopUnknown),
+            }
+        }
+    }
+}
+
+/// The GStreamer media type a compressed capture `kind` delivers pre-decode, used
+/// for the same-codec and caps-subset passthrough gates.
+fn passthrough_media_type(kind: &InputKind) -> Option<&'static str> {
+    match kind {
+        InputKind::UvcH264 { .. } => Some("video/x-h264"),
+        InputKind::UvcH265 { .. } => Some("video/x-h265"),
+        _ => None,
+    }
+}
+
+/// Whether the device can produce the requested (resolution, framerate) NATIVELY
+/// for `media_type` — the "requested caps ⊆ device caps" gate. A `None` override is
+/// unconstrained (native, no forced scale/rate change). When an override is set but
+/// the device advertises no matching per-mode cap entry, the requested caps are NOT
+/// a subset ⇒ ineligible (fail-closed toward transcode).
+fn device_offers_requested_caps(
+    device: &DiscoveredDevice,
+    media_type: &str,
+    overrides: &Overrides,
+) -> bool {
+    let want_res = overrides.resolution.map(Resolution::dims);
+    let want_fps = overrides.framerate.map(|f| f.fraction());
+    if want_res.is_none() && want_fps.is_none() {
+        return true;
+    }
+    device.caps_entries.iter().any(|e| {
+        e.media_type == media_type
+            && want_res.is_none_or(|(w, h)| e.width == Some(w) && e.height == Some(h))
+            && want_fps.is_none_or(|f| e.framerates.iter().any(|fr| fr == f))
+    })
+}
+
+/// The static (pre-probe) passthrough gates for a resolved capture (layer C). Every
+/// gate must hold for a probe to follow: a compressed UVC `kind`, same codec as the
+/// output, overlay disabled, and requested caps ⊆ the device's advertised caps.
+/// Returns the compressed `kind` on success, or the first failed gate's reason.
+fn static_passthrough_eligibility(
+    kind: Option<&InputKind>,
+    device: Option<&DiscoveredDevice>,
+    video: VideoCodec,
+    overlay: bool,
+    overrides: &Overrides,
+) -> Result<InputKind, PassthroughIneligible> {
+    let kind = kind.ok_or(PassthroughIneligible::NotCompressed)?;
+    let media_type = passthrough_media_type(kind).ok_or(PassthroughIneligible::NotCompressed)?;
+    let same_codec = match kind {
+        InputKind::UvcH264 { .. } => matches!(video, VideoCodec::H264 | VideoCodec::X264),
+        InputKind::UvcH265 { .. } => video == VideoCodec::H265,
+        _ => false,
+    };
+    if !same_codec {
+        return Err(PassthroughIneligible::CrossCodec);
+    }
+    if overlay {
+        return Err(PassthroughIneligible::OverlayEnabled);
+    }
+    match device {
+        Some(dev) if !device_offers_requested_caps(dev, media_type, overrides) => {
+            Err(PassthroughIneligible::CapsChange)
+        }
+        None if overrides.resolution.is_some() || overrides.framerate.is_some() => {
+            Err(PassthroughIneligible::CapsChange)
+        }
+        _ => Ok(kind.clone()),
+    }
+}
+
 fn decoder_codec_token(codec: DecoderCodec) -> &'static str {
     match codec {
         DecoderCodec::H264 => "h264",
         DecoderCodec::H265 => "h265",
         DecoderCodec::Mjpeg => "mjpeg",
+    }
+}
+
+/// The passthrough GOP-preflight bound: the probe observes the capture for at most
+/// this long, and a keyframe interval up to this is ELIGIBLE. Static `list-devices`
+/// caps carry only media type/size/framerate, so keyframe cadence CANNOT be read
+/// from caps — it must be MEASURED, fail-closed (`gop-unknown` on any doubt).
+const GOP_PROBE_MAX: Duration = Duration::from_secs(4);
+const GOP_ELIGIBLE_MAX_INTERVAL_MS: u128 = 2000;
+
+/// Run the bounded, parse-only GOP preflight probe for a compressed UVC capture:
+/// build `source → h26xparse(config-interval=-1) → appsink`, pull access units for
+/// up to [`GOP_PROBE_MAX`], record keyframe (non-`DELTA_UNIT`) timestamps, and
+/// classify. ELIGIBLE when ≥2 keyframes were seen and the widest gap ≤ 2 s;
+/// INELIGIBLE (`gop-too-long`) when keyframes are too sparse; UNKNOWN
+/// (`gop-unknown`) on any build/timeout/no-keyframe outcome — never a silent pass.
+fn probe_gop(kind: &InputKind) -> GopProbe {
+    let started = Instant::now();
+    let unknown = |started: Instant| GopProbe::Unknown {
+        duration_ms: started.elapsed().as_millis() as u64,
+    };
+
+    let parser = match kind {
+        InputKind::UvcH264 { .. } => "h264parse",
+        InputKind::UvcH265 { .. } => "h265parse",
+        _ => return unknown(started),
+    };
+
+    let source = SourceSpec::build(kind.clone());
+    let mut probe = GraphSpec::new();
+    let taps = source.push_into(&mut probe);
+    let (tap_idx, tap_pad) = match &taps.video {
+        Some(t) => (t.element, t.pad.clone()),
+        None => (0, None),
+    };
+    let parse_idx = probe.push(ElementSpec::new(parser).prop("config-interval", "-1"));
+    probe.link_pad(tap_idx, tap_pad.as_deref(), parse_idx, None);
+    let sink_idx = probe.push(
+        ElementSpec::new("appsink")
+            .prop("sync", "false")
+            .prop("max-buffers", "16")
+            .prop("drop", "false")
+            .named("gop_probe_sink", Role::ProgramSink),
+    );
+    probe.link(parse_idx, sink_idx);
+
+    let Ok(realized) = RealizedGraph::realize(&probe) else {
+        return unknown(started);
+    };
+    let pipeline = realized.pipeline().clone();
+    let Some(sink_el) = realized.program_sink().map(|h| h.element().clone()) else {
+        return unknown(started);
+    };
+    drop(realized);
+    let Ok(appsink) = sink_el.dynamic_cast::<gst_app::AppSink>() else {
+        return unknown(started);
+    };
+
+    if pipeline.set_state(gst::State::Playing).is_err() {
+        let _ = pipeline.set_state(gst::State::Null);
+        return unknown(started);
+    }
+
+    let mut keyframe_ns: Vec<u64> = Vec::new();
+    let mut seen_any = false;
+    while started.elapsed() < GOP_PROBE_MAX {
+        let remaining = GOP_PROBE_MAX.saturating_sub(started.elapsed());
+        let timeout = gst::ClockTime::from_mseconds(remaining.as_millis().min(500) as u64);
+        match appsink.try_pull_sample(timeout) {
+            Some(sample) => {
+                seen_any = true;
+                if let Some(buffer) = sample.buffer() {
+                    let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                    if is_keyframe {
+                        if let Some(pts) = buffer.pts() {
+                            keyframe_ns.push(pts.nseconds());
+                        }
+                    }
+                }
+                if keyframe_ns.len() >= 3 {
+                    break;
+                }
+            }
+            None => {
+                if appsink.is_eos() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    classify_gop(&keyframe_ns, seen_any, duration_ms)
+}
+
+/// Classify observed keyframe timestamps into a [`GopProbe`] (pure, so the cadence
+/// decision is unit-testable without a live pipeline). Needs ≥2 keyframes to
+/// measure an interval; the widest gap decides eligible (≤2 s) vs `gop-too-long`.
+fn classify_gop(keyframe_ns: &[u64], seen_any: bool, duration_ms: u64) -> GopProbe {
+    if keyframe_ns.len() < 2 {
+        // Fewer than two keyframes: if we observed frames but no cadence within the
+        // window, the GOP is longer than the probe (too long); if we saw nothing at
+        // all it is genuinely unknown (build/negotiation gap).
+        return if seen_any && duration_ms >= GOP_PROBE_MAX.as_millis() as u64 {
+            GopProbe::Ineligible { duration_ms }
+        } else {
+            GopProbe::Unknown { duration_ms }
+        };
+    }
+    let mut widest_gap_ms: u128 = 0;
+    for pair in keyframe_ns.windows(2) {
+        let gap_ns = pair[1].saturating_sub(pair[0]);
+        widest_gap_ms = widest_gap_ms.max(u128::from(gap_ns) / 1_000_000);
+    }
+    if widest_gap_ms <= GOP_ELIGIBLE_MAX_INTERVAL_MS {
+        GopProbe::Eligible { duration_ms }
+    } else {
+        GopProbe::Ineligible { duration_ms }
     }
 }
 
@@ -1011,6 +1359,8 @@ struct CaptureLegBuild<'a> {
     intent: CaptureIntent,
     overrides: &'a Overrides,
     platform: HardwareKind,
+    /// The requested output codec, so the capture codec is codec-matched (layer A).
+    video: VideoCodec,
 }
 
 /// Resolve, build, and splice one device's capture leg onto the switch. The leg id
@@ -1023,7 +1373,7 @@ fn splice_capture_leg(
     device: &DiscoveredDevice,
     index: usize,
 ) -> Result<gst::Pad, EngineError> {
-    let kind = resolve_input_kind(build.intent, device, build.overrides)?;
+    let kind = resolve_input_kind(build.intent, device, build.overrides, build.video)?;
     let leg = build_capture_leg_spec(&kind, build.out_caps, build.platform)?;
     realize_capture_leg(pipeline, switch, &leg, index)
 }
@@ -1409,8 +1759,16 @@ struct Leg {
 /// A live, streaming session: pipeline + transport + control threads.
 struct Session {
     pipeline: gst::Pipeline,
-    switch: gst::Element,
-    encoder: gst::Element,
+    /// Which graph shape is live. `Passthrough` sessions carry no [`Self::switch`]
+    /// or [`Self::encoder`], start no bitrate thread, and report
+    /// `active_encode.passthrough = true`.
+    mode: SessionMode,
+    /// The input `fallbackswitch` — `None` in a passthrough session (a single
+    /// source is muxed straight through, so there is no switch to drive).
+    switch: Option<gst::Element>,
+    /// The program encoder — `None` in a passthrough session (no re-encode). Every
+    /// bitrate write site guards on this being `Some`.
+    encoder: Option<gst::Element>,
     bitrate_unit: BitrateUnit,
     /// The encoder's real GObject bitrate property name (`bitrate`, or `bps` on
     /// RK3588's `mpp*`), resolved from the HAL at build time so every bitrate
@@ -1485,11 +1843,22 @@ struct Session {
     /// discontinuous — guarantees exactly one discontinuity rewrite across the
     /// whole (multi-tick) replay.
     drain_first_packet: bool,
+    /// The GOP-preflight outcome (`"eligible"`/`"ineligible"`/`"unknown"`/
+    /// `"skipped"`) reported as `active_encode.gop_probe_outcome`.
+    gop_probe_outcome: &'static str,
+    /// The GOP-preflight duration in ms when a probe ran; `None` when skipped.
+    /// Reported as `active_encode.gop_probe_ms`.
+    gop_probe_ms: Option<u64>,
 }
 
 impl Session {
     fn leg_pad(&self, id: &str) -> Option<&gst::Pad> {
         self.legs.iter().find(|l| l.id == id).map(|l| &l.sink_pad)
+    }
+
+    /// Whether this session is a same-codec passthrough graph (no encoder/switch).
+    fn is_passthrough(&self) -> bool {
+        self.mode == SessionMode::Passthrough
     }
 
     /// The session's RESOLVED runtime encode state for `active_encode` reporting:
@@ -1504,6 +1873,9 @@ impl Session {
             active_input: Some(self.active.clone()),
             decoder: self.encode_decoder.clone(),
             input_codec: self.input_codec.lock().clone(),
+            passthrough: Some(self.is_passthrough()),
+            gop_probe_outcome: Some(self.gop_probe_outcome.to_string()),
+            gop_probe_ms: self.gop_probe_ms,
         }
     }
 
@@ -1546,8 +1918,9 @@ impl Session {
             .expect("identity is a core GStreamer element");
         Session {
             pipeline,
-            switch,
-            encoder,
+            mode: SessionMode::Transcode,
+            switch: Some(switch),
+            encoder: Some(encoder),
             bitrate_unit: BitrateUnit::KilobitsPerSecond,
             bitrate_property: "bitrate",
             legs: Vec::new(),
@@ -1577,7 +1950,25 @@ impl Session {
             spool: None,
             draining: false,
             drain_first_packet: false,
+            gop_probe_outcome: "skipped",
+            gop_probe_ms: None,
         }
+    }
+
+    /// A test-only PASSTHROUGH session: no encoder, no switch, `mode = Passthrough`.
+    /// Exercises the passthrough guards (`set-bitrate`/`reload-config` non-applied,
+    /// `switch-input` restart-required) and the spawn-threads split without hardware.
+    fn fake_passthrough(transport: Arc<dyn Transport>) -> Session {
+        let mut session = Self::fake(transport);
+        session.mode = SessionMode::Passthrough;
+        session.switch = None;
+        session.encoder = None;
+        session.legs = Vec::new();
+        session.input_codec = Arc::new(Mutex::new(Some("h264".to_string())));
+        session.encode_codec = "h264".to_string();
+        session.gop_probe_outcome = "eligible";
+        session.gop_probe_ms = Some(1200);
+        session
     }
 }
 
@@ -1683,6 +2074,9 @@ struct SharedPreviewLegState {
     active: bool,
     /// A stream session currently holds the capture device.
     session_active: bool,
+    /// A same-codec PASSTHROUGH stream is live: there is no encoder to tap, so
+    /// streaming preview is unavailable and the server reports `passthrough-active`.
+    passthrough_active: bool,
     /// The most recent idle activation failure, surfaced to a late-joining consumer.
     last_failure: Option<PreviewSourceFailure>,
     builder: Option<IdlePreviewBuilder>,
@@ -1716,6 +2110,14 @@ impl SharedPreviewLeg {
         Ok(())
     }
 
+    /// Mark that the live session is a same-codec PASSTHROUGH graph: there is no
+    /// encoder to tap, so a connecting preview consumer is told `passthrough-active`
+    /// (streaming preview is unavailable this iteration) instead of an empty feed.
+    /// Cleared by [`Self::leave_session`]. Called after [`Self::enter_session`].
+    fn enter_passthrough(&self) {
+        self.state.lock().passthrough_active = true;
+    }
+
     /// Install the realized session leg, applying the current desired-active state
     /// (so an already-connected consumer resumes the instant the session starts).
     fn install(&self, mut leg: PreviewLeg) {
@@ -1735,6 +2137,7 @@ impl SharedPreviewLeg {
         let mut state = self.state.lock();
         state.leg = None;
         state.session_active = false;
+        state.passthrough_active = false;
         let _ = Self::reconcile_idle(&mut state);
     }
 
@@ -1824,6 +2227,12 @@ impl LegControl for SharedPreviewLeg {
             state.last_failure = None;
         }
         state.active = true;
+        // A passthrough stream has no encoder to tap: report the distinct reason
+        // rather than an empty feed or a spurious idle-pipeline build.
+        if state.passthrough_active {
+            state.last_failure = Some(PreviewSourceFailure::PassthroughActive);
+            return PreviewActivation::Failed(PreviewSourceFailure::PassthroughActive);
+        }
         if let Some(leg) = state.leg.as_mut() {
             leg.activate();
         }
@@ -2053,14 +2462,112 @@ impl Engine {
         *self.test_session_factory.lock() = Some(factory);
     }
 
+    /// Build the live session, choosing a same-codec PASSTHROUGH graph or today's
+    /// transcode graph per the layer-C decision (mode × adaptive × static gates ×
+    /// GOP preflight). A `force`-ineligible request is a typed start failure.
     fn build_session(&self, params: &StartParams) -> Result<Session, EngineError> {
+        let resolved = resolve_session_encode(self.platform, params)?;
+        match self.resolve_passthrough_decision(params, &resolved)? {
+            PassthroughDecision::Passthrough { kind, gop_probe_ms } => {
+                self.build_passthrough_session(params, &resolved, kind, gop_probe_ms)
+            }
+            PassthroughDecision::Transcode {
+                gop_probe_outcome,
+                gop_probe_ms,
+                log_reason,
+            } => {
+                if log_reason != "passthrough-off" {
+                    eprintln!("video passthrough resolved to transcode: {log_reason}");
+                }
+                self.build_transcode_session(params, resolved, gop_probe_outcome, gop_probe_ms)
+            }
+        }
+    }
+
+    /// Resolve whether this `start` builds a passthrough or transcode session (layer
+    /// C). Resolves the active capture device + codec-matched kind, applies the
+    /// static gates, then the mode × adaptive × GOP-probe matrix. A `force`
+    /// ineligibility is surfaced as a typed `params.invalid` naming the reason.
+    fn resolve_passthrough_decision(
+        &self,
+        params: &StartParams,
+        resolved: &ResolvedEncode,
+    ) -> Result<PassthroughDecision, EngineError> {
+        let mode = params.video_passthrough.unwrap_or_default();
+        if mode == VideoPassthrough::Off {
+            return Ok(PassthroughDecision::Transcode {
+                gop_probe_outcome: "skipped",
+                gop_probe_ms: None,
+                log_reason: "passthrough-off",
+            });
+        }
+        let overlay = resolved.overrides.bitrate_overlay.unwrap_or(true);
+        let active = self.resolve_active_capture(params, resolved);
+        let static_result = static_passthrough_eligibility(
+            active.as_ref().map(|(_, k)| k),
+            active.as_ref().map(|(d, _)| d),
+            resolved.video,
+            overlay,
+            &resolved.overrides,
+        );
+        let adaptive_active = params.bitrate.balancer != BalancerAlgorithm::Fixed;
+        let probe_kind = static_result.as_ref().ok().cloned();
+        decide_passthrough(mode, adaptive_active, static_result, || match &probe_kind {
+            Some(kind) => probe_gop(kind),
+            None => GopProbe::Unknown { duration_ms: 0 },
+        })
+        .map_err(|reason| {
+            EngineError::ParamsInvalid(format!(
+                "video_passthrough=force is not eligible: {}",
+                reason.reason()
+            ))
+        })
+    }
+
+    /// Resolve the active capture device and its codec-matched [`InputKind`] (layer
+    /// A) for a capture `start`: the caller's `input_id`, else the first discovered
+    /// device. `None` for a test-pattern / network intent, an empty registry, or a
+    /// device whose kind cannot be resolved (never a passthrough candidate).
+    fn resolve_active_capture(
+        &self,
+        params: &StartParams,
+        resolved: &ResolvedEncode,
+    ) -> Option<(DiscoveredDevice, InputKind)> {
+        if matches!(resolved.intent, CaptureIntent::TestPattern)
+            || network_leg(resolved.intent).is_some()
+        {
+            return None;
+        }
+        let devices = capture_video_devices(&self.device_registry_guard());
+        let selected = params.input_id.as_deref();
+        let device = selected
+            .and_then(|id| devices.iter().find(|d| d.id == id))
+            .or_else(|| devices.first())?
+            .clone();
+        let kind = resolve_input_kind(
+            resolved.intent,
+            &device,
+            &resolved.overrides,
+            resolved.video,
+        )
+        .ok()?;
+        Some((device, kind))
+    }
+
+    fn build_transcode_session(
+        &self,
+        params: &StartParams,
+        resolved: ResolvedEncode,
+        gop_probe_outcome: &'static str,
+        gop_probe_ms: Option<u64>,
+    ) -> Result<Session, EngineError> {
         let ResolvedEncode {
             profile,
             video,
             overrides,
             base,
             intent,
-        } = resolve_session_encode(self.platform, params)?;
+        } = resolved;
 
         // Resolved encode group (reporter-of-record, Todo 10) computed up front so
         // a network leg's codec resolver can snapshot it; reused verbatim below.
@@ -2138,6 +2645,9 @@ impl Engine {
                     active_input: Some(net_active),
                     decoder: None,
                     input_codec: None,
+                    passthrough: Some(false),
+                    gop_probe_outcome: Some(gop_probe_outcome.to_string()),
+                    gop_probe_ms,
                 },
             ));
             match splice_network_leg(
@@ -2171,6 +2681,7 @@ impl Engine {
                 intent,
                 overrides: &overrides,
                 platform: self.platform,
+                video,
             };
             for device in &devices {
                 match splice_capture_leg(&pipeline, &switch, &build, device, legs.len()) {
@@ -2191,7 +2702,7 @@ impl Engine {
                 .and_then(|id| devices.iter().find(|d| d.id == id))
                 .or_else(|| devices.first());
             if let Some(device) = active_device {
-                if let Ok(kind) = resolve_input_kind(intent, device, &overrides) {
+                if let Ok(kind) = resolve_input_kind(intent, device, &overrides, video) {
                     *input_codec.lock() = capture_input_codec_token(&kind);
                 }
             }
@@ -2267,8 +2778,9 @@ impl Engine {
 
         Ok(Session {
             pipeline,
-            switch,
-            encoder,
+            mode: SessionMode::Transcode,
+            switch: Some(switch),
+            encoder: Some(encoder),
             bitrate_unit,
             bitrate_property,
             legs,
@@ -2298,6 +2810,110 @@ impl Engine {
             spool,
             draining: false,
             drain_first_packet: false,
+            gop_probe_outcome,
+            gop_probe_ms,
+        })
+    }
+
+    /// Build a same-codec PASSTHROUGH session: the compressed capture muxed straight
+    /// into the program with NO decoder, NO encoder, NO fallbackswitch, and NO
+    /// test-pattern fallback leg. The adaptive-bitrate thread is never started (the
+    /// bus watch still is — see [`Self::spawn_threads`]); a source failure surfaces
+    /// as a typed session error, never a silent pattern switch. Streaming preview is
+    /// unavailable here (no encoder to tap) — the preview server reports
+    /// `passthrough-active`.
+    fn build_passthrough_session(
+        &self,
+        params: &StartParams,
+        resolved: &ResolvedEncode,
+        kind: InputKind,
+        gop_probe_ms: u64,
+    ) -> Result<Session, EngineError> {
+        let video = resolved.video;
+        let (encode_resolution, encode_framerate) = resolved_encode_wire(&resolved.overrides);
+        let encode_codec = video_codec_label(video).to_string();
+        let input_token = capture_input_codec_token(&kind);
+
+        let source = SourceSpec::build(kind.clone());
+        let spec = graph::build_passthrough(&source).ok_or_else(|| {
+            EngineError::Internal(format!(
+                "passthrough graph builder rejected {} (not a compressed capture)",
+                kind.tag()
+            ))
+        })?;
+        let realized = RealizedGraph::realize(&spec)
+            .map_err(|e| map_graph_error(e, resolved.profile, video))?;
+        let pipeline = realized.pipeline().clone();
+        let appsink = realized
+            .program_sink()
+            .ok_or_else(|| {
+                EngineError::Internal("passthrough graph has no program sink".to_string())
+            })?
+            .element()
+            .clone();
+        drop(realized);
+
+        // The single passthrough source IS the (only) leg; its id is the applied
+        // device id, so `active_encode.active_input` and `list-devices` agree.
+        let active = params
+            .input_id
+            .clone()
+            .unwrap_or_else(|| SourceKind::LibuvcH264.as_str().to_string());
+
+        let transport = self.make_transport_unconnected()?;
+        let transport_cfg = self.transport_config(params);
+        let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
+        let reconnect_request = Arc::new(AtomicBool::new(false));
+        let spool = self.build_spool()?;
+        attach_appsink(
+            &appsink,
+            &transport,
+            Arc::clone(&liveness),
+            Arc::clone(&reconnect_request),
+            self.origin,
+            spool.clone(),
+        )?;
+
+        // No preview leg is spliced (there is no encoder to tap): mark the shared
+        // preview director so the WS server reports `passthrough-active`.
+        self.preview_leg.enter_passthrough();
+
+        Ok(Session {
+            pipeline,
+            mode: SessionMode::Passthrough,
+            switch: None,
+            encoder: None,
+            bitrate_unit: BitrateUnit::BitsPerSecond,
+            bitrate_property: "bitrate",
+            legs: Vec::new(),
+            transport,
+            transport_cfg,
+            reconnect: ReconnectController::with_defaults(),
+            reconnect_request,
+            switch_engine: SwitchEngine::new(SwitchPolicy::default()),
+            metrics: Arc::new(Mutex::new(SwitchMetrics::default())),
+            liveness,
+            audio_switch: None,
+            active_audio: None,
+            input_codec: Arc::new(Mutex::new(input_token.clone())),
+            min_kbps: params.bitrate.min_bitrate,
+            max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(params.bitrate.max_bitrate))),
+            bitrate_stop: Arc::new(AtomicBool::new(false)),
+            bitrate_thread: None,
+            bus_stop: Arc::new(AtomicBool::new(false)),
+            bus_thread: None,
+            session_id: String::new(),
+            active,
+            active_profile: params.pipeline.clone(),
+            encode_codec,
+            encode_resolution,
+            encode_framerate,
+            encode_decoder: None,
+            spool,
+            draining: false,
+            drain_first_packet: false,
+            gop_probe_outcome: "eligible",
+            gop_probe_ms: Some(gop_probe_ms),
         })
     }
 
@@ -2363,38 +2979,43 @@ impl Engine {
         Ok(Some(Arc::new(spool)))
     }
 
+    /// Start the per-session control threads. The BUS watch (error propagation +
+    /// EOS handling) always starts; the adaptive-bitrate thread starts ONLY for a
+    /// transcode session — a passthrough graph has no encoder to drive, so the loop
+    /// would have nothing to adapt and the plan splits the two startups apart.
     fn spawn_threads(&self, session: &mut Session, algo: BalancerAlgorithm) {
-        let cfg = self.cfg.lock().clone();
-        let bitrate_cfg = bitrate_config(&cfg, session.min_kbps, session.max_bps_kbps(), algo);
-        let runner = BalancerRunner::new(
-            &bitrate_cfg,
-            None,
-            cfg.srt.latency as i32,
-            PAYLOAD_FULL as i32,
-        )
-        .expect("balancer algorithm is a known kind");
+        if let Some(encoder) = session.encoder.clone() {
+            let cfg = self.cfg.lock().clone();
+            let bitrate_cfg = bitrate_config(&cfg, session.min_kbps, session.max_bps_kbps(), algo);
+            let runner = BalancerRunner::new(
+                &bitrate_cfg,
+                None,
+                cfg.srt.latency as i32,
+                PAYLOAD_FULL as i32,
+            )
+            .expect("balancer algorithm is a known kind");
 
-        let transport = Arc::clone(&session.transport);
-        let encoder = session.encoder.clone();
-        let unit = session.bitrate_unit;
-        let property = session.bitrate_property;
-        let max_bps = Arc::clone(&session.max_bps);
-        let min_bps = kbps_to_bps_i32(session.min_kbps);
-        let bus = self.bus.get().cloned();
-        let origin = self.origin;
-        let stop = Arc::clone(&session.bitrate_stop);
-        session.bitrate_thread = Some(thread::spawn(move || {
-            bitrate_loop(
-                transport,
-                move |kbps| set_encoder_bitrate(&encoder, property, unit, kbps),
-                runner,
-                max_bps,
-                min_bps,
-                bus,
-                origin,
-                stop,
-            );
-        }));
+            let transport = Arc::clone(&session.transport);
+            let unit = session.bitrate_unit;
+            let property = session.bitrate_property;
+            let max_bps = Arc::clone(&session.max_bps);
+            let min_bps = kbps_to_bps_i32(session.min_kbps);
+            let bus = self.bus.get().cloned();
+            let origin = self.origin;
+            let stop = Arc::clone(&session.bitrate_stop);
+            session.bitrate_thread = Some(thread::spawn(move || {
+                bitrate_loop(
+                    transport,
+                    move |kbps| set_encoder_bitrate(&encoder, property, unit, kbps),
+                    runner,
+                    max_bps,
+                    min_bps,
+                    bus,
+                    origin,
+                    stop,
+                );
+            }));
+        }
 
         if let Some(gst_bus) = session.pipeline.bus() {
             let bus = self.bus.get().cloned();
@@ -2904,22 +3525,32 @@ impl EngineControl for Engine {
         params: ReloadConfigParams,
     ) -> Result<ReloadConfigResult, EngineError> {
         let mut applied = params.clone();
+        // A bitrate-bearing reload is a NO-OP during passthrough (no encoder to
+        // drive) — report it honestly rather than let the loop think it adapted.
+        let mut bitrate_control = None;
+        let mut reason = None;
         if let Some(bitrate) = &params.bitrate {
             let mut inner = self.inner.lock();
             if let Some(session) = inner.session.as_mut() {
-                if let Some(min) = bitrate.min_bitrate {
-                    session.min_kbps = min;
-                }
-                if let Some(max) = bitrate.max_bitrate {
-                    session
-                        .max_bps
-                        .store(kbps_to_bps_i32(max), Ordering::Relaxed);
-                    set_encoder_bitrate(
-                        &session.encoder,
-                        session.bitrate_property,
-                        session.bitrate_unit,
-                        floor_bitrate_kbps(max, session.min_kbps),
-                    );
+                if let Some(encoder) = session.encoder.clone() {
+                    if let Some(min) = bitrate.min_bitrate {
+                        session.min_kbps = min;
+                    }
+                    if let Some(max) = bitrate.max_bitrate {
+                        session
+                            .max_bps
+                            .store(kbps_to_bps_i32(max), Ordering::Relaxed);
+                        set_encoder_bitrate(
+                            &encoder,
+                            session.bitrate_property,
+                            session.bitrate_unit,
+                            floor_bitrate_kbps(max, session.min_kbps),
+                        );
+                    }
+                    bitrate_control = Some(BitrateControl::Encoder);
+                } else {
+                    bitrate_control = Some(BitrateControl::SourceFixed);
+                    reason = Some("passthrough".to_string());
                 }
             }
         }
@@ -2933,12 +3564,29 @@ impl EngineControl for Engine {
                 *delay_ms = clamped;
             }
         }
-        Ok(ReloadConfigResult { applied })
+        Ok(ReloadConfigResult {
+            applied,
+            bitrate_control,
+            reason,
+        })
     }
 
     async fn set_bitrate(&self, params: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
         let mut inner = self.inner.lock();
         let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
+        // Passthrough has no encoder to drive: return the typed non-applied result
+        // (`applied` echoes the request, but `bitrate_control: source-fixed` +
+        // `reason: passthrough` report it was NOT applied) rather than dereference a
+        // `None` encoder or silently pretend adaptation happened.
+        if session.encoder.is_none() {
+            return Ok(SetBitrateResult {
+                applied: AppliedBitrate {
+                    max_bitrate: params.max_bitrate,
+                },
+                bitrate_control: Some(BitrateControl::SourceFixed),
+                reason: Some("passthrough".to_string()),
+            });
+        }
         if params.max_bitrate < session.min_kbps || params.max_bitrate > MAX_BITRATE_CEILING_KBPS {
             return Err(EngineError::BitrateOutOfRange {
                 min: session.min_kbps,
@@ -2946,6 +3594,10 @@ impl EngineControl for Engine {
                 got: params.max_bitrate,
             });
         }
+        let encoder = session
+            .encoder
+            .clone()
+            .expect("transcode session has an encoder");
         session
             .max_bps
             .store(kbps_to_bps_i32(params.max_bitrate), Ordering::Relaxed);
@@ -2953,17 +3605,13 @@ impl EngineControl for Engine {
         // 0/sub-floor encoder value is never written back as a 0 bitrate. Read back
         // through the encoder's real property name (`bps` on RK3588, else `bitrate`).
         let current_kbps = match session.bitrate_unit {
-            BitrateUnit::KilobitsPerSecond => {
-                session.encoder.property::<u32>(session.bitrate_property)
-            }
-            BitrateUnit::BitsPerSecond => {
-                session.encoder.property::<u32>(session.bitrate_property) / 1000
-            }
+            BitrateUnit::KilobitsPerSecond => encoder.property::<u32>(session.bitrate_property),
+            BitrateUnit::BitsPerSecond => encoder.property::<u32>(session.bitrate_property) / 1000,
         };
         let target_kbps =
             floor_bitrate_kbps(current_kbps.min(params.max_bitrate), session.min_kbps);
         set_encoder_bitrate(
-            &session.encoder,
+            &encoder,
             session.bitrate_property,
             session.bitrate_unit,
             target_kbps,
@@ -2979,6 +3627,8 @@ impl EngineControl for Engine {
             applied: AppliedBitrate {
                 max_bitrate: params.max_bitrate,
             },
+            bitrate_control: Some(BitrateControl::Encoder),
+            reason: None,
         })
     }
 
@@ -2993,6 +3643,16 @@ impl EngineControl for Engine {
         let metrics = {
             let mut inner = self.inner.lock();
             let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
+            // A passthrough graph has no `fallbackswitch` — every `switch-input`
+            // fails with ONE machine-stable reason regardless of target eligibility;
+            // the operator must restart the stream to change source.
+            let Some(switch) = session.switch.clone() else {
+                return Err(EngineError::ParamsInvalid(
+                    "passthrough-restart-required: switch-input is unavailable during a \
+                     same-codec passthrough stream; restart the stream to change source"
+                        .to_string(),
+                ));
+            };
             let pad = session
                 .leg_pad(&params.input_id)
                 .cloned()
@@ -3006,7 +3666,7 @@ impl EngineControl for Engine {
                 let pre = m.last_buffer.unwrap_or_else(Instant::now);
                 m.pending = Some((params.input_id.clone(), pre));
             }
-            session.switch.set_property("active-pad", &pad);
+            switch.set_property("active-pad", &pad);
             session.active = params.input_id.clone();
             Arc::clone(&session.metrics)
         };
@@ -3144,6 +3804,12 @@ impl EngineControl for Engine {
             ),
             preview: self.preview_availability.get().cloned(),
             network_embedded_audio: Some(true),
+            features: Some(
+                cerastream_ipc::constants::ENGINE_FEATURES
+                    .iter()
+                    .map(|f| (*f).to_owned())
+                    .collect(),
+            ),
         })
     }
 }
@@ -3575,7 +4241,14 @@ fn build_idle_preview_pipeline(
         Ok(device) => device,
         Err(failure) => return IdleBuildOutcome::Failed(failure),
     };
-    let kind = match resolve_input_kind(CaptureIntent::Auto, device, &Overrides::default()) {
+    // Idle preview always re-encodes to H.264 for the WS tap, so the output codec
+    // here does not affect the picked capture kind; H.264 keeps the prior behavior.
+    let kind = match resolve_input_kind(
+        CaptureIntent::Auto,
+        device,
+        &Overrides::default(),
+        VideoCodec::H264,
+    ) {
         Ok(kind) => kind,
         Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::SourceUnavailable),
     };
@@ -3961,8 +4634,10 @@ mod tests {
 
     use cerastream_core::config::Config;
     use cerastream_core::graph::{
-        self, AudioCodec, EncodeSpec, Overrides, PlatformProfile, Role, SourceKind, VideoCodec,
+        self, AudioCodec, EncodeSpec, Overrides, PlatformProfile, Resolution, Role, SourceKind,
+        VideoCodec,
     };
+    use cerastream_core::sources::InputKind;
     use cerastream_core::sources::{
         CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink, PlatformHints,
     };
@@ -3970,21 +4645,28 @@ mod tests {
     use cerastream_ipc::engine::EngineControl;
     use cerastream_ipc::error::EngineError;
     use cerastream_ipc::messages::{
-        BalancerAlgorithm, BitrateConfig as IpcBitrate, CaptureDeviceKind, PreviewAvailability,
-        SrtConfig, StartParams, StreamState, VideoCodec as WireVideoCodec,
+        BalancerAlgorithm, BitrateConfig as IpcBitrate, BitrateControl, CaptureDeviceKind,
+        InputMode, PreviewAvailability, ReloadConfigParams, SetBitrateParams, SrtConfig,
+        StartParams, StreamState, SwitchInputParams, VideoCodec as WireVideoCodec,
+        VideoPassthrough,
     };
+    use cerastream_ipc::EventBus;
     use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
     use tokio::sync::Notify;
 
     use super::{
-        build_encode_tail_spec, default_video_codec, detect_hardware_kind, device_capture_kind,
-        driver_is_hdmi_rx, encoder_bitrate_property, encoder_bitrate_unit,
-        hardware_override_warning, leg_output_caps, resolve_hardware_kind, resolve_overrides,
-        resolve_session_encode, resolve_video_codec, resolved_encode_wire, select_idle_device,
-        source_kind_from_pipeline, splice_preview, streaming_status, video_codec_label,
-        ActiveEncode, Engine, Event, HardwareProbes, IdleBuildOutcome, IdlePreviewBuilder,
-        LegControl, PreviewActivation, PreviewLegSpec, PreviewSourceFailure, ResolvedEncode,
-        Session, SessionFactory, SharedPreviewLeg, OUTPUT_CAPS,
+        build_encode_tail_spec, classify_gop, decide_passthrough, default_video_codec,
+        detect_hardware_kind, device_capture_kind, driver_is_hdmi_rx, encoder_bitrate_property,
+        encoder_bitrate_unit, hardware_override_warning, leg_output_caps, libuvc_matched_kind,
+        resolve_hardware_kind, resolve_overrides, resolve_session_encode, resolve_video_codec,
+        resolved_encode_wire, select_idle_device, source_kind_from_pipeline, splice_preview,
+        static_passthrough_eligibility, streaming_status, video_codec_label, ActiveEncode, Engine,
+        Event, GopProbe, HardwareProbes, IdleBuildOutcome, IdlePreviewBuilder, LegControl,
+        PassthroughDecision, PassthroughIneligible, PreviewActivation, PreviewLegSpec,
+        PreviewSourceFailure, ResolvedEncode, Session, SessionFactory, SharedPreviewLeg,
+        GOP_PROBE_MAX, OUTPUT_CAPS,
     };
 
     /// A registry holding `device` as a committed entry, hardware-free: a
@@ -4098,6 +4780,7 @@ mod tests {
             resolution: None,
             framerate: None,
             audio: None,
+            video_passthrough: None,
         }
     }
 
@@ -4266,6 +4949,9 @@ mod tests {
             active_input: Some("b".to_string()),
             decoder: Some("mppvideodec".to_string()),
             input_codec: Some("h264".to_string()),
+            passthrough: Some(false),
+            gop_probe_outcome: Some("skipped".to_string()),
+            gop_probe_ms: None,
         };
         match streaming_status(Some("b".to_string()), "balanced".to_string(), ae.clone()) {
             Event::Status {
@@ -5744,6 +6430,463 @@ mod tests {
         }
     }
 
+    // ---- Todo 16: passthrough eligibility matrix + guards (layers A/B/C) ----
+
+    fn dual_codec_device() -> DiscoveredDevice {
+        let entries: Vec<CapsEntry> = ["video/x-h264", "video/x-h265", "image/jpeg"]
+            .iter()
+            .map(|m| CapsEntry::new(m).dims(1920, 1080).framerate("30/1"))
+            .collect();
+        DiscoveredDevice::video("UVC Dual", "/dev/video0")
+            .with_caps(CapsSummary::from_entries(&entries))
+            .with_caps_entries(entries)
+    }
+
+    fn uvc_h264() -> InputKind {
+        InputKind::UvcH264 {
+            index: None,
+            resolution: None,
+            framerate: None,
+            profile_high: false,
+        }
+    }
+
+    fn uvc_h265() -> InputKind {
+        InputKind::UvcH265 {
+            index: None,
+            resolution: None,
+            framerate: None,
+        }
+    }
+
+    // (A) Codec-matched source selection against synthetic device caps.
+    #[test]
+    fn layer_a_matches_capture_codec_to_output_codec() {
+        let dev = dual_codec_device();
+        let ovr = Overrides::default();
+        assert!(
+            matches!(
+                libuvc_matched_kind(VideoCodec::H265, &dev, &ovr),
+                InputKind::UvcH265 { .. }
+            ),
+            "H.265 output + device offers H.265 ⇒ capture H.265"
+        );
+        assert!(
+            matches!(
+                libuvc_matched_kind(VideoCodec::H264, &dev, &ovr),
+                InputKind::UvcH264 { .. }
+            ),
+            "H.264 output + device offers H.264 ⇒ capture H.264"
+        );
+    }
+
+    #[test]
+    fn layer_a_falls_back_to_the_only_offered_codec() {
+        let h265_only = {
+            let entries = [CapsEntry::new("video/x-h265")
+                .dims(1920, 1080)
+                .framerate("30/1")];
+            DiscoveredDevice::video("UVC 265", "/dev/video0")
+                .with_caps(CapsSummary::from_entries(&entries))
+        };
+        // H.264 requested but device offers only H.265: capture H.265 (cross-codec).
+        assert!(matches!(
+            libuvc_matched_kind(VideoCodec::H264, &h265_only, &Overrides::default()),
+            InputKind::UvcH265 { .. }
+        ));
+    }
+
+    // (C) Static eligibility gates.
+    #[test]
+    fn static_eligibility_passes_same_codec_no_overlay_native_caps() {
+        let dev = dual_codec_device();
+        let ovr = Overrides::default();
+        assert_eq!(
+            static_passthrough_eligibility(
+                Some(&uvc_h264()),
+                Some(&dev),
+                VideoCodec::H264,
+                false,
+                &ovr
+            ),
+            Ok(uvc_h264())
+        );
+    }
+
+    #[test]
+    fn static_eligibility_rejects_overlay_cross_codec_caps_and_non_compressed() {
+        let dev = dual_codec_device();
+        let ovr = Overrides::default();
+        // same-codec + overlay ⇒ OverlayEnabled
+        assert_eq!(
+            static_passthrough_eligibility(
+                Some(&uvc_h264()),
+                Some(&dev),
+                VideoCodec::H264,
+                true,
+                &ovr
+            ),
+            Err(PassthroughIneligible::OverlayEnabled)
+        );
+        // cross-codec (H.264 capture, H.265 output) ⇒ CrossCodec
+        assert_eq!(
+            static_passthrough_eligibility(
+                Some(&uvc_h264()),
+                Some(&dev),
+                VideoCodec::H265,
+                false,
+                &ovr
+            ),
+            Err(PassthroughIneligible::CrossCodec)
+        );
+        // forced caps change (device offers no 720p entry) ⇒ CapsChange
+        let scaled = Overrides {
+            resolution: Some(Resolution::P720),
+            ..Default::default()
+        };
+        assert_eq!(
+            static_passthrough_eligibility(
+                Some(&uvc_h264()),
+                Some(&dev),
+                VideoCodec::H264,
+                false,
+                &scaled
+            ),
+            Err(PassthroughIneligible::CapsChange)
+        );
+        // no compressed kind (test/network/raw) ⇒ NotCompressed
+        assert_eq!(
+            static_passthrough_eligibility(None, None, VideoCodec::H264, false, &ovr),
+            Err(PassthroughIneligible::NotCompressed)
+        );
+    }
+
+    // (C) The full mode × adaptive × static × GOP-probe consequence matrix.
+    fn eligible_probe() -> GopProbe {
+        GopProbe::Eligible { duration_ms: 1200 }
+    }
+    fn ineligible_probe() -> GopProbe {
+        GopProbe::Ineligible { duration_ms: 900 }
+    }
+    fn unknown_probe() -> GopProbe {
+        GopProbe::Unknown { duration_ms: 50 }
+    }
+
+    #[test]
+    fn matrix_same_codec_overlay_resolves_to_transcode() {
+        // Overlay makes static ineligible; auto ⇒ transcode (no probe run).
+        let d = decide_passthrough(
+            VideoPassthrough::Auto,
+            false,
+            Err(PassthroughIneligible::OverlayEnabled),
+            || panic!("probe must NOT run when static-ineligible under auto"),
+        )
+        .unwrap();
+        assert!(matches!(d, PassthroughDecision::Transcode { .. }));
+    }
+
+    #[test]
+    fn matrix_adaptive_active_auto_transcodes_without_probe() {
+        let d = decide_passthrough(VideoPassthrough::Auto, true, Ok(uvc_h264()), || {
+            panic!("adaptive-active auto must NOT probe")
+        })
+        .unwrap();
+        match d {
+            PassthroughDecision::Transcode { log_reason, .. } => {
+                assert_eq!(log_reason, "adaptive-active")
+            }
+            other => panic!("expected transcode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn matrix_adaptive_active_force_passes_through() {
+        let d = decide_passthrough(
+            VideoPassthrough::Force,
+            true,
+            Ok(uvc_h264()),
+            eligible_probe,
+        )
+        .unwrap();
+        assert!(matches!(d, PassthroughDecision::Passthrough { .. }));
+    }
+
+    #[test]
+    fn matrix_auto_gop_too_long_and_unknown_transcode() {
+        let long = decide_passthrough(
+            VideoPassthrough::Auto,
+            false,
+            Ok(uvc_h264()),
+            ineligible_probe,
+        )
+        .unwrap();
+        match long {
+            PassthroughDecision::Transcode {
+                gop_probe_outcome, ..
+            } => assert_eq!(gop_probe_outcome, "ineligible"),
+            other => panic!("{other:?}"),
+        }
+        let unknown =
+            decide_passthrough(VideoPassthrough::Auto, false, Ok(uvc_h264()), unknown_probe)
+                .unwrap();
+        match unknown {
+            PassthroughDecision::Transcode {
+                gop_probe_outcome, ..
+            } => assert_eq!(gop_probe_outcome, "unknown"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn matrix_force_ineligible_is_typed_failure_naming_the_reason() {
+        // static overlay
+        assert_eq!(
+            decide_passthrough(
+                VideoPassthrough::Force,
+                false,
+                Err(PassthroughIneligible::OverlayEnabled),
+                eligible_probe
+            )
+            .unwrap_err()
+            .reason(),
+            "overlay-enabled"
+        );
+        // static caps
+        assert_eq!(
+            decide_passthrough(
+                VideoPassthrough::Force,
+                false,
+                Err(PassthroughIneligible::CapsChange),
+                eligible_probe
+            )
+            .unwrap_err()
+            .reason(),
+            "caps-change"
+        );
+        // probe gop-too-long
+        assert_eq!(
+            decide_passthrough(
+                VideoPassthrough::Force,
+                false,
+                Ok(uvc_h264()),
+                ineligible_probe
+            )
+            .unwrap_err()
+            .reason(),
+            "gop-too-long"
+        );
+        // probe gop-unknown
+        assert_eq!(
+            decide_passthrough(
+                VideoPassthrough::Force,
+                false,
+                Ok(uvc_h264()),
+                unknown_probe
+            )
+            .unwrap_err()
+            .reason(),
+            "gop-unknown"
+        );
+    }
+
+    #[test]
+    fn matrix_passthrough_off_transcodes_without_probe() {
+        let d = decide_passthrough(VideoPassthrough::Off, false, Ok(uvc_h265()), || {
+            panic!("off must NOT probe")
+        })
+        .unwrap();
+        match d {
+            PassthroughDecision::Transcode {
+                gop_probe_outcome,
+                gop_probe_ms,
+                log_reason,
+            } => {
+                assert_eq!(gop_probe_outcome, "skipped");
+                assert_eq!(gop_probe_ms, None);
+                assert_eq!(log_reason, "passthrough-off");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn matrix_eligible_probe_enters_passthrough_with_the_matched_kind() {
+        let d = decide_passthrough(
+            VideoPassthrough::Auto,
+            false,
+            Ok(uvc_h265()),
+            eligible_probe,
+        )
+        .unwrap();
+        match d {
+            PassthroughDecision::Passthrough { kind, gop_probe_ms } => {
+                assert!(matches!(kind, InputKind::UvcH265 { .. }));
+                assert_eq!(gop_probe_ms, 1200);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_gop_thresholds() {
+        // ≤2s widest gap between ≥2 keyframes ⇒ eligible.
+        assert!(matches!(
+            classify_gop(&[0, 1_000_000_000, 2_000_000_000], true, 2500),
+            GopProbe::Eligible { .. }
+        ));
+        // >2s gap ⇒ ineligible.
+        assert!(matches!(
+            classify_gop(&[0, 3_000_000_000], true, 3100),
+            GopProbe::Ineligible { .. }
+        ));
+        // frames seen but no cadence within the full window ⇒ ineligible (too long).
+        assert!(matches!(
+            classify_gop(&[], true, GOP_PROBE_MAX.as_millis() as u64),
+            GopProbe::Ineligible { .. }
+        ));
+        // nothing observed ⇒ unknown.
+        assert!(matches!(
+            classify_gop(&[], false, 40),
+            GopProbe::Unknown { .. }
+        ));
+    }
+
+    // (E) set-bitrate during passthrough returns the typed non-applied result.
+    #[tokio::test]
+    async fn set_bitrate_during_passthrough_is_typed_no_op() {
+        let engine = started_passthrough_engine().await;
+        let res = engine
+            .set_bitrate(SetBitrateParams { max_bitrate: 4000 })
+            .await
+            .expect("set-bitrate returns a typed result, not an error");
+        assert_eq!(res.applied.max_bitrate, 4000, "applied echoes the request");
+        assert_eq!(res.bitrate_control, Some(BitrateControl::SourceFixed));
+        assert_eq!(res.reason.as_deref(), Some("passthrough"));
+        engine.shutdown().await;
+    }
+
+    // (E) a bitrate-bearing reload-config during passthrough returns non-applied.
+    #[tokio::test]
+    async fn reload_config_bitrate_during_passthrough_is_typed_no_op() {
+        let engine = started_passthrough_engine().await;
+        let params = ReloadConfigParams {
+            bitrate: Some(cerastream_ipc::messages::ReloadBitrate {
+                min_bitrate: None,
+                max_bitrate: Some(5000),
+                balancer: None,
+            }),
+            srt: None,
+            audio: None,
+        };
+        let res = engine.reload_config(params).await.expect("typed result");
+        assert_eq!(res.bitrate_control, Some(BitrateControl::SourceFixed));
+        assert_eq!(res.reason.as_deref(), Some("passthrough"));
+        engine.shutdown().await;
+    }
+
+    // (E) switch-input during passthrough fails with the machine-stable reason.
+    #[tokio::test]
+    async fn switch_input_during_passthrough_requires_restart() {
+        let engine = started_passthrough_engine().await;
+        let err = engine
+            .switch_input(SwitchInputParams {
+                input_id: "anything".to_string(),
+                mode: InputMode::Manual,
+            })
+            .await
+            .expect_err("switch-input must fail during passthrough");
+        match err {
+            EngineError::ParamsInvalid(msg) => {
+                assert!(
+                    msg.starts_with("passthrough-restart-required:"),
+                    "machine-stable reason, got: {msg}"
+                );
+            }
+            other => panic!("expected params.invalid, got {other:?}"),
+        }
+        engine.shutdown().await;
+    }
+
+    // (E) the bus watch is alive in passthrough (error surfaces) with NO bitrate thread.
+    #[tokio::test]
+    async fn passthrough_bus_watch_alive_without_a_bitrate_thread() {
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP passthrough_bus_watch_alive: gstreamer init failed");
+            return;
+        }
+        let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+        let event_bus = EventBus::new();
+        engine.set_bus(event_bus.clone());
+        let mut rx = event_bus.subscribe();
+
+        let transport: Arc<dyn Transport> = Arc::new(StubTransport);
+        let mut session = Session::fake_passthrough(transport);
+        let gst_bus = session.pipeline.bus().expect("pipeline bus");
+        engine.spawn_threads(&mut session, BalancerAlgorithm::Adaptive);
+
+        assert!(
+            session.bitrate_thread.is_none(),
+            "passthrough starts NO adaptive-bitrate thread"
+        );
+        assert!(
+            session.bus_thread.is_some(),
+            "passthrough retains the bus watch"
+        );
+
+        gst_bus
+            .post(gst::message::Error::new(
+                gst::CoreError::Failed,
+                "synthetic passthrough bus error",
+            ))
+            .expect("post error to the passthrough bus");
+
+        let envelope = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the bus watch should surface the error within 2s")
+            .expect("event channel open");
+        assert!(
+            matches!(envelope.params, Event::Error { .. }),
+            "passthrough bus watch surfaces pipeline errors while no bitrate thread runs"
+        );
+        session.teardown();
+    }
+
+    struct StubTransport;
+    impl Transport for StubTransport {
+        fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+            Ok(payload.len())
+        }
+        fn stats(&self) -> Result<TransportStats, TransportError> {
+            Ok(TransportStats::default())
+        }
+        fn stop(&self) {}
+    }
+
+    /// An engine whose next `start` installs a fake PASSTHROUGH session (no encoder,
+    /// no switch), so the passthrough guards can be exercised without hardware.
+    fn passthrough_engine() -> Engine {
+        let _ = gstreamer::init();
+        let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+        engine.set_test_session_factory(Arc::new(|| {
+            Ok(Session::fake_passthrough(Arc::new(StubTransport)))
+        }));
+        engine
+    }
+
+    /// `passthrough_engine` + a completed `start`, so `inner.session` holds the live
+    /// passthrough session the guard tests act on.
+    async fn started_passthrough_engine() -> Engine {
+        let engine = passthrough_engine();
+        engine
+            .start(race_start_params())
+            .await
+            .expect("passthrough fake session starts");
+        engine
+    }
+
     fn probes(model: Option<&str>, dmi: Option<&str>) -> HardwareProbes {
         probes_full(None, model, dmi)
     }
@@ -7126,29 +8269,34 @@ mod capture_source_tests {
 
     #[test]
     fn explicit_pipeline_id_overrides_auto_format_resolution() {
+        // A dual-codec libuvch264 camera: both compressed codecs advertised.
         let device = video(
             "USB Capture",
             "/dev/video0",
-            &["video/x-h265", "image/jpeg", "video/x-raw"],
+            &["video/x-h264", "video/x-h265", "image/jpeg", "video/x-raw"],
         );
         let ovr = Overrides::default();
 
-        let auto = auto_input_kind(&device, &ovr).expect("auto resolves");
+        // Auto + H.265 output codec-matches to the H.265 capture (layer A).
+        let auto = auto_input_kind(&device, &ovr, VideoCodec::H265).expect("auto resolves");
         assert!(
             matches!(auto, InputKind::UvcH265 { .. }),
-            "auto picks the best-compression family: {auto:?}"
+            "auto codec-matches H.265 output: {auto:?}"
         );
 
-        let forced = explicit_input_kind(SourceKind::UsbMjpeg, &device, &ovr).expect("explicit");
+        let forced = explicit_input_kind(SourceKind::UsbMjpeg, &device, &ovr, VideoCodec::H264)
+            .expect("mjpeg");
         assert!(
             matches!(forced, InputKind::Mjpeg { .. }),
             "explicit usb_mjpeg id overrides the caps-preferred family: {forced:?}"
         );
 
+        // Explicit libuvch264 + H.264 output codec-matches to the H.264 capture.
         let via_intent = resolve_input_kind(
             CaptureIntent::Explicit(SourceKind::LibuvcH264),
             &device,
             &ovr,
+            VideoCodec::H264,
         )
         .expect("explicit via intent");
         assert!(
@@ -7161,7 +8309,7 @@ mod capture_source_tests {
     fn auto_input_kind_typed_errors_without_usable_video_caps() {
         let device = video("Cam", "/dev/video0", &["audio/x-raw"]);
         assert!(matches!(
-            auto_input_kind(&device, &Overrides::default()),
+            auto_input_kind(&device, &Overrides::default(), VideoCodec::H264),
             Err(EngineError::ParamsInvalid(_))
         ));
     }
@@ -7322,6 +8470,9 @@ mod capture_source_tests {
             active_input: Some("srt".to_string()),
             decoder: None,
             input_codec: None,
+            passthrough: Some(false),
+            gop_probe_outcome: Some("skipped".to_string()),
+            gop_probe_ms: None,
         };
 
         let emit = |caps_str: &str| -> Option<String> {

@@ -14,7 +14,9 @@
       "framerate": 29.97,
       "active_input": "video0",
       "decoder": "mppvideodec",
-      "input_codec": "h264"
+      "input_codec": "h264",
+      "passthrough": false,
+      "gop_probe_outcome": "skipped"
     }
   }
 }

@@ -55,7 +55,11 @@ impl EngineControl for DemoEngine {
         &self,
         p: ReloadConfigParams,
     ) -> Result<ReloadConfigResult, EngineError> {
-        Ok(ReloadConfigResult { applied: p })
+        Ok(ReloadConfigResult {
+            applied: p,
+            bitrate_control: None,
+            reason: None,
+        })
     }
 
     async fn set_bitrate(&self, p: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
@@ -63,6 +67,8 @@ impl EngineControl for DemoEngine {
             applied: AppliedBitrate {
                 max_bitrate: p.max_bitrate,
             },
+            bitrate_control: None,
+            reason: None,
         })
     }
 
@@ -147,6 +153,7 @@ impl EngineControl for DemoEngine {
             profile_catalog_version: None,
             preview: None,
             network_embedded_audio: None,
+            features: None,
         })
     }
 }

@@ -12,7 +12,7 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.4.0";
+pub const SCHEMA_VERSION: &str = "0.5.0";
 
 /// Runtime dir holding both control + preview sockets. systemd provisions it via
 /// `RuntimeDirectory=cerastream`. Mirrors `DEFAULT_IPC_DIR`.
@@ -77,6 +77,13 @@ pub const SUPPORTED_PROFILES: [&str; 5] = [
 /// preset set or any preset's meaning changes, so a consumer can detect a catalog
 /// it does not understand. Mirrors `PROFILE_CATALOG_VERSION` in the TS bindings.
 pub const PROFILE_CATALOG_VERSION: &str = "1.0.0";
+
+/// The named engine features `get-capabilities` advertises in `features`. This is
+/// the fail-closed negotiation contract (todo 16/17): CeraUI sends a new
+/// out-of-schema field ONLY when its feature is listed here, so an engine that
+/// predates a feature (and would silently ignore the field) never applies a
+/// semantic the caller assumed. Mirrors `ENGINE_FEATURES` in the TS bindings.
+pub const ENGINE_FEATURES: [&str; 1] = ["video-passthrough"];
 
 #[cfg(test)]
 mod tests {
