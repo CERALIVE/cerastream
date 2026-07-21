@@ -56,14 +56,20 @@ defaults shown.
 
 `hardware` pins the HAL encode profile the engine uses. **Omit it** (the common
 case) and the engine auto-detects the board at start: it probes
-`/proc/device-tree/model` for Rockchip/RK3588 and DMI
-(`/sys/class/dmi/id/product_name`) for N100, failing safe to the `generic`
-(software `x264enc`) profile on an unknown or unreadable host — it never guesses a
-hardware profile. Set it only to override detection. The accepted tokens
+`/proc/device-tree/compatible` first — the reliable SoC marker that carries
+`rockchip,rk3588` even when a board's `model` string omits the SoC (e.g. the Radxa
+ROCK 5B+) — then `/proc/device-tree/model` as a fallback for boards that name the
+SoC there, and finally DMI (`/sys/class/dmi/id/product_name`) for N100. It fails
+safe to the `generic` (software `x264enc`) profile on an unknown or unreadable
+host — it never guesses a hardware profile. Set it only to override detection;
+when the override is active the engine logs a startup warning naming both the
+forced token and the auto-detected kind. The accepted tokens
 (`rk3588 | n100 | generic`; `jetson` DEFERRED — not currently planned, case-insensitive) mirror CeraUI's `setup.hw`
 vocabulary and `cerastream_hal::HardwareKind`; any other value is a
 `platform.hardware` field error at load. When unset the key is omitted from
-serialized output, so a migrated/default config stays byte-stable.
+serialized output, so a migrated/default config stays byte-stable. The resolved
+kind and its source (`detected` vs `override`) are echoed over IPC in the
+`get-capabilities` `platform.hardware_kind` / `platform.source` fields.
 
 ## Semantics
 

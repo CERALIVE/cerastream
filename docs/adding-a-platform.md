@@ -56,12 +56,17 @@ tests/hw-smoke.sh <soc>               # on the board (exit 77 elsewhere)
 bash tests/boot-parity.sh             # on the board, full 6-check gate
 ```
 
-## Follow-on (not yet implemented)
+## Identity auto-detection (implemented)
 
-Identity auto-detection: `boot-parity.sh`'s `board_present()` already probes
-`/proc/device-tree/compatible` (RK3588). The older Jetson probe is DEFERRED — not
+Deriving `HardwareKind` from the boot probes — instead of requiring the identity
+string in config — is live (PR #38). `resolve_hardware_kind()` in
+`crates/cerastream/src/engine.rs` probes `/proc/device-tree/compatible` first (the
+reliable SoC marker, the same probe `boot-parity.sh`'s `board_present()` uses),
+then `/proc/device-tree/model`, then DMI for N100, and fails safe to `Generic` on
+an unreadable or unknown host. An explicit `[platform] hardware` config key
+overrides the probes; when it is set the engine logs a startup warning naming both
+the forced token and the auto-detected kind, and the typed `UnknownPlatform` error
+is preserved for a token that names no known platform. The resolved kind and its
+source (`detected` vs `override`) are exposed over IPC in `get-capabilities`
+(`platform.hardware_kind` / `platform.source`). The Jetson probe is DEFERRED — not
 currently planned for launch hardware.
-Deriving `HardwareKind` from the same probes — instead of requiring the
-identity string in config — is a candidate improvement; keep it as a thin
-`HardwareKind::detect() -> Option<HardwareKind>` that config can override, and
-preserve the typed `UnknownPlatform` error for the no-match case.
