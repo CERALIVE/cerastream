@@ -16,7 +16,9 @@
       "decoder": "mppvideodec",
       "input_codec": "h264",
       "passthrough": false,
-      "gop_probe_outcome": "skipped"
+      "gop_probe_outcome": "skipped",
+      "frames_emitted": 1234,
+      "pipeline_playing": true
     }
   }
 }

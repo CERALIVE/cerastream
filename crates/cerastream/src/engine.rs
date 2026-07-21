@@ -19,7 +19,7 @@
 
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1887,6 +1887,8 @@ impl Session {
             passthrough: Some(self.is_passthrough()),
             gop_probe_outcome: Some(self.gop_probe_outcome.to_string()),
             gop_probe_ms: self.gop_probe_ms,
+            frames_emitted: Some(self.liveness.count()),
+            pipeline_playing: Some(self.pipeline.current_state() == gst::State::Playing),
         }
     }
 
@@ -2301,6 +2303,9 @@ pub struct Engine {
     /// Last-published egress-spool telemetry for the rate-limited buffering
     /// `Status` stream (Task 32), owned by [`Engine::buffering_tick`].
     buffering: Mutex<BufferingState>,
+    /// Monotonic ms of the last periodic liveness `Status` heartbeat, owned by
+    /// [`Engine::liveness_status_tick`]. `0` until the first heartbeat fires.
+    liveness_heartbeat_ms: AtomicU64,
     /// Serializes `start`/`stop`/`shutdown`, each held across its ENTIRE body, so
     /// a teardown can never interleave with an in-flight build (the C2 race) and
     /// the offloaded blocking sections of one lifecycle call cannot overlap the
@@ -2350,6 +2355,7 @@ impl Engine {
                 NullSink,
             )))),
             buffering: Mutex::new(BufferingState::default()),
+            liveness_heartbeat_ms: AtomicU64::new(0),
             lifecycle: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_session_factory: Mutex::new(None),
@@ -2662,6 +2668,8 @@ impl Engine {
                     passthrough: Some(false),
                     gop_probe_outcome: Some(gop_probe_outcome.to_string()),
                     gop_probe_ms,
+                    frames_emitted: None,
+                    pipeline_playing: None,
                 },
             ));
             match splice_network_leg(
@@ -3404,7 +3412,44 @@ impl Engine {
             self.publish(Event::buffering_status(engaged, spooled, headroom, warning));
         }
     }
+
+    /// Publish a periodic streaming `Status` liveness heartbeat carrying the
+    /// resolved `active_encode` (with the monotonic `frames_emitted` counter and
+    /// `pipeline_playing`), so a consumer can detect frame advancement across two
+    /// consecutive reads without waiting for a reconnect/start edge. A no-op with
+    /// no active session; rate-limited to [`LIVENESS_HEARTBEAT_MS`]. Reads the
+    /// session under `inner` and publishes outside the lock — `active_encode()`'s
+    /// reads (the cached pipeline state and the relaxed liveness counter) are
+    /// non-blocking.
+    pub fn liveness_status_tick(&self) {
+        let now = self.now_ms();
+        if now.saturating_sub(self.liveness_heartbeat_ms.load(Ordering::Relaxed))
+            < LIVENESS_HEARTBEAT_MS
+        {
+            return;
+        }
+        let status = {
+            let inner = self.inner.lock();
+            let Some(session) = inner.session.as_ref() else {
+                return;
+            };
+            streaming_status(
+                Some(session.active.clone()),
+                session.active_profile.clone(),
+                session.active_encode(),
+            )
+        };
+        self.liveness_heartbeat_ms.store(now, Ordering::Relaxed);
+        self.publish(status);
+    }
 }
+
+/// Cadence for the periodic liveness `Status` heartbeat
+/// ([`Engine::liveness_status_tick`]): 2 s, so a consumer observes the
+/// `active_encode.frames_emitted` counter advance across two consecutive reads
+/// within its freshness window. Matches CeraUI's health derivation contract (a
+/// 5 s freshness threshold ⇒ stale = degraded).
+const LIVENESS_HEARTBEAT_MS: u64 = 2000;
 
 /// Heartbeat cadence for the buffering `Status` stream while the ring is engaged
 /// — the 1 s SRT-stats cadence, so a long outage refreshes spooled/headroom
@@ -5215,6 +5260,8 @@ mod tests {
             passthrough: Some(false),
             gop_probe_outcome: Some("skipped".to_string()),
             gop_probe_ms: None,
+            frames_emitted: Some(42),
+            pipeline_playing: Some(true),
         };
         match streaming_status(Some("b".to_string()), "balanced".to_string(), ae.clone()) {
             Event::Status {
@@ -8722,6 +8769,8 @@ mod capture_source_tests {
             passthrough: Some(false),
             gop_probe_outcome: Some("skipped".to_string()),
             gop_probe_ms: None,
+            frames_emitted: None,
+            pipeline_playing: None,
         };
 
         let emit = |caps_str: &str| -> Option<String> {
