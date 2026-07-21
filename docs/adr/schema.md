@@ -128,6 +128,7 @@ export const startParamsSchema = z.object({
   resolution: z.string().optional(),      // additive (0.4.0): "WxH" pixel form, e.g. "1920x1080" (never a UI token)
   framerate: z.number().optional(),       // additive (0.4.0): fps, e.g. 29.97
   audio: z.object({                       // additive (0.4.0): audio device/codec/signed delay
+    mode: z.enum(["none", "default", "device"]).optional(), // additive (0.6.0): how program audio is sourced
     device: z.string().optional(),        // ALSA capture device id; absent ⇒ test-tone fallback
     codec: z.string().optional(),         // audio encoder codec id, e.g. "aac", "opus"
     delay_ms: z.number().int().optional(),// signed A/V-sync delay; clamped to ±AUDIO_DELAY_MAX_MS at apply
@@ -168,6 +169,20 @@ changes and `switch-input` are unavailable (see their result contracts), and it
 reports `active_encode.passthrough = true`. Absent ⇒ `"auto"`; a legacy engine that
 predates the feature ignores the field, so CeraUI sends it only when
 `get-capabilities.features` lists `"video-passthrough"`.
+
+The additive (0.6.0) `audio.mode` discriminator selects how the program's audio
+track is sourced, replacing the old "guess from `device`" inference so a
+pseudo-source (`No audio`, `Pipeline default`) is never leaked into `device` as a
+bogus ALSA id: `"none"` builds NO audio branch (a video-only TS); `"default"` uses
+embedded audio for a network source and the selected device — else a silent audio
+track (never a test tone) — for a capture source; `"device"` uses the selected
+ALSA leg and REQUIRES `device`, with a busy/absent device surfaced as a typed
+`cerastream.params.invalid` (`audio-device-unavailable:` prefix), never a silently
+audio-less stream. The selected ALSA leg is muxed straight into the program
+`mpegtsmux` (a `fallbackswitch` device+silence pair whose active leg a session-owned
+health actuator drives: a starved device fails over to silence, and recovers on
+replug). Absent ⇒ the legacy inference (a present `device` ⇒ `device`; a network
+source ⇒ `default`/embedded; otherwise `default`).
 
 The additive (0.4.0) `audio` section carries the operator's audio picks; every
 field is optional, so a legacy caller omits the whole section and a 0.3.0 engine

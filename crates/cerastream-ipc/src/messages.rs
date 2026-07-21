@@ -210,6 +210,32 @@ pub enum VideoCodec {
     H265,
 }
 
+/// How the program's audio track is sourced (`audioModeSchema`). Additive
+/// (0.6.0): a discriminator that replaces the old "guess from `device`" logic so
+/// pseudo-sources (`No audio`, `Pipeline default`) are never leaked into
+/// [`AudioConfig::device`] as bogus ALSA ids.
+///
+/// - `none`: NO audio branch at all — a video-only TS (explicit, tested).
+/// - `default`: the engine default — embedded audio for a network source; the
+///   selected device for a capture source when a `device` is present, else a
+///   silent audio track (never a test tone).
+/// - `device`: the selected ALSA leg — requires [`AudioConfig::device`]; a
+///   busy/absent device is a typed start failure, never a silently audio-less
+///   stream.
+///
+/// FIELD OMITTED ⇒ exact legacy inference preserved: a present `device` behaves
+/// like `device`, a network source like `default`/embedded, otherwise `default`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioMode {
+    /// No audio branch — a video-only program.
+    None,
+    /// Engine default: embedded (network) / selected device or silence (capture).
+    Default,
+    /// The selected ALSA capture device (requires `device`).
+    Device,
+}
+
 /// Audio config section of the unified engine config (`audioConfigSchema`).
 /// Additive (0.4.0): every field is optional, so a legacy caller omits the whole
 /// `audio` section and a 0.3.0 engine ignores it. `delay_ms` is the A/V-sync
@@ -218,6 +244,11 @@ pub enum VideoCodec {
 /// ([`clamp_audio_delay_ms_signed`]) when applied.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct AudioConfig {
+    /// Additive (0.6.0): how the program audio is sourced (none/default/device).
+    /// Absent ⇒ legacy inference from `device`/source kind, so a pre-0.6.0 caller
+    /// keeps working unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<AudioMode>,
     /// ALSA capture device id for the audio leg; absent ⇒ test-tone fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
@@ -1398,6 +1429,33 @@ mod tests {
             assert_eq!(v["video_passthrough"], wire);
             let back: StartParams = serde_json::from_value(v).unwrap();
             assert_eq!(back, p);
+        }
+    }
+
+    #[test]
+    fn audio_mode_is_additive_and_lowercase_wire() {
+        let legacy: AudioConfig = serde_json::from_value(serde_json::json!({
+            "device": "usbaudio"
+        }))
+        .unwrap();
+        assert_eq!(legacy.mode, None, "absent mode ⇒ None (legacy inference)");
+        let v = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            v.get("mode").is_none(),
+            "absent mode must not serialize (backward compatible wire)"
+        );
+
+        for (variant, wire) in [
+            (AudioMode::None, "none"),
+            (AudioMode::Default, "default"),
+            (AudioMode::Device, "device"),
+        ] {
+            let mut a = legacy.clone();
+            a.mode = Some(variant);
+            let v = serde_json::to_value(&a).unwrap();
+            assert_eq!(v["mode"], wire);
+            let back: AudioConfig = serde_json::from_value(v).unwrap();
+            assert_eq!(back, a);
         }
     }
 

@@ -107,7 +107,17 @@ export type BitrateConfig = z.infer<typeof bitrateConfigSchema>;
  * later, negative = earlier); it is clamped to ±AUDIO_DELAY_MAX_MS when applied,
  * never rejected — so the schema does NOT bound it.
  */
+// How the program audio is sourced (0.6.0, additive). "none" = no audio branch
+// (video-only TS); "default" = embedded audio for a network source, the selected
+// device or a silent track for a capture source; "device" = the selected ALSA
+// leg (requires `device`). Absent ⇒ legacy inference from `device`/source kind,
+// so a pre-0.6.0 caller keeps working. Replaces leaking pseudo-source strings
+// (e.g. "No audio") into `device`.
+export const audioModeSchema = z.enum(["none", "default", "device"]);
+export type AudioMode = z.infer<typeof audioModeSchema>;
+
 export const audioConfigSchema = z.object({
+	mode: audioModeSchema.optional(),
 	device: z.string().optional(), // ALSA capture device id; absent ⇒ test-tone fallback
 	codec: z.string().optional(), // audio encoder codec id (e.g. "aac", "opus")
 	delay_ms: z.number().int().optional(), // signed A/V-sync delay (clamped at apply)

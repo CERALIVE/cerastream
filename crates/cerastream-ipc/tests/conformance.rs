@@ -25,14 +25,15 @@ use cerastream_ipc::constants::{PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VE
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
 use cerastream_ipc::events::{ActiveEncode, DeviceChange, Event, EventEnvelope};
 use cerastream_ipc::messages::{
-    AppliedBitrate, BalancerAlgorithm, BitrateConfig, BitrateControl, BitrateRangeCaps, CaptureCap,
-    CaptureDevice, CaptureDeviceKind, EncoderCaps, EventTopic, GetCapabilitiesResult, HelloParams,
-    HelloResult, InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass,
-    PlatformCaps, PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport,
-    ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
-    SetBitrateResult, SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
-    SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult,
-    SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
+    AppliedBitrate, AudioConfig, AudioMode, BalancerAlgorithm, BitrateConfig, BitrateControl,
+    BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, EncoderCaps, EventTopic,
+    GetCapabilitiesResult, HelloParams, HelloResult, InputMode, LatencyRangeCaps,
+    ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps, PreviewSessionParams,
+    PreviewSessionResult, PreviewTier, PreviewTransport, ReloadAudioConfig, ReloadBitrate,
+    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, SrtConfig,
+    StartParams, StartResult, StopParams, StopResult, StreamState, SubscribeEventsParams,
+    SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    SwitchInputResult, VideoPassthrough, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 
@@ -164,7 +165,12 @@ fn sample_start_params() -> StartParams {
         codec: None,
         resolution: None,
         framerate: None,
-        audio: None,
+        audio: Some(AudioConfig {
+            mode: Some(AudioMode::Device),
+            device: Some("usbaudio".into()),
+            codec: Some("opus".into()),
+            delay_ms: Some(-120),
+        }),
         video_passthrough: Some(VideoPassthrough::Auto),
     }
 }

@@ -52,7 +52,7 @@ use cerastream_core::sources::{
     InputKind, NullSink, SourceSpec, SRT_INGEST_DEFAULT_PORT,
 };
 use cerastream_core::switching::{
-    AudioSwitchGraph, SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS,
+    SwitchEngine, SwitchPolicy, DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS,
 };
 use cerastream_hal::{
     select_decoder, BitrateUnit, Codec, DecoderClass, DecoderCodec, DetectedDecoder, HardwareKind,
@@ -79,6 +79,9 @@ use cerastream_transport::{
     PAYLOAD_FULL,
 };
 
+use crate::audio::{
+    resolve_audio_plan, AudioAction, AudioActuator, AudioLeg, AudioPlan, DeviceModeNeedsDevice,
+};
 use crate::spool::{DiskSpool, DrainStep, SpoolBudget};
 
 /// Normalized output caps every input leg is reconciled to, so a switch never
@@ -1396,16 +1399,20 @@ fn network_leg(intent: CaptureIntent) -> Option<(SourceKind, InputKind)> {
     }
 }
 
-/// Whether to route a network source's embedded audio into the program mux: a
-/// network ingest kind AND no configured `audio.device`. An explicit ALSA device
-/// keeps the existing ALSA/test-tone path, byte-identical to today.
+/// Whether to route a network source's embedded audio into the program mux — the
+/// resolved [`AudioPlan::NetworkEmbedded`] case (network ingest + `default`/omitted
+/// mode + no configured device). An explicit device routes the ALSA leg; `none`
+/// suppresses audio entirely.
 fn network_embedded_audio_enabled(kind: &InputKind, audio: Option<&AudioConfig>) -> bool {
     let is_network = matches!(kind, InputKind::RtmpLocalhost | InputKind::SrtIngest { .. });
-    let has_device = audio
-        .and_then(|a| a.device.as_deref())
-        .map(str::trim)
-        .is_some_and(|d| !d.is_empty());
-    is_network && !has_device
+    matches!(
+        resolve_audio_plan(
+            audio.and_then(|a| a.mode),
+            audio.and_then(|a| a.device.as_deref()),
+            is_network,
+        ),
+        Ok(AudioPlan::NetworkEmbedded)
+    )
 }
 
 /// The engine-default audio encode chain for a network embedded-audio branch: the
@@ -1788,10 +1795,14 @@ struct Session {
     switch_engine: SwitchEngine,
     metrics: Arc<Mutex<SwitchMetrics>>,
     liveness: Arc<FrameLiveness>,
-    /// Live audio `fallbackswitch` graph (Task-17 `AudioSwitchGraph`), present
-    /// only when ≥2 audio legs are available; `switch-audio` drives its
-    /// `active-pad`. `None` ⇒ no switchable audio program (generic first-boot).
-    audio_switch: Option<AudioSwitchGraph>,
+    /// Program-owned device⇄silence audio branch feeding the program `mpegtsmux`
+    /// (Task 17). Present only for the `device` audio plan (a selected ALSA leg
+    /// with a silence failover companion); the `default`/silence and network
+    /// embedded plans mux audio without a runtime-driven switch, and `none` builds
+    /// no audio at all. A session-owned actuator thread drives its `active-pad`.
+    audio: Option<Arc<Mutex<ProgramAudioBranch>>>,
+    audio_stop: Arc<AtomicBool>,
+    audio_thread: Option<JoinHandle<()>>,
     active_audio: Option<String>,
     /// The incoming (pre-decode) codec token of the active source, reported as
     /// `active_encode.input_codec`. Shared behind a mutex so a network leg's pad
@@ -1883,8 +1894,9 @@ impl Session {
     /// the pipeline to NULL (which ends the appsink → transport sends), then close
     /// the transport, then stop the bus reader.
     fn teardown(&mut self) {
-        if let Some(audio) = self.audio_switch.as_ref() {
-            audio.stop();
+        self.audio_stop.store(true, Ordering::Release);
+        if let Some(h) = self.audio_thread.take() {
+            let _ = h.join();
         }
         self.bitrate_stop.store(true, Ordering::Release);
         if let Some(h) = self.bitrate_thread.take() {
@@ -1931,7 +1943,9 @@ impl Session {
             switch_engine: SwitchEngine::new(SwitchPolicy::default()),
             metrics: Arc::new(Mutex::new(SwitchMetrics::default())),
             liveness: Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, 0)),
-            audio_switch: None,
+            audio: None,
+            audio_stop: Arc::new(AtomicBool::new(false)),
+            audio_thread: None,
             active_audio: None,
             input_codec: Arc::new(Mutex::new(None)),
             min_kbps: 500,
@@ -2773,8 +2787,9 @@ impl Engine {
             }
         }
 
-        let audio_switch = build_audio_switch(params.audio.as_ref());
-        let active_audio = audio_switch.as_ref().and_then(AudioSwitchGraph::active_id);
+        let is_network = network_leg(intent).is_some();
+        let (audio, active_audio) =
+            self.build_program_audio(&pipeline, &mux, params.audio.as_ref(), is_network)?;
 
         Ok(Session {
             pipeline,
@@ -2791,7 +2806,9 @@ impl Engine {
             switch_engine,
             metrics,
             liveness,
-            audio_switch,
+            audio,
+            audio_stop: Arc::new(AtomicBool::new(false)),
+            audio_thread: None,
             active_audio,
             input_codec,
             min_kbps: params.bitrate.min_bitrate,
@@ -2878,6 +2895,15 @@ impl Engine {
         // preview director so the WS server reports `passthrough-active`.
         self.preview_leg.enter_passthrough();
 
+        // The passthrough graph muxes parse-only video + encoded audio together;
+        // the selected ALSA/silence branch feeds the same program `mpegtsmux`, so
+        // audio survives a same-codec passthrough exactly as it does a transcode.
+        let mux = pipeline.by_name("mux").ok_or_else(|| {
+            EngineError::Internal("passthrough graph has no program mux".to_string())
+        })?;
+        let (audio, active_audio) =
+            self.build_program_audio(&pipeline, &mux, params.audio.as_ref(), false)?;
+
         Ok(Session {
             pipeline,
             mode: SessionMode::Passthrough,
@@ -2893,8 +2919,10 @@ impl Engine {
             switch_engine: SwitchEngine::new(SwitchPolicy::default()),
             metrics: Arc::new(Mutex::new(SwitchMetrics::default())),
             liveness,
-            audio_switch: None,
-            active_audio: None,
+            audio,
+            audio_stop: Arc::new(AtomicBool::new(false)),
+            audio_thread: None,
+            active_audio,
             input_codec: Arc::new(Mutex::new(input_token.clone())),
             min_kbps: params.bitrate.min_bitrate,
             max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(params.bitrate.max_bitrate))),
@@ -2915,6 +2943,57 @@ impl Engine {
             gop_probe_outcome: "eligible",
             gop_probe_ms: Some(gop_probe_ms),
         })
+    }
+
+    /// Resolve and attach the program audio branch into `mux` per the wire
+    /// [`AudioPlan`]: `device` pre-flights the ALSA open (a busy device is the
+    /// typed `audio-device-unavailable` start failure) then attaches a device⇄
+    /// silence switch; `default`/silence attaches a silent track; `none` and
+    /// network-embedded attach nothing here. Returns the switched-branch handle
+    /// (driven by the actuator thread) and the initial active-leg id.
+    #[allow(clippy::type_complexity)]
+    fn build_program_audio(
+        &self,
+        pipeline: &gst::Pipeline,
+        mux: &gst::Element,
+        audio: Option<&AudioConfig>,
+        is_network: bool,
+    ) -> Result<(Option<Arc<Mutex<ProgramAudioBranch>>>, Option<String>), EngineError> {
+        let plan = resolve_audio_plan(
+            audio.and_then(|a| a.mode),
+            audio.and_then(|a| a.device.as_deref()),
+            is_network,
+        )
+        .map_err(|DeviceModeNeedsDevice| {
+            EngineError::ParamsInvalid(
+                "audio-device-unavailable: audio.mode=device requires an audio.device".to_string(),
+            )
+        })?;
+        let delay_ms = clamp_audio_delay_ms_signed(audio.and_then(|a| a.delay_ms).unwrap_or(0));
+        let enc = resolve_network_audio_branch(audio);
+        match plan {
+            AudioPlan::Disabled | AudioPlan::NetworkEmbedded => Ok((None, None)),
+            AudioPlan::Silence => match attach_silence_audio(pipeline, mux, &enc, delay_ms) {
+                Ok(()) => Ok((None, Some(AUDIO_SILENCE_LEG_ID.to_string()))),
+                Err(e) => {
+                    eprintln!("silence audio branch unavailable, streaming video-only: {e}");
+                    Ok((None, None))
+                }
+            },
+            AudioPlan::Device { device } => {
+                probe_alsa_open(&device, Duration::from_secs(2))?;
+                let device_id = audio
+                    .and_then(|a| a.device.as_deref())
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or(device.as_str())
+                    .to_string();
+                let branch =
+                    attach_device_audio(pipeline, mux, &device_id, &device, &enc, delay_ms)?;
+                let active = branch.active_id();
+                Ok((Some(Arc::new(Mutex::new(branch))), Some(active)))
+            }
+        }
     }
 
     fn transport_config(&self, params: &StartParams) -> TransportConfig {
@@ -3022,6 +3101,13 @@ impl Engine {
             let stop = Arc::clone(&session.bus_stop);
             session.bus_thread = Some(thread::spawn(move || {
                 bus_loop(gst_bus, bus, stop);
+            }));
+        }
+
+        if let Some(branch) = session.audio.clone() {
+            let stop = Arc::clone(&session.audio_stop);
+            session.audio_thread = Some(thread::spawn(move || {
+                audio_actuator_loop(branch, stop);
             }));
         }
     }
@@ -3436,19 +3522,6 @@ impl EngineControl for Engine {
             return Err(fail_idle(self, e));
         }
 
-        // The audio switch graph is a self-contained side pipeline; a failure to
-        // play it disables audio switching without taking down the video stream.
-        let audio_failed = match session.audio_switch.as_ref() {
-            Some(audio) => audio.play(Duration::from_secs(5)).is_err(),
-            None => false,
-        };
-        if audio_failed {
-            if let Some(audio) = session.audio_switch.take() {
-                audio.stop();
-            }
-            session.active_audio = None;
-        }
-
         self.spawn_threads(&mut session, algo);
 
         let active = session.active.clone();
@@ -3699,11 +3772,11 @@ impl EngineControl for Engine {
         let active = {
             let mut inner = self.inner.lock();
             let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
-            let graph = session
-                .audio_switch
+            let branch = session
+                .audio
                 .as_ref()
                 .ok_or_else(|| EngineError::AudioDeviceNotFound(params.audio_input_id.clone()))?;
-            let active = drive_audio_switch(graph, &params.audio_input_id)?;
+            let active = branch.lock().set_active_by_id(&params.audio_input_id)?;
             session.active_audio = Some(active.clone());
             active
         };
@@ -3847,25 +3920,82 @@ fn parse_ice_candidate(ice: &serde_json::Value) -> Option<IceCandidate> {
     Some(IceCandidate::new(m_line, candidate))
 }
 
-/// Two audio test-tone legs the generic first-boot profile exposes, mirroring the
-/// `LEG_A`/`LEG_B` video legs.
-const AUDIO_LEG_A: (&str, &str) = ("a", "sine");
-const AUDIO_LEG_B: (&str, &str) = ("b", "ticks");
+/// Switch-pad id of the silence companion leg (`switch-audio` targets it, and the
+/// actuator names it on failover).
+const AUDIO_SILENCE_LEG_ID: &str = "silence";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AudioLegSource {
-    TestTone { wave: String },
-    Alsa { device: String },
+/// A device⇄silence audio `fallbackswitch` branch owned by the PROGRAM pipeline
+/// and feeding an `mpegtsmux` request pad. The health actuator reads the device
+/// leg's `is-healthy`, drives `active-pad`, and rebuilds the ALSA source in place
+/// on a starve (a USB replug does not self-heal an `alsasrc`).
+struct ProgramAudioBranch {
+    pipeline: gst::Pipeline,
+    switch: gst::Element,
+    device_id: String,
+    device: String,
+    device_pad: gst::Pad,
+    silence_pad: gst::Pad,
+    device_head: gst::Element,
+    alsasrc: gst::Element,
+    active: AudioLeg,
 }
 
-/// The resolved audio side of a session (legs, muxed-program encoder element,
-/// clamped signed delay). Pure — no GStreamer — so the device-leg, codec, and
-/// delay resolution is asserted headless, with no ALSA hardware.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AudioSwitchPlan {
-    legs: Vec<(String, AudioLegSource)>,
-    encoder: &'static str,
-    delay_ms: i32,
+impl ProgramAudioBranch {
+    /// The `fallbackswitch` verdict for the device leg — the actuator's health
+    /// input.
+    fn device_healthy(&self) -> bool {
+        self.device_pad.property::<bool>("is-healthy")
+    }
+
+    /// Point `active-pad` at `leg` and record it (so reporting/`switch-audio`
+    /// agree with the actuator).
+    fn select(&mut self, leg: AudioLeg) {
+        let pad = match leg {
+            AudioLeg::Device => &self.device_pad,
+            AudioLeg::Silence => &self.silence_pad,
+        };
+        self.switch.set_property("active-pad", pad);
+        self.active = leg;
+    }
+
+    /// The wire id of the currently active leg (device id or `silence`).
+    fn active_id(&self) -> String {
+        match self.active {
+            AudioLeg::Device => self.device_id.clone(),
+            AudioLeg::Silence => AUDIO_SILENCE_LEG_ID.to_string(),
+        }
+    }
+
+    /// Manually point the switch at a leg named by `id` (the device id or
+    /// `silence`) — the `switch-audio` path.
+    fn set_active_by_id(&mut self, id: &str) -> Result<String, EngineError> {
+        let leg = if id == self.device_id {
+            AudioLeg::Device
+        } else if id == AUDIO_SILENCE_LEG_ID {
+            AudioLeg::Silence
+        } else {
+            return Err(EngineError::AudioDeviceNotFound(id.to_string()));
+        };
+        self.select(leg);
+        Ok(self.active_id())
+    }
+
+    /// Recreate the `alsasrc`, re-link it into the leg head, and sync its state —
+    /// the explicit device recovery a starved/errored source cannot do itself.
+    fn rebuild(&mut self) -> Result<(), EngineError> {
+        let _ = self.alsasrc.set_state(gst::State::Null);
+        let _ = self.pipeline.remove(&self.alsasrc);
+        let src = make("alsasrc")?;
+        src.set_property("device", &self.device);
+        self.pipeline
+            .add(&src)
+            .map_err(|e| EngineError::Internal(format!("re-add alsasrc: {e}")))?;
+        link(&src, &self.device_head)?;
+        src.sync_state_with_parent()
+            .map_err(|e| EngineError::Internal(format!("sync rebuilt alsasrc: {e}")))?;
+        self.alsasrc = src;
+        Ok(())
+    }
 }
 
 /// Resolve the wire audio-codec id onto the graph `AudioCodec`. An unknown id
@@ -3882,116 +4012,249 @@ fn resolve_audio_codec(codec: Option<&str>) -> AudioCodec {
     }
 }
 
-/// Plan the audio side of a session from the optional `audio` config: `device`
-/// present ⇒ a primary `alsasrc` capture leg (`InputKind::Audio`) plus a
-/// test-tone failover leg (the switch's ≥2-leg gate); absent ⇒ the two legacy
-/// test tones, byte-identical to the pre-0.4.0 session. The encoder is resolved
-/// through the graph builder's `audio_encoder_element`.
-fn plan_audio_switch(audio: Option<&AudioConfig>) -> AudioSwitchPlan {
-    let codec = resolve_audio_codec(audio.and_then(|a| a.codec.as_deref()));
-    let encoder = graph::builder::audio_encoder_element(codec, false);
-    let delay_ms = clamp_audio_delay_ms_signed(audio.and_then(|a| a.delay_ms).unwrap_or(0));
-
-    let device = audio
-        .and_then(|a| a.device.as_deref())
-        .map(str::trim)
-        .filter(|d| !d.is_empty());
-    let legs = match device {
-        Some(device) => vec![
-            (
-                AUDIO_LEG_A.0.to_string(),
-                AudioLegSource::Alsa {
-                    device: device.to_string(),
-                },
-            ),
-            (
-                AUDIO_LEG_B.0.to_string(),
-                AudioLegSource::TestTone {
-                    wave: AUDIO_LEG_B.1.to_string(),
-                },
-            ),
-        ],
-        None => vec![
-            (
-                AUDIO_LEG_A.0.to_string(),
-                AudioLegSource::TestTone {
-                    wave: AUDIO_LEG_A.1.to_string(),
-                },
-            ),
-            (
-                AUDIO_LEG_B.0.to_string(),
-                AudioLegSource::TestTone {
-                    wave: AUDIO_LEG_B.1.to_string(),
-                },
-            ),
-        ],
-    };
-
-    AudioSwitchPlan {
-        legs,
-        encoder,
-        delay_ms,
+/// Build a normalized audio leg head (`audioconvert → audioresample →
+/// capsfilter(S16LE/48k/stereo) → queue`) into `pipeline`, link its queue src into
+/// a fresh `switch` sink pad at `priority`, and return the (head sink element,
+/// switch sink pad).
+fn build_audio_leg_chain(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    priority: u32,
+) -> Result<(gst::Element, gst::Pad), EngineError> {
+    let convert = make("audioconvert")?;
+    let resample = make("audioresample")?;
+    let capsfilter = make("capsfilter")?;
+    let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS)
+        .map_err(|e| EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}")))?;
+    capsfilter.set_property("caps", &caps);
+    let queue = make("queue")?;
+    for e in [&convert, &resample, &capsfilter, &queue] {
+        pipeline
+            .add(e)
+            .map_err(|err| EngineError::Internal(format!("add audio leg element: {err}")))?;
     }
+    link(&convert, &resample)?;
+    link(&resample, &capsfilter)?;
+    link(&capsfilter, &queue)?;
+
+    let sink_pad = switch
+        .request_pad_simple("sink_%u")
+        .ok_or_else(|| EngineError::Internal("fallbackswitch denied an audio sink pad".into()))?;
+    sink_pad.set_property("priority", priority);
+    let queue_src = queue
+        .static_pad("src")
+        .ok_or_else(|| EngineError::Internal("audio leg queue has no src pad".into()))?;
+    queue_src
+        .link(&sink_pad)
+        .map_err(|e| EngineError::Internal(format!("link audio leg into switch: {e}")))?;
+    Ok((convert, sink_pad))
 }
 
-fn make_alsa_leg(device: &str) -> Result<gst::Element, EngineError> {
-    let src = make("alsasrc")?;
-    src.set_property("device", device);
+/// Build the shared audio tail `queue → a_delay(identity) → encoder → parser →
+/// mpegtsmux.sink_%d` from `head` into `mux` using PRE-MADE `encoder`/`parser`
+/// (so a missing factory fails before the pipeline is mutated), returning the mux
+/// request pad. The `a_delay` identity keeps
+/// [`set_audio_delay`]/[`set_audio_delay_signed`] functional on the program
+/// pipeline.
+fn build_program_audio_tail(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    head: &gst::Element,
+    encoder: &gst::Element,
+    parser: &gst::Element,
+) -> Result<gst::Pad, EngineError> {
+    let queue = make("queue")?;
+    let a_delay = make("identity")?;
+    a_delay.set_property("name", AUDIO_DELAY_ELEMENT);
+    for e in [&queue, &a_delay, encoder, parser] {
+        pipeline
+            .add(e)
+            .map_err(|err| EngineError::Internal(format!("add audio tail element: {err}")))?;
+    }
+    link(head, &queue)?;
+    link(&queue, &a_delay)?;
+    link(&a_delay, encoder)?;
+    link(encoder, parser)?;
+
+    let mux_sink = mux
+        .request_pad_simple("sink_%d")
+        .ok_or_else(|| EngineError::Internal("mpegtsmux denied an audio sink pad".into()))?;
+    let parser_src = parser
+        .static_pad("src")
+        .ok_or_else(|| EngineError::Internal("audio parser has no src pad".into()))?;
+    parser_src
+        .link(&mux_sink)
+        .map_err(|e| EngineError::Internal(format!("link program audio into mux: {e}")))?;
+    Ok(mux_sink)
+}
+
+/// Make the encode `(encoder, parser)` pair for a program audio branch up front —
+/// a missing factory fails here, before any pipeline mutation, so a best-effort
+/// caller can degrade to video-only without leaving orphaned elements.
+fn make_audio_encode_pair(
+    branch: &NetworkAudioBranch,
+) -> Result<(gst::Element, gst::Element), EngineError> {
+    Ok((make(branch.encoder)?, make(branch.parser)?))
+}
+
+/// Attach a single silent-audio leg (`audiotestsrc wave=silence`) into the program
+/// mux. A valid, always-present audio track that is NEVER a test tone — the
+/// `default`/no-device capture case and the device-branch's own companion source.
+fn make_silence_source() -> Result<gst::Element, EngineError> {
+    let src = make("audiotestsrc")?;
+    src.set_property("is-live", true);
+    src.set_property_from_str("wave", "silence");
     Ok(src)
 }
 
-/// Build the live audio `fallbackswitch` graph best-effort from `audio`. Returns
-/// `None` when the audio plugins/device are absent (so a board without them keeps
-/// a video-only program rather than failing `start`); the returned graph is
-/// caps-locked, so a switch never renegotiates the audio encoder (PTS
-/// continuity, Task 17). The initial signed A/V-sync delay is applied to the
-/// realized graph's `a_delay` element.
-fn build_audio_switch(audio: Option<&AudioConfig>) -> Option<AudioSwitchGraph> {
-    let plan = plan_audio_switch(audio);
-    let mut builder =
-        AudioSwitchGraph::builder(DEFAULT_AUDIO_CAPS).timeout_ms(DEFAULT_FAILOVER_TIMEOUT_MS);
-    for (id, source) in &plan.legs {
-        builder = match source {
-            AudioLegSource::TestTone { wave } => match builder.add_test_tone(id, wave) {
-                Ok(next) => next,
-                Err(e) => {
-                    eprintln!(
-                        "audio test-tone leg '{id}' unavailable, audio switching disabled: {e}"
-                    );
-                    return None;
-                }
-            },
-            AudioLegSource::Alsa { device } => match make_alsa_leg(device) {
-                Ok(head) => builder.add_leg(id, head),
-                Err(e) => {
-                    eprintln!(
-                        "audio capture leg '{id}' ({device}) unavailable, audio switching disabled: {e}"
-                    );
-                    return None;
-                }
-            },
-        };
+/// Attach the silence-only program audio branch (no switch, no actuator) into
+/// `mux` and apply the initial signed A/V delay.
+fn attach_silence_audio(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    branch: &NetworkAudioBranch,
+    delay_ms: i32,
+) -> Result<(), EngineError> {
+    let src = make_silence_source()?;
+    let convert = make("audioconvert")?;
+    let resample = make("audioresample")?;
+    let capsfilter = make("capsfilter")?;
+    let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS)
+        .map_err(|e| EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}")))?;
+    capsfilter.set_property("caps", &caps);
+    let (encoder, parser) = make_audio_encode_pair(branch)?;
+    for e in [&src, &convert, &resample, &capsfilter] {
+        pipeline
+            .add(e)
+            .map_err(|err| EngineError::Internal(format!("add silence element: {err}")))?;
     }
-    match builder.build() {
-        Ok(graph) => {
-            set_audio_delay_signed(graph.pipeline(), plan.delay_ms);
-            Some(graph)
-        }
-        Err(e) => {
-            eprintln!("audio switch graph unavailable, audio switching disabled: {e}");
-            None
-        }
-    }
+    link(&src, &convert)?;
+    link(&convert, &resample)?;
+    link(&resample, &capsfilter)?;
+    build_program_audio_tail(pipeline, mux, &capsfilter, &encoder, &parser)?;
+    set_audio_delay_signed(pipeline, delay_ms);
+    Ok(())
 }
 
-/// Drive the audio `fallbackswitch` `active-pad` to `id`. An unknown audio source
-/// maps onto [`EngineError::AudioDeviceNotFound`] — the audio-specific not-found
-/// error, distinct from the video [`EngineError::DeviceNotFound`].
-fn drive_audio_switch(graph: &AudioSwitchGraph, id: &str) -> Result<String, EngineError> {
-    graph
-        .set_active(id)
-        .map_err(|_| EngineError::AudioDeviceNotFound(id.to_string()))?;
-    Ok(graph.active_id().unwrap_or_else(|| id.to_string()))
+/// Attach the device⇄silence program audio branch into `mux`: an `alsasrc` device
+/// leg (priority 0) and an `audiotestsrc wave=silence` companion (priority 1) into
+/// a manual `fallbackswitch`, then the shared `a_delay → encoder → parser → mux`
+/// tail. The device leg starts active; the actuator drives the switch thereafter.
+fn attach_device_audio(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    device_id: &str,
+    device: &str,
+    branch: &NetworkAudioBranch,
+    delay_ms: i32,
+) -> Result<ProgramAudioBranch, EngineError> {
+    let (encoder, parser) = make_audio_encode_pair(branch)?;
+    let switch = make("fallbackswitch")?;
+    switch.set_property("auto-switch", false);
+    switch.set_property("timeout", DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000);
+    pipeline
+        .add(&switch)
+        .map_err(|e| EngineError::Internal(format!("add audio fallbackswitch: {e}")))?;
+
+    let alsasrc = make("alsasrc")?;
+    alsasrc.set_property("device", device);
+    pipeline
+        .add(&alsasrc)
+        .map_err(|e| EngineError::Internal(format!("add alsasrc: {e}")))?;
+    let (device_head, device_pad) = build_audio_leg_chain(pipeline, &switch, 0)?;
+    link(&alsasrc, &device_head)?;
+
+    let silence = make_silence_source()?;
+    pipeline
+        .add(&silence)
+        .map_err(|e| EngineError::Internal(format!("add silence source: {e}")))?;
+    let (silence_head, silence_pad) = build_audio_leg_chain(pipeline, &switch, 1)?;
+    link(&silence, &silence_head)?;
+
+    switch.set_property("active-pad", &device_pad);
+    build_program_audio_tail(pipeline, mux, &switch, &encoder, &parser)?;
+    set_audio_delay_signed(pipeline, delay_ms);
+
+    Ok(ProgramAudioBranch {
+        pipeline: pipeline.clone(),
+        switch,
+        device_id: device_id.to_string(),
+        device: device.to_string(),
+        device_pad,
+        silence_pad,
+        device_head,
+        alsasrc,
+        active: AudioLeg::Device,
+    })
+}
+
+/// Pre-flight whether `device` can be opened for capture, bounded. A busy/absent
+/// device (or a missing `alsasrc`) is an ALSA `ResourceError`, which becomes the
+/// typed `audio-device-unavailable:` start failure — never a silently audio-less
+/// stream. `Ok(())` means the device opened and reached PLAYING.
+fn probe_alsa_open(device: &str, timeout: Duration) -> Result<(), EngineError> {
+    let pipeline = gst::Pipeline::new();
+    let src = make("alsasrc")?;
+    src.set_property("device", device);
+    let sink = make("fakesink")?;
+    sink.set_property("sync", false);
+    sink.set_property("async", false);
+    pipeline
+        .add_many([&src, &sink])
+        .map_err(|e| EngineError::Internal(format!("add alsa probe: {e}")))?;
+    link(&src, &sink)?;
+
+    let outcome = (|| {
+        pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|_| audio_device_unavailable(device))?;
+        let (res, cur, _) = pipeline.state(gst::ClockTime::from_mseconds(
+            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        ));
+        if res.is_ok() && cur == gst::State::Playing {
+            return Ok(());
+        }
+        Err(audio_device_unavailable(device))
+    })();
+    let _ = pipeline.set_state(gst::State::Null);
+    outcome
+}
+
+/// The typed, machine-stable audio-open failure — `cerastream.params.invalid`
+/// with the stable `audio-device-unavailable:` prefix (the frozen `EngineError`
+/// enum cannot gain a variant within the protocol major; the prefix is the wire
+/// contract CeraUI matches on).
+fn audio_device_unavailable(device: &str) -> EngineError {
+    EngineError::ParamsInvalid(format!(
+        "audio-device-unavailable: ALSA capture device '{device}' is busy or unavailable"
+    ))
+}
+
+/// The session-owned actuator loop: poll the device leg's health every 250 ms and
+/// drive the device⇄silence switch (failover to silence on starve, re-select the
+/// device on recovery, rebuild the ALSA source while failed). Torn down with the
+/// session via `stop`.
+fn audio_actuator_loop(branch: Arc<Mutex<ProgramAudioBranch>>, stop: Arc<AtomicBool>) {
+    let started = Instant::now();
+    let mut actuator = AudioActuator::new();
+    while !stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(250));
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let now_ms = started.elapsed().as_millis() as u64;
+        let healthy = branch.lock().device_healthy();
+        match actuator.poll(healthy, now_ms) {
+            AudioAction::None => {}
+            AudioAction::SelectSilence => branch.lock().select(AudioLeg::Silence),
+            AudioAction::SelectDevice => branch.lock().select(AudioLeg::Device),
+            AudioAction::RebuildDevice => {
+                if let Err(e) = branch.lock().rebuild() {
+                    eprintln!("audio device rebuild failed: {e}");
+                }
+            }
+        }
+    }
 }
 
 fn build_leg(
@@ -5933,20 +6196,111 @@ mod tests {
     }
 
     #[test]
-    fn drive_audio_switch_follows_active_pad_and_rejects_unknown() {
+    fn program_audio_device_branch_muxes_device_and_silence_legs() {
+        use std::str::FromStr;
+
+        use gstreamer::prelude::*;
+
         if gstreamer::init().is_err() {
-            eprintln!("SKIP drive_audio_switch: gstreamer init failed");
+            eprintln!("SKIP program_audio_device_branch: gstreamer init failed");
             return;
         }
-        let Some(graph) = super::build_audio_switch(None) else {
-            eprintln!("SKIP drive_audio_switch: audio plugins unavailable");
-            return;
+        for f in [
+            "mpegtsmux",
+            "fallbackswitch",
+            "alsasrc",
+            "audiotestsrc",
+            "audioconvert",
+            "audioresample",
+            "capsfilter",
+            "opusenc",
+            "opusparse",
+            "identity",
+            "queue",
+        ] {
+            if gstreamer::ElementFactory::find(f).is_none() {
+                eprintln!("SKIP program_audio_device_branch: '{f}' unavailable");
+                return;
+            }
+        }
+
+        let pipeline = gstreamer::Pipeline::new();
+        let mux = gstreamer::ElementFactory::make("mpegtsmux")
+            .name("mux")
+            .build()
+            .expect("mpegtsmux");
+        pipeline.add(&mux).expect("add mux");
+        let enc = super::NetworkAudioBranch {
+            encoder: "opusenc",
+            parser: "opusparse",
         };
-        assert_eq!(super::drive_audio_switch(&graph, "b").unwrap(), "b");
-        assert_eq!(graph.active_id().as_deref(), Some("b"));
-        let err = super::drive_audio_switch(&graph, "ghost-audio").unwrap_err();
-        assert!(matches!(err, EngineError::AudioDeviceNotFound(_)));
-        graph.stop();
+
+        let mut branch =
+            super::attach_device_audio(&pipeline, &mux, "usbaudio", "default", &enc, -120)
+                .expect("device branch builds and links into the program mux");
+
+        // Two switch legs (device + silence) both reach the mux; the a_delay
+        // identity carries the initial signed delay for the reload path.
+        assert_eq!(branch.active_id(), "usbaudio");
+        let a_delay = pipeline
+            .by_name(super::AUDIO_DELAY_ELEMENT)
+            .expect("a_delay identity present on the program pipeline");
+        assert_eq!(a_delay.property::<i64>("ts-offset"), -120 * 1_000_000);
+
+        // switch-audio drives device⇄silence by id; an unknown id is typed.
+        assert_eq!(branch.set_active_by_id("silence").unwrap(), "silence");
+        assert_eq!(branch.active_id(), "silence");
+        assert_eq!(branch.set_active_by_id("usbaudio").unwrap(), "usbaudio");
+        assert!(matches!(
+            branch.set_active_by_id("ghost"),
+            Err(EngineError::AudioDeviceNotFound(_))
+        ));
+
+        let _ = gstreamer::Caps::from_str(super::DEFAULT_AUDIO_CAPS).expect("caps parse");
+        let _ = pipeline.set_state(gstreamer::State::Null);
+    }
+
+    #[test]
+    fn silence_only_audio_muxes_a_single_leg() {
+        use gstreamer::prelude::*;
+
+        if gstreamer::init().is_err() {
+            eprintln!("SKIP silence_only_audio: gstreamer init failed");
+            return;
+        }
+        for f in [
+            "mpegtsmux",
+            "audiotestsrc",
+            "audioconvert",
+            "audioresample",
+            "capsfilter",
+            "opusenc",
+            "opusparse",
+            "identity",
+            "queue",
+        ] {
+            if gstreamer::ElementFactory::find(f).is_none() {
+                eprintln!("SKIP silence_only_audio: '{f}' unavailable");
+                return;
+            }
+        }
+        let pipeline = gstreamer::Pipeline::new();
+        let mux = gstreamer::ElementFactory::make("mpegtsmux")
+            .name("mux")
+            .build()
+            .expect("mpegtsmux");
+        pipeline.add(&mux).expect("add mux");
+        let enc = super::NetworkAudioBranch {
+            encoder: "opusenc",
+            parser: "opusparse",
+        };
+        super::attach_silence_audio(&pipeline, &mux, &enc, 0)
+            .expect("silence-only audio builds and links into the mux");
+        assert!(
+            pipeline.by_name(super::AUDIO_DELAY_ELEMENT).is_some(),
+            "silence branch also carries the a_delay identity"
+        );
+        let _ = pipeline.set_state(gstreamer::State::Null);
     }
 
     #[test]
@@ -6075,103 +6429,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_plan_absent_is_test_tones_identical_to_legacy() {
-        let plan = super::plan_audio_switch(None);
-        assert_eq!(
-            plan.legs,
-            vec![
-                (
-                    "a".to_string(),
-                    super::AudioLegSource::TestTone {
-                        wave: "sine".to_string()
-                    }
-                ),
-                (
-                    "b".to_string(),
-                    super::AudioLegSource::TestTone {
-                        wave: "ticks".to_string()
-                    }
-                ),
-            ]
-        );
-        assert_eq!(plan.delay_ms, 0);
-        assert_eq!(plan.encoder, "voaacenc");
-    }
-
-    #[test]
-    fn audio_plan_with_device_has_alsasrc_leg() {
-        use cerastream_core::sources::{InputKind, SourceSpec};
-        use cerastream_ipc::messages::AudioConfig;
-
-        let audio = AudioConfig {
-            device: Some("hw:5".to_string()),
-            codec: None,
-            delay_ms: None,
-        };
-        let plan = super::plan_audio_switch(Some(&audio));
-
-        assert_eq!(
-            plan.legs[0],
-            (
-                "a".to_string(),
-                super::AudioLegSource::Alsa {
-                    device: "hw:5".to_string()
-                }
-            )
-        );
-        assert!(
-            plan.legs.len() >= 2,
-            "device leg keeps a failover leg for the switch's >=2-leg gate"
-        );
-        assert!(matches!(
-            plan.legs[1].1,
-            super::AudioLegSource::TestTone { .. }
-        ));
-
-        let canonical = SourceSpec::build(InputKind::Audio {
-            device: "hw:5".to_string(),
-        });
-        assert_eq!(canonical.factories(), vec!["alsasrc"]);
-    }
-
-    #[test]
-    fn test_pattern_default_tone_yields_to_explicit_alsa() {
-        use cerastream_core::graph::{Framerate, Resolution};
-        use cerastream_core::sources::{InputKind, SourceSpec};
-        use cerastream_ipc::messages::AudioConfig;
-
-        let tp = SourceSpec::build(InputKind::TestPattern {
-            resolution: Resolution::P1080,
-            framerate: Framerate::F30,
-        });
-        assert!(
-            tp.factories().contains(&"audiotestsrc"),
-            "the test pattern declares a pipeline-default audio tone"
-        );
-        assert!(tp.audio.is_some(), "the test pattern declares an audio tap");
-
-        let with_device = super::plan_audio_switch(Some(&AudioConfig {
-            device: Some("hw:2".to_string()),
-            codec: None,
-            delay_ms: None,
-        }));
-        assert_eq!(
-            with_device.legs[0].1,
-            super::AudioLegSource::Alsa {
-                device: "hw:2".to_string()
-            },
-            "an explicit ALSA asrc overrides the test-pattern default tone with alsasrc"
-        );
-
-        let default = super::plan_audio_switch(None);
-        assert!(
-            matches!(default.legs[0].1, super::AudioLegSource::TestTone { .. }),
-            "with no configured device the pipeline default stays the audiotestsrc tone"
-        );
-    }
-
-    #[test]
-    fn audio_codec_unknown_falls_back_to_aac() {
+    fn program_audio_encoder_follows_the_requested_codec() {
         use cerastream_core::graph::AudioCodec;
         use cerastream_ipc::messages::AudioConfig;
 
@@ -6180,24 +6438,23 @@ mod tests {
         assert_eq!(super::resolve_audio_codec(None), AudioCodec::Aac);
         assert_eq!(super::resolve_audio_codec(Some("flac")), AudioCodec::Aac);
 
-        let opus = super::plan_audio_switch(Some(&AudioConfig {
-            device: None,
+        let opus = super::resolve_network_audio_branch(Some(&AudioConfig {
             codec: Some("opus".to_string()),
-            delay_ms: None,
+            ..Default::default()
         }));
         assert_eq!(opus.encoder, "opusenc");
+        assert_eq!(opus.parser, "opusparse");
 
-        let unknown = super::plan_audio_switch(Some(&AudioConfig {
-            device: None,
+        let unknown = super::resolve_network_audio_branch(Some(&AudioConfig {
             codec: Some("weird-codec".to_string()),
-            delay_ms: None,
+            ..Default::default()
         }));
         assert_eq!(unknown.encoder, "voaacenc");
+        assert_eq!(unknown.parser, "aacparse");
     }
 
     #[test]
     fn audio_delay_signed_sets_ts_offset_and_clamps() {
-        use cerastream_ipc::messages::AudioConfig;
         use gstreamer::prelude::*;
         gstreamer::init().expect("gst init");
         let pipeline = gstreamer::Pipeline::new();
@@ -6212,24 +6469,16 @@ mod tests {
 
         let max = i32::try_from(cerastream_ipc::constants::AUDIO_DELAY_MAX_MS).unwrap();
 
-        let over = super::plan_audio_switch(Some(&AudioConfig {
-            device: None,
-            codec: None,
-            delay_ms: Some(999_999),
-        }));
-        assert_eq!(over.delay_ms, max);
-        super::set_audio_delay_signed(&pipeline, over.delay_ms);
+        let over = super::clamp_audio_delay_ms_signed(999_999);
+        assert_eq!(over, max);
+        super::set_audio_delay_signed(&pipeline, over);
         assert_eq!(
             a_delay.property::<i64>("ts-offset"),
             i64::from(max) * 1_000_000
         );
 
-        let under = super::plan_audio_switch(Some(&AudioConfig {
-            device: None,
-            codec: None,
-            delay_ms: Some(-999_999),
-        }));
-        assert_eq!(under.delay_ms, -max);
+        let under = super::clamp_audio_delay_ms_signed(-999_999);
+        assert_eq!(under, -max);
     }
 
     #[tokio::test]

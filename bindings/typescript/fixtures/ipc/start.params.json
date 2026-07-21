@@ -16,5 +16,11 @@
     "balancer": "adaptive"
   },
   "input_id": "video0",
+  "audio": {
+    "mode": "device",
+    "device": "usbaudio",
+    "codec": "opus",
+    "delay_ms": -120
+  },
   "video_passthrough": "auto"
 }
