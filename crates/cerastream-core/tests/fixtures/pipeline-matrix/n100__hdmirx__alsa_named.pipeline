@@ -1,0 +1,3 @@
+# cell: platform=n100 source=hdmirx audio=alsa_named
+# status: UNSUPPORTED
+# reason: builder rejects n100+hdmi: platform 'n100' does not support source 'hdmi'

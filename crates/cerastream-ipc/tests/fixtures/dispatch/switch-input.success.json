@@ -1,0 +1,19 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "switch-input",
+    "params": {
+      "input_id": "video0",
+      "mode": "manual"
+    }
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "active_input": "video0",
+      "mode": "manual"
+    }
+  }
+}

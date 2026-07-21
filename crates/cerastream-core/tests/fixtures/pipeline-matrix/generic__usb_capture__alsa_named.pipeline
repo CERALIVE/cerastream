@@ -1,0 +1,3 @@
+# cell: platform=generic source=usb_capture audio=alsa_named
+# status: UNSUPPORTED
+# reason: builder rejects generic+usb_mjpeg: platform 'generic' does not support source 'usb_mjpeg'

@@ -1,0 +1,15 @@
+# cell: platform=n100 source=uvc_h264_passthrough audio=none
+# status: PRESENT
+# elements (index: factory [name=…] [role=…] props…)
+#0 mpegtsmux name=mux role=mux alignment=7
+#1 appsink name=appsink role=program_sink
+#2 libuvch264src role=video_source index=0
+#3 capsfilter caps=video/x-h264,width=1920,height=1080,framerate=30/1
+#4 h264parse config-interval=-1
+#5 queue
+# links (from[:pad] -> to[:pad])
+0 -> 1
+2 -> 3
+3 -> 4
+4 -> 5
+5 -> 0

@@ -1,0 +1,22 @@
+{
+  "error": {
+    "error": {
+      "code": -32000,
+      "data": {
+        "code": "cerastream.protocol.unsupported_version"
+      },
+      "message": "unsupported protocol \"cerastream-ipc/9\"; this server speaks \"cerastream-ipc/1\""
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "hello",
+    "params": {
+      "client": "itest/1",
+      "protocol": "cerastream-ipc/9"
+    }
+  }
+}

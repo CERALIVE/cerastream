@@ -1,0 +1,3 @@
+# cell: platform=n100 source=usb_capture audio=none
+# status: UNSUPPORTED
+# reason: builder rejects n100+usb_mjpeg: platform 'n100' does not support source 'usb_mjpeg'

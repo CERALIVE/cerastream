@@ -1,0 +1,3 @@
+# cell: platform=jetson source=hdmirx audio=embedded
+# status: UNSUPPORTED
+# reason: builder rejects jetson+hdmi: platform 'jetson' does not support source 'hdmi'

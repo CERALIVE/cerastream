@@ -1,0 +1,30 @@
+{
+  "error": {
+    "error": {
+      "code": -32602,
+      "data": {
+        "code": "cerastream.params.invalid"
+      },
+      "message": "invalid params: unsupported framerate 24 fps"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "start",
+    "params": {
+      "bitrate": {
+        "max_bitrate": 6000,
+        "min_bitrate": 500
+      },
+      "pipeline": "h264_camlink_1080p",
+      "srt": {
+        "host": "relay.example.com",
+        "latency_ms": 2000,
+        "port": 8890
+      }
+    }
+  }
+}

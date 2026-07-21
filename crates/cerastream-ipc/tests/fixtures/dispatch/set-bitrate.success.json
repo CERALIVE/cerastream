@@ -1,0 +1,19 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "set-bitrate",
+    "params": {
+      "max_bitrate": 6000
+    }
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "applied": {
+        "max_bitrate": 6000
+      }
+    }
+  }
+}

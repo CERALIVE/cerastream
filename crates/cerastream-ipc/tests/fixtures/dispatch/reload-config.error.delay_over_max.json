@@ -1,0 +1,23 @@
+{
+  "error": {
+    "error": {
+      "code": -32602,
+      "data": {
+        "code": "cerastream.params.invalid"
+      },
+      "message": "audio.delay_ms (2001) must not exceed 2000"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "reload-config",
+    "params": {
+      "audio": {
+        "delay_ms": 2001
+      }
+    }
+  }
+}

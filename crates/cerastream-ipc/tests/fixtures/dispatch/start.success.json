@@ -1,0 +1,27 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "start",
+    "params": {
+      "bitrate": {
+        "max_bitrate": 6000,
+        "min_bitrate": 500
+      },
+      "pipeline": "h264_camlink_1080p",
+      "srt": {
+        "host": "relay.example.com",
+        "latency_ms": 2000,
+        "port": 8890
+      }
+    }
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "session_id": "cs-1",
+      "state": "streaming"
+    }
+  }
+}

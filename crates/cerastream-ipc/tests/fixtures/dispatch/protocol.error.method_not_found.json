@@ -1,0 +1,18 @@
+{
+  "error": {
+    "error": {
+      "code": -32601,
+      "data": {
+        "code": "cerastream.protocol.method_not_found"
+      },
+      "message": "unknown method `teleport`"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "teleport"
+  }
+}
