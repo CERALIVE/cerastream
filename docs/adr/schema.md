@@ -132,6 +132,7 @@ export const startParamsSchema = z.object({
     codec: z.string().optional(),         // audio encoder codec id, e.g. "aac", "opus"
     delay_ms: z.number().int().optional(),// signed A/V-sync delay; clamped to ±AUDIO_DELAY_MAX_MS at apply
   }).optional(),
+  video_passthrough: z.enum(["auto", "force", "off"]).optional(), // additive (0.5.0): same-codec passthrough policy; absent ⇒ "auto"
 });
 
 export const startResultSchema = z.object({
@@ -151,6 +152,22 @@ graph conversion site is `cerastream_core::graph::config_mapping`
 (`resolution_from_wire` maps `"WxH"` onto a `Resolution` preset;
 `framerate_from_wire` maps the number onto a `Framerate` preset — 29.97 →
 `7013/234`, 59.94 → `60000/1001`).
+
+The additive (0.5.0) `video_passthrough` selects the same-codec passthrough policy
+(Todo 16): `"auto"` (default) uses passthrough ONLY when adaptive bonded bitrate is
+inactive (a fixed-bitrate session) and every eligibility gate holds — with adaptive
+bitrate active it resolves to a same-codec transcode (codec-matched capture still
+applies); `"force"` uses passthrough whenever eligible and FAILS TYPED
+(`cerastream.params.invalid`, naming the reason) otherwise, never a silent
+transcode; `"off"` always transcodes. Passthrough eligibility additionally requires
+a compressed UVC capture, no overlay, requested caps ⊆ device caps, and a MEASURED,
+fail-closed keyframe-cadence preflight (≤2 s GOP). A passthrough graph muxes the
+capture stream straight through (`source → h26xparse(config-interval=-1) → queue →
+mpegtsmux`) with no decoder/encoder, so `set-bitrate`/`reload-config` bitrate
+changes and `switch-input` are unavailable (see their result contracts), and it
+reports `active_encode.passthrough = true`. Absent ⇒ `"auto"`; a legacy engine that
+predates the feature ignores the field, so CeraUI sends it only when
+`get-capabilities.features` lists `"video-passthrough"`.
 
 The additive (0.4.0) `audio` section carries the operator's audio picks; every
 field is optional, so a legacy caller omits the whole section and a 0.3.0 engine
@@ -198,6 +215,8 @@ export const reloadConfigParamsSchema = z.object({
 
 export const reloadConfigResultSchema = z.object({
   applied: reloadConfigParamsSchema,      // post-clamp values actually applied
+  bitrate_control: z.enum(["encoder", "source-fixed"]).optional(), // additive (0.5.0): "source-fixed" ⇒ a bitrate-bearing reload was NOT applied (passthrough)
+  reason: z.string().optional(),          // additive (0.5.0): "passthrough" when bitrate_control is "source-fixed"
 });
 ```
 
@@ -224,8 +243,18 @@ export const setBitrateParamsSchema = z.object({
 
 export const setBitrateResultSchema = z.object({
   applied: z.object({ max_bitrate: z.number().int() }),
+  bitrate_control: z.enum(["encoder", "source-fixed"]).optional(), // additive (0.5.0): "source-fixed" ⇒ NOT applied (passthrough has no encoder)
+  reason: z.string().optional(),          // additive (0.5.0): "passthrough" when bitrate_control is "source-fixed"
 });
 ```
+
+The additive (0.5.0) `bitrate_control` + `reason` on both `set-bitrate` and
+`reload-config` results are the honest same-codec-passthrough contract (Todo 16):
+a passthrough graph has no engine encoder to drive, so a bitrate request is **not
+applied** — `bitrate_control: "source-fixed"` with `reason: "passthrough"` report
+that while `applied` still echoes the request (existing fields keep their exact
+semantics). On a transcode session the change is applied and `bitrate_control` is
+absent or `"encoder"`. Legacy consumers ignore the new fields.
 
 ### 5. `switch-input` — client → server (request/response)
 
@@ -437,8 +466,18 @@ export const getCapabilitiesResultSchema = z.object({
     port: z.number().int().min(1).max(65535).optional(),
     bound: z.boolean(),
   }).optional(),
+  network_embedded_audio: z.boolean().optional(),       // additive: engine routes network-ingest embedded audio to the mux
+  features: z.array(z.string()).optional(),             // additive (0.5.0): named engine features for fail-closed negotiation, e.g. "video-passthrough"
 });
 ```
+
+The additive (0.5.0) `features` array is the fail-closed feature-negotiation
+contract (Todo 16/17). CeraUI sends a new out-of-schema field (`video_passthrough`,
+`audio.mode`, …) ONLY when its feature is listed here, so an engine that predates a
+feature — and would silently IGNORE the unknown field (the Rust param structs do
+not deny unknown fields) — never applies a semantic the caller assumed. The v1
+feature ids: `"video-passthrough"` (`ENGINE_FEATURES`). Absent on a legacy producer
+⇒ treat as "no new features" and keep the exact legacy payload behavior.
 
 The additive (0.4.0) `preview` reports the preview-server availability
 (`enabled` / `port` / `bound`) so the UI can distinguish "engine up but preview
@@ -531,6 +570,9 @@ export const activeEncodeSchema = z.object({
   active_input: z.string().optional(),    // active input id feeding the encode
   decoder: z.string().optional(),         // runtime-selected decode element when transcoding
   input_codec: z.string().optional(),     // incoming pre-decode codec token: "h264"/"h265"/"mjpeg"
+  passthrough: z.boolean().optional(),    // additive (0.5.0): true when a same-codec passthrough graph is live (no decode/re-encode)
+  gop_probe_outcome: z.string().optional(), // additive (0.5.0): GOP preflight outcome: "eligible"|"ineligible"|"unknown"|"skipped"
+  gop_probe_ms: z.number().int().nonnegative().optional(), // additive (0.5.0): GOP preflight duration in ms when a probe ran
 });
 // ...carried on statusEventSchema as: active_encode: activeEncodeSchema.optional()
 

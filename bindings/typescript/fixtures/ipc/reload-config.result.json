@@ -7,5 +7,6 @@
     "audio": {
       "delay_ms": 120
     }
-  }
+  },
+  "bitrate_control": "encoder"
 }

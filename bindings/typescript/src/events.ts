@@ -30,6 +30,9 @@ export const activeEncodeSchema = z.object({
 	active_input: z.string().optional(), // active input id feeding the encode
 	decoder: z.string().optional(), // runtime-selected decode element when transcoding
 	input_codec: z.string().optional(), // incoming pre-decode codec token: "h264"/"h265"/"mjpeg"
+	passthrough: z.boolean().optional(), // 0.5.0: true when a same-codec passthrough graph is live (no decode/re-encode)
+	gop_probe_outcome: z.string().optional(), // 0.5.0: GOP preflight outcome: "eligible"|"ineligible"|"unknown"|"skipped"
+	gop_probe_ms: z.number().int().nonnegative().optional(), // 0.5.0: GOP preflight duration in ms when a probe ran
 });
 export type ActiveEncode = z.infer<typeof activeEncodeSchema>;
 

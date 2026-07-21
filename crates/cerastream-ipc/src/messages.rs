@@ -62,6 +62,48 @@ pub enum BalancerAlgorithm {
     Aimd,
 }
 
+/// Same-codec video passthrough policy (`videoPassthroughSchema`). Additive
+/// (0.5.0): selects whether the engine muxes a compressed capture straight into
+/// the program (no decode/re-encode) or always transcodes. Absent ⇒ `auto`.
+///
+/// - `auto` (default): passthrough ONLY when the session is not under adaptive
+///   bonded bitrate control (a fixed-bitrate session) AND every eligibility gate
+///   holds; with adaptive bitrate active (the product norm) `auto` resolves to
+///   transcode — codec-matched capture still applies, so the transcode is
+///   same-codec decode→encode, never cross-codec.
+/// - `force`: passthrough whenever eligibility holds, regardless of the adaptive
+///   mode; if eligibility fails, `start` FAILS TYPED (never a silent transcode).
+/// - `off`: always transcode (the legacy graph); the GOP preflight is not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoPassthrough {
+    /// Passthrough only when adaptive bitrate is inactive and eligibility holds.
+    #[default]
+    Auto,
+    /// Passthrough whenever eligibility holds; typed start failure otherwise.
+    Force,
+    /// Always transcode (never passthrough).
+    Off,
+}
+
+/// Which control surface owns the running bitrate, reported additively on a
+/// `set-bitrate` / `reload-config` response so a caller can tell an APPLIED
+/// bitrate change from one the engine could not honor (`bitrateControlSchema`).
+///
+/// - `encoder`: a live encoder owns the bitrate — the request was applied
+///   (today's transcode behavior; the response's existing fields are authoritative).
+/// - `source-fixed`: a same-codec PASSTHROUGH graph is active, so there is no
+///   engine encoder to drive — the capture device fixes the bitrate and the
+///   request was NOT applied (paired with `reason: "passthrough"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BitrateControl {
+    /// A live encoder owns the bitrate; the request was applied.
+    Encoder,
+    /// A passthrough graph fixes the bitrate at the source; not applied.
+    SourceFixed,
+}
+
 /// Capture media class (`mediaClassSchema`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -225,6 +267,12 @@ pub struct StartParams {
     /// absent ⇒ engine audio defaults (test-tone fallback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioConfig>,
+    /// Additive (0.5.0): same-codec passthrough policy (auto / force / off);
+    /// absent ⇒ [`VideoPassthrough::Auto`]. An engine that predates the feature
+    /// ignores it and always transcodes (fail-closed feature negotiation lives in
+    /// CeraUI, gated on `get-capabilities.features`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_passthrough: Option<VideoPassthrough>,
 }
 
 /// `start` result (`startResultSchema`).
@@ -310,10 +358,23 @@ pub struct ReloadConfigParams {
 
 /// `reload-config` result (`reloadConfigResultSchema`) — the post-clamp values
 /// actually applied (same shape as the params).
+///
+/// Additive (0.5.0): when the reload carries a bitrate change but a PASSTHROUGH
+/// graph is active, the bitrate is NOT applied — `bitrate_control` = `source-fixed`
+/// with `reason` = `"passthrough"` report that (the non-bitrate fields, e.g. audio
+/// delay, still apply and `applied` echoes them). Absent on a transcode reload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReloadConfigResult {
     /// The post-clamp values actually applied.
     pub applied: ReloadConfigParams,
+    /// Additive (0.5.0): bitrate ownership when the reload carried a bitrate change;
+    /// absent when no bitrate change was requested or on legacy emitters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_control: Option<BitrateControl>,
+    /// Additive (0.5.0): machine-stable non-applied reason (`"passthrough"`) when a
+    /// bitrate change could not be applied; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 // ---- 4. set-bitrate ----
@@ -333,10 +394,24 @@ pub struct AppliedBitrate {
 }
 
 /// `set-bitrate` result (`setBitrateResultSchema`).
+///
+/// Additive (0.5.0): `bitrate_control` + `reason` are new optional fields that
+/// leave every existing field's meaning untouched. On a transcode session they
+/// are absent (or `encoder`) and `applied` is authoritative; on a PASSTHROUGH
+/// session there is no encoder to drive, so `applied` echoes the request but
+/// `bitrate_control: source-fixed` + `reason: "passthrough"` report that the
+/// change was NOT applied — the caller must not treat `applied` as effective.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetBitrateResult {
     /// The applied bitrate (post-clamp).
     pub applied: AppliedBitrate,
+    /// Additive (0.5.0): which surface owns the bitrate; absent on legacy emitters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_control: Option<BitrateControl>,
+    /// Additive (0.5.0): machine-stable non-applied reason (`"passthrough"`) when
+    /// `bitrate_control` is `source-fixed`; absent when the change was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 // ---- 5. switch-input ----
@@ -721,6 +796,14 @@ pub struct GetCapabilitiesResult {
     /// Absent on legacy producers (treat as unsupported — today's ALSA/test-tone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_embedded_audio: Option<bool>,
+    /// Additive (0.5.0): the named engine features the caller can rely on, e.g.
+    /// `"video-passthrough"`. CeraUI reads this to fail-closed against an older
+    /// engine — a new out-of-schema field is sent ONLY when its feature is listed,
+    /// so an engine that predates the feature (and silently ignores the field)
+    /// never applies a semantic the caller assumed. Absent on legacy producers ⇒
+    /// treat as "no new features" and keep the exact legacy payload behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -1053,6 +1136,7 @@ mod tests {
             profile_catalog_version: Some("1.0.0".into()),
             preview: None,
             network_embedded_audio: Some(true),
+            features: Some(vec!["video-passthrough".into()]),
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -1126,6 +1210,7 @@ mod tests {
             profile_catalog_version: None,
             preview: None,
             network_embedded_audio: None,
+            features: None,
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -1174,6 +1259,7 @@ mod tests {
             profile_catalog_version: None,
             preview: None,
             network_embedded_audio: None,
+            features: None,
         };
 
         let wire = serde_json::to_string(&r).unwrap();
@@ -1230,6 +1316,7 @@ mod tests {
             profile_catalog_version: None,
             preview: None,
             network_embedded_audio: Some(true),
+            features: None,
         };
 
         let wire = serde_json::to_string(&r).unwrap();
@@ -1258,6 +1345,83 @@ mod tests {
             !reencoded.contains("network_embedded_audio"),
             "None must not serialize (skip_serializing_if)"
         );
+    }
+
+    #[test]
+    fn get_capabilities_features_is_additive_and_back_compat() {
+        let legacy = r#"{"platform":{"supports_h265":true,"hardware_accelerated":true,"max_resolution":"1920x1080"},"encoder":{"codecs":["h264"],"bitrate_range":{"min":500,"max":6000,"unit":"kbps"}},"sources":[]}"#;
+        let decoded: GetCapabilitiesResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            decoded.features, None,
+            "legacy result without features deserializes with None"
+        );
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(
+            !reencoded.contains("features"),
+            "None must not serialize (skip_serializing_if)"
+        );
+
+        let mut r = decoded;
+        r.features = Some(vec!["video-passthrough".into()]);
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["features"][0], "video-passthrough");
+        let back: GetCapabilitiesResult = serde_json::from_value(v).unwrap();
+        assert_eq!(back, r, "features round-trips");
+    }
+
+    #[test]
+    fn start_params_video_passthrough_is_additive_and_round_trips() {
+        let legacy: StartParams = serde_json::from_value(json!({
+            "pipeline": "libuvch264",
+            "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+            "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 }
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy.video_passthrough, None,
+            "absent ⇒ None (engine treats as auto)"
+        );
+        let v = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            v.get("video_passthrough").is_none(),
+            "absent video_passthrough must not serialize"
+        );
+
+        for (variant, wire) in [
+            (VideoPassthrough::Auto, "auto"),
+            (VideoPassthrough::Force, "force"),
+            (VideoPassthrough::Off, "off"),
+        ] {
+            let mut p = legacy.clone();
+            p.video_passthrough = Some(variant);
+            let v = serde_json::to_value(&p).unwrap();
+            assert_eq!(v["video_passthrough"], wire);
+            let back: StartParams = serde_json::from_value(v).unwrap();
+            assert_eq!(back, p);
+        }
+    }
+
+    #[test]
+    fn set_bitrate_result_passthrough_fields_are_additive() {
+        let applied = SetBitrateResult {
+            applied: AppliedBitrate { max_bitrate: 6000 },
+            bitrate_control: None,
+            reason: None,
+        };
+        let v = serde_json::to_value(&applied).unwrap();
+        assert!(v.get("bitrate_control").is_none());
+        assert!(v.get("reason").is_none());
+
+        let no_op = SetBitrateResult {
+            applied: AppliedBitrate { max_bitrate: 6000 },
+            bitrate_control: Some(BitrateControl::SourceFixed),
+            reason: Some("passthrough".into()),
+        };
+        let v = serde_json::to_value(&no_op).unwrap();
+        assert_eq!(v["bitrate_control"], "source-fixed");
+        assert_eq!(v["reason"], "passthrough");
+        let back: SetBitrateResult = serde_json::from_value(v).unwrap();
+        assert_eq!(back, no_op);
     }
 
     #[test]

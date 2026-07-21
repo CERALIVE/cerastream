@@ -6,6 +6,7 @@ import {
 } from "./envelope.js";
 import {
 	balancerAlgorithmSchema,
+	bitrateControlSchema,
 	captureDeviceSchema,
 	cerastreamConfigSchema,
 	inputModeSchema,
@@ -67,6 +68,10 @@ export type ReloadConfigParams = z.infer<typeof reloadConfigParamsSchema>;
 
 export const reloadConfigResultSchema = z.object({
 	applied: reloadConfigParamsSchema, // post-clamp values actually applied
+	// additive (0.5.0): a bitrate-bearing reload during passthrough is NOT applied —
+	// "source-fixed" + reason "passthrough" report that. Absent on a transcode reload.
+	bitrate_control: bitrateControlSchema.optional(),
+	reason: z.string().optional(),
 });
 export type ReloadConfigResult = z.infer<typeof reloadConfigResultSchema>;
 
@@ -78,6 +83,10 @@ export type SetBitrateParams = z.infer<typeof setBitrateParamsSchema>;
 
 export const setBitrateResultSchema = z.object({
 	applied: z.object({ max_bitrate: z.number().int() }),
+	// additive (0.5.0). On passthrough there is no encoder to drive, so a request is
+	// NOT applied: "source-fixed" with reason "passthrough". Absent/"encoder" ⇒ applied.
+	bitrate_control: bitrateControlSchema.optional(),
+	reason: z.string().optional(),
 });
 export type SetBitrateResult = z.infer<typeof setBitrateResultSchema>;
 
@@ -240,6 +249,7 @@ export const getCapabilitiesResultSchema = z.object({
 	profile_catalog_version: z.string().optional(), // semver of the supported_profiles catalog
 	preview: previewAvailabilitySchema.optional(), // preview-server availability (unbound vs down)
 	network_embedded_audio: z.boolean().optional(), // engine routes network-ingest embedded audio to the mux
+	features: z.array(z.string()).optional(), // named engine features (e.g. "video-passthrough") for fail-closed negotiation
 });
 export type GetCapabilitiesResult = z.infer<typeof getCapabilitiesResultSchema>;
 

@@ -47,6 +47,22 @@ pub struct ActiveEncode {
     /// clean codec token, and the two fields coexist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_codec: Option<String>,
+    /// Additive (0.5.0): `Some(true)` when the session is a same-codec PASSTHROUGH
+    /// graph (no decode/re-encode — `codec == input_codec`, no `decoder`). Absent
+    /// or `Some(false)` on the transcode path. CeraUI switches on this to surface
+    /// "camera controls bitrate" and disable the bitrate slider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passthrough: Option<bool>,
+    /// Additive (0.5.0): the outcome of the GOP preflight probe that gated
+    /// passthrough eligibility — `"eligible"`, `"ineligible"` (`gop-too-long`),
+    /// `"unknown"` (`gop-unknown`), or `"skipped"` (`off` / transcode). Absent on
+    /// a legacy emitter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gop_probe_outcome: Option<String>,
+    /// Additive (0.5.0): the wall-clock duration of the GOP preflight probe in
+    /// milliseconds, when a probe was run; absent when it was skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gop_probe_ms: Option<u64>,
 }
 
 /// The inner `params` of an `event` notification — one variant per topic,
@@ -409,6 +425,9 @@ mod tests {
                 active_input: Some("video0".into()),
                 decoder: Some("mppvideodec".into()),
                 input_codec: Some("h264".into()),
+                passthrough: None,
+                gop_probe_outcome: None,
+                gop_probe_ms: None,
             });
         }
         ev.set_seq(3);
@@ -432,13 +451,52 @@ mod tests {
             active_input: None,
             decoder: None,
             input_codec: None,
+            passthrough: None,
+            gop_probe_outcome: None,
+            gop_probe_ms: None,
         };
         let v = serde_json::to_value(&ae).unwrap();
         assert!(v.get("active_input").is_none());
         assert!(v.get("decoder").is_none());
         assert!(v.get("input_codec").is_none());
+        assert!(v.get("passthrough").is_none());
+        assert!(v.get("gop_probe_outcome").is_none());
+        assert!(v.get("gop_probe_ms").is_none());
         let back: ActiveEncode = serde_json::from_value(v).unwrap();
         assert_eq!(back, ae);
+    }
+
+    #[test]
+    fn active_encode_passthrough_fields_are_additive_and_round_trip() {
+        let ae = ActiveEncode {
+            codec: "h265".into(),
+            resolution: "1920x1080".into(),
+            framerate: 30.0,
+            active_input: Some("video1".into()),
+            decoder: None,
+            input_codec: Some("h265".into()),
+            passthrough: Some(true),
+            gop_probe_outcome: Some("eligible".into()),
+            gop_probe_ms: Some(1200),
+        };
+        let v = serde_json::to_value(&ae).unwrap();
+        assert_eq!(v["passthrough"], true);
+        assert_eq!(v["gop_probe_outcome"], "eligible");
+        assert_eq!(v["gop_probe_ms"], 1200);
+        assert!(
+            v.get("decoder").is_none(),
+            "passthrough carries no decode element"
+        );
+        let back: ActiveEncode = serde_json::from_value(v).unwrap();
+        assert_eq!(back, ae);
+
+        let legacy = json!({
+            "codec": "h264", "resolution": "1280x720", "framerate": 30.0
+        });
+        let decoded: ActiveEncode = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.passthrough, None);
+        assert_eq!(decoded.gop_probe_outcome, None);
+        assert_eq!(decoded.gop_probe_ms, None);
     }
 
     #[test]

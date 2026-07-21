@@ -134,6 +134,17 @@ program-sink/delay), not the ceracoder magic element names. The builder covers e
 source the TS `PipelineBuilder` lists; audio codec support is recorded in
 [`docs/CRATES.md`](docs/CRATES.md) ("Audio codec support (v1)").
 
+**Same-codec passthrough (Todo 16).** A compressed UVC capture whose codec matches
+the requested output can be muxed straight through with **no decoder and no encoder**
+(`graph::build_passthrough`: `source → h26xparse(config-interval=-1) → queue →
+mpegtsmux → appsink`). The engine picks the capture codec matching the output codec
+for the dual-codec `libuvch264src` device (eliminating cross-codec transcode), then a
+per-stream `video_passthrough: "auto"|"force"|"off"` policy plus a measured
+keyframe-cadence preflight decides passthrough vs transcode. Passthrough removes
+encoder bitrate control, so `set-bitrate`/`switch-input` are typed no-ops/errors and
+adaptive bonded bitrate keeps re-encoding under `auto`. See `AGENTS.md §SAME-CODEC
+PASSTHROUGH`.
+
 ## Sources & device discovery
 
 `cerastream-core::sources` pairs the ingest source builders with hotplug device

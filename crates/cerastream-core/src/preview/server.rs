@@ -95,6 +95,10 @@ pub enum PreviewSourceFailure {
     DeviceBusy,
     /// The preview pipeline failed to build or reach PLAYING for any other reason.
     PipelineFailed,
+    /// A same-codec PASSTHROUGH stream is live: there is no engine encoder to tap,
+    /// so streaming preview is unavailable this iteration (decode-for-preview during
+    /// passthrough is a documented follow-up). CeraUI renders its own calm band.
+    PassthroughActive,
 }
 
 impl PreviewSourceFailure {
@@ -106,6 +110,7 @@ impl PreviewSourceFailure {
             PreviewSourceFailure::SourceUnavailable => "source-unavailable",
             PreviewSourceFailure::DeviceBusy => "device-busy",
             PreviewSourceFailure::PipelineFailed => "pipeline-failed",
+            PreviewSourceFailure::PassthroughActive => "passthrough-active",
         }
     }
 

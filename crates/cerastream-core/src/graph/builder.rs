@@ -582,6 +582,47 @@ fn push_decoder(s: &mut Seq, decoder: Option<&str>) {
     }
 }
 
+/// Build a same-codec PASSTHROUGH session graph for a compressed UVC capture:
+/// `source → h26xparse(config-interval=-1) → queue → mpegtsmux(alignment=7) →
+/// appsink`, with NO decoder and NO encoder. The parser matches the capture codec
+/// (`UvcH264` → `h264parse`, `UvcH265` → `h265parse`); `config-interval=-1`
+/// re-inserts in-band parameter sets at every keyframe so the muxed MPEG-TS is
+/// self-describing across a mid-stream join. `alignment=7` matches the SRT egress
+/// contract [`crate::graph`] uses on the transcode tail.
+///
+/// Returns `None` for any non-passthrough source kind (raw / MJPEG / network):
+/// those MUST decode+encode, and the engine gates eligibility before ever calling
+/// this — a `None` here is a programmer error, never a silent transcode.
+#[must_use]
+pub fn build_passthrough(source: &SourceSpec) -> Option<GraphSpec> {
+    let parser = match &source.kind {
+        InputKind::UvcH264 { .. } => h264parse(),
+        InputKind::UvcH265 { .. } => h265parse(),
+        _ => return None,
+    };
+    let mut g = GraphSpec::new();
+    let mux = g.push(
+        ElementSpec::new("mpegtsmux")
+            .prop("alignment", "7")
+            .named("mux", Role::Mux),
+    );
+    let sink = g.push(ElementSpec::new("appsink").named("appsink", Role::ProgramSink));
+    g.link(mux, sink);
+
+    let taps = source.push_into(&mut g);
+    {
+        let mut s = Seq::new(&mut g);
+        match &taps.video {
+            Some(t) => s.branch(t.element, t.pad.as_deref()),
+            None => s.branch(0, None),
+        }
+        s.push(parser);
+        s.push(pqueue());
+        s.join(mux);
+    }
+    Some(g)
+}
+
 fn push_overlay(ctx: &Ctx, s: &mut Seq) {
     if ctx.overlay {
         s.push(overlay());
@@ -1512,6 +1553,133 @@ mod tests {
     }
 
     const OUT_CAPS: &str = "video/x-raw,format=I420,width=640,height=480,framerate=30/1";
+
+    #[test]
+    fn h264_passthrough_has_parser_mux_sink_and_no_decode_or_encode() {
+        let source = SourceSpec::build(InputKind::UvcH264 {
+            index: Some(0),
+            resolution: Some(Resolution::P1080),
+            framerate: Some(Framerate::F30),
+            profile_high: false,
+        });
+        let g = build_passthrough(&source).expect("uvc h264 is a passthrough source");
+        let f = leg_factories(&g);
+        assert!(
+            f.contains(&"libuvch264src"),
+            "keeps the compressed source: {f:?}"
+        );
+        assert!(f.contains(&"h264parse"), "parses the H.264 stream: {f:?}");
+        assert!(f.contains(&"mpegtsmux"), "muxes to MPEG-TS: {f:?}");
+        assert!(f.contains(&"appsink"), "ends in the program sink: {f:?}");
+        assert!(
+            !f.iter().any(|&e| e.ends_with("enc")),
+            "passthrough carries NO encoder: {f:?}"
+        );
+        assert!(
+            !f.iter().any(|&e| e.ends_with("dec") || e == "decodebin"),
+            "passthrough carries NO decoder: {f:?}"
+        );
+        assert!(
+            g.role_index(Role::Encoder).is_none(),
+            "no Role::Encoder in a passthrough graph"
+        );
+        assert!(g.role_index(Role::Mux).is_some());
+        assert!(g.role_index(Role::ProgramSink).is_some());
+        let parse = g
+            .elements
+            .iter()
+            .find(|e| e.factory == "h264parse")
+            .expect("parser present");
+        assert_eq!(
+            parse.prop_value("config-interval"),
+            Some("-1"),
+            "config-interval=-1 re-inserts in-band parameter sets"
+        );
+    }
+
+    #[test]
+    fn h265_passthrough_uses_h265parse_and_no_transcode_elements() {
+        let source = SourceSpec::build(InputKind::UvcH265 {
+            index: Some(0),
+            resolution: Some(Resolution::P1080),
+            framerate: Some(Framerate::F30),
+        });
+        let g = build_passthrough(&source).expect("uvc h265 is a passthrough source");
+        let f = leg_factories(&g);
+        assert!(f.contains(&"h265parse"), "parses HEVC: {f:?}");
+        assert!(!f.contains(&"h264parse"), "no stray H.264 parser: {f:?}");
+        assert!(
+            !f.iter().any(|&e| e.ends_with("enc") || e.ends_with("dec")),
+            "no encode/decode in passthrough: {f:?}"
+        );
+    }
+
+    #[test]
+    fn passthrough_rejects_non_compressed_sources() {
+        let raw = SourceSpec::build(InputKind::Camlink { device: None });
+        assert!(
+            build_passthrough(&raw).is_none(),
+            "raw is not passthrough-able"
+        );
+        let mjpeg = SourceSpec::build(InputKind::Mjpeg {
+            device: None,
+            resolution: None,
+            framerate: None,
+        });
+        assert!(build_passthrough(&mjpeg).is_none(), "MJPEG must decode");
+        let net = SourceSpec::build(InputKind::RtmpLocalhost);
+        assert!(
+            build_passthrough(&net).is_none(),
+            "network must demux/decode"
+        );
+    }
+
+    #[cfg(feature = "gst")]
+    #[test]
+    fn passthrough_graph_realizes_with_zero_encoder_elements() {
+        gstreamer::init().expect("gst init");
+        let source = SourceSpec::build(InputKind::UvcH264 {
+            index: Some(0),
+            resolution: Some(Resolution::P1080),
+            framerate: Some(Framerate::F30),
+            profile_high: false,
+        });
+        let g = build_passthrough(&source).expect("passthrough graph");
+
+        // Realize-level check (mirrors `realize.rs`'s `ElementFactory::find`): every
+        // non-source element must be an installed factory, and NONE may be an
+        // encoder/decoder — so the muxed program carries the capture stream
+        // untouched. Runs in CI without the custom `libuvch264src` plugin present.
+        for e in &g.elements {
+            if e.factory == "libuvch264src" {
+                continue;
+            }
+            let factory = gstreamer::ElementFactory::find(&e.factory).unwrap_or_else(|| {
+                panic!(
+                    "passthrough element '{}' must be an installed GStreamer factory",
+                    e.factory
+                )
+            });
+            let klass = factory.klass();
+            assert!(
+                !klass.contains("Encoder") && !klass.contains("Decoder"),
+                "passthrough element '{}' ({klass}) is an encoder/decoder — forbidden",
+                e.factory
+            );
+        }
+
+        // Full realize only when the custom source plugin is installed (the board);
+        // it proves the realized pipeline exposes no encoder handle at all.
+        if gstreamer::ElementFactory::find("libuvch264src").is_some() {
+            let realized = crate::graph::RealizedGraph::realize(&g)
+                .expect("passthrough graph realizes element-by-element");
+            assert!(
+                realized.encoder().is_none(),
+                "a realized passthrough pipeline exposes no encoder handle"
+            );
+            assert!(realized.program_sink().is_some());
+        }
+    }
 
     #[cfg(feature = "gst")]
     #[test]
