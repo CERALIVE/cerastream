@@ -88,11 +88,15 @@ fn spawn_producer(tx: broadcast::Sender<PreviewEvent>) {
             };
             let _ = tx.send(PreviewEvent::Au(AccessUnit::new(keyframe, pts_us, data)));
 
-            // MSE init segment, so an MSE consumer can be configured.
+            // MSE init segment, so an MSE consumer can be configured, followed by
+            // a synthetic fMP4 media segment (`moof`+`mdat`) so it receives media.
             let _ = tx.send(PreviewEvent::Config(CodecConfig::Mse {
                 mime: "video/mp4; codecs=\"avc1.640028\"".to_string(),
                 init_segment: vec![0, 0, 0, 0x18, b'f', b't', b'y', b'p'],
             }));
+            let _ = tx.send(PreviewEvent::MseSegment(vec![
+                0, 0, 0, 0x08, b'm', b'o', b'o', b'f', 0, 0, 0, 0x08, b'm', b'd', b'a', b't',
+            ]));
 
             if throttle.should_emit(pts_us) {
                 let _ = tx.send(PreviewEvent::Level(AudioLevel::new(

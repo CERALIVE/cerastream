@@ -41,7 +41,8 @@ use cerastream_core::graph::{
 };
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::preview::{
-    build_idle_preview_spec, splice_preview, AccessUnit, IceCandidate, IdlePreviewPipeline,
+    build_idle_preview_spec, mse_mime_from_init, mse_muxer_spec, splice_preview, AccessUnit,
+    CodecConfig, Fmp4Segmenter, Fmp4Unit, IceCandidate, IdleMseMuxer, IdlePreviewPipeline,
     IdlePreviewSpec, LegControl, PlayOutcome, PreviewActivation, PreviewEvent, PreviewLeg,
     PreviewLegSpec, PreviewSourceFailure, RemoteSessionError, RemoteSessionEvent,
     RemoteSessionManager, SignalingInput, StunConfig,
@@ -2240,7 +2241,7 @@ impl Engine {
         // connects — the server flips `LegControl` then.
         if let Some(publisher) = preview_publisher {
             if let Some(leg) = PreviewLeg::from_pipeline(&pipeline) {
-                attach_preview_publisher(leg.sink(), publisher);
+                attach_preview_publisher(leg.sink(), publisher, None);
                 self.preview_leg.install(leg);
             }
         }
@@ -3414,8 +3415,20 @@ fn attach_appsink(
 /// Pump the preview leg's H.264 appsink onto the shared preview bus: each buffer
 /// becomes a [`PreviewEvent::Au`] carrying its keyframe flag (a non-`DELTA_UNIT`
 /// buffer is a keyframe) and µs PTS. A send with no subscribers is dropped
-/// (leaky preview semantics) — never an error on the streaming thread.
-fn attach_preview_publisher(sink: &gst_app::AppSink, publisher: broadcast::Sender<PreviewEvent>) {
+/// (leaky preview semantics) — never an error on the streaming thread. When
+/// `mse_src` is set (idle preview), the SAME Annex-B access unit is also pushed
+/// into the standalone MSE muxer's `appsrc` so an MSE-tier client is served fMP4.
+fn attach_preview_publisher(
+    sink: &gst_app::AppSink,
+    publisher: broadcast::Sender<PreviewEvent>,
+    mse_src: Option<gst_app::AppSrc>,
+) {
+    // A monotonic 30 fps timeline for the MSE muxer: the idle decode PTS can be
+    // absent or non-monotonic (mppjpegdec "cannot generate pts"), and mp4mux's
+    // aggregator stalls on out-of-order timestamps. Clean synthetic PTS keep the
+    // fMP4 sample durations sane; a preview does not need frame-accurate timing.
+    let mse_frame = std::sync::atomic::AtomicU64::new(0);
+    const MSE_FRAME_STEP_US: u64 = 33_333;
     sink.set_property("emit-signals", false);
     sink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
@@ -3428,11 +3441,69 @@ fn attach_preview_publisher(sink: &gst_app::AppSink, publisher: broadcast::Sende
                         .map(|t| i64::try_from(t.useconds()).unwrap_or(i64::MAX))
                         .unwrap_or(0);
                     if let Ok(map) = buffer.map_readable() {
+                        if let Some(src) = &mse_src {
+                            let n = mse_frame.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let ts = gst::ClockTime::from_useconds(n * MSE_FRAME_STEP_US);
+                            let mut mbuf = gst::Buffer::from_mut_slice(map.as_slice().to_vec());
+                            if let Some(b) = mbuf.get_mut() {
+                                b.set_pts(ts);
+                                b.set_dts(ts);
+                                b.set_duration(gst::ClockTime::from_useconds(MSE_FRAME_STEP_US));
+                            }
+                            let _ = src.push_buffer(mbuf);
+                        }
                         let _ = publisher.send(PreviewEvent::Au(AccessUnit::new(
                             keyframe,
                             pts_us,
                             map.as_slice().to_vec(),
                         )));
+                    }
+                }
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+}
+
+/// Pump the idle preview's fragmented-MP4 appsink onto the shared bus for MSE
+/// consumers: the muxed byte stream is split into its init segment (emitted as a
+/// [`CodecConfig::Mse`] so the browser opens its `SourceBuffer`) and its media
+/// segments (emitted as [`PreviewEvent::MseSegment`]). The [`Fmp4Segmenter`] holds
+/// partial boxes across appsink samples, so a fragment split across buffers is
+/// only forwarded once whole.
+fn attach_mse_preview_publisher(
+    sink: &gst_app::AppSink,
+    publisher: broadcast::Sender<PreviewEvent>,
+) {
+    let segmenter = std::sync::Mutex::new(Fmp4Segmenter::default());
+    sink.set_property("emit-signals", false);
+    sink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let Some(buffer) = sample.buffer() else {
+                    return Ok(gst::FlowSuccess::Ok);
+                };
+                let Ok(map) = buffer.map_readable() else {
+                    return Ok(gst::FlowSuccess::Ok);
+                };
+                let Ok(mut seg) = segmenter.lock() else {
+                    return Ok(gst::FlowSuccess::Ok);
+                };
+                for unit in seg.push(map.as_slice()) {
+                    match unit {
+                        Fmp4Unit::Init(init_segment) => {
+                            let Some(mime) = mse_mime_from_init(&init_segment) else {
+                                continue;
+                            };
+                            let _ = publisher.send(PreviewEvent::Config(CodecConfig::Mse {
+                                mime,
+                                init_segment,
+                            }));
+                        }
+                        Fmp4Unit::Segment(bytes) => {
+                            let _ = publisher.send(PreviewEvent::MseSegment(bytes));
+                        }
                     }
                 }
                 Ok(gst::FlowSuccess::Ok)
@@ -3491,14 +3562,28 @@ fn build_idle_preview_pipeline(
     };
     let source = SourceSpec::build(kind);
     let spec = build_idle_preview_spec(&source, decoder.as_deref(), &IdlePreviewSpec::default());
-    let pipeline = match IdlePreviewPipeline::realize(&spec) {
+    let mut pipeline = match IdlePreviewPipeline::realize(&spec) {
         Ok(pipeline) => pipeline,
         Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
     };
     let Some(sink) = pipeline.sink() else {
         return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed);
     };
-    attach_preview_publisher(&sink, publisher.clone());
+    // Stand up the standalone MSE muxer so an MSE-tier client is served fMP4. It
+    // is best-effort: a muxer build failure leaves WebCodecs preview fully working
+    // (MSE clients just see no video), never failing the whole idle preview.
+    let mse_src = match IdleMseMuxer::start(&mse_muxer_spec()) {
+        Ok(muxer) => {
+            if let Some(mse_sink) = muxer.sink() {
+                attach_mse_preview_publisher(&mse_sink, publisher.clone());
+            }
+            let src = muxer.src();
+            pipeline.set_mse_muxer(muxer);
+            Some(src)
+        }
+        Err(_) => None,
+    };
+    attach_preview_publisher(&sink, publisher.clone(), mse_src);
     match pipeline.play_bounded(IDLE_PLAY_PROBE) {
         PlayOutcome::Playing => IdleBuildOutcome::Built(pipeline),
         PlayOutcome::Busy => IdleBuildOutcome::Failed(PreviewSourceFailure::DeviceBusy),
