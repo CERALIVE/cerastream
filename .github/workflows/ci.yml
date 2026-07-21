@@ -94,7 +94,7 @@ jobs:
         run: cargo fmt --all --check
 
       - name: clippy -D warnings
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       # cargo-nextest is the primary runner: it schedules every test binary in
       # parallel (vs `cargo test`'s one-binary-at-a-time), cutting the local suite
@@ -133,6 +133,41 @@ jobs:
         env:
           CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
         run: cargo test --doc --all
+
+  loc-gate:
+    name: Pure-LOC gate + debt register + counter fixtures
+    runs-on: ubuntu-latest
+    steps:
+      # fetch-depth: 0 — the gate diffs the PR against origin/main (touched files
+      # only) and compares legacy-loc-debt.txt ceilings against git history
+      # (monotonicity). Both need the base branch's history, not a shallow clone.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Ensure the origin/main tracking ref exists for `git diff origin/main...`
+      # regardless of the event that triggered the run (PR merge-ref or push).
+      - name: Fetch base branch for diff
+        run: git fetch --no-tags origin main:refs/remotes/origin/main || git fetch --no-tags origin main
+
+      # The counter's OWN correctness tests (nested #[cfg(test)], #[cfg_attr(test,..)],
+      # lookalike text in comments/raw strings, generated/test-path exclusion).
+      # Stdlib unittest — no third-party deps.
+      - name: Counter fixture tests (pure-LOC classification)
+        run: python3 -m unittest discover -s scripts/tests -v
+
+      # A register ceiling may be LOWERED but never RAISED vs git history.
+      - name: Register monotonicity (ceiling never raised)
+        run: python3 scripts/check_loc.py check-register --base origin/main
+
+      # WARN >300 / FAIL >400 pure LOC, enforced ONLY on files this PR touches.
+      # Registered legacy files are gated against their per-file ceiling instead.
+      - name: Pure-LOC gate (touched files only)
+        run: python3 scripts/check_loc.py gate --base origin/main
 
   bindings:
     name: Bindings gate (@ceralive/cerastream)

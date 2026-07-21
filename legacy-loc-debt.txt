@@ -1,0 +1,32 @@
+# legacy-loc-debt.txt — per-file pure-LOC debt register (cerastream)
+#
+# Introduced by Todo 6 (device-quality-wave2): the LOC gate (scripts/check_loc.py)
+# fails any TOUCHED, non-registered .rs file whose PURE LOC exceeds 400. The files
+# below already exceed that bound TODAY. Each carries a ceiling equal to its
+# MEASURED pure LOC at registration (`python3 scripts/check_loc.py count --all`).
+#
+# RULES (enforced by scripts/check_loc.py, wired into CI):
+#   * A registered file may SHRINK but never GROW past its ceiling (no-regrowth).
+#   * Ceilings are MONOTONIC: a ceiling may be LOWERED when a file shrinks, but a
+#     CI check (`check_loc.py check-register`) REJECTS any attempt to RAISE one
+#     versus git history.
+#   * A file LEAVES this register once its pure LOC is <= 400; the default gate
+#     (fail > 400) then governs it.
+#
+# Membership was cross-checked by running the counter repo-wide once (Todo 6
+# evidence): every file with pure LOC > 400 is listed — including graph/spec.rs
+# (419 pure / 419 physical), which is < 500 PHYSICAL LOC and would have been
+# missed by hand-picking from a physical-LOC list.
+#
+# format: <path> physical=<n> pure=<n> ceiling=<n>
+crates/cerastream/src/engine.rs physical=9053 pure=4804 ceiling=4804
+crates/cerastream-core/src/graph/builder.rs physical=1700 pure=1376 ceiling=1376
+crates/cerastream-ipc/src/messages.rs physical=1696 pure=839 ceiling=839
+crates/cerastream-core/src/preview/server.rs physical=654 pure=557 ceiling=557
+crates/cerastream-core/src/config/mod.rs physical=530 pure=530 ceiling=530
+crates/cerastream-core/src/switching/graph.rs physical=601 pure=509 ceiling=509
+crates/cerastream-core/src/switching/audio_graph.rs physical=577 pure=501 ceiling=501
+crates/cerastream-core/src/graph/realize.rs physical=524 pure=496 ceiling=496
+crates/cerastream-core/src/sources/monitor.rs physical=509 pure=442 ceiling=442
+crates/cerastream-core/src/graph/spec.rs physical=419 pure=419 ceiling=419
+crates/cerastream-core/src/sources/spec.rs physical=668 pure=414 ceiling=414

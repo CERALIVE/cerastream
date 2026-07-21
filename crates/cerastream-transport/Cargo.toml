@@ -48,3 +48,6 @@ pkg-config = "0.3"
 [dev-dependencies]
 # Compile-fail proof that the `Rist` seam is uninhabited (cannot be constructed).
 trybuild = "1"
+
+[lints]
+workspace = true

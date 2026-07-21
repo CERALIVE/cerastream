@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Fixture tests for the pure-LOC classifier (scripts/check_loc.py).
+
+These are the tool's OWN correctness tests — ordinary TDD, not characterization.
+They prove the four classification edge cases the plan (Todo 6) names explicitly:
+
+  1. nested #[cfg(test)] modules            -> nested_cfg_test.rs
+  2. #[cfg_attr(test, ...)] / cfg(not(test)) -> cfg_attr.rs
+  3. #[cfg(test)]-lookalikes in comments / raw strings / char literals
+                                             -> lookalike.rs
+  4. generated / test-path exclusion         -> tests/ + @generated fixtures
+
+Run: python3 -m unittest discover -s scripts/tests   (stdlib only, no deps).
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS_DIR = os.path.dirname(HERE)
+FIXTURES = os.path.join(HERE, "fixtures")
+sys.path.insert(0, SCRIPTS_DIR)
+
+import check_loc  # noqa: E402
+
+
+def _read(name):
+    with open(os.path.join(FIXTURES, name), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _line_no(text, needle):
+    """1-based line number of the first line containing `needle`."""
+    for idx, line in enumerate(text.splitlines(), start=1):
+        if needle in line:
+            return idx
+    raise AssertionError(f"needle not found: {needle!r}")
+
+
+class NestedCfgTest(unittest.TestCase):
+    def setUp(self):
+        self.text = _read("nested_cfg_test.rs")
+        self.test_lines = check_loc.test_line_numbers(self.text)
+
+    def test_production_before_block_is_pure(self):
+        for needle in ("pub struct Config", "pub fn admit", "cfg.bitrate > 0"):
+            self.assertNotIn(
+                _line_no(self.text, needle), self.test_lines,
+                f"{needle!r} is production and must count toward pure LOC",
+            )
+
+    def test_outer_and_nested_block_fully_excluded(self):
+        for needle in ("mod tests", "mod inner", "fn helper", "42", "admits_positive"):
+            self.assertIn(
+                _line_no(self.text, needle), self.test_lines,
+                f"{needle!r} is inside a #[cfg(test)] block and must be excluded",
+            )
+
+    def test_lookalike_in_header_comment_is_pure(self):
+        # The comment line carrying two #[cfg(test)] tokens is production text.
+        self.assertNotIn(_line_no(self.text, "ON THIS COMMENT LINE"), self.test_lines)
+
+    def test_pure_less_than_physical(self):
+        self.assertLess(check_loc.pure_loc(self.text), check_loc.physical_loc(self.text))
+
+
+class CfgAttrIsProduction(unittest.TestCase):
+    def setUp(self):
+        self.text = _read("cfg_attr.rs")
+
+    def test_nothing_excluded(self):
+        self.assertEqual(check_loc.test_line_numbers(self.text), set())
+
+    def test_pure_equals_physical(self):
+        self.assertEqual(check_loc.pure_loc(self.text), check_loc.physical_loc(self.text))
+
+    def test_cfg_not_test_is_production(self):
+        self.assertNotIn(
+            _line_no(self.text, "real_only"),
+            check_loc.test_line_numbers(self.text),
+        )
+
+
+class LookalikeText(unittest.TestCase):
+    def setUp(self):
+        self.text = _read("lookalike.rs")
+        self.test_lines = check_loc.test_line_numbers(self.text)
+
+    def test_real_block_excluded(self):
+        for needle in ("mod real_tests", "fn it_runs", "assert_eq!(super::also_production"):
+            self.assertIn(_line_no(self.text, needle), self.test_lines)
+
+    def test_comment_and_string_lookalikes_are_pure(self):
+        for needle in (
+            "This comment mentions",          # // comment with #[cfg(test)] { } ;
+            "A raw string literal",            # raw string with #[cfg(test)]
+            "unbalanced braces",               # raw string with } } } ;;;
+            "inline string with",              # normal string with braces/semis
+            "block comment with",              # /* */ with #[cfg(test)] { } ;
+            "brace_char",                      # char literal '{'
+        ):
+            self.assertNotIn(
+                _line_no(self.text, needle), self.test_lines,
+                f"{needle!r} is a lookalike and must be pure",
+            )
+
+    def test_production_fns_are_pure(self):
+        for needle in ("pub fn describe", "pub fn also_production", "123"):
+            self.assertNotIn(_line_no(self.text, needle), self.test_lines)
+
+
+class PathAndGeneratedExclusion(unittest.TestCase):
+    def test_tests_dir_path_is_excluded(self):
+        p = os.path.join(FIXTURES, "tests", "integration_like.rs")
+        self.assertTrue(check_loc.is_excluded_path(p))
+
+    def test_generated_marker_is_excluded(self):
+        p = os.path.join(FIXTURES, "generated_sample.rs")
+        self.assertTrue(check_loc.is_generated(_read("generated_sample.rs")))
+
+    def test_measure_reports_zero_pure_for_excluded(self):
+        p = os.path.join(FIXTURES, "tests", "integration_like.rs")
+        m = check_loc.measure_file(p)
+        self.assertEqual(m.pure, 0)
+        self.assertTrue(m.excluded)
+        self.assertGreater(m.physical, 0)
+
+    def test_ordinary_src_path_not_excluded(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "crates", "x", "src")
+            os.makedirs(src)
+            p = os.path.join(src, "lib.rs")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("pub fn f() -> u32 { 1 }\n")
+            self.assertFalse(check_loc.is_excluded_path(p))
+
+
+class ThresholdBoundaries(unittest.TestCase):
+    def test_classify_thresholds(self):
+        # WARN >300, FAIL >400; 400 PASSES (explicit, no off-by-one).
+        self.assertEqual(check_loc.classify_pure(300), "ok")
+        self.assertEqual(check_loc.classify_pure(301), "warn")
+        self.assertEqual(check_loc.classify_pure(400), "warn")
+        self.assertEqual(check_loc.classify_pure(401), "fail")
+
+
+if __name__ == "__main__":
+    unittest.main()

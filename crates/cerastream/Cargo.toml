@@ -69,3 +69,6 @@ serde_json = { workspace = true }
 parking_lot = "0.12"
 libc = "0.2"
 cerastream-core.workspace = true
+
+[lints]
+workspace = true
