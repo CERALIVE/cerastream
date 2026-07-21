@@ -583,6 +583,16 @@ pub struct PlatformCaps {
     pub hardware_accelerated: bool,
     /// e.g. `"1920x1080"`.
     pub max_resolution: String,
+    /// Additive: the resolved [`cerastream_hal::HardwareKind`] token the engine
+    /// selected — `"rk3588" | "jetson" | "n100" | "generic"`. Absent on a legacy
+    /// producer that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_kind: Option<String>,
+    /// Additive: how `hardware_kind` was resolved — `"detected"` (auto-detection)
+    /// or `"override"` (an explicit `[platform].hardware` config pin). Absent on a
+    /// legacy producer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Tier-3 bitrate range (`bitrateRangeCapsSchema`). `unit` is the wire string
@@ -997,6 +1007,8 @@ mod tests {
                 supports_h265: true,
                 hardware_accelerated: true,
                 max_resolution: "3840x2160".into(),
+                hardware_kind: None,
+                source: None,
             },
             encoder: EncoderCaps {
                 codecs: vec!["h265".into(), "h264".into()],
@@ -1088,6 +1100,8 @@ mod tests {
                 supports_h265: false,
                 hardware_accelerated: false,
                 max_resolution: "1920x1080".into(),
+                hardware_kind: None,
+                source: None,
             },
             encoder: EncoderCaps {
                 codecs: vec!["h264".into()],
@@ -1141,6 +1155,8 @@ mod tests {
                 supports_h265: true,
                 hardware_accelerated: true,
                 max_resolution: "1920x1080".into(),
+                hardware_kind: None,
+                source: None,
             },
             encoder: EncoderCaps {
                 codecs: vec!["h264".into()],
@@ -1195,6 +1211,8 @@ mod tests {
                 supports_h265: true,
                 hardware_accelerated: true,
                 max_resolution: "1920x1080".into(),
+                hardware_kind: None,
+                source: None,
             },
             encoder: EncoderCaps {
                 codecs: vec!["h264".into()],
@@ -1239,6 +1257,36 @@ mod tests {
         assert!(
             !reencoded.contains("network_embedded_audio"),
             "None must not serialize (skip_serializing_if)"
+        );
+    }
+
+    #[test]
+    fn platform_caps_hardware_kind_and_source_round_trip() {
+        let caps = PlatformCaps {
+            supports_h265: true,
+            hardware_accelerated: true,
+            max_resolution: "1920x1080".into(),
+            hardware_kind: Some("rk3588".into()),
+            source: Some("detected".into()),
+        };
+        let v = serde_json::to_value(&caps).unwrap();
+        assert_eq!(v["hardware_kind"], "rk3588");
+        assert_eq!(v["source"], "detected");
+        let back: PlatformCaps = serde_json::from_value(v).unwrap();
+        assert_eq!(back, caps);
+    }
+
+    #[test]
+    fn platform_caps_hardware_kind_legacy_back_compat() {
+        let legacy =
+            r#"{"supports_h265":true,"hardware_accelerated":true,"max_resolution":"1920x1080"}"#;
+        let decoded: PlatformCaps = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.hardware_kind, None);
+        assert_eq!(decoded.source, None);
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(
+            !reencoded.contains("hardware_kind") && !reencoded.contains("source"),
+            "absent additive fields must not serialize (skip_serializing_if)"
         );
     }
 

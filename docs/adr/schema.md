@@ -373,7 +373,9 @@ existing method are unchanged. The result is the single source of truth for the
 capability contract, split into tiers that never overlap:
 
 - **Tier-1 `platform`** — coarse platform flags (H.265 support, hardware
-  acceleration, the max-resolution label `"<width>x<height>"`).
+  acceleration, the max-resolution label `"<width>x<height>"`) plus the additive
+  `hardware_kind` (the resolved `HardwareKind` token) and `source` (`"detected"`
+  vs `"override"`) so a consumer can read the engine's live hardware identity.
 - **Tier-3 `encoder`** — codec ids the platform can encode plus the bitrate
   range (`unit` is `"bps"` or `"kbps"`).
 - **`sources`** — the supported video sources by CeraUI pipeline id, each with
@@ -390,6 +392,8 @@ export const platformCapsSchema = z.object({
   supports_h265: z.boolean(),
   hardware_accelerated: z.boolean(),
   max_resolution: z.string(),             // e.g. "1920x1080"
+  hardware_kind: z.enum(["rk3588", "jetson", "n100", "generic"]).optional(), // additive: resolved HardwareKind token
+  source: z.enum(["detected", "override"]).optional(),                       // additive: how hardware_kind was resolved
 });
 
 export const bitrateRangeCapsSchema = z.object({

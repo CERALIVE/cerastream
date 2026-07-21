@@ -213,6 +213,10 @@ export const platformCapsSchema = z.object({
 	supports_h265: z.boolean(),
 	hardware_accelerated: z.boolean(),
 	max_resolution: z.string(),
+	// additive: the engine's resolved hardware kind and how it was resolved.
+	// Optional so a pre-field engine (which omits both) still parses.
+	hardware_kind: z.enum(["rk3588", "jetson", "n100", "generic"]).optional(),
+	source: z.enum(["detected", "override"]).optional(),
 });
 export type PlatformCaps = z.infer<typeof platformCapsSchema>;
 

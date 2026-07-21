@@ -221,6 +221,21 @@ impl HardwareKind {
             }),
         }
     }
+
+    /// The canonical lowercase token for this platform — the exact inverse of
+    /// [`HardwareKind::from_identity`], so `from_identity(k.as_str()) == Ok(k)`
+    /// for every variant. This is the single source of truth for the wire
+    /// vocabulary shared with the IPC `platform.hardware_kind` field and CeraUI's
+    /// `setup.hw` string space.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Jetson => "jetson",
+            Self::Rk3588 => "rk3588",
+            Self::N100 => "n100",
+            Self::Generic => "generic",
+        }
+    }
 }
 
 impl core::str::FromStr for HardwareKind {

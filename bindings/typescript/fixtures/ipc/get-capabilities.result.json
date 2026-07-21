@@ -2,7 +2,9 @@
   "platform": {
     "supports_h265": true,
     "hardware_accelerated": true,
-    "max_resolution": "1920x1080"
+    "max_resolution": "1920x1080",
+    "hardware_kind": "rk3588",
+    "source": "detected"
   },
   "encoder": {
     "codecs": [
