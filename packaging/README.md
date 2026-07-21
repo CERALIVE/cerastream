@@ -91,10 +91,13 @@ hardware = "rk3588"   # rk3588 | n100 | generic; jetson is DEFERRED — not curr
 ```
 
 Leave the section out to let the engine **auto-detect** the board at start — it
-probes `/proc/device-tree/model` + DMI and fails safe to the `generic` (software)
-profile on an unknown/unreadable host (never a guessed hardware profile). Set it
-only to pin the platform explicitly; an unknown value fails `check-config`. The
-accepted vocabulary mirrors CeraUI's `setup.hw` string space.
+probes `/proc/device-tree/compatible` first (the reliable SoC marker, e.g.
+`rockchip,rk3588`), falls back to `/proc/device-tree/model` and then DMI for N100,
+and fails safe to the `generic` (software) profile on an unknown/unreadable host
+(never a guessed hardware profile). Set it only to pin the platform explicitly; an
+unknown value fails `check-config` and, when an override is set, the engine logs a
+startup warning naming both the forced and the auto-detected kind. The accepted
+vocabulary mirrors CeraUI's `setup.hw` string space.
 
 ## Version
 

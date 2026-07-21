@@ -177,6 +177,22 @@ fn detect_hardware_kind(probes: &HardwareProbes) -> HardwareKind {
     HardwareKind::Generic
 }
 
+/// Build the startup warning emitted when a `[platform].hardware` override is
+/// active, naming BOTH the configured override token and what auto-detection
+/// would otherwise have selected — so a silently-forced profile is visible in the
+/// journal. Returns `None` when no override is set (detection is authoritative and
+/// there is nothing to warn about). Pure so the message contract is unit-tested
+/// without capturing stderr.
+#[must_use]
+pub fn hardware_override_warning(cfg: &Config, probes: &HardwareProbes) -> Option<String> {
+    let override_token = cfg.platform.hardware.as_deref()?;
+    let detected = detect_hardware_kind(probes).as_str();
+    Some(format!(
+        "warning: [platform].hardware override active: forcing '{override_token}' \
+         (auto-detection would select '{detected}')"
+    ))
+}
+
 /// GStreamer name of the video `fallbackswitch` the encode tail is spliced onto,
 /// so `build_session` can recover it from the realized pipeline (the graph module
 /// exposes no switch role handle — switching stays engine-owned).
@@ -3071,6 +3087,11 @@ impl EngineControl for Engine {
     async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError> {
         let profile = cerastream_hal::profile(self.platform);
         let caps = profile.capabilities();
+        let source = if self.cfg.lock().platform.hardware.is_some() {
+            "override"
+        } else {
+            "detected"
+        };
         Ok(GetCapabilitiesResult {
             platform: PlatformCaps {
                 supports_h265: caps.supports_h265,
@@ -3079,6 +3100,8 @@ impl EngineControl for Engine {
                     "{}x{}",
                     caps.max_resolution.width, caps.max_resolution.height
                 ),
+                hardware_kind: Some(self.platform.as_str().to_owned()),
+                source: Some(source.to_owned()),
             },
             encoder: EncoderCaps {
                 codecs: vec![
@@ -3955,13 +3978,13 @@ mod tests {
 
     use super::{
         build_encode_tail_spec, default_video_codec, detect_hardware_kind, device_capture_kind,
-        driver_is_hdmi_rx, encoder_bitrate_property, encoder_bitrate_unit, leg_output_caps,
-        resolve_hardware_kind, resolve_overrides, resolve_session_encode, resolve_video_codec,
-        resolved_encode_wire, select_idle_device, source_kind_from_pipeline, splice_preview,
-        streaming_status, video_codec_label, ActiveEncode, Engine, Event, HardwareProbes,
-        IdleBuildOutcome, IdlePreviewBuilder, LegControl, PreviewActivation, PreviewLegSpec,
-        PreviewSourceFailure, ResolvedEncode, Session, SessionFactory, SharedPreviewLeg,
-        OUTPUT_CAPS,
+        driver_is_hdmi_rx, encoder_bitrate_property, encoder_bitrate_unit,
+        hardware_override_warning, leg_output_caps, resolve_hardware_kind, resolve_overrides,
+        resolve_session_encode, resolve_video_codec, resolved_encode_wire, select_idle_device,
+        source_kind_from_pipeline, splice_preview, streaming_status, video_codec_label,
+        ActiveEncode, Engine, Event, HardwareProbes, IdleBuildOutcome, IdlePreviewBuilder,
+        LegControl, PreviewActivation, PreviewLegSpec, PreviewSourceFailure, ResolvedEncode,
+        Session, SessionFactory, SharedPreviewLeg, OUTPUT_CAPS,
     };
 
     /// A registry holding `device` as a committed entry, hardware-free: a
@@ -4605,6 +4628,50 @@ mod tests {
                 "network source {id} carries embedded/muxed audio and must advertise it"
             );
         }
+    }
+
+    /// `get-capabilities` echoes the resolved hardware kind for every
+    /// [`HardwareKind`], and reports `source: "detected"` when no
+    /// `[platform].hardware` override is configured — the additive fields CeraUI's
+    /// hardware-identity provider consumes over the live socket.
+    #[tokio::test]
+    async fn get_capabilities_reports_detected_hardware_kind_for_each_kind() {
+        for platform in [
+            HardwareKind::Rk3588,
+            HardwareKind::Jetson,
+            HardwareKind::N100,
+            HardwareKind::Generic,
+        ] {
+            let engine = Engine::new(Config::default(), platform);
+            let caps = engine
+                .get_capabilities()
+                .await
+                .expect("get-capabilities ok");
+            assert_eq!(
+                caps.platform.hardware_kind.as_deref(),
+                Some(platform.as_str()),
+                "hardware_kind mirrors the resolved platform"
+            );
+            assert_eq!(
+                caps.platform.source.as_deref(),
+                Some("detected"),
+                "a default config resolves the kind by auto-detection"
+            );
+        }
+    }
+
+    /// When `[platform].hardware` pins the kind, `get-capabilities` reports
+    /// `source: "override"` — so a forced profile is distinguishable on the wire
+    /// from an auto-detected one.
+    #[tokio::test]
+    async fn get_capabilities_reports_override_source_when_config_pins_hardware() {
+        let engine = Engine::new(cfg_with_hardware("rk3588"), HardwareKind::Rk3588);
+        let caps = engine
+            .get_capabilities()
+            .await
+            .expect("get-capabilities ok");
+        assert_eq!(caps.platform.hardware_kind.as_deref(), Some("rk3588"));
+        assert_eq!(caps.platform.source.as_deref(), Some("override"));
     }
 
     /// A fake v4l2 enumerator standing in for the ioctl chain the GStreamer v4l2
@@ -5795,6 +5862,26 @@ mod tests {
                 "hal must accept config token {token:?}"
             );
         }
+    }
+
+    #[test]
+    fn hardware_override_warning_names_both_override_and_detected() {
+        let detects_rk3588 = probes_full(Some("rockchip,rk3588"), None, None);
+        let warning = hardware_override_warning(&cfg_with_hardware("generic"), &detects_rk3588)
+            .expect("an active override must produce a warning");
+        assert!(
+            warning.contains("generic") && warning.contains("rk3588"),
+            "the warning names BOTH the override ('generic') and the detected ('rk3588') value: {warning}"
+        );
+    }
+
+    #[test]
+    fn hardware_override_warning_absent_without_override() {
+        let detects_rk3588 = probes_full(Some("rockchip,rk3588"), None, None);
+        assert!(
+            hardware_override_warning(&Config::default(), &detects_rk3588).is_none(),
+            "no override configured ⇒ detection is authoritative ⇒ no warning"
+        );
     }
 
     mod reconnect {

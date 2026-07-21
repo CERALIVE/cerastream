@@ -33,7 +33,7 @@ use cerastream_ipc::messages::PreviewAvailability;
 use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
 use tokio::net::TcpListener;
 
-use crate::engine::{resolve_hardware_kind, Engine, HardwareProbes};
+use crate::engine::{hardware_override_warning, resolve_hardware_kind, Engine, HardwareProbes};
 use crate::notify::{self, Notifier, State};
 use crate::watchdog;
 
@@ -67,8 +67,12 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let platform = resolve_hardware_kind(&cfg, &HardwareProbes::real());
+    let probes = HardwareProbes::real();
+    let platform = resolve_hardware_kind(&cfg, &probes);
     eprintln!("hardware platform: {platform:?}");
+    if let Some(warning) = hardware_override_warning(&cfg, &probes) {
+        eprintln!("{warning}");
+    }
     let preview_enabled = cfg.preview.enabled;
     let preview_port = cfg.preview.port;
     let engine = Arc::new(Engine::new(cfg, platform));

@@ -358,6 +358,8 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 supports_h265: true,
                 hardware_accelerated: true,
                 max_resolution: "1920x1080".into(),
+                hardware_kind: Some("rk3588".into()),
+                source: Some("detected".into()),
             },
             encoder: EncoderCaps {
                 codecs: vec!["h265".into(), "h264".into()],

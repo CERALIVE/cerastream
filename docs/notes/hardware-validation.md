@@ -187,6 +187,16 @@ there is zero possibility of a silent software fallback; the MPP debug proof
 (`gst_mpp_jpeg_dec_start:<mppjpegdec0> started`, `MPP is not able to generate pts`, `RGA
 enabled`) confirms the hardware path executed.
 
+**Why the RØDE is MJPEG-only (not a probe gap):** the dongle advertises no
+hardware H.264/H.265 over UVC — proven at the raw USB-descriptor level (UVC 1.0,
+YUY2 + MJPEG formats only, no Frame-Based H.264 GUID, no Extension Unit). The
+general UVC-H.264 detection decision tree and this device's full descriptor
+case study are the durable record, so the "does the RØDE really do H.264?"
+question is never re-litigated:
+[gstlibuvch264src `docs/notes/uvc-h264-detection.md`](https://github.com/CERALIVE/gstlibuvch264src/blob/main/docs/notes/uvc-h264-detection.md).
+The `kind:"mjpeg"` classification above is therefore correct — the engine
+encodes from the device's MJPEG output because that is what the hardware offers.
+
 **RØDE UVC re-open flakiness (finding):** the dongle wedges after a pipeline teardown —
 a subsequent `mppjpegdec` run fails at the first frame with `mppdec: failed to get
 packet` → `v4l2src: Internal data stream error (-5, EIO)`. This is a device-side UVC
