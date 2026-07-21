@@ -575,7 +575,12 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 The additive (0.4.0) `status.active_encode` reports the engine's RESOLVED runtime
 encode — the encode actually running (realized graph), not the requested params
 (engine = reporter of record). Absent on a legacy emitter or a bare state-only
-heartbeat.
+heartbeat. Additive (0.7.0): while a session is live the engine also emits a
+periodic `status` liveness heartbeat every 2 s carrying `active_encode` with
+`frames_emitted` (a monotonic egress-buffer counter) and `pipeline_playing`, so a
+consumer can detect frame advancement across two consecutive reads (a flat counter
+within the freshness window ⇒ the encode has stalled even while the process is
+alive).
 
 ```ts
 export const activeEncodeSchema = z.object({
@@ -588,6 +593,8 @@ export const activeEncodeSchema = z.object({
   passthrough: z.boolean().optional(),    // additive (0.5.0): true when a same-codec passthrough graph is live (no decode/re-encode)
   gop_probe_outcome: z.string().optional(), // additive (0.5.0): GOP preflight outcome: "eligible"|"ineligible"|"unknown"|"skipped"
   gop_probe_ms: z.number().int().nonnegative().optional(), // additive (0.5.0): GOP preflight duration in ms when a probe ran
+  frames_emitted: z.number().int().nonnegative().optional(), // additive (0.7.0): monotonic egress-buffer counter; advances across status heartbeats while frames flow
+  pipeline_playing: z.boolean().optional(), // additive (0.7.0): pipeline is in GStreamer PLAYING (false during an in-process reconnect)
 });
 // ...carried on statusEventSchema as: active_encode: activeEncodeSchema.optional()
 
@@ -736,6 +743,9 @@ pinned by the bindings impl (Task 31).
 | `0.3.0` | `switch-audio` method + `switch.media_class` on switch event + `reload-config.audio.delay_ms` + `get-capabilities.audio_live_switch` flag + `cerastream.audio.device_not_found` Tier-1 error code. All additive; `V1_METHODS` count stays at 8. npm package `@ceralive/cerastream` bumped to `2026.6.2`. |
 | `0.3.0` (cont.) | SRT receive profiles, additive-optional under the same `0.3.0` (no bump — legacy bytes still decode): `get-capabilities.{latency_range,fec_capable,supported_profiles,profile_catalog_version}` + `srt.{latency_max_ms,fec,receiver_supports_fec}` + `status.active_profile`. `supported_profiles` advertises the v1 preset catalog (`balanced`, `low-latency`, `resilient`, `classic`, `low-latency-fec`); `fec_capable` is now `true`. |
 | `0.4.0` | Live-refinement video/audio contract, all additive (legacy 0.3.0 bytes still decode; 0.3.0 consumers field-ignore the new keys): `start.{codec,resolution,framerate}` + `start.audio.{device,codec,delay_ms}` (signed `i32`, clamped to `±AUDIO_DELAY_MAX_MS` at apply) + `list-devices.device.kind` (`hdmi\|uvc_h264\|uvc_h265\|mjpeg\|camlink\|audio\|test\|network`) + `reload-config.audio.delay_ms_signed` (signed sibling; legacy unsigned `delay_ms` NOT retyped) + `status.active_encode.{codec,resolution,framerate,active_input?,decoder?,input_codec?}` (engine = reporter of record; `input_codec` = incoming pre-decode codec token) + `get-capabilities.preview.{enabled,port?,bound}`. `Framerate` gains a `59.94` variant (`60000/1001`); the wire↔graph conversion lives in `cerastream_core::graph::config_mapping` (unsupported resolution/framerate → `cerastream.params.invalid`, never nearest-fit). `V1_METHODS` count stays at 8. |
+| `0.5.0` | Same-codec passthrough contract, all additive: `start.video_passthrough` (`auto\|force\|off`) + `get-capabilities.features` (`["video-passthrough"]`) + `status.active_encode.{passthrough,gop_probe_outcome,gop_probe_ms}` + `set-bitrate`/`reload-config` result `{bitrate_control,reason}` (source-fixed ⇒ a bitrate-bearing write was NOT applied). |
+| `0.6.0` | Audio-mode contract, additive: `start.audio.mode` (`none\|default\|device`) discriminates how program audio is sourced; legacy device-inference retained when absent. |
+| `0.7.0` | Health-liveness telemetry, additive: `status.active_encode.{frames_emitted,pipeline_playing}` + a periodic 2 s streaming `status` liveness heartbeat carrying them, so a consumer detects frame advancement (a monotonic egress-buffer counter) across two consecutive reads without a reconnect/start edge. |
 
 ---
 

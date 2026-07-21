@@ -63,6 +63,22 @@ pub struct ActiveEncode {
     /// milliseconds, when a probe was run; absent when it was skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gop_probe_ms: Option<u64>,
+    /// Additive (0.7.0): the session's cumulative frame-production counter — the
+    /// monotonic count of egress buffers pushed through the program appsink
+    /// ([`crate`]-external `FrameLiveness`). A consumer detects "frames advancing"
+    /// by observing this value INCREASE across two consecutive `status`
+    /// heartbeats; a flat counter across the freshness window means the encode has
+    /// stalled (zombie-encode) even while the process is alive and the SRT link is
+    /// up. Absent on a legacy emitter or a bare state-only heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_emitted: Option<u64>,
+    /// Additive (0.7.0): whether the session pipeline is currently in the
+    /// GStreamer PLAYING state. `Some(false)` while an in-process reconnect has the
+    /// pipeline paused/NULL; combined with a flat `frames_emitted` it is the
+    /// truthful "not advancing" signal a health consumer renders as degraded.
+    /// Absent on a legacy emitter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_playing: Option<bool>,
 }
 
 /// The inner `params` of an `event` notification — one variant per topic,
@@ -428,6 +444,8 @@ mod tests {
                 passthrough: None,
                 gop_probe_outcome: None,
                 gop_probe_ms: None,
+                frames_emitted: None,
+                pipeline_playing: None,
             });
         }
         ev.set_seq(3);
@@ -454,6 +472,8 @@ mod tests {
             passthrough: None,
             gop_probe_outcome: None,
             gop_probe_ms: None,
+            frames_emitted: None,
+            pipeline_playing: None,
         };
         let v = serde_json::to_value(&ae).unwrap();
         assert!(v.get("active_input").is_none());
@@ -462,6 +482,8 @@ mod tests {
         assert!(v.get("passthrough").is_none());
         assert!(v.get("gop_probe_outcome").is_none());
         assert!(v.get("gop_probe_ms").is_none());
+        assert!(v.get("frames_emitted").is_none());
+        assert!(v.get("pipeline_playing").is_none());
         let back: ActiveEncode = serde_json::from_value(v).unwrap();
         assert_eq!(back, ae);
     }
@@ -478,6 +500,8 @@ mod tests {
             passthrough: Some(true),
             gop_probe_outcome: Some("eligible".into()),
             gop_probe_ms: Some(1200),
+            frames_emitted: None,
+            pipeline_playing: None,
         };
         let v = serde_json::to_value(&ae).unwrap();
         assert_eq!(v["passthrough"], true);
@@ -497,6 +521,37 @@ mod tests {
         assert_eq!(decoded.passthrough, None);
         assert_eq!(decoded.gop_probe_outcome, None);
         assert_eq!(decoded.gop_probe_ms, None);
+        assert_eq!(decoded.frames_emitted, None);
+        assert_eq!(decoded.pipeline_playing, None);
+    }
+
+    #[test]
+    fn active_encode_liveness_fields_are_additive_and_round_trip() {
+        let ae = ActiveEncode {
+            codec: "h264".into(),
+            resolution: "1920x1080".into(),
+            framerate: 30.0,
+            active_input: Some("video0".into()),
+            decoder: None,
+            input_codec: None,
+            passthrough: Some(false),
+            gop_probe_outcome: Some("skipped".into()),
+            gop_probe_ms: None,
+            frames_emitted: Some(12_345),
+            pipeline_playing: Some(true),
+        };
+        let v = serde_json::to_value(&ae).unwrap();
+        assert_eq!(v["frames_emitted"], 12_345);
+        assert_eq!(v["pipeline_playing"], true);
+        let back: ActiveEncode = serde_json::from_value(v).unwrap();
+        assert_eq!(back, ae, "0.7.0 liveness fields round-trip");
+
+        let legacy = json!({
+            "codec": "h264", "resolution": "1280x720", "framerate": 30.0
+        });
+        let decoded: ActiveEncode = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.frames_emitted, None);
+        assert_eq!(decoded.pipeline_playing, None);
     }
 
     #[test]

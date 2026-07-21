@@ -29,9 +29,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, "..", "fixtures", "ipc");
 
-describe("schema version is 0.6.0 in lockstep across languages", () => {
-	test("the TS constant is 0.6.0", () => {
-		expect(SCHEMA_VERSION).toBe("0.6.0");
+describe("schema version is 0.7.0 in lockstep across languages", () => {
+	test("the TS constant is 0.7.0", () => {
+		expect(SCHEMA_VERSION).toBe("0.7.0");
 	});
 
 	test("the Rust-emitted conformance manifest agrees", () => {
@@ -60,6 +60,8 @@ const ADDED_0_4_0_FIELDS = {
 		"passthrough",
 		"gop_probe_outcome",
 		"gop_probe_ms",
+		"frames_emitted",
+		"pipeline_playing",
 	],
 	preview: ["enabled", "port", "bound"],
 } as const;
@@ -162,6 +164,50 @@ describe("0.6.0 audio-mode additive contract", () => {
 
 	test("an invalid mode is rejected", () => {
 		expect(() => audioConfigSchema.parse({ mode: "bogus" })).toThrow();
+	});
+});
+
+describe("0.7.0 active_encode liveness additive contract", () => {
+	test("ActiveEncode carries the frames_emitted + pipeline_playing liveness fields", () => {
+		const keys = Object.keys(activeEncodeSchema.shape);
+		expect(keys).toContain("frames_emitted");
+		expect(keys).toContain("pipeline_playing");
+	});
+
+	test("a liveness heartbeat parses and preserves both fields", () => {
+		const status = statusEventSchema.parse({
+			type: "status",
+			seq: 7,
+			state: "streaming",
+			streaming: true,
+			active_encode: {
+				codec: "h264",
+				resolution: "1920x1080",
+				framerate: 30,
+				active_input: "video0",
+				frames_emitted: 1234,
+				pipeline_playing: true,
+			},
+		});
+		expect(status.active_encode?.frames_emitted).toBe(1234);
+		expect(status.active_encode?.pipeline_playing).toBe(true);
+	});
+
+	test("a pre-0.7.0 active_encode (no liveness fields) still parses", () => {
+		const status = statusEventSchema.parse({
+			type: "status",
+			seq: 1,
+			state: "streaming",
+			streaming: true,
+			active_encode: {
+				codec: "h265",
+				resolution: "1920x1080",
+				framerate: 29.97,
+				active_input: "video0",
+			},
+		});
+		expect(status.active_encode?.frames_emitted).toBeUndefined();
+		expect(status.active_encode?.pipeline_playing).toBeUndefined();
 	});
 });
 

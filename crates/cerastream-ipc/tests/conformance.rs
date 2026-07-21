@@ -432,6 +432,8 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 passthrough: Some(false),
                 gop_probe_outcome: Some("skipped".into()),
                 gop_probe_ms: None,
+                frames_emitted: Some(1234),
+                pipeline_playing: Some(true),
             }),
         }),
     );
