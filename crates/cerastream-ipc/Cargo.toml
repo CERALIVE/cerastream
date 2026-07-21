@@ -39,3 +39,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [[example]]
 name = "ipc-echo-server"
+
+[lints]
+workspace = true

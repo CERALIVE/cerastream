@@ -10,3 +10,6 @@ authors.workspace = true
 
 [dependencies]
 cerastream-core.workspace = true
+
+[lints]
+workspace = true

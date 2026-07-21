@@ -40,3 +40,10 @@ base64 = "0.22"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 tokio-tungstenite = "0.30"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+# Complexity ceilings (thresholds in clippy.toml). Enabled by Todo 6 as guardrails
+# for the engine.rs/builder.rs split. `warn` here, promoted to deny by CI's
+# `clippy -D warnings`; every workspace crate inherits via `[lints] workspace = true`.
+[workspace.lints.clippy]
+too_many_lines = "warn"
+cognitive_complexity = "warn"

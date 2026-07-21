@@ -1,0 +1,9 @@
+# Complexity ceilings for the workspace lint table (Cargo.toml [workspace.lints.clippy]).
+# Introduced by Todo 6 (device-quality-wave2) alongside the per-file pure-LOC gate.
+#
+# Chosen just above the current worst case so `clippy -D warnings` is green today
+# (measured maxima: too_many_lines 288, cognitive_complexity 26); the engine.rs /
+# builder.rs refactor (Todos 7-9) ratchets these DOWN as functions shrink. The
+# 300-line ceiling deliberately matches the pure-LOC WARN boundary.
+too-many-lines-threshold = 300
+cognitive-complexity-threshold = 30

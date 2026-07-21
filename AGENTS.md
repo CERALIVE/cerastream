@@ -104,6 +104,44 @@ cargo clippy -p cerastream-transport  --features rist --all-targets -- -D warnin
 cargo test   -p cerastream-transport  --features rist          # sender↔receiver loopback round-trip
 ```
 
+## PURE-LOC GATE + LEGACY DEBT REGISTER (Todo 6)
+
+A per-file **pure-LOC** gate keeps the engine/builder split (Todos 7-11) honest.
+The counter (`scripts/check_loc.py`, stdlib-only Python) reports two numbers per
+Rust file:
+
+- **physical** LOC (`wc -l`) and **pure** LOC — production lines only: physical
+  minus every line inside a `#[cfg(test)]` block, minus whole files under a
+  `tests/` directory, minus generated files. `#[cfg_attr(test, …)]` and
+  `#[cfg(not(test))]` are production (never excluded); `#[cfg(test)]`-lookalike
+  text in comments / raw strings / char literals is never misclassified.
+
+```bash
+python3 scripts/check_loc.py count --all           # physical+pure per file (repo scan)
+python3 scripts/check_loc.py gate --base origin/main       # PR gate (CI)
+python3 scripts/check_loc.py check-register --base origin/main   # monotonicity only
+python3 -m unittest discover -s scripts/tests      # counter fixture tests
+```
+
+Gate (PURE LOC): **WARN > 300, FAIL > 400** — a file at exactly 400 PASSES. The
+FAIL gate is enforced **only for files the PR touches** (`git diff --name-only
+origin/main...`), so a legacy violator a PR does not touch never fails it.
+
+[`legacy-loc-debt.txt`](legacy-loc-debt.txt) registers the current violators
+(every file with pure LOC > 400 — measured, cross-checked repo-wide), each with
+`ceiling=<measured pure LOC at registration>`. A registered file may **shrink but
+never grow** past its ceiling (no-regrowth). Ceilings are **monotonic**: a ceiling
+may be lowered when a file shrinks, but `check-register` **rejects any raise**
+versus git history. A file **leaves** the register once its pure LOC is ≤ 400 (the
+default gate then governs it). The [`loc-gate` CI job](.github/workflows/ci.yml)
+runs the fixture tests, the monotonicity check, and the touched-files gate.
+
+There is intentionally **no `clippy::file_length` lint** (it does not exist) — the
+script IS the per-file gate. Two complementary complexity lints are enabled in the
+workspace lint table (`Cargo.toml [workspace.lints.clippy]`, thresholds in
+[`clippy.toml`](clippy.toml)): `too_many_lines` (300) and `cognitive_complexity`
+(30), set just above today's worst case and ratcheted down by the refactor todos.
+
 ## CI CACHE CONTRACT
 
 `tests/ci/workflow-cache-contract.sh` is run by the Rust CI gate and must pass before

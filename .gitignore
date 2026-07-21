@@ -14,3 +14,7 @@ bindings/typescript/dist/
 
 # OS / editor
 .DS_Store
+
+# Python bytecode from scripts/ tooling + its fixture tests
+__pycache__/
+*.pyc
