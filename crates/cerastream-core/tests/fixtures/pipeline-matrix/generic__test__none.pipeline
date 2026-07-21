@@ -1,0 +1,3 @@
+# cell: platform=generic source=test audio=none
+# status: UNSUPPORTED
+# reason: generic+test produces audio mode 'silence', not 'none' (audio is source-derived; see module docs)

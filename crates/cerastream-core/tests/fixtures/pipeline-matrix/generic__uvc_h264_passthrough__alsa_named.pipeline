@@ -1,0 +1,3 @@
+# cell: platform=generic source=uvc_h264_passthrough audio=alsa_named
+# status: UNSUPPORTED
+# reason: generic+uvc_h264_passthrough produces audio mode 'none', not 'alsa_named' (audio is source-derived; see module docs)

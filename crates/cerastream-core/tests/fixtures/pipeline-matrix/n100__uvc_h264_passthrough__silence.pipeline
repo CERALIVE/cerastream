@@ -1,0 +1,3 @@
+# cell: platform=n100 source=uvc_h264_passthrough audio=silence
+# status: UNSUPPORTED
+# reason: n100+uvc_h264_passthrough produces audio mode 'none', not 'silence' (audio is source-derived; see module docs)

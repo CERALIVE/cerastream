@@ -1,0 +1,23 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "subscribe-events",
+    "params": {
+      "topics": [
+        "status",
+        "error"
+      ]
+    }
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "subscribed": [
+        "status",
+        "error"
+      ]
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "error": {
+    "error": {
+      "code": -32003,
+      "data": {
+        "code": "cerastream.device.not_found"
+      },
+      "message": "device not found: ghost"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "switch-input",
+    "params": {
+      "input_id": "ghost"
+    }
+  }
+}

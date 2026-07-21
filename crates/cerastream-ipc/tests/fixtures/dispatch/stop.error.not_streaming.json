@@ -1,0 +1,18 @@
+{
+  "error": {
+    "error": {
+      "code": -32001,
+      "data": {
+        "code": "cerastream.state.not_streaming"
+      },
+      "message": "no active stream"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "stop"
+  }
+}

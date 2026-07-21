@@ -1,0 +1,30 @@
+{
+  "error": {
+    "error": {
+      "code": -32602,
+      "data": {
+        "code": "cerastream.params.invalid"
+      },
+      "message": "bitrate.min_bitrate and bitrate.max_bitrate must be >= 1"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "start",
+    "params": {
+      "bitrate": {
+        "max_bitrate": 6000,
+        "min_bitrate": 0
+      },
+      "pipeline": "p",
+      "srt": {
+        "host": "relay",
+        "latency_ms": 2000,
+        "port": 8890
+      }
+    }
+  }
+}

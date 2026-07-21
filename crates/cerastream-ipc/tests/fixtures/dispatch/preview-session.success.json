@@ -1,0 +1,22 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "preview-session",
+    "params": {
+      "action": "start",
+      "tier": "webrtc"
+    }
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "session_id": "cs-1",
+      "tier": "webrtc",
+      "transport": {
+        "kind": "webrtc"
+      }
+    }
+  }
+}

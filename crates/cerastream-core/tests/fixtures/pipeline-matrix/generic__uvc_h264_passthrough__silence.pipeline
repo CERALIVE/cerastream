@@ -1,0 +1,3 @@
+# cell: platform=generic source=uvc_h264_passthrough audio=silence
+# status: UNSUPPORTED
+# reason: generic+uvc_h264_passthrough produces audio mode 'none', not 'silence' (audio is source-derived; see module docs)

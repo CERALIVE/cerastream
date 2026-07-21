@@ -1,0 +1,22 @@
+{
+  "error": {
+    "error": {
+      "code": -32005,
+      "data": {
+        "code": "cerastream.preview.unsupported_tier"
+      },
+      "message": "preview tier not available: webcodecs preview is bridged by CeraUI over the preview UDS"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "preview-session",
+    "params": {
+      "action": "start",
+      "tier": "webcodecs"
+    }
+  }
+}

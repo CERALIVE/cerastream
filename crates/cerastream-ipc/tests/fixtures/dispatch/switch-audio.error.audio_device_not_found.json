@@ -1,0 +1,21 @@
+{
+  "error": {
+    "error": {
+      "code": -32006,
+      "data": {
+        "code": "cerastream.audio.device_not_found"
+      },
+      "message": "audio device not found: ghost-audio"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "switch-audio",
+    "params": {
+      "audio_input_id": "ghost-audio"
+    }
+  }
+}

@@ -1,0 +1,3 @@
+# cell: platform=jetson source=uvc_h264_passthrough audio=silence
+# status: UNSUPPORTED
+# reason: jetson+uvc_h264_passthrough produces audio mode 'none', not 'silence' (audio is source-derived; see module docs)

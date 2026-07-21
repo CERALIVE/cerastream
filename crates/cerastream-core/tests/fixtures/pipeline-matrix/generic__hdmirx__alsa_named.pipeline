@@ -1,0 +1,3 @@
+# cell: platform=generic source=hdmirx audio=alsa_named
+# status: UNSUPPORTED
+# reason: builder rejects generic+hdmi: platform 'generic' does not support source 'hdmi'

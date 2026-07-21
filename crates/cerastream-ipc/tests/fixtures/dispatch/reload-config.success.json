@@ -1,0 +1,25 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "reload-config",
+    "params": {
+      "bitrate": {
+        "balancer": "aimd",
+        "max_bitrate": 8000
+      }
+    }
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "applied": {
+        "bitrate": {
+          "balancer": "aimd",
+          "max_bitrate": 8000
+        }
+      }
+    }
+  }
+}

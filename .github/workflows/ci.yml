@@ -113,7 +113,15 @@ jobs:
       # Run set == `cargo test --all` (354 run / 3 ignored). `cargo test --all`
       # stays the documented fallback runner (AGENTS.md BUILD) if nextest is ever
       # unavailable.
-      - name: test (nextest — incl. golden-fixture integrity guard)
+      # `--all` auto-discovers every `crates/*/tests/*.rs` integration binary, so
+      # the Wave-E characterization suites run here with no extra step: the IPC
+      # dispatch snapshots (`cerastream-ipc/tests/dispatch_snapshots.rs`), the
+      # platform×source×audio pipeline-matrix snapshots
+      # (`cerastream-core/tests/pipeline_matrix.rs`), and the start/stop/restart/
+      # reconnect FSM tables (`cerastream/tests/engine_fsm_table.rs`). Their golden
+      # fixtures are COMPARED (not regenerated) unless UPDATE_FIXTURES is set — which
+      # CI never sets — so a behavior drift fails the gate.
+      - name: test (nextest — incl. golden-fixture + characterization guards)
         env:
           CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
         run: cargo nextest run --all --profile ci

@@ -1,0 +1,20 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "hello",
+    "params": {
+      "client": "itest/1",
+      "protocol": "cerastream-ipc/1"
+    }
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "engine_version": "2026.6.0",
+      "protocol": "cerastream-ipc/1",
+      "schema_version": "0.7.0"
+    }
+  }
+}

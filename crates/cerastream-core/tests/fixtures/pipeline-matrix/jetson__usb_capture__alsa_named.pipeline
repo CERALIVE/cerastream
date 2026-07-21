@@ -1,0 +1,3 @@
+# cell: platform=jetson source=usb_capture audio=alsa_named
+# status: UNSUPPORTED
+# reason: builder rejects jetson+usb_mjpeg: platform 'jetson' does not support source 'usb_mjpeg'

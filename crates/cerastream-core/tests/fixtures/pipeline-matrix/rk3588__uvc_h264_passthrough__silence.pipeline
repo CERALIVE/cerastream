@@ -1,0 +1,3 @@
+# cell: platform=rk3588 source=uvc_h264_passthrough audio=silence
+# status: UNSUPPORTED
+# reason: rk3588+uvc_h264_passthrough produces audio mode 'none', not 'silence' (audio is source-derived; see module docs)

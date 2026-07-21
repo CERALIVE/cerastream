@@ -1,0 +1,18 @@
+{
+  "error": {
+    "error": {
+      "code": -32600,
+      "data": {
+        "code": "cerastream.protocol.handshake_required"
+      },
+      "message": "first call must be `hello`"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "stop"
+  }
+}

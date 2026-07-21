@@ -1,0 +1,23 @@
+{
+  "error": {
+    "error": {
+      "code": -32603,
+      "data": {
+        "code": "cerastream.internal"
+      },
+      "message": "internal engine error: encoder reconfigure failed"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "reload-config",
+    "params": {
+      "srt": {
+        "latency_ms": 2000
+      }
+    }
+  }
+}

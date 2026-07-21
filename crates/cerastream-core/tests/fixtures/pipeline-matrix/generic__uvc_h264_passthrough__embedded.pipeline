@@ -1,0 +1,3 @@
+# cell: platform=generic source=uvc_h264_passthrough audio=embedded
+# status: UNSUPPORTED
+# reason: generic+uvc_h264_passthrough produces audio mode 'none', not 'embedded' (audio is source-derived; see module docs)

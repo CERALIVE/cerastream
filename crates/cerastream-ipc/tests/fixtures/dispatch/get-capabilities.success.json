@@ -1,0 +1,42 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "get-capabilities"
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "audio_live_switch": true,
+      "encoder": {
+        "bitrate_range": {
+          "max": 15000,
+          "min": 500,
+          "unit": "kbps"
+        },
+        "codecs": [
+          "h265",
+          "h264"
+        ]
+      },
+      "platform": {
+        "hardware_accelerated": true,
+        "hardware_kind": "rk3588",
+        "max_resolution": "1920x1080",
+        "source": "detected",
+        "supports_h265": true
+      },
+      "sources": [
+        {
+          "default_framerate": 30,
+          "default_resolution": "1080p",
+          "id": "hdmi",
+          "supports_audio": true,
+          "supports_framerate_override": true,
+          "supports_resolution_override": true
+        }
+      ]
+    }
+  }
+}
