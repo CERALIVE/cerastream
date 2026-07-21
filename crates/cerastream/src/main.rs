@@ -10,6 +10,7 @@
 //! engine pipeline lands in later waves (Task 22+); `run` already exercises the
 //! supervision contract against a simulated frame producer.
 
+mod audio;
 mod engine;
 mod notify;
 mod run;

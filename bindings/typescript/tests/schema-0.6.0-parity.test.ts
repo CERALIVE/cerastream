@@ -29,9 +29,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, "..", "fixtures", "ipc");
 
-describe("schema version is 0.5.0 in lockstep across languages", () => {
-	test("the TS constant is 0.5.0", () => {
-		expect(SCHEMA_VERSION).toBe("0.5.0");
+describe("schema version is 0.6.0 in lockstep across languages", () => {
+	test("the TS constant is 0.6.0", () => {
+		expect(SCHEMA_VERSION).toBe("0.6.0");
 	});
 
 	test("the Rust-emitted conformance manifest agrees", () => {
@@ -81,9 +81,9 @@ describe("TS Zod field set matches the Rust serde field set (0.4.0 additions)", 
 		expect(Object.keys(captureDeviceSchema.shape)).toContain("kind");
 	});
 
-	test("AudioConfig carries device, codec, delay_ms", () => {
+	test("AudioConfig carries device, codec, delay_ms (plus the 0.6.0 mode)", () => {
 		expect(Object.keys(audioConfigSchema.shape).sort()).toEqual(
-			[...ADDED_0_4_0_FIELDS.audio].sort(),
+			[...ADDED_0_4_0_FIELDS.audio, "mode"].sort(),
 		);
 	});
 
@@ -139,6 +139,29 @@ describe("TS Zod field set matches the Rust serde field set (0.5.0 passthrough a
 		expect(Object.keys(reloadConfigResultSchema.shape)).toContain(
 			"bitrate_control",
 		);
+	});
+});
+
+describe("0.6.0 audio-mode additive contract", () => {
+	test("AudioConfig carries the mode discriminator", () => {
+		expect(Object.keys(audioConfigSchema.shape)).toContain("mode");
+	});
+
+	test("the three modes parse and round-trip", () => {
+		for (const mode of ["none", "default", "device"] as const) {
+			const parsed = audioConfigSchema.parse({ mode, device: "usbaudio" });
+			expect(parsed.mode).toBe(mode);
+		}
+	});
+
+	test("a pre-0.6.0 audio section (no mode) still parses", () => {
+		const parsed = audioConfigSchema.parse({ device: "hw:1,0", codec: "aac" });
+		expect(parsed.mode).toBeUndefined();
+		expect(parsed.device).toBe("hw:1,0");
+	});
+
+	test("an invalid mode is rejected", () => {
+		expect(() => audioConfigSchema.parse({ mode: "bogus" })).toThrow();
 	});
 });
 
