@@ -134,6 +134,21 @@ jobs:
           CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
         run: cargo test --doc --all
 
+      # WebRTC preview tier (ADR-0006): the `webrtc` feature is OFF in the crate
+      # default so the gate above stays hermetic, but this runner already installs
+      # gst-plugins-bad (webrtcbin/dtls/srtp) + gstreamer1.0-nice + the -bad dev
+      # libs, so the feature-gated clippy + real-`webrtcbin` tests (offer/answer
+      # through the FSM, host-only zero-srflx, teardown) run here. The live tests
+      # self-skip only if an element is missing — which it is not on this runner.
+      - name: webrtc feature (clippy + real-webrtcbin tests)
+        # clippy compiles the whole crate with the feature; the test run is scoped to
+        # the webrtc binaries so it does not re-run (and re-flake) the timing-sensitive
+        # non-webrtc suite the main gate above already covered.
+        run: |
+          cargo clippy -p cerastream-core --features webrtc --all-targets -- -D warnings
+          cargo nextest run -p cerastream-core --features webrtc --profile ci \
+            -E 'binary(webrtc_live) | binary(webrtc_signaling) | binary(preview_ws)'
+
   loc-gate:
     name: Pure-LOC gate + debt register + counter fixtures
     runs-on: ubuntu-latest

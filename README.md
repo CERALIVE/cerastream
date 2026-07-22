@@ -169,13 +169,18 @@ delivery tiers (ADR-0002 §5):
   bridged to the browser by CeraUI.
 - **remote — WebRTC attach-on-demand** (`preview/webrtc/`, feature `webrtc`): a
   `webrtcbin` consumer taps the **same** access-unit stream
-  (`appsrc → rtph264pay → webrtcbin`, no second encode) when a remote
-  `preview-session` is requested, and releases every `webrtcbin` resource on session
-  end. cerastream is the offerer; offer/answer + trickle ICE ride the existing
-  `preview-session` control messages. A concurrent-session cap (default 2) rejects
-  the third with a typed limit, and an unreachable peer fails with a typed
-  `PreviewSessionFailed` within 30 s. STUN is from the unified config (default public
-  STUN; **TURN is out of v1**). See
+  (`appsrc → h264parse → rtph264pay → webrtcbin`, no second encode) when a WebRTC
+  preview session is requested, and releases every `webrtcbin` resource on session
+  end. cerastream is the offerer; the browser answers. Offer/answer + trickle ICE
+  ride the **preview WebSocket** with the `webrtc-offer/answer/ice/connected/failed`
+  frames (ADR-0006 §2 — the JSON-RPC `preview-session` scaffolding is retained frozen
+  but superseded). A concurrent-session cap (default 2) rejects the third with
+  `preview-error:rejected-limit`, and an unreachable peer fails typed
+  (`ice_failed`/`ice_timeout`) within 30 s. **ICE is host-candidate-only — NO STUN,
+  NO TURN** (ADR-0006 §5): the device and browser share a LAN, so host candidates
+  are sufficient and lowest-latency, and no server-reflexive candidate leaks the
+  public IP. The `webrtc` feature ships **on** in the release `.deb`. See
+  [`docs/adr/ADR-0006-webrtc-preview.md`](docs/adr/ADR-0006-webrtc-preview.md) and
   [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md).
 
 ## Egress spool ring (Task 29)

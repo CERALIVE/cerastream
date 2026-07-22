@@ -5,14 +5,17 @@
 
 use std::collections::BTreeMap;
 
-/// Delivery tier requested per session (ADR-0002). WebRTC is intentionally absent
-/// — it is Task 30's seam, not this leg's.
+/// Delivery tier requested per session (ADR-0002, ADR-0006 §2). The WS `start`
+/// frame selects one; `Webrtc` drives the `webrtcbin` remote tier off the same
+/// shared encode leg (its live media path is behind the `webrtc` feature).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewTier {
     /// WebCodecs over WebSocket: Annex-B access units + an `avcC` description.
     WebCodecs,
     /// MSE fallback: fragmented-MP4 init + media segments.
     Mse,
+    /// WebRTC remote tier: `webrtcbin` offer/answer + trickle ICE over the WS.
+    Webrtc,
 }
 
 impl PreviewTier {
@@ -21,6 +24,7 @@ impl PreviewTier {
         match self {
             PreviewTier::WebCodecs => "webcodecs",
             PreviewTier::Mse => "mse",
+            PreviewTier::Webrtc => "webrtc",
         }
     }
 
@@ -29,6 +33,7 @@ impl PreviewTier {
         match s {
             "webcodecs" => Some(PreviewTier::WebCodecs),
             "mse" => Some(PreviewTier::Mse),
+            "webrtc" => Some(PreviewTier::Webrtc),
             _ => None,
         }
     }
@@ -119,10 +124,14 @@ mod tests {
 
     #[test]
     fn tier_round_trips() {
-        for t in [PreviewTier::WebCodecs, PreviewTier::Mse] {
+        for t in [
+            PreviewTier::WebCodecs,
+            PreviewTier::Mse,
+            PreviewTier::Webrtc,
+        ] {
             assert_eq!(PreviewTier::parse(t.as_str()), Some(t));
         }
-        assert_eq!(PreviewTier::parse("webrtc"), None);
+        assert_eq!(PreviewTier::parse("bogus"), None);
     }
 
     #[test]

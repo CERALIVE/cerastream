@@ -14,6 +14,9 @@
 
 #![cfg(feature = "preview")]
 
+use std::path::{Path, PathBuf};
+
+use cerastream_core::config::PreviewConfig;
 use cerastream_core::preview::{
     IceCandidate, PreviewFailureReason, RemoteSessionError, RemoteSessionEvent,
     RemoteSessionManager, SignalingAction, SignalingInput, SignalingState, StunConfig,
@@ -180,4 +183,88 @@ fn ice_failure_emits_typed_preview_session_failed_within_budget() {
     if let Ok(path) = std::env::var("CERASTREAM_EVIDENCE_ICE_FAIL") {
         std::fs::write(path, evidence).expect("write evidence");
     }
+}
+
+// Todo 15 (ADR-0006 §5/§9): host-only ICE policy — the default config names NO
+// STUN server. RED before the §5 default flip (default was Google STUN), GREEN
+// after.
+#[test]
+fn host_only_stun_default_sets_no_stun_server() {
+    assert_eq!(
+        StunConfig::default().server_uri(),
+        None,
+        "webrtcbin default must be host-ICE-only (no STUN)"
+    );
+    assert_eq!(
+        PreviewConfig::default().stun_server,
+        None,
+        "unified config default must be host-ICE-only (no STUN)"
+    );
+}
+
+// Todo 15 (ADR-0006 §5/§9): the host-only flip must leave NO Google-STUN literal in
+// production source. The needle is assembled from parts so this test file is not
+// itself a match; only `crates/*/src` trees are scanned (integration tests excluded).
+#[test]
+fn no_google_stun_literal_survives_in_production_source() {
+    let needle = format!("stun://stun.l.{}", "google.com:19302");
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir");
+
+    let mut sources = Vec::new();
+    for entry in std::fs::read_dir(crates_dir)
+        .expect("read crates")
+        .flatten()
+    {
+        let src = entry.path().join("src");
+        if src.is_dir() {
+            collect_rs(&src, &mut sources);
+        }
+    }
+    assert!(!sources.is_empty(), "walked no production source files");
+
+    let offenders: Vec<String> = sources
+        .iter()
+        .filter(|f| {
+            std::fs::read_to_string(f)
+                .unwrap_or_default()
+                .contains(&needle)
+        })
+        .map(|f| f.display().to_string())
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "Google-STUN literal must not survive in production source: {offenders:?}"
+    );
+}
+
+fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+// Todo 15 (ADR-0006 §4/§9): exactly-once, idempotent teardown — the first close
+// tears the session down, the second is a no-op (never an error), and no slot leaks.
+#[test]
+fn session_teardown_is_exactly_once_and_idempotent() {
+    let mut mgr = RemoteSessionManager::new();
+    let id = mgr.open(StunConfig::default(), 0).expect("open session");
+    assert_eq!(mgr.active_count(), 1);
+
+    assert!(
+        mgr.close(&id),
+        "first close tears the session down exactly once"
+    );
+    assert!(!mgr.close(&id), "second close is an idempotent no-op");
+    assert_eq!(mgr.active_count(), 0, "no leaked session after teardown");
 }

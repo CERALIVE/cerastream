@@ -9,10 +9,11 @@
 //! cost, no leaked elements).
 //!
 //! cerastream is the **offerer**: `webrtcbin` produces the offer, the browser
-//! answers, and ICE candidates trickle both ways over the existing JSON-RPC
-//! control channel (`preview-session` `signal`). This module owns:
-//!   * [`StunConfig`] — STUN from the unified config (default public STUN; **TURN
-//!     is explicitly out of v1**, see [`StunConfig`]).
+//! answers, and ICE candidates trickle both ways over the preview WebSocket
+//! (ADR-0006 §2 — the active signaling transport; the JSON-RPC `preview-session`
+//! scaffolding is retained frozen but superseded). This module owns:
+//!   * [`StunConfig`] — host-only ICE by default (**no STUN, no TURN**; ADR-0006
+//!     §5), overridable to an explicit STUN URI via config but never shipped on.
 //!   * [`SignalingMachine`] — the offer/answer + ICE protocol state machine (pure).
 //!   * [`RemoteSessionManager`] — the on-demand session registry with the
 //!     concurrent-session **cap** (a 3rd session is a typed
@@ -33,8 +34,10 @@
 mod ice;
 mod session;
 mod signaling;
+#[cfg(feature = "webrtc")]
+pub(crate) mod ws;
 
-pub use ice::{IceCandidate, StunConfig, DEFAULT_STUN_SERVER};
+pub use ice::{IceCandidate, StunConfig};
 pub use session::{
     RemoteSessionError, RemoteSessionManager, DEFAULT_MAX_REMOTE_SESSIONS, ICE_FAILURE_TIMEOUT_MS,
 };
@@ -44,4 +47,4 @@ pub use signaling::{
 };
 
 #[cfg(feature = "webrtc")]
-pub use ice::{WebrtcConsumer, WebrtcConsumerError, WEBRTC_ELEMENT_NAMES};
+pub use ice::{IceConnState, WebrtcConsumer, WebrtcConsumerError, WEBRTC_ELEMENT_NAMES};

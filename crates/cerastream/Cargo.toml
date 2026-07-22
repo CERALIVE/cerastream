@@ -18,6 +18,11 @@ path = "src/main.rs"
 # by default — the device image builds `--features rist` (librist-dev is pinned in
 # versions.yaml); without it, relay_protocol=rist is rejected at runtime.
 rist = ["cerastream-transport/rist"]
+# Forward the WebRTC remote-preview media path (`webrtcbin`, ADR-0006 §7) into the
+# engine. OFF in the crate default so hermetic non-webrtc builds/tests need no
+# gstreamer-webrtc/-sdp dev libs; the release `.deb` is built `--features webrtc`
+# (publish-release.yml) since WebRTC is the primary preview tier for Wave P.
+webrtc = ["cerastream-core/webrtc"]
 
 [dependencies]
 cerastream-core.workspace = true

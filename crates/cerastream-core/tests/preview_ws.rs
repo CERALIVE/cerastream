@@ -586,3 +586,135 @@ async fn preview_ws_byte_level_parity_with_previewcanvas() {
         "fMP4 media segments follow the init segment"
     );
 }
+
+// Todo 15 (ADR-0006 §2/§9): the WebRTC tier over the preview WS. Gated behind the
+// `webrtc` feature (real `webrtcbin`) and skips when the media path is absent.
+#[cfg(feature = "webrtc")]
+fn webrtc_media_path_available() -> bool {
+    gstreamer::init().expect("gst init");
+    [
+        "webrtcbin",
+        "nicesrc",
+        "dtlssrtpenc",
+        "srtpenc",
+        "rtph264pay",
+    ]
+    .iter()
+    .all(|element| gstreamer::ElementFactory::find(element).is_some())
+}
+
+#[cfg(feature = "webrtc")]
+async fn next_frame_of_type<S>(read: &mut S, wanted: &str) -> Option<serde_json::Value>
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    while let Some(msg) = recv_timeout(read).await {
+        if let Message::Text(text) = msg {
+            let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+            if value["type"] == wanted {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "webrtc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webrtc_start_frame_opens_session_and_emits_offer_frame() {
+    if !webrtc_media_path_available() {
+        eprintln!("SKIP webrtc_start_frame_opens_session_and_emits_offer_frame: media path absent");
+        return;
+    }
+
+    let server = Arc::new(PreviewServer::new(640, 360));
+    spawn_producer(server.publisher());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(Arc::clone(&server).serve(listener));
+
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .expect("connect");
+    let (mut write, mut read) = ws.split();
+    write
+        .send(Message::text(
+            r#"{"action":"start","tier":"webrtc"}"#.to_string(),
+        ))
+        .await
+        .expect("send start");
+
+    let offer = next_frame_of_type(&mut read, "webrtc-offer")
+        .await
+        .expect("a webrtc-offer text frame");
+    assert!(
+        offer["session_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("rtc-")),
+        "offer frame carries the authoritative session id: {offer}"
+    );
+    let sdp = offer["sdp"].as_str().expect("offer sdp string");
+    assert!(
+        sdp.contains("m=video"),
+        "the WS offer frame carries a real webrtcbin SDP with a video m-line:\n{sdp}"
+    );
+}
+
+#[cfg(feature = "webrtc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webrtc_cap_rejection_emits_preview_error_rejected_limit() {
+    use cerastream_core::preview::StunConfig;
+
+    if !webrtc_media_path_available() {
+        eprintln!(
+            "SKIP webrtc_cap_rejection_emits_preview_error_rejected_limit: media path absent"
+        );
+        return;
+    }
+
+    // A single-slot cap: the second concurrent WebRTC session is rejected.
+    let server =
+        Arc::new(PreviewServer::new(640, 360).with_remote_preview(1, StunConfig::disabled()));
+    spawn_producer(server.publisher());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(Arc::clone(&server).serve(listener));
+
+    // Connection one takes the only slot; await its offer so the slot is held.
+    let (ws1, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .expect("connect one");
+    let (mut write1, mut read1) = ws1.split();
+    write1
+        .send(Message::text(
+            r#"{"action":"start","tier":"webrtc"}"#.to_string(),
+        ))
+        .await
+        .expect("send start one");
+    let _offer = next_frame_of_type(&mut read1, "webrtc-offer")
+        .await
+        .expect("connection one opens and offers");
+
+    // Connection two is over the cap: it must get preview-error:rejected-limit.
+    let (ws2, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .expect("connect two");
+    let (mut write2, mut read2) = ws2.split();
+    write2
+        .send(Message::text(
+            r#"{"action":"start","tier":"webrtc"}"#.to_string(),
+        ))
+        .await
+        .expect("send start two");
+    let rejected = next_frame_of_type(&mut read2, "preview-error")
+        .await
+        .expect("connection two is rejected");
+    assert_eq!(
+        rejected["reason"], "rejected-limit",
+        "over-cap WebRTC session is rejected with the typed limit reason"
+    );
+
+    // Keep connection one alive to here so its slot stayed held during the check.
+    drop(write1);
+    drop(read1);
+}

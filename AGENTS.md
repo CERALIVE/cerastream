@@ -96,16 +96,26 @@ cargo-nextest`). nextest does **not** run doctests, so `cargo test --doc --all`
 remains the doctest path (CI runs it as a separate step; cerastream currently has
 none).
 
-The WebRTC remote-preview consumer (Task 30) is behind the non-default `webrtc`
-feature, which adds the live `webrtcbin` media path (gst-plugins-bad). The signaling
-state machine, session cap, STUN config, and ICE-failure path are pure and run under
-the default features; build/lint the live consumer with the feature on:
+The WebRTC remote-preview tier (Task 30 + Todo 15/ADR-0006) is behind the non-default
+`webrtc` feature, which adds the live `webrtcbin` media path (gst-plugins-bad + libnice
++ dtls/srtp). The signaling FSM, session cap, and ICE-failure path are pure and run
+under the default features; the `webrtcbin`↔FSM↔WS driver (`preview/webrtc/ws.rs`) and
+the real offer/answer + host-only ICE tests are feature-gated. The feature ships **on**
+in the release `.deb` (`--features webrtc`, ADR-0006 §7); the default dev/CI gate stays
+hermetic (no `gstreamer-webrtc`/`-sdp` dev libs required). Build/lint/test with it on:
 
 ```bash
-cargo build -p cerastream-core --features webrtc
+cargo build  -p cerastream-core --features webrtc
 cargo clippy -p cerastream-core --features webrtc --all-targets -- -D warnings
-cargo test  -p cerastream-core --features webrtc --test webrtc_live   # SKIPs if webrtcbin absent
+cargo nextest run -p cerastream-core --features webrtc   # webrtc_live/preview_ws SKIP if webrtcbin absent
 ```
+
+Signaling rides the **preview WebSocket** (`preview/webrtc/ws.rs`) with the
+`webrtc-offer/answer/ice/connected/failed` frames + `preview-error:rejected-limit`
+(ADR-0006 §2); the JSON-RPC `preview-session` `Signal`/`Webrtc` scaffolding is retained
+frozen but superseded. **ICE is host-candidate-only — NO STUN, NO TURN** (ADR-0006 §5):
+`StunConfig::default()` and `PreviewConfig::default().stun_server` are both `None`; an
+explicit STUN URI stays possible via config but is never a default and never shipped on.
 
 The native RIST simple-profile egress (librist FFI) is behind the non-default `rist`
 feature on `cerastream-transport` (forwarded by the `cerastream` bin's `rist`
@@ -255,7 +265,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Process supervision (sd_notify READY/WATCHDOG/STOPPING, run loop) | `crates/cerastream/src/{notify,watchdog,supervise}.rs` + `packaging/systemd/cerastream.service` |
 | Frame liveness / zombie-encode detector | `crates/cerastream-core/src/liveness.rs` (port of `ceracoder/src/gst/frame_liveness.c`) |
 | On-demand local preview (WebCodecs WS leg + audio levels) | `crates/cerastream-core/src/preview/` (`leg`/`server`/`framing`/`levels`, Task 27, ADR-0002 §5) |
-| WebRTC remote preview (attach-on-demand: signaling FSM, session cap, STUN, ICE failure, `webrtcbin` consumer) | `crates/cerastream-core/src/preview/webrtc/` (`signaling` FSM · `session` cap/lifecycle · `ice` STUN + gated `webrtcbin` consumer; `mod.rs` re-exports the surface) (Task 30, ADR-0002 §5 remote tier); engine wiring in `crates/cerastream/src/engine.rs` (`preview_session` / `sweep_preview_timeouts`); decision note [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md) |
+| WebRTC remote preview (attach-on-demand: signaling FSM, session cap, host-ICE, `webrtcbin` consumer, WS driver) | `crates/cerastream-core/src/preview/webrtc/` (`signaling` FSM · `session` cap/lifecycle · `ice` host-only STUN + gated `webrtcbin` consumer + signal wiring · `ws` the WS `webrtcbin`↔FSM↔frame driver, feature `webrtc`; `mod.rs` re-exports the surface) (Task 30 + Todo 15, ADR-0006). Active signaling rides the preview WS (`preview/server.rs` dispatch → `webrtc::ws::run_session`); the JSON-RPC `preview_session`/`sweep_preview_timeouts` path in `crates/cerastream/src/engine/preview.rs` is retained frozen but superseded. Leg-activation contract in `preview/leg_control.rs`, connection-timing/teardown in `preview/teardown.rs`. Decision record [`docs/adr/ADR-0006-webrtc-preview.md`](docs/adr/ADR-0006-webrtc-preview.md), note [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md) |
 | Capture-source decisions (Cam Link 4K, UVC/DJI H.264) | [`docs/notes/camlink.md`](docs/notes/camlink.md), [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) |
 | Capability contract (`get-capabilities` IPC method, tiered response) | `crates/cerastream-ipc/src/messages.rs` (`GetCapabilitiesResult`); dispatch arm in `crates/cerastream-ipc/src/dispatch.rs`; HAL surface in `crates/cerastream-hal/src/types.rs` (`Capabilities`, `PlatformProfile`) |
 | `InputKind` variants (source type enum) | `crates/cerastream-core/src/sources/spec.rs` — includes `UvcH264`, `UvcH265`, `Mjpeg`, `Hdmi`, `Rtmp`, `Srt`, `Test`, and others; `UvcH265` reuses the dual-codec `libuvch264src` element negotiated to `video/x-h265` |
@@ -443,11 +453,14 @@ implement UVC XU bitrate control (the documented future unlock for adaptive pass
   `make_transport` arm flips to `Ok`. NEVER make librist a hard default dependency —
   the default gate must build with no librist installed.
 - **No second preview encode for WebRTC** — the remote tier taps Task 27's shared
-  H.264 access-unit stream (`appsrc → rtph264pay → webrtcbin`); it must never add a
-  second encoder. **No TURN in v1** — the remote tier is STUN-only (default public
-  STUN); a TURN field is deliberately absent (`docs/notes/webrtc-remote-preview.md`).
-  The `webrtcbin` element is a runtime gst-plugins-bad dependency: the live path is
-  behind the `webrtc` feature and skips when the element is absent.
+  H.264 access-unit stream (`appsrc → h264parse → rtph264pay → webrtcbin`); it must
+  never add a second encoder. **Host-ICE-only — NO STUN, NO TURN** (ADR-0006 §5): the
+  device and browser share a LAN, so `StunConfig::default()` / `PreviewConfig`'s
+  `stun_server` default to `None` (no server-reflexive candidate, no public-IP leak);
+  a TURN field is deliberately absent. An explicit STUN URI stays possible via config
+  but is never a default and never shipped on. The `webrtcbin` media path is a runtime
+  gst-plugins-bad + libnice dependency: the live path is behind the `webrtc` feature
+  and skips when an element is absent (typed `webrtc-failed` → client ladder → MSE).
 - **Don't edit `tests/fixtures/pipelines/`** — they are read-only copies of ceracoder.
   Any refresh re-copies from a named SHA + regenerates `fixtures.sha256`.
 - **Don't symlink fixtures** to `ceracoder/` — copies only (Rule D: the repo builds
