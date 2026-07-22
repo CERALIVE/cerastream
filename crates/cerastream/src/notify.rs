@@ -12,7 +12,8 @@ use std::io;
 /// A single service-state change reported to the service manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
-    /// `READY=1` — pipeline PLAYING and transport connected.
+    /// `READY=1` — control plane bound and the daemon is healthy (an idle daemon
+    /// is ready; readiness does not wait for a live stream — ADR-0005).
     Ready,
     /// `WATCHDOG=1` — liveness ping; withheld on a frame stall.
     Watchdog,

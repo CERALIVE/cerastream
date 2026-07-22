@@ -37,19 +37,63 @@ pub fn control_socket_path() -> PathBuf {
     Path::new(&dir).join(CONTROL_SOCKET_NAME)
 }
 
+/// Whether binding had to clear a leftover socket file at the target path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleSocket {
+    /// A socket file from a previous instance was present and was removed.
+    Replaced,
+    /// The path was clean — no prior socket file to clear.
+    Absent,
+}
+
+/// Remove a leftover control-socket file so a fresh `UnixListener` can bind. A
+/// previous instance that crashed, was `SIGKILL`ed, or stopped uncleanly leaves
+/// the socket inode behind; without removing it `bind` fails with `AddrInUse`. The
+/// return value distinguishes a crash-recovery bind ([`StaleSocket::Replaced`])
+/// from a clean first bind ([`StaleSocket::Absent`]) for observability.
+fn clear_stale_socket(path: &Path) -> std::io::Result<StaleSocket> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(StaleSocket::Replaced),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StaleSocket::Absent),
+        Err(e) => Err(e),
+    }
+}
+
 /// Bind a `UnixListener` at `path`, creating the parent dir and clearing any stale
 /// socket file first (systemd provisions the dir in production; this keeps dev/test
 /// self-serving). The caller owns permissions.
+///
+/// Failures are classified in the log so an operator (and CeraUI's error taxonomy)
+/// can tell a stale-socket replacement from a hard bind failure: a replaced stale
+/// socket logs at `warn` (expected on crash-recovery restart), a failed clear or
+/// bind logs at `error` with the underlying `io::Error`.
 pub fn bind_at(path: &Path) -> std::io::Result<UnixListener> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    match clear_stale_socket(path) {
+        Ok(StaleSocket::Replaced) => {
+            warn!(
+                path = %path.display(),
+                "replaced a stale control socket left by a previous instance"
+            );
+        }
+        Ok(StaleSocket::Absent) => {}
+        Err(e) => {
+            error!(path = %path.display(), error = %e, "failed to clear a stale control socket before bind");
+            return Err(e);
+        }
     }
-    UnixListener::bind(path)
+    match UnixListener::bind(path) {
+        Ok(listener) => {
+            info!(path = %path.display(), "bound control socket");
+            Ok(listener)
+        }
+        Err(e) => {
+            error!(path = %path.display(), error = %e, "failed to bind control socket");
+            Err(e)
+        }
+    }
 }
 
 /// The control server. Cheaply cloneable (everything is behind `Arc`); clone it to
@@ -258,6 +302,9 @@ async fn write_line<T: serde::Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
 
     #[test]
     fn control_socket_path_honors_env_override() {
@@ -274,5 +321,94 @@ mod tests {
             control_socket_path(),
             PathBuf::from("/run/cerastream/control.sock")
         );
+    }
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "cerastream-ipc-{tag}-{}-{:p}",
+            std::process::id(),
+            &tag
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        base
+    }
+
+    #[test]
+    fn clear_stale_socket_reports_replaced_when_a_file_is_present() {
+        let dir = unique_dir("stale-present");
+        let path = dir.join("control.sock");
+        std::fs::write(&path, b"").expect("plant stale socket file");
+        assert_eq!(
+            clear_stale_socket(&path).expect("clear"),
+            StaleSocket::Replaced
+        );
+        assert!(!path.exists(), "the stale file must be gone after clearing");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clear_stale_socket_reports_absent_on_a_clean_path() {
+        let dir = unique_dir("stale-absent");
+        let path = dir.join("control.sock");
+        assert_eq!(
+            clear_stale_socket(&path).expect("clear"),
+            StaleSocket::Absent
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A `MakeWriter` backed by a shared buffer so a test can read what `tracing`
+    /// emitted inside a `with_default` scope.
+    #[derive(Clone, Default)]
+    struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for BufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for BufWriter {
+        type Writer = BufWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_at_replaces_a_planted_stale_socket_and_logs_it() {
+        let dir = unique_dir("bind-stale");
+        let path = dir.join("control.sock");
+
+        // Plant a real stale socket inode: std's UnixListener does not unlink on
+        // drop, so binding then dropping leaves the socket file behind — exactly
+        // the crash/SIGKILL leftover a restart must recover from.
+        {
+            let _leftover = UnixListener::bind(&path).expect("plant stale socket");
+        }
+        assert!(path.exists(), "planted stale socket must be present");
+
+        let buf = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+
+        let listener = tracing::subscriber::with_default(subscriber, || {
+            bind_at(&path).expect("bind must recover from a stale socket")
+        });
+        drop(listener);
+
+        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).expect("utf8 logs");
+        assert!(
+            logs.contains("replaced a stale control socket"),
+            "expected the stale-replacement warning; got: {logs}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

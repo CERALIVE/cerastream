@@ -208,4 +208,30 @@ describe("cerastream bindings version-skew guard", () => {
 		expect(processErrorCodeSchema.options).toContain("srt_connection_lost");
 		expect(processErrorCodeSchema.options.length).toBe(7);
 	});
+
+	test("connect-error codes distinguish absent/refused/handshake for the taxonomy", () => {
+		// CeraUI's start-failure taxonomy (Todo 25) branches on this exact set to map
+		// a connect-phase failure onto engine_unavailable/engine_restarting — a
+		// rename/removal here breaks that mapping silently.
+		expect([...bindings.CERASTREAM_CONNECT_ERROR_CODES]).toEqual([
+			"absent",
+			"refused",
+			"unreachable",
+			"lost",
+			"closed",
+		]);
+		// The classification rides CerastreamConnectionError.code; handshake-reject
+		// stays a CerastreamRpcError (numeric + string dataCode) — the two error
+		// classes are the machine-readable axes the taxonomy keys on.
+		const conn = new bindings.CerastreamConnectionError("x", undefined, "absent");
+		expect(conn.code).toBe("absent");
+		const rpc = new bindings.CerastreamRpcError(
+			-32000,
+			"unsupported",
+			"cerastream.protocol.unsupported_version",
+			1,
+		);
+		expect(rpc.code).toBe(-32000);
+		expect(rpc.dataCode).toBe("cerastream.protocol.unsupported_version");
+	});
 });

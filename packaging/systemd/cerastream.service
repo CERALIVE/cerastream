@@ -11,10 +11,11 @@ StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
-# Type=notify: cerastream sends sd_notify(READY=1) once the pipeline is PLAYING and
-# the transport is connected, so systemd only marks the unit active when the engine
-# is actually streaming (boot-parity CHECK 2). NotifyAccess=main: only the main
-# process may send notifications.
+# Type=notify: cerastream sends sd_notify(READY=1) once the control plane (the IPC
+# control socket) is bound and the daemon is healthy. An idle daemon is fully ready,
+# so systemd marks the unit active at boot even when no stream is running — readiness
+# does NOT wait for a live stream (ADR-0005 / boot-parity CHECK 2). NotifyAccess=main:
+# only the main process may send notifications.
 Type=notify
 NotifyAccess=main
 
