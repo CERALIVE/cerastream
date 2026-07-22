@@ -43,7 +43,9 @@ impl Default for PreviewEncode {
 pub struct PreviewLegSpec {
     pub width: u32,
     pub height: u32,
-    /// Preview encoder keyframe interval (frames).
+    /// Preview encoder keyframe interval (frames). Bounded low (≤0.5 s @ 30 fps)
+    /// so a fresh MSE/WebCodecs consumer gets a decodable keyframe promptly — the
+    /// keyframe wait dominates preview time-to-first-frame.
     pub key_int_max: u32,
     pub encode: PreviewEncode,
     /// Initial valve state: `true` drops everything (idle), the default.
@@ -55,7 +57,7 @@ impl Default for PreviewLegSpec {
         Self {
             width: PREVIEW_WIDTH,
             height: PREVIEW_HEIGHT,
-            key_int_max: 60,
+            key_int_max: 15,
             encode: PreviewEncode::default(),
             idle: true,
         }
@@ -73,6 +75,7 @@ mod names {
     pub const CONVERT: &str = "preview_convert";
     pub const ENCODER: &str = "preview_enc";
     pub const PARSE: &str = "preview_parse";
+    pub const ANNEXB: &str = "preview_annexb";
     pub const SINK: &str = "preview_sink";
     pub const AUDIO_TEE: &str = "preview_audio_tee";
     pub const AUDIO_QUEUE: &str = "preview_audio_q";
@@ -147,13 +150,24 @@ pub fn splice_preview(spec: &mut GraphSpec, opts: &PreviewLegSpec) -> Result<(),
     spec.link(convert, encoder);
     let parse = spec.push(named("h264parse", names::PARSE).prop("config-interval", "-1"));
     spec.link(encoder, parse);
+    // Force Annex-B byte-stream with in-band SPS/PPS so the appsink carries
+    // start-code-delimited access units — the format both the WebCodecs config
+    // derivation and the sidecar MSE muxer's h264parse require. Without it x264enc
+    // may negotiate `avc` (SPS/PPS in codec_data) and the MSE muxer emits nothing.
+    // Mirrors the idle preview's annexb capsfilter (`build_idle_preview_spec`).
+    let annexb = spec.push({
+        let mut c = ElementSpec::caps("video/x-h264,stream-format=byte-stream,alignment=au");
+        c.name = Some(names::ANNEXB.to_string());
+        c
+    });
+    spec.link(parse, annexb);
     let sink = spec.push(
         named("appsink", names::SINK)
             .prop("sync", "false")
             .prop("max-buffers", "8")
             .prop("drop", "true"),
     );
-    spec.link(parse, sink);
+    spec.link(annexb, sink);
 
     splice_audio_level(spec);
     Ok(())
@@ -204,6 +218,7 @@ mod live {
     use gstreamer_app as gst_app;
 
     use super::names;
+    use crate::preview::IdleMseMuxer;
 
     /// Live control of a realized preview branch. The "gated" elements
     /// (scale→appsink) are held below PLAYING when idle so the preview encoder
@@ -214,6 +229,7 @@ mod live {
         encoder: gst::Element,
         sink: gst_app::AppSink,
         active: bool,
+        mse_muxer: Option<IdleMseMuxer>,
     }
 
     impl PreviewLeg {
@@ -229,6 +245,7 @@ mod live {
                 names::CONVERT,
                 names::ENCODER,
                 names::PARSE,
+                names::ANNEXB,
                 names::SINK,
             ];
             let gated: Vec<gst::Element> = gated_names
@@ -249,7 +266,16 @@ mod live {
                 encoder,
                 sink,
                 active: false,
+                mse_muxer: None,
             })
+        }
+
+        /// Attach the sidecar MSE muxer whose lifetime this leg owns, so an
+        /// MSE-tier client is served fMP4 during an ACTIVE stream (not only idle).
+        /// Dropped with the leg when the session tears down, mirroring the idle
+        /// pipeline's own muxer ownership.
+        pub fn set_mse_muxer(&mut self, muxer: IdleMseMuxer) {
+            self.mse_muxer = Some(muxer);
         }
 
         /// Idle the leg: drop flow at the valve and hold the preview encoder

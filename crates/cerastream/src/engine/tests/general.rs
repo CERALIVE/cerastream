@@ -937,6 +937,52 @@ fn preview_leg_encode_is_h264_regardless_of_egress_codec() {
     );
 }
 
+#[test]
+fn preview_leg_keyframe_wait_is_bounded_and_program_encode_untouched() {
+    let base = graph::build(
+        PlatformProfile::Generic,
+        SourceKind::TestPattern,
+        EncodeSpec::new(VideoCodec::X264, AudioCodec::Aac),
+        &Overrides::default(),
+    )
+    .expect("base encode graph");
+    let mut tail = build_encode_tail_spec(&base, VideoCodec::X264).expect("encode tail");
+
+    // Snapshot the whole PROGRAM encoder element before the preview splice; the
+    // splice must leave the program encode byte-identical.
+    let program_enc = tail.role_index(Role::Encoder).expect("program encoder");
+    let program_before = tail.elements[program_enc].clone();
+
+    splice_preview(&mut tail, &PreviewLegSpec::default()).expect("splice preview leg");
+
+    // (d) The preview leg's keyframe wait is bounded ≤ 15 frames (≤0.5 s @ 30 fps)
+    // so a fresh MSE/WebCodecs consumer gets a decodable keyframe promptly.
+    let preview_key_int: u32 = tail
+        .elements
+        .iter()
+        .find(|e| e.name.as_deref() == Some("preview_enc"))
+        .and_then(|e| e.props.iter().find(|(k, _)| k == "key-int-max"))
+        .and_then(|(_, v)| v.parse().ok())
+        .expect("preview encoder carries a key-int-max");
+    assert!(
+        preview_key_int <= 15,
+        "preview key-int-max must be ≤ 15 (got {preview_key_int})"
+    );
+
+    // The PROGRAM encoder element is unchanged across the splice — the preview
+    // change never touches the program encode (its index is stable because splice
+    // only appends the preview elements and re-points links).
+    assert_eq!(
+        tail.role_index(Role::Encoder).expect("program encoder"),
+        program_enc,
+        "program encoder index is stable across the splice"
+    );
+    assert_eq!(
+        tail.elements[program_enc], program_before,
+        "program encoder element must be byte-identical after the preview splice"
+    );
+}
+
 /// A builder that counts invocations and yields the given typed failure (no
 /// real gst object) so the director's transitions are pure-testable. Each
 /// invocation records the applied id it was asked to build for.
