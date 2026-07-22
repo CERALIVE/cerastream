@@ -391,6 +391,7 @@ every reconnect (subscriptions are per-connection — ADR-0002 §6).
 ```ts
 export const eventTopicSchema = z.enum([
   "status", "switch", "device", "bitrate", "srt-stats", "error", "preview",
+  "audio-level",  // additive (ADR-0007, Todo 21): always-on audio meter
 ]);
 
 export const subscribeEventsParamsSchema = z.object({
@@ -596,6 +597,7 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 | `srt-stats` | periodic transport stats | `rtt_ms`, `send_buffer`, `pkt_loss` |
 | `error` | runtime error (replaces stderr scraping) | `code` (Tier 2), `reason?`, `source` |
 | `preview` | preview session lifecycle | `session_id`, `phase` |
+| `audio-level` | always-on audio meter (ADR-0007) | `source?{identity?,owner}`, `channels?`, `rms_db?[]`, `peak_db?[]`, `floor_db?`, `unavailable?`, `reason?` |
 
 The additive (0.4.0) `status.active_encode` reports the engine's RESOLVED runtime
 encode — the encode actually running (realized graph), not the requested params
@@ -650,6 +652,36 @@ value, distinct from `decoder` (the runtime GStreamer decode *element* name, e.g
   time the caps resolve (event-driven self-repair, not a periodic tick).
 - **Raw capture** (HDMI / Camlink) and **caps-not-yet-known**: absent (never
   fabricated).
+
+The additive (ADR-0007, Todo 21) `audio-level` topic is the always-on audio meter
+— independent of the preview-scoped `audio-level` WebSocket frame. It carries either
+a real per-channel level from the current owner, or an `unavailable` marker (never a
+fabricated silence level):
+
+```ts
+export const audioLevelEventSchema = z.object({
+  type: z.literal("audio-level"),
+  seq: z.number().int().nonnegative(),
+  source: z.object({
+    identity: z.string().optional(),        // reboot-stable device id (Todo 20 stable_id)
+    owner: z.enum(["sidecar", "streaming"]),// idle sidecar vs streaming audio leg
+  }).optional(),
+  channels: z.number().int().nonnegative().optional(),
+  rms_db: z.array(z.number()).optional(),   // dBFS, <= 0; silence is the floor sentinel
+  peak_db: z.array(z.number()).optional(),
+  floor_db: z.number().optional(),          // -1e6 sentinel (JSON has no -Infinity)
+  unavailable: z.literal(true).optional(),  // set only on an unavailable event
+  reason: z.enum(["device_busy", "no_device", "mode_none", "handoff"]).optional(),
+});
+```
+
+A level event carries `source`/`channels`/`rms_db`/`peak_db`/`floor_db` and omits
+`unavailable`; an `unavailable` event carries `unavailable: true` + `reason` and
+omits the level fields. The lease ownership FSM behind the topic — the acknowledged
+sidecar↔streaming handoff, the generation fence, the bounded timeouts, and the
+`audio.mode` matrix — is specified in ADR-0007. The meter is throttled to ≤10 Hz.
+On subscribe, the server hydrates a late subscriber with one snapshot (the last
+known level, or an `unavailable` event when no owner is live).
 
 ---
 

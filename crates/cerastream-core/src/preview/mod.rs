@@ -10,18 +10,24 @@
 //! Layout:
 //!   * [`framing`] — Annex-B/avcC codec config + the AU binary wire format (pure).
 //!   * [`levels`] — RMS/peak dBFS + a ≤10 Hz throttle (pure; gst adapter gated).
-//!   * [`audio_lease`] — the always-on meter's ALSA lease/ownership FSM (pure,
-//!     unwired; ADR-0007).
+//!   * [`audio_lease`] — the always-on meter's ALSA lease/ownership FSM (pure;
+//!     ADR-0007).
+//!   * [`audio_meter`] — the host wiring that FSM to a real ALSA sidecar effect,
+//!     the ≤10 Hz throttle, and the meter events.
+//!   * [`meter_sidecar`] — the idle `alsasrc → level → fakesink` sidecar pipeline
+//!     (pure spec + gst-gated live open/close/poll).
 //!   * [`session`] — on-demand session registry + shared-leg state (pure).
 //!   * [`server`] — the WebSocket media server (tokio).
 //!   * [`leg`] — the `GraphSpec` splice (pure) + live activation control (gst).
 
 pub mod audio_lease;
+pub mod audio_meter;
 pub mod framing;
 pub mod idle;
 pub mod leg;
 pub mod leg_control;
 pub mod levels;
+pub mod meter_sidecar;
 pub mod server;
 pub mod session;
 pub mod teardown;
@@ -30,11 +36,15 @@ pub mod webrtc;
 pub use audio_lease::{
     AudioLeaseMachine, LeaseAction, LeaseError, LeaseInput, LeaseState, MeterSource, StartFailure,
 };
+pub use audio_meter::{
+    AudioMeterHost, HandoffResult, MeterObservation, MeterOwner, MeterSidecar, UnavailableReason,
+};
 pub use framing::{mse_mime_from_init, AccessUnit, CodecConfig, Fmp4Segmenter, Fmp4Unit};
 pub use idle::{build_idle_preview_spec, mse_muxer_spec, IdlePreviewSpec};
 pub use leg::{splice_preview, PreviewEncode, PreviewLegSpec, PREVIEW_HEIGHT, PREVIEW_WIDTH};
 pub use leg_control::{LegControl, NoopLeg, PreviewActivation, PreviewSourceFailure};
 pub use levels::{AudioLevel, LevelThrottle};
+pub use meter_sidecar::build_meter_sidecar_spec;
 pub use server::{preview_bind_port, PreviewEvent, PreviewServer};
 pub use session::{LegState, PreviewTier, SessionId, SessionRegistry};
 pub use teardown::PreviewTimings;
@@ -49,6 +59,9 @@ pub use idle::{IdleMseMuxer, IdlePreviewPipeline, PlayOutcome};
 
 #[cfg(feature = "gst")]
 pub use leg::PreviewLeg;
+
+#[cfg(feature = "gst")]
+pub use meter_sidecar::MeterSidecarPipeline;
 
 #[cfg(feature = "webrtc")]
 pub use webrtc::{IceConnState, WebrtcConsumer, WebrtcConsumerError, WEBRTC_ELEMENT_NAMES};

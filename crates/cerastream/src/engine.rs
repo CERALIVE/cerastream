@@ -61,6 +61,7 @@ pub(crate) use self::session::{resolve_overrides, resolve_session_encode, Resolv
 #[cfg(test)]
 pub(crate) use self::transport::{map_protocol, ReconnectArm};
 mod audio;
+mod audio_meter;
 mod buffering;
 mod build;
 mod capture;
@@ -477,6 +478,10 @@ pub struct Engine {
     /// Last-published egress-spool telemetry for the rate-limited buffering
     /// `Status` stream (Task 32), owned by [`Engine::buffering_tick`].
     buffering: Mutex<BufferingState>,
+    /// The always-on audio-meter coordinator (ADR-0007, Todo 21): owns the idle
+    /// `alsasrc → level → fakesink` sidecar + the lease FSM, driven by the run-loop
+    /// tick and the stream start/stop lifecycle.
+    audio_meter: Mutex<audio_meter::AudioMeter>,
     /// Monotonic ms of the last periodic liveness `Status` heartbeat, owned by
     /// [`Engine::liveness_status_tick`]. `0` until the first heartbeat fires.
     liveness_heartbeat_ms: AtomicU64,
@@ -529,6 +534,7 @@ impl Engine {
                 NullSink,
             )))),
             buffering: Mutex::new(BufferingState::default()),
+            audio_meter: Mutex::new(audio_meter::AudioMeter::default()),
             liveness_heartbeat_ms: AtomicU64::new(0),
             lifecycle: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -559,6 +565,57 @@ impl Engine {
     fn publish(&self, event: Event) {
         if let Some(bus) = self.bus.get() {
             bus.publish(event);
+        }
+    }
+
+    /// Advance the always-on audio meter one run-loop tick: reconcile the selected
+    /// ALSA device against the hotplug registry, poll a throttled level, and publish
+    /// the resulting `audio-level` events. Driven from `run.rs` alongside the other
+    /// periodic ticks.
+    pub fn audio_meter_tick(&self) {
+        let registry = self.device_registry_guard();
+        let events = self.audio_meter.lock().tick(&registry, Instant::now());
+        drop(registry);
+        for event in events {
+            self.publish(event);
+        }
+    }
+
+    /// Release the idle audio sidecar for a stream start (ADR-0007). `Ok` after the
+    /// device is positively released (the program graph may now open it); `Err` is
+    /// the typed `audio.device_busy`/`audio.start_failed` code the start fails with.
+    fn audio_meter_begin_stream(&self) -> Result<(), &'static str> {
+        let events = self.audio_meter.lock().begin_stream(Instant::now())?;
+        for event in events {
+            self.publish(event);
+        }
+        Ok(())
+    }
+
+    /// Confirm the program pipeline reached PLAYING (`started`) or failed to start.
+    fn audio_meter_confirm_stream(&self, started: bool) {
+        let events = self
+            .audio_meter
+            .lock()
+            .confirm_stream(started, Instant::now());
+        for event in events {
+            self.publish(event);
+        }
+    }
+
+    /// Return the idle sidecar to the device after a stream stop: begin the release
+    /// (before teardown) and confirm it (after teardown), reacquiring the sidecar.
+    fn audio_meter_stream_stopping(&self) {
+        let events = self.audio_meter.lock().stream_stopping(Instant::now());
+        for event in events {
+            self.publish(event);
+        }
+    }
+
+    fn audio_meter_stream_released(&self) {
+        let events = self.audio_meter.lock().stream_released(Instant::now());
+        for event in events {
+            self.publish(event);
         }
     }
 
@@ -843,6 +900,10 @@ impl EngineControl for Engine {
 
     async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError> {
         self.capabilities_impl()
+    }
+
+    async fn audio_meter_snapshot(&self) -> Option<Event> {
+        self.audio_meter.lock().snapshot()
     }
 }
 

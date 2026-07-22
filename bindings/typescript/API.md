@@ -111,19 +111,24 @@ Additive (outside the frozen eight, like `get-capabilities`):
 `SwitchAudioResult` for the `switch-audio` method (drives the live audio
 `fallbackswitch`). Deliberately kept out of `V1_METHODS` / `requestSchemas`.
 
-## `events.ts` — the seven event payloads
+## `events.ts` — the eight event payloads
 
 Each topic exports `<name>EventSchema` + `<name>Event`:
 `statusEventSchema`, `switchEventSchema`, `deviceEventSchema`,
 `bitrateEventSchema`, `srtStatsEventSchema`, `runtimeErrorEventSchema`,
-`previewEventSchema`.
+`previewEventSchema`, `audioLevelEventSchema`.
 
-Plus: `eventParamsSchema` / `EventParams` (discriminated union of all seven),
+Plus: `eventParamsSchema` / `EventParams` (discriminated union of all eight),
 `cerastreamEventSchema` / `CerastreamEvent` (full envelope), `EVENT_TOPICS`,
 `EventTopicName`, `eventSchemas` (topic → schema).
 
 `switchEventSchema` carries an additive optional `media_class` (`"video" |
 "audio"`); `switch-audio` sets it to `"audio"`, legacy video-only emitters omit it.
+
+`audioLevelEventSchema` (additive, Todo 21) is the always-on audio meter
+(ADR-0007): a real per-channel level from the idle `sidecar` or the `streaming`
+audio leg, or `unavailable: true` + `reason` — never a fabricated level. Distinct
+from the preview-scoped `audio-level` WebSocket frame.
 
 ## `paths.ts` — path/exec helpers
 

@@ -17,7 +17,7 @@ import { z } from "zod";
 // Guarded surface (must stay in lockstep with downstream imports):
 //   - connect (client factory)            - CerastreamClient interface (type)
 //   - requestSchemas / V1_METHODS          - the eight v1 methods
-//   - eventParamsSchema / EVENT_TOPICS     - the seven event topics
+//   - eventParamsSchema / EVENT_TOPICS     - the eight event topics
 //   - rpcErrorCodeSchema / processErrorCodeSchema - the two error tiers
 //   - PROTOCOL_VERSION / CONTROL_SOCKET_PATH / PREVIEW_SOCKET_PATH - wire constants
 //   - NotImplementedError                  - stub-honesty marker
@@ -195,6 +195,7 @@ describe("cerastream bindings version-skew guard", () => {
 			"srt-stats",
 			"error",
 			"preview",
+			"audio-level",
 		]);
 		expect(eventParamsSchema.options.length).toBe(EVENT_TOPICS.length);
 	});

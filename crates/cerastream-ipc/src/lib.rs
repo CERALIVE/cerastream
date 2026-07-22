@@ -12,6 +12,7 @@
 //! framing, dispatch, and event fan-out. See `docs/adr/ADR-0002-control-ipc.md` and
 //! `docs/adr/schema.md`.
 
+pub mod audio_level;
 pub mod bus;
 pub mod codec;
 pub mod constants;
@@ -24,6 +25,9 @@ pub mod messages;
 pub mod protocol;
 pub mod server;
 
+pub use audio_level::{
+    MeterOwner, MeterSourceIdentity, MeterUnavailableReason, AUDIO_LEVEL_FLOOR_DB,
+};
 pub use bus::EventBus;
 pub use dispatch::{handle_method, Dispatch, DispatchError, HandshakeConfig};
 pub use engine::EngineControl;

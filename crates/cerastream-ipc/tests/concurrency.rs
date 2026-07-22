@@ -234,14 +234,14 @@ async fn two_subscribers_receive_identical_event_sequences() {
             .as_array()
             .unwrap()
             .len(),
-        7
+        8
     );
     assert_eq!(
         b.subscribe().await["result"]["subscribed"]
             .as_array()
             .unwrap()
             .len(),
-        7
+        8
     );
 
     bus.publish(status_event(true));
@@ -349,4 +349,86 @@ async fn oversized_line_closes_the_connection() {
 
     // The server drops the connection: the read side reaches EOF.
     assert!(c.recv().await.is_none(), "connection should be closed");
+}
+
+/// An engine that hydrates a late `audio-level` subscriber with a canned snapshot,
+/// delegating every other method to a [`NoopEngine`].
+struct HydratingEngine {
+    inner: NoopEngine,
+}
+
+#[async_trait]
+impl EngineControl for HydratingEngine {
+    async fn start(&self, p: StartParams) -> Result<StartResult, EngineError> {
+        self.inner.start(p).await
+    }
+    async fn stop(&self, p: Option<StopParams>) -> Result<StopResult, EngineError> {
+        self.inner.stop(p).await
+    }
+    async fn reload_config(
+        &self,
+        p: ReloadConfigParams,
+    ) -> Result<ReloadConfigResult, EngineError> {
+        self.inner.reload_config(p).await
+    }
+    async fn set_bitrate(&self, p: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
+        self.inner.set_bitrate(p).await
+    }
+    async fn switch_input(&self, p: SwitchInputParams) -> Result<SwitchInputResult, EngineError> {
+        self.inner.switch_input(p).await
+    }
+    async fn switch_audio(&self, p: SwitchAudioParams) -> Result<SwitchAudioResult, EngineError> {
+        self.inner.switch_audio(p).await
+    }
+    async fn list_devices(
+        &self,
+        p: Option<ListDevicesParams>,
+    ) -> Result<ListDevicesResult, EngineError> {
+        self.inner.list_devices(p).await
+    }
+    async fn preview_session(
+        &self,
+        p: PreviewSessionParams,
+    ) -> Result<PreviewSessionResult, EngineError> {
+        self.inner.preview_session(p).await
+    }
+    async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError> {
+        self.inner.get_capabilities().await
+    }
+    async fn audio_meter_snapshot(&self) -> Option<Event> {
+        Some(Event::audio_level(
+            cerastream_ipc::MeterOwner::Sidecar,
+            Some("usb:19f7:0003:SN-A".into()),
+            &[-20.0],
+            &[-14.0],
+        ))
+    }
+}
+
+#[tokio::test]
+async fn late_audio_level_subscriber_is_hydrated_with_a_snapshot() {
+    let path = unique_socket_path();
+    let server = IpcServer::with_default_handshake(Arc::new(HydratingEngine { inner: NoopEngine }));
+    let listener = bind_at(&path).expect("bind control socket");
+    tokio::spawn(server.serve(listener));
+
+    let mut c = Client::connect(&path).await;
+    c.hello().await;
+    // Subscribe including the audio-level topic: the subscribe reply comes first,
+    // then a single hydration snapshot for this connection only.
+    let reply = c.subscribe().await;
+    assert_eq!(
+        reply["result"]["subscribed"].as_array().unwrap().len(),
+        8,
+        "subscribe-events defaults to all eight topics"
+    );
+    let hydration = c.recv().await.expect("hydration snapshot");
+    assert_eq!(hydration["method"], "event");
+    assert_eq!(hydration["params"]["type"], "audio-level");
+    assert_eq!(hydration["params"]["source"]["owner"], "sidecar");
+    assert_eq!(
+        hydration["params"]["source"]["identity"],
+        "usb:19f7:0003:SN-A"
+    );
+    assert_eq!(hydration["params"]["rms_db"][0], -20.0);
 }

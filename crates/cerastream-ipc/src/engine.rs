@@ -70,4 +70,13 @@ pub trait EngineControl: Send + Sync + 'static {
 
     /// Report the static capability contract (Tier-1 platform, Tier-3 encoder, supported sources).
     async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError>;
+
+    /// The current always-on audio-meter snapshot (ADR-0007 §8), for hydrating a
+    /// late `audio-level` subscriber: the last known level, or an `unavailable`
+    /// event when no owner is live. Additive (Todo 21) with a `None` default so a
+    /// legacy/mock engine that never produces meter events opts out — the server
+    /// then simply sends no hydration frame.
+    async fn audio_meter_snapshot(&self) -> Option<crate::events::Event> {
+        None
+    }
 }

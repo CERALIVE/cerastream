@@ -6,7 +6,7 @@ engine's JSON-RPC 2.0 / NDJSON control plane over a Unix domain socket.
 
 - JSON-RPC 2.0 envelope + `hello` handshake schemas
 - The eight v1 control methods (Zod params + result schemas + inferred types)
-- The seven server-push event payloads (discriminated union)
+- The eight server-push event payloads (discriminated union)
 - Two-tier error codes (RPC + runtime)
 - A unified engine config schema (= `start` params)
 - A `CerastreamClient` interface + `connect()` factory (UDS transport)

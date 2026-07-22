@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ProcessErrorCode, ProcessErrorSource};
 use crate::messages::{CaptureDevice, EventTopic, InputMode, MediaClass, StreamState};
 
+// Re-exported so the stable path `cerastream_ipc::events::{MeterOwner, …}` still
+// resolves after the audio-level wire types moved to `crate::audio_level`.
+pub use crate::audio_level::{
+    MeterOwner, MeterSourceIdentity, MeterUnavailableReason, AUDIO_LEVEL_FLOOR_DB,
+};
+
 /// A `device` hotplug change direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -168,6 +174,39 @@ pub enum Event {
         session_id: String,
         phase: String,
     },
+    /// Always-on audio level meter (ADR-0007). Either a real per-channel level
+    /// from the current owner, or (`unavailable: true`) a typed marker for a
+    /// handoff gap or a degenerate `audio.mode` — never a fabricated level. The
+    /// two shapes are distinguished by `unavailable`: a level event carries
+    /// `source`/`channels`/`rms_db`/`peak_db`/`floor_db` and omits `unavailable`;
+    /// an unavailable event carries `unavailable: true` + `reason` and omits the
+    /// level fields.
+    AudioLevel {
+        seq: u64,
+        /// The sampling owner + its stable identity; absent on an unavailable event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<MeterSourceIdentity>,
+        /// Channel count; absent on an unavailable event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channels: Option<u8>,
+        /// Per-channel RMS in dBFS (`<= 0`); digital silence is the `floor_db`
+        /// sentinel. Absent on an unavailable event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rms_db: Option<Vec<f64>>,
+        /// Per-channel peak in dBFS (`<= 0`); silence is the `floor_db` sentinel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peak_db: Option<Vec<f64>>,
+        /// The floor sentinel a consumer maps back to "silence" (`-1e6`, since JSON
+        /// has no `-Infinity`). Absent on an unavailable event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        floor_db: Option<f64>,
+        /// `Some(true)` on an unavailable event; absent (never `false`) on a level.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unavailable: Option<bool>,
+        /// Why no real level is present; set only on an unavailable event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<MeterUnavailableReason>,
+    },
 }
 
 impl Event {
@@ -250,6 +289,7 @@ impl Event {
             Self::SrtStats { .. } => EventTopic::SrtStats,
             Self::Error { .. } => EventTopic::Error,
             Self::Preview { .. } => EventTopic::Preview,
+            Self::AudioLevel { .. } => EventTopic::AudioLevel,
         }
     }
 
@@ -263,7 +303,8 @@ impl Event {
             | Self::Bitrate { seq, .. }
             | Self::SrtStats { seq, .. }
             | Self::Error { seq, .. }
-            | Self::Preview { seq, .. } => *seq,
+            | Self::Preview { seq, .. }
+            | Self::AudioLevel { seq, .. } => *seq,
         }
     }
 
@@ -276,7 +317,8 @@ impl Event {
             | Self::Bitrate { seq, .. }
             | Self::SrtStats { seq, .. }
             | Self::Error { seq, .. }
-            | Self::Preview { seq, .. } => *seq = value,
+            | Self::Preview { seq, .. }
+            | Self::AudioLevel { seq, .. } => *seq = value,
         }
     }
 }

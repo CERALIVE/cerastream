@@ -23,7 +23,9 @@ use serde_json::{json, Value};
 
 use cerastream_ipc::constants::{PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VERSION};
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
-use cerastream_ipc::events::{ActiveEncode, DeviceChange, Event, EventEnvelope};
+use cerastream_ipc::events::{
+    ActiveEncode, DeviceChange, Event, EventEnvelope, MeterOwner, MeterSourceIdentity,
+};
 use cerastream_ipc::messages::{
     AppliedBitrate, AudioConfig, AudioMode, BalancerAlgorithm, BitrateConfig, BitrateControl,
     BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, EncoderCaps, EventTopic,
@@ -208,6 +210,105 @@ fn sample_audio_device() -> CaptureDevice {
         transport: None,
         stable_id: None,
     }
+}
+
+fn emit_events(e: &mut Emitter) {
+    // ---- events (full notification envelopes) ----
+    e.event(
+        EventTopic::Status,
+        &EventEnvelope::new(Event::Status {
+            seq: 1,
+            state: StreamState::Streaming,
+            streaming: true,
+            active_input: Some("video0".into()),
+            active_profile: Some("balanced".into()),
+            buffering: None,
+            spooled_bytes: None,
+            data_headroom_bytes: None,
+            disk_warning: None,
+            active_encode: Some(ActiveEncode {
+                codec: "h265".into(),
+                resolution: "1920x1080".into(),
+                framerate: 29.97,
+                active_input: Some("video0".into()),
+                decoder: Some("mppvideodec".into()),
+                input_codec: Some("h264".into()),
+                passthrough: Some(false),
+                gop_probe_outcome: Some("skipped".into()),
+                gop_probe_ms: None,
+                frames_emitted: Some(1234),
+                pipeline_playing: Some(true),
+            }),
+        }),
+    );
+    e.event(
+        EventTopic::Switch,
+        &EventEnvelope::new(Event::Switch {
+            seq: 2,
+            active_input: "video1".into(),
+            mode: InputMode::Auto,
+            reason: Some("failover".into()),
+            media_class: Some(MediaClass::Video),
+        }),
+    );
+    e.event(
+        EventTopic::Device,
+        &EventEnvelope::new(Event::Device {
+            seq: 3,
+            change: DeviceChange::Added,
+            device: sample_device(),
+        }),
+    );
+    e.event(
+        EventTopic::Bitrate,
+        &EventEnvelope::new(Event::Bitrate {
+            seq: 4,
+            current_bitrate: 4200,
+            max_bitrate: 6000,
+        }),
+    );
+    e.event(
+        EventTopic::SrtStats,
+        &EventEnvelope::new(Event::SrtStats {
+            seq: 5,
+            rtt_ms: 38.5,
+            send_buffer: 1200,
+            pkt_loss: 0.01,
+        }),
+    );
+    e.event(
+        EventTopic::Error,
+        &EventEnvelope::new(Event::Error {
+            seq: 6,
+            code: ProcessErrorCode::SrtConnectFailed,
+            source: ProcessErrorSource::Engine,
+            reason: Some("connection timed out".into()),
+        }),
+    );
+    e.event(
+        EventTopic::Preview,
+        &EventEnvelope::new(Event::Preview {
+            seq: 7,
+            session_id: "sess-1".into(),
+            phase: "active".into(),
+        }),
+    );
+    e.event(
+        EventTopic::AudioLevel,
+        &EventEnvelope::new(Event::AudioLevel {
+            seq: 8,
+            source: Some(MeterSourceIdentity {
+                identity: Some("usb:19f7:0003:SN-A".into()),
+                owner: MeterOwner::Sidecar,
+            }),
+            channels: Some(2),
+            rms_db: Some(vec![-14.0, -18.0]),
+            peak_db: Some(vec![-6.0, -9.0]),
+            floor_db: Some(-1.0e6),
+            unavailable: None,
+            reason: None,
+        }),
+    );
 }
 
 #[test]
@@ -415,86 +516,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         },
     );
 
-    // ---- events (full notification envelopes) ----
-    e.event(
-        EventTopic::Status,
-        &EventEnvelope::new(Event::Status {
-            seq: 1,
-            state: StreamState::Streaming,
-            streaming: true,
-            active_input: Some("video0".into()),
-            active_profile: Some("balanced".into()),
-            buffering: None,
-            spooled_bytes: None,
-            data_headroom_bytes: None,
-            disk_warning: None,
-            active_encode: Some(ActiveEncode {
-                codec: "h265".into(),
-                resolution: "1920x1080".into(),
-                framerate: 29.97,
-                active_input: Some("video0".into()),
-                decoder: Some("mppvideodec".into()),
-                input_codec: Some("h264".into()),
-                passthrough: Some(false),
-                gop_probe_outcome: Some("skipped".into()),
-                gop_probe_ms: None,
-                frames_emitted: Some(1234),
-                pipeline_playing: Some(true),
-            }),
-        }),
-    );
-    e.event(
-        EventTopic::Switch,
-        &EventEnvelope::new(Event::Switch {
-            seq: 2,
-            active_input: "video1".into(),
-            mode: InputMode::Auto,
-            reason: Some("failover".into()),
-            media_class: Some(MediaClass::Video),
-        }),
-    );
-    e.event(
-        EventTopic::Device,
-        &EventEnvelope::new(Event::Device {
-            seq: 3,
-            change: DeviceChange::Added,
-            device: sample_device(),
-        }),
-    );
-    e.event(
-        EventTopic::Bitrate,
-        &EventEnvelope::new(Event::Bitrate {
-            seq: 4,
-            current_bitrate: 4200,
-            max_bitrate: 6000,
-        }),
-    );
-    e.event(
-        EventTopic::SrtStats,
-        &EventEnvelope::new(Event::SrtStats {
-            seq: 5,
-            rtt_ms: 38.5,
-            send_buffer: 1200,
-            pkt_loss: 0.01,
-        }),
-    );
-    e.event(
-        EventTopic::Error,
-        &EventEnvelope::new(Event::Error {
-            seq: 6,
-            code: ProcessErrorCode::SrtConnectFailed,
-            source: ProcessErrorSource::Engine,
-            reason: Some("connection timed out".into()),
-        }),
-    );
-    e.event(
-        EventTopic::Preview,
-        &EventEnvelope::new(Event::Preview {
-            seq: 7,
-            session_id: "sess-1".into(),
-            phase: "active".into(),
-        }),
-    );
+    emit_events(&mut e);
 
     // ---- raw envelopes ----
     e.envelope(
@@ -527,8 +549,8 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
 
     let count = e.finish();
 
-    // 2 hello + 19 method (9×2 + 1 get-capabilities result, incl. additive switch-audio) + 7 events + 3 envelopes = 31.
-    assert_eq!(count, 31, "fixture corpus count drifted");
+    // 2 hello + 19 method (9×2 + 1 get-capabilities result, incl. additive switch-audio) + 8 events (additive audio-level) + 3 envelopes = 32.
+    assert_eq!(count, 32, "fixture corpus count drifted");
 }
 
 #[test]

@@ -51,6 +51,9 @@ impl Engine {
             // rebuilds it if a consumer is still connected) on every start-failure
             // path, mirroring the clean-stop teardown.
             engine.preview_leg.leave_session();
+            // Return the audio-meter sidecar to the device on every post-handoff
+            // failure (a no-op/fenced when the handoff never advanced past idle).
+            engine.audio_meter_confirm_stream(false);
             engine.inner.lock().state = StreamState::Idle;
             engine.publish(Event::status(StreamState::Idle, false, None));
             err
@@ -67,6 +70,13 @@ impl Engine {
                     "idle preview did not release the capture device within the bound".to_string(),
                 ),
             ));
+        }
+        // Release the always-on audio meter's idle sidecar BEFORE the program graph
+        // opens the same ALSA device (ADR-0007 acknowledged handoff). A failure here
+        // is typed `audio.device_busy` — the sidecar could not be confirmed released,
+        // so opening the program audio leg would race into an EBUSY.
+        if let Err(code) = self.audio_meter_begin_stream() {
+            return Err(fail_idle(self, EngineError::Internal(code.to_string())));
         }
         let mut session = match self.make_session(&params) {
             Ok(s) => s,
@@ -117,6 +127,10 @@ impl Engine {
             .await;
             return Err(fail_idle(self, e));
         }
+
+        // The program pipeline reached PLAYING and holds the ALSA device: confirm
+        // the audio-meter handoff so the lease moves to Active (streaming leg owner).
+        self.audio_meter_confirm_stream(true);
 
         self.spawn_threads(&mut session, algo);
 
@@ -175,8 +189,18 @@ impl Engine {
             let mut inner = self.inner.lock();
             inner.session.take()
         };
+        // Signal the audio meter that the program is tearing down (→ Restoring)
+        // BEFORE the device is released, then confirm the release AFTER teardown so
+        // the idle sidecar only reacquires the ALSA handle once the program has let
+        // it go (ADR-0007 acknowledged return handoff).
+        if was_streaming {
+            self.audio_meter_stream_stopping();
+        }
         if let Some(session) = session {
             teardown_off_worker(session).await;
+        }
+        if was_streaming {
+            self.audio_meter_stream_released();
         }
         // Drop the now-dead program preview leg and leave session mode: the device
         // is released, so re-arm the idle preview pipeline if a consumer is still

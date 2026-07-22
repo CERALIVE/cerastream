@@ -809,7 +809,7 @@ mod tests {
         match out {
             Dispatch::Subscribe { topics, result } => {
                 assert_eq!(topics, EventTopic::ALL.to_vec());
-                assert_eq!(result["subscribed"].as_array().unwrap().len(), 7);
+                assert_eq!(result["subscribed"].as_array().unwrap().len(), 8);
             }
             other => panic!("expected subscribe, got {other:?}"),
         }

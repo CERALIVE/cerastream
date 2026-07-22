@@ -68,9 +68,9 @@ describe("ADR-0002 message inventory count", () => {
 });
 
 describe("ADR-0002 event inventory count", () => {
-	test("exactly the seven event topics are declared", () => {
-		expect(EVENT_TOPICS.length).toBe(7);
-		expect(eventTopicSchema.options.length).toBe(7);
+	test("exactly the eight event topics are declared", () => {
+		expect(EVENT_TOPICS.length).toBe(8);
+		expect(eventTopicSchema.options.length).toBe(8);
 		expect([...eventTopicSchema.options]).toEqual([...EVENT_TOPICS]);
 	});
 
@@ -82,7 +82,7 @@ describe("ADR-0002 event inventory count", () => {
 	});
 
 	test("the event discriminated union has one member per topic", () => {
-		expect(eventParamsSchema.options.length).toBe(7);
+		expect(eventParamsSchema.options.length).toBe(8);
 	});
 });
 
