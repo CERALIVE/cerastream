@@ -1,0 +1,307 @@
+# ADR-0007: Always-On Audio Meter — ALSA Lease/Ownership State Machine
+
+## Status
+
+Accepted — the decision-complete contract for the always-on audio level meter's
+**device-ownership lease**. It locks the state machine, the acknowledged-handoff
+protocol, the generation fence, the bounded timeouts, the `audio.mode` matrix, and
+the IPC event contract **before** any pipeline is wired.
+
+This ADR designs the FSM only. The pure, typed machine lands **unwired** in this
+change (`crates/cerastream-core/src/preview/audio_lease.rs`, with red→green table
+tests). Wiring the sidecar pipeline (`alsasrc → level → fakesink`), the lease
+handoff, and publishing the IPC topic is **Todo 21**; the bindings publish is
+**Todo 22**. Nothing here modifies `cerastream-ipc` message schemas.
+
+It builds on the WebCodecs/preview level plumbing (ADR-0002 addendum) — the
+`level` element, the RMS/peak dBFS math, and the ≤10 Hz throttle already exist in
+`crates/cerastream-core/src/preview/levels.rs`; this ADR reuses them and adds only
+the ownership arbitration the always-on requirement needs.
+
+## Context
+
+Today the level meter is a splice on the **program** audio leg
+(`crates/cerastream-core/src/preview/leg.rs`, `splice_audio_level`: `tee → queue →
+level(post-messages, interval=100000000) → fakesink`). It therefore produces
+telemetry **only while a stream session is live**. The user requirement (2026-07,
+"always-on incl. idle") is a meter that also moves while the engine is **idle** —
+so an operator can confirm audio is present before going live.
+
+The idiomatic way to get idle telemetry is a persistent **sidecar** pipeline
+(`alsasrc → level → fakesink`) on the selected ALSA device. But an ALSA capture
+handle opens **once**: the sidecar and the streaming pipeline — which also opens
+the same `hw:CARD=…` device for the program audio leg — can never hold it at the
+same time. This is the exact single-open constraint the **video** idle preview
+already solves (`crates/cerastream-core/src/preview/idle.rs`: "a v4l2 capture
+device can be opened only once … the engine tears it down (releasing the device)
+before a stream session opens the same device, and re-arms it when the session
+stops"). This ADR extends that pattern to **audio**, but with a stricter contract:
+the handoff is **acknowledged**, never time-inferred, because a wrongly-timed
+open/close either double-opens the device (`EBUSY`) or drops the meter silently.
+
+Existing code this design reuses (locations verified this change; line numbers
+drift — locate by symbol):
+
+- `preview/leg.rs` `splice_audio_level` — the streaming-leg `level` tap (the
+  `Active`-state meter source).
+- `preview/levels.rs` — `AudioLevel` (per-channel RMS/peak dBFS), `LevelThrottle`
+  (`MIN_EMIT_INTERVAL_US = 100_000` ⇒ ≤10 Hz), and the silence sentinel `-1e6`.
+- `preview/idle.rs` — the video single-open teardown pattern, and the
+  bounded-NULL fail-closed join (`stop_bounded`, `play_bounded → PlayOutcome`) this
+  lease mirrors for ALSA.
+- `preview/server.rs` — the preview WS that carries `audio-level` frames today.
+- `cerastream-ipc` `messages.rs` `EventTopic` — the topic enum a new `audio-level`
+  topic will extend (in Todo 21, not here).
+
+The FSM shape mirrors the accepted `preview/webrtc/signaling.rs`
+`SignalingMachine`: a typed state/input/action reducer, pure and exhaustively
+table-tested, with side effects returned as `Action`s the host performs.
+
+## Decisions
+
+### 1. States — a 7-state lease, two owners, one parked terminal
+
+**Decision: the lease is the typed FSM below. Two *stable* states each name a
+single confirmed device owner; four *transient* states await an acknowledgement
+under a bounded timer; one *parked* state (`Unavailable`) represents "no confirmed
+owner".**
+
+```text
+                   StreamStartRequested
+       ┌────────────┐  / ReleaseSidecar    ┌───────────┐  SidecarReleaseAck   ┌───────────┐
+       │ IdleMeter  │ ───────────────────▶ │ Releasing │ ───────────────────▶ │ Acquiring │
+       │ (sidecar   │ ◀─────────────────── │ (await    │  / StartStreaming    │ (streaming│
+       │  owns dev) │  SidecarOwnership-   │  release  │                      │ acquiring)│
+       └────────────┘  Confirmed           │  ack)     │                      └─────┬─────┘
+             ▲          / Meter(Sidecar)    └────┬──────┘                            │ StreamingStarted
+             │                                   │ Timeout(device_busy) / Cancel     │ / Meter(StreamingLeg)
+             │                                   ▼                                   ▼
+       ┌─────┴──────┐  StreamingReleaseAck  ┌───────────┐  StreamStopRequested ┌───────────┐
+       │ Reacquiring│ ◀──────────────────── │ Restoring │ ◀─────────────────── │  Active   │
+       │ (await     │  / ReopenSidecar      │ (await    │                      │ (streaming│
+       │  ownership │                       │ streaming │                      │  owns dev)│
+       │  confirm)  │                       │  release) │                      └───────────┘
+       └─────┬──────┘                       └────┬──────┘
+             │ Timeout / SidecarReopenFailed      │ Timeout (release un-acked)
+             ▼                                     ▼
+       ┌──────────────────────────────────────────────────┐
+       │                   Unavailable                     │  RecoveryTrigger /
+       │  (no confirmed owner — meter emits `unavailable`, │  DeviceReturned
+       │   never fake levels; recovery reopens)            │ ─────────────────▶ Reacquiring
+       └──────────────────────────────────────────────────┘
+```
+
+| State | Kind | Device owner | Meter source | Awaits |
+|-------|------|--------------|--------------|--------|
+| `IdleMeter` | stable | sidecar | `Sidecar` | — |
+| `Releasing` | transient | sidecar (tearing down) | `Unavailable` | `SidecarReleaseAck` |
+| `Acquiring` | transient | none (in transit) | `Unavailable` | `StreamingStarted` / `StreamingStartFailed` |
+| `Active` | stable | streaming pipeline | `StreamingLeg` | — |
+| `Restoring` | transient | streaming (tearing down) | `Unavailable` | `StreamingReleaseAck` |
+| `Reacquiring` | transient | none (sidecar reopening) | `Unavailable` | `SidecarOwnershipConfirmed` / `SidecarReopenFailed` |
+| `Unavailable` | parked | none (undefined) | `Unavailable` | `RecoveryTrigger` / `DeviceReturned` |
+
+The canonical happy path is `IdleMeter → Releasing → Acquiring → Active` (go live)
+and `Active → Restoring → Reacquiring → IdleMeter` (return to idle). `Acquiring`
+and `Reacquiring` make the two acknowledgements after the primary release explicit
+(the streaming *start* confirmation, and the sidecar *ownership* confirmation) so
+every failure and cancellation has a defined, safe resolution.
+
+### 2. Acknowledged handoffs — ownership only ever moves on a POSITIVE ack
+
+**Decision: no ownership transition is ever inferred from a timer. Each direction
+requires a positive acknowledgement from the party that must give up or take the
+handle.**
+
+- **Forward (`Releasing → Acquiring`)** requires `SidecarReleaseAck` — the sidecar
+  pipeline reached NULL **and** the ALSA handle is closed. Only then is
+  `StartStreaming` issued. The machine **never proceeds to `Active` without both
+  the sidecar release ack and the subsequent `StreamingStarted`.**
+- **Return (`Restoring → Reacquiring`)** is symmetric: it requires
+  `StreamingReleaseAck` (streaming reached NULL, handle closed) **before** the
+  sidecar is told to reopen — the no-double-open invariant (§5).
+- **Re-entry to `IdleMeter`** happens on **one** input only:
+  `SidecarOwnershipConfirmed` in `Reacquiring` (a fresh ack that the sidecar holds,
+  or has reacquired, the handle). There is **no bare revert** to `IdleMeter` from
+  any timeout, cancellation, or failure.
+
+### 3. The `Releasing` timeout — `audio.device_busy`, then re-confirm (never assume)
+
+**Decision: a `Releasing` timeout without a release ack fails the start typed
+`audio.device_busy` AND routes to `Reacquiring` (not back to `IdleMeter`).**
+
+The timeout is ambiguous: the device may still be held, **or** the ack may have
+been lost *after* the handle already closed. Reading the timeout as "released" (a
+time-based inference) is exactly what this ADR forbids. So:
+
+1. `FailStart(DeviceBusy)` — the stream start fails typed; the caller never
+   proceeds to open a device we cannot confirm is free.
+2. `ReopenSidecar` under a **new** generation — re-confirm ownership. If the sidecar
+   still holds (or can reacquire) the handle, `SidecarOwnershipConfirmed` returns to
+   `IdleMeter`. If ownership cannot be confirmed (`Reacquiring` timeout or
+   `SidecarReopenFailed`), the device parks `Unavailable`.
+
+`audio.device_busy` and `audio.start_failed` (the post-ack acquisition failure of
+§4) are the two stable wire codes (`StartFailure::as_str`).
+
+### 4. The full event lifecycle — every edge cased, no undefined-ownership terminal
+
+**Decision: the transition table below is exhaustive. Every terminal of a handoff
+either restores a single confirmed owner (`IdleMeter`/`Active`) or explicitly parks
+`Unavailable`. No path terminates "successfully" with ownership undefined.**
+
+Legend: reply events carry a `generation` (§6); `g'` is the post-transition
+generation the emitted command carries; meter routing is `Meter(…)`.
+
+| From | Event | To | Actions |
+|------|-------|----|---------|
+| `IdleMeter` | `StreamStartRequested` | `Releasing` | `ReleaseSidecar{g'}`, `Meter(Unavailable)` |
+| `IdleMeter` | `DeviceRemoved` | `Unavailable` | `Meter(Unavailable)`, `ParkUnavailable` |
+| `Releasing` | `SidecarReleaseAck` | `Acquiring` | `StartStreaming{g'}` |
+| `Releasing` | `Timeout` | `Reacquiring` | `FailStart(DeviceBusy)`, `ReopenSidecar{g'}`, `Meter(Unavailable)` |
+| `Releasing` | `Cancel` (before ack) | `Reacquiring` | `ReopenSidecar{g'}`, `Meter(Unavailable)` |
+| `Releasing` | `DeviceRemoved` | `Unavailable` | `FailStart(DeviceBusy)`, `Meter(Unavailable)`, `ParkUnavailable` |
+| `Acquiring` | `StreamingStarted` | `Active` | `Meter(StreamingLeg)` |
+| `Acquiring` | `StreamingStartFailed` / `Timeout` | `Reacquiring` | `FailStart(StartFailed)`, `ReopenSidecar{g'}`, `Meter(Unavailable)` |
+| `Acquiring` | `Cancel` (after ack) | `Reacquiring` | `ReopenSidecar{g'}`, `Meter(Unavailable)` |
+| `Acquiring` | `DeviceRemoved` | `Unavailable` | `FailStart(StartFailed)`, `Meter(Unavailable)`, `ParkUnavailable` |
+| `Active` | `StreamStopRequested` | `Restoring` | `Meter(Unavailable)` |
+| `Active` | `DeviceRemoved` | `Unavailable` | `Meter(Unavailable)`, `ParkUnavailable` |
+| `Restoring` | `StreamingReleaseAck` | `Reacquiring` | `ReopenSidecar{g'}` |
+| `Restoring` | `Timeout` (release un-acked) | `Unavailable` | `ParkUnavailable` |
+| `Restoring` | `DeviceRemoved` | `Unavailable` | `ParkUnavailable` |
+| `Reacquiring` | `SidecarOwnershipConfirmed` | `IdleMeter` | `Meter(Sidecar)` |
+| `Reacquiring` | `SidecarReopenFailed` / `Timeout` | `Unavailable` | `ParkUnavailable` |
+| `Reacquiring` | `DeviceRemoved` | `Unavailable` | `ParkUnavailable` |
+| `Unavailable` | `RecoveryTrigger` / `DeviceReturned` | `Reacquiring` | `ReopenSidecar{g'}` |
+| `Unavailable` | `StreamStartRequested` | `Acquiring` | `StartStreaming{g'}` |
+
+Every other `(state, control-event)` pair is a typed
+`LeaseError::InvalidTransition`. The specifically-required edge cases:
+
+- **Cancellation before the release ack** (`Releasing + Cancel`): streaming never
+  starts; the mid-teardown sidecar reacquires via `Reacquiring`.
+- **Cancellation after the ack** (`Acquiring + Cancel`): streaming never starts;
+  the sidecar reacquires. Because `ReopenSidecar` is confirmation-gated, a
+  still-held device fails to `Unavailable` rather than double-opening.
+- **Post-ack acquisition/start failure** (`Acquiring + StreamingStartFailed`):
+  ownership returns to the sidecar, typed `audio.start_failed`.
+- **Streaming-side release timeout during `Restoring`**: ownership is undefined
+  (we do not know the handle closed) ⇒ park `Unavailable` (reopening could
+  double-open).
+- **Sidecar reopen failure** (`Reacquiring + SidecarReopenFailed`): terminal parked
+  `Unavailable` with a recovery trigger.
+
+### 5. Invariants — bounded timeouts, no-double-open, hotplug
+
+- **Bounded transition timeouts.** Every transient state arms a bounded timer
+  (`RELEASE_TIMEOUT`/`RESTORE_TIMEOUT`/`REACQUIRE_TIMEOUT = 1500 ms`,
+  `ACQUIRE_TIMEOUT = 3000 ms` — the streaming pipeline's PLAYING budget is larger).
+  `AudioLeaseMachine::timeout()` returns the bound to arm, or `None` for a stable
+  state. Stable states (`IdleMeter`, `Active`, `Unavailable`) arm **no** timer.
+- **No-double-open.** The device is opened by exactly one party at a time. A reopen
+  (`ReopenSidecar`) is only issued after a positive release ack (`Restoring`) or as
+  a re-confirmation whose own failure path parks `Unavailable` — so the host may
+  never hold two live handles. QA scenario (i) asserts exactly one `ReleaseSidecar`
+  + one `StartStreaming` across a go-live handoff.
+- **Hotplug reopen policy.** `DeviceRemoved` from any owning/transient state parks
+  `Unavailable` (and fails an in-flight start typed). `DeviceReturned` (or an
+  operator `RecoveryTrigger`) reopens via `Reacquiring`, which confirms ownership
+  before re-entering `IdleMeter` — the same gate as every other return.
+
+### 6. Generation fence — stale acks from superseded attempts are dropped
+
+**Decision: every accepted transition increments a `generation` counter. Each
+device command (`ReleaseSidecar`/`StartStreaming`/`ReopenSidecar`) carries the
+post-transition generation, and the host echoes it on the resulting reply. A reply
+whose generation is not the machine's current one is a stale echo of an abandoned
+attempt and is dropped silently (empty actions, no state change) from *any*
+state.**
+
+This is the safety core: a `Releasing` that times out bumps the generation before
+issuing the re-confirm, so the original (possibly lost, possibly late) release ack
+can never later be mistaken for a fresh release that lets streaming proceed.
+Control events carry no generation — they are live commands, never stale replies.
+
+### 7. `audio.mode` matrix — every mode has a defined row
+
+**Decision: the lease FSM above is the `alsa-device` mode. The other modes are
+degenerate projections of it; none ever fakes a level.**
+
+| `audio.mode` | Idle meter | Live meter | FSM used | `unavailable` emitted |
+|--------------|-----------|-----------|----------|-----------------------|
+| **alsa-device** | sidecar (`IdleMeter`) | streaming leg (`Active`) | full 7-state lease | during every handoff gap and on `Unavailable` |
+| **embedded-HDMI** | **none** — audio is embedded in the HDMI capture; there is no separate ALSA device to open while idle, so the meter is `unavailable` while idle | capture/streaming leg while the capture pipeline runs | degenerate: `parked() → Acquiring → Active → …`; `IdleMeter` is never entered (no idle sidecar) | while idle, and during handoff gaps |
+| **none / silence** | **never a real level** | **never a real level** | permanently parked `Unavailable` (`parked()`), no lease attempts | always |
+
+The machine is constructed with `AudioLeaseMachine::new()` for `alsa-device` (the
+sidecar has opened the device at startup) and `AudioLeaseMachine::parked()` for
+embedded-HDMI-while-idle and none/silence. From `parked()`, a
+`StreamStartRequested` acquires the device directly (`Unavailable → Acquiring`) —
+so a parked meter never blocks streaming — and a `RecoveryTrigger`/`DeviceReturned`
+can later attempt to open a sidecar (embedded-HDMI does not, so it stays parked
+until capture runs). none/silence stays parked forever: it MUST emit `unavailable`,
+never a synthesized silence level.
+
+### 8. IPC event contract (documented here, published in Todo 21/22)
+
+**Decision: the always-on meter publishes on a NEW `audio-level` event topic. The
+schema is specified here but is NOT added to `cerastream-ipc` in this change** (no
+schema edit, no bindings publish — Todo 21 wires + adds it additively, Todo 22
+publishes). Recorded now so Todo 21 has a decision-complete target:
+
+- **Topic**: `audio-level` (kebab-case, an additive 8th `EventTopic`), independent
+  of the `Preview` topic — the always-on meter is not preview-scoped.
+- **Sample event**: `{ seq: u64, source: {identity, owner: "sidecar"|"streaming"},
+  channels: u8, rms_db: [f64], peak_db: [f64], floor_db: f64 }`. `rms_db`/`peak_db`
+  reuse `AudioLevel` (dBFS, `≤ 0`); digital silence serializes as the existing
+  `-1e6` floor sentinel (`levels.rs`). `seq` is a monotonic per-connection counter.
+- **`unavailable` event**: `{ seq, unavailable: true, reason:
+  "device_busy"|"no_device"|"mode_none"|"handoff" }` — emitted whenever
+  `MeterSource::Unavailable` is routed. Never a fabricated level.
+- **Late-subscriber hydration**: on subscribe, the server sends one snapshot — the
+  last known level, or an `unavailable` event if no owner is live — so a client that
+  connects mid-gap renders the correct state immediately.
+- **Throttle**: ≤10 Hz, reusing `LevelThrottle` (`MIN_EMIT_INTERVAL_US = 100_000`).
+
+### 9. Red-first table tests (this change)
+
+The pure FSM lands with a red→green table. Three **named blocking** tests plus
+three QA scenarios, each asserting the full transition trace
+(`crates/cerastream-core/tests/audio_lease_fsm.rs`); exhaustive per-edge unit tests
+live inline in the module. RED was captured against a stub `step()` that returns no
+actions and never transitions (all six fail on real assertions); GREEN after the
+table lands.
+
+- `handle_closed_but_ack_lost` — `Releasing` times out (the handle closed but the
+  ack was lost); the lost ack arrives late and is fenced; ownership cannot be
+  re-confirmed ⇒ parked `Unavailable` (never a bare revert to `IdleMeter`).
+- `late_ack_after_timeout_ignored` — the abandoned attempt bumped the generation,
+  so the late release ack is dropped; the current-generation confirmation still
+  acts (proves the fence keys on generation, not on blanket rejection).
+- `failed_reacquisition_parks_unavailable` — `Reacquiring + SidecarReopenFailed`
+  parks `Unavailable`.
+- QA (i) `qa_streaming_start_with_timely_ack_reaches_active_single_open` — timely
+  ack ⇒ `Active`, with exactly one `ReleaseSidecar` + one `StartStreaming` and zero
+  reopens (single-open).
+- QA (ii) `qa_ack_never_arrives_device_busy_then_confirmation_gated_reentry` — no
+  ack ⇒ typed `audio.device_busy`; re-entry to `IdleMeter` only on a fresh positive
+  confirmation, else parked `Unavailable`.
+- QA (iii) `qa_stale_ack_from_prior_generation_ignored_after_new_lease` — a stale
+  ack from generation N-1 after lease N began is ignored (state/generation
+  unchanged); the current-generation ack still acts.
+
+## Consequences
+
+- Todo 21 has a decision-complete contract: the 7-state lease, the full transition
+  table (every edge, no undefined-ownership terminal), the acknowledged-handoff
+  protocol, the generation fence, bounded timeouts + no-double-open + hotplug
+  policy, the `audio.mode` matrix, and the `audio-level` IPC event shape. No further
+  design is required to wire it.
+- The pure `AudioLeaseMachine` is reusable and hardware-free — Todo 21's fake-ALSA
+  wiring tests drive the same table end-to-end.
+- No `cerastream-ipc` schema changes and no bindings publish land here; the
+  `audio-level` topic is added additively in Todo 21 and published in Todo 22.
+- The existing program-leg `level` splice (`leg.rs`) and the preview-WS
+  `audio-level` frame are unchanged; the always-on meter adds a second, idle source
+  arbitrated by this lease, not a rewrite of the live path.

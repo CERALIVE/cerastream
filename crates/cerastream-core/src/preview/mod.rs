@@ -10,10 +10,13 @@
 //! Layout:
 //!   * [`framing`] — Annex-B/avcC codec config + the AU binary wire format (pure).
 //!   * [`levels`] — RMS/peak dBFS + a ≤10 Hz throttle (pure; gst adapter gated).
+//!   * [`audio_lease`] — the always-on meter's ALSA lease/ownership FSM (pure,
+//!     unwired; ADR-0007).
 //!   * [`session`] — on-demand session registry + shared-leg state (pure).
 //!   * [`server`] — the WebSocket media server (tokio).
 //!   * [`leg`] — the `GraphSpec` splice (pure) + live activation control (gst).
 
+pub mod audio_lease;
 pub mod framing;
 pub mod idle;
 pub mod leg;
@@ -24,6 +27,9 @@ pub mod session;
 pub mod teardown;
 pub mod webrtc;
 
+pub use audio_lease::{
+    AudioLeaseMachine, LeaseAction, LeaseError, LeaseInput, LeaseState, MeterSource, StartFailure,
+};
 pub use framing::{mse_mime_from_init, AccessUnit, CodecConfig, Fmp4Segmenter, Fmp4Unit};
 pub use idle::{build_idle_preview_spec, mse_muxer_spec, IdlePreviewSpec};
 pub use leg::{splice_preview, PreviewEncode, PreviewLegSpec, PREVIEW_HEIGHT, PREVIEW_WIDTH};
