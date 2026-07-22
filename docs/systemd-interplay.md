@@ -1,0 +1,74 @@
+# systemd ↔ cerastream supervision interplay
+
+The single reference for the systemd lifecycle windows that CeraUI's connect-retry
+and notification-suppression logic reasons about (device-quality-wave2 Todo 28).
+`cerastream` is a systemd-owned `Type=notify` daemon (ADR-0005); CeraUI **connects**
+to its control socket and never spawns it, so CeraUI must model the OS-supervisor
+timing to tell a transient restart apart from a terminal failure.
+
+Values below are the authoritative directives in
+[`packaging/systemd/cerastream.service`](../packaging/systemd/cerastream.service).
+Keep this table and that unit in lockstep.
+
+## Unit directives
+
+| Directive | Value | Meaning |
+|-----------|-------|---------|
+| `Type` | `notify` | The unit reaches `active` only when the engine sends `sd_notify(READY=1)`. |
+| `NotifyAccess` | `main` | Only the main PID may notify. |
+| `Restart` | `on-failure` | systemd respawns on a non-zero exit **or** a watchdog timeout. A clean exit (code 0) is NOT restarted. |
+| `RestartSec` | `5` s | Delay between a failure and the respawn. The control socket is **absent or stale for ~5 s** across a crash-restart. |
+| `WatchdogSec` | `90` s | Liveness deadline. A withheld `WATCHDOG=1` ping past this kills the process (`Result=watchdog`) and `Restart=` respawns it. |
+| `StartLimitIntervalSec` | `60` s | Crash-loop measurement window. |
+| `StartLimitBurst` | `5` | ≥ 5 failures within `StartLimitIntervalSec` ⇒ systemd STOPS respawning and parks the unit `failed` — a terminal, operator-visible state. |
+| `RuntimeDirectory` | `cerastream` | `/run/cerastream` (0750) provisioned per-start; holds `control.sock` + `preview.sock`. |
+
+## The READY contract (what "active" means)
+
+`READY=1` is sent as soon as the **control plane (the IPC control socket) is bound
+and the daemon is healthy** — see `crate::watchdog::ready`, `crate::run`, and
+ADR-0005. **An idle daemon is fully ready.** Readiness deliberately does NOT wait
+for a live stream: a non-streaming device must reach `active` at boot so systemd
+ordering (`After=network-online.target srtla-send.service`) and the control socket
+come up. `WATCHDOG=1` is a separate, streaming-stall signal (frame-liveness gated);
+it does not affect readiness and an idle daemon is always watchdog-healthy.
+
+## Connect-error codes → which window is in play
+
+`@ceralive/cerastream`'s `connect()` classifies a connect-phase failure onto
+`CerastreamConnectionError.code`, and a handshake rejection onto
+`CerastreamRpcError` (numeric + string `dataCode`). Map each to the lifecycle
+window so retry/suppression can decide:
+
+| Symptom | Binding surface | Likely window | CeraUI class (Todo 25) |
+|---------|-----------------|---------------|------------------------|
+| Socket path absent (ENOENT) | `CerastreamConnectionError.code === "absent"` | Boot before first bind, or the `RestartSec=5` gap during a restart. | `engine_unavailable` / `engine_restarting` |
+| Socket present, connection refused (stale socket) | `CerastreamConnectionError.code === "refused"` | A crashed/`SIGKILL`ed instance left the socket; systemd is mid-`RestartSec`/re-`bind`. On rebind the server logs `replaced a stale control socket`. | `engine_restarting` / `engine_unavailable` |
+| Any other connect failure (EACCES, …) | `CerastreamConnectionError.code === "unreachable"` | Misconfig / permissions — usually terminal. | `engine_unavailable` |
+| Established connection dropped mid-request | `CerastreamConnectionError.code === "lost"` | The engine crashed after accepting; a restart is likely in flight. | `engine_unavailable` / `engine_restarting` |
+| `hello` rejected (protocol/version mismatch) | `CerastreamRpcError` (`code` −32000, `dataCode` `cerastream.protocol.unsupported_version`) | Engine is UP but incompatible — deterministic. | `protocol_incompatible` |
+
+## Suppression guidance for CeraUI (Todo 28)
+
+- **Restart window.** After a crash, expect `absent`/`refused`/`lost` for roughly
+  `RestartSec` (5 s) plus the engine's own boot-to-READY time. A bounded retry that
+  spans this window recovers with no operator action — show a calm "engine
+  starting…" state, not an error, while retrying.
+- **Crash-loop ceiling.** Once systemd hits `StartLimitBurst` (5) failures within
+  `StartLimitIntervalSec` (60 s) it parks the unit `failed` and stops respawning.
+  Beyond this the socket stays absent indefinitely: a persistent `absent`/`refused`
+  past the retry budget is TERMINAL (`engine_unavailable`) — escalate with a journal
+  pointer (`journalctl -u cerastream.service`), do not keep suppressing.
+- **`protocol_incompatible` is never retriable.** The same binaries never negotiate
+  on retry — surface an update prompt, not a spinner.
+- **Watchdog restarts** (streaming stall → `WatchdogSec=90` kill) present exactly
+  like a crash-restart from CeraUI's side (a dropped connection then a restart
+  window); the same suppression applies.
+
+## References
+
+- ADR-0005 — process supervision & reconnect (systemd is the sole restart authority).
+- `docs/boot-parity-gate.md` — CHECK 1/2/3 (active, time-to-READY, watchdog restart).
+- CeraUI `packages/rpc/src/schemas/streaming-lifecycle.schema.ts` — the taxonomy
+  classes the codes above feed (`engine_unavailable`, `engine_restarting`,
+  `protocol_incompatible`, …).

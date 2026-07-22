@@ -41,16 +41,55 @@ export class CerastreamRpcError extends Error {
 }
 
 /**
+ * Machine-readable classification of a {@link CerastreamConnectionError}, stable
+ * across releases so CeraUI's start-failure taxonomy can branch on it without
+ * parsing messages. Distinguishes the three connect-phase failure shapes the
+ * engine's systemd lifecycle produces (an absent socket during boot, a stale
+ * socket left by a crashed instance, an otherwise-unreachable socket) from a
+ * mid-session drop or an intentional client close:
+ *
+ * - `absent`      — the control socket path does not exist (ENOENT): the engine
+ *                   is not running yet, or systemd has torn the old socket down
+ *                   during a restart. Maps to `engine_unavailable`/`engine_restarting`.
+ * - `refused`     — the socket path exists but the connection was refused
+ *                   (ECONNREFUSED): a stale socket a crashed/`SIGKILL`ed engine
+ *                   left behind, or one mid-`bind` on restart. Maps to
+ *                   `engine_restarting`/`engine_unavailable`.
+ * - `unreachable` — any other connect-time transport failure (e.g. EACCES).
+ * - `lost`        — an established connection dropped (socket closed/errored) or
+ *                   a write failed while a request was in flight.
+ * - `closed`      — the client was closed, or a request was issued on a
+ *                   not-open connection.
+ */
+export const CERASTREAM_CONNECT_ERROR_CODES = [
+	"absent",
+	"refused",
+	"unreachable",
+	"lost",
+	"closed",
+] as const;
+export type CerastreamConnectErrorCode =
+	(typeof CERASTREAM_CONNECT_ERROR_CODES)[number];
+
+/**
  * Thrown when the control connection is lost (socket closed/errored) while a
  * request was in flight, or when {@link connect} cannot reach the engine and
- * auto-reconnect is disabled.
+ * auto-reconnect is disabled. The {@link code} field classifies the failure —
+ * absent vs refused vs unreachable vs lost vs closed — for machine routing.
  */
 export class CerastreamConnectionError extends Error {
+	/** Stable machine-readable classification of the connection failure. */
+	readonly code: CerastreamConnectErrorCode;
 	/** The underlying transport error, when there was one. */
 	readonly cause: unknown;
-	constructor(message: string, cause?: unknown) {
+	constructor(
+		message: string,
+		cause?: unknown,
+		code: CerastreamConnectErrorCode = "unreachable",
+	) {
 		super(message);
 		this.name = "CerastreamConnectionError";
+		this.code = code;
 		this.cause = cause;
 	}
 }

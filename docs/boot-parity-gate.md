@@ -108,8 +108,10 @@ and stayed up.
 ### CHECK 2: READY=1 notified within 30s of unit start
 
 `cerastream.service` is `Type=notify`, matching `ceracoder.service`: the unit only
-becomes `active` once the engine calls `sd_notify(READY=1)` (pipeline `PLAYING` +
-egress established). This check bounds the time-to-ready.
+becomes `active` once the engine calls `sd_notify(READY=1)` — sent as soon as the
+control plane (the IPC control socket) is bound and the daemon is healthy. An idle
+daemon is ready; readiness does NOT wait for a live stream (ADR-0005). This check
+bounds the time-to-ready.
 
 - **Command:** `systemctl start cerastream.service`, then read
   `systemctl show cerastream.service -p ActiveEnterTimestampMonotonic -p ExecMainStartTimestampMonotonic`

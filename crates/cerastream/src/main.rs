@@ -4,11 +4,13 @@
 //! parses config, wires `cerastream-{core,hal,transport,bitrate,ipc}`, and serves
 //! the JSON-RPC control plane. See `docs/ARCHITECTURE.md`.
 //!
-//! Today it ships `migrate-config` (legacy ceracoder INI → native TOML) and the
-//! supervised `run` loop (systemd `Type=notify`: READY/WATCHDOG/STOPPING gated on
-//! frame liveness — ADR-0005). With no subcommand it prints a build banner. The
-//! engine pipeline lands in later waves (Task 22+); `run` already exercises the
-//! supervision contract against a simulated frame producer.
+//! Today it ships `migrate-config` (legacy ceracoder INI → native TOML), the
+//! `run --config` engine + control-plane path ([`run`]), and the simulated
+//! supervisor for `run` without `--config` ([`supervise`]). Both are systemd
+//! `Type=notify` (ADR-0005): `READY=1` once the control plane is up (an idle
+//! daemon is ready — readiness does not wait for a live stream), `WATCHDOG=1`
+//! gated on frame liveness while streaming, `STOPPING=1` on shutdown. With no
+//! subcommand it prints a build banner.
 
 mod audio;
 mod dump_pipeline;

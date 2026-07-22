@@ -1,11 +1,17 @@
 //! Watchdog gating: the READY readiness signal and the per-tick WATCHDOG ping
 //! decision, plus the stall-injection debug hook required by boot-parity CHECK 3.
 //!
-//! This is the supervision policy ceracoder implements in C: `READY=1` once the
-//! pipeline is PLAYING and the transport is connected, and `WATCHDOG=1` pet only
-//! while frames are advancing (the zombie-encode gate from `frame_liveness.c`).
-//! All decision functions here are PURE — `now_ms` is injected — so the gating is
-//! unit-tested deterministically without systemd or a real clock.
+//! `cerastream` is a supervised **control daemon** (systemd `Type=notify`,
+//! ADR-0005). `READY=1` is sent once the control plane is bound and the daemon is
+//! healthy — **an idle daemon with no stream running is fully ready** (see
+//! [`ready`] and `crate::run`, which binds the IPC control socket then notifies).
+//! Readiness deliberately does NOT wait for an active stream: a non-streaming
+//! device must reach `active` at boot so systemd ordering and the IPC control
+//! socket come up. `WATCHDOG=1` is a SEPARATE signal, pet only while frames are
+//! advancing during a live stream (the zombie-encode gate from
+//! `frame_liveness.c`); an idle daemon is always watchdog-healthy. All decision
+//! functions here are PURE — `now_ms` is injected — so the gating is unit-tested
+//! deterministically without systemd or a real clock.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,11 +23,22 @@ use cerastream_core::liveness::FrameLiveness;
 /// shorter window (see [`ping_interval_ms`]).
 pub const DEFAULT_PING_INTERVAL_MS: u64 = 30_000;
 
-/// `READY=1` is sent once the pipeline is PLAYING **and** the transport is
-/// connected — matching `ceracoder.service`'s `Type=notify` contract.
+/// Whether the daemon may signal `READY=1` to the service manager.
+///
+/// The readiness contract for a supervised control daemon is "the control plane
+/// is bound and the daemon is healthy" — NOT "a stream is live". An idle daemon
+/// is a valid ready state: `crate::run` sends `READY=1` the moment the IPC
+/// control socket is bound, so systemd marks the unit `active` and boot ordering
+/// proceeds even when no stream is running. Gating readiness on an active stream
+/// would strand a non-streaming device in `activating` forever (ADR-0005;
+/// `docs/systemd-interplay.md`).
+///
+/// The real path (`crate::run`) does not call this predicate — it binds the
+/// socket and notifies unconditionally. This pure form is the documented,
+/// testable contract the simulated supervisor (`crate::supervise`) drives.
 #[must_use]
-pub fn ready(pipeline_playing: bool, transport_connected: bool) -> bool {
-    pipeline_playing && transport_connected
+pub fn ready(control_plane_bound: bool, daemon_healthy: bool) -> bool {
+    control_plane_bound && daemon_healthy
 }
 
 /// Resolve the WATCHDOG ping cadence: `default_ms`, capped to half the systemd
@@ -122,7 +139,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ready_requires_playing_and_connected() {
+    fn ready_requires_control_plane_bound_and_healthy() {
         assert!(ready(true, true));
         assert!(!ready(true, false));
         assert!(!ready(false, true));

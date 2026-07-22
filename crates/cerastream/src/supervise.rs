@@ -1,15 +1,17 @@
-//! The supervised `run` loop wired to systemd `Type=notify` (ADR-0005).
+//! The simulated supervisor for `run` **without** `--config` (systemd
+//! `Type=notify`, ADR-0005). The real engine + control-plane path is
+//! [`crate::run`]; this loop drives the *same* sd_notify + watchdog gating against
+//! a simulated frame producer so the supervision contract — and the
+//! stall-injection seam (boot-parity CHECK 3) — is exercisable end-to-end under
+//! `systemd-run` and the `notify_integration` test without the engine.
 //!
-//! Lifecycle: send `READY=1` once the pipeline is PLAYING and the transport is
-//! connected, pet `WATCHDOG=1` on a fixed cadence **gated on frame liveness**
-//! (withheld on a zombie-encode stall), and send `STOPPING=1` then exit 0 on
-//! `SIGTERM`. systemd is the sole restart authority: a withheld ping lets the
-//! `WatchdogSec` deadline lapse so systemd kills and respawns the process.
-//!
-//! The engine pipeline/transport are not built yet (later tasks). Until then the
-//! loop drives the real notify + watchdog gating against a simulated frame
-//! producer, so the supervision contract — and the stall-injection seam
-//! (boot-parity CHECK 3) — is exercisable end-to-end under `systemd-run`.
+//! Lifecycle: send `READY=1` once the control plane is up and the daemon is
+//! healthy — an idle daemon is ready; readiness does NOT wait for a live stream
+//! (see [`crate::watchdog::ready`]). Then pet `WATCHDOG=1` on a fixed cadence
+//! **gated on frame liveness** (withheld on a zombie-encode stall) and send
+//! `STOPPING=1` then exit 0 on `SIGTERM`. systemd is the sole restart authority: a
+//! withheld ping lets the `WatchdogSec` deadline lapse so systemd kills and
+//! respawns the process.
 
 use std::env;
 use std::process::ExitCode;
@@ -85,14 +87,16 @@ pub fn run<N: Notifier>(notifier: &N) -> ExitCode {
         origin,
     );
 
-    // Simulate the pipeline reaching PLAYING + transport connected, then READY=1.
+    // The control plane is up and the daemon is healthy (both simulated here);
+    // signal READY=1. An idle daemon is ready — readiness does not wait for a live
+    // stream (ADR-0005). The optional delay stands in for control-plane bring-up.
     if cfg.ready_delay_ms > 0 {
         sleep_interruptible(cfg.ready_delay_ms, &term);
     }
     let ready = watchdog::ready(true, true);
     if ready && !term.load(Ordering::Relaxed) {
         let _ = notifier.notify(State::Ready);
-        eprintln!("READY=1 (pipeline PLAYING + transport connected)");
+        eprintln!("READY=1 (control plane up, daemon healthy)");
     }
 
     let watchdog_usec = notify::watchdog_usec();

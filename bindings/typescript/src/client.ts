@@ -6,8 +6,10 @@ import {
 	type HelloResult,
 	type RequestId,
 } from "./envelope.js";
+import { existsSync } from "node:fs";
 import {
 	CerastreamConnectionError,
+	type CerastreamConnectErrorCode,
 	CerastreamRpcError,
 	CerastreamTimeoutError,
 } from "./errors.js";
@@ -219,6 +221,7 @@ class ClientImpl implements CerastreamClient {
 			throw new CerastreamConnectionError(
 				`failed to connect to cerastream control socket at ${this.socketPath}`,
 				err,
+				classifyConnectError(err, this.socketPath),
 			);
 		}
 		this.socket = socket;
@@ -281,7 +284,11 @@ class ClientImpl implements CerastreamClient {
 	async close(): Promise<void> {
 		this.intentionalClose = true;
 		for (const sub of this.subscriptions) sub.close();
-		const conn = new CerastreamConnectionError("client closed");
+		const conn = new CerastreamConnectionError(
+			"client closed",
+			undefined,
+			"closed",
+		);
 		this.rejectAllPending(conn);
 		this.socket?.close();
 		this.socket = undefined;
@@ -311,7 +318,11 @@ class ClientImpl implements CerastreamClient {
 		const socket = this.socket;
 		if (!socket) {
 			return Promise.reject(
-				new CerastreamConnectionError("control connection is not open"),
+				new CerastreamConnectionError(
+					"control connection is not open",
+					undefined,
+					"closed",
+				),
 			);
 		}
 		const id = this.nextId++;
@@ -334,7 +345,11 @@ class ClientImpl implements CerastreamClient {
 				clearTimeout(timer);
 				this.pending.delete(id);
 				reject(
-					new CerastreamConnectionError("failed to write request", err),
+					new CerastreamConnectionError(
+						"failed to write request",
+						err,
+						"lost",
+					),
 				);
 			}
 		});
@@ -405,6 +420,7 @@ class ClientImpl implements CerastreamClient {
 		const conn = new CerastreamConnectionError(
 			"control connection lost",
 			err,
+			"lost",
 		);
 		this.rejectAllPending(conn);
 		if (this.autoReconnect) void this.reconnectLoop();
@@ -459,6 +475,22 @@ function safeControlSocketPath(): string {
 
 function isObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null;
+}
+
+// Classify a connect-time transport failure into a stable machine code. Bun's
+// `connect` collapses several distinct errors onto ENOENT and does not reliably
+// surface ECONNREFUSED for a stale AF_UNIX socket, so an explicit errno is
+// honored when present, then the socket file's presence disambiguates: a path
+// that is gone is `absent` (engine not up yet), a path that still exists but
+// won't accept is `refused` (a crashed/stale listener).
+function classifyConnectError(
+	err: unknown,
+	socketPath: string,
+): CerastreamConnectErrorCode {
+	const raw = isObject(err) ? err.code : undefined;
+	if (raw === "ECONNREFUSED") return "refused";
+	if (raw === "EACCES" || raw === "EPERM") return "unreachable";
+	return existsSync(socketPath) ? "refused" : "absent";
 }
 
 function sleep(ms: number): Promise<void> {
