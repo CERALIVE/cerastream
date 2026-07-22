@@ -30,15 +30,23 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
-## Unreleased — additive `audio-level` event topic (ADR-0007, Todo 21)
+## [2026.7.3] — 2026-07-22
+
+The single sanctioned publish for the device-quality effort, carrying three additive
+batches staged in-tree across the effort — Todo 20 (device naming/identity), Todo 21
+(the `audio-level` event topic, ADR-0007), and Todo 30 (classified connect-error
+codes). All additive within protocol major `cerastream-ipc/1` (ADR-0002 §4); every
+prior export stays frozen and every prior consumer stays wire-compatible. This is the
+one wire-schema bump: `SCHEMA_VERSION` `0.7.0` → `0.8.0`, in lockstep across the Rust
+engine, the TS bindings, and the conformance fixtures. See the per-batch `### Added`
+sections below.
+
+## Published in 2026.7.3 — additive `audio-level` event topic (ADR-0007, Todo 21)
 
 Additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); pinned
 cross-language with the Rust engine and the conformance fixtures. Legacy producers
 and all prior consumers stay wire-compatible (a new topic a subscriber that omits it
-never receives; every level field is optional). **Staged in-tree, NOT published** —
-the single sanctioned publish is Todo 22, which carries this alongside Todo 20's
-device-naming fields and Todo 30's connect error codes. `SCHEMA_VERSION` is NOT
-bumped here; Todo 22 does the one bump.
+never receives; every level field is optional).
 
 ### Added
 
@@ -51,14 +59,21 @@ bumped here; Todo 22 does the one bump.
   degenerate `audio.mode` — never a fabricated silence level. `source.identity` reuses
   Todo 20's `stable_id`. Independent of the preview-scoped `audio-level` WS frame.
 
-## Unreleased — additive `product_name` / `transport` / `stable_id` on `captureDeviceSchema` (Todo 20)
+## Published in 2026.7.3 — additive `product_name` / `transport` / `stable_id` on `captureDeviceSchema` (Todo 20)
 
 Additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); pinned
 cross-language with the Rust engine and the conformance fixtures. Legacy producers
 and all prior consumers stay wire-compatible (every field is optional + omitted when
-absent). **Staged in-tree, NOT published** — the single sanctioned publish is Todo
-22, which carries this alongside Todo 21's audio-level topic and Todo 30's connect
-error codes. `SCHEMA_VERSION` is therefore NOT bumped here; Todo 22 does the one bump.
+absent).
+
+### Added — classified connect-error codes (Todo 30)
+
+- **`CerastreamConnectionError.code`** (`CerastreamConnectErrorCode` ∈
+  `absent | refused | unreachable | lost | closed`) + the
+  `CERASTREAM_CONNECT_ERROR_CODES` const. Additive: `code` is an optional ctor arg
+  (default `"unreachable"`) so existing `new CerastreamConnectionError(msg, cause)`
+  sites compile unchanged. Lets CeraUI's start-failure taxonomy distinguish an absent
+  socket (engine not up) from a refused/lost/closed connection without string-matching.
 
 ### Added
 

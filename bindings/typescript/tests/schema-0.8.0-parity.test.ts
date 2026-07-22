@@ -13,7 +13,12 @@ import { z } from "zod";
 // and the non-applied set-bitrate/reload-config fields).
 
 import { SCHEMA_VERSION } from "../src/constants.js";
-import { activeEncodeSchema, statusEventSchema } from "../src/events.js";
+import { CERASTREAM_CONNECT_ERROR_CODES } from "../src/errors.js";
+import {
+	activeEncodeSchema,
+	audioLevelEventSchema,
+	statusEventSchema,
+} from "../src/events.js";
 import {
 	getCapabilitiesResultSchema,
 	previewAvailabilitySchema,
@@ -25,13 +30,14 @@ import {
 	audioConfigSchema,
 	captureDeviceSchema,
 	cerastreamConfigSchema,
+	deviceTransportSchema,
 } from "../src/types.js";
 
 const FIXTURES_DIR = join(import.meta.dir, "..", "fixtures", "ipc");
 
-describe("schema version is 0.7.0 in lockstep across languages", () => {
-	test("the TS constant is 0.7.0", () => {
-		expect(SCHEMA_VERSION).toBe("0.7.0");
+describe("schema version is 0.8.0 in lockstep across languages", () => {
+	test("the TS constant is 0.8.0", () => {
+		expect(SCHEMA_VERSION).toBe("0.8.0");
 	});
 
 	test("the Rust-emitted conformance manifest agrees", () => {
@@ -208,6 +214,88 @@ describe("0.7.0 active_encode liveness additive contract", () => {
 		});
 		expect(status.active_encode?.frames_emitted).toBeUndefined();
 		expect(status.active_encode?.pipeline_playing).toBeUndefined();
+	});
+});
+
+// The 0.8.0 additive batch — the single Todo-22 schema bump carrying three additive
+// contracts landed unpublished across the effort: Todo 20 (device naming/identity),
+// Todo 21 (the audio-level event topic, ADR-0007), Todo 30 (classified connect-error
+// codes). All additive within protocol major `cerastream-ipc/1` — a prior consumer
+// stays wire-compatible (every field optional; the topic is opt-in via subscribe).
+describe("0.8.0 device-naming additive contract (Todo 20)", () => {
+	test("CaptureDevice carries product_name, transport, stable_id", () => {
+		for (const key of ["product_name", "transport", "stable_id"]) {
+			expect(Object.keys(captureDeviceSchema.shape)).toContain(key);
+		}
+	});
+
+	test("deviceTransportSchema parses every transport tag and rejects a bogus one", () => {
+		for (const t of ["usb", "hdmi", "bluetooth", "onboard"]) {
+			expect(deviceTransportSchema.parse(t)).toBe(t);
+		}
+		expect(() => deviceTransportSchema.parse("thunderbolt")).toThrow();
+	});
+
+	test("a device carrying the naming fields round-trips; a legacy one still parses", () => {
+		const named = captureDeviceSchema.parse({
+			input_id: "video1",
+			device_path: "/dev/video1",
+			display_name: "USB Audio",
+			media_class: "audio",
+			product_name: "RØDE NT-USB",
+			transport: "usb",
+			stable_id: "usb:19f7:0003:ABC123",
+		});
+		expect(named.product_name).toBe("RØDE NT-USB");
+		expect(named.transport).toBe("usb");
+		expect(named.stable_id).toBe("usb:19f7:0003:ABC123");
+
+		const legacy = captureDeviceSchema.parse({
+			input_id: "video0",
+			device_path: "/dev/video0",
+			display_name: "Camera",
+			media_class: "video",
+		});
+		expect(legacy.product_name).toBeUndefined();
+		expect(legacy.transport).toBeUndefined();
+		expect(legacy.stable_id).toBeUndefined();
+	});
+});
+
+describe("0.8.0 audio-level event topic additive contract (Todo 21, ADR-0007)", () => {
+	test("a real per-channel level event parses and preserves its fields", () => {
+		const ev = audioLevelEventSchema.parse({
+			type: "audio-level",
+			seq: 12,
+			source: { identity: "card:usbaudio", owner: "sidecar" },
+			channels: 2,
+			rms_db: [-18.5, -19.1],
+			peak_db: [-6.0, -6.2],
+			floor_db: -1e6,
+		});
+		expect(ev.channels).toBe(2);
+		expect(ev.source?.owner).toBe("sidecar");
+		expect(ev.rms_db).toEqual([-18.5, -19.1]);
+	});
+
+	test("an `unavailable` marker parses (never a fabricated silence level)", () => {
+		const ev = audioLevelEventSchema.parse({
+			type: "audio-level",
+			seq: 13,
+			unavailable: true,
+			reason: "mode_none",
+		});
+		expect(ev.unavailable).toBe(true);
+		expect(ev.reason).toBe("mode_none");
+		expect(ev.rms_db).toBeUndefined();
+	});
+});
+
+describe("0.8.0 classified connect-error codes additive contract (Todo 30)", () => {
+	test("every classified connect-error code is present", () => {
+		for (const code of ["absent", "refused", "unreachable", "lost", "closed"]) {
+			expect(CERASTREAM_CONNECT_ERROR_CODES).toContain(code);
+		}
 	});
 });
 
