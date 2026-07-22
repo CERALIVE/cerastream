@@ -13,13 +13,7 @@ use super::{
 };
 
 fn n100_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
-    alsa_audio(
-        ctx,
-        g,
-        mux,
-        "hw:1",
-        Some("audio/x-raw,rate=48000,channels=2"),
-    );
+    alsa_audio(ctx, g, mux, Some("audio/x-raw,rate=48000,channels=2"));
 }
 
 pub(crate) fn n100_libuvc(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {

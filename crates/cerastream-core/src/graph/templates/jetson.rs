@@ -15,7 +15,7 @@ use super::{
 };
 
 fn jetson_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
-    alsa_audio(ctx, g, mux, "hw:2", None);
+    alsa_audio(ctx, g, mux, None);
 }
 
 pub(crate) fn jetson_camlink(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {

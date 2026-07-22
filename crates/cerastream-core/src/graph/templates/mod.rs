@@ -168,19 +168,9 @@ pub(crate) fn alsa_src(device: &str) -> ElementSpec {
 }
 
 /// alsasrc → [audio caps] → a_delay → volume → audioconvert → enc → parse → queue → mux.
-pub(crate) fn alsa_audio(
-    ctx: &Ctx,
-    g: &mut GraphSpec,
-    mux: usize,
-    device: &str,
-    audio_caps: Option<&str>,
-) {
-    let dev = ctx
-        .audio_device
-        .clone()
-        .unwrap_or_else(|| device.to_string());
+pub(crate) fn alsa_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize, audio_caps: Option<&str>) {
     let mut s = Seq::new(g);
-    s.push(alsa_src(&dev));
+    s.push(alsa_src(ctx.audio_device_str()));
     if let Some(caps) = audio_caps {
         s.caps(caps);
     }
@@ -214,12 +204,8 @@ pub(crate) fn push_overlay(ctx: &Ctx, s: &mut Seq) {
 // --- audio-only ------------------------------------------------------------
 
 pub(crate) fn audio_only(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
-    let dev = ctx
-        .audio_device
-        .clone()
-        .unwrap_or_else(|| "hw:2".to_string());
     let mut s = Seq::new(g);
-    s.push(alsa_src(&dev));
+    s.push(alsa_src(ctx.audio_device_str()));
     s.push(ElementSpec::new("volume").prop("volume", "1.0"));
     s.push(ElementSpec::new("audioconvert"));
     s.push(

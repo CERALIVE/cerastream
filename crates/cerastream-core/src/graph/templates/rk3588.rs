@@ -1,12 +1,11 @@
 //! Rockchip RK3588 pipeline templates. Rockchip MPP (`mpp*`) hardware
-//! decode/encode; the shipping SBC target. Moved verbatim from the monolithic
-//! `builder.rs` (device-quality wave 2, todo 10) — a pure code move behind the
+//! decode/encode; the shipping SBC target. Behind the
 //! [`crate::graph::spec::PlatformProfile::Rk3588`] dispatch arm.
 //!
-//! The hardcoded capture device nodes and ALSA card strings here (`/dev/hdmirx`,
-//! `hw:CARD=rockchiphdmiin`, `/dev/usb_capture`, `hw:5`, `hw:CARD=usbaudio`) are
-//! the leakage sites todo 11 replaces with probe-driven values; this todo moves
-//! them byte-for-byte.
+//! Capture device nodes and ALSA cards are resolved by
+//! [`crate::graph::device_selection`] (override → probe → per-platform default)
+//! and read from [`Ctx`]; the default strings live only in that module, never
+//! here (device-quality wave 2, todo 11).
 
 use crate::graph::builder::{Ctx, Seq};
 use crate::graph::spec::{ElementSpec, Framerate, GraphSpec, Resolution, Role};
@@ -17,20 +16,16 @@ use super::{
     pqueue, push_overlay, test_audio, vqueue,
 };
 
-fn rk_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize, device: &str) {
-    alsa_audio(ctx, g, mux, device, None);
+fn rk_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
+    alsa_audio(ctx, g, mux, None);
 }
 
 pub(crate) fn rk_hdmi(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
-    let device = ctx
-        .video_device
-        .clone()
-        .unwrap_or_else(|| "/dev/hdmirx".to_string());
     {
         let mut s = Seq::new(g);
         s.push(
             ElementSpec::new("v4l2src")
-                .prop("device", device)
+                .prop("device", ctx.video_device_str())
                 .with_role(Role::VideoSource),
         );
         s.push(identity_named("ptsfixup", Role::PtsFixup));
@@ -46,7 +41,7 @@ pub(crate) fn rk_hdmi(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(vqueue());
         s.join(mux);
     }
-    rk_audio(ctx, g, mux, "hw:CARD=rockchiphdmiin");
+    rk_audio(ctx, g, mux);
 }
 
 pub(crate) fn rk_libuvc(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
@@ -84,7 +79,7 @@ pub(crate) fn rk_libuvc(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(vqueue());
         s.join(mux);
     }
-    rk_audio(ctx, g, mux, "hw:5");
+    rk_audio(ctx, g, mux);
 }
 
 pub(crate) fn rk_libuvc_h265(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
@@ -123,19 +118,15 @@ pub(crate) fn rk_libuvc_h265(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(vqueue());
         s.join(mux);
     }
-    rk_audio(ctx, g, mux, "hw:5");
+    rk_audio(ctx, g, mux);
 }
 
 pub(crate) fn rk_usb_mjpeg(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
-    let device = ctx
-        .video_device
-        .clone()
-        .unwrap_or_else(|| "/dev/usb_capture".to_string());
     {
         let mut s = Seq::new(g);
         s.push(
             ElementSpec::new("v4l2src")
-                .prop("device", device)
+                .prop("device", ctx.video_device_str())
                 .with_role(Role::VideoSource),
         );
         s.caps(&jpeg_caps(ctx.res, ctx.fps));
@@ -147,7 +138,7 @@ pub(crate) fn rk_usb_mjpeg(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.push(vqueue());
         s.join(mux);
     }
-    rk_audio(ctx, g, mux, "hw:CARD=usbaudio");
+    rk_audio(ctx, g, mux);
 }
 
 pub(crate) fn rk_rtmp(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {

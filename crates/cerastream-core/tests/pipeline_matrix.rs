@@ -33,13 +33,12 @@
 //! makes the matching snapshot mismatch and the test FAILS with a line diff.
 //! Regenerate deliberately with `UPDATE_FIXTURES=1 cargo test -p cerastream-core`.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
 use cerastream_core::graph::{
-    self, AudioCodec, EncodeSpec, Framerate, GraphSpec, Link, Overrides, PlatformProfile,
-    Resolution, SourceKind, VideoCodec,
+    self, AudioCodec, EncodeSpec, Framerate, GraphSpec, Overrides, PlatformProfile, Resolution,
+    SourceKind, VideoCodec,
 };
 use cerastream_core::sources::spec::{InputKind, SourceSpec};
 
@@ -117,46 +116,11 @@ fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pipeline-matrix")
 }
 
-/// Deterministic, unambiguous textual snapshot of a [`GraphSpec`]. gst-launch flat
-/// text cannot express arbitrary branching (demux/decode) without ambiguity, so
-/// this dumps every element (factory, name, role, ordered props) and every link
-/// (with pads) — a faithful "launch string" that preserves every real string and
-/// bites on any template change. No normalization that hides values.
+/// The launch-string snapshot is the production [`graph::render_launch_string`]
+/// renderer verbatim — the SAME code path the board byte-comparison echoes, so a
+/// fixture proven here is proven for the on-device capture too.
 fn render_graph(g: &GraphSpec) -> String {
-    let mut out = String::new();
-    out.push_str("# elements (index: factory [name=…] [role=…] props…)\n");
-    for (i, e) in g.elements.iter().enumerate() {
-        let _ = write!(out, "#{i} {}", e.factory);
-        if let Some(name) = &e.name {
-            let _ = write!(out, " name={name}");
-        }
-        if let Some(role) = e.role {
-            let _ = write!(out, " role={}", role.id());
-        }
-        for (k, v) in &e.props {
-            let _ = write!(out, " {k}={v}");
-        }
-        out.push('\n');
-    }
-    out.push_str("# links (from[:pad] -> to[:pad])\n");
-    for Link {
-        from,
-        from_pad,
-        to,
-        to_pad,
-    } in &g.links
-    {
-        let fp = from_pad
-            .as_deref()
-            .map(|p| format!(":{p}"))
-            .unwrap_or_default();
-        let tp = to_pad
-            .as_deref()
-            .map(|p| format!(":{p}"))
-            .unwrap_or_default();
-        let _ = writeln!(out, "{from}{fp} -> {to}{tp}");
-    }
-    out
+    graph::render_launch_string(g)
 }
 
 /// The default UVC-H.264 source spec used for the passthrough cells — a bare,

@@ -11,6 +11,7 @@
 //! supervision contract against a simulated frame producer.
 
 mod audio;
+mod dump_pipeline;
 mod engine;
 mod notify;
 mod run;
@@ -69,6 +70,17 @@ enum Command {
     Run {
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
+    },
+    /// Echo the SELECTED launch string for a `(platform, source, codec)` build
+    /// without starting a stream — the pipeline-spec echo the board
+    /// byte-comparison in `docs/adding-a-platform.md` diffs.
+    DumpPipeline {
+        #[arg(long, value_name = "PLATFORM")]
+        platform: String,
+        #[arg(long, value_name = "SOURCE")]
+        source: String,
+        #[arg(long, value_name = "CODEC", default_value = "h265")]
+        codec: String,
     },
 }
 
@@ -131,6 +143,11 @@ fn main() -> ExitCode {
             Some(path) => run::run(&SystemdNotifier, &path),
             None => supervise::run(&SystemdNotifier),
         },
+        Some(Command::DumpPipeline {
+            platform,
+            source,
+            codec,
+        }) => dump_pipeline::dump(&platform, &source, &codec),
         None => {
             println!("{}", banner());
             ExitCode::SUCCESS
