@@ -20,7 +20,6 @@
 #
 # format: <path> physical=<n> pure=<n> ceiling=<n>
 crates/cerastream/src/engine.rs physical=871 pure=690 ceiling=800
-crates/cerastream-core/src/graph/builder.rs physical=1700 pure=1376 ceiling=1376
 crates/cerastream-ipc/src/messages.rs physical=1696 pure=839 ceiling=839
 crates/cerastream-core/src/preview/server.rs physical=654 pure=557 ceiling=557
 crates/cerastream-core/src/config/mod.rs physical=530 pure=530 ceiling=530
