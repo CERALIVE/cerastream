@@ -19,7 +19,8 @@
 # missed by hand-picking from a physical-LOC list.
 #
 # format: <path> physical=<n> pure=<n> ceiling=<n>
-crates/cerastream/src/engine.rs physical=3945 pure=3800 ceiling=3800
+crates/cerastream/src/engine.rs physical=3107 pure=2963 ceiling=2963
+crates/cerastream/src/engine/session.rs physical=916 pure=903 ceiling=903
 crates/cerastream/src/engine/preview.rs physical=641 pure=621 ceiling=621
 crates/cerastream-core/src/graph/builder.rs physical=1700 pure=1376 ceiling=1376
 crates/cerastream-ipc/src/messages.rs physical=1696 pure=839 ceiling=839
