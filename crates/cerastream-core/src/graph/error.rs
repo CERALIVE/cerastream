@@ -12,6 +12,9 @@ pub enum GraphError {
     #[error("unsupported combination: {0}")]
     Unsupported(String),
 
+    #[error(transparent)]
+    DeviceSelection(#[from] super::device_selection::DeviceSelectionError),
+
     #[cfg(feature = "gst")]
     #[error("gstreamer element factory '{0}' is not installed")]
     MissingElement(String),

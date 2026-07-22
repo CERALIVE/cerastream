@@ -66,12 +66,8 @@ pub(crate) fn generic_test(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
 
 /// Generic software audio: avenc_aac (the libav AAC ceracoder's generic path uses).
 fn generic_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
-    let dev = ctx
-        .audio_device
-        .clone()
-        .unwrap_or_else(|| "hw:2".to_string());
     let mut s = Seq::new(g);
-    s.push(alsa_src(&dev));
+    s.push(alsa_src(ctx.audio_device_str()));
     s.push(identity_named("a_delay", Role::AudioDelay));
     s.push(ElementSpec::new("volume").prop("volume", "1.0"));
     s.push(ElementSpec::new("audioconvert"));

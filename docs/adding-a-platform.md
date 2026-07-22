@@ -29,6 +29,22 @@ is the smallest complete reference — hardware encoder, kbps unit, 1080p cap.
 4. **Selector** — add the `mod`/`pub use` in `profiles/mod.rs` and the match
    arm in `profile()`. (Steps 1 and 2 already made the compiler demand this.)
 
+4a. **Capture-device defaults** — if the platform has fixed capture nodes or
+   ALSA cards, add its rows to `device_defaults()` in
+   `crates/cerastream-core/src/graph/device_selection.rs`. That function is the
+   SINGLE SITE for every device node / ALSA card the templates emit — the
+   pipeline templates carry NO device literals; they read the resolved string
+   from `Ctx`. Selection precedence is **operator override → probe → this
+   default**: at build time `graph::build` (`probe: None`) uses the default here,
+   and `graph::build_probed(…, Some(&[ProbedDevice]))` resolves the real device
+   by STABLE IDENTITY — the HDMI-RX kernel-driver marker for a raw HDMI leg, and
+   the ALSA `card id` → `hw:CARD=<id>` for USB audio (never a reorder-fragile
+   `hw:<index>`). A probe that finds no matching device surfaces a typed
+   `DeviceSelectionError` (mapped to the wire `cerastream.device.not_found` /
+   `cerastream.audio.device_not_found` codes) — never a silent fall back to the
+   default. Cover the new rows with `device_selection` unit tests: the frozen
+   default, a probe-resolved device, and a missing-device typed error.
+
 5. **Fixtures + expectation tests** — add representative golden pipeline
    fixtures under `tests/fixtures/pipelines/` and per-platform expectation
    tests in `crates/cerastream-hal/tests/platform_profiles.rs` (exact element
@@ -51,9 +67,26 @@ is the smallest complete reference — hardware encoder, kbps unit, 1080p cap.
 
 ```bash
 cargo test -p cerastream-hal          # conformance + expectations + corpus scan
+cargo test -p cerastream-core graph::device_selection   # device defaults + probe resolution
 cargo clippy --all-targets -- -D warnings
 tests/hw-smoke.sh <soc>               # on the board (exit 77 elsewhere)
 bash tests/boot-parity.sh             # on the board, full 6-check gate
+```
+
+## Verifying selected device strings (no stream needed)
+
+`cerastream dump-pipeline` echoes the SELECTED launch string for a
+`(platform, source, codec)` build without starting a stream — the byte-stable
+`graph::render_launch_string` output of `graph::build` (default profile). Use it
+to confirm a platform's device defaults, or as the board byte-comparison when a
+selection-mechanism change must leave the device strings unchanged:
+
+```bash
+# On the board, before and after the change — the diff must be empty.
+cerastream dump-pipeline --platform rk3588 --source hdmi --codec h265 > before.txt
+# … apply change, rebuild …
+cerastream dump-pipeline --platform rk3588 --source hdmi --codec h265 > after.txt
+diff before.txt after.txt   # zero difference = device defaults frozen
 ```
 
 ## Identity auto-detection (implemented)

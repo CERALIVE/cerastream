@@ -11,6 +11,7 @@
 //! Encoder rate-control tuning is emitted for realization faithfulness but is not
 //! part of the equivalence relation (see [`crate::graph::signature`]).
 
+use super::device_selection::{resolve_audio_device, resolve_video_device, ProbedDevice};
 use super::error::GraphError;
 use super::spec::{
     AudioCodec, ElementSpec, Framerate, GraphSpec, PlatformProfile, Resolution, Role, SourceKind,
@@ -20,6 +21,11 @@ use super::templates::{audio_only, generic, h264parse, h265parse, jetson, n100, 
 use crate::sources::spec::{InputKind, SourceSpec};
 
 /// Resolved per-build parameters shared by the templates.
+///
+/// `video_device` / `audio_device` are the RESOLVED device strings from
+/// [`super::device_selection`] (override → probe → default), computed in
+/// [`build`]; `None` means the source has no fixed capture node. Templates read
+/// them verbatim and hold no device literals.
 pub(crate) struct Ctx {
     pub(crate) platform: PlatformProfile,
     pub(crate) source: SourceKind,
@@ -55,6 +61,14 @@ impl Ctx {
         } else {
             128_000
         }
+    }
+
+    pub(crate) fn video_device_str(&self) -> &str {
+        self.video_device.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn audio_device_str(&self) -> &str {
+        self.audio_device.as_deref().unwrap_or_default()
     }
 }
 
@@ -139,12 +153,35 @@ pub fn build(
     encode: super::spec::EncodeSpec,
     overrides: &super::spec::Overrides,
 ) -> Result<GraphSpec, GraphError> {
+    build_probed(platform, source, encode, overrides, None)
+}
+
+/// Build a [`GraphSpec`], resolving capture devices through a probe slice.
+///
+/// `probe: None` (the [`build`] / characterization path) uses the per-platform
+/// default profile; `Some(&[ProbedDevice])` resolves each device by stable
+/// identity and errors when a required device is absent.
+///
+/// # Errors
+/// [`GraphError::UnsupportedSource`] for an unrealizable `(platform, codec)`;
+/// [`GraphError::DeviceSelection`] when a supplied probe holds no device matching
+/// a required capture role.
+pub fn build_probed(
+    platform: PlatformProfile,
+    source: SourceKind,
+    encode: super::spec::EncodeSpec,
+    overrides: &super::spec::Overrides,
+    probe: Option<&[ProbedDevice]>,
+) -> Result<GraphSpec, GraphError> {
     if super::spec::video_encoder_factory(platform, encode.video).is_none() {
         return Err(GraphError::UnsupportedSource {
             platform,
             kind: source,
         });
     }
+
+    let video_device = resolve_video_device(platform, source, overrides, probe)?;
+    let audio_device = resolve_audio_device(platform, source, overrides, probe)?;
 
     let ctx = Ctx {
         platform,
@@ -153,8 +190,8 @@ pub fn build(
         audio: encode.audio,
         res: overrides.resolution,
         fps: overrides.framerate,
-        audio_device: overrides.audio_device.clone(),
-        video_device: overrides.video_device.clone(),
+        audio_device,
+        video_device,
         x264_speed_preset: overrides.x264_speed_preset.unwrap_or(2),
         overlay: overrides.bitrate_overlay.unwrap_or(true),
     };

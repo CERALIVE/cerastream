@@ -14,8 +14,10 @@
 
 pub mod builder;
 pub mod config_mapping;
+pub mod device_selection;
 pub mod error;
 pub mod registry;
+pub mod render;
 pub mod signature;
 pub mod spec;
 pub(crate) mod templates;
@@ -27,8 +29,13 @@ pub use builder::{build, build_capture_leg, build_passthrough};
 pub use config_mapping::{
     framerate_from_wire, framerate_to_wire, resolution_from_wire, resolution_to_wire, ParamsInvalid,
 };
+pub use device_selection::{
+    device_defaults, resolve_audio_device, resolve_video_device, DeviceDefaults, DeviceRole,
+    DeviceSelectionError, ProbedDevice,
+};
 pub use error::GraphError;
 pub use registry::RoleRegistry;
+pub use render::render_launch_string;
 pub use signature::{GraphSignature, SigEdge, SigNode};
 pub use spec::{
     video_encoder_factory, AudioCodec, ElementSpec, EncodeSpec, Framerate, GraphSpec, Link,
