@@ -1,0 +1,257 @@
+//! Encode-tail assembly and GStreamer element/bitrate helpers, extracted from the
+//! engine facade (E5, no behavior change).
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+
+use cerastream_core::graph::{
+    config_mapping, ElementSpec, Framerate, GraphError, GraphSpec, Overrides, PlatformProfile,
+    Resolution, Role, VideoCodec,
+};
+use cerastream_core::switching::DEFAULT_FAILOVER_TIMEOUT_MS;
+use cerastream_hal::{BitrateUnit, Codec, HardwareKind};
+use cerastream_ipc::error::EngineError;
+use cerastream_ipc::events::{ActiveEncode, Event};
+use cerastream_ipc::messages::StreamState;
+
+use super::hardware::VIDEO_SWITCH_NAME;
+use super::{AUDIO_DELAY_ELEMENT, OUTPUT_CAPS};
+
+/// The switch-normalized caps every test-pattern leg is reconciled to. Both legs
+/// share one caps so a switch never renegotiates the encoder (the ≤2-frame switch
+/// contract). Resolution/framerate come from the [`config_mapping`] conversion;
+/// absent fields keep the historical [`OUTPUT_CAPS`] default byte-for-byte.
+pub(crate) fn leg_output_caps(overrides: &Overrides) -> String {
+    if overrides.resolution.is_none() && overrides.framerate.is_none() {
+        return OUTPUT_CAPS.to_string();
+    }
+    let (w, h) = overrides.resolution.map_or((640, 480), Resolution::dims);
+    let fraction = overrides.framerate.map_or("30/1", Framerate::fraction);
+    format!("video/x-raw,format=I420,width={w},height={h},framerate={fraction}")
+}
+
+/// The realized encode resolution/framerate as `active_encode` wire values, using
+/// the SAME defaults [`leg_output_caps`] bakes into the leg caps (`640x480` @ `30`
+/// when unset) so the reported state matches the realized graph exactly. An
+/// explicit override goes through the [`config_mapping`] reverse conversions.
+pub(crate) fn resolved_encode_wire(overrides: &Overrides) -> (String, f64) {
+    let resolution = overrides
+        .resolution
+        .map_or_else(|| "640x480".to_string(), config_mapping::resolution_to_wire);
+    let framerate = overrides
+        .framerate
+        .map_or(30.0, config_mapping::framerate_to_wire);
+    (resolution, framerate)
+}
+
+/// Build a session-bearing streaming `Status` carrying the resolved `active_encode`
+/// payload (the reporter-of-record contract, Todo 10). Mirrors
+/// [`Event::status_with_profile`] but also reports the realized encode state; a
+/// bare heartbeat with no active session keeps using [`Event::status`]
+/// (`active_encode: None`).
+pub(crate) fn streaming_status(
+    active_input: Option<String>,
+    active_profile: String,
+    active_encode: ActiveEncode,
+) -> Event {
+    Event::Status {
+        seq: 0,
+        state: StreamState::Streaming,
+        streaming: true,
+        active_input,
+        active_profile: Some(active_profile),
+        buffering: None,
+        spooled_bytes: None,
+        data_headroom_bytes: None,
+        disk_warning: None,
+        active_encode: Some(active_encode),
+    }
+}
+
+/// The encoder's dynamic-bitrate unit, read from the graph builder's named
+/// handle: `venc_kbps` ⇒ kbps, `venc_bps` ⇒ bps (the HAL `BitrateProperty`
+/// contract — the element name doubles as the unit signal).
+pub(crate) fn encoder_bitrate_unit(base: &GraphSpec) -> BitrateUnit {
+    let name = base
+        .role_index(Role::Encoder)
+        .and_then(|i| base.elements[i].name.as_deref());
+    match name {
+        Some("venc_kbps") => BitrateUnit::KilobitsPerSecond,
+        _ => BitrateUnit::BitsPerSecond,
+    }
+}
+
+/// The encoder's runtime GObject bitrate property name — the *real* element
+/// property the bitrate loop `set_property`s each tick, which is NOT universally
+/// `"bitrate"`: RK3588's `mpp*` encoders expose it as `bps`
+/// (`gst-inspect-1.0 mpph264enc`), while N100/generic use `bitrate`.
+/// Resolved from the HAL [`BitrateProperty`](cerastream_hal::BitrateProperty)
+/// (the single source of truth), keyed by the active platform + graph codec.
+/// Distinct from the element *instance* name (`venc_bps`/`venc_kbps`) that
+/// [`encoder_bitrate_unit`] reads.
+pub(crate) fn encoder_bitrate_property(platform: HardwareKind, video: VideoCodec) -> &'static str {
+    let profile = cerastream_hal::profile(platform);
+    let spec = match video {
+        VideoCodec::H265 => profile.h265_encoder(),
+        VideoCodec::X264 | VideoCodec::H264 => profile.h264_encoder(),
+    };
+    spec.bitrate.gobject_property
+}
+
+pub(crate) fn video_parser_spec(video: VideoCodec) -> ElementSpec {
+    match video {
+        VideoCodec::X264 | VideoCodec::H264 => {
+            ElementSpec::new("h264parse").prop("config-interval", "-1")
+        }
+        VideoCodec::H265 => ElementSpec::new("h265parse").prop("config-interval", "-1"),
+    }
+}
+
+/// Assemble the field-driven encode tail: the switcher output feeds the
+/// graph-resolved encoder → parser → MPEG-TS mux → program appsink. The encoder
+/// element and its rate-control props are taken verbatim from the graph builder
+/// (the single encoder authority); only `x264enc` gains `tune=zerolatency`, the
+/// live low-latency setting the hand-built terminal always applied.
+pub(crate) fn build_encode_tail_spec(
+    base: &GraphSpec,
+    video: VideoCodec,
+) -> Result<GraphSpec, EngineError> {
+    let enc_idx = base
+        .role_index(Role::Encoder)
+        .ok_or_else(|| EngineError::Internal("graph builder produced no encoder".to_string()))?;
+    let mut encoder = base.elements[enc_idx].clone();
+    if encoder.factory == "x264enc" {
+        encoder
+            .props
+            .push(("tune".to_string(), "zerolatency".to_string()));
+    }
+
+    let timeout_ns = DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000;
+    let mut switch = ElementSpec::new("fallbackswitch")
+        .prop("auto-switch", "false")
+        .prop("timeout", timeout_ns.to_string());
+    switch.name = Some(VIDEO_SWITCH_NAME.to_string());
+
+    let mut tail = GraphSpec::new();
+    let switch_i = tail.push(switch);
+    let queue_i = tail.push(ElementSpec::new("queue"));
+    let enc_i = tail.push(encoder);
+    let parse_i = tail.push(video_parser_spec(video));
+    let mux_i = tail.push(
+        ElementSpec::new("mpegtsmux")
+            .prop("alignment", "7")
+            .named("mux", Role::Mux),
+    );
+    let sink_i = tail.push(ElementSpec::new("appsink").named("appsink", Role::ProgramSink));
+    tail.link(switch_i, queue_i);
+    tail.link(queue_i, enc_i);
+    tail.link(enc_i, parse_i);
+    tail.link(parse_i, mux_i);
+    tail.link(mux_i, sink_i);
+    Ok(tail)
+}
+
+/// Map a graph build/realize failure onto an engine error: an unsupported
+/// `(platform, codec)` — e.g. Generic + H.265 — is a typed params reject naming
+/// the platform and codec (never a silent H.264 stream), every other realize
+/// failure is engine-internal.
+pub(crate) fn map_graph_error(
+    err: GraphError,
+    profile: PlatformProfile,
+    video: VideoCodec,
+) -> EngineError {
+    match err {
+        GraphError::UnsupportedSource { .. } | GraphError::Unsupported(_) => {
+            EngineError::ParamsInvalid(format!(
+                "platform '{}' has no {} encode path",
+                profile.as_str(),
+                video_codec_label(video)
+            ))
+        }
+        other => EngineError::Internal(format!("graph realize: {other}")),
+    }
+}
+
+pub(crate) fn video_codec_label(video: VideoCodec) -> &'static str {
+    match video {
+        VideoCodec::X264 | VideoCodec::H264 => "h264",
+        VideoCodec::H265 => "h265",
+    }
+}
+
+pub(crate) fn make(factory: &str) -> Result<gst::Element, EngineError> {
+    if gst::ElementFactory::find(factory).is_none() {
+        return Err(EngineError::Internal(format!(
+            "required GStreamer element '{factory}' is not installed"
+        )));
+    }
+    gst::ElementFactory::make(factory)
+        .build()
+        .map_err(|e| EngineError::Internal(format!("build '{factory}': {e}")))
+}
+
+pub(crate) fn link(from: &gst::Element, to: &gst::Element) -> Result<(), EngineError> {
+    from.link(to)
+        .map_err(|e| EngineError::Internal(format!("link {} -> {}: {e}", from.name(), to.name())))
+}
+
+/// Set the encoder's bitrate, honoring the HAL's per-element unit (`x264enc` reads
+/// Kbps; the hardware encoders read bps) and its real GObject property name
+/// (`bitrate` for most encoders, `bps` for RK3588's `mpp*` — see
+/// [`encoder_bitrate_property`]). Writing a hardcoded `"bitrate"` silently no-ops
+/// on `mpph264enc`/`mpph265enc`, which have no such property.
+pub(crate) fn set_encoder_bitrate(
+    encoder: &gst::Element,
+    property: &str,
+    unit: BitrateUnit,
+    target_kbps: u32,
+) {
+    let value = match unit {
+        BitrateUnit::KilobitsPerSecond => target_kbps,
+        BitrateUnit::BitsPerSecond => target_kbps.saturating_mul(1000),
+    };
+    encoder.set_property(property, value);
+}
+
+/// Floor an encoder bitrate so it is never driven to 0: the balancer rounds down
+/// to 100 Kbps, so a sub-floor target rounds to 0, and `set_property("bitrate", 0)`
+/// stalls x264enc. Honor `min_kbps`, but never below 1 Kbps.
+pub(crate) fn floor_bitrate_kbps(target_kbps: u32, min_kbps: u32) -> u32 {
+    target_kbps.max(min_kbps).max(1)
+}
+
+pub(crate) fn clamp_audio_delay_ms(delay_ms: u32) -> u32 {
+    delay_ms.min(cerastream_ipc::constants::AUDIO_DELAY_MAX_MS)
+}
+
+/// Apply the A/V-sync audio delay live by shifting the `a_delay` identity's
+/// buffer timestamps (`ts-offset`, in nanoseconds). A no-op when the active graph
+/// has no audio-delay element (e.g. the generic test-pattern profile).
+pub(crate) fn set_audio_delay(pipeline: &gst::Pipeline, delay_ms: u32) {
+    if let Some(a_delay) = pipeline.by_name(AUDIO_DELAY_ELEMENT) {
+        a_delay.set_property("ts-offset", i64::from(delay_ms) * 1_000_000);
+    }
+}
+
+/// Signed variant of [`set_audio_delay`] for the start-path `AudioConfig.delay_ms`:
+/// a negative `ts-offset` (i64 ns) shifts audio earlier. No-op without an
+/// `a_delay` element, same as its sibling.
+pub(crate) fn set_audio_delay_signed(pipeline: &gst::Pipeline, delay_ms: i32) {
+    if let Some(a_delay) = pipeline.by_name(AUDIO_DELAY_ELEMENT) {
+        a_delay.set_property("ts-offset", i64::from(delay_ms) * 1_000_000);
+    }
+}
+
+pub(crate) fn codec_str(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H265 => "h265",
+        Codec::H264 => "h264",
+    }
+}
+
+pub(crate) fn bitrate_unit_str(unit: BitrateUnit) -> &'static str {
+    match unit {
+        BitrateUnit::BitsPerSecond => "bps",
+        BitrateUnit::KilobitsPerSecond => "kbps",
+    }
+}

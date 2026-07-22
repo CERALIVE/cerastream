@@ -1,0 +1,248 @@
+//! Stream start/stop lifecycle extracted from the session concern (E5, no
+//! behavior change).
+//!
+//! Owns the `start`/`stop` bodies the facade's trait methods delegate to, plus
+//! the per-session control-thread spawn. As a child module it reaches the
+//! engine's private session state and the sibling concern helpers directly.
+
+use std::sync::Arc;
+use std::thread;
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+
+use cerastream_bitrate::BalancerRunner;
+use cerastream_ipc::error::EngineError;
+use cerastream_ipc::events::Event;
+use cerastream_ipc::messages::{
+    BalancerAlgorithm, StartParams, StartResult, StopParams, StopResult, StreamState,
+};
+use cerastream_transport::PAYLOAD_FULL;
+
+use super::audio::audio_actuator_loop;
+use super::encode::{set_encoder_bitrate, streaming_status};
+use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, kbps_to_bps_i32};
+use super::preview_leg::CaptureLeaseError;
+use super::{teardown_off_worker, Engine, Session};
+
+impl Engine {
+    pub(crate) async fn start_impl(&self, params: StartParams) -> Result<StartResult, EngineError> {
+        // Serialize against stop()/shutdown() for this whole call so neither the
+        // build nor the offloaded connect/play can interleave with a teardown
+        // (C2/C4). Held until start returns; legal across the spawn_blocking awaits
+        // below because it is a tokio (not std) guard.
+        let _lifecycle = self.lifecycle.lock().await;
+        {
+            // Session presence AND state are claimed under ONE lock: a concurrent
+            // start that already moved to Starting (but has not committed its
+            // session yet) must be rejected here, or both calls build a pipeline
+            // and the loser's runs forever with no owner (TOCTOU).
+            let mut inner = self.inner.lock();
+            if inner.session.is_some() || inner.state != StreamState::Idle {
+                return Err(EngineError::AlreadyStreaming);
+            }
+            inner.state = StreamState::Starting;
+        }
+        self.publish(Event::status(StreamState::Starting, false, None));
+
+        let algo = params.bitrate.balancer;
+        let fail_idle = |engine: &Self, err: EngineError| {
+            // Re-arm the idle preview off the now-released device (leave_session
+            // rebuilds it if a consumer is still connected) on every start-failure
+            // path, mirroring the clean-stop teardown.
+            engine.preview_leg.leave_session();
+            engine.inner.lock().state = StreamState::Idle;
+            engine.publish(Event::status(StreamState::Idle, false, None));
+            err
+        };
+        // Release the capture device from any idle-preview pipeline BEFORE the
+        // program graph opens it (Todo 58 device handoff). A bounded NULL join: if
+        // the idle pipeline does not release the device in time we fail the start
+        // closed rather than racing into a probable V4L2 EBUSY (Todo 10 items 2+6).
+        // Symmetric with the leave_session on stop/shutdown/failure.
+        if let Err(CaptureLeaseError::SuspendTimeout) = self.preview_leg.enter_session() {
+            return Err(fail_idle(
+                self,
+                EngineError::Internal(
+                    "idle preview did not release the capture device within the bound".to_string(),
+                ),
+            ));
+        }
+        let mut session = match self.make_session(&params) {
+            Ok(s) => s,
+            Err(e) => return Err(fail_idle(self, e)),
+        };
+
+        // Offload the transport connect off the async worker: the SRT/SRTLA
+        // handshake can block for seconds on a flaky link, and every other IPC
+        // call (and the watchdog ping) must stay answerable meanwhile. The
+        // unconnected transport was made in build_session; we connect it here.
+        let tcfg = self.transport_config(&params);
+        let connect_transport = Arc::clone(&session.transport);
+        let connected = match tokio::task::spawn_blocking(move || connect_transport.start(&tcfg))
+            .await
+        {
+            Ok(res) => res.map_err(|e| EngineError::Internal(format!("transport connect: {e}"))),
+            Err(join) => Err(EngineError::Internal(format!(
+                "connect task failed: {join}"
+            ))),
+        };
+        if let Err(e) = connected {
+            return Err(fail_idle(self, e));
+        }
+
+        // Offload the PLAYING transition + its up-to-5 s state wait the same way.
+        let play_pipeline = session.pipeline.clone();
+        let played = match tokio::task::spawn_blocking(move || {
+            play_pipeline
+                .set_state(gst::State::Playing)
+                .map_err(|e| EngineError::Internal(format!("set PLAYING: {e}")))?;
+            let (res, _, _) = play_pipeline.state(gst::ClockTime::from_seconds(5));
+            res.map_err(|e| EngineError::Internal(format!("pipeline did not reach PLAYING: {e}")))
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(join) => Err(EngineError::Internal(format!("play task failed: {join}"))),
+        };
+        if let Err(e) = played {
+            // ADR-0005 teardown order (pipeline NULL → transport close) stays in
+            // ONE closure so the half-started session is unwound off the worker.
+            let null_pipeline = session.pipeline.clone();
+            let null_transport = Arc::clone(&session.transport);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = null_pipeline.set_state(gst::State::Null);
+                null_transport.stop();
+            })
+            .await;
+            return Err(fail_idle(self, e));
+        }
+
+        self.spawn_threads(&mut session, algo);
+
+        let active = session.active.clone();
+        let active_profile = session.active_profile.clone();
+        let active_encode = session.active_encode();
+        let session_id;
+        {
+            let mut inner = self.inner.lock();
+            inner.counter += 1;
+            session_id = format!("cs-{}", inner.counter);
+            session.session_id = session_id.clone();
+            inner.session = Some(session);
+            inner.state = StreamState::Streaming;
+        }
+
+        self.publish(streaming_status(
+            Some(active),
+            active_profile,
+            active_encode,
+        ));
+
+        Ok(StartResult {
+            session_id,
+            state: StreamState::Streaming,
+        })
+    }
+
+    pub(crate) async fn stop_impl(
+        &self,
+        _params: Option<StopParams>,
+    ) -> Result<StopResult, EngineError> {
+        // Serialize against an in-flight start() for this whole call so we never
+        // no-op on the transient Starting/session:None state and orphan the late
+        // start's session (C2). Held until stop returns.
+        let _lifecycle = self.lifecycle.lock().await;
+        let was_streaming = {
+            let mut inner = self.inner.lock();
+            if inner.session.is_none() {
+                return Ok(StopResult {
+                    state: StreamState::Idle,
+                });
+            }
+            inner.state = StreamState::Stopping;
+            true
+        };
+        if was_streaming {
+            self.publish(Event::status(StreamState::Stopping, false, None));
+        }
+        // Take the session OUT from under the lock before tearing it down:
+        // teardown blocks on thread joins and a GStreamer NULL transition
+        // (hundreds of ms on an SBC, unbounded if an element hangs), so it runs on
+        // a spawn_blocking thread (C4) — the async worker stays free to answer
+        // other RPCs and the watchdog ping keeps acquiring `inner` meanwhile.
+        let session = {
+            let mut inner = self.inner.lock();
+            inner.session.take()
+        };
+        if let Some(session) = session {
+            teardown_off_worker(session).await;
+        }
+        // Drop the now-dead program preview leg and leave session mode: the device
+        // is released, so re-arm the idle preview pipeline if a consumer is still
+        // connected (Todo 58). The desired-active flag survives the transition.
+        self.preview_leg.leave_session();
+        {
+            let mut inner = self.inner.lock();
+            inner.state = StreamState::Idle;
+        }
+        self.publish(Event::status(StreamState::Idle, false, None));
+        Ok(StopResult {
+            state: StreamState::Idle,
+        })
+    }
+
+    /// Start the per-session control threads. The BUS watch (error propagation +
+    /// EOS handling) always starts; the adaptive-bitrate thread starts ONLY for a
+    /// transcode session — a passthrough graph has no encoder to drive, so the loop
+    /// would have nothing to adapt and the plan splits the two startups apart.
+    pub(crate) fn spawn_threads(&self, session: &mut Session, algo: BalancerAlgorithm) {
+        if let Some(encoder) = session.encoder.clone() {
+            let cfg = self.cfg.lock().clone();
+            let bitrate_cfg = bitrate_config(&cfg, session.min_kbps, session.max_bps_kbps(), algo);
+            let runner = BalancerRunner::new(
+                &bitrate_cfg,
+                None,
+                cfg.srt.latency as i32,
+                PAYLOAD_FULL as i32,
+            )
+            .expect("balancer algorithm is a known kind");
+
+            let transport = Arc::clone(&session.transport);
+            let unit = session.bitrate_unit;
+            let property = session.bitrate_property;
+            let max_bps = Arc::clone(&session.max_bps);
+            let min_bps = kbps_to_bps_i32(session.min_kbps);
+            let bus = self.bus.get().cloned();
+            let origin = self.origin;
+            let stop = Arc::clone(&session.bitrate_stop);
+            session.bitrate_thread = Some(thread::spawn(move || {
+                bitrate_loop(
+                    transport,
+                    move |kbps| set_encoder_bitrate(&encoder, property, unit, kbps),
+                    runner,
+                    max_bps,
+                    min_bps,
+                    bus,
+                    origin,
+                    stop,
+                );
+            }));
+        }
+
+        if let Some(gst_bus) = session.pipeline.bus() {
+            let bus = self.bus.get().cloned();
+            let stop = Arc::clone(&session.bus_stop);
+            session.bus_thread = Some(thread::spawn(move || {
+                bus_loop(gst_bus, bus, stop);
+            }));
+        }
+
+        if let Some(branch) = session.audio.clone() {
+            let stop = Arc::clone(&session.audio_stop);
+            session.audio_thread = Some(thread::spawn(move || {
+                audio_actuator_loop(branch, stop);
+            }));
+        }
+    }
+}

@@ -20,7 +20,8 @@ use cerastream_transport::{
     make_transport, RelayProtocol as TransportProtocol, Transport, TransportConfig,
 };
 
-use super::{reconnect_reject_reason, streaming_status, Engine};
+use super::encode::streaming_status;
+use super::{reconnect_reject_reason, Engine};
 
 // === FREE ITEMS ===
 /// Bridge the config relay protocol onto the transport seam's enum (two distinct
