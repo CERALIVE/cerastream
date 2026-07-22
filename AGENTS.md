@@ -42,7 +42,21 @@ cerastream/
 │   ├── cerastream-bitrate/          # 20 ms control loop (adaptive/AIMD/fixed)
 │   ├── cerastream-ipc/              # JSON-RPC/NDJSON control plane (ADR-0002)
 │   └── cerastream/                  # bin: wires crates → cerastream.service
-│       ├── src/engine.rs            # EngineControl impl: live program graph + bitrate loop + events
+│       ├── src/engine.rs            # EngineControl impl — the ≤800-LOC coordinator/facade (delegates to engine/*)
+│       ├── src/engine/             # engine concern modules (each ≤400 pure LOC; Todos 7-9 split)
+│       │   ├── state.rs · types.rs          # passthrough FSM + reconnect/discontinuity pure types (Todo 7)
+│       │   ├── preview.rs                    # Engine preview facade methods (WebRTC remote sessions)
+│       │   ├── preview_leg.rs                # SharedPreviewLeg session/idle director (device handoff)
+│       │   ├── preview_publish.rs            # appsink publishers + idle-preview pipeline builder
+│       │   ├── session.rs                    # session resolution + passthrough-build + build dispatch
+│       │   ├── build.rs                      # transcode session graph assembly + program-audio branch
+│       │   ├── lifecycle.rs                  # start/stop bodies + per-session control-thread spawn
+│       │   ├── transport.rs                  # transport-config + reconnect arming
+│       │   ├── audio.rs · network.rs         # program/silence audio + rtmp/srt ingest legs
+│       │   ├── capture.rs · devices.rs       # capture-leg splicing + device→InputKind wiring
+│       │   ├── encode.rs · pipeline.rs       # encode-tail + bitrate/bus loops + leg/switch wiring
+│       │   ├── hardware.rs · probe.rs        # platform/codec resolve + GOP/codec probes
+│       │   └── buffering.rs                  # spool build + drain/buffering/liveness ticks
 │       ├── src/run.rs              # `run --config`: control plane + engine + shutdown ordering
 │       └── src/{notify,watchdog,supervise}.rs  # sd_notify + watchdog gating + simulated run loop
 ├── packaging/                       # Debian .deb recipe (Task 37)
@@ -136,6 +150,16 @@ versus git history. A file **leaves** the register once its pure LOC is ≤ 400 
 default gate then governs it). The [`loc-gate` CI job](.github/workflows/ci.yml)
 runs the fixture tests, the monotonicity check, and the touched-files gate.
 
+After the Todo 7-9 `engine.rs` split, every `engine/` concern module is governed by
+the default ≤ 400 gate (none is registered). The single deliberate exception is
+`engine.rs` itself: it stays in the register as the **coordinator/facade** with a
+per-file ceiling of **800** — it holds only the `EngineControl` trait wiring, the
+`Engine`/`Inner` state, run-loop tick delegators, and small IPC methods, and dispatches
+the heavy work to the `engine/*` concern modules. The former `engine/preview.rs`
+(621) and `engine/session.rs` (903) rows left the register when Todo 9 split each into
+sub-400 modules (`preview` + `preview_leg` + `preview_publish`; `session` + `build` +
+`lifecycle`).
+
 There is intentionally **no `clippy::file_length` lint** (it does not exist) — the
 script IS the per-file gate. Two complementary complexity lints are enabled in the
 workspace lint table (`Cargo.toml [workspace.lints.clippy]`, thresholds in
@@ -218,10 +242,10 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Control-IPC server (JSON-RPC/UDS, dispatch, event fan-out) | `crates/cerastream-ipc/src/` (`server` → `dispatch` → `EngineControl`; `bus` fans out events) |
 | Engine seam the IPC server drives | `crates/cerastream-ipc/src/engine.rs` (`EngineControl` trait — the **bin** implements it in `crates/cerastream/src/engine.rs`, Task 29) |
 | Engine assembly (`EngineControl` impl, live program graph, 20 ms bitrate loop, event publishing) | `crates/cerastream/src/engine.rs` |
-| Disk-backed egress spool ring (Task 29; flagged, online pass-through) | `crates/cerastream/src/spool/` (`mod` = `DiskSpool` API + budget/free-space; `ring` = segment-file index); seam in `crates/cerastream/src/engine.rs` (`build_spool`, `attach_appsink`); config `[spool]` in `crates/cerastream-core/src/config/mod.rs` |
-| All-links-down spool engage + drain coordination (Task 31) | `crates/cerastream/src/engine.rs`: `egress_chunk` (engage on send failure, divert chunk, keep pipeline alive), `reconnect_tick` (opens the drain session on `Reconnected`), `drain_tick` (bounded FIFO replay + atomic disengage), `Session.{draining,drain_first_packet}`; `crates/cerastream/src/spool/mod.rs`: `try_spool` (engaged-aware write under the ring lock), `drain_next`/`DrainStep` (atomic disengage-on-empty); driven each loop iteration by `crates/cerastream/src/run.rs` |
-| MPEG-TS discontinuity flag on reconnect replay (Task 30) | `crates/cerastream/src/engine.rs` (`set_discontinuity_indicator`, `mark_chunk_discontinuous`); `drain_tick` marks only the first replayed TS packet of a drain session discontinuous |
-| Buffering `Status` event + disk-usage telemetry (Task 32) | `crates/cerastream/src/engine.rs` (`buffering_tick`, `spool_disk_warning`, `BufferingState`); additive `Status` fields (`buffering`/`spooled_bytes`/`data_headroom_bytes`/`disk_warning`) + `Event::status`/`Event::buffering_status` in `crates/cerastream-ipc/src/events.rs`; driven each loop iteration by `crates/cerastream/src/run.rs`; Zod mirror in `bindings/typescript/src/events.ts` |
+| Disk-backed egress spool ring (Task 29; flagged, online pass-through) | `crates/cerastream/src/spool/` (`mod` = `DiskSpool` API + budget/free-space; `ring` = segment-file index); seams in `crates/cerastream/src/engine/buffering.rs` (`build_spool`) + `engine/pipeline.rs` (`attach_appsink`); config `[spool]` in `crates/cerastream-core/src/config/mod.rs` |
+| All-links-down spool engage + drain coordination (Task 31) | `engine/pipeline.rs::egress_chunk` (engage on send failure, divert chunk, keep pipeline alive), `engine/transport.rs::reconnect_tick` (opens the drain session on `Reconnected`), `engine/buffering.rs::drain_tick` (bounded FIFO replay + atomic disengage), `Session.{draining,drain_first_packet}` (`engine.rs`); `crates/cerastream/src/spool/mod.rs`: `try_spool` (engaged-aware write under the ring lock), `drain_next`/`DrainStep` (atomic disengage-on-empty); driven each loop iteration by `crates/cerastream/src/run.rs` |
+| MPEG-TS discontinuity flag on reconnect replay (Task 30) | `crates/cerastream/src/engine/types.rs` (`set_discontinuity_indicator`, `mark_chunk_discontinuous`); `engine/buffering.rs::drain_tick` marks only the first replayed TS packet of a drain session discontinuous |
+| Buffering `Status` event + disk-usage telemetry (Task 32) | `crates/cerastream/src/engine/buffering.rs` (`buffering_tick`, `spool_disk_warning`) + `BufferingState` (`engine.rs`); additive `Status` fields (`buffering`/`spooled_bytes`/`data_headroom_bytes`/`disk_warning`) + `Event::status`/`Event::buffering_status` in `crates/cerastream-ipc/src/events.rs`; driven each loop iteration by `crates/cerastream/src/run.rs`; Zod mirror in `bindings/typescript/src/events.ts` |
 | `run --config` lifecycle (control plane + engine + shutdown ordering) + e2e/crash-restart tests | `crates/cerastream/src/run.rs`; `crates/cerastream/tests/{e2e_stream,crash_restart}.rs` |
 | Cross-language IPC conformance fixtures | `crates/cerastream-ipc/tests/conformance.rs` emits → `bindings/typescript/fixtures/ipc/` ← `tests/ipc-conformance.test.ts` parses |
 | v1 IPC message inventory (Zod) | [`docs/adr/schema.md`](docs/adr/schema.md) |
@@ -581,8 +605,8 @@ coordination**, **Task 32 the buffering `Status` event + disk-usage telemetry**
 - **Effective budget** = `min(max_bytes, free(dir) − data_reserve_bytes)`, read
   live via a `statvfs` free-space probe (injectable for tests). `0` ⇒ the
   reserve is breached (low-space).
-- **Producer seam** (`egress_chunk` in `crates/cerastream/src/engine.rs`, called
-  by `attach_appsink`): the appsink hands every encoded chunk here. Online (or no
+- **Producer seam** (`egress_chunk` in `crates/cerastream/src/engine/pipeline.rs`,
+  called by `attach_appsink`): the appsink hands every encoded chunk here. Online (or no
   spool — `build_spool()` returns `None` when `!enabled`, so the path is
   byte-identical to a build without it) it is one relaxed `is_engaged()` load then
   the unchanged `transport.send()`. The callback NEVER blocks beyond a single

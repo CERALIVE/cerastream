@@ -1,0 +1,230 @@
+//! Device -> wire mapping, capture-family classification, discovery projection,
+//! and the `get-capabilities` report, extracted from the engine facade (E5, no
+//! behavior change).
+
+use cerastream_core::sources::{
+    CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice,
+};
+use cerastream_ipc::error::EngineError;
+use cerastream_ipc::messages::{
+    BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, EncoderCaps,
+    GetCapabilitiesResult, LatencyRangeCaps, MediaClass, PlatformCaps, VideoSourceCap,
+};
+
+use super::encode::{bitrate_unit_str, codec_str};
+use super::Engine;
+
+pub(crate) fn map_device(device: &DiscoveredDevice) -> CaptureDevice {
+    CaptureDevice {
+        input_id: device.id.clone(),
+        device_path: device.path.clone().unwrap_or_else(|| device.id.clone()),
+        display_name: device.display_name.clone(),
+        media_class: match device.kind {
+            DeviceKind::Video => MediaClass::Video,
+            DeviceKind::Audio => MediaClass::Audio,
+        },
+        caps: caps_for(&device.caps_entries),
+        kind: Some(device_capture_kind(device)),
+        alsa_card_id: device.alsa_card_id.clone(),
+    }
+}
+
+/// The most modes any one device reports in `list-devices`. Bounds the wire
+/// payload (and the per-device projection cost) so a broken or pathological
+/// device advertising thousands of `VIDIOC_ENUM_FRAMEINTERVALS` combinations can
+/// never bloat the response or slow the enumeration of the OTHER devices.
+pub(crate) const MAX_CAPS_PER_DEVICE: usize = 64;
+
+/// Project a device's raw per-structure probed modes ([`CapsEntry`], one per
+/// advertised media type = one v4l2 `VIDIOC_ENUM_FMT` format) onto the flat
+/// `CaptureCap` list `list-devices` returns: ONE cap per real
+/// `{media_type × width×height × framerate}` mode — the true
+/// `VIDIOC_ENUM_FRAMESIZES` × `VIDIOC_ENUM_FRAMEINTERVALS` cross-product a v4l2
+/// node enumerates, which the resolution/framerate-collapsing [`CapsSummary`]
+/// cannot reconstruct. Duplicate modes are dropped and the list is bounded by
+/// [`MAX_CAPS_PER_DEVICE`]; a device with no probed caps reports `caps: None`.
+pub(crate) fn caps_for(entries: &[CapsEntry]) -> Option<Vec<CaptureCap>> {
+    let mut caps: Vec<CaptureCap> = Vec::new();
+    for entry in entries {
+        let media_type = if entry.media_type.is_empty() {
+            None
+        } else {
+            Some(entry.media_type.clone())
+        };
+        if entry.framerates.is_empty() {
+            push_unique_cap(
+                &mut caps,
+                CaptureCap {
+                    width: entry.width,
+                    height: entry.height,
+                    framerate: None,
+                    media_type: media_type.clone(),
+                },
+            );
+        } else {
+            for framerate in &entry.framerates {
+                push_unique_cap(
+                    &mut caps,
+                    CaptureCap {
+                        width: entry.width,
+                        height: entry.height,
+                        framerate: Some(framerate.clone()),
+                        media_type: media_type.clone(),
+                    },
+                );
+            }
+        }
+        if caps.len() >= MAX_CAPS_PER_DEVICE {
+            caps.truncate(MAX_CAPS_PER_DEVICE);
+            break;
+        }
+    }
+    if caps.is_empty() {
+        None
+    } else {
+        Some(caps)
+    }
+}
+
+/// Append `cap` unless the same mode is already present, dropping a mode a device
+/// advertises twice (e.g. surfaced by two GStreamer providers).
+pub(crate) fn push_unique_cap(caps: &mut Vec<CaptureCap>, cap: CaptureCap) {
+    if !caps.contains(&cap) {
+        caps.push(cap);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureFamily {
+    UvcH265,
+    UvcH264,
+    Mjpeg,
+    Raw,
+}
+
+/// Resolve a device's capture family from its probed [`CapsSummary`], preferring
+/// hardware-compressed UVC H.265 → H.264 (least USB bandwidth) → MJPEG → raw(YUY2)
+/// — the DYNAMIC format resolution, never a hardcoded per-device map. `None` when
+/// the device advertises no usable video media type.
+pub(crate) fn capture_family_from_caps(caps: &CapsSummary) -> Option<CaptureFamily> {
+    let has = |mt: &str| caps.media_types.iter().any(|m| m == mt);
+    if has("video/x-h265") {
+        Some(CaptureFamily::UvcH265)
+    } else if has("video/x-h264") {
+        Some(CaptureFamily::UvcH264)
+    } else if has("image/jpeg") {
+        Some(CaptureFamily::Mjpeg)
+    } else if has("video/x-raw") {
+        Some(CaptureFamily::Raw)
+    } else {
+        None
+    }
+}
+pub(crate) fn capture_video_devices(registry: &DeviceRegistry) -> Vec<DiscoveredDevice> {
+    registry
+        .list()
+        .into_iter()
+        .filter(|d| d.kind == DeviceKind::Video)
+        .cloned()
+        .collect()
+}
+
+/// The engine's typed capture-device family for the wire `kind` field. A raw video
+/// device is `Hdmi` ONLY when its kernel driver marks HDMI-RX, else `Camlink` —
+/// never trust the display name (a USB "HDMI to USB-C" dongle carries HDMI in its
+/// NAME but is a USB capture).
+pub(crate) fn device_capture_kind(device: &DiscoveredDevice) -> CaptureDeviceKind {
+    if device.kind == DeviceKind::Audio {
+        return CaptureDeviceKind::Audio;
+    }
+    match capture_family_from_caps(&device.caps_summary) {
+        Some(CaptureFamily::UvcH265) => CaptureDeviceKind::UvcH265,
+        Some(CaptureFamily::UvcH264) => CaptureDeviceKind::UvcH264,
+        Some(CaptureFamily::Mjpeg) => CaptureDeviceKind::Mjpeg,
+        Some(CaptureFamily::Raw) | None => {
+            if driver_is_hdmi_rx(device) {
+                CaptureDeviceKind::Hdmi
+            } else {
+                CaptureDeviceKind::Camlink
+            }
+        }
+    }
+}
+
+pub(crate) fn driver_is_hdmi_rx(device: &DiscoveredDevice) -> bool {
+    device.platform_hints.driver.as_deref().is_some_and(|d| {
+        let d = d.to_ascii_lowercase();
+        d.contains("hdmirx") || d.contains("hdmi_rx") || d.contains("rk_hdmi")
+    })
+}
+
+impl Engine {
+    pub(crate) fn capabilities_impl(&self) -> Result<GetCapabilitiesResult, EngineError> {
+        let profile = cerastream_hal::profile(self.platform);
+        let caps = profile.capabilities();
+        let source = if self.cfg.lock().platform.hardware.is_some() {
+            "override"
+        } else {
+            "detected"
+        };
+        Ok(GetCapabilitiesResult {
+            platform: PlatformCaps {
+                supports_h265: caps.supports_h265,
+                hardware_accelerated: caps.hardware_accelerated,
+                max_resolution: format!(
+                    "{}x{}",
+                    caps.max_resolution.width, caps.max_resolution.height
+                ),
+                hardware_kind: Some(self.platform.as_str().to_owned()),
+                source: Some(source.to_owned()),
+            },
+            encoder: EncoderCaps {
+                codecs: vec![
+                    codec_str(profile.h265_encoder().codec).to_owned(),
+                    codec_str(profile.h264_encoder().codec).to_owned(),
+                ],
+                bitrate_range: BitrateRangeCaps {
+                    min: caps.bitrate_range.min,
+                    max: caps.bitrate_range.max,
+                    unit: bitrate_unit_str(caps.bitrate_range.unit).to_owned(),
+                },
+            },
+            sources: profile
+                .supported_source_kinds()
+                .iter()
+                .map(|d| VideoSourceCap {
+                    id: d.id.to_owned(),
+                    supports_audio: d.supports_audio,
+                    supports_resolution_override: d.supports_resolution_override,
+                    supports_framerate_override: d.supports_framerate_override,
+                    default_resolution: d.default_resolution.to_owned(),
+                    default_framerate: d.default_framerate,
+                })
+                .collect(),
+            audio_live_switch: Some(true),
+            latency_range: Some(LatencyRangeCaps {
+                min: cerastream_ipc::constants::LATENCY_MIN_MS,
+                default: cerastream_ipc::constants::LATENCY_DEFAULT_MS,
+                max: cerastream_ipc::constants::LATENCY_MAX_MS,
+            }),
+            fec_capable: Some(true),
+            supported_profiles: Some(
+                cerastream_ipc::constants::SUPPORTED_PROFILES
+                    .iter()
+                    .map(|id| (*id).to_owned())
+                    .collect(),
+            ),
+            profile_catalog_version: Some(
+                cerastream_ipc::constants::PROFILE_CATALOG_VERSION.to_owned(),
+            ),
+            preview: self.preview_availability.get().cloned(),
+            network_embedded_audio: Some(true),
+            features: Some(
+                cerastream_ipc::constants::ENGINE_FEATURES
+                    .iter()
+                    .map(|f| (*f).to_owned())
+                    .collect(),
+            ),
+        })
+    }
+}

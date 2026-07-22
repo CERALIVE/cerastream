@@ -1,0 +1,369 @@
+//! Live-session graph assembly extracted from the session concern (E5, no
+//! behavior change).
+//!
+//! Builds the transcode session graph — the field-driven encode tail, the
+//! network/capture leg splicing, and the switched program-audio branch. As a
+//! child module it reaches the engine's private state and the sibling concern
+//! helpers directly; the session facade's `build_session` dispatches here.
+
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicI32};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use parking_lot::Mutex;
+
+use cerastream_core::graph::RealizedGraph;
+use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
+use cerastream_core::preview::{splice_preview, PreviewLeg, PreviewLegSpec};
+use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
+use cerastream_ipc::error::EngineError;
+use cerastream_ipc::events::ActiveEncode;
+use cerastream_ipc::messages::{clamp_audio_delay_ms_signed, AudioConfig, StartParams};
+use cerastream_transport::reconnect::ReconnectController;
+
+use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
+
+use super::audio::{
+    attach_device_audio, attach_silence_audio, probe_alsa_open, ProgramAudioBranch,
+    AUDIO_SILENCE_LEG_ID,
+};
+use super::capture::{
+    capture_input_codec_token, network_leg, resolve_input_kind, splice_capture_leg, CaptureIntent,
+    CaptureLegBuild,
+};
+use super::devices::capture_video_devices;
+use super::encode::{
+    build_encode_tail_spec, encoder_bitrate_property, encoder_bitrate_unit, leg_output_caps,
+    map_graph_error, resolved_encode_wire, set_encoder_bitrate, video_codec_label,
+};
+use super::hardware::VIDEO_SWITCH_NAME;
+use super::network::{
+    network_embedded_audio_enabled, resolve_network_audio_branch, splice_network_leg,
+};
+use super::pipeline::{attach_appsink, attach_switch_metrics, build_leg, kbps_to_bps_i32};
+use super::preview_publish::attach_preview_publisher;
+use super::probe::NetworkCodecCell;
+use super::session::ResolvedEncode;
+use super::{Engine, Leg, Session, SessionMode, SwitchMetrics, LEG_A, LEG_B};
+
+impl Engine {
+    pub(crate) fn build_transcode_session(
+        &self,
+        params: &StartParams,
+        resolved: ResolvedEncode,
+        gop_probe_outcome: &'static str,
+        gop_probe_ms: Option<u64>,
+    ) -> Result<Session, EngineError> {
+        let ResolvedEncode {
+            profile,
+            video,
+            overrides,
+            base,
+            intent,
+        } = resolved;
+
+        // Resolved encode group (reporter-of-record, Todo 10) computed up front so
+        // a network leg's codec resolver can snapshot it; reused verbatim below.
+        let encode_codec = video_codec_label(video).to_string();
+        let (encode_resolution, encode_framerate) = resolved_encode_wire(&overrides);
+        // Session-level incoming-codec slot (active_encode.input_codec): seeded
+        // statically for a compressed capture, resolved asynchronously for a
+        // network leg, absent for a raw capture.
+        let input_codec: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        // The graph builder produces no multi-leg fallbackswitch, so the engine
+        // realizes the field-driven encode tail and splices the switch legs on.
+        let mut tail = build_encode_tail_spec(&base, video)?;
+        // Splice the on-demand preview tap ONLY when a preview server is bound
+        // (`run.rs` set the publisher). The tap is a fixed-H.264 640x360 downscale
+        // off the raw video feeding the program encoder — independent of the egress
+        // `video` codec (Gap 12). Splice can only fail without a program encoder,
+        // which the tail always has, so a failure is a real internal error.
+        let preview_publisher = self.preview_publisher.get().cloned();
+        if preview_publisher.is_some() {
+            splice_preview(&mut tail, &PreviewLegSpec::default())
+                .map_err(|e| EngineError::Internal(format!("preview leg splice: {e}")))?;
+        }
+        let bitrate_unit = encoder_bitrate_unit(&base);
+        let bitrate_property = encoder_bitrate_property(self.platform, video);
+        let realized =
+            RealizedGraph::realize(&tail).map_err(|e| map_graph_error(e, profile, video))?;
+        let pipeline = realized.pipeline().clone();
+        let encoder = realized
+            .encoder()
+            .ok_or_else(|| EngineError::Internal("realized graph has no encoder".to_string()))?
+            .element()
+            .clone();
+        let appsink = realized
+            .program_sink()
+            .ok_or_else(|| EngineError::Internal("realized graph has no program sink".to_string()))?
+            .element()
+            .clone();
+        drop(realized);
+        let switch = pipeline.by_name(VIDEO_SWITCH_NAME).ok_or_else(|| {
+            EngineError::Internal("realized graph has no video switch".to_string())
+        })?;
+        let mux = pipeline.by_name("mux").ok_or_else(|| {
+            EngineError::Internal("realized graph has no program mux".to_string())
+        })?;
+
+        let out_caps = leg_output_caps(&overrides);
+        let caps = gst::Caps::from_str(&out_caps)
+            .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
+
+        let mut legs = Vec::new();
+        // A network ingest source (rtmp/srt) is one dynamic-pad leg spliced onto the
+        // same fallbackswitch; in embedded-audio mode its demuxed audio also feeds
+        // the program mux (Todo 21). A splice failure (missing plugin) degrades to
+        // the test-pattern fallback — start never fails on a best-effort leg.
+        if let Some((source_kind, net_kind)) = network_leg(intent) {
+            let audio_branch = network_embedded_audio_enabled(&net_kind, params.audio.as_ref())
+                .then(|| resolve_network_audio_branch(params.audio.as_ref()));
+            // The network leg's incoming codec is unknown until the demux exposes
+            // its first pad (after the publisher connects); the cell records it and
+            // self-repairs the initial status with ONE fresh publish.
+            let net_active = params
+                .input_id
+                .clone()
+                .unwrap_or_else(|| source_kind.as_str().to_string());
+            let codec_cell = Arc::new(NetworkCodecCell::new(
+                Arc::clone(&input_codec),
+                self.bus.get().cloned(),
+                Some(net_active.clone()),
+                params.pipeline.clone(),
+                ActiveEncode {
+                    codec: encode_codec.clone(),
+                    resolution: encode_resolution.clone(),
+                    framerate: encode_framerate,
+                    active_input: Some(net_active),
+                    decoder: None,
+                    input_codec: None,
+                    passthrough: Some(false),
+                    gop_probe_outcome: Some(gop_probe_outcome.to_string()),
+                    gop_probe_ms,
+                    frames_emitted: None,
+                    pipeline_playing: None,
+                },
+            ));
+            match splice_network_leg(
+                &pipeline,
+                &switch,
+                &mux,
+                &net_kind,
+                &caps,
+                legs.len(),
+                audio_branch,
+                Some(codec_cell),
+            ) {
+                Ok(pad) => legs.push(Leg {
+                    id: source_kind.as_str().to_string(),
+                    sink_pad: pad,
+                }),
+                Err(e) => eprintln!(
+                    "network ingest '{}' unavailable, skipping: {e}",
+                    source_kind.as_str()
+                ),
+            }
+        } else if !matches!(intent, CaptureIntent::TestPattern) {
+            // Real capture legs — one per discovered video device — spliced onto the
+            // same fallbackswitch, so every `list-devices` id is a valid switch-input
+            // target (single id namespace). A test-pattern intent (or a device-less
+            // host) builds none, so the CI path stays exactly the two test legs.
+            let devices = capture_video_devices(&self.device_registry_guard());
+            let selected = params.input_id.as_deref();
+            let build = CaptureLegBuild {
+                out_caps: &out_caps,
+                intent,
+                overrides: &overrides,
+                platform: self.platform,
+                video,
+            };
+            for device in &devices {
+                match splice_capture_leg(&pipeline, &switch, &build, device, legs.len()) {
+                    Ok(pad) => legs.push(Leg {
+                        id: device.id.clone(),
+                        sink_pad: pad,
+                    }),
+                    Err(e) if selected == Some(device.id.as_str()) => return Err(e),
+                    Err(e) => {
+                        eprintln!("capture device '{}' unavailable, skipping: {e}", device.id)
+                    }
+                }
+            }
+            // Seed the incoming codec for a compressed capture (static mapping); a
+            // raw capture leaves it absent. The active device is the caller's
+            // selection, else the first discovered device (the default active leg).
+            let active_device = selected
+                .and_then(|id| devices.iter().find(|d| d.id == id))
+                .or_else(|| devices.first());
+            if let Some(device) = active_device {
+                if let Ok(kind) = resolve_input_kind(intent, device, &overrides, video) {
+                    *input_codec.lock() = capture_input_codec_token(&kind);
+                }
+            }
+        }
+        // Test-pattern fallback legs (always present behind the same switch).
+        for (id, pattern) in [LEG_A, LEG_B] {
+            let pad = build_leg(&pipeline, &switch, &caps, legs.len(), pattern)?;
+            legs.push(Leg {
+                id: id.to_string(),
+                sink_pad: pad,
+            });
+        }
+
+        let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
+        attach_switch_metrics(&switch, &metrics)?;
+
+        let initial = params.input_id.clone().unwrap_or_else(|| {
+            legs.first()
+                .map(|l| l.id.clone())
+                .unwrap_or_else(|| LEG_A.0.to_string())
+        });
+        let initial_pad = legs
+            .iter()
+            .find(|l| l.id == initial)
+            .map(|l| &l.sink_pad)
+            .ok_or_else(|| EngineError::DeviceNotFound(initial.clone()))?;
+        switch.set_property("active-pad", initial_pad);
+
+        let mut switch_engine = SwitchEngine::new(SwitchPolicy::default());
+        for leg in &legs {
+            switch_engine
+                .add_source(&leg.id)
+                .and_then(|_| switch_engine.pre_rolled(&leg.id))
+                .map_err(|e| EngineError::Internal(format!("switch engine setup: {e}")))?;
+        }
+        switch_engine
+            .switch_to(&initial)
+            .map_err(|e| EngineError::Internal(format!("initial switch: {e}")))?;
+
+        let transport = self.make_transport_unconnected()?;
+        let transport_cfg = self.transport_config(params);
+        set_encoder_bitrate(
+            &encoder,
+            bitrate_property,
+            bitrate_unit,
+            params.bitrate.max_bitrate,
+        );
+        let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
+        let reconnect_request = Arc::new(AtomicBool::new(false));
+        let spool = self.build_spool()?;
+        attach_appsink(
+            &appsink,
+            &transport,
+            Arc::clone(&liveness),
+            Arc::clone(&reconnect_request),
+            self.origin,
+            spool.clone(),
+        )?;
+
+        // Recover the spliced preview leg (if the tee splice ran), pump its appsink
+        // onto the preview bus, and install it into the shared activation handle.
+        // It stays idle (encoder below PLAYING, zero cost) until a WS consumer
+        // connects — the server flips `LegControl` then.
+        if let Some(publisher) = preview_publisher {
+            if let Some(leg) = PreviewLeg::from_pipeline(&pipeline) {
+                attach_preview_publisher(leg.sink(), publisher, None);
+                self.preview_leg.install(leg);
+            }
+        }
+
+        let is_network = network_leg(intent).is_some();
+        let (audio, active_audio) =
+            self.build_program_audio(&pipeline, &mux, params.audio.as_ref(), is_network)?;
+
+        Ok(Session {
+            pipeline,
+            mode: SessionMode::Transcode,
+            switch: Some(switch),
+            encoder: Some(encoder),
+            bitrate_unit,
+            bitrate_property,
+            legs,
+            transport,
+            transport_cfg,
+            reconnect: ReconnectController::with_defaults(),
+            reconnect_request,
+            switch_engine,
+            metrics,
+            liveness,
+            audio,
+            audio_stop: Arc::new(AtomicBool::new(false)),
+            audio_thread: None,
+            active_audio,
+            input_codec,
+            min_kbps: params.bitrate.min_bitrate,
+            max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(params.bitrate.max_bitrate))),
+            bitrate_stop: Arc::new(AtomicBool::new(false)),
+            bitrate_thread: None,
+            bus_stop: Arc::new(AtomicBool::new(false)),
+            bus_thread: None,
+            session_id: String::new(),
+            active: initial,
+            active_profile: params.pipeline.clone(),
+            encode_codec,
+            encode_resolution,
+            encode_framerate,
+            encode_decoder: None,
+            spool,
+            draining: false,
+            drain_first_packet: false,
+            gop_probe_outcome,
+            gop_probe_ms,
+        })
+    }
+
+    /// Resolve and attach the program audio branch into `mux` per the wire
+    /// [`AudioPlan`]: `device` pre-flights the ALSA open (a busy device is the
+    /// typed `audio-device-unavailable` start failure) then attaches a device⇄
+    /// silence switch; `default`/silence attaches a silent track; `none` and
+    /// network-embedded attach nothing here. Returns the switched-branch handle
+    /// (driven by the actuator thread) and the initial active-leg id.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn build_program_audio(
+        &self,
+        pipeline: &gst::Pipeline,
+        mux: &gst::Element,
+        audio: Option<&AudioConfig>,
+        is_network: bool,
+    ) -> Result<(Option<Arc<Mutex<ProgramAudioBranch>>>, Option<String>), EngineError> {
+        let plan = resolve_audio_plan(
+            audio.and_then(|a| a.mode),
+            audio.and_then(|a| a.device.as_deref()),
+            is_network,
+        )
+        .map_err(|DeviceModeNeedsDevice| {
+            EngineError::ParamsInvalid(
+                "audio-device-unavailable: audio.mode=device requires an audio.device".to_string(),
+            )
+        })?;
+        let delay_ms = clamp_audio_delay_ms_signed(audio.and_then(|a| a.delay_ms).unwrap_or(0));
+        let enc = resolve_network_audio_branch(audio);
+        match plan {
+            AudioPlan::Disabled | AudioPlan::NetworkEmbedded => Ok((None, None)),
+            AudioPlan::Silence => match attach_silence_audio(pipeline, mux, &enc, delay_ms) {
+                Ok(()) => Ok((None, Some(AUDIO_SILENCE_LEG_ID.to_string()))),
+                Err(e) => {
+                    eprintln!("silence audio branch unavailable, streaming video-only: {e}");
+                    Ok((None, None))
+                }
+            },
+            AudioPlan::Device { device } => {
+                probe_alsa_open(&device, Duration::from_secs(2))?;
+                let device_id = audio
+                    .and_then(|a| a.device.as_deref())
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or(device.as_str())
+                    .to_string();
+                let branch =
+                    attach_device_audio(pipeline, mux, &device_id, &device, &enc, delay_ms)?;
+                let active = branch.active_id();
+                Ok((Some(Arc::new(Mutex::new(branch))), Some(active)))
+            }
+        }
+    }
+}
