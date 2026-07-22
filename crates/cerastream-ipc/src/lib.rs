@@ -15,6 +15,7 @@
 pub mod bus;
 pub mod codec;
 pub mod constants;
+pub mod device_class;
 pub mod dispatch;
 pub mod engine;
 pub mod error;

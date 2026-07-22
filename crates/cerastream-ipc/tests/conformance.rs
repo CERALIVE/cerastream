@@ -189,6 +189,9 @@ fn sample_device() -> CaptureDevice {
         }]),
         kind: None,
         alsa_card_id: None,
+        product_name: None,
+        transport: None,
+        stable_id: None,
     }
 }
 
@@ -201,6 +204,9 @@ fn sample_audio_device() -> CaptureDevice {
         caps: None,
         kind: Some(CaptureDeviceKind::Audio),
         alsa_card_id: Some("Device".into()),
+        product_name: None,
+        transport: None,
+        stable_id: None,
     }
 }
 

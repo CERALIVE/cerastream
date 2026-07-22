@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::device_class::{CaptureDeviceKind, DeviceTransport};
+
 /// `skip_serializing_if` predicate for a `bool` that defaults `false`: keeps an
 /// additive flag off the wire (legacy-byte-identical) unless it is `true`.
 fn is_false(b: &bool) -> bool {
@@ -511,32 +513,6 @@ pub struct CaptureCap {
     pub media_type: Option<String>,
 }
 
-/// Engine-typed capture-device family (`captureDeviceKindSchema`). Additive
-/// (0.4.0): the engine's resolved `InputKind` so CeraUI groups a device by what
-/// the engine says it is (a UVC/USB dongle is `uvc_h264`/`mjpeg`, never mislabeled
-/// HDMI by a name heuristic). Absent on a legacy producer ⇒ CeraUI falls back to
-/// its bus-probe / regex heuristic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CaptureDeviceKind {
-    /// HDMI capture (`/dev/hdmirx`, raw).
-    Hdmi,
-    /// UVC camera delivering hardware-compressed H.264.
-    UvcH264,
-    /// UVC camera delivering hardware-compressed H.265.
-    UvcH265,
-    /// USB capture delivering MJPEG.
-    Mjpeg,
-    /// Elgato Cam Link (raw YUY2).
-    Camlink,
-    /// An audio capture device.
-    Audio,
-    /// The `videotestsrc` test-pattern program.
-    Test,
-    /// A network ingest source (RTMP/SRT re-ingest).
-    Network,
-}
-
 /// A capture device (`captureDeviceSchema`) — used by `list-devices` + `device` events.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureDevice {
@@ -561,6 +537,22 @@ pub struct CaptureDevice {
     /// from `display_name` (which is GStreamer's generic `device.display_name()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alsa_card_id: Option<String>,
+    /// Additive (Todo 20): the real product name, de-duplicated with a `#N` suffix
+    /// when another enumerated device shares it (`sources::naming`). `None` when no
+    /// name better than the generic `display_name` is available — the consumer then
+    /// keeps `display_name` as the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_name: Option<String>,
+    /// Additive (Todo 20): how the device is physically attached. Absent on a
+    /// legacy producer or when no hint identifies a transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<DeviceTransport>,
+    /// Additive (Todo 20): a reboot-stable hardware identity (`vendor:product` +
+    /// serial, or the physical USB port), independent of the reorder-fragile
+    /// `input_id` / `device_path`. Absent on a legacy producer or when the device
+    /// exposes no persistent attribute to key on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_id: Option<String>,
 }
 
 /// `list-devices` params (`listDevicesParamsSchema`, optional).
@@ -954,19 +946,49 @@ mod tests {
     }
 
     #[test]
-    fn capture_device_kind_wire_strings() {
-        for (kind, wire) in [
-            (CaptureDeviceKind::Hdmi, "hdmi"),
-            (CaptureDeviceKind::UvcH264, "uvc_h264"),
-            (CaptureDeviceKind::UvcH265, "uvc_h265"),
-            (CaptureDeviceKind::Mjpeg, "mjpeg"),
-            (CaptureDeviceKind::Camlink, "camlink"),
-            (CaptureDeviceKind::Audio, "audio"),
-            (CaptureDeviceKind::Test, "test"),
-            (CaptureDeviceKind::Network, "network"),
-        ] {
-            assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+    fn capture_device_naming_is_additive_and_back_compat() {
+        // A legacy device carries none of the Todo-20 naming fields; they parse as
+        // absent and MUST NOT re-serialize (byte-identical to a pre-Todo-20 wire).
+        let legacy: CaptureDevice = serde_json::from_value(json!({
+            "input_id": "audio0",
+            "device_path": "hw:1,0",
+            "display_name": "USB Audio",
+            "media_class": "audio",
+            "alsa_card_id": "Device"
+        }))
+        .unwrap();
+        assert!(legacy.product_name.is_none());
+        assert!(legacy.transport.is_none());
+        assert!(legacy.stable_id.is_none());
+        let reencoded = serde_json::to_string(&legacy).unwrap();
+        for absent in ["product_name", "transport", "stable_id"] {
+            assert!(
+                !reencoded.contains(absent),
+                "absent {absent} must not serialize"
+            );
         }
+        // Existing fields survive the round-trip unchanged.
+        assert_eq!(legacy.display_name, "USB Audio");
+        assert_eq!(legacy.alsa_card_id.as_deref(), Some("Device"));
+
+        // A device carrying the new fields round-trips them.
+        let named: CaptureDevice = serde_json::from_value(json!({
+            "input_id": "audio0",
+            "device_path": "hw:1,0",
+            "display_name": "USB Audio",
+            "media_class": "audio",
+            "product_name": "NT-USB #1",
+            "transport": "usb",
+            "stable_id": "usb:19f7:0003:SN-A"
+        }))
+        .unwrap();
+        assert_eq!(named.product_name.as_deref(), Some("NT-USB #1"));
+        assert_eq!(named.transport, Some(DeviceTransport::Usb));
+        assert_eq!(named.stable_id.as_deref(), Some("usb:19f7:0003:SN-A"));
+        let v = serde_json::to_value(&named).unwrap();
+        assert_eq!(v["product_name"], "NT-USB #1");
+        assert_eq!(v["transport"], "usb");
+        assert_eq!(v["stable_id"], "usb:19f7:0003:SN-A");
     }
 
     #[test]

@@ -118,6 +118,46 @@ describe("cerastream bindings version-skew guard", () => {
 		expect(caps.preview?.bound).toBe(true);
 	});
 
+	test("the Todo-20 device naming fields parse and stay backward-compatible", () => {
+		// A legacy device (pre-Todo-20 engine) omits all three fields and still
+		// validates — the additive-only contract.
+		const legacy = captureDeviceSchema.parse({
+			input_id: "audio0",
+			device_path: "hw:1,0",
+			display_name: "USB Audio",
+			media_class: "audio",
+			alsa_card_id: "Device",
+		});
+		expect(legacy.product_name).toBeUndefined();
+		expect(legacy.transport).toBeUndefined();
+		expect(legacy.stable_id).toBeUndefined();
+
+		// A Todo-20 engine surfaces the real name, transport tag, and stable id.
+		const named = captureDeviceSchema.parse({
+			input_id: "audio0",
+			device_path: "hw:1,0",
+			display_name: "USB Audio",
+			media_class: "audio",
+			product_name: "NT-USB #1",
+			transport: "usb",
+			stable_id: "usb:19f7:0003:SN-A",
+		});
+		expect(named.product_name).toBe("NT-USB #1");
+		expect(named.transport).toBe("usb");
+		expect(named.stable_id).toBe("usb:19f7:0003:SN-A");
+
+		// A bogus transport tag is rejected (typed enum, not free-form).
+		expect(
+			captureDeviceSchema.safeParse({
+				input_id: "audio0",
+				device_path: "hw:1,0",
+				display_name: "USB Audio",
+				media_class: "audio",
+				transport: "thunderbolt",
+			}).success,
+		).toBe(false);
+	});
+
 	test("the eight v1 methods each expose params + result schemas", () => {
 		expect([...V1_METHODS]).toEqual([
 			"start",

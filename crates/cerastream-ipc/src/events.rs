@@ -641,6 +641,9 @@ mod tests {
                 caps: None,
                 kind: None,
                 alsa_card_id: None,
+                product_name: None,
+                transport: None,
+                stable_id: None,
             },
         };
         ev.set_seq(42);

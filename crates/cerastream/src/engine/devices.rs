@@ -3,18 +3,31 @@
 //! behavior change).
 
 use cerastream_core::sources::{
-    CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice,
+    resolve_identities, CapsEntry, CapsSummary, DeviceIdentity, DeviceKind, DeviceRegistry,
+    DiscoveredDevice, Transport,
 };
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
-    BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, EncoderCaps,
+    BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, DeviceTransport, EncoderCaps,
     GetCapabilitiesResult, LatencyRangeCaps, MediaClass, PlatformCaps, VideoSourceCap,
 };
 
 use super::encode::{bitrate_unit_str, codec_str};
 use super::Engine;
 
-pub(crate) fn map_device(device: &DiscoveredDevice) -> CaptureDevice {
+/// Project a whole registry snapshot onto the wire, resolving the Todo-20 real
+/// names / transport tags / stable identities in ONE batch so identical product
+/// names de-duplicate by stable identity (never by enumeration order).
+pub(crate) fn map_devices(devices: &[DiscoveredDevice]) -> Vec<CaptureDevice> {
+    let identities = resolve_identities(devices);
+    devices
+        .iter()
+        .zip(identities.iter())
+        .map(|(device, identity)| map_device(device, identity))
+        .collect()
+}
+
+pub(crate) fn map_device(device: &DiscoveredDevice, identity: &DeviceIdentity) -> CaptureDevice {
     CaptureDevice {
         input_id: device.id.clone(),
         device_path: device.path.clone().unwrap_or_else(|| device.id.clone()),
@@ -26,6 +39,18 @@ pub(crate) fn map_device(device: &DiscoveredDevice) -> CaptureDevice {
         caps: caps_for(&device.caps_entries),
         kind: Some(device_capture_kind(device)),
         alsa_card_id: device.alsa_card_id.clone(),
+        product_name: identity.product_name.clone(),
+        transport: identity.transport.map(transport_to_wire),
+        stable_id: identity.stable_id.clone(),
+    }
+}
+
+fn transport_to_wire(transport: Transport) -> DeviceTransport {
+    match transport {
+        Transport::Usb => DeviceTransport::Usb,
+        Transport::Hdmi => DeviceTransport::Hdmi,
+        Transport::Bluetooth => DeviceTransport::Bluetooth,
+        Transport::Onboard => DeviceTransport::Onboard,
     }
 }
 

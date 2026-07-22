@@ -310,6 +310,11 @@ export const captureDeviceSchema = z.object({
     "hdmi", "uvc_h264", "uvc_h265", "mjpeg", "camlink", "audio", "test", "network",
   ]).optional(),
   alsa_card_id: z.string().optional(),    // additive: ALSA card id for media_class:audio devices ONLY; absent on video + legacy producers
+  product_name: z.string().optional(),    // additive (Todo 20): real product name, deduped with a #N suffix when shared; absent ⇒ use display_name
+  transport: z.enum([                     // additive (Todo 20): how the device is physically attached; absent on legacy producers
+    "usb", "hdmi", "bluetooth", "onboard",
+  ]).optional(),
+  stable_id: z.string().optional(),       // additive (Todo 20): reboot-stable hardware identity, distinct from input_id/device_path
 });
 
 export const listDevicesParamsSchema = z.object({
@@ -345,16 +350,36 @@ absent (`skip_serializing_if`) on video devices and on legacy producers. It ride
 BOTH this `list-devices` result and the `device` hotplug event (same
 `CaptureDevice` struct).
 
-**Provenance note — audio `display_name` quality is UNVERIFIED.** An audio
-device's `display_name` comes from GStreamer's generic `device.display_name()`
-(`monitor.rs`), NOT proven to be the human-readable ALSA card name. `alsa_card_id`
-and `display_name` are INDEPENDENT fields (locked by
+The additive (Todo 20) `product_name`, `transport`, and `stable_id` carry the
+UI-facing device identity the raw `display_name` / `device_path` cannot. The engine
+resolves all three in `cerastream-core/src/sources/naming.rs`:
+
+- `product_name` is the REAL product name (the ALSA card name / long card name, or
+  the GStreamer display name for video), skipping generic placeholders like
+  `USB Audio`. When two enumerated devices share a raw product name it is
+  de-duplicated with a `#N` suffix — ordered by `stable_id`, NEVER by enumeration
+  order, so the same physical device keeps the same suffix across reboot/replug.
+  Absent when no name better than the generic `display_name` is available; the
+  consumer then keeps `display_name` as the fallback.
+- `transport` tags how the device is attached (`usb | hdmi | bluetooth | onboard`),
+  derived from the kernel driver / bus hints. Distinct from `kind`: an HDMI-to-USB
+  dongle is `kind: uvc_h264` but `transport: usb`, while the SoC's dedicated
+  HDMI-RX port is `transport: hdmi`.
+- `stable_id` is a reboot-stable hardware identity (`usb:<vid>:<pid>[:serial | @port]`,
+  or a `serial:` / `card:` / `port:` fallback), NEVER the reorder-fragile device
+  node index. A saved selection binds to this, not to `input_id` / `device_path`.
+
+**Provenance note — audio `display_name` quality is UNVERIFIED; prefer
+`product_name`.** An audio device's `display_name` comes from GStreamer's generic
+`device.display_name()` (`monitor.rs`), NOT proven to be the human-readable ALSA
+card name. `alsa_card_id` and `display_name` are INDEPENDENT fields (locked by
 `alsa_card_id_and_display_name_are_independent_fields` in `device.rs`): the former
 is the stable card handle, the latter an arbitrary GStreamer label whose accuracy
 as an ALSA card name is not guaranteed on ALSA monitors. Downstream consumers that
-render an audio-device label MUST defend against a low-quality `display_name` with
-their own label-quality heuristic (CeraUI's T4 label-quality heuristic is the
-load-bearing defense) rather than trusting either field to be a clean card name.
+render an audio-device label SHOULD prefer the additive `product_name` (which
+already applies the label-quality heuristic engine-side and falls back to `None`
+when only a generic label exists), keeping `display_name` only as the last-resort
+fallback.
 
 ### 7. `subscribe-events` — client → server (request) → server → client (notification stream)
 

@@ -17,6 +17,7 @@
 
 pub mod device;
 pub mod event;
+pub mod naming;
 pub mod reconnect;
 pub mod registry;
 pub mod spec;
@@ -26,6 +27,9 @@ pub mod monitor;
 
 pub use device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice, PlatformHints};
 pub use event::{DeviceEvent, EventSink, NullSink};
+pub use naming::{
+    device_transport, product_name, resolve_identities, stable_identity, DeviceIdentity, Transport,
+};
 pub use reconnect::{
     drive_source_reconnect, Clock, RealClock, SourceReconnectOutcome, SourceStartAttempt,
     SrtIngestReconnect, SRT_INGEST_RECONNECT_BASE_MS, SRT_INGEST_RECONNECT_MAX_ATTEMPTS,

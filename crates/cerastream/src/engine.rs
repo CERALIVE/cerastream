@@ -112,7 +112,7 @@ pub use self::hardware::{hardware_override_warning, resolve_hardware_kind, Hardw
 
 // The engine facade's own production use of relocated helpers.
 use self::audio::ProgramAudioBranch;
-use self::devices::map_device;
+use self::devices::map_devices;
 use self::encode::{
     clamp_audio_delay_ms, floor_bitrate_kbps, set_audio_delay, set_encoder_bitrate,
 };
@@ -820,8 +820,10 @@ impl EngineControl for Engine {
         _params: Option<ListDevicesParams>,
     ) -> Result<ListDevicesResult, EngineError> {
         let registry = self.device_registry_guard();
-        let devices = registry.list().into_iter().map(map_device).collect();
-        Ok(ListDevicesResult { devices })
+        let devices: Vec<_> = registry.list().into_iter().cloned().collect();
+        Ok(ListDevicesResult {
+            devices: map_devices(&devices),
+        })
     }
 
     async fn preview_session(
