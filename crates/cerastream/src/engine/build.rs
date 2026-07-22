@@ -6,6 +6,7 @@
 //! child module it reaches the engine's private state and the sibling concern
 //! helpers directly; the session facade's `build_session` dispatches here.
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI32};
 use std::sync::Arc;
@@ -31,9 +32,10 @@ use super::audio::{
     AUDIO_SILENCE_LEG_ID,
 };
 use super::capture::{
-    capture_input_codec_token, network_leg, resolve_input_kind, splice_capture_leg, CaptureIntent,
-    CaptureLegBuild,
+    capture_input_codec_token, network_leg, resolve_input_kind, CaptureIntent, CaptureLegBuild,
 };
+use super::capture_rebind::CaptureRebindCtx;
+use super::capture_resilience::resolve_initial_active;
 use super::devices::capture_video_devices;
 use super::encode::{
     build_encode_tail_spec, encoder_bitrate_property, encoder_bitrate_unit, leg_output_caps,
@@ -115,6 +117,12 @@ impl Engine {
             .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
 
         let mut legs = Vec::new();
+        // Capture inputs that could not reach PLAYING (signal-less) at start —
+        // dropped from `legs` but recorded so the hotplug rebind can restore them.
+        let mut degraded: Vec<String> = Vec::new();
+        // The build context the mid-stream rebind re-splices with; set only on the
+        // capture-leg path below.
+        let mut rebind: Option<CaptureRebindCtx> = None;
         // A network ingest source (rtmp/srt) is one dynamic-pad leg spliced onto the
         // same fallbackswitch; in embedded-audio mode its demuxed audio also feeds
         // the program mux (Todo 21). A splice failure (missing plugin) degrades to
@@ -161,6 +169,8 @@ impl Engine {
                 Ok(pad) => legs.push(Leg {
                     id: source_kind.as_str().to_string(),
                     sink_pad: pad,
+                    elements: Vec::new(),
+                    is_capture: false,
                 }),
                 Err(e) => eprintln!(
                     "network ingest '{}' unavailable, skipping: {e}",
@@ -168,10 +178,11 @@ impl Engine {
                 ),
             }
         } else if !matches!(intent, CaptureIntent::TestPattern) {
-            // Real capture legs — one per discovered video device — spliced onto the
-            // same fallbackswitch, so every `list-devices` id is a valid switch-input
-            // target (single id namespace). A test-pattern intent (or a device-less
-            // host) builds none, so the CI path stays exactly the two test legs.
+            // Real capture legs — one per discovered video device. Each is
+            // pre-flighted to PLAYING BEFORE it is spliced (Todo 35): a signal-less
+            // leg (the HDMI `not-negotiated` repro) is NOT spliced, so it can never
+            // fail the whole-pipeline PLAYING transition. A test-pattern intent (or a
+            // device-less host) builds none, so the CI path stays the two test legs.
             let devices = capture_video_devices(&self.device_registry_guard());
             let selected = params.input_id.as_deref();
             let build = CaptureLegBuild {
@@ -181,29 +192,36 @@ impl Engine {
                 platform: self.platform,
                 video,
             };
-            for device in &devices {
-                match splice_capture_leg(&pipeline, &switch, &build, device, legs.len()) {
-                    Ok(pad) => legs.push(Leg {
-                        id: device.id.clone(),
-                        sink_pad: pad,
-                    }),
-                    Err(e) if selected == Some(device.id.as_str()) => return Err(e),
-                    Err(e) => {
-                        eprintln!("capture device '{}' unavailable, skipping: {e}", device.id)
-                    }
-                }
-            }
+            // A signal-less leg degrades as long as another capture leg can play;
+            // when the ONLY requested source is signal-less the typed failure stays.
+            degraded = self
+                .splice_capture_legs(&pipeline, &switch, &build, &devices, selected, &mut legs)?;
             // Seed the incoming codec for a compressed capture (static mapping); a
             // raw capture leaves it absent. The active device is the caller's
-            // selection, else the first discovered device (the default active leg).
+            // selection when it is playable, else the first PLAYABLE device.
             let active_device = selected
                 .and_then(|id| devices.iter().find(|d| d.id == id))
-                .or_else(|| devices.first());
+                .filter(|d| !degraded.iter().any(|x| x == &d.id))
+                .or_else(|| {
+                    devices
+                        .iter()
+                        .find(|d| !degraded.iter().any(|x| x == &d.id))
+                });
             if let Some(device) = active_device {
                 if let Ok(kind) = resolve_input_kind(intent, device, &overrides, video) {
                     *input_codec.lock() = capture_input_codec_token(&kind);
                 }
             }
+            // Retain the build context so the mid-stream hotplug rebind can
+            // re-splice a returned device with the same parameters.
+            rebind = Some(CaptureRebindCtx {
+                out_caps: out_caps.clone(),
+                intent,
+                overrides: overrides.clone(),
+                platform: self.platform,
+                video,
+                attempts: BTreeMap::new(),
+            });
         }
         // Test-pattern fallback legs (always present behind the same switch).
         for (id, pattern) in [LEG_A, LEG_B] {
@@ -211,17 +229,19 @@ impl Engine {
             legs.push(Leg {
                 id: id.to_string(),
                 sink_pad: pad,
+                elements: Vec::new(),
+                is_capture: false,
             });
         }
 
         let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
         attach_switch_metrics(&switch, &metrics)?;
 
-        let initial = params.input_id.clone().unwrap_or_else(|| {
-            legs.first()
-                .map(|l| l.id.clone())
-                .unwrap_or_else(|| LEG_A.0.to_string())
-        });
+        // A requested input that degraded re-points to the first still-available
+        // leg (the board-QA "start on the signal-less leg" survives, degraded).
+        let available: Vec<String> = legs.iter().map(|l| l.id.clone()).collect();
+        let initial = resolve_initial_active(params.input_id.as_deref(), &degraded, &available)
+            .unwrap_or_else(|| LEG_A.0.to_string());
         let initial_pad = legs
             .iter()
             .find(|l| l.id == initial)
@@ -314,6 +334,8 @@ impl Engine {
             drain_first_packet: false,
             gop_probe_outcome,
             gop_probe_ms,
+            degraded_inputs: degraded,
+            rebind,
         })
     }
 

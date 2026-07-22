@@ -5,12 +5,14 @@ use std::str::FromStr;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
 
 use cerastream_core::graph::{self, GraphSpec, Overrides, SourceKind, VideoCodec};
 use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT};
 use cerastream_hal::{DecoderCodec, HardwareKind};
 use cerastream_ipc::error::EngineError;
 
+use super::capture_resilience::LegReadiness;
 use super::devices::{capture_family_from_caps, CaptureFamily};
 use super::encode::{link, make};
 use super::hardware::{source_kind_from_pipeline, TEST_PATTERN_ALIASES};
@@ -203,6 +205,14 @@ pub(crate) fn build_capture_leg_spec(
     ))
 }
 
+/// A realized capture leg: the `fallbackswitch` sink pad it feeds plus the leg's
+/// own source-subtree elements, retained so a mid-stream teardown can bring them
+/// to NULL and drop them from the pipeline on a device vanish.
+pub(crate) struct RealizedCaptureLeg {
+    pub sink_pad: gst::Pad,
+    pub elements: Vec<gst::Element>,
+}
+
 /// Realize a linear capture-leg spec into `pipeline` and link its tail into a fresh
 /// `fallbackswitch` sink pad (priority `index`). Rejects a spec carrying a
 /// named/dynamic pad — the discoverable capture families are all static chains.
@@ -211,7 +221,7 @@ pub(crate) fn realize_capture_leg(
     switch: &gst::Element,
     leg: &GraphSpec,
     index: usize,
-) -> Result<gst::Pad, EngineError> {
+) -> Result<RealizedCaptureLeg, EngineError> {
     let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len());
     for spec in &leg.elements {
         let element = make(&spec.factory)?;
@@ -256,7 +266,85 @@ pub(crate) fn realize_capture_leg(
     tail_src
         .link(&sink_pad)
         .map_err(|e| EngineError::Internal(format!("link capture leg into switch: {e}")))?;
-    Ok(sink_pad)
+    Ok(RealizedCaptureLeg { sink_pad, elements })
+}
+
+/// Pre-flight whether a capture-leg spec can produce a FRAME, bounded — the video
+/// analogue of [`super::audio::probe_alsa_open`]. Realizes the leg's source chain
+/// into a throwaway pipeline feeding an `appsink` and drives it to PLAYING: a
+/// device with no signal (the HDMI `rk_hdmirx` repro — it negotiates caps and
+/// reaches PLAYING yet emits no frames) yields no sample within the bound and is
+/// reported [`LegReadiness::SignalLess`] so the caller can degrade it instead of
+/// failing the whole start (or freezing the stream on it). A leg that delivers a
+/// frame is [`LegReadiness::Playable`]. The probe always tears back to NULL.
+pub(crate) fn probe_capture_leg_spec(
+    leg: &GraphSpec,
+    timeout: std::time::Duration,
+) -> Result<LegReadiness, EngineError> {
+    let pipeline = gst::Pipeline::new();
+    let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len() + 1);
+    for spec in &leg.elements {
+        let element = make(&spec.factory)?;
+        for (key, value) in &spec.props {
+            if key == "caps" {
+                let parsed = gst::Caps::from_str(value)
+                    .map_err(|e| EngineError::Internal(format!("probe caps '{value}': {e}")))?;
+                element.set_property("caps", &parsed);
+            } else {
+                element.set_property_from_str(key, value);
+            }
+        }
+        pipeline
+            .add(&element)
+            .map_err(|e| EngineError::Internal(format!("add probe element: {e}")))?;
+        elements.push(element);
+    }
+    // Terminate the probe in an `appsink` so readiness is decided on an actual
+    // frame, not merely the state transition: a signal-less `rk_hdmirx` v4l2src
+    // negotiates its advertised caps and reaches PLAYING while producing NO
+    // frames, so "reached PLAYING" alone would mis-classify a dead HDMI input as
+    // playable and leave the stream frozen on it. A real frame within the bound is
+    // the truthful signal.
+    let appsink = gst_app::AppSink::builder()
+        .sync(false)
+        .max_buffers(1)
+        .drop(true)
+        .build();
+    let sink = appsink.upcast_ref::<gst::Element>().clone();
+    pipeline
+        .add(&sink)
+        .map_err(|e| EngineError::Internal(format!("add probe sink: {e}")))?;
+    elements.push(sink);
+    for edge in &leg.links {
+        let from = elements.get(edge.from).ok_or_else(|| {
+            EngineError::Internal(format!("probe link from {} out of range", edge.from))
+        })?;
+        let to = elements.get(edge.to).ok_or_else(|| {
+            EngineError::Internal(format!("probe link to {} out of range", edge.to))
+        })?;
+        link(from, to)?;
+    }
+    if let (Some(tail), Some(sink)) = (
+        elements.get(elements.len().wrapping_sub(2)),
+        elements.last(),
+    ) {
+        link(tail, sink)?;
+    }
+
+    let readiness = if pipeline.set_state(gst::State::Playing).is_err() {
+        LegReadiness::SignalLess
+    } else {
+        let sample = appsink.try_pull_sample(gst::ClockTime::from_mseconds(
+            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        ));
+        if sample.is_some() {
+            LegReadiness::Playable
+        } else {
+            LegReadiness::SignalLess
+        }
+    };
+    let _ = pipeline.set_state(gst::State::Null);
+    Ok(readiness)
 }
 
 pub(crate) struct CaptureLegBuild<'a> {
@@ -268,19 +356,17 @@ pub(crate) struct CaptureLegBuild<'a> {
     pub(crate) video: VideoCodec,
 }
 
-/// Resolve, build, and splice one device's capture leg onto the switch. The leg id
-/// the caller records is the device id — the SAME id `list-devices` advertises and
-/// `switch-input`/`start.input_id` accept (single namespace).
-pub(crate) fn splice_capture_leg(
-    pipeline: &gst::Pipeline,
-    switch: &gst::Element,
+/// Resolve one device's capture-leg [`GraphSpec`] under a build context, ready to
+/// probe or realize. The pre-flight probe ([`probe_capture_leg_spec`]) and the
+/// real splice ([`realize_capture_leg`]) resolve the SAME spec (Todo 35). The leg
+/// id the caller records is the device id — the SAME id `list-devices` advertises
+/// and `switch-input`/`start.input_id` accept (single namespace).
+pub(crate) fn capture_leg_spec(
     build: &CaptureLegBuild,
     device: &DiscoveredDevice,
-    index: usize,
-) -> Result<gst::Pad, EngineError> {
+) -> Result<GraphSpec, EngineError> {
     let kind = resolve_input_kind(build.intent, device, build.overrides, build.video)?;
-    let leg = build_capture_leg_spec(&kind, build.out_caps, build.platform)?;
-    realize_capture_leg(pipeline, switch, &leg, index)
+    build_capture_leg_spec(&kind, build.out_caps, build.platform)
 }
 
 /// The network ingest source of a capture intent, if any: rtmp/srt map to their
