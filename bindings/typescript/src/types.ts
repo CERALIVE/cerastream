@@ -66,6 +66,19 @@ export const captureDeviceKindSchema = z.enum([
 ]);
 export type CaptureDeviceKind = z.infer<typeof captureDeviceKindSchema>;
 
+// How a capture device is physically attached (Todo 20, additive). The transport
+// tag CeraUI renders beside the product name (e.g. "RØDE NT-USB · USB"). Distinct
+// from captureDeviceKind: an HDMI-to-USB dongle is kind:uvc_h264 but transport:usb,
+// while the SoC's dedicated HDMI-RX port is transport:hdmi. Absent on a legacy
+// producer or when no hint identifies a transport.
+export const deviceTransportSchema = z.enum([
+	"usb",
+	"hdmi",
+	"bluetooth",
+	"onboard",
+]);
+export type DeviceTransport = z.infer<typeof deviceTransportSchema>;
+
 // ---- config sub-schemas (canonical; reused by `start` + the unified config) ----
 
 /** SRT transport config. Mirrors schema.md `start.srt` exactly. */
@@ -170,6 +183,9 @@ export const captureDeviceSchema = z.object({
 	caps: z.array(captureCapSchema).optional(),
 	kind: captureDeviceKindSchema.optional(), // additive (0.4.0): engine-typed device family; absent on legacy producers
 	alsa_card_id: z.string().optional(), // additive: ALSA card id for media_class:audio devices only; absent on video + legacy producers
+	product_name: z.string().optional(), // additive (Todo 20): real product name, deduped with a #N suffix when shared; absent ⇒ use display_name
+	transport: deviceTransportSchema.optional(), // additive (Todo 20): how the device is attached; absent on legacy producers
+	stable_id: z.string().optional(), // additive (Todo 20): reboot-stable hardware identity, distinct from input_id/device_path
 });
 export type CaptureDevice = z.infer<typeof captureDeviceSchema>;
 

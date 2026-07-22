@@ -104,6 +104,9 @@ impl EngineControl for DemoEngine {
                 }]),
                 kind: None,
                 alsa_card_id: None,
+                product_name: None,
+                transport: None,
+                stable_id: None,
             }],
         })
     }

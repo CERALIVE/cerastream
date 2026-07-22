@@ -10,15 +10,16 @@ use cerastream_core::graph::{
 };
 use cerastream_core::sources::InputKind;
 use cerastream_core::sources::{
-    CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink, PlatformHints,
+    CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, NullSink, PlatformHints,
 };
 use cerastream_hal::{BitrateUnit, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
-    BalancerAlgorithm, BitrateConfig as IpcBitrate, BitrateControl, CaptureDeviceKind, InputMode,
-    PreviewAvailability, ReloadConfigParams, SetBitrateParams, SrtConfig, StartParams, StreamState,
-    SwitchInputParams, VideoCodec as WireVideoCodec, VideoPassthrough,
+    BalancerAlgorithm, BitrateConfig as IpcBitrate, BitrateControl, CaptureDeviceKind,
+    DeviceTransport, InputMode, PreviewAvailability, ReloadConfigParams, SetBitrateParams,
+    SrtConfig, StartParams, StreamState, SwitchInputParams, VideoCodec as WireVideoCodec,
+    VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
@@ -551,6 +552,59 @@ async fn list_devices_empty_registry_returns_empty() {
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     let result = engine.list_devices(None).await.expect("list-devices ok");
     assert!(result.devices.is_empty());
+}
+
+/// The Todo-20 naming projection through the real `list-devices` RPC: two of the
+/// SAME microphone model (identical product name, generic GStreamer display name)
+/// surface distinct de-duplicated product names, a USB transport tag, and stable
+/// hardware identities keyed on the serial — never the reorder-fragile node path.
+#[tokio::test]
+async fn list_devices_surfaces_real_names_transport_and_deduped_stable_identity() {
+    let usb_mic = |serial: &str, port: &str, path: &str| {
+        DiscoveredDevice::new(
+            DeviceKind::Audio,
+            "USB Audio",
+            Some(path.to_string()),
+            Some(serial.to_string()),
+        )
+        .with_alsa_card_id("NT-USB")
+        .with_hints(PlatformHints {
+            api: Some("alsa".to_string()),
+            driver: Some("snd_usb_audio".to_string()),
+            bus: Some(format!("NT-USB at {port}, high speed")),
+            vendor_id: Some("19f7".to_string()),
+            product_id: Some("0003".to_string()),
+            object_path: None,
+        })
+    };
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    *engine.device_registry.lock().unwrap() = registry_with_devices(vec![
+        usb_mic("SN-A", "usb-xhci-hcd.0-1.2", "hw:1,0"),
+        usb_mic("SN-B", "usb-xhci-hcd.0-1.3", "hw:2,0"),
+    ]);
+
+    let result = engine.list_devices(None).await.expect("list-devices ok");
+    assert_eq!(result.devices.len(), 2);
+
+    let by_id = |id: &str| {
+        result
+            .devices
+            .iter()
+            .find(|d| d.stable_id.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("device {id} present"))
+    };
+    let a = by_id("usb:19f7:0003:SN-A");
+    let b = by_id("usb:19f7:0003:SN-B");
+
+    // Real product name replaces the generic display label, de-duplicated by
+    // stable identity (SN-A sorts first ⇒ #1) rather than enumeration order.
+    assert_eq!(a.display_name, "USB Audio");
+    assert_eq!(a.product_name.as_deref(), Some("NT-USB #1"));
+    assert_eq!(b.product_name.as_deref(), Some("NT-USB #2"));
+    assert_eq!(a.transport, Some(DeviceTransport::Usb));
+    assert_eq!(b.transport, Some(DeviceTransport::Usb));
+    // Stable identity is the hardware handle, never the node path.
+    assert!(!a.stable_id.as_deref().unwrap().contains("hw:"));
 }
 
 /// A UVC capture dongle whose PRODUCT STRING contains "HDMI" (e.g. a RØDE

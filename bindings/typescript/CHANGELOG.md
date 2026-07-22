@@ -30,6 +30,33 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
+## Unreleased — additive `product_name` / `transport` / `stable_id` on `captureDeviceSchema` (Todo 20)
+
+Additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); pinned
+cross-language with the Rust engine and the conformance fixtures. Legacy producers
+and all prior consumers stay wire-compatible (every field is optional + omitted when
+absent). **Staged in-tree, NOT published** — the single sanctioned publish is Todo
+22, which carries this alongside Todo 21's audio-level topic and Todo 30's connect
+error codes. `SCHEMA_VERSION` is therefore NOT bumped here; Todo 22 does the one bump.
+
+### Added
+
+- **`deviceTransportSchema`** (`z.enum(["usb","hdmi","bluetooth","onboard"])`) — how a
+  capture device is physically attached. Distinct from `captureDeviceKind`: an
+  HDMI-to-USB dongle is `kind: "uvc_h264"` but `transport: "usb"`, while the SoC's
+  dedicated HDMI-RX port is `transport: "hdmi"`.
+- **`captureDeviceSchema.product_name`** (`z.string().optional()`) — the real product
+  name (ALSA card / long card name, or the video display name), de-duplicated with a
+  `#N` suffix when two enumerated devices share a raw name (ordered by `stable_id`,
+  never by enumeration order). Absent when no name better than the generic
+  `display_name` is available; the consumer keeps `display_name` as the fallback.
+- **`captureDeviceSchema.transport`** (`deviceTransportSchema.optional()`) — the
+  transport tag CeraUI renders beside the product name (`RØDE NT-USB · USB`).
+- **`captureDeviceSchema.stable_id`** (`z.string().optional()`) — a reboot-stable
+  hardware identity (`usb:<vid>:<pid>[:serial|@port]`, or a `serial:`/`card:`/`port:`
+  fallback), distinct from the reorder-fragile `input_id`/`device_path`. A saved
+  selection binds to this so a replug/reboot renumber never swaps devices.
+
 ## Unreleased — additive `alsa_card_id` on `captureDeviceSchema` + `input_codec` on `activeEncodeSchema`
 
 Additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); pinned
