@@ -932,3 +932,12 @@ mod spool_coordination_tests;
 #[cfg(test)]
 #[path = "engine/tests/capture_source.rs"]
 mod capture_source_tests;
+
+/// Todo 35 (L6) — capture-leg resilience. The characterization proves the
+/// fatal-signal-less-leg bug (one `not-negotiated` leg fails the whole switched
+/// pipeline); the behavior tests prove the probe-before-splice degrade policy
+/// (signal-less start survives with a playable leg, only-source-missing keeps the
+/// typed failure, vanish→return rejoins on hotplug).
+#[cfg(test)]
+#[path = "engine/tests/capture_resilience.rs"]
+mod capture_resilience_tests;
