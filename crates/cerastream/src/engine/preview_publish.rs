@@ -17,7 +17,7 @@ use cerastream_core::graph::{Overrides, VideoCodec};
 use cerastream_core::preview::{
     build_idle_preview_spec, mse_mime_from_init, mse_muxer_spec, AccessUnit, CodecConfig,
     Fmp4Segmenter, Fmp4Unit, IdleMseMuxer, IdlePreviewPipeline, IdlePreviewSpec, PlayOutcome,
-    PreviewEvent, PreviewSourceFailure,
+    PreviewEvent, PreviewLeg, PreviewSourceFailure,
 };
 use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, SourceSpec};
 use cerastream_hal::HardwareKind;
@@ -155,6 +155,38 @@ fn attach_mse_preview_publisher(
     );
 }
 
+/// Stand up the standalone MSE muxer for a preview `publisher` and wire its fMP4
+/// appsink onto the shared bus, returning the muxer plus its `appsrc`. The caller
+/// feeds Annex-B access units into the `appsrc` and owns the returned muxer's
+/// lifetime. Best-effort: a muxer build failure returns `None`, leaving WebCodecs
+/// preview fully working (MSE clients just see no video).
+fn start_mse_muxer(
+    publisher: &broadcast::Sender<PreviewEvent>,
+) -> Option<(IdleMseMuxer, gst_app::AppSrc)> {
+    let muxer = IdleMseMuxer::start(&mse_muxer_spec()).ok()?;
+    if let Some(mse_sink) = muxer.sink() {
+        attach_mse_preview_publisher(&mse_sink, publisher.clone());
+    }
+    let src = muxer.src();
+    Some((muxer, src))
+}
+
+/// Attach the preview publisher for an ACTIVE (streaming) session's program-tap
+/// `leg`, standing up the sidecar MSE muxer so an MSE-tier client is served fMP4
+/// mid-stream — the same wiring the idle path uses. The muxer is handed to the leg
+/// so it is torn down with the session. The active leg is gated (idle when no
+/// consumer watches), so the muxer only sees frames while a client is connected.
+pub(crate) fn attach_session_preview_publisher(
+    leg: &mut PreviewLeg,
+    publisher: broadcast::Sender<PreviewEvent>,
+) {
+    let mse_src = start_mse_muxer(&publisher).map(|(muxer, src)| {
+        leg.set_mse_muxer(muxer);
+        src
+    });
+    attach_preview_publisher(leg.sink(), publisher, mse_src);
+}
+
 /// Select the applied capture device by id from the discovered set — NEVER the
 /// first discovered device (Todo 10 item 1: applied-source selection). An id
 /// matching no device is [`PreviewSourceFailure::SourceUnavailable`].
@@ -213,20 +245,12 @@ pub(crate) fn build_idle_preview_pipeline(
     let Some(sink) = pipeline.sink() else {
         return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed);
     };
-    // Stand up the standalone MSE muxer so an MSE-tier client is served fMP4. It
-    // is best-effort: a muxer build failure leaves WebCodecs preview fully working
-    // (MSE clients just see no video), never failing the whole idle preview.
-    let mse_src = match IdleMseMuxer::start(&mse_muxer_spec()) {
-        Ok(muxer) => {
-            if let Some(mse_sink) = muxer.sink() {
-                attach_mse_preview_publisher(&mse_sink, publisher.clone());
-            }
-            let src = muxer.src();
-            pipeline.set_mse_muxer(muxer);
-            Some(src)
-        }
-        Err(_) => None,
-    };
+    // Stand up the sidecar MSE muxer so an MSE-tier client is served fMP4; the
+    // idle pipeline owns its lifetime (torn down together).
+    let mse_src = start_mse_muxer(publisher).map(|(muxer, src)| {
+        pipeline.set_mse_muxer(muxer);
+        src
+    });
     attach_preview_publisher(&sink, publisher.clone(), mse_src);
     match pipeline.play_bounded(IDLE_PLAY_PROBE) {
         PlayOutcome::Playing => IdleBuildOutcome::Built(pipeline),
@@ -286,6 +310,175 @@ mod tests {
         assert_eq!(
             with_sub, FRAMES,
             "1 subscriber ⇒ 1 copy per frame (unchanged)"
+        );
+    }
+
+    /// Drop the audio source branch (everything reachable forward from the
+    /// audio source, short of the mux) so the spliced program graph realizes as a
+    /// hermetic video-only pipeline — the preview leg taps raw video only, so no
+    /// audio encoder is needed. Mirrors `tests/preview_live.rs::video_only`.
+    #[cfg(test)]
+    fn video_only(spec: &cerastream_core::graph::GraphSpec) -> cerastream_core::graph::GraphSpec {
+        use cerastream_core::graph::spec::Link;
+        use cerastream_core::graph::Role;
+
+        let (Some(mux), Some(start)) = (
+            spec.role_index(Role::Mux),
+            spec.role_index(Role::AudioSource),
+        ) else {
+            return spec.clone();
+        };
+        let mut drop = std::collections::BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(n) = stack.pop() {
+            if n == mux || !drop.insert(n) {
+                continue;
+            }
+            for l in &spec.links {
+                if l.from == n && l.to != mux {
+                    stack.push(l.to);
+                }
+            }
+        }
+        let mut remap = vec![usize::MAX; spec.elements.len()];
+        let mut out = cerastream_core::graph::GraphSpec::new();
+        for (i, e) in spec.elements.iter().enumerate() {
+            if !drop.contains(&i) {
+                remap[i] = out.push(e.clone());
+            }
+        }
+        for l in &spec.links {
+            if !drop.contains(&l.from) && !drop.contains(&l.to) {
+                out.links.push(Link {
+                    from: remap[l.from],
+                    from_pad: l.from_pad.clone(),
+                    to: remap[l.to],
+                    to_pad: l.to_pad.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Live proof of the active-stream gap fix: the program-tap preview leg built
+    /// during an ACTIVE session must serve MSE fMP4 (init segment + media
+    /// segments), not only the WebCodecs AU stream. Before the fix, `build.rs`
+    /// attached the publisher with `mse_src = None`, so an MSE client mid-stream
+    /// got no video — this asserts the muxer is now wired.
+    #[test]
+    fn active_session_preview_leg_serves_mse_fmp4_mid_stream() {
+        use std::time::{Duration, Instant};
+
+        use cerastream_core::graph::{
+            self, AudioCodec, EncodeSpec, Framerate, PlatformProfile, RealizedGraph, Resolution,
+            SourceKind,
+        };
+        use cerastream_core::preview::{splice_preview, PreviewLegSpec};
+
+        if gst::init().is_err() {
+            eprintln!("SKIP active_session_preview_mse: gstreamer init failed");
+            return;
+        }
+        for f in [
+            "videotestsrc",
+            "capsfilter",
+            "queue",
+            "textoverlay",
+            "videoconvert",
+            "videoscale",
+            "x264enc",
+            "h264parse",
+            "mpegtsmux",
+            "appsink",
+            "tee",
+            "valve",
+            "mp4mux",
+        ] {
+            if gst::ElementFactory::find(f).is_none() {
+                eprintln!("SKIP active_session_preview_mse: '{f}' unavailable");
+                return;
+            }
+        }
+
+        // The full program graph (real videotestsrc source → program x264 encoder),
+        // audio pruned, with the preview leg spliced onto the raw video feeding the
+        // program encoder — the same tap `build_transcode_session` installs.
+        let base = graph::build(
+            PlatformProfile::Generic,
+            SourceKind::TestPattern,
+            EncodeSpec::new(VideoCodec::X264, AudioCodec::Opus),
+            &Overrides {
+                resolution: Some(Resolution::P720),
+                framerate: Some(Framerate::F30),
+                ..Default::default()
+            },
+        )
+        .expect("base program graph");
+        let mut spec = video_only(&base);
+        splice_preview(&mut spec, &PreviewLegSpec::default()).expect("splice preview leg");
+        let realized = RealizedGraph::realize(&spec).expect("realize spliced pipeline");
+        let pipeline = realized.pipeline().clone();
+
+        // Drain the program appsink so the program mux never backpressures the
+        // shared videotestsrc that also feeds the preview tee.
+        if let Some(program) = realized.program_sink() {
+            if let Ok(sink) = program.element().clone().dynamic_cast::<gst_app::AppSink>() {
+                sink.set_property("emit-signals", false);
+                sink.set_callbacks(
+                    gst_app::AppSinkCallbacks::builder()
+                        .new_sample(|s| {
+                            let _ = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                            Ok(gst::FlowSuccess::Ok)
+                        })
+                        .build(),
+                );
+            }
+        }
+
+        // The code under test: attach the active-session publisher, which stands up
+        // the sidecar MSE muxer and wires it to the program-tap leg.
+        let mut leg = PreviewLeg::from_pipeline(&pipeline).expect("preview leg present");
+        let (publisher, mut rx) = broadcast::channel(256);
+        attach_session_preview_publisher(&mut leg, publisher);
+
+        let mut iter = pipeline.iterate_elements();
+        while let Ok(Some(e)) = iter.next() {
+            if e.factory().is_some_and(|f| f.name() == "videotestsrc") {
+                e.set_property("is-live", true);
+            }
+        }
+        // Reach PLAYING first, then activate the leg — the production order (a WS
+        // consumer activates the tap after the session is already streaming).
+        pipeline.set_state(gst::State::Playing).expect("PLAYING");
+        leg.activate();
+
+        // Pull the preview bus until BOTH an MSE init segment and a media segment
+        // arrive (or the deadline elapses) — proving fMP4 flows mid-stream.
+        let mut mse_config = false;
+        let mut mse_segment = false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && !(mse_config && mse_segment) {
+            match rx.try_recv() {
+                Ok(PreviewEvent::Config(CodecConfig::Mse { .. })) => mse_config = true,
+                Ok(PreviewEvent::MseSegment(_)) => mse_segment = true,
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+
+        let _ = pipeline.set_state(gst::State::Null);
+
+        assert!(
+            mse_config,
+            "active-session preview must emit an MSE init segment (Config::Mse) mid-stream"
+        );
+        assert!(
+            mse_segment,
+            "active-session preview must emit MSE media segments mid-stream"
         );
     }
 }

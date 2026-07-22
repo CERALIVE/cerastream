@@ -44,7 +44,7 @@ use super::network::{
     network_embedded_audio_enabled, resolve_network_audio_branch, splice_network_leg,
 };
 use super::pipeline::{attach_appsink, attach_switch_metrics, build_leg, kbps_to_bps_i32};
-use super::preview_publish::attach_preview_publisher;
+use super::preview_publish::attach_session_preview_publisher;
 use super::probe::NetworkCodecCell;
 use super::session::ResolvedEncode;
 use super::{Engine, Leg, Session, SessionMode, SwitchMetrics, LEG_A, LEG_B};
@@ -261,12 +261,13 @@ impl Engine {
         )?;
 
         // Recover the spliced preview leg (if the tee splice ran), pump its appsink
-        // onto the preview bus, and install it into the shared activation handle.
-        // It stays idle (encoder below PLAYING, zero cost) until a WS consumer
-        // connects — the server flips `LegControl` then.
+        // onto the preview bus (and its sidecar MSE muxer, so an MSE-tier client is
+        // served fMP4 mid-stream too — not only while idle), and install it into
+        // the shared activation handle. It stays idle (encoder below PLAYING, zero
+        // cost) until a WS consumer connects — the server flips `LegControl` then.
         if let Some(publisher) = preview_publisher {
-            if let Some(leg) = PreviewLeg::from_pipeline(&pipeline) {
-                attach_preview_publisher(leg.sink(), publisher, None);
+            if let Some(mut leg) = PreviewLeg::from_pipeline(&pipeline) {
+                attach_session_preview_publisher(&mut leg, publisher);
                 self.preview_leg.install(leg);
             }
         }

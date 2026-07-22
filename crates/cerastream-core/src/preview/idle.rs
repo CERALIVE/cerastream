@@ -36,7 +36,8 @@ pub struct IdlePreviewSpec {
     pub width: u32,
     pub height: u32,
     /// Preview encoder keyframe interval (frames) — keeps a fresh consumer's
-    /// keyframe-first wait bounded.
+    /// keyframe-first wait bounded (≤0.5 s @ 30 fps), matching the spliced
+    /// preview leg so idle and streaming MSE preview share the same low latency.
     pub key_int_max: u32,
     pub encode: PreviewEncode,
 }
@@ -46,7 +47,7 @@ impl Default for IdlePreviewSpec {
         Self {
             width: PREVIEW_WIDTH,
             height: PREVIEW_HEIGHT,
-            key_int_max: 60,
+            key_int_max: 15,
             encode: PreviewEncode::default(),
         }
     }
