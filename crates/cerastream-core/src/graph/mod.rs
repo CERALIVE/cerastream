@@ -18,6 +18,7 @@ pub mod error;
 pub mod registry;
 pub mod signature;
 pub mod spec;
+pub(crate) mod templates;
 
 #[cfg(feature = "gst")]
 pub mod realize;
