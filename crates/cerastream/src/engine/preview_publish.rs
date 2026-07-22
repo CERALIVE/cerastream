@@ -31,6 +31,29 @@ use super::probe::resolve_leg_decoder;
 /// open error (V4L2 `EBUSY`) before declaring the pipeline PLAYING.
 const IDLE_PLAY_PROBE: Duration = Duration::from_millis(1500);
 
+/// Broadcast a preview [`PreviewEvent::Au`] only when a subscriber exists,
+/// reporting whether the per-frame payload copy was taken. Safe because
+/// `broadcast::send` already drops the AU with zero receivers, so eliding the
+/// copy in that case changes nothing a subscriber observes — it just avoids a
+/// wasted per-frame `Vec<u8>` on the common "streaming, no preview watcher"
+/// path. A free fn so the copy decision is testable without a live pipeline.
+fn publish_preview_au(
+    publisher: &broadcast::Sender<PreviewEvent>,
+    keyframe: bool,
+    pts_us: i64,
+    payload: &[u8],
+) -> bool {
+    if publisher.receiver_count() == 0 {
+        return false;
+    }
+    let _ = publisher.send(PreviewEvent::Au(AccessUnit::new(
+        keyframe,
+        pts_us,
+        payload.to_vec(),
+    )));
+    true
+}
+
 /// Pump the preview leg's H.264 appsink onto the shared preview bus: each buffer
 /// becomes a [`PreviewEvent::Au`] carrying its keyframe flag (a non-`DELTA_UNIT`
 /// buffer is a keyframe) and µs PTS. A send with no subscribers is dropped
@@ -54,6 +77,11 @@ pub(crate) fn attach_preview_publisher(
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                 if let Some(buffer) = sample.buffer() {
+                    // No consumer (no MSE muxer leg and no WS subscriber): skip the
+                    // readable map + per-frame copy entirely — nothing would receive it.
+                    if mse_src.is_none() && publisher.receiver_count() == 0 {
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
                     let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                     let pts_us = buffer
                         .pts()
@@ -71,11 +99,7 @@ pub(crate) fn attach_preview_publisher(
                             }
                             let _ = src.push_buffer(mbuf);
                         }
-                        let _ = publisher.send(PreviewEvent::Au(AccessUnit::new(
-                            keyframe,
-                            pts_us,
-                            map.as_slice().to_vec(),
-                        )));
+                        publish_preview_au(&publisher, keyframe, pts_us, map.as_slice());
                     }
                 }
                 Ok(gst::FlowSuccess::Ok)
@@ -208,5 +232,60 @@ pub(crate) fn build_idle_preview_pipeline(
         PlayOutcome::Playing => IdleBuildOutcome::Built(pipeline),
         PlayOutcome::Busy => IdleBuildOutcome::Failed(PreviewSourceFailure::DeviceBusy),
         PlayOutcome::Failed => IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_preview_au_skips_copy_without_subscriber() {
+        let (publisher, rx) = broadcast::channel(8);
+        drop(rx);
+        let copied = publish_preview_au(&publisher, true, 1_000, &[0xAB; 4096]);
+        assert!(
+            !copied,
+            "no subscriber: the per-frame payload copy is skipped"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_preview_au_delivers_byte_identical_to_subscriber() {
+        let (publisher, mut rx) = broadcast::channel(8);
+        let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        let copied = publish_preview_au(&publisher, true, 4_242, &payload);
+        assert!(copied, "a live subscriber: the AU is built and sent");
+        match rx.recv().await.expect("AU delivered") {
+            PreviewEvent::Au(au) => {
+                assert!(au.keyframe);
+                assert_eq!(au.pts_us, 4_242);
+                assert_eq!(au.data, payload, "payload delivered byte-identical");
+            }
+            other => panic!("expected an Au event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preview_au_copies_scale_with_subscriber_presence() {
+        const FRAMES: usize = 1_000;
+        let (publisher, rx) = broadcast::channel(FRAMES + 8);
+        drop(rx);
+        let no_sub: usize = (0..FRAMES)
+            .filter(|_| publish_preview_au(&publisher, false, 0, &[0u8; 1024]))
+            .count();
+        assert_eq!(
+            no_sub, 0,
+            "0 subscribers ⇒ 0 per-frame copies over {FRAMES}"
+        );
+
+        let _keep = publisher.subscribe();
+        let with_sub: usize = (0..FRAMES)
+            .filter(|_| publish_preview_au(&publisher, false, 0, &[0u8; 1024]))
+            .count();
+        assert_eq!(
+            with_sub, FRAMES,
+            "1 subscriber ⇒ 1 copy per frame (unchanged)"
+        );
     }
 }
