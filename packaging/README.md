@@ -28,9 +28,20 @@ consumed by `image-building-pipeline` (`v2/lib/fetch-debs.sh` `REPOS`).
 
 `srtla`, `gstreamer1.0-libuvch264src`, `libgstreamer1.0-0`,
 `libgstreamer-plugins-base1.0-0`, `gstreamer1.0-plugins-base`, `-good`, `-bad`
-(`rtmp2sink`, `mpegtsmux`), `-ugly` (`x264enc` generic path). Derived from the
-availability matrix in `crates/cerastream-transport/tests/check-gst-plugins.sh` +
+(`rtmp2sink`, `mpegtsmux`, plus `webrtcbin`/`dtls`/`srtp` for the WebRTC preview
+tier), `-ugly` (`x264enc` generic path), and **`gstreamer1.0-nice`** (libnice's
+GStreamer plugin — `nicesrc`/`nicesink`, the ICE agent `webrtcbin` needs; a
+*separate* Debian package, not part of `-bad`). Derived from the availability matrix
+in `crates/cerastream-transport/tests/check-gst-plugins.sh` +
 `docs/notes/gst-plugins-packaging.md`.
+
+The WebRTC preview media path (ADR-0006 §7/§8) requires five elements the device
+image must pass `gst-inspect-1.0` for: `webrtcbin` (`-bad`), `nicesrc`
+(`gstreamer1.0-nice`), `dtlssrtpenc` (`-bad` `dtls`), `srtpenc` (`-bad` `srtp`), and
+`rtph264pay` (`-good`). The `.deb` is built `--features webrtc` (WebRTC is the
+primary preview tier for Wave P); a missing element degrades a WebRTC session to a
+typed `webrtc-failed` and the client ladder falls back to MSE, but the image
+assertion list is a blocking CI/board gate so the gap is caught before the field.
 
 The UVC/DJI H.264 source element is depended on by its **published Debian package
 name** `gstreamer1.0-libuvch264src` (the GStreamer-plugin naming convention emitted by

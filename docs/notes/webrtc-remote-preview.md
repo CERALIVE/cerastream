@@ -74,13 +74,17 @@ ICE-connected, so the deadline elapses and the session is failed with a typed
 session slot is freed, releasing the `webrtcbin` resources (no leak). The sweep runs
 from the `run` supervision loop (`Engine::sweep_preview_timeouts`), no extra thread.
 
-## STUN config (TURN out of v1)
+## Host-ICE-only LAN policy (no STUN, no TURN — ADR-0006 §5)
 
-STUN comes from the unified config: `[preview] stun_server` (default the public
-`stun://stun.l.google.com:19302`). `None` is host-candidate-only (the unreachable
-path the ICE-failure test uses). **TURN is explicitly out of v1** — `StunConfig` has
-no TURN field and none is wired. Relayed (TURN) connectivity for hard-NAT remote
-peers is a documented follow-on, not a silent default.
+The device and browser share a LAN, so the remote tier gathers **host candidates
+only**: `[preview] stun_server` defaults to `None` (no STUN). STUN would add a public
+round-trip and a server-reflexive candidate that is useless on-LAN and leaks the
+public IP; **TURN is also out of scope** — `StunConfig` has no TURN field and none is
+wired. An explicit `stun://host:port` remains possible via config for a future
+non-LAN experiment, but it is never a default and never shipped on. The host-only
+default is proven by `host_only_stun_default_sets_no_stun_server` (config default is
+`None`) and, live, by `host_only_negotiation_emits_zero_srflx_candidates` (the
+localhost loop gathers zero `srflx` candidates).
 
 ## Environment gating (`webrtcbin`)
 

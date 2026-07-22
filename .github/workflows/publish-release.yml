@@ -136,6 +136,7 @@ jobs:
             libgnutls28-dev \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev \
             clang \
             libclang-dev
 
@@ -168,7 +169,7 @@ jobs:
       - name: Build cerastream (release, native ${{ matrix.arch }})
         run: |
           mkdir -p build-output/usr/bin
-          cargo build --release --locked -p cerastream
+          cargo build --release --locked -p cerastream --features webrtc
           install -Dm755 target/release/cerastream build-output/usr/bin/cerastream
           build-output/usr/bin/cerastream --version
 
@@ -255,6 +256,7 @@ jobs:
             --depends "gstreamer1.0-plugins-good" \
             --depends "gstreamer1.0-plugins-bad" \
             --depends "gstreamer1.0-plugins-ugly" \
+            --depends "gstreamer1.0-nice" \
             --provides "${IPC_VPKG}" \
             --provides "cerastream-engine" \
             --after-install packaging/postinst \

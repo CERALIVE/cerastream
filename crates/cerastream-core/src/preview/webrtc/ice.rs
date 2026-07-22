@@ -5,26 +5,17 @@
 //! features; the live `webrtcbin` wiring ([`WebrtcConsumer`]) is behind the
 //! `webrtc` feature and skips when the gst-plugins-bad element is absent.
 
-/// The default public STUN server (Google's well-known endpoint). Used when the
-/// unified config does not pin a STUN server.
-pub const DEFAULT_STUN_SERVER: &str = "stun://stun.l.google.com:19302";
-
 /// STUN configuration for the remote-preview `webrtcbin`.
 ///
-/// **TURN is intentionally out of v1** — there is no TURN field and none is
-/// wired. v1 covers same-NAT / STUN-reflexive LAN reachability only; relayed
-/// (TURN) connectivity is a documented follow-on, not a silent default.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// **Host-ICE-only LAN policy (ADR-0006 §5): the default is NO STUN.** The device
+/// and browser share a LAN, so host candidates are sufficient and lowest-latency;
+/// STUN would add a public round-trip and leak the public IP via a server-reflexive
+/// candidate that is useless on-LAN. **TURN is also out of scope** — there is no
+/// TURN field and none is wired. An explicit STUN URI remains possible via config
+/// for a future non-LAN experiment, but it is never a default and never shipped on.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StunConfig {
     server: Option<String>,
-}
-
-impl Default for StunConfig {
-    fn default() -> Self {
-        Self {
-            server: Some(DEFAULT_STUN_SERVER.to_string()),
-        }
-    }
 }
 
 impl StunConfig {
@@ -70,7 +61,7 @@ impl IceCandidate {
 }
 
 #[cfg(feature = "webrtc")]
-pub use live::{WebrtcConsumer, WebrtcConsumerError, WEBRTC_ELEMENT_NAMES};
+pub use live::{IceConnState, WebrtcConsumer, WebrtcConsumerError, WEBRTC_ELEMENT_NAMES};
 
 #[cfg(feature = "webrtc")]
 mod live {
@@ -91,6 +82,15 @@ mod live {
         "webrtc_pay",
         "webrtc_bin",
     ];
+
+    /// The terminal ICE connection outcomes the session driver acts on: media is
+    /// flowing ([`Connected`](IceConnState::Connected)) or the transport failed
+    /// ([`Failed`](IceConnState::Failed)). Intermediate states are not surfaced.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum IceConnState {
+        Connected,
+        Failed,
+    }
 
     /// A failure building or driving the live `webrtcbin` consumer.
     #[derive(Debug, Clone, thiserror::Error)]
@@ -244,6 +244,91 @@ mod live {
             );
         }
 
+        /// Fire `on_ready` when `webrtcbin` signals it needs negotiation (its
+        /// transceivers are set up and it is ready to produce the offer). Driving
+        /// `create_offer` from this callback is more robust than calling it eagerly,
+        /// since the sink pad caps have resolved by the time it fires.
+        pub fn on_negotiation_needed<F>(&self, on_ready: F)
+        where
+            F: Fn() + Send + Sync + 'static,
+        {
+            self.webrtcbin
+                .connect("on-negotiation-needed", false, move |_| {
+                    on_ready();
+                    None
+                });
+        }
+
+        /// Ask `webrtcbin` for an offer (cerastream is the offerer), set it as the
+        /// local description, and hand the offer SDP text to `on_offer`. This is the
+        /// standard `create-offer → set-local-description` media-producer flow; the
+        /// reply fires on a GStreamer thread, so `on_offer` runs off the caller.
+        pub fn create_offer<F>(&self, on_offer: F)
+        where
+            F: FnOnce(String) + Send + 'static,
+        {
+            let webrtcbin = self.webrtcbin.clone();
+            let promise = gst::Promise::with_change_func(move |reply| {
+                let Some(offer) = (match reply {
+                    Ok(Some(reply)) => reply
+                        .value("offer")
+                        .ok()
+                        .and_then(|v| v.get::<gst_webrtc::WebRTCSessionDescription>().ok()),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                webrtcbin
+                    .emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
+                if let Ok(sdp) = offer.sdp().as_text() {
+                    on_offer(sdp);
+                }
+            });
+            self.webrtcbin
+                .emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
+        }
+
+        /// Forward every locally gathered ICE candidate to `on_ice`. Under the
+        /// host-only default these are raw `typ host` candidates (no STUN).
+        pub fn on_local_ice<F>(&self, on_ice: F)
+        where
+            F: Fn(IceCandidate) + Send + Sync + 'static,
+        {
+            self.webrtcbin
+                .connect("on-ice-candidate", false, move |values| {
+                    let mline = values[1].get::<u32>().unwrap_or(0);
+                    let candidate = values[2].get::<String>().unwrap_or_default();
+                    if !candidate.is_empty() {
+                        on_ice(IceCandidate::new(mline, candidate));
+                    }
+                    None
+                });
+        }
+
+        /// Report the terminal ICE connection outcome (connected/completed → media
+        /// flowing; failed → tear down) to `on_state` as `webrtcbin`'s
+        /// `ice-connection-state` transitions.
+        pub fn on_ice_state<F>(&self, on_state: F)
+        where
+            F: Fn(IceConnState) + Send + Sync + 'static,
+        {
+            self.webrtcbin
+                .connect_notify(Some("ice-connection-state"), move |bin, _| {
+                    match bin
+                        .property::<gst_webrtc::WebRTCICEConnectionState>("ice-connection-state")
+                    {
+                        gst_webrtc::WebRTCICEConnectionState::Connected
+                        | gst_webrtc::WebRTCICEConnectionState::Completed => {
+                            on_state(IceConnState::Connected);
+                        }
+                        gst_webrtc::WebRTCICEConnectionState::Failed => {
+                            on_state(IceConnState::Failed);
+                        }
+                        _ => {}
+                    }
+                });
+        }
+
         /// Bring the sub-pipeline to `Null`, removing every `webrtcbin` element
         /// from the running graph and releasing all WebRTC resources.
         pub fn detach(self) {
@@ -263,12 +348,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stun_defaults_to_public_server_and_turn_is_absent() {
-        let cfg = StunConfig::default();
-        assert_eq!(cfg.server_uri(), Some(DEFAULT_STUN_SERVER));
-        assert!(DEFAULT_STUN_SERVER.starts_with("stun://"));
-        // disabled() is the host-candidate-only path the ICE-fail test uses.
-        assert_eq!(StunConfig::disabled().server_uri(), None);
+    fn stun_defaults_to_host_only_no_server_and_turn_is_absent() {
+        assert_eq!(StunConfig::default().server_uri(), None);
+        assert_eq!(StunConfig::disabled(), StunConfig::default());
         assert_eq!(
             StunConfig::new("stun://t:1").server_uri(),
             Some("stun://t:1")

@@ -17,25 +17,25 @@
 pub mod framing;
 pub mod idle;
 pub mod leg;
+pub mod leg_control;
 pub mod levels;
 pub mod server;
 pub mod session;
+pub mod teardown;
 pub mod webrtc;
 
 pub use framing::{mse_mime_from_init, AccessUnit, CodecConfig, Fmp4Segmenter, Fmp4Unit};
 pub use idle::{build_idle_preview_spec, mse_muxer_spec, IdlePreviewSpec};
 pub use leg::{splice_preview, PreviewEncode, PreviewLegSpec, PREVIEW_HEIGHT, PREVIEW_WIDTH};
+pub use leg_control::{LegControl, NoopLeg, PreviewActivation, PreviewSourceFailure};
 pub use levels::{AudioLevel, LevelThrottle};
-pub use server::{
-    preview_bind_port, LegControl, NoopLeg, PreviewActivation, PreviewEvent, PreviewServer,
-    PreviewSourceFailure, PreviewTimings,
-};
+pub use server::{preview_bind_port, PreviewEvent, PreviewServer};
 pub use session::{LegState, PreviewTier, SessionId, SessionRegistry};
+pub use teardown::PreviewTimings;
 pub use webrtc::{
     IceCandidate, PreviewFailureReason, RemoteSessionError, RemoteSessionEvent,
     RemoteSessionManager, SignalingAction, SignalingError, SignalingInput, SignalingMachine,
-    SignalingState, StunConfig, DEFAULT_MAX_REMOTE_SESSIONS, DEFAULT_STUN_SERVER,
-    ICE_FAILURE_TIMEOUT_MS,
+    SignalingState, StunConfig, DEFAULT_MAX_REMOTE_SESSIONS, ICE_FAILURE_TIMEOUT_MS,
 };
 
 #[cfg(feature = "gst")]
@@ -45,4 +45,4 @@ pub use idle::{IdleMseMuxer, IdlePreviewPipeline, PlayOutcome};
 pub use leg::PreviewLeg;
 
 #[cfg(feature = "webrtc")]
-pub use webrtc::{WebrtcConsumer, WebrtcConsumerError, WEBRTC_ELEMENT_NAMES};
+pub use webrtc::{IceConnState, WebrtcConsumer, WebrtcConsumerError, WEBRTC_ELEMENT_NAMES};

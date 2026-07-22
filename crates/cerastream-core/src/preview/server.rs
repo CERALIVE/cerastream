@@ -9,7 +9,7 @@
 //! to leave returns it to idle (zero idle cost).
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex as SyncMutex;
@@ -18,29 +18,26 @@ use tokio::sync::{broadcast, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::framing::{encode_au_frame, AccessUnit, CodecConfig};
+use super::leg_control::{LegControl, NoopLeg, PreviewActivation};
 use super::levels::AudioLevel;
 use super::session::{LegState, PreviewTier, SessionRegistry};
+use super::teardown::{PreviewShared, PreviewTimings};
+use super::webrtc::{RemoteSessionManager, StunConfig};
+#[cfg(feature = "webrtc")]
+use futures_util::stream::{SplitSink, SplitStream};
+#[cfg(feature = "webrtc")]
+use tokio_tungstenite::WebSocketStream;
+
+/// The split halves of one accepted preview WebSocket, threaded into the WebRTC
+/// signaling driver ([`super::webrtc::ws`], feature `webrtc`).
+#[cfg(feature = "webrtc")]
+pub(crate) type WsWrite = SplitSink<WebSocketStream<TcpStream>, Message>;
+#[cfg(feature = "webrtc")]
+pub(crate) type WsRead = SplitStream<WebSocketStream<TcpStream>>;
 
 /// Default fan-out buffer. A consumer that falls this far behind is lagged and
 /// silently skipped — preview tolerates dropped frames (leaky semantics).
 const BROADCAST_CAPACITY: usize = 256;
-
-/// Server-issued liveness ping cadence. A healthy preview viewer is application
-/// *silent* after `start` — it just renders the video it receives — so a dead or
-/// stale peer (a killed browser, a frozen tab) is detected by a missed pong
-/// deadline, NEVER by inbound inactivity (Todo 10 item 5).
-const PREVIEW_PING_INTERVAL: Duration = Duration::from_secs(5);
-
-/// A peer that answers no ping within this deadline is evicted and counts as a
-/// disconnect. ~10 s so a killed browser frees its consumer slot promptly and the
-/// idle pipeline can tear down (eviction + debounce ≈ 12 s to pipeline-NULL).
-const PREVIEW_PONG_DEADLINE: Duration = Duration::from_secs(10);
-
-/// The last consumer leaving tears the idle pipeline to NULL after only this short
-/// debounce — long enough solely to coalesce an *instant re-dial*. The 30 s
-/// "stopped watching" grace lives in the CLIENT (Todo 11); the engine keeps NO
-/// stacked server-side grace (Todo 10 item 5: single-owner teardown).
-const IDLE_TEARDOWN_DEBOUNCE: Duration = Duration::from_secs(2);
 
 /// The port the local preview WebSocket server should bind, or `None` when the
 /// bind is disabled. Preview is off when config disables it (`enabled = false`)
@@ -79,151 +76,6 @@ impl CodecConfig {
     }
 }
 
-/// A typed reason the on-demand idle preview could not produce frames for a
-/// connecting client. Emitted as a `{"type":"preview-error","reason":...}` text
-/// frame on the same control channel as `codec-config`; CeraUI (Todo 11) switches
-/// on `reason` to render a distinct, honest state instead of an endless
-/// "Connecting…".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreviewSourceFailure {
-    /// CeraUI has applied no capture device (`start` never carried an `input_id`).
-    NoSourceApplied,
-    /// The applied `input_id` matches no discovered device — an unknown id, or the
-    /// device was unplugged.
-    SourceUnavailable,
-    /// The capture device is already held elsewhere (V4L2 `EBUSY`).
-    DeviceBusy,
-    /// The preview pipeline failed to build or reach PLAYING for any other reason.
-    PipelineFailed,
-    /// A same-codec PASSTHROUGH stream is live: there is no engine encoder to tap,
-    /// so streaming preview is unavailable this iteration (decode-for-preview during
-    /// passthrough is a documented follow-up). CeraUI renders its own calm band.
-    PassthroughActive,
-}
-
-impl PreviewSourceFailure {
-    /// The stable wire string CeraUI switches on.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PreviewSourceFailure::NoSourceApplied => "no-source-applied",
-            PreviewSourceFailure::SourceUnavailable => "source-unavailable",
-            PreviewSourceFailure::DeviceBusy => "device-busy",
-            PreviewSourceFailure::PipelineFailed => "pipeline-failed",
-            PreviewSourceFailure::PassthroughActive => "passthrough-active",
-        }
-    }
-
-    /// The `type:"preview-error"` control-channel text frame for this failure.
-    #[must_use]
-    pub fn to_json(self) -> String {
-        serde_json::json!({ "type": "preview-error", "reason": self.as_str() }).to_string()
-    }
-}
-
-/// The outcome of activating the shared preview leg for a connecting consumer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreviewActivation {
-    /// Frames are (or will shortly be) produced — nothing to tell the client.
-    Active,
-    /// A typed failure the server emits to the client as a `preview-error` frame.
-    Failed(PreviewSourceFailure),
-}
-
-/// Activation hook for the shared encode leg. Implemented by the gst director
-/// ([`super::leg`] / the engine's preview director); a no-op in headless tests.
-pub trait LegControl: Send + Sync {
-    /// A consumer connected: bring the shared preview up, previewing the applied
-    /// capture device `input_id` (the client's resolved device id, or `None` when
-    /// none was applied / a reconnect omitted it). Returns a typed outcome so the
-    /// server can surface a failure to the client.
-    fn activate(&self, input_id: Option<&str>) -> PreviewActivation;
-    /// The last consumer left: return the shared preview to idle.
-    fn deactivate(&self);
-}
-
-/// A [`LegControl`] that does nothing — for hosts/tests without a live pipeline.
-pub struct NoopLeg;
-
-impl LegControl for NoopLeg {
-    fn activate(&self, _input_id: Option<&str>) -> PreviewActivation {
-        PreviewActivation::Active
-    }
-    fn deactivate(&self) {}
-}
-
-/// Per-connection preview timing knobs (server ping cadence, pong deadline, idle
-/// teardown debounce). Production uses [`PreviewTimings::default`]; tests inject
-/// short values to exercise eviction and teardown deterministically.
-#[derive(Debug, Clone, Copy)]
-pub struct PreviewTimings {
-    pub ping_interval: Duration,
-    pub pong_deadline: Duration,
-    pub teardown_debounce: Duration,
-}
-
-impl Default for PreviewTimings {
-    fn default() -> Self {
-        Self {
-            ping_interval: PREVIEW_PING_INTERVAL,
-            pong_deadline: PREVIEW_PONG_DEADLINE,
-            teardown_debounce: IDLE_TEARDOWN_DEBOUNCE,
-        }
-    }
-}
-
-/// Token-superseded debounce for the last-consumer idle teardown. Each last-leave
-/// issues a token that fires after the debounce; a re-connect cancels it, and a
-/// later leave issues a *newer* token that supersedes any older one. Pure and
-/// timer-free so the cancel/expiry decision is unit-testable (Todo 10 item 5).
-#[derive(Debug, Default)]
-struct TeardownDebounce {
-    pending: Option<u64>,
-    next: u64,
-}
-
-impl TeardownDebounce {
-    /// The last consumer left: issue a teardown token to fire after the debounce.
-    fn schedule(&mut self) -> u64 {
-        let token = self.next;
-        self.next += 1;
-        self.pending = Some(token);
-        token
-    }
-
-    /// A consumer (re)connected: cancel any pending teardown (an instant re-dial
-    /// keeps the still-warm idle pipeline).
-    fn cancel(&mut self) {
-        self.pending = None;
-    }
-
-    /// The scheduled task woke with `token`: is it still the current teardown (not
-    /// cancelled by a re-dial nor superseded by a later leave)?
-    fn should_fire(&self, token: u64) -> bool {
-        self.pending == Some(token)
-    }
-
-    /// Consume the fire so a duplicate wake cannot tear down twice.
-    fn fired(&mut self, token: u64) {
-        if self.pending == Some(token) {
-            self.pending = None;
-        }
-    }
-}
-
-/// Server-side state shared across a preview server's connections: the last applied
-/// device id (reused when a reconnect omits `input_id`) and the idle-teardown
-/// debounce. Guarded by a fast sync mutex, never held across an `.await`.
-#[derive(Default)]
-struct PreviewShared {
-    last_input_id: Option<String>,
-    teardown: TeardownDebounce,
-    /// The shared leg is activated across a whole consumer span, extended by the
-    /// teardown debounce — so a re-dial within the window reuses the warm pipeline
-    /// instead of re-activating. Cleared only when the debounced teardown fires.
-    leg_active: bool,
-}
-
 /// The preview WebSocket server. Construct, hand out [`PreviewServer::publisher`]
 /// to the encode leg, then [`PreviewServer::serve`] a bound listener.
 pub struct PreviewServer {
@@ -234,6 +86,12 @@ pub struct PreviewServer {
     registry: Arc<Mutex<SessionRegistry>>,
     shared: Arc<SyncMutex<PreviewShared>>,
     timings: PreviewTimings,
+    /// The authoritative WebRTC remote-session registry (ADR-0006 §4): concurrent
+    /// cap + per-session signaling FSM, shared across all preview-WS connections so
+    /// the cap holds device-wide. The dormant JSON-RPC path keeps its own manager.
+    remote_preview: Arc<SyncMutex<RemoteSessionManager>>,
+    /// STUN config handed to each session's `webrtcbin`; host-only by default.
+    stun: StunConfig,
 }
 
 impl PreviewServer {
@@ -256,6 +114,8 @@ impl PreviewServer {
             registry: Arc::new(Mutex::new(SessionRegistry::new())),
             shared: Arc::new(SyncMutex::new(PreviewShared::default())),
             timings: PreviewTimings::default(),
+            remote_preview: Arc::new(SyncMutex::new(RemoteSessionManager::new())),
+            stun: StunConfig::default(),
         }
     }
 
@@ -264,6 +124,17 @@ impl PreviewServer {
     #[must_use]
     pub fn with_timings(mut self, timings: PreviewTimings) -> Self {
         self.timings = timings;
+        self
+    }
+
+    /// Set the WebRTC remote-session cap and STUN config (`run.rs` passes the values
+    /// resolved from `[preview]`); tests inject a small cap to exercise the rejection.
+    #[must_use]
+    pub fn with_remote_preview(mut self, max_sessions: usize, stun: StunConfig) -> Self {
+        self.remote_preview = Arc::new(SyncMutex::new(RemoteSessionManager::with_capacity(
+            max_sessions.max(1),
+        )));
+        self.stun = stun;
         self
     }
 
@@ -292,6 +163,13 @@ impl PreviewServer {
         let (mut write, mut read) = ws.split();
 
         let (tier, input_id) = read_start(&mut read).await.ok_or(())?;
+
+        // A build without the `webrtc` feature cannot serve the WebRTC tier; close
+        // so the client tier ladder falls back to MSE rather than mis-serving it.
+        #[cfg(not(feature = "webrtc"))]
+        if tier == PreviewTier::Webrtc {
+            return Ok(());
+        }
 
         // A fresh `input_id` updates the applied source; a reconnect that omits it
         // reuses the stored value so the same device resumes. The leg stays
@@ -331,6 +209,23 @@ impl PreviewServer {
             {
                 let _ = write.send(Message::text(reason.to_json())).await;
             }
+        }
+
+        // WebRTC runs its own offer/answer + trickle-ICE signaling loop over this
+        // same WS (ADR-0006 §2) instead of the media render loop; it shares the leg
+        // activated above so its `webrtcbin` taps the one encode leg (no 2nd encode).
+        #[cfg(feature = "webrtc")]
+        if tier == PreviewTier::Webrtc {
+            super::webrtc::ws::run_session(
+                &mut write,
+                &mut read,
+                Arc::clone(&self.remote_preview),
+                self.stun.clone(),
+                self.tx.clone(),
+            )
+            .await;
+            self.finish_session(&session_id).await;
+            return Ok(());
         }
 
         let mut rx = self.tx.subscribe();
@@ -393,15 +288,21 @@ impl PreviewServer {
             }
         }
 
+        self.finish_session(&session_id).await;
+        Ok(())
+    }
+
+    /// Release a connection's shared-leg session slot and, if it was the last
+    /// consumer, schedule the debounced idle teardown. Shared by every tier.
+    async fn finish_session(self: &Arc<Self>, session_id: &super::session::SessionId) {
         let now_idle = {
             let mut reg = self.registry.lock().await;
-            reg.stop(&session_id);
+            reg.stop(session_id);
             reg.leg_state() == LegState::Idle
         };
         if now_idle {
-            Arc::clone(&self).schedule_idle_teardown();
+            Arc::clone(self).schedule_idle_teardown();
         }
-        Ok(())
     }
 
     /// The last consumer left: tear the idle pipeline to NULL after the short
@@ -557,10 +458,7 @@ fn parse_start(text: &str) -> StartFrame {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        parse_start, preview_bind_port, PreviewSourceFailure, PreviewTier, StartFrame,
-        TeardownDebounce,
-    };
+    use super::{parse_start, preview_bind_port, PreviewTier, StartFrame};
 
     #[test]
     fn enabled_with_port_binds_that_port() {
@@ -604,51 +502,5 @@ mod tests {
             StartFrame::NotStart
         ));
         assert!(matches!(parse_start("not json"), StartFrame::Malformed));
-    }
-
-    #[test]
-    fn failure_frames_carry_the_stable_wire_reason() {
-        let cases = [
-            (PreviewSourceFailure::NoSourceApplied, "no-source-applied"),
-            (
-                PreviewSourceFailure::SourceUnavailable,
-                "source-unavailable",
-            ),
-            (PreviewSourceFailure::DeviceBusy, "device-busy"),
-            (PreviewSourceFailure::PipelineFailed, "pipeline-failed"),
-        ];
-        for (failure, wire) in cases {
-            assert_eq!(failure.as_str(), wire);
-            let json: serde_json::Value =
-                serde_json::from_str(&failure.to_json()).expect("failure frame is valid json");
-            assert_eq!(json["type"], "preview-error");
-            assert_eq!(json["reason"], wire);
-        }
-    }
-
-    #[test]
-    fn teardown_debounce_fires_only_the_current_uncancelled_token() {
-        let mut d = TeardownDebounce::default();
-
-        // A scheduled teardown fires when its token wakes uncancelled.
-        let t0 = d.schedule();
-        assert!(d.should_fire(t0), "a fresh teardown fires on wake");
-
-        // A re-dial cancels it: the scheduled wake is now a no-op.
-        d.cancel();
-        assert!(
-            !d.should_fire(t0),
-            "an instant re-dial cancels the teardown"
-        );
-
-        // A later leave supersedes an older still-pending token.
-        let t1 = d.schedule();
-        let t2 = d.schedule();
-        assert!(!d.should_fire(t1), "an older token is superseded");
-        assert!(d.should_fire(t2), "only the newest token fires");
-
-        // Firing consumes it, so a duplicate wake cannot tear down twice.
-        d.fired(t2);
-        assert!(!d.should_fire(t2), "a fired teardown does not fire again");
     }
 }

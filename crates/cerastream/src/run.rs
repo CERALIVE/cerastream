@@ -26,7 +26,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cerastream_core::config::Config;
-use cerastream_core::preview::{preview_bind_port, PreviewServer, PREVIEW_HEIGHT, PREVIEW_WIDTH};
+use cerastream_core::preview::{
+    preview_bind_port, PreviewServer, StunConfig, PREVIEW_HEIGHT, PREVIEW_WIDTH,
+};
 use cerastream_core::sources::{DeviceMonitor, MonitorConfig};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::messages::PreviewAvailability;
@@ -75,6 +77,11 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     }
     let preview_enabled = cfg.preview.enabled;
     let preview_port = cfg.preview.port;
+    let preview_max_remote = cfg.preview.max_remote_sessions;
+    let preview_stun = match cfg.preview.stun_server.clone() {
+        Some(uri) => StunConfig::new(uri),
+        None => StunConfig::disabled(),
+    };
     let engine = Arc::new(Engine::new(cfg, platform));
 
     // Feed the engine's device registry from a live GstDeviceMonitor so
@@ -134,11 +141,14 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     let preview_serve = match preview_bind_port(preview_enabled, preview_port) {
         Some(port) => match runtime.block_on(TcpListener::bind(preview_listen_addr(port))) {
             Ok(listener) => {
-                let server = Arc::new(PreviewServer::with_leg(
-                    PREVIEW_WIDTH,
-                    PREVIEW_HEIGHT,
-                    engine.preview_leg_control(),
-                ));
+                let server = Arc::new(
+                    PreviewServer::with_leg(
+                        PREVIEW_WIDTH,
+                        PREVIEW_HEIGHT,
+                        engine.preview_leg_control(),
+                    )
+                    .with_remote_preview(preview_max_remote, preview_stun),
+                );
                 engine.set_preview_publisher(server.publisher());
                 engine.set_preview_availability(PreviewAvailability {
                     enabled: preview_enabled,
