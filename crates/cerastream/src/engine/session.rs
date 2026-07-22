@@ -332,6 +332,8 @@ impl Engine {
             drain_first_packet: false,
             gop_probe_outcome: "eligible",
             gop_probe_ms: Some(gop_probe_ms),
+            degraded_inputs: Vec::new(),
+            rebind: None,
         })
     }
 }

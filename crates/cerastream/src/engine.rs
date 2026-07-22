@@ -65,6 +65,8 @@ mod audio_meter;
 mod buffering;
 mod build;
 mod capture;
+mod capture_rebind;
+mod capture_resilience;
 mod devices;
 mod encode;
 mod hardware;
@@ -183,9 +185,17 @@ struct SwitchMetrics {
     last_gap_ms: Option<f64>,
 }
 
-struct Leg {
+pub(crate) struct Leg {
     id: String,
     sink_pad: gst::Pad,
+    /// The leg's source-subtree elements, retained so a mid-stream capture-leg
+    /// teardown (a vanished device) can bring them to NULL and drop them from the
+    /// pipeline. Populated for capture legs; empty for the test-pattern and
+    /// network legs, which are never hotplug-reconciled.
+    elements: Vec<gst::Element>,
+    /// Whether this is a device-backed capture leg (subject to hotplug rebind),
+    /// as opposed to a test-pattern fallback or a network ingest leg.
+    is_capture: bool,
 }
 
 /// A live, streaming session: pipeline + transport + control threads.
@@ -285,6 +295,16 @@ pub(crate) struct Session {
     /// The GOP-preflight duration in ms when a probe ran; `None` when skipped.
     /// Reported as `active_encode.gop_probe_ms`.
     gop_probe_ms: Option<u64>,
+    /// Capture inputs currently degraded (signal-less at start, or vanished
+    /// mid-stream): they are absent from [`Self::legs`] but retain their device id
+    /// so the hotplug rebind can restore them (Todo 35). The stream continues on
+    /// the remaining legs; this list is the "degraded, not dead" record surfaced
+    /// as a non-fatal `Event::Error` notice.
+    degraded_inputs: Vec<String>,
+    /// The context the mid-stream rebind re-splices a returned device's leg with —
+    /// `Some` only for a capture-leg transcode session, `None` for test-pattern,
+    /// network, and passthrough sessions (which are never hotplug-reconciled).
+    rebind: Option<capture_rebind::CaptureRebindCtx>,
 }
 
 impl Session {
@@ -393,6 +413,8 @@ impl Session {
             drain_first_packet: false,
             gop_probe_outcome: "skipped",
             gop_probe_ms: None,
+            degraded_inputs: Vec::new(),
+            rebind: None,
         }
     }
 
@@ -417,6 +439,21 @@ impl Session {
 /// [`Engine::test_session_factory`]); production always uses `build_session`.
 #[cfg(test)]
 type SessionFactory = dyn Fn() -> Result<Session, EngineError> + Send + Sync;
+
+/// Test hook that stands in for the real probe-then-splice of one capture leg:
+/// `Ok(Some(_))` = playable and spliced, `Ok(None)` = signal-less (degrade),
+/// `Err` = a build failure. Keyed by device id so the degrade/rebind paths run
+/// without hardware; production uses [`capture::probe_capture_leg_spec`] +
+/// [`capture::realize_capture_leg`].
+#[cfg(test)]
+type LegRealizer = dyn Fn(
+        &gst::Pipeline,
+        &gst::Element,
+        &str,
+        usize,
+    ) -> Result<Option<self::capture::RealizedCaptureLeg>, EngineError>
+    + Send
+    + Sync;
 
 /// Run a session's blocking [`Session::teardown`] (thread joins + the GStreamer
 /// NULL transition + transport close) on a `spawn_blocking` thread, so the async
@@ -501,6 +538,12 @@ pub struct Engine {
     /// GStreamer/transport assembly. Never compiled into the shipped binary.
     #[cfg(test)]
     test_session_factory: Mutex<Option<Arc<SessionFactory>>>,
+    /// Test seam: when set, one capture leg's probe-then-splice is delegated to
+    /// this hook (keyed by device id) instead of the real GStreamer probe/splice,
+    /// so the degrade/rebind paths run without hardware. Never in the shipped
+    /// binary.
+    #[cfg(test)]
+    test_leg_realizer: Mutex<Option<Arc<LegRealizer>>>,
 }
 
 impl Engine {
@@ -539,6 +582,8 @@ impl Engine {
             lifecycle: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_session_factory: Mutex::new(None),
+            #[cfg(test)]
+            test_leg_realizer: Mutex::new(None),
         }
     }
 

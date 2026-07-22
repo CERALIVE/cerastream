@@ -20,6 +20,7 @@ use cerastream_ipc::messages::{
 use cerastream_transport::PAYLOAD_FULL;
 
 use super::audio::audio_actuator_loop;
+use super::capture_rebind::capture_degraded_notice;
 use super::encode::{set_encoder_bitrate, streaming_status};
 use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, kbps_to_bps_i32};
 use super::preview_leg::CaptureLeaseError;
@@ -137,6 +138,10 @@ impl Engine {
         let active = session.active.clone();
         let active_profile = session.active_profile.clone();
         let active_encode = session.active_encode();
+        // A signal-less leg degraded at start: the stream reached PLAYING on the
+        // remaining legs, so surface each dropped input as a non-fatal notice
+        // (degraded, not dead) once the streaming status is out.
+        let degraded = session.degraded_inputs.clone();
         let session_id;
         {
             let mut inner = self.inner.lock();
@@ -152,6 +157,9 @@ impl Engine {
             active_profile,
             active_encode,
         ));
+        for input in &degraded {
+            self.publish(capture_degraded_notice(input, "no signal at start"));
+        }
 
         Ok(StartResult {
             session_id,

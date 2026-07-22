@@ -18,9 +18,27 @@
 //! against the hotplug registry with fake device events.
 
 use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+
+use cerastream_core::config::Config;
+use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, NullSink};
+use cerastream_hal::HardwareKind;
+use cerastream_ipc::engine::EngineControl;
+use cerastream_ipc::error::{EngineError, ProcessErrorCode};
+use cerastream_ipc::events::{Event, EventEnvelope};
+use cerastream_ipc::messages::{
+    BalancerAlgorithm, BitrateConfig as IpcBitrate, SrtConfig, StartParams, StreamState,
+    VideoPassthrough,
+};
+use cerastream_ipc::EventBus;
+use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+
+use super::capture::RealizedCaptureLeg;
+use super::{Engine, Session, OUTPUT_CAPS};
 
 /// The program output caps every leg is reconciled to (mirrors [`super::OUTPUT_CAPS`]).
 const CAPS: &str = "video/x-raw,format=I420,width=320,height=240,framerate=30/1";
@@ -146,5 +164,307 @@ fn characterization_signal_less_leg_is_fatal_to_whole_pipeline_current_behavior(
         "CHARACTERIZATION: a single signal-less leg is fatal — the whole \
          pipeline fails PLAYING even though the healthy leg is fine (the bug \
          Todo 35 fixes by degrading the dead leg instead of failing the start)",
+    );
+}
+
+// === behavior tests (the fix) ===
+
+/// Realize a playable capture leg for the test leg-realizer: a `videotestsrc`
+/// chain reconciled to the program output caps, spliced onto the live switch. It
+/// stands in for a real device that reaches PLAYING, hardware-free, so the
+/// degrade/rebind paths run in CI.
+fn realize_fake_playable(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    index: usize,
+) -> Result<RealizedCaptureLeg, EngineError> {
+    let src = gst::ElementFactory::make("videotestsrc")
+        .property("is-live", true)
+        .build()
+        .map_err(|e| EngineError::Internal(format!("videotestsrc: {e}")))?;
+    let convert = gst::ElementFactory::make("videoconvert").build().unwrap();
+    let scale = gst::ElementFactory::make("videoscale").build().unwrap();
+    let rate = gst::ElementFactory::make("videorate").build().unwrap();
+    let capsfilter = gst::ElementFactory::make("capsfilter")
+        .property("caps", gst::Caps::from_str(OUTPUT_CAPS).unwrap())
+        .build()
+        .unwrap();
+    let queue = gst::ElementFactory::make("queue").build().unwrap();
+    let elements = vec![src, convert, scale, rate, capsfilter, queue];
+    pipeline
+        .add_many(elements.iter())
+        .map_err(|e| EngineError::Internal(format!("add fake leg: {e}")))?;
+    gst::Element::link_many(elements.iter())
+        .map_err(|e| EngineError::Internal(format!("link fake leg: {e}")))?;
+    let sink_pad = switch
+        .request_pad_simple("sink_%u")
+        .ok_or_else(|| EngineError::Internal("switch denied a sink pad".to_string()))?;
+    sink_pad.set_property("priority", u32::try_from(index).unwrap_or(u32::MAX));
+    elements
+        .last()
+        .unwrap()
+        .static_pad("src")
+        .unwrap()
+        .link(&sink_pad)
+        .map_err(|e| EngineError::Internal(format!("link fake leg into switch: {e}")))?;
+    Ok(RealizedCaptureLeg { sink_pad, elements })
+}
+
+/// A leg-realizer keyed by device id: ids in `signal_less` return `Ok(None)`
+/// (degrade), every other id realizes a playable stand-in leg.
+fn realizer_marking(signal_less: &'static [&'static str]) -> Arc<super::LegRealizer> {
+    Arc::new(move |pipeline, switch, id, index| {
+        if signal_less.contains(&id) {
+            Ok(None)
+        } else {
+            realize_fake_playable(pipeline, switch, index).map(Some)
+        }
+    })
+}
+
+fn registry(devices: Vec<DiscoveredDevice>) -> DeviceRegistry {
+    let mut r = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+    let now = Instant::now();
+    for d in devices {
+        r.observe_added(d, now);
+    }
+    r.flush(now);
+    r
+}
+
+fn capture_start_params() -> StartParams {
+    StartParams {
+        pipeline: "auto".to_string(),
+        srt: SrtConfig {
+            host: "127.0.0.1".to_string(),
+            port: 9000,
+            streamid: None,
+            latency_ms: 200,
+            latency_max_ms: None,
+            reduced_packet_size: None,
+            fec: None,
+            receiver_supports_fec: false,
+        },
+        bitrate: IpcBitrate {
+            min_bitrate: 500,
+            max_bitrate: 6000,
+            balancer: BalancerAlgorithm::Adaptive,
+        },
+        input_id: None,
+        codec: None,
+        resolution: None,
+        framerate: None,
+        audio: None,
+        video_passthrough: Some(VideoPassthrough::Off),
+    }
+}
+
+fn drain_error_reasons(
+    rx: &mut tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    while let Ok(env) = rx.try_recv() {
+        if let Event::Error {
+            reason: Some(reason),
+            ..
+        } = &env.params
+        {
+            reasons.push(reason.clone());
+        }
+    }
+    reasons
+}
+
+/// A signal-less capture leg no longer fails the start when another leg can play:
+/// the HDMI leg degrades, the USB leg carries the stream, and the build returns a
+/// session (the exact scenario the characterization proved was fatal before).
+#[test]
+fn signal_less_start_survives_degraded_with_a_playable_leg() {
+    if gst::init().is_err() {
+        eprintln!("SKIP signal_less_start_survives: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&["hdmi"]));
+    *engine.device_registry.lock().unwrap() = registry(vec![
+        DiscoveredDevice::video("USB Capture", "usb"),
+        DiscoveredDevice::video("HDMI", "hdmi"),
+    ]);
+
+    let mut session = engine
+        .build_session(&capture_start_params())
+        .expect("a signal-less leg degrades instead of failing the start");
+
+    assert!(
+        session.degraded_inputs.iter().any(|d| d == "hdmi"),
+        "the signal-less HDMI leg is recorded degraded",
+    );
+    assert!(
+        session.legs.iter().any(|l| l.id == "usb" && l.is_capture),
+        "the playable USB leg carries the stream",
+    );
+    assert!(
+        !session.legs.iter().any(|l| l.id == "hdmi"),
+        "the signal-less leg is not spliced into the graph",
+    );
+    let _ = session.pipeline.set_state(gst::State::Null);
+    session.teardown();
+}
+
+/// The negative case (semantics preserved): when the ONLY requested source is
+/// signal-less and no other capture leg can play, the start still fails with the
+/// typed `capture-source-unavailable` error — the degraded policy does NOT apply.
+#[test]
+fn only_source_missing_keeps_the_typed_start_failure() {
+    if gst::init().is_err() {
+        eprintln!("SKIP only_source_missing: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&["hdmi"]));
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("HDMI", "hdmi")]);
+
+    match engine.build_session(&capture_start_params()) {
+        Err(EngineError::ParamsInvalid(msg)) => assert!(
+            msg.contains("capture-source-unavailable"),
+            "typed capture-source-unavailable, got: {msg}",
+        ),
+        Err(other) => panic!("expected a typed ParamsInvalid, got {other:?}"),
+        Ok(_) => panic!("only-source-missing must NOT build a session"),
+    }
+}
+
+/// Mid-stream: a device that vanishes is torn down (degraded), and when it
+/// returns and probes playable it rejoins — driven by fake hotplug registry
+/// states through `capture_rebind_tick`, with the degraded/rejoin notices
+/// published on the event bus.
+#[test]
+fn mid_stream_vanish_then_return_rejoins_the_leg() {
+    if gst::init().is_err() {
+        eprintln!("SKIP mid_stream_vanish_then_return: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let bus = EventBus::new();
+    engine.set_bus(bus.clone());
+    let mut rx = bus.subscribe();
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("USB Capture", "usb")]);
+
+    let session = engine
+        .build_session(&capture_start_params())
+        .expect("a playable capture start builds");
+    assert!(session.legs.iter().any(|l| l.id == "usb" && l.is_capture));
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.state = StreamState::Streaming;
+    }
+
+    // The USB device vanishes: its leg is torn down and recorded degraded.
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    engine.capture_rebind_tick();
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert!(
+            !session.legs.iter().any(|l| l.id == "usb"),
+            "the vanished leg is torn down",
+        );
+        assert!(
+            session.degraded_inputs.iter().any(|d| d == "usb"),
+            "the vanished device is recorded degraded",
+        );
+    }
+    let vanish_notices = drain_error_reasons(&mut rx);
+    assert!(
+        vanish_notices
+            .iter()
+            .any(|r| r.contains("usb") && r.contains("vanished")),
+        "a degraded notice names the vanished input, got: {vanish_notices:?}",
+    );
+
+    // The USB device returns and probes playable: the leg rejoins.
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("USB Capture", "usb")]);
+    engine.capture_rebind_tick();
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert!(
+            session.legs.iter().any(|l| l.id == "usb" && l.is_capture),
+            "the returned device rejoins as a live leg",
+        );
+        assert!(
+            !session.degraded_inputs.iter().any(|d| d == "usb"),
+            "the rejoined device is no longer degraded",
+        );
+    }
+    let rejoin_notices = drain_error_reasons(&mut rx);
+    assert!(
+        rejoin_notices
+            .iter()
+            .any(|r| r.contains("usb") && r.contains("rejoined")),
+        "a rejoin notice names the returned input, got: {rejoin_notices:?}",
+    );
+
+    let session = engine.inner.lock().session.take();
+    if let Some(mut session) = session {
+        let _ = session.pipeline.set_state(gst::State::Null);
+        session.teardown();
+    }
+}
+
+/// A stub transport that connects cleanly, so the lifecycle `start` reaches
+/// PLAYING on a fake session and its degraded-input notices are observable.
+struct ConnectingTransport;
+impl Transport for ConnectingTransport {
+    fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
+        Ok(())
+    }
+    fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        Ok(payload.len())
+    }
+    fn stats(&self) -> Result<TransportStats, TransportError> {
+        Err(TransportError::NotConnected)
+    }
+    fn stop(&self) {}
+}
+
+/// The degraded set is visible at start: `start` publishes a non-fatal
+/// `CaptureVideoError` notice per degraded input once the stream is up — the
+/// "degraded, not dead" surface a health consumer renders.
+#[tokio::test]
+async fn degraded_inputs_publish_a_notice_at_start() {
+    let _ = gst::init();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let bus = EventBus::new();
+    engine.set_bus(bus.clone());
+    let mut rx = bus.subscribe();
+    engine.set_test_session_factory(Arc::new(|| {
+        let mut session = Session::fake(Arc::new(ConnectingTransport));
+        session.degraded_inputs = vec!["hdmi".to_string()];
+        Ok(session)
+    }));
+
+    EngineControl::start(&engine, capture_start_params())
+        .await
+        .expect("a degraded fake session starts");
+
+    let mut saw_notice = false;
+    while let Ok(env) = rx.try_recv() {
+        if let Event::Error { code, reason, .. } = &env.params {
+            if *code == ProcessErrorCode::CaptureVideoError
+                && reason.as_ref().is_some_and(|r| r.contains("hdmi"))
+            {
+                saw_notice = true;
+            }
+        }
+    }
+    assert!(
+        saw_notice,
+        "start publishes a degraded-input notice for hdmi"
     );
 }

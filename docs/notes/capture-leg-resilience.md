@@ -32,12 +32,18 @@ never capture: a mid-stream device vanish is not repaired at all.
 
 Pre-flight each capture leg's readiness BEFORE splicing it into the program
 pipeline, mirroring the existing device pre-flight `probe_alsa_open`
-(`engine/audio.rs`) and the GOP probe (`engine/probe.rs`). A leg that cannot
-reach PLAYING (missing signal) is NOT spliced into the live graph — it degrades
-to a placeholder. The always-present test-pattern fallback legs (`LEG_A`/`LEG_B`)
-provide pattern fill per the current mixer semantics, so the stream continues on
-the remaining legs. Because only playable legs ever enter the program pipeline,
-the whole-pipeline PLAYING transition can no longer fail on a dead leg.
+(`engine/audio.rs`) and the GOP probe (`engine/probe.rs`). The probe realizes the
+leg's source chain into a throwaway pipeline feeding an `appsink` and requires an
+actual FRAME within a bound — NOT merely the PLAYING state. This is load-bearing:
+a signal-less `rk_hdmirx` v4l2src negotiates its advertised caps and reaches
+PLAYING while emitting no frames (confirmed on the board), so a "reached PLAYING"
+check alone would mis-classify a dead HDMI input as playable and leave the stream
+frozen on it. A leg that yields no frame is NOT spliced into the live graph — it
+degrades to a placeholder. The always-present test-pattern fallback legs
+(`LEG_A`/`LEG_B`) provide pattern fill per the current mixer semantics, so the
+stream continues on the remaining legs. Because only frame-producing legs ever
+enter the program pipeline, the whole-pipeline PLAYING transition can no longer
+fail (or freeze) on a dead leg.
 
 The degrade/fatal decision is a PURE function, `plan_capture_start`, over each
 capture leg's readiness (`engine/capture_resilience.rs`):

@@ -1,0 +1,321 @@
+//! Mid-stream capture-leg rebind (Todo 35, L6): the run-loop tick that reconciles
+//! the live session's capture legs against the hotplug `DeviceRegistry` — tearing
+//! down a leg whose device vanished and re-splicing a degraded device that
+//! returned, under a bounded attempt budget. It reuses the SAME device-monitor
+//! stream `list-devices` and the audio meter consume; there is no parallel
+//! hotplug mechanism. `docs/notes/capture-leg-resilience.md` records the policy.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+
+use cerastream_core::graph::{Overrides, VideoCodec};
+use cerastream_core::sources::DiscoveredDevice;
+use cerastream_hal::HardwareKind;
+use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::events::Event;
+
+use super::capture::{
+    capture_leg_spec, probe_capture_leg_spec, realize_capture_leg, CaptureIntent, CaptureLegBuild,
+    RealizedCaptureLeg,
+};
+use super::capture_resilience::{
+    plan_capture_start, reconcile_capture_legs, CaptureLegOutcome, CaptureStartPlan, LegReadiness,
+};
+use super::devices::capture_video_devices;
+use super::{Engine, Leg, Session};
+
+/// The pre-flight probe bound at start (the full negotiation budget, matching the
+/// audio `probe_alsa_open`); the mid-stream rebind uses a shorter bound so the
+/// supervision-loop tick that probes a returned device stays responsive.
+const START_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const REBIND_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The owned build context a capture-leg transcode session keeps so the rebind can
+/// re-splice a returned device's leg with the same parameters the start used, plus
+/// the per-device attempt counter that bounds the rebind loop.
+pub(crate) struct CaptureRebindCtx {
+    pub out_caps: String,
+    pub intent: CaptureIntent,
+    pub overrides: Overrides,
+    pub platform: HardwareKind,
+    pub video: VideoCodec,
+    pub attempts: BTreeMap<String, u32>,
+}
+
+impl CaptureRebindCtx {
+    pub(crate) fn leg_build(&self) -> CaptureLegBuild<'_> {
+        CaptureLegBuild {
+            out_caps: &self.out_caps,
+            intent: self.intent,
+            overrides: &self.overrides,
+            platform: self.platform,
+            video: self.video,
+        }
+    }
+}
+
+/// The non-fatal `Event::Error` notice a health consumer renders as
+/// DEGRADED-not-dead when a capture input drops out (signal-less at start, or
+/// vanished mid-stream) — the "degraded state is visible" contract.
+pub(crate) fn capture_degraded_notice(id: &str, why: &str) -> Event {
+    Event::Error {
+        seq: 0,
+        code: ProcessErrorCode::CaptureVideoError,
+        source: ProcessErrorSource::Engine,
+        reason: Some(format!(
+            "capture input '{id}' unavailable ({why}); streaming continues on remaining inputs"
+        )),
+    }
+}
+
+/// The notice published when a previously-degraded capture input rejoins.
+pub(crate) fn capture_rejoined_notice(id: &str) -> Event {
+    Event::Error {
+        seq: 0,
+        code: ProcessErrorCode::CaptureVideoError,
+        source: ProcessErrorSource::Engine,
+        reason: Some(format!("capture input '{id}' rejoined after returning")),
+    }
+}
+
+impl Session {
+    /// Tear one capture leg's source subtree down: unlink and release its
+    /// `fallbackswitch` pad, bring its elements to NULL, drop them from the
+    /// pipeline, and forget the leg. Best-effort — a vanished device's elements
+    /// may already be in an error state.
+    fn teardown_capture_leg(&mut self, id: &str) {
+        let Some(pos) = self.legs.iter().position(|l| l.id == id) else {
+            return;
+        };
+        let leg = self.legs.remove(pos);
+        if let Some(peer) = leg.sink_pad.peer() {
+            let _ = peer.unlink(&leg.sink_pad);
+        }
+        if let Some(switch) = &self.switch {
+            switch.release_request_pad(&leg.sink_pad);
+        }
+        for element in &leg.elements {
+            let _ = element.set_state(gst::State::Null);
+            let _ = self.pipeline.remove(element);
+        }
+        let _ = self.switch_engine.source_lost(id);
+    }
+}
+
+impl Engine {
+    /// Probe one capture leg to PLAYING readiness and, when playable, splice it —
+    /// the production probe-then-splice the degrade/rebind paths share. `Ok(None)`
+    /// means signal-less (degrade), `Err` a build failure. Delegated to the test
+    /// realizer when one is installed so the behavior runs without hardware.
+    pub(crate) fn realize_capture_leg_probed(
+        &self,
+        pipeline: &gst::Pipeline,
+        switch: &gst::Element,
+        build: &CaptureLegBuild,
+        device: &DiscoveredDevice,
+        index: usize,
+        timeout: Duration,
+    ) -> Result<Option<RealizedCaptureLeg>, EngineError> {
+        #[cfg(test)]
+        if let Some(realizer) = self.test_leg_realizer.lock().clone() {
+            return realizer(pipeline, switch, &device.id, index);
+        }
+        let spec = capture_leg_spec(build, device)?;
+        match probe_capture_leg_spec(&spec, timeout)? {
+            LegReadiness::SignalLess => Ok(None),
+            LegReadiness::Playable => realize_capture_leg(pipeline, switch, &spec, index).map(Some),
+        }
+    }
+
+    /// Probe and splice the discoverable capture legs, applying the degrade policy
+    /// (Todo 35): playable legs are pushed onto `legs`; the signal-less ids are
+    /// returned as the degraded set. A build failure of the explicitly-selected
+    /// device stays fatal; when NO capture leg can play the typed
+    /// `capture-source-unavailable` error is returned (only-source-missing).
+    pub(crate) fn splice_capture_legs(
+        &self,
+        pipeline: &gst::Pipeline,
+        switch: &gst::Element,
+        build: &CaptureLegBuild,
+        devices: &[DiscoveredDevice],
+        selected: Option<&str>,
+        legs: &mut Vec<Leg>,
+    ) -> Result<Vec<String>, EngineError> {
+        let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
+        for device in devices {
+            match self.realize_capture_leg_probed(
+                pipeline,
+                switch,
+                build,
+                device,
+                legs.len(),
+                START_PROBE_TIMEOUT,
+            ) {
+                Ok(Some(realized)) => {
+                    legs.push(Leg {
+                        id: device.id.clone(),
+                        sink_pad: realized.sink_pad,
+                        elements: realized.elements,
+                        is_capture: true,
+                    });
+                    outcomes.push(CaptureLegOutcome::playable(device.id.clone()));
+                }
+                Ok(None) => outcomes.push(CaptureLegOutcome::signal_less(device.id.clone())),
+                Err(e) if selected == Some(device.id.as_str()) => return Err(e),
+                Err(e) => eprintln!("capture device '{}' unavailable, skipping: {e}", device.id),
+            }
+        }
+        match plan_capture_start(&outcomes) {
+            CaptureStartPlan::Fatal { unavailable } => Err(EngineError::ParamsInvalid(format!(
+                "capture-source-unavailable: no capture input reached PLAYING \
+                 (signal-less: {})",
+                unavailable.join(", ")
+            ))),
+            CaptureStartPlan::Degraded { degraded } => Ok(degraded),
+            CaptureStartPlan::Proceed => Ok(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_leg_realizer(&self, realizer: std::sync::Arc<super::LegRealizer>) {
+        *self.test_leg_realizer.lock() = Some(realizer);
+    }
+
+    /// Reconcile the live session's capture legs against the hotplug registry:
+    /// tear down a leg whose device vanished (degrade + fail over to the remaining
+    /// legs / pattern fill) and re-splice a degraded device that returned and
+    /// probes playable, bounded by the per-device attempt budget. Idle/passthrough/
+    /// test-pattern sessions (no rebind context) are a no-op. Driven from `run.rs`.
+    pub fn capture_rebind_tick(&self) {
+        let present: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
+        let present_ids: Vec<String> = present.iter().map(|d| d.id.clone()).collect();
+
+        let mut notices: Vec<Event> = Vec::new();
+        {
+            let mut inner = self.inner.lock();
+            let Some(session) = inner.session.as_mut() else {
+                return;
+            };
+            if session.rebind.is_none() {
+                return;
+            }
+
+            let live_capture: Vec<String> = session
+                .legs
+                .iter()
+                .filter(|l| l.is_capture)
+                .map(|l| l.id.clone())
+                .collect();
+            let actions = reconcile_capture_legs(
+                &live_capture,
+                &session.degraded_inputs,
+                &present_ids,
+                |id| {
+                    session
+                        .rebind
+                        .as_ref()
+                        .and_then(|c| c.attempts.get(id).copied())
+                        .unwrap_or(0)
+                },
+            );
+
+            for id in &actions.teardown {
+                session.teardown_capture_leg(id);
+                if !session.degraded_inputs.iter().any(|d| d == id) {
+                    session.degraded_inputs.push(id.clone());
+                }
+                notices.push(capture_degraded_notice(id, "device vanished mid-stream"));
+            }
+            if actions.teardown.iter().any(|id| id == &session.active) {
+                session.repoint_active_to_first_leg();
+            }
+
+            for id in &actions.rebind {
+                let Some(device) = present.iter().find(|d| &d.id == id) else {
+                    continue;
+                };
+                if self.rebind_one(session, device) {
+                    notices.push(capture_rejoined_notice(id));
+                }
+            }
+        }
+        for notice in notices {
+            self.publish(notice);
+        }
+    }
+
+    /// Probe-and-re-splice one returned device onto the live switch. Returns
+    /// `true` when it rejoined. On failure the per-device attempt counter is bumped
+    /// so a device stuck below readiness eventually stops being retried.
+    fn rebind_one(&self, session: &mut Session, device: &DiscoveredDevice) -> bool {
+        let Some(switch) = session.switch.clone() else {
+            return false;
+        };
+        let pipeline = session.pipeline.clone();
+        let index = session.legs.len();
+        let build = session
+            .rebind
+            .as_ref()
+            .expect("rebind ctx present in the tick")
+            .leg_build();
+        let realized = self.realize_capture_leg_probed(
+            &pipeline,
+            &switch,
+            &build,
+            device,
+            index,
+            REBIND_PROBE_TIMEOUT,
+        );
+        match realized {
+            Ok(Some(leg)) => {
+                for element in &leg.elements {
+                    let _ = element.sync_state_with_parent();
+                }
+                session.legs.push(Leg {
+                    id: device.id.clone(),
+                    sink_pad: leg.sink_pad,
+                    elements: leg.elements,
+                    is_capture: true,
+                });
+                if session.switch_engine.state(&device.id).is_some() {
+                    let _ = session.switch_engine.source_reattached(&device.id);
+                } else {
+                    let _ = session
+                        .switch_engine
+                        .add_source(&device.id)
+                        .and_then(|_| session.switch_engine.pre_rolled(&device.id));
+                }
+                session.degraded_inputs.retain(|d| d != &device.id);
+                if let Some(ctx) = session.rebind.as_mut() {
+                    ctx.attempts.remove(&device.id);
+                }
+                true
+            }
+            _ => {
+                if let Some(ctx) = session.rebind.as_mut() {
+                    *ctx.attempts.entry(device.id.clone()).or_insert(0) += 1;
+                }
+                false
+            }
+        }
+    }
+}
+
+impl Session {
+    /// Point the active input at the first still-present leg after the active leg
+    /// was torn down — the fallbackswitch fail-over the degrade relies on.
+    fn repoint_active_to_first_leg(&mut self) {
+        let Some(first) = self.legs.first().map(|l| l.id.clone()) else {
+            return;
+        };
+        let pad = self.leg_pad(&first).cloned();
+        if let (Some(switch), Some(pad)) = (&self.switch, pad) {
+            switch.set_property("active-pad", &pad);
+        }
+        let _ = self.switch_engine.switch_to(&first);
+        self.active = first;
+    }
+}
