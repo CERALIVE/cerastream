@@ -206,7 +206,18 @@ impl IpcServer {
                         *sub = Some(self.bus.subscribe());
                         *topics = subscribed;
                         debug!(count = topics.len(), "client subscribed to event topics");
-                        write_line(write, &Response::new(id, result)).await
+                        write_line(write, &Response::new(id, result)).await?;
+                        // Hydrate a late audio-level subscriber with one snapshot so
+                        // it renders the correct meter state immediately, even if it
+                        // connected mid-handoff (ADR-0007 §8). Sent to THIS client
+                        // only (not the shared bus), after the subscribe reply.
+                        if topics.contains(&EventTopic::AudioLevel) {
+                            if let Some(snapshot) = self.engine.audio_meter_snapshot().await {
+                                let env = EventEnvelope::new(snapshot);
+                                write_line(write, &env).await?;
+                            }
+                        }
+                        Ok(())
                     }
                     Err(dispatch_err) => {
                         write_line(write, &dispatch_err.into_response(Some(id))).await

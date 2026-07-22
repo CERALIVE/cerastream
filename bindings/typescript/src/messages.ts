@@ -141,6 +141,7 @@ export const eventTopicSchema = z.enum([
 	"srt-stats",
 	"error",
 	"preview",
+	"audio-level",
 ]);
 export type EventTopic = z.infer<typeof eventTopicSchema>;
 

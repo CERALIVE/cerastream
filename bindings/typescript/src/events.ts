@@ -135,6 +135,35 @@ export const previewEventSchema = z.object({
 /** Payload of a {@link previewEventSchema} event. */
 export type PreviewEvent = z.infer<typeof previewEventSchema>;
 
+/**
+ * `audio-level` event — the always-on audio level meter (ADR-0007, additive Todo
+ * 21). Either a real per-channel level from the current owner (the idle
+ * `sidecar` or the `streaming` audio leg), or `unavailable: true` + `reason` for
+ * a handoff gap or a degenerate `audio.mode` — never a fabricated level. A level
+ * carries `source`/`channels`/`rms_db`/`peak_db`/`floor_db`; an unavailable event
+ * carries `unavailable`/`reason` and omits the level fields. `floor_db` (`-1e6`)
+ * is the sentinel a consumer maps back to "silence" (JSON has no `-Infinity`).
+ * Independent of the preview-scoped `audio-level` WebSocket frame.
+ */
+export const audioLevelEventSchema = z.object({
+	type: z.literal("audio-level"),
+	seq,
+	source: z
+		.object({
+			identity: z.string().optional(), // reboot-stable device id (Todo 20 stable_id)
+			owner: z.enum(["sidecar", "streaming"]),
+		})
+		.optional(),
+	channels: z.number().int().nonnegative().optional(),
+	rms_db: z.array(z.number()).optional(),
+	peak_db: z.array(z.number()).optional(),
+	floor_db: z.number().optional(),
+	unavailable: z.literal(true).optional(),
+	reason: z.enum(["device_busy", "no_device", "mode_none", "handoff"]).optional(),
+});
+/** Payload of a {@link audioLevelEventSchema} event. */
+export type AudioLevelEvent = z.infer<typeof audioLevelEventSchema>;
+
 /** Discriminated union of every v1 event payload (the inner `params`). */
 export const eventParamsSchema = z.discriminatedUnion("type", [
 	statusEventSchema,
@@ -144,6 +173,7 @@ export const eventParamsSchema = z.discriminatedUnion("type", [
 	srtStatsEventSchema,
 	runtimeErrorEventSchema,
 	previewEventSchema,
+	audioLevelEventSchema,
 ]);
 export type EventParams = z.infer<typeof eventParamsSchema>;
 
@@ -155,7 +185,8 @@ export const cerastreamEventSchema = z.object({
 });
 export type CerastreamEvent = z.infer<typeof cerastreamEventSchema>;
 
-/** The seven event topics (schema.md "Events" table) — count-assertion source. */
+/** The eight event topics (schema.md "Events" table) — count-assertion source.
+ * `audio-level` is additive (Todo 21) and appended last, preserving order. */
 export const EVENT_TOPICS = [
 	"status",
 	"switch",
@@ -164,6 +195,7 @@ export const EVENT_TOPICS = [
 	"srt-stats",
 	"error",
 	"preview",
+	"audio-level",
 ] as const;
 export type EventTopicName = (typeof EVENT_TOPICS)[number];
 
@@ -176,4 +208,5 @@ export const eventSchemas = {
 	"srt-stats": srtStatsEventSchema,
 	error: runtimeErrorEventSchema,
 	preview: previewEventSchema,
+	"audio-level": audioLevelEventSchema,
 } as const;

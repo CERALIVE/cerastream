@@ -15,7 +15,8 @@
         "bitrate",
         "srt-stats",
         "error",
-        "preview"
+        "preview",
+        "audio-level"
       ]
     }
   }

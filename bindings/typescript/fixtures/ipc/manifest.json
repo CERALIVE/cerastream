@@ -169,6 +169,12 @@
       "topic": "preview"
     },
     {
+      "file": "event.audio-level.json",
+      "group": "event",
+      "name": "event.audio-level",
+      "topic": "audio-level"
+    },
+    {
       "file": "envelope.request.json",
       "group": "envelope",
       "name": "envelope.request",

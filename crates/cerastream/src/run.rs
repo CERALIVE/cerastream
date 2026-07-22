@@ -225,6 +225,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         engine.drain_tick();
         engine.buffering_tick();
         engine.liveness_status_tick();
+        engine.audio_meter_tick();
         thread::sleep(Duration::from_millis(loop_tick));
     }
 

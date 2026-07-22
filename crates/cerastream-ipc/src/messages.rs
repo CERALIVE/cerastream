@@ -590,11 +590,18 @@ pub enum EventTopic {
     Error,
     /// Preview-session lifecycle/signaling events.
     Preview,
+    /// Always-on audio level meter (ADR-0007). Additive (Todo 21): per-channel
+    /// RMS/peak dBFS from the idle sidecar or the streaming audio leg, or an
+    /// `unavailable` marker — independent of the preview-scoped `audio-level` WS
+    /// frame. A legacy subscriber that omits it simply never receives it.
+    AudioLevel,
 }
 
 impl EventTopic {
-    /// All seven topics, in schema.md order (the default subscription set).
-    pub const ALL: [Self; 7] = [
+    /// All eight topics, in schema.md order (the default subscription set). The
+    /// eighth (`AudioLevel`) is additive (Todo 21); it appends after the original
+    /// seven so the existing order and every prior index is preserved.
+    pub const ALL: [Self; 8] = [
         Self::Status,
         Self::Switch,
         Self::Device,
@@ -602,6 +609,7 @@ impl EventTopic {
         Self::SrtStats,
         Self::Error,
         Self::Preview,
+        Self::AudioLevel,
     ];
 }
 

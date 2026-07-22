@@ -32,7 +32,7 @@ Full enumeration: [`API.md`](./API.md) (the F1 audit reference). Summary:
 | `envelope.ts` | JSON-RPC request/response/error/event + `hello` schemas |
 | `types.ts` | domain enums, unified `cerastreamConfigSchema`, device/stats |
 | `messages.ts` | the 8 v1 methods (params + result), `requestSchemas`, `V1_METHODS` |
-| `events.ts` | the 7 event payloads, `eventParamsSchema`, `EVENT_TOPICS` |
+| `events.ts` | the 8 event payloads (incl. additive `audio-level`), `eventParamsSchema`, `EVENT_TOPICS` |
 | `paths.ts` | socket-path + engine-exec helpers |
 | `config.ts` | persisted-config write/read/serialize/migrate helpers |
 | `client.ts` | `CerastreamClient` interface + `connect()` factory (Bun-native UDS) |

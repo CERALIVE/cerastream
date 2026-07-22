@@ -30,6 +30,27 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
+## Unreleased — additive `audio-level` event topic (ADR-0007, Todo 21)
+
+Additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); pinned
+cross-language with the Rust engine and the conformance fixtures. Legacy producers
+and all prior consumers stay wire-compatible (a new topic a subscriber that omits it
+never receives; every level field is optional). **Staged in-tree, NOT published** —
+the single sanctioned publish is Todo 22, which carries this alongside Todo 20's
+device-naming fields and Todo 30's connect error codes. `SCHEMA_VERSION` is NOT
+bumped here; Todo 22 does the one bump.
+
+### Added
+
+- **`audioLevelEventSchema`** (topic `"audio-level"`, the additive 8th `EVENT_TOPICS`
+  entry) — the always-on audio level meter (ADR-0007). A real per-channel level from
+  the idle `sidecar` or the `streaming` audio leg: `source: { identity?, owner }`,
+  `channels`, `rms_db[]`, `peak_db[]` (dBFS, `<= 0`; digital silence is the `floor_db`
+  = `-1e6` sentinel). OR an `unavailable: true` + `reason` (`"device_busy" |
+  "no_device" | "mode_none" | "handoff"`) marker for a lease handoff gap or a
+  degenerate `audio.mode` — never a fabricated silence level. `source.identity` reuses
+  Todo 20's `stable_id`. Independent of the preview-scoped `audio-level` WS frame.
+
 ## Unreleased — additive `product_name` / `transport` / `stable_id` on `captureDeviceSchema` (Todo 20)
 
 Additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); pinned
