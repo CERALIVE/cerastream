@@ -39,6 +39,7 @@ const REBIND_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 pub(crate) struct CaptureRebindCtx {
     pub out_caps: String,
     pub intent: CaptureIntent,
+    pub selected: Option<String>,
     pub overrides: Overrides,
     pub platform: HardwareKind,
     pub video: VideoCodec,
@@ -50,6 +51,7 @@ impl CaptureRebindCtx {
         CaptureLegBuild {
             out_caps: &self.out_caps,
             intent: self.intent,
+            selected: self.selected.as_deref(),
             overrides: &self.overrides,
             platform: self.platform,
             video: self.video,

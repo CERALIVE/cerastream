@@ -350,6 +350,7 @@ pub(crate) fn probe_capture_leg_spec(
 pub(crate) struct CaptureLegBuild<'a> {
     pub(crate) out_caps: &'a str,
     pub(crate) intent: CaptureIntent,
+    pub(crate) selected: Option<&'a str>,
     pub(crate) overrides: &'a Overrides,
     pub(crate) platform: HardwareKind,
     /// The requested output codec, so the capture codec is codec-matched (layer A).
@@ -358,15 +359,25 @@ pub(crate) struct CaptureLegBuild<'a> {
 
 /// Resolve one device's capture-leg [`GraphSpec`] under a build context, ready to
 /// probe or realize. The pre-flight probe ([`probe_capture_leg_spec`]) and the
-/// real splice ([`realize_capture_leg`]) resolve the SAME spec (Todo 35). The leg
-/// id the caller records is the device id — the SAME id `list-devices` advertises
-/// and `switch-input`/`start.input_id` accept (single namespace).
+/// real splice ([`realize_capture_leg`]) resolve the SAME spec (Todo 35).
 pub(crate) fn capture_leg_spec(
     build: &CaptureLegBuild,
     device: &DiscoveredDevice,
 ) -> Result<GraphSpec, EngineError> {
-    let kind = resolve_input_kind(build.intent, device, build.overrides, build.video)?;
+    let intent = capture_intent_for_device(build.intent, build.selected, device);
+    let kind = resolve_input_kind(intent, device, build.overrides, build.video)?;
     build_capture_leg_spec(&kind, build.out_caps, build.platform)
+}
+
+pub(crate) fn capture_intent_for_device(
+    request: CaptureIntent,
+    selected: Option<&str>,
+    device: &DiscoveredDevice,
+) -> CaptureIntent {
+    match (request, selected) {
+        (CaptureIntent::Explicit(_), Some(id)) if id != device.id => CaptureIntent::Auto,
+        _ => request,
+    }
 }
 
 /// The network ingest source of a capture intent, if any: rtmp/srt map to their

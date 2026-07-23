@@ -158,6 +158,12 @@ provider churn, and emits add/remove (and `SourceLost`) events through an
 `EventSink` the IPC layer drains. No auto-switching lives here (Task 25); selection
 is tracked only so a yanked active device raises `SourceLost`.
 
+When `start.pipeline` requests an explicit capture family, that family applies
+only to the selected device. Other discovered devices remain fallback legs and
+resolve their input kind from their own probed caps; this permits heterogeneous
+raw and MJPEG devices in one registry without forcing the raw leg to negotiate
+`image/jpeg`.
+
 ## Local preview (WebCodecs + WebRTC)
 
 `cerastream-core::preview` serves an on-demand local preview off a single shared

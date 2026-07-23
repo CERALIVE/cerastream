@@ -15,6 +15,7 @@ use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{AudioConfig, CaptureDeviceKind, MediaClass};
 
+use super::capture::{capture_leg_spec, CaptureLegBuild};
 use super::{
     auto_input_kind, build_encode_tail_spec, capture_family_from_caps, capture_input_codec_token,
     capture_intent_from_pipeline, capture_video_devices, device_capture_kind, explicit_input_kind,
@@ -111,6 +112,65 @@ fn explicit_pipeline_id_overrides_auto_format_resolution() {
         matches!(via_intent, InputKind::UvcH264 { .. }),
         "{via_intent:?}"
     );
+}
+
+#[test]
+fn explicit_mjpeg_applies_only_to_selected_device_in_mixed_registry() {
+    gstreamer::init().expect("GStreamer initializes for capture graph construction");
+    let selected = "/dev/video1";
+    let raw = video("Onboard Raw", "/dev/video0", &["video/x-raw"]);
+    let mjpeg = video("RØDE Capture", selected, &["image/jpeg"]);
+    let overrides = Overrides::default();
+    let out_caps = leg_output_caps(&overrides);
+    let build = CaptureLegBuild {
+        out_caps: &out_caps,
+        intent: CaptureIntent::Explicit(SourceKind::UsbMjpeg),
+        selected: Some(selected),
+        overrides: &overrides,
+        platform: HardwareKind::Generic,
+        video: VideoCodec::H264,
+    };
+
+    for devices in [
+        vec![raw.clone(), mjpeg.clone()],
+        vec![mjpeg.clone(), raw.clone()],
+    ] {
+        let registry = registry_with_all(devices);
+        let registered = capture_video_devices(&registry);
+        let raw_spec = capture_leg_spec(
+            &build,
+            registered
+                .iter()
+                .find(|device| device.id == "/dev/video0")
+                .expect("raw fallback is registered"),
+        )
+        .expect("raw fallback builds from its own caps");
+        let selected_spec = capture_leg_spec(
+            &build,
+            registered
+                .iter()
+                .find(|device| device.id == selected)
+                .expect("selected MJPEG device is registered"),
+        )
+        .expect("selected explicit MJPEG leg builds");
+
+        assert!(
+            raw_spec
+                .elements
+                .iter()
+                .flat_map(|element| element.props.iter().map(|(_, value)| value))
+                .all(|value| !value.contains("image/jpeg")),
+            "non-selected raw fallback must not inherit the selected device's MJPEG caps"
+        );
+        assert!(
+            selected_spec
+                .elements
+                .iter()
+                .flat_map(|element| element.props.iter().map(|(_, value)| value))
+                .any(|value| value.contains("image/jpeg")),
+            "selected device must retain explicit MJPEG semantics"
+        );
+    }
 }
 
 #[test]

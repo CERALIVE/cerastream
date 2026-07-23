@@ -32,7 +32,8 @@ use super::audio::{
     AUDIO_SILENCE_LEG_ID,
 };
 use super::capture::{
-    capture_input_codec_token, network_leg, resolve_input_kind, CaptureIntent, CaptureLegBuild,
+    capture_input_codec_token, capture_intent_for_device, network_leg, resolve_input_kind,
+    CaptureIntent, CaptureLegBuild,
 };
 use super::capture_rebind::CaptureRebindCtx;
 use super::capture_resilience::resolve_initial_active;
@@ -184,10 +185,14 @@ impl Engine {
             // fail the whole-pipeline PLAYING transition. A test-pattern intent (or a
             // device-less host) builds none, so the CI path stays the two test legs.
             let devices = capture_video_devices(&self.device_registry_guard());
-            let selected = params.input_id.as_deref();
+            let selected = params
+                .input_id
+                .as_deref()
+                .or_else(|| devices.first().map(|device| device.id.as_str()));
             let build = CaptureLegBuild {
                 out_caps: &out_caps,
                 intent,
+                selected,
                 overrides: &overrides,
                 platform: self.platform,
                 video,
@@ -208,7 +213,8 @@ impl Engine {
                         .find(|d| !degraded.iter().any(|x| x == &d.id))
                 });
             if let Some(device) = active_device {
-                if let Ok(kind) = resolve_input_kind(intent, device, &overrides, video) {
+                let device_intent = capture_intent_for_device(intent, selected, device);
+                if let Ok(kind) = resolve_input_kind(device_intent, device, &overrides, video) {
                     *input_codec.lock() = capture_input_codec_token(&kind);
                 }
             }
@@ -217,6 +223,7 @@ impl Engine {
             rebind = Some(CaptureRebindCtx {
                 out_caps: out_caps.clone(),
                 intent,
+                selected: selected.map(str::to_string),
                 overrides: overrides.clone(),
                 platform: self.platform,
                 video,
