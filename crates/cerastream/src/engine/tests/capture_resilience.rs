@@ -335,6 +335,60 @@ fn only_source_missing_keeps_the_typed_start_failure() {
     }
 }
 
+#[test]
+fn selected_capture_build_error_is_fatal_with_a_playable_fallback() {
+    if gst::init().is_err() {
+        eprintln!("SKIP selected_capture_build_error: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(Arc::new(|pipeline, switch, id, index| {
+        if id == "selected" {
+            Err(EngineError::Internal(
+                "selected device is incompatible".to_string(),
+            ))
+        } else {
+            realize_fake_playable(pipeline, switch, index).map(Some)
+        }
+    }));
+    *engine.device_registry.lock().unwrap() = registry(vec![
+        DiscoveredDevice::video("Raw fallback", "fallback"),
+        DiscoveredDevice::video("Selected MJPEG", "selected"),
+    ]);
+    let mut params = capture_start_params();
+    params.pipeline = "usb_mjpeg".to_string();
+    params.input_id = Some("selected".to_string());
+
+    match engine.build_session(&params) {
+        Err(EngineError::Internal(message)) => {
+            assert_eq!(message, "selected device is incompatible");
+        }
+        Err(other) => panic!("expected selected-device build error, got {other:?}"),
+        Ok(_) => panic!("an explicitly selected broken device must fail the start"),
+    }
+}
+
+#[test]
+fn missing_selected_device_remains_a_typed_start_failure() {
+    if gst::init().is_err() {
+        eprintln!("SKIP missing_selected_device: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("Fallback", "fallback")]);
+    let mut params = capture_start_params();
+    params.pipeline = "usb_mjpeg".to_string();
+    params.input_id = Some("missing".to_string());
+
+    match engine.build_session(&params) {
+        Err(EngineError::DeviceNotFound(id)) => assert_eq!(id, "missing"),
+        Err(other) => panic!("expected device-not-found, got {other:?}"),
+        Ok(_) => panic!("a missing selected device must fail the start"),
+    }
+}
+
 /// Mid-stream: a device that vanishes is torn down (degraded), and when it
 /// returns and probes playable it rejoins — driven by fake hotplug registry
 /// states through `capture_rebind_tick`, with the degraded/rejoin notices

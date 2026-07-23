@@ -75,6 +75,13 @@ their current behavior: a splice failure of the explicitly-selected device is
 still fatal, a non-selected one is still skipped. The probe is additive — it only
 adds the PLAYING-readiness gate on top.
 
+Capture intent is also per-device at this boundary. The explicit pipeline family
+is used for the effective selected device (the requested `input_id`, or the first
+device when no ID was supplied). Every non-selected fallback is resolved as
+`Auto` from its own caps for both initial splice and hotplug rebind. This prevents
+a selected MJPEG request from constructing an `image/jpeg`-capped leg for a raw
+onboard device while preserving fatal selected-device failures.
+
 ### 3. Mid-stream vanish → bounded rebind on return (hotplug-driven)
 
 `Engine::capture_rebind_tick`, driven from the `run.rs` supervision loop

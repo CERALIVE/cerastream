@@ -222,6 +222,15 @@ Manual switches (`switch-input` IPC request) and automatic failover both go thro
 the transition is seamless. `GstDeviceMonitor` drives the `DEAD → PRE_ROLL`
 re-attach path without restarting the pipeline.
 
+Capture-family intent is resolved per device before pre-roll. An explicit
+`start.pipeline` family applies to the effective selected device; every
+non-selected fallback leg resolves from its own `GstDeviceMonitor` caps. The same
+selected ID is retained by the hotplug rebind context, so a returned fallback
+cannot inherit the selected device's format. Selected-device construction or
+resolution errors are fatal, while an incompatible non-selected fallback can be
+skipped without aborting the program graph; signal-less readiness follows the
+degrade policy independently.
+
 ---
 
 ## 5. Threading Model
