@@ -241,6 +241,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Same-codec passthrough graph (no decode/re-encode) | `crates/cerastream-core/src/graph/builder.rs::build_passthrough`; golden fixtures `tests/fixtures/passthrough/` + `crates/cerastream-core/tests/passthrough_fixtures.rs` |
 | Passthrough session mode + eligibility (layers A/B/C) | `crates/cerastream/src/engine.rs` (`SessionMode`, `libuvc_matched_kind`, `static_passthrough_eligibility`, `decide_passthrough`, `probe_gop`, `build_passthrough_session`); see "SAME-CODEC PASSTHROUGH" below |
 | Capture-source builders + hotplug device registry | `crates/cerastream-core/src/sources/` (`spec` builders · `registry` · `monitor`) |
+| `GstDevice` property lookup across provider namespaces (driver / bus / path / serial hints) | `crates/cerastream-core/src/sources/props.rs` — every lookup is a CANDIDATE LIST, GStreamer's own provider first (`v4l2.device.*`, `alsa.*`), PipeWire's SPA namespace (`api.v4l2.cap.*`) as fallback. Regression tests drive the REAL `monitor::to_discovered` through a `GstDevice` subclass carrying the exact structure `gstv4l2deviceprovider` emits (`sources::monitor` tests). |
 | Input switching + failover state machine | `crates/cerastream-core/src/switching/` (`state` FSM · `engine` policy · `policy` · `graph` live video `fallbackswitch` · `audio_graph` live audio `fallbackswitch`, gated ≥2 audio sources); spec = [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 Diagram 3. Soak/failover evidence: `cargo run --example switch-soak [-- --failover]` |
 | Graph equivalence vs the 126 golden fixtures | `crates/cerastream-core/tests/golden_fixtures.rs` + [`tests/fixtures/WAIVERS.md`](tests/fixtures/WAIVERS.md) |
 | Audio codec support (v1) | [`docs/CRATES.md`](docs/CRATES.md) "Audio codec support (v1)" |
@@ -459,6 +460,16 @@ implement UVC XU bitrate control (the documented future unlock for adaptive pass
   is the test-only oracle in `tests/launch/`. Reach load-bearing elements by `Role`
   (typed handles), never by the ceracoder magic element names.
 - **No dynamic plugin loading in HAL** — trait objects + `match` only (learnings.md).
+- **Never key a device hint on ONE provider's property namespace.** Providers describe
+  the same hardware under disjoint names — GStreamer's v4l2 provider publishes
+  `v4l2.device.driver`, PipeWire publishes `api.v4l2.cap.driver` — so a single-key
+  lookup silently yields `None` on every host running the other provider. Reading only
+  the PipeWire key shipped an RK3588 SoC HDMI-RX misclassified as `Camlink` with
+  `transport: onboard`, which cost the operator the HDMI source row entirely. Add new
+  hints to the candidate lists in `sources/props.rs`, and cover them with a test that
+  drives the real `to_discovered` conversion — a hand-built `PlatformHints` fixture
+  cannot catch a key mismatch, which is exactly why the classifier's own unit test
+  stayed green while the product was broken.
 - **`SrtlaFeed` stays a named variant** (ADR-0001 Oracle caution — it is the
   in-process-bond swap point, never collapse it into `SrtDirect`-to-localhost).
 - **`Rist` is feature-gated, NOT uninhabited-by-default.** RIST simple-profile egress

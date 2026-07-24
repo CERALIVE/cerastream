@@ -663,6 +663,12 @@ fn uvc_dongle_named_hdmi_is_never_classified_hdmi() {
 /// identified by its KERNEL DRIVER (`rk_hdmirx` / `hdmirx` / `hdmi_rx`), never
 /// by its display name. Complements
 /// [`uvc_dongle_named_hdmi_is_never_classified_hdmi`] from the other side.
+///
+/// This test asserts only the classification arm — it hand-builds the driver
+/// hint. That the DISCOVERY path actually populates that hint from the property
+/// keys GStreamer's v4l2 provider emits is locked separately, in
+/// `cerastream-core` `sources::monitor` — the two halves must both stay green
+/// for the wire `kind` to be right on real hardware.
 #[test]
 fn only_soc_hdmirx_kernel_driver_classifies_hdmi() {
     for driver in ["rk_hdmirx", "hdmirx", "rockchip-hdmi_rx"] {
@@ -680,14 +686,60 @@ fn only_soc_hdmirx_kernel_driver_classifies_hdmi() {
             CaptureDeviceKind::Hdmi,
             "the SoC hdmirx port (driver {driver:?}) is the only Hdmi source"
         );
+        assert_eq!(
+            cerastream_core::sources::device_transport(&dev),
+            Some(cerastream_core::sources::Transport::Hdmi),
+            "driver {driver:?} is the SoC port, so its transport is hdmi not onboard"
+        );
     }
 
     // A `uvcvideo`-driven node named "HDMI" is NOT the SoC hdmirx port.
     let uvc = DiscoveredDevice::video("HDMI", "/dev/video0").with_hints(PlatformHints {
         driver: Some("uvcvideo".to_string()),
+        bus: Some("usb-xhci-hcd.17.auto-1".to_string()),
         ..PlatformHints::default()
     });
     assert!(!driver_is_hdmi_rx(&uvc));
+    assert_eq!(
+        cerastream_core::sources::device_transport(&uvc),
+        Some(cerastream_core::sources::Transport::Usb),
+        "a USB dongle is `usb`, never the `onboard` catch-all"
+    );
+}
+
+/// The full `list-devices` wire path for the SoC HDMI-RX: raw caps plus the
+/// `rk_hdmirx` kernel driver must surface as `kind: hdmi` AND `transport: hdmi`.
+/// Both fields were wrong on real hardware (`camlink` / `onboard`) for the one
+/// reason — the driver hint never survived discovery — and CeraUI drops a device
+/// whose `kind` has no coarse source entry, which is how the operator lost the
+/// HDMI Capture row entirely.
+#[tokio::test]
+async fn list_devices_kind_and_transport_for_soc_hdmirx_are_hdmi() {
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    let device = DiscoveredDevice::video("rk_hdmirx", "/dev/video0")
+        .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-raw")
+            .dims(1920, 1080)
+            .framerate("60000/1001")]))
+        .with_hints(PlatformHints {
+            api: Some("v4l2".to_string()),
+            driver: Some("rk_hdmirx".to_string()),
+            bus: Some("fdee0000.hdmirx-controller".to_string()),
+            ..PlatformHints::default()
+        });
+    *engine.device_registry.lock().unwrap() = registry_with(device);
+
+    let result = engine.list_devices(None).await.expect("list-devices ok");
+    assert_eq!(result.devices.len(), 1);
+    assert_eq!(
+        result.devices[0].kind,
+        Some(CaptureDeviceKind::Hdmi),
+        "the SoC hdmirx port is `hdmi` on the wire, never the camlink fallback"
+    );
+    assert_eq!(
+        result.devices[0].transport,
+        Some(DeviceTransport::Hdmi),
+        "the SoC hdmirx port is `hdmi` transport, never the onboard catch-all"
+    );
 }
 
 /// The full `list-devices` wire path: the engine-typed `kind` field advertised

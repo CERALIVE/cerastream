@@ -26,6 +26,5 @@ crates/cerastream-core/src/config/mod.rs physical=530 pure=530 ceiling=530
 crates/cerastream-core/src/switching/graph.rs physical=601 pure=509 ceiling=509
 crates/cerastream-core/src/switching/audio_graph.rs physical=577 pure=501 ceiling=501
 crates/cerastream-core/src/graph/realize.rs physical=524 pure=496 ceiling=496
-crates/cerastream-core/src/sources/monitor.rs physical=509 pure=442 ceiling=442
 crates/cerastream-core/src/graph/spec.rs physical=419 pure=419 ceiling=419
 crates/cerastream-core/src/sources/spec.rs physical=668 pure=414 ceiling=414
