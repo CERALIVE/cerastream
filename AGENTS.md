@@ -170,6 +170,17 @@ the heavy work to the `engine/*` concern modules. The former `engine/preview.rs`
 sub-400 modules (`preview` + `preview_leg` + `preview_publish`; `session` + `build` +
 `lifecycle`).
 
+The `cerastream-core` graph builder split the same way (Todos 10-11, behavior-frozen):
+`graph/builder.rs` keeps the DSL (`Ctx`/`Seq`) + assembly (`build`/`build_capture_leg`/
+`build_passthrough`), while the per-platform pipeline templates moved behind the platform
+enum into `graph/templates/{generic,jetson,n100,rk3588}.rs` (+ `templates/mod.rs` shared
+vocabulary and `templates/encoders.rs` codec-encoder factories). The formerly-hardcoded
+device nodes and ALSA card strings now resolve through the pure `graph/device_selection.rs`
+probe seam (override > probe-identity > per-platform default), and `graph/render.rs`
+(`render_launch_string`) is the single production renderer the `dump-pipeline` diagnostic
+and the fixture matrix both go through. All template + selection modules are ≤ 400 pure
+(unregistered); the 64-cell `tests/fixtures/pipeline-matrix/` corpus is the byte-freeze tripwire.
+
 There is intentionally **no `clippy::file_length` lint** (it does not exist) — the
 script IS the per-file gate. Two complementary complexity lints are enabled in the
 workspace lint table (`Cargo.toml [workspace.lints.clippy]`, thresholds in
@@ -267,7 +278,8 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Frame liveness / zombie-encode detector | `crates/cerastream-core/src/liveness.rs` (port of `ceracoder/src/gst/frame_liveness.c`) |
 | On-demand local preview (WebCodecs WS leg + audio levels) | `crates/cerastream-core/src/preview/` (`leg`/`server`/`framing`/`levels`, Task 27, ADR-0002 §5) |
 | WebRTC remote preview (attach-on-demand: signaling FSM, session cap, host-ICE, `webrtcbin` consumer, WS driver) | `crates/cerastream-core/src/preview/webrtc/` (`signaling` FSM · `session` cap/lifecycle · `ice` host-only STUN + gated `webrtcbin` consumer + signal wiring · `ws` the WS `webrtcbin`↔FSM↔frame driver, feature `webrtc`; `mod.rs` re-exports the surface) (Task 30 + Todo 15, ADR-0006). Active signaling rides the preview WS (`preview/server.rs` dispatch → `webrtc::ws::run_session`); the JSON-RPC `preview_session`/`sweep_preview_timeouts` path in `crates/cerastream/src/engine/preview.rs` is retained frozen but superseded. Leg-activation contract in `preview/leg_control.rs`, connection-timing/teardown in `preview/teardown.rs`. Decision record [`docs/adr/ADR-0006-webrtc-preview.md`](docs/adr/ADR-0006-webrtc-preview.md), note [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md) |
-| Always-on audio meter ALSA lease/ownership FSM (idle sidecar ↔ streaming coexistence, acknowledged handoffs, generation fence) | `crates/cerastream-core/src/preview/audio_lease.rs` (pure typed `AudioLeaseMachine`, **unwired** — pipeline wiring is Todo 21) + table tests `crates/cerastream-core/tests/audio_lease_fsm.rs`. Decision record [`docs/adr/ADR-0007-audio-meter-lease.md`](docs/adr/ADR-0007-audio-meter-lease.md) |
+| Audio-meter lease/ownership FSM — the ADR-0007 reference design | `crates/cerastream-core/src/preview/audio_lease.rs` (pure typed `AudioLeaseMachine`: idle sidecar ↔ streaming coexistence, acknowledged handoffs, generation fence) + table tests `crates/cerastream-core/tests/audio_lease_fsm.rs`. The canonical decision record [`docs/adr/ADR-0007-audio-meter-lease.md`](docs/adr/ADR-0007-audio-meter-lease.md); the *shipped* always-on meter (row below) implements this lease protocol directly in the engine rather than embedding the reference machine |
+| Always-on audio-level meter — SHIPPED, idle + streaming (Todo 21) | `crates/cerastream/src/engine/audio_meter.rs` (engine `AudioMeter`: persistent idle `alsasrc→level→fakesink` sidecar per selected device, lease handoff on stream `begin/confirm/stopping/released`, hotplug reopen, `unavailable` parking) + core `crates/cerastream-core/src/preview/{meter_sidecar,audio_meter}.rs`. Driven by `engine::audio_meter_tick` from `run.rs`. Publishes the additive **`audio-level` IPC event topic** (`crates/cerastream-ipc/src/audio_level.rs`: owner, source `stable_id`, per-channel RMS/peak dB, floor, `unavailable`, ≤10 Hz, hydration snapshot) on `Event` (`events.rs`), consumed by CeraUI's always-visible meter (Todo 22). Wiring tests `crates/cerastream-core/tests/audio_meter_wiring.rs` |
 | Capture-source decisions (Cam Link 4K, UVC/DJI H.264) | [`docs/notes/camlink.md`](docs/notes/camlink.md), [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) |
 | Capability contract (`get-capabilities` IPC method, tiered response) | `crates/cerastream-ipc/src/messages.rs` (`GetCapabilitiesResult`); dispatch arm in `crates/cerastream-ipc/src/dispatch.rs`; HAL surface in `crates/cerastream-hal/src/types.rs` (`Capabilities`, `PlatformProfile`) |
 | `InputKind` variants (source type enum) | `crates/cerastream-core/src/sources/spec.rs` — includes `UvcH264`, `UvcH265`, `Mjpeg`, `Hdmi`, `Rtmp`, `Srt`, `Test`, and others; `UvcH265` reuses the dual-codec `libuvch264src` element negotiated to `video/x-h265` |
