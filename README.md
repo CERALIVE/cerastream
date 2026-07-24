@@ -168,8 +168,11 @@ raw and MJPEG devices in one registry without forcing the raw leg to negotiate
 
 `cerastream-core::preview` serves an on-demand local preview off a single shared
 H.264 encode leg (Task 27): a downscaled tee tap re-encodes the program video into
-keyframe-first access units and idles at zero cost until a session connects. Two
-delivery tiers (ADR-0002 §5):
+keyframe-first access units and idles at zero cost until a session connects. The
+preview publisher attaches an MSE (fMP4) muxer during **active streaming** sessions
+as well as idle ones, so a preview renders while the program stream is live (Todo 14),
+and the preview leg encodes at `key-int-max = 15` (≈0.5 s) for a fast first-frame —
+the program encoder is untouched (byte-frozen fixture). Two delivery tiers (ADR-0002 §5):
 
 - **device/LAN — WebCodecs over WebSocket**: encoded access units + audio levels,
   bridged to the browser by CeraUI.

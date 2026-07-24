@@ -115,6 +115,36 @@ back here to avoid a schema bump immediately after the 0.8.0 bindings publish
 (Todo 22 / PR #63); the `Event::Error` notice already satisfies the
 "visible via existing events" requirement without moving the wire schema.
 
+### 5. Operator source is re-promoted when it returns (PR #66)
+
+Decision §3 tears a vanished active leg down and fails the fallbackswitch over to
+a remaining leg. On its own that is not enough: when the SAME hardware returns —
+possibly renumbered to a NEW engine device id after the replug — the returning
+leg was re-spliced but the active pad stayed on the fallback, so the operator's
+chosen source silently stopped being live. PR #66 closes that gap.
+
+The engine now tracks the operator's *intended* active source (`ActiveIntent`)
+distinctly from the currently-active leg, matched by the reboot-stable device
+identity (`stable_id`, the same published field the CeraUI source list keys on),
+falling back to the raw engine device id when no stable identity is available so
+a same-id return still matches. On a hotplug rejoin (`capture_rebind_tick`):
+
+- the returning device is re-promoted to the ACTIVE pad — not merely re-spliced —
+  with a visible status event, so the operator's selection resumes automatically;
+- **unless** the operator explicitly switched to a different source during the
+  outage — an explicit `switch-input` supersedes the intent, and the returned
+  original is re-spliced as a fallback leg but NOT re-promoted;
+- a RENUMBERED return (new engine id, same hardware) is reconciled by stable
+  identity alongside the existing same-id path, so the new node is matched to the
+  intent and promoted; a genuinely different device (no stable-identity match) is
+  never adopted.
+
+This is additive: it reuses the already-published `stable_id` (no IPC/schema
+change, no npm publish). CeraUI's routing seam performs the symmetric recovery on
+the persisted `config.source` id (self-heal across a renumber — CeraUI PR #197),
+so the engine promotion and the UI's saved-selection resolution agree on the same
+stable identity.
+
 ## Consequence
 
 - Starting a stream on a board with a signal-less HDMI-RX input alongside a live
