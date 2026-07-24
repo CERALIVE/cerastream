@@ -20,7 +20,7 @@ use cerastream_ipc::messages::{
 use cerastream_transport::PAYLOAD_FULL;
 
 use super::audio::audio_actuator_loop;
-use super::capture_rebind::capture_degraded_notice;
+use super::capture_resilience::capture_degraded_notice;
 use super::encode::{set_encoder_bitrate, streaming_status};
 use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, kbps_to_bps_i32};
 use super::preview_leg::CaptureLeaseError;

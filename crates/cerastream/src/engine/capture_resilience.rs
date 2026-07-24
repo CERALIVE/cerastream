@@ -4,6 +4,24 @@
 //! mid-stream rebind. No GStreamer here: readiness is produced by the probe seam
 //! in `engine::capture` and the device presence by the `DeviceRegistry`, then fed
 //! in. `docs/notes/capture-leg-resilience.md` records the policy this realizes.
+//!
+//! The operator-active tracking (Todo 36) also lives here as pure logic: the
+//! identity of the source the operator WANTS active, kept distinct from the
+//! CURRENT active leg (which may be a fallback after a degrade), so a returning
+//! device is re-promoted only when it is the operator's choice — and matched by
+//! reboot-stable identity so a renumbered replug (`/dev/video1`→`/dev/video2`,
+//! new engine id, same hardware) still counts as the same source.
+
+use std::collections::BTreeMap;
+
+use cerastream_core::graph::{Overrides, VideoCodec};
+use cerastream_core::sources::{stable_identity, DiscoveredDevice};
+use cerastream_hal::HardwareKind;
+use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::events::Event;
+
+use super::capture::{CaptureIntent, CaptureLegBuild};
+use super::capture_rebind::CaptureRebindCtx;
 
 /// Whether a capture leg reached PLAYING readiness during pre-flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +150,204 @@ pub(crate) fn reconcile_capture_legs(
     RebindActions { teardown, rebind }
 }
 
+/// The operator's intended active capture source, tracked distinctly from
+/// [`super::Session::active`] (the CURRENT active leg). `id` is the engine device
+/// id the operator selected; `stable_id` is its reboot-stable hardware identity
+/// when the device advertised one, so a renumbered replug still matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveIntent {
+    pub id: String,
+    pub stable_id: Option<String>,
+}
+
+impl ActiveIntent {
+    /// Whether a present device is the operator's intended source: the
+    /// reboot-stable identity wins (survives a renumber), else the literal id.
+    pub(crate) fn matches(&self, id: &str, stable_id: Option<&str>) -> bool {
+        match (self.stable_id.as_deref(), stable_id) {
+            (Some(want), Some(have)) if want == have => true,
+            _ => self.id == id,
+        }
+    }
+}
+
+/// Resolve the operator's intended active source at start. An explicit
+/// `requested` id resolves to that capture device (kept even if it degraded — a
+/// return re-promotes it); a `requested` non-capture id (test/network) is not a
+/// camera intent. An absent request (auto) resolves to the first still-playable
+/// capture device. `devices` is the ordered capture id/stable-id list.
+pub(crate) fn resolve_operator_active(
+    requested: Option<&str>,
+    devices: &[(String, Option<String>)],
+    degraded: &[String],
+) -> Option<ActiveIntent> {
+    match requested {
+        Some(req) => devices
+            .iter()
+            .find(|(id, _)| id == req)
+            .map(|(id, stable_id)| ActiveIntent {
+                id: id.clone(),
+                stable_id: stable_id.clone(),
+            }),
+        None => devices
+            .iter()
+            .find(|(id, _)| !degraded.iter().any(|d| d == id))
+            .map(|(id, stable_id)| ActiveIntent {
+                id: id.clone(),
+                stable_id: stable_id.clone(),
+            }),
+    }
+}
+
+/// A degraded leg that returned under a NEW node id, matched by reboot-stable
+/// identity (a renumbered replug). `degraded_id` is the old slot to clear;
+/// `present_id` is the new leg to splice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RenumberedReturn {
+    pub degraded_id: String,
+    pub present_id: String,
+}
+
+/// Find degraded legs that returned under a different node id, matched by
+/// reboot-stable identity — the renumber case a plain-id reconcile misses.
+pub(crate) fn match_renumbered_returns(
+    degraded_ids: &[String],
+    present: &[(String, Option<String>)],
+    identity_of: impl Fn(&str) -> Option<String>,
+    attempts: impl Fn(&str) -> u32,
+) -> Vec<RenumberedReturn> {
+    let mut out = Vec::new();
+    for degraded_id in degraded_ids {
+        if attempts(degraded_id) >= REBIND_ATTEMPT_BUDGET {
+            continue;
+        }
+        let Some(want) = identity_of(degraded_id) else {
+            continue;
+        };
+        let successor = present.iter().find(|(pid, psid)| {
+            pid != degraded_id
+                && !degraded_ids.iter().any(|d| d == pid)
+                && psid.as_deref() == Some(want.as_str())
+        });
+        if let Some((present_id, _)) = successor {
+            out.push(RenumberedReturn {
+                degraded_id: degraded_id.clone(),
+                present_id: present_id.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// One returned capture leg to re-splice: `present_id` is the live device to
+/// probe; `cleared_degraded_id` names the stale old-id slot to drop on a
+/// renumbered return (`None` for a same-id return).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Rejoin {
+    pub present_id: String,
+    pub cleared_degraded_id: Option<String>,
+}
+
+/// Plan every degraded leg's re-splice for one tick: same-id returns (present and
+/// under budget) plus renumbered returns (matched by reboot-stable identity).
+pub(crate) fn plan_rejoins(
+    degraded_ids: &[String],
+    present: &[(String, Option<String>)],
+    identity_of: impl Fn(&str) -> Option<String>,
+    attempts: impl Fn(&str) -> u32,
+) -> Vec<Rejoin> {
+    let mut out: Vec<Rejoin> = degraded_ids
+        .iter()
+        .filter(|id| present.iter().any(|(pid, _)| pid == *id))
+        .filter(|id| attempts(id) < REBIND_ATTEMPT_BUDGET)
+        .map(|id| Rejoin {
+            present_id: id.clone(),
+            cleared_degraded_id: None,
+        })
+        .collect();
+    for r in match_renumbered_returns(degraded_ids, present, identity_of, attempts) {
+        out.push(Rejoin {
+            present_id: r.present_id,
+            cleared_degraded_id: Some(r.degraded_id),
+        });
+    }
+    out
+}
+
+impl CaptureRebindCtx {
+    /// Build the rebind context at start: leg params, the id→stable-id map, and the
+    /// operator's intended active (the raw request, else first playable capture).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_start(
+        out_caps: String,
+        intent: CaptureIntent,
+        selected: Option<String>,
+        overrides: Overrides,
+        platform: HardwareKind,
+        video: VideoCodec,
+        devices: &[DiscoveredDevice],
+        requested: Option<&str>,
+        degraded: &[String],
+    ) -> Self {
+        let ordered: Vec<(String, Option<String>)> = devices
+            .iter()
+            .map(|d| (d.id.clone(), stable_identity(d)))
+            .collect();
+        let operator_active = resolve_operator_active(requested, &ordered, degraded);
+        Self {
+            out_caps,
+            intent,
+            selected,
+            overrides,
+            platform,
+            video,
+            attempts: BTreeMap::new(),
+            operator_active,
+            identities: ordered.into_iter().collect(),
+        }
+    }
+
+    pub(crate) fn leg_build(&self) -> CaptureLegBuild<'_> {
+        CaptureLegBuild {
+            out_caps: &self.out_caps,
+            intent: self.intent,
+            selected: self.selected.as_deref(),
+            overrides: &self.overrides,
+            platform: self.platform,
+            video: self.video,
+        }
+    }
+}
+
+/// The non-fatal `Event::Error` a health consumer renders as DEGRADED-not-dead
+/// when a capture input drops out (signal-less at start, or vanished mid-stream).
+pub(crate) fn capture_degraded_notice(id: &str, why: &str) -> Event {
+    capture_notice(format!(
+        "capture input '{id}' unavailable ({why}); streaming continues on remaining inputs"
+    ))
+}
+
+/// The notice published when a previously-degraded capture input rejoins.
+pub(crate) fn capture_rejoined_notice(id: &str) -> Event {
+    capture_notice(format!("capture input '{id}' rejoined after returning"))
+}
+
+/// The notice published when the operator's original source is re-promoted to active.
+pub(crate) fn capture_promoted_notice(id: &str) -> Event {
+    capture_notice(format!(
+        "capture input '{id}' restored as the active source"
+    ))
+}
+
+fn capture_notice(reason: String) -> Event {
+    Event::Error {
+        seq: 0,
+        code: ProcessErrorCode::CaptureVideoError,
+        source: ProcessErrorSource::Engine,
+        reason: Some(reason),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +451,78 @@ mod tests {
             actions.rebind.is_empty(),
             "budget exhausted → no more attempts"
         );
+    }
+
+    #[test]
+    fn intent_matches_by_stable_id_across_a_renumber() {
+        let intent = ActiveIntent {
+            id: "/dev/video1".to_string(),
+            stable_id: Some("usb:19f7:0080".to_string()),
+        };
+        assert!(intent.matches("/dev/video2", Some("usb:19f7:0080")));
+        assert!(intent.matches("/dev/video1", None));
+        assert!(!intent.matches("/dev/video3", Some("usb:aaaa:bbbb")));
+    }
+
+    #[test]
+    fn operator_active_takes_the_explicit_request_even_when_degraded() {
+        let devices = vec![
+            ("usb0".to_string(), Some("usb:1:1".to_string())),
+            ("hdmi".to_string(), Some("card:hdmi".to_string())),
+        ];
+        let intent = resolve_operator_active(Some("hdmi"), &devices, &["hdmi".to_string()]);
+        assert_eq!(
+            intent,
+            Some(ActiveIntent {
+                id: "hdmi".to_string(),
+                stable_id: Some("card:hdmi".to_string()),
+            }),
+        );
+    }
+
+    #[test]
+    fn operator_active_auto_picks_first_playable_capture() {
+        let devices = vec![
+            ("hdmi".to_string(), Some("card:hdmi".to_string())),
+            ("usb0".to_string(), Some("usb:1:1".to_string())),
+        ];
+        let intent = resolve_operator_active(None, &devices, &["hdmi".to_string()]);
+        assert_eq!(intent.map(|i| i.id), Some("usb0".to_string()));
+    }
+
+    #[test]
+    fn operator_active_is_none_for_a_non_capture_request() {
+        let devices = vec![("usb0".to_string(), None)];
+        assert_eq!(resolve_operator_active(Some("test-a"), &devices, &[]), None);
+    }
+
+    #[test]
+    fn renumbered_return_matches_by_stable_id_only() {
+        let present = vec![("/dev/video2".to_string(), Some("usb:19f7:0080".to_string()))];
+        let matches = match_renumbered_returns(
+            &["/dev/video1".to_string()],
+            &present,
+            |id| (id == "/dev/video1").then(|| "usb:19f7:0080".to_string()),
+            |_| 0,
+        );
+        assert_eq!(
+            matches,
+            vec![RenumberedReturn {
+                degraded_id: "/dev/video1".to_string(),
+                present_id: "/dev/video2".to_string(),
+            }],
+        );
+    }
+
+    #[test]
+    fn renumbered_return_ignores_a_different_device() {
+        let present = vec![("/dev/video2".to_string(), Some("usb:aaaa:bbbb".to_string()))];
+        let matches = match_renumbered_returns(
+            &["/dev/video1".to_string()],
+            &present,
+            |_| Some("usb:19f7:0080".to_string()),
+            |_| 0,
+        );
+        assert!(matches.is_empty(), "a mismatched stable id is not a return");
     }
 }

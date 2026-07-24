@@ -6,7 +6,6 @@
 //! child module it reaches the engine's private state and the sibling concern
 //! helpers directly; the session facade's `build_session` dispatches here.
 
-use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI32};
 use std::sync::Arc;
@@ -218,17 +217,18 @@ impl Engine {
                     *input_codec.lock() = capture_input_codec_token(&kind);
                 }
             }
-            // Retain the build context so the mid-stream hotplug rebind can
-            // re-splice a returned device with the same parameters.
-            rebind = Some(CaptureRebindCtx {
-                out_caps: out_caps.clone(),
+            // Rebind context: hotplug re-splice (Todo 35) + operator re-promote (Todo 36).
+            rebind = Some(CaptureRebindCtx::for_start(
+                out_caps.clone(),
                 intent,
-                selected: selected.map(str::to_string),
-                overrides: overrides.clone(),
-                platform: self.platform,
+                selected.map(str::to_string),
+                overrides.clone(),
+                self.platform,
                 video,
-                attempts: BTreeMap::new(),
-            });
+                &devices,
+                params.input_id.as_deref(),
+                &degraded,
+            ));
         }
         // Test-pattern fallback legs (always present behind the same switch).
         for (id, pattern) in [LEG_A, LEG_B] {
