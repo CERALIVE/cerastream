@@ -24,6 +24,8 @@ pub mod spec;
 
 #[cfg(feature = "gst")]
 pub mod monitor;
+#[cfg(feature = "gst")]
+mod props;
 
 pub use device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice, PlatformHints};
 pub use event::{DeviceEvent, EventSink, NullSink};

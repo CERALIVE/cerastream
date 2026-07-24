@@ -1,0 +1,76 @@
+//! Reading a `GstDevice`'s property structure across provider namespaces.
+//!
+//! Every device provider describes the same hardware under its OWN property
+//! names, and the namespaces do not overlap. GStreamer's v4l2 provider publishes
+//! `v4l2.device.*` (gst-plugins-good `sys/v4l2/gstv4l2deviceprovider.c`) while
+//! PipeWire publishes `api.v4l2.cap.*`; gudev keys the node on `device.path`
+//! while PipeWire keys it on `api.v4l2.path`. Each lookup here therefore takes a
+//! CANDIDATE LIST, most-authoritative first, so one call spans every provider
+//! that can surface a device.
+//!
+//! Asking for a single provider's key is the bug class this module exists to
+//! prevent: reading only PipeWire's `api.v4l2.cap.driver` left every video
+//! device's `driver` and `bus` hint permanently `None` on the device image (which
+//! ships no PipeWire at all), which demoted the SoC HDMI-RX to the raw-caps
+//! `Camlink` fallback and reported every device as `transport: onboard`.
+
+use gstreamer as gst;
+
+use super::device::{DeviceKind, PlatformHints};
+
+const VIDEO_DRIVER_KEYS: &[&str] = &["v4l2.device.driver", "api.v4l2.cap.driver"];
+const VIDEO_BUS_KEYS: &[&str] = &["v4l2.device.bus_info", "api.v4l2.cap.bus_info"];
+
+/// One candidate each: the `alsa.*` names are provider-neutral — GStreamer's
+/// `alsadeviceprovider` and PipeWire's ALSA card profile publish both.
+const AUDIO_DRIVER_KEYS: &[&str] = &["alsa.driver_name"];
+const AUDIO_BUS_KEYS: &[&str] = &["alsa.long_card_name"];
+
+const PATH_KEYS: &[&str] = &["device.path", "api.v4l2.path", "api.alsa.path"];
+const SERIAL_KEYS: &[&str] = &["device.serial", "serial", "api.v4l2.cap.bus_info"];
+const AUDIO_CARD_KEYS: &[&str] = &["alsa.id", "alsa.card_name", "api.alsa.card.name"];
+
+/// The cross-provider-stable device path — the registry's de-duplication key.
+pub(super) fn device_path(props: Option<&gst::Structure>) -> Option<String> {
+    first_str(props, PATH_KEYS)
+}
+
+pub(super) fn device_serial(props: Option<&gst::Structure>) -> Option<String> {
+    first_str(props, SERIAL_KEYS)
+}
+
+/// Candidate ALSA card identifiers for exclusion matching.
+pub(super) fn audio_card_ids(props: Option<&gst::Structure>) -> Vec<String> {
+    AUDIO_CARD_KEYS
+        .iter()
+        .filter_map(|key| str_prop(props, key))
+        .collect()
+}
+
+pub(super) fn platform_hints(
+    props: Option<&gst::Structure>,
+    kind: DeviceKind,
+    object_path: Option<String>,
+) -> PlatformHints {
+    let (driver_keys, bus_keys) = match kind {
+        DeviceKind::Video => (VIDEO_DRIVER_KEYS, VIDEO_BUS_KEYS),
+        DeviceKind::Audio => (AUDIO_DRIVER_KEYS, AUDIO_BUS_KEYS),
+    };
+    PlatformHints {
+        api: str_prop(props, "device.api"),
+        driver: first_str(props, driver_keys),
+        bus: first_str(props, bus_keys),
+        vendor_id: str_prop(props, "device.vendor.id"),
+        product_id: str_prop(props, "device.product.id"),
+        object_path,
+    }
+}
+
+pub(super) fn str_prop(props: Option<&gst::Structure>, key: &str) -> Option<String> {
+    props.and_then(|s| s.get::<String>(key).ok())
+}
+
+/// The first of `keys` the device actually publishes.
+fn first_str(props: Option<&gst::Structure>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| str_prop(props, key))
+}

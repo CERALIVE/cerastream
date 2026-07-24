@@ -31,8 +31,9 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use super::device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice, PlatformHints};
+use super::device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice};
 use super::event::EventSink;
+use super::props::{audio_card_ids, device_path, device_serial, platform_hints, str_prop};
 use super::registry::DeviceRegistry;
 
 /// ALSA card ids that are never valid program inputs (onboard HDMI/DP/codec
@@ -266,7 +267,7 @@ fn to_discovered(device: &gst::Device, config: &MonitorConfig) -> Option<Discove
     };
 
     let path = device_path(props.as_ref());
-    let object_path = prop_str(props.as_ref(), "object.path");
+    let object_path = str_prop(props.as_ref(), "object.path");
     let serial = device_serial(props.as_ref());
     let display_name = device.display_name().to_string();
 
@@ -301,7 +302,7 @@ fn device_id(device: &gst::Device, _config: &MonitorConfig) -> Option<String> {
     let display_name = device.display_name().to_string();
     Some(
         device_path(props.as_ref())
-            .or_else(|| prop_str(props.as_ref(), "object.path"))
+            .or_else(|| str_prop(props.as_ref(), "object.path"))
             .or_else(|| device_serial(props.as_ref()))
             .unwrap_or(display_name),
     )
@@ -316,64 +317,6 @@ fn device_kind(device: &gst::Device) -> Option<DeviceKind> {
     } else {
         None
     }
-}
-
-/// The cross-provider-stable device path: gudev `device.path`, else PipeWire
-/// `api.v4l2.path` / `api.alsa.path`.
-fn device_path(props: Option<&gst::Structure>) -> Option<String> {
-    for key in ["device.path", "api.v4l2.path", "api.alsa.path"] {
-        if let Some(v) = prop_str(props, key) {
-            return Some(v);
-        }
-    }
-    None
-}
-
-fn device_serial(props: Option<&gst::Structure>) -> Option<String> {
-    for key in ["device.serial", "serial", "api.v4l2.cap.bus_info"] {
-        if let Some(v) = prop_str(props, key) {
-            return Some(v);
-        }
-    }
-    None
-}
-
-/// Candidate ALSA card identifiers for exclusion matching.
-fn audio_card_ids(props: Option<&gst::Structure>) -> Vec<String> {
-    let mut ids = Vec::new();
-    for key in ["alsa.id", "alsa.card_name", "api.alsa.card.name"] {
-        if let Some(v) = prop_str(props, key) {
-            ids.push(v);
-        }
-    }
-    ids
-}
-
-fn platform_hints(
-    props: Option<&gst::Structure>,
-    kind: DeviceKind,
-    object_path: Option<String>,
-) -> PlatformHints {
-    let driver_key = match kind {
-        DeviceKind::Video => "api.v4l2.cap.driver",
-        DeviceKind::Audio => "alsa.driver_name",
-    };
-    let bus_key = match kind {
-        DeviceKind::Video => "api.v4l2.cap.bus_info",
-        DeviceKind::Audio => "alsa.long_card_name",
-    };
-    PlatformHints {
-        api: prop_str(props, "device.api"),
-        driver: prop_str(props, driver_key),
-        bus: prop_str(props, bus_key),
-        vendor_id: prop_str(props, "device.vendor.id"),
-        product_id: prop_str(props, "device.product.id"),
-        object_path,
-    }
-}
-
-fn prop_str(props: Option<&gst::Structure>, key: &str) -> Option<String> {
-    props.and_then(|s| s.get::<String>(key).ok())
 }
 
 /// Probe a device's advertised `GstCaps` into a [`CapsSummary`] — the distinct
@@ -441,8 +384,64 @@ fn fraction(f: gst::Fraction) -> String {
 }
 
 #[cfg(test)]
+mod fake_device {
+    //! A `GstDevice` subclass carrying caller-supplied properties, so the real
+    //! [`super::to_discovered`] conversion can be driven against the property
+    //! structure a provider actually emits without the hardware that emits it.
+
+    use gstreamer as gst;
+    use gstreamer::glib;
+    use gstreamer::prelude::*;
+
+    mod imp {
+        use gstreamer as gst;
+        use gstreamer::glib;
+        use gstreamer::subclass::prelude::*;
+
+        #[derive(Default)]
+        pub struct FakeDevice;
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for FakeDevice {
+            const NAME: &'static str = "CerastreamTestFakeDevice";
+            type Type = super::FakeDevice;
+            type ParentType = gst::Device;
+        }
+
+        impl ObjectImpl for FakeDevice {}
+        impl GstObjectImpl for FakeDevice {}
+        impl DeviceImpl for FakeDevice {}
+    }
+
+    glib::wrapper! {
+        pub struct FakeDevice(ObjectSubclass<imp::FakeDevice>)
+            @extends gst::Device, gst::Object;
+    }
+
+    impl FakeDevice {
+        /// All four are construct-only on `GstDevice`, hence the object builder.
+        pub fn build(
+            display_name: &str,
+            device_class: &str,
+            caps: &gst::Caps,
+            props: &gst::Structure,
+        ) -> gst::Device {
+            glib::Object::builder::<Self>()
+                .property("display-name", display_name)
+                .property("device-class", device_class)
+                .property("caps", caps)
+                .property("properties", props)
+                .build()
+                .upcast()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::event::CollectingSink;
+    use super::super::naming::{device_transport, Transport};
+    use super::fake_device::FakeDevice;
     use super::*;
 
     const DB: Duration = Duration::from_millis(100);
@@ -452,6 +451,186 @@ mod tests {
             DB,
             Arc::new(CollectingSink::default()),
         )))
+    }
+
+    /// The RK3588 SoC HDMI-RX node exactly as `v4l2deviceprovider` publishes it
+    /// (values captured from `v4l2-ctl --info` + `udevadm info` on the board).
+    fn soc_hdmirx_device() -> gst::Device {
+        gst::init().expect("gst init");
+        let props = gst::Structure::builder("v4l2deviceprovider")
+            .field("udev-probed", true)
+            .field("device.bus_path", "platform-fdee0000.hdmirx-controller")
+            .field(
+                "sysfs.path",
+                "/sys/devices/platform/fdee0000.hdmirx-controller/video4linux/video0",
+            )
+            .field("device.subsystem", "video4linux")
+            .field("device.product.name", "rk_hdmirx")
+            .field("device.capabilities", ":capture:")
+            .field("device.api", "v4l2")
+            .field("device.path", "/dev/video0")
+            .field("v4l2.device.driver", "rk_hdmirx")
+            .field("v4l2.device.card", "rk_hdmirx")
+            .field("v4l2.device.bus_info", "fdee0000.hdmirx-controller")
+            .field("v4l2.device.version", 394_099u32)
+            .field("v4l2.device.capabilities", 0x8420_1000u32)
+            .field("v4l2.device.device_caps", 0x0420_1000u32)
+            .build();
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("width", 1920i32)
+            .field("height", 1080i32)
+            .field("framerate", gst::Fraction::new(60000, 1001))
+            .build();
+        FakeDevice::build("rk_hdmirx", "Video/Source", &caps, &props)
+    }
+
+    /// The USB-attached RØDE HDMI-to-USB-C dongle from the same board, same
+    /// provider — the control against which the SoC port must not be confused.
+    fn usb_dongle_device() -> gst::Device {
+        gst::init().expect("gst init");
+        let props = gst::Structure::builder("v4l2deviceprovider")
+            .field("udev-probed", true)
+            .field("device.bus_path", "platform-xhci-hcd.17.auto-usb-0:1:1.0")
+            .field("device.bus", "usb")
+            .field("device.subsystem", "video4linux")
+            .field("device.vendor.id", "19f7")
+            .field("device.product.id", "0080")
+            .field("device.product.name", "RØDE HDMI to USB-C: RØDE HDMI")
+            .field("device.serial", "RØDE_RØDE_HDMI_to_USB-C_OC0001967")
+            .field("device.api", "v4l2")
+            .field("device.path", "/dev/video1")
+            .field("v4l2.device.driver", "uvcvideo")
+            .field("v4l2.device.card", "RØDE HDMI to USB-C: RØDE HDMI")
+            .field("v4l2.device.bus_info", "usb-xhci-hcd.17.auto-1")
+            .field("v4l2.device.version", 394_099u32)
+            .field("v4l2.device.capabilities", 0x84a0_0001u32)
+            .field("v4l2.device.device_caps", 0x0420_0001u32)
+            .build();
+        let caps = gst::Caps::builder("video/x-h264")
+            .field("width", 1920i32)
+            .field("height", 1080i32)
+            .field("framerate", gst::Fraction::new(30, 1))
+            .build();
+        FakeDevice::build(
+            "RØDE HDMI to USB-C: RØDE HDMI",
+            "Video/Source",
+            &caps,
+            &props,
+        )
+    }
+
+    /// The DISCOVERY half of the HDMI-RX contract, which the classifier's own unit
+    /// test cannot reach: it hand-builds `PlatformHints { driver: Some("rk_hdmirx") }`,
+    /// so it stayed green for months while this conversion produced `driver: None`
+    /// on every real board — the engine asked for PipeWire's `api.v4l2.cap.driver`
+    /// while GStreamer's provider publishes `v4l2.device.driver`.
+    #[test]
+    fn v4l2_provider_props_populate_the_kernel_driver_hint() {
+        let discovered = to_discovered(&soc_hdmirx_device(), &MonitorConfig::default())
+            .expect("the SoC HDMI-RX node normalizes");
+
+        assert_eq!(discovered.id, "/dev/video0");
+        assert_eq!(
+            discovered.platform_hints.driver.as_deref(),
+            Some("rk_hdmirx"),
+            "the driver hint the HDMI classification keys on MUST survive discovery"
+        );
+        assert_eq!(
+            discovered.platform_hints.bus.as_deref(),
+            Some("fdee0000.hdmirx-controller")
+        );
+        assert_eq!(discovered.platform_hints.api.as_deref(), Some("v4l2"));
+        assert_eq!(
+            device_transport(&discovered),
+            Some(Transport::Hdmi),
+            "the SoC HDMI-RX port is `hdmi`, never the `onboard` catch-all"
+        );
+    }
+
+    /// Same root cause, other device: with no driver/bus hint every USB capture
+    /// fell through `marker_is_usb` into the same `Onboard` catch-all.
+    #[test]
+    fn v4l2_provider_props_mark_a_usb_dongle_as_usb() {
+        let discovered = to_discovered(&usb_dongle_device(), &MonitorConfig::default())
+            .expect("the USB dongle normalizes");
+
+        assert_eq!(
+            discovered.platform_hints.driver.as_deref(),
+            Some("uvcvideo")
+        );
+        assert_eq!(
+            discovered.platform_hints.bus.as_deref(),
+            Some("usb-xhci-hcd.17.auto-1")
+        );
+        assert_eq!(device_transport(&discovered), Some(Transport::Usb));
+        assert_eq!(
+            discovered.platform_hints.vendor_id.as_deref(),
+            Some("19f7"),
+            "udev ids ride the same props structure and must keep resolving"
+        );
+    }
+
+    /// The PipeWire namespace stays a working fallback: a host where
+    /// `pipewiredeviceprovider` surfaces the node publishes `api.v4l2.cap.*` and
+    /// no `v4l2.device.*` at all.
+    #[test]
+    fn pipewire_namespace_remains_a_driver_hint_fallback() {
+        gst::init().expect("gst init");
+        let props = gst::Structure::builder("pipewire-proplist")
+            .field("device.api", "v4l2")
+            .field("api.v4l2.path", "/dev/video0")
+            .field("api.v4l2.cap.driver", "rk_hdmirx")
+            .field("api.v4l2.cap.card", "rk_hdmirx")
+            .field("api.v4l2.cap.bus_info", "fdee0000.hdmirx-controller")
+            .build();
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("width", 1920i32)
+            .field("height", 1080i32)
+            .build();
+        let device = FakeDevice::build("rk_hdmirx", "Video/Source", &caps, &props);
+
+        let discovered = to_discovered(&device, &MonitorConfig::default())
+            .expect("the PipeWire node normalizes");
+        assert_eq!(
+            discovered.platform_hints.driver.as_deref(),
+            Some("rk_hdmirx")
+        );
+        assert_eq!(device_transport(&discovered), Some(Transport::Hdmi));
+    }
+
+    /// The caps the SoC HDMI-RX actually advertises are v4l2 RANGES, which
+    /// GStreamer flattens to the range bounds. Discovery must carry them through
+    /// untouched — coercing them to usable mode rungs is the consumer's problem,
+    /// not the monitor's.
+    #[test]
+    fn range_caps_from_the_soc_port_survive_discovery_unflattened() {
+        gst::init().expect("gst init");
+        let props = gst::Structure::builder("v4l2deviceprovider")
+            .field("device.api", "v4l2")
+            .field("device.path", "/dev/video0")
+            .field("v4l2.device.driver", "rk_hdmirx")
+            .build();
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("width", gst::IntRange::new(32, 32768))
+            .field("height", gst::IntRange::new(32, 32768))
+            .field(
+                "framerate",
+                gst::FractionRange::new(gst::Fraction::new(0, 1), gst::Fraction::new(i32::MAX, 1)),
+            )
+            .build();
+        let device = FakeDevice::build("rk_hdmirx", "Video/Source", &caps, &props);
+
+        let discovered = to_discovered(&device, &MonitorConfig::default()).expect("normalizes");
+        assert_eq!(
+            discovered.platform_hints.driver.as_deref(),
+            Some("rk_hdmirx"),
+            "range caps must not disturb the driver hint"
+        );
+        assert_eq!(discovered.caps_summary.resolutions, vec![(32768, 32768)]);
+        assert_eq!(
+            discovered.caps_summary.framerates,
+            vec!["2147483647/1", "0/1"]
+        );
     }
 
     #[test]
