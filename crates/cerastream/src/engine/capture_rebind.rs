@@ -12,9 +12,9 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 
 use cerastream_core::graph::{Overrides, VideoCodec};
-use cerastream_core::sources::DiscoveredDevice;
+use cerastream_core::sources::{stable_identity, DiscoveredDevice};
 use cerastream_hal::HardwareKind;
-use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 
 use super::capture::{
@@ -22,7 +22,9 @@ use super::capture::{
     RealizedCaptureLeg,
 };
 use super::capture_resilience::{
-    plan_capture_start, reconcile_capture_legs, CaptureLegOutcome, CaptureStartPlan, LegReadiness,
+    capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice, plan_capture_start,
+    plan_rejoins, reconcile_capture_legs, ActiveIntent, CaptureLegOutcome, CaptureStartPlan,
+    LegReadiness,
 };
 use super::devices::capture_video_devices;
 use super::{Engine, Leg, Session};
@@ -44,43 +46,12 @@ pub(crate) struct CaptureRebindCtx {
     pub platform: HardwareKind,
     pub video: VideoCodec,
     pub attempts: BTreeMap<String, u32>,
-}
-
-impl CaptureRebindCtx {
-    pub(crate) fn leg_build(&self) -> CaptureLegBuild<'_> {
-        CaptureLegBuild {
-            out_caps: &self.out_caps,
-            intent: self.intent,
-            selected: self.selected.as_deref(),
-            overrides: &self.overrides,
-            platform: self.platform,
-            video: self.video,
-        }
-    }
-}
-
-/// The non-fatal `Event::Error` notice a health consumer renders as
-/// DEGRADED-not-dead when a capture input drops out (signal-less at start, or
-/// vanished mid-stream) — the "degraded state is visible" contract.
-pub(crate) fn capture_degraded_notice(id: &str, why: &str) -> Event {
-    Event::Error {
-        seq: 0,
-        code: ProcessErrorCode::CaptureVideoError,
-        source: ProcessErrorSource::Engine,
-        reason: Some(format!(
-            "capture input '{id}' unavailable ({why}); streaming continues on remaining inputs"
-        )),
-    }
-}
-
-/// The notice published when a previously-degraded capture input rejoins.
-pub(crate) fn capture_rejoined_notice(id: &str) -> Event {
-    Event::Error {
-        seq: 0,
-        code: ProcessErrorCode::CaptureVideoError,
-        source: ProcessErrorSource::Engine,
-        reason: Some(format!("capture input '{id}' rejoined after returning")),
-    }
+    /// The operator's intended active source (Todo 36), distinct from the CURRENT
+    /// active leg (a fallback after a degrade): the re-promotion target.
+    pub operator_active: Option<ActiveIntent>,
+    /// Reboot-stable identity per capture leg id, so a degraded id's remembered
+    /// identity resolves a renumbered return.
+    pub identities: BTreeMap<String, Option<String>>,
 }
 
 impl Session {
@@ -235,17 +206,44 @@ impl Engine {
                 session.repoint_active_to_first_leg();
             }
 
-            for id in &actions.rebind {
-                let Some(device) = present.iter().find(|d| &d.id == id) else {
+            let present_identity: Vec<(String, Option<String>)> = present
+                .iter()
+                .map(|d| (d.id.clone(), stable_identity(d)))
+                .collect();
+            let rejoins = plan_rejoins(
+                &session.degraded_inputs,
+                &present_identity,
+                |id| session.remembered_identity(id),
+                |id| session.rebind_attempts(id),
+            );
+            for rj in &rejoins {
+                let Some(device) = present.iter().find(|d| d.id == rj.present_id) else {
                     continue;
                 };
-                if self.rebind_one(session, device) {
-                    notices.push(capture_rejoined_notice(id));
+                if let Some(stale) = &rj.cleared_degraded_id {
+                    session.degraded_inputs.retain(|d| d != stale);
                 }
+                self.rejoin_and_notify(session, device, &mut notices);
             }
         }
         for notice in notices {
             self.publish(notice);
+        }
+    }
+
+    /// Re-splice a returned device and publish its rejoin notice, re-promoting it
+    /// to active (with a promote notice) when it is the operator's source.
+    fn rejoin_and_notify(
+        &self,
+        session: &mut Session,
+        device: &DiscoveredDevice,
+        notices: &mut Vec<Event>,
+    ) {
+        if self.rebind_one(session, device) {
+            notices.push(capture_rejoined_notice(&device.id));
+            if session.maybe_promote_operator_active(device) {
+                notices.push(capture_promoted_notice(&device.id));
+            }
         }
     }
 
@@ -293,6 +291,8 @@ impl Engine {
                 session.degraded_inputs.retain(|d| d != &device.id);
                 if let Some(ctx) = session.rebind.as_mut() {
                     ctx.attempts.remove(&device.id);
+                    ctx.identities
+                        .insert(device.id.clone(), stable_identity(device));
                 }
                 true
             }
@@ -313,11 +313,65 @@ impl Session {
         let Some(first) = self.legs.first().map(|l| l.id.clone()) else {
             return;
         };
-        let pad = self.leg_pad(&first).cloned();
+        self.set_active_leg(&first);
+    }
+
+    /// The single active-pad actuator both the degrade fail-over and the
+    /// operator-source re-promotion route through.
+    fn set_active_leg(&mut self, id: &str) {
+        let pad = self.leg_pad(id).cloned();
         if let (Some(switch), Some(pad)) = (&self.switch, pad) {
             switch.set_property("active-pad", &pad);
         }
-        let _ = self.switch_engine.switch_to(&first);
-        self.active = first;
+        let _ = self.switch_engine.switch_to(id);
+        self.active = id.to_string();
+    }
+
+    /// Record an operator `switch-input` as the new intended active source (a
+    /// non-capture target clears it), so a later return of the previous device does
+    /// NOT clobber the operator's choice.
+    pub(crate) fn note_operator_switch(&mut self, input_id: &str) {
+        if let Some(ctx) = self.rebind.as_mut() {
+            ctx.operator_active = ctx.identities.get(input_id).map(|stable_id| ActiveIntent {
+                id: input_id.to_string(),
+                stable_id: stable_id.clone(),
+            });
+        }
+    }
+
+    /// Re-promote a rejoined `device` to active when it is the operator's intended
+    /// source (matched by stable identity); no-op if already active or switched away.
+    fn maybe_promote_operator_active(&mut self, device: &DiscoveredDevice) -> bool {
+        let Some(intent) = self.rebind.as_ref().and_then(|c| c.operator_active.clone()) else {
+            return false;
+        };
+        let sid = stable_identity(device);
+        if self.active == device.id || !intent.matches(&device.id, sid.as_deref()) {
+            return false;
+        }
+        self.set_active_leg(&device.id);
+        if let Some(ctx) = self.rebind.as_mut() {
+            ctx.operator_active = Some(ActiveIntent {
+                id: device.id.clone(),
+                stable_id: sid,
+            });
+        }
+        true
+    }
+
+    /// A degraded leg id's remembered reboot-stable identity (for renumber matching).
+    fn remembered_identity(&self, id: &str) -> Option<String> {
+        self.rebind
+            .as_ref()
+            .and_then(|c| c.identities.get(id).cloned())
+            .flatten()
+    }
+
+    /// The per-device rebind attempt count so far (0 when none/no ctx).
+    fn rebind_attempts(&self, id: &str) -> u32 {
+        self.rebind
+            .as_ref()
+            .and_then(|c| c.attempts.get(id).copied())
+            .unwrap_or(0)
     }
 }

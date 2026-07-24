@@ -31,8 +31,8 @@ use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode};
 use cerastream_ipc::events::{Event, EventEnvelope};
 use cerastream_ipc::messages::{
-    BalancerAlgorithm, BitrateConfig as IpcBitrate, SrtConfig, StartParams, StreamState,
-    VideoPassthrough,
+    BalancerAlgorithm, BitrateConfig as IpcBitrate, InputMode, SrtConfig, StartParams, StreamState,
+    SwitchInputParams, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
@@ -230,6 +230,16 @@ fn registry(devices: Vec<DiscoveredDevice>) -> DeviceRegistry {
     }
     r.flush(now);
     r
+}
+
+/// A video device carrying USB vendor/product ids, so `stable_identity` yields a
+/// reboot-stable `usb:<vid>:<pid>` handle. Two nodes with the SAME vid/pid but
+/// different paths are the same hardware renumbered — the Todo 36 rebind case.
+fn video_with_ids(display_name: &str, path: &str, vid: &str, pid: &str) -> DiscoveredDevice {
+    let mut d = DiscoveredDevice::video(display_name, path);
+    d.platform_hints.vendor_id = Some(vid.to_string());
+    d.platform_hints.product_id = Some(pid.to_string());
+    d
 }
 
 fn capture_start_params() -> StartParams {
@@ -463,6 +473,177 @@ fn mid_stream_vanish_then_return_rejoins_the_leg() {
             .any(|r| r.contains("usb") && r.contains("rejoined")),
         "a rejoin notice names the returned input, got: {rejoin_notices:?}",
     );
+
+    let session = engine.inner.lock().session.take();
+    if let Some(mut session) = session {
+        let _ = session.pipeline.set_state(gst::State::Null);
+        session.teardown();
+    }
+}
+
+/// Todo 36: the operator's original source, after it vanishes mid-stream and
+/// returns under the SAME id, is re-promoted to active — not left on the fallback
+/// leg the degrade failed over to.
+#[test]
+fn same_id_rejoin_repromotes_to_active() {
+    if gst::init().is_err() {
+        eprintln!("SKIP same_id_rejoin_repromotes: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("USB Capture", "usb")]);
+    let session = engine
+        .build_session(&capture_start_params())
+        .expect("a playable capture start builds");
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.state = StreamState::Streaming;
+    }
+
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    engine.capture_rebind_tick();
+    assert_ne!(
+        engine.inner.lock().session.as_ref().unwrap().active,
+        "usb",
+        "the vanished source is no longer the active leg (failed over)",
+    );
+
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("USB Capture", "usb")]);
+    engine.capture_rebind_tick();
+    assert_eq!(
+        engine.inner.lock().session.as_ref().unwrap().active,
+        "usb",
+        "the operator's original source is re-promoted to active on return",
+    );
+
+    let session = engine.inner.lock().session.take();
+    if let Some(mut session) = session {
+        let _ = session.pipeline.set_state(gst::State::Null);
+        session.teardown();
+    }
+}
+
+/// Todo 36: a renumbered replug — the operator's source returns under a NEW engine
+/// id (`/dev/video1`→`/dev/video2`) but the SAME reboot-stable identity — rejoins
+/// AND is re-promoted to active, matched by stable identity not node path.
+#[test]
+fn renumbered_rejoin_repromotes_to_active() {
+    if gst::init().is_err() {
+        eprintln!("SKIP renumbered_rejoin_repromotes: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() = registry(vec![video_with_ids(
+        "USB Capture",
+        "/dev/video1",
+        "0x19f7",
+        "0x0080",
+    )]);
+    let session = engine
+        .build_session(&capture_start_params())
+        .expect("a playable capture start builds");
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.state = StreamState::Streaming;
+    }
+
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    engine.capture_rebind_tick();
+
+    *engine.device_registry.lock().unwrap() = registry(vec![video_with_ids(
+        "USB Capture",
+        "/dev/video2",
+        "0x19f7",
+        "0x0080",
+    )]);
+    engine.capture_rebind_tick();
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert!(
+            session
+                .legs
+                .iter()
+                .any(|l| l.id == "/dev/video2" && l.is_capture),
+            "the renumbered device rejoins as a live leg under its new id",
+        );
+        assert_eq!(
+            session.active, "/dev/video2",
+            "the renumbered source is re-promoted to active by stable identity",
+        );
+        assert!(
+            !session.degraded_inputs.iter().any(|d| d == "/dev/video1"),
+            "the stale old-id degraded record is cleared by the renumbered return",
+        );
+    }
+
+    let session = engine.inner.lock().session.take();
+    if let Some(mut session) = session {
+        let _ = session.pipeline.set_state(gst::State::Null);
+        session.teardown();
+    }
+}
+
+/// Todo 36 guard (negative): when the operator explicitly switched to a DIFFERENT
+/// source during the outage, the returning original device rejoins but does NOT
+/// clobber the operator's new choice.
+#[tokio::test]
+async fn operator_switch_away_is_not_clobbered_on_return() {
+    if gst::init().is_err() {
+        eprintln!("SKIP operator_switch_away_not_clobbered: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() = registry(vec![
+        DiscoveredDevice::video("Cam 0", "usb0"),
+        DiscoveredDevice::video("Cam 1", "usb1"),
+    ]);
+    let mut params = capture_start_params();
+    params.input_id = Some("usb0".to_string());
+    let session = engine
+        .build_session(&params)
+        .expect("a playable two-camera capture start builds");
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.state = StreamState::Streaming;
+    }
+
+    engine
+        .switch_input(SwitchInputParams {
+            input_id: "usb1".to_string(),
+            mode: InputMode::Manual,
+        })
+        .await
+        .expect("operator switches to the second camera");
+
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("Cam 1", "usb1")]);
+    engine.capture_rebind_tick();
+    *engine.device_registry.lock().unwrap() = registry(vec![
+        DiscoveredDevice::video("Cam 0", "usb0"),
+        DiscoveredDevice::video("Cam 1", "usb1"),
+    ]);
+    engine.capture_rebind_tick();
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert_eq!(
+            session.active, "usb1",
+            "the operator's explicit switch is respected — the returned original is not re-promoted",
+        );
+        assert!(
+            session.legs.iter().any(|l| l.id == "usb0" && l.is_capture),
+            "the returned original still rejoins as a live (non-active) leg",
+        );
+    }
 
     let session = engine.inner.lock().session.take();
     if let Some(mut session) = session {

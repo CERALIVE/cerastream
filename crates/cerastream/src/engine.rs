@@ -865,6 +865,7 @@ impl EngineControl for Engine {
             }
             switch.set_property("active-pad", &pad);
             session.active = params.input_id.clone();
+            session.note_operator_switch(&params.input_id);
             Arc::clone(&session.metrics)
         };
         let gap_ms = tokio::task::spawn_blocking(move || wait_switch_gap(&metrics))
