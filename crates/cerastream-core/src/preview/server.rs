@@ -207,6 +207,10 @@ impl PreviewServer {
             if let Ok(PreviewActivation::Failed(reason)) =
                 tokio::task::spawn_blocking(move || leg.activate(applied.as_deref())).await
             {
+                // Un-latch: a same-source re-dial (the ladder's descend, inside the
+                // teardown debounce) would otherwise skip activation and be served
+                // SILENCE instead of this reason — the endless "Connecting…".
+                self.shared.lock().leg_active = false;
                 let _ = write.send(Message::text(reason.to_json())).await;
             }
         }

@@ -86,6 +86,36 @@ default is proven by `host_only_stun_default_sets_no_stun_server` (config defaul
 `None`) and, live, by `host_only_negotiation_emits_zero_srflx_candidates` (the
 localhost loop gathers zero `srflx` candidates).
 
+## A failed leg activation is never latched
+
+Every preview connection — WebRTC and the WebCodecs/MSE tiers alike — first
+(re)activates the shared preview leg for the client's applied `input_id`. When that
+activation fails the server answers with the typed `preview-error` frame from
+[`preview/leg_control.rs`](../../crates/cerastream-core/src/preview/leg_control.rs)
+(`no-source-applied` / `source-unavailable` / `device-busy` / `pipeline-failed` /
+`passthrough-active`) so the client can render an honest band instead of an endless
+"Connecting…".
+
+Activation is skipped for a connection whose leg is already active and whose
+`input_id` is unchanged — that is what makes an instant re-dial reuse the still-warm
+pipeline. A **failed** activation must therefore un-latch `leg_active`, or the very
+next dial is served silence:
+
+> Client dials `tier=webrtc`, activation fails, the typed reason is sent. No offer
+> follows, so the client's 5 s signaling deadline descends the tier ladder and
+> re-dials at the next rung — well inside the 2 s teardown debounce, with the SAME
+> unresolvable `input_id`. With the failure latched, that second dial takes the
+> "already active, nothing changed" path, emits nothing at all, and the operator sits
+> on "Connecting…" under the compatibility badge until a media watchdog gives up with
+> a misleading "engine accepted the preview but isn't sending video".
+
+`PreviewServer::handle_conn` resets `leg_active` to `false` on
+`PreviewActivation::Failed`, so each dial re-attempts and re-reports. Pinned by
+`failed_activation_is_reported_again_on_the_next_dial`
+(`tests/preview_ws.rs`), which asserts BOTH dials receive
+`{"type":"preview-error","reason":"source-unavailable"}` and that the leg saw two
+activation attempts.
+
 ## Environment gating (`webrtcbin`)
 
 `webrtcbin` ships in **gst-plugins-bad** (with `dtls`/`srtp`/libnice for the media

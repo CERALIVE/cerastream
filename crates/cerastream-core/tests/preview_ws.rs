@@ -18,7 +18,7 @@ use base64::Engine as _;
 use cerastream_core::preview::framing::{decode_au_frame, AU_HEADER_LEN, FLAG_KEYFRAME};
 use cerastream_core::preview::{
     preview_bind_port, AccessUnit, AudioLevel, CodecConfig, LegControl, LevelThrottle,
-    PreviewActivation, PreviewEvent, PreviewServer, PreviewTimings,
+    PreviewActivation, PreviewEvent, PreviewServer, PreviewSourceFailure, PreviewTimings,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
@@ -717,4 +717,72 @@ async fn webrtc_cap_rejection_emits_preview_error_rejected_limit() {
     // Keep connection one alive to here so its slot stayed held during the check.
     drop(write1);
     drop(read1);
+}
+
+/// A leg whose activation ALWAYS fails, counting attempts so a test can prove the
+/// server re-attempts (and therefore re-reports) instead of latching the failure.
+#[derive(Default)]
+struct FailingLeg {
+    attempts: AtomicUsize,
+}
+
+impl LegControl for FailingLeg {
+    fn activate(&self, _input_id: Option<&str>) -> PreviewActivation {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        PreviewActivation::Failed(PreviewSourceFailure::SourceUnavailable)
+    }
+    fn deactivate(&self) {}
+}
+
+/// A FAILED activation must not latch the leg "active". Otherwise the next dial —
+/// the tier ladder's own descend re-dial, which lands well inside the teardown
+/// debounce — skips activation and is served TOTAL SILENCE instead of the typed
+/// failure, stranding the operator on "Connecting…" (the endless-Connecting case
+/// the typed reasons exist to prevent).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_activation_is_reported_again_on_the_next_dial() {
+    let leg = Arc::new(FailingLeg::default());
+    let server = Arc::new(
+        PreviewServer::with_leg(640, 360, Arc::clone(&leg) as Arc<dyn LegControl>)
+            .with_timings(fast_timings()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(Arc::clone(&server).serve(listener));
+
+    for dial in 1..=2 {
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap_or_else(|e| panic!("dial {dial} connects: {e}"));
+        let (mut write, mut read) = ws.split();
+        write
+            .send(Message::text(
+                r#"{"action":"start","tier":"mse","input_id":"hdmi"}"#.to_string(),
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("dial {dial} sends start: {e}"));
+
+        let mut text = None;
+        for _ in 0..4 {
+            match recv_timeout(&mut read).await {
+                Some(Message::Text(t)) => {
+                    text = Some(t.to_string());
+                    break;
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        let text = text
+            .unwrap_or_else(|| panic!("dial {dial} must receive the typed failure, not silence"));
+        let json: serde_json::Value = serde_json::from_str(&text).expect("failure frame is json");
+        assert_eq!(json["type"], "preview-error", "dial {dial} frame type");
+        assert_eq!(json["reason"], "source-unavailable", "dial {dial} reason");
+    }
+
+    assert_eq!(
+        leg.attempts.load(Ordering::SeqCst),
+        2,
+        "a failed activation must be re-attempted on the next dial, never latched"
+    );
 }
