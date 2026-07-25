@@ -291,6 +291,61 @@ table lands.
   ack from generation N-1 after lease N began is ignored (state/generation
   unchanged); the current-generation ack still acts.
 
+### 10. Amendment (2026-07-25) — candidate selection sits ABOVE the lease
+
+The lease arbitrates ownership of **one** device. It says nothing about *which*
+device, and the engine's original answer — "the first enumerated audio device
+carrying an `alsa_card_id`" — turned out to be a verdict dressed up as a
+preference. On a board carrying both a powered-off DJI Mic Mini and a live RØDE
+adapter, the Mini enumerated first, the sidecar opened it successfully
+(`/proc/asound/MINI/pcm0c/sub0/status`: `state: OPEN`, `trigger_time:
+0.000000000`), and the meter reported one zero-channel `Level` and then nothing.
+To an operator that reads as a broken meter, not as a silent device.
+
+**Decision: enumeration order selects a candidate; sample delivery confirms it.**
+`select_idle_candidates` now returns every ALSA candidate in enumeration order, and
+the engine coordinator (`crates/cerastream/src/engine/audio_meter.rs`) demotes any
+candidate that owns the handle for `SILENT_PROBE_WINDOW` (2 s) without delivering a
+sample, then advances to the next.
+
+The discriminator is **delivery, not loudness**. A working card in a silent room
+still posts `level` messages at the `-inf` floor; a card that opens but is never
+triggered posts nothing at all. So a genuinely quiet microphone is never demoted —
+only a card that is not running.
+
+Three properties keep this amendment inside the FSM contract above rather than
+beside it:
+
+- **No new ownership path.** A demotion and the swap that follows go through the
+  same `is_idle_stable()` gate `reconcile` already required for a device change —
+  never mid-handoff, never while the program pipeline owns the device (§5). The
+  transition table in §4 is unchanged; no state, input, or action was added.
+- **Re-entry stays confirmation-gated.** A host that parked while its device was
+  absent is recovered with `DeviceReturned` (`Unavailable → Reacquiring`, §4) — the
+  ADR's own re-entry — not a bare revert to `IdleMeter`. This is what lets the meter
+  follow a mic through unplug/replug.
+- **Single-open is preserved.** When every candidate has been demoted the meter
+  parks and re-arms the whole set after `SILENT_RETRY_WINDOW` (10 s), so a receiver
+  switched on later is picked up with no operator action. The re-arm drops the
+  parked host — closing its handle — *before* the re-probe opens one, and is itself
+  deferred until the lease is idle-stable, so two parties can never hold the device.
+
+A zero-channel `Level` is no longer published at all
+(`AudioMeterHost::emit_level`): a reading with no channels is not a reading, and
+publishing it violates the same "never a fabricated level" rule §8 states for
+silence. The meter emits an `unavailable` marker instead.
+
+**Known limitation.** When no candidate can deliver, the parked meter reports
+`unavailable{reason: "no_device"}` — the closest existing reason, since the device
+is present but produces nothing. A precise `untriggered`/`silent` reason would be an
+additive `MeterUnavailableReason` variant, i.e. an IPC schema bump plus a bindings
+and CeraUI change; deliberately out of scope for a selection fix and recorded here
+as the follow-up.
+
+Making the idle meter's target operator-selectable at runtime remains unimplemented:
+`switch-audio` is stream-only (`-32001 cerastream.state.not_streaming` while idle),
+so enumeration order plus this delivery check are the only levers.
+
 ## Consequences
 
 - Todo 21 has a decision-complete contract: the 7-state lease, the full transition

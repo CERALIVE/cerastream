@@ -11,15 +11,29 @@
 //! single-open discipline the video idle preview uses, but with the stricter ack
 //! protocol audio needs.
 
-use std::time::Instant;
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use cerastream_core::preview::{
-    AudioMeterHost, MeterObservation, MeterOwner, MeterSidecarPipeline, UnavailableReason,
+    AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar, MeterSidecarPipeline,
+    UnavailableReason,
 };
 use cerastream_core::sources::{resolve_identities, DeviceKind, DeviceRegistry, DiscoveredDevice};
 use cerastream_ipc::events::{
     Event, MeterOwner as WireOwner, MeterUnavailableReason as WireReason,
 };
+
+/// How long a candidate may own the ALSA handle without delivering a single sample
+/// before it is demoted. Generous enough for a slow USB card to start (the sidecar's
+/// own open budget is 1500 ms) and short enough that an operator sees the meter
+/// settle on a working card within a couple of seconds of boot or hotplug.
+const SILENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
+
+/// How long the meter stays parked once EVERY candidate has been demoted, before it
+/// re-probes them all. Bounds the open/close churn of a board whose only audio card
+/// is switched off, while still picking that card up on its own once it is switched
+/// on — no operator action, no restart.
+const SILENT_RETRY_WINDOW: Duration = Duration::from_secs(10);
 
 /// The idle ALSA device the meter should sample, plus its stable identity.
 struct MeterTarget {
@@ -27,30 +41,92 @@ struct MeterTarget {
     identity: Option<String>,
 }
 
+/// How the coordinator realizes the idle sidecar for a device. Abstracted behind a
+/// trait so the *selection* policy is exercised against a fake ALSA device — the
+/// production path is the live `alsasrc → level → fakesink` pipeline.
+pub(crate) trait SidecarFactory {
+    type Sidecar: MeterSidecar;
+
+    /// Realize and open `device` (`hw:CARD=…`), or `None` when it cannot be built.
+    fn open(&mut self, device: &str) -> Option<Self::Sidecar>;
+}
+
+/// The production factory: the live gst meter sidecar.
+#[derive(Default)]
+pub(crate) struct GstSidecarFactory;
+
+impl SidecarFactory for GstSidecarFactory {
+    type Sidecar = MeterSidecarPipeline;
+
+    fn open(&mut self, device: &str) -> Option<Self::Sidecar> {
+        MeterSidecarPipeline::realize_open(device).ok()
+    }
+}
+
 /// The live meter for one selected device.
-struct Live {
-    host: AudioMeterHost<MeterSidecarPipeline>,
+struct Live<S: MeterSidecar> {
+    host: AudioMeterHost<S>,
     device: String,
+    /// When the sidecar most recently became the confirmed owner. Only time spent
+    /// owning the handle counts toward [`SILENT_PROBE_WINDOW`] — time spent
+    /// streaming or mid-handoff was never this device's chance to deliver a sample.
+    owning_since: Option<Instant>,
+}
+
+impl<S: MeterSidecar> Live<S> {
+    fn note_owner_window(&mut self, now: Instant) {
+        if self.host.is_metering() {
+            self.owning_since.get_or_insert(now);
+        } else {
+            self.owning_since = None;
+        }
+    }
+
+    /// The card opened but was never triggered: it has held the handle for the whole
+    /// probe window without ever delivering a sample.
+    fn is_untriggered(&self, now: Instant) -> bool {
+        !self.host.has_produced_level()
+            && self
+                .owning_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= SILENT_PROBE_WINDOW)
+    }
 }
 
 /// The engine's always-on audio-meter coordinator. `None` live host until an ALSA
 /// capture device is selected; parked/rebuilt as devices come and go.
-#[derive(Default)]
-pub(crate) struct AudioMeter {
-    live: Option<Live>,
+pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
+    factory: F,
+    live: Option<Live<F::Sidecar>>,
+    /// Devices that owned the handle without ever delivering a sample. Skipped while
+    /// any candidate can still deliver, so one dead card never shadows a working one.
+    untriggered: BTreeSet<String>,
+    /// When to re-arm every demotion, set only while EVERY candidate is demoted.
+    retry_at: Option<Instant>,
 }
 
-impl AudioMeter {
+impl<F: SidecarFactory + Default> Default for AudioMeter<F> {
+    fn default() -> Self {
+        Self {
+            factory: F::default(),
+            live: None,
+            untriggered: BTreeSet::new(),
+            retry_at: None,
+        }
+    }
+}
+
+impl<F: SidecarFactory> AudioMeter<F> {
     /// Reconcile the selected device against the registry and advance the meter one
     /// tick, returning the `audio-level` events to publish. Only re-selects the
     /// device while idle-stable (never mid-handoff or during a live stream), so a
     /// hotplug reconcile can never corrupt an in-flight lease.
     pub(crate) fn tick(&mut self, registry: &DeviceRegistry, now: Instant) -> Vec<Event> {
-        let target = select_idle_device(registry);
-        self.reconcile(target, now);
+        let candidates = select_idle_candidates(registry);
+        self.reconcile(&candidates, now);
         let mut events = Vec::new();
         if let Some(live) = self.live.as_mut() {
             live.host.tick(now);
+            live.note_owner_window(now);
             events = drain_events(&mut live.host);
         }
         events
@@ -95,15 +171,32 @@ impl AudioMeter {
 
     /// (Re)build the live host when the selected device changes, but only while the
     /// current host is idle-stable — never mid-handoff or during a live stream.
-    fn reconcile(&mut self, target: Option<MeterTarget>, now: Instant) {
+    fn reconcile(&mut self, candidates: &[MeterTarget], now: Instant) {
+        // A demotion lasts only as long as the device stays enumerated, so an
+        // unplug/replug always earns a fresh probe.
+        self.untriggered
+            .retain(|device| candidates.iter().any(|c| &c.device == device));
+        self.demote_untriggered_live(now);
+        self.rearm_when_no_candidate_can_deliver(candidates, now);
+
+        let target = candidates
+            .iter()
+            .find(|c| !self.untriggered.contains(&c.device));
         match (target, self.live.as_mut()) {
-            (Some(t), Some(live)) if live.device == t.device => {}
-            (Some(t), Some(live)) if live.host.is_idle_stable() && live.device != t.device => {
-                self.live = build_live(&t.device, t.identity);
+            (Some(t), Some(live)) if live.device == t.device => {
+                // Already on the wanted device. A host that parked while the device
+                // was away takes the ADR's confirmation-gated re-entry rather than
+                // reporting a present device as unavailable forever.
+                if live.host.is_parked() {
+                    live.host.on_device_returned(now);
+                }
+            }
+            (Some(t), Some(live)) if live.host.is_idle_stable() => {
+                self.live = self.build_live(&t.device, t.identity.clone());
             }
             (Some(_), Some(_)) => {}
             (Some(t), None) => {
-                self.live = build_live(&t.device, t.identity);
+                self.live = self.build_live(&t.device, t.identity.clone());
             }
             (None, Some(live)) if live.host.is_idle_stable() => {
                 live.host.on_device_removed(now);
@@ -112,10 +205,66 @@ impl AudioMeter {
         }
     }
 
-    fn with_host(
-        &mut self,
-        f: impl FnOnce(&mut AudioMeterHost<MeterSidecarPipeline>),
-    ) -> Vec<Event> {
+    /// Demote a device that has owned the handle for the whole probe window without
+    /// delivering a sample. Gated on `is_idle_stable()` — the same window a device
+    /// swap already requires — so a demotion can never land mid-handoff or while the
+    /// program pipeline owns the device (ADR-0007 §5).
+    fn demote_untriggered_live(&mut self, now: Instant) {
+        let Some(live) = self.live.as_ref() else {
+            return;
+        };
+        if live.host.is_idle_stable() && live.is_untriggered(now) {
+            self.untriggered.insert(live.device.clone());
+        }
+    }
+
+    /// Every candidate has been demoted: there is nothing to meter, so the live host
+    /// parks with a reason (never a frozen level) and the whole set is re-armed after
+    /// a cool-down. Re-arming is safe precisely here — no working device is being
+    /// interrupted — and it is what lets a receiver switched on later be picked up.
+    fn rearm_when_no_candidate_can_deliver(&mut self, candidates: &[MeterTarget], now: Instant) {
+        let all_demoted = !candidates.is_empty()
+            && candidates
+                .iter()
+                .all(|c| self.untriggered.contains(&c.device));
+        if !all_demoted {
+            self.retry_at = None;
+            return;
+        }
+        match self.retry_at {
+            None => self.retry_at = Some(now + SILENT_RETRY_WINDOW),
+            // Dropping the host closes its ALSA handle before `reconcile` opens the
+            // re-probed one, so the re-arm still holds exactly one handle. Deferred
+            // while the lease is mid-handoff or the program owns the device: the
+            // same idle-stable gate every other reselection uses.
+            Some(at)
+                if now >= at
+                    && self
+                        .live
+                        .as_ref()
+                        .is_none_or(|live| live.host.is_idle_stable()) =>
+            {
+                self.untriggered.clear();
+                self.retry_at = None;
+                self.live = None;
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Realize the sidecar for `device` and wrap it in a host, opening it. On a
+    /// build failure the meter stays absent (a parked meter would report a phantom
+    /// device).
+    fn build_live(&mut self, device: &str, identity: Option<String>) -> Option<Live<F::Sidecar>> {
+        let sidecar = self.factory.open(device)?;
+        Some(Live {
+            host: AudioMeterHost::new(sidecar, identity),
+            device: device.to_string(),
+            owning_since: None,
+        })
+    }
+
+    fn with_host(&mut self, f: impl FnOnce(&mut AudioMeterHost<F::Sidecar>)) -> Vec<Event> {
         match self.live.as_mut() {
             Some(live) => {
                 f(&mut live.host);
@@ -126,26 +275,20 @@ impl AudioMeter {
     }
 }
 
-/// Realize the sidecar for `device` and wrap it in a host, opening it. On a build
-/// failure the meter stays absent (a parked meter would report a phantom device).
-fn build_live(device: &str, identity: Option<String>) -> Option<Live> {
-    let sidecar = MeterSidecarPipeline::realize_open(device).ok()?;
-    Some(Live {
-        host: AudioMeterHost::new(sidecar, identity),
-        device: device.to_string(),
-    })
-}
-
-/// Pick the idle meter's ALSA device: the first enumerated audio device carrying an
-/// `alsa_card_id`, resolved to `hw:CARD=<id>` with its stable identity. `None` when
-/// no ALSA capture device is present.
-fn select_idle_device(registry: &DeviceRegistry) -> Option<MeterTarget> {
+/// The idle meter's ALSA candidates in enumeration order: every audio device
+/// carrying an `alsa_card_id`, resolved to `hw:CARD=<id>` with its stable identity.
+///
+/// Enumeration order is a preference, not a verdict. It says nothing about whether a
+/// card can actually deliver samples — a powered-off wireless receiver enumerates and
+/// opens exactly like a live mic — so [`AudioMeter::reconcile`] walks this list and
+/// demotes any candidate that owns the handle without producing audio.
+fn select_idle_candidates(registry: &DeviceRegistry) -> Vec<MeterTarget> {
     let devices: Vec<DiscoveredDevice> = registry.list().into_iter().cloned().collect();
     let identities = resolve_identities(&devices);
     devices
         .iter()
         .zip(identities.iter())
-        .find_map(|(device, identity)| {
+        .filter_map(|(device, identity)| {
             if device.kind != DeviceKind::Audio {
                 return None;
             }
@@ -155,9 +298,10 @@ fn select_idle_device(registry: &DeviceRegistry) -> Option<MeterTarget> {
                 identity: identity.stable_id.clone(),
             })
         })
+        .collect()
 }
 
-fn drain_events(host: &mut AudioMeterHost<MeterSidecarPipeline>) -> Vec<Event> {
+fn drain_events<S: MeterSidecar>(host: &mut AudioMeterHost<S>) -> Vec<Event> {
     let identity = host.identity().map(str::to_owned);
     host.drain()
         .iter()
@@ -197,5 +341,265 @@ fn wire_reason(reason: UnavailableReason) -> WireReason {
         UnavailableReason::NoDevice => WireReason::NoDevice,
         UnavailableReason::ModeNone => WireReason::ModeNone,
         UnavailableReason::Handoff => WireReason::Handoff,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use cerastream_core::preview::AudioLevel;
+    use cerastream_core::sources::NullSink;
+
+    use super::*;
+
+    const TICK: Duration = Duration::from_millis(200);
+
+    /// What a fake ALSA card hands back per poll: nothing at all, the exact
+    /// zero-channel sample the board's untriggered DJI receiver produced, or a real
+    /// two-channel reading.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Card {
+        NeverTriggers,
+        ZeroChannels,
+        Producing,
+    }
+
+    struct FakeSidecar {
+        card: Card,
+        open: bool,
+    }
+
+    impl MeterSidecar for FakeSidecar {
+        fn open(&mut self) -> bool {
+            self.open = true;
+            true
+        }
+
+        fn close(&mut self) -> bool {
+            self.open = false;
+            true
+        }
+
+        fn poll_level(&mut self) -> Option<AudioLevel> {
+            if !self.open {
+                return None;
+            }
+            match self.card {
+                Card::NeverTriggers => None,
+                Card::ZeroChannels => Some(AudioLevel::new(0, Vec::new(), Vec::new())),
+                Card::Producing => Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0])),
+            }
+        }
+
+        fn is_open(&self) -> bool {
+            self.open
+        }
+    }
+
+    /// Serves a scripted card per `hw:CARD=…` string and records every open, so a
+    /// test can assert both WHICH device the meter settled on and how often it
+    /// rebuilt a sidecar.
+    #[derive(Default)]
+    struct FakeFactory {
+        cards: BTreeMap<String, Card>,
+        opened: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl FakeFactory {
+        fn with(mut self, device: &str, card: Card) -> Self {
+            self.cards.insert(device.to_string(), card);
+            self
+        }
+    }
+
+    impl SidecarFactory for FakeFactory {
+        type Sidecar = FakeSidecar;
+
+        fn open(&mut self, device: &str) -> Option<FakeSidecar> {
+            let card = *self.cards.get(device)?;
+            self.opened.borrow_mut().push(device.to_string());
+            Some(FakeSidecar { card, open: true })
+        }
+    }
+
+    fn meter(factory: FakeFactory) -> (AudioMeter<FakeFactory>, Rc<RefCell<Vec<String>>>) {
+        let opened = Rc::clone(&factory.opened);
+        (
+            AudioMeter {
+                factory,
+                live: None,
+                untriggered: BTreeSet::new(),
+                retry_at: None,
+            },
+            opened,
+        )
+    }
+
+    /// A registry committing immediately (zero debounce), so a test controls
+    /// enumeration ORDER through the device ids the `BTreeMap` sorts on.
+    fn registry(cards: &[(&str, &str)], now: Instant) -> DeviceRegistry {
+        let mut r = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        for (id, card) in cards {
+            r.observe_added(
+                DiscoveredDevice::audio(card, id).with_alsa_card_id(card),
+                now,
+            );
+        }
+        r.flush(now);
+        r
+    }
+
+    /// The identity + channel count of the last real level in a batch of events.
+    fn last_level(events: &[Event]) -> Option<(Option<String>, u8)> {
+        events.iter().rev().find_map(|e| match e {
+            Event::AudioLevel {
+                source: Some(source),
+                channels: Some(channels),
+                ..
+            } => Some((source.identity.clone(), *channels)),
+            _ => None,
+        })
+    }
+
+    fn is_unavailable(event: &Event) -> bool {
+        matches!(
+            event,
+            Event::AudioLevel {
+                unavailable: Some(true),
+                ..
+            }
+        )
+    }
+
+    /// The board bug (evidence: topup-deploy 2026-07-25 §7). Two cards are present;
+    /// the FIRST-enumerated one opens but never triggers (a wireless receiver with
+    /// its transmitter off) while the second delivers real audio. The meter must end
+    /// up reporting the second card, not park silently on the first.
+    #[test]
+    fn a_first_candidate_that_never_delivers_a_sample_yields_to_one_that_does() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+        let (mut meter, opened) = meter(
+            FakeFactory::default()
+                .with("hw:CARD=MINI", Card::NeverTriggers)
+                .with("hw:CARD=usbaudio", Card::Producing),
+        );
+
+        let mut levels = Vec::new();
+        for i in 0..40 {
+            levels.extend(meter.tick(&registry, t0 + TICK * i));
+        }
+
+        assert_eq!(
+            last_level(&levels),
+            Some((Some("card:usbaudio".to_string()), 2)),
+            "the meter must settle on the card that actually delivers samples, got {levels:?}"
+        );
+        assert!(
+            opened.borrow().contains(&"hw:CARD=usbaudio".to_string()),
+            "the producing card was never opened: {:?}",
+            opened.borrow()
+        );
+    }
+
+    /// The exact wire symptom from the board: a single `Level` with zero channels,
+    /// then permanent silence. A reading with no channels is not a reading — the
+    /// meter must say `unavailable` instead of publishing it.
+    #[test]
+    fn a_card_that_never_triggers_reports_unavailable_not_a_zero_channel_level() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-mini", "MINI")], t0);
+        let (mut meter, _) = meter(FakeFactory::default().with("hw:CARD=MINI", Card::ZeroChannels));
+
+        let mut events = Vec::new();
+        for i in 0..40 {
+            events.extend(meter.tick(&registry, t0 + TICK * i));
+        }
+
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                Event::AudioLevel {
+                    channels: Some(0),
+                    ..
+                }
+            )),
+            "a zero-channel level is never a real reading, got {events:?}"
+        );
+        assert!(
+            events.iter().any(is_unavailable),
+            "a card that never delivers must be reported unavailable, got {events:?}"
+        );
+    }
+
+    /// ADR-0007 §5: a reselection may only land in the idle-stable window. A silent
+    /// first candidate must NOT be swapped out from under a live stream — the
+    /// program pipeline owns the ALSA handle there, and rebuilding a sidecar would
+    /// double-open it.
+    #[test]
+    fn a_silent_candidate_is_never_swapped_while_the_stream_owns_the_device() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+        let (mut meter, opened) = meter(
+            FakeFactory::default()
+                .with("hw:CARD=MINI", Card::NeverTriggers)
+                .with("hw:CARD=usbaudio", Card::Producing),
+        );
+
+        meter.tick(&registry, t0);
+        meter.begin_stream(t0).expect("sidecar released");
+        meter.confirm_stream(true, t0);
+
+        for i in 1..40 {
+            meter.tick(&registry, t0 + TICK * i);
+        }
+
+        assert_eq!(
+            *opened.borrow(),
+            vec!["hw:CARD=MINI".to_string()],
+            "no sidecar may be built while the program pipeline owns the device"
+        );
+    }
+
+    /// Wave-H drill (Todos 40/41): the working card is unplugged and replugged. The
+    /// meter reports `unavailable` while it is gone and resumes real levels on its
+    /// return, without an operator action.
+    #[test]
+    fn a_replugged_card_resumes_metering() {
+        let t0 = Instant::now();
+        let present = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+        let unplugged = registry(&[("a-mini", "MINI")], t0);
+        let (mut meter, _) = meter(
+            FakeFactory::default()
+                .with("hw:CARD=MINI", Card::NeverTriggers)
+                .with("hw:CARD=usbaudio", Card::Producing),
+        );
+
+        for i in 0..40 {
+            meter.tick(&present, t0 + TICK * i);
+        }
+        let mut gone = Vec::new();
+        for i in 40..60 {
+            gone.extend(meter.tick(&unplugged, t0 + TICK * i));
+        }
+        assert!(
+            gone.iter().any(is_unavailable),
+            "unplugging the metered card must report unavailable, got {gone:?}"
+        );
+
+        let mut back = Vec::new();
+        for i in 60..100 {
+            back.extend(meter.tick(&present, t0 + TICK * i));
+        }
+        assert_eq!(
+            last_level(&back),
+            Some((Some("card:usbaudio".to_string()), 2)),
+            "the meter must resume on the replugged card, got {back:?}"
+        );
     }
 }
