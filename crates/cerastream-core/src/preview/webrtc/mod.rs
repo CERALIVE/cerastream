@@ -38,6 +38,21 @@ mod signaling;
 pub(crate) mod ws;
 
 pub use ice::{IceCandidate, StunConfig};
+
+/// The typed `webrtc-failed` frame, the client's ladder-descent trigger.
+///
+/// Built here rather than in the `webrtc`-gated signaling driver because a build
+/// WITHOUT that feature must still be able to say so — silence on the socket is
+/// indistinguishable from a dropped connection and puts the client in an endless
+/// reconnect instead of one rung down.
+pub(crate) fn failed_frame(session_id: Option<&str>, reason: PreviewFailureReason) -> String {
+    serde_json::json!({
+        "type": "webrtc-failed",
+        "session_id": session_id,
+        "reason": reason.as_str(),
+    })
+    .to_string()
+}
 pub use session::{
     RemoteSessionError, RemoteSessionManager, DEFAULT_MAX_REMOTE_SESSIONS, ICE_FAILURE_TIMEOUT_MS,
 };

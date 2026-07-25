@@ -277,12 +277,7 @@ fn connected_frame(session_id: &str) -> String {
 }
 
 fn failed_frame(session_id: &str, reason: PreviewFailureReason) -> String {
-    serde_json::json!({
-        "type": "webrtc-failed",
-        "session_id": session_id,
-        "reason": reason.as_str(),
-    })
-    .to_string()
+    super::failed_frame(Some(session_id), reason)
 }
 
 fn parse_client_frame(text: &str) -> ClientFrame {

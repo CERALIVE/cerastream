@@ -133,8 +133,8 @@ pub(crate) use self::capture::{
 };
 #[cfg(test)]
 pub(crate) use self::devices::{
-    capture_family_from_caps, capture_video_devices, device_capture_kind, driver_is_hdmi_rx,
-    CaptureFamily, MAX_CAPS_PER_DEVICE,
+    caps_for, capture_family_from_caps, capture_video_devices, current_modes, device_capture_kind,
+    driver_is_hdmi_rx, map_devices_with, CaptureFamily, MAX_CAPS_PER_DEVICE,
 };
 #[cfg(test)]
 pub(crate) use self::encode::{

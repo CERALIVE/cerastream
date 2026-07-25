@@ -242,6 +242,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Passthrough session mode + eligibility (layers A/B/C) | `crates/cerastream/src/engine.rs` (`SessionMode`, `libuvc_matched_kind`, `static_passthrough_eligibility`, `decide_passthrough`, `probe_gop`, `build_passthrough_session`); see "SAME-CODEC PASSTHROUGH" below |
 | Capture-source builders + hotplug device registry | `crates/cerastream-core/src/sources/` (`spec` builders · `registry` · `monitor`) |
 | `GstDevice` property lookup across provider namespaces (driver / bus / path / serial hints) | `crates/cerastream-core/src/sources/props.rs` — every lookup is a CANDIDATE LIST, GStreamer's own provider first (`v4l2.device.*`, `alsa.*`), PipeWire's SPA namespace (`api.v4l2.cap.*`) as fallback. Regression tests drive the REAL `monitor::to_discovered` through a `GstDevice` subclass carrying the exact structure `gstv4l2deviceprovider` emits (`sources::monitor` tests). |
+| Current-signal recovery for DV-timings receivers (v4l2 RANGE caps → the real mode) | `crates/cerastream-core/src/sources/dv_timings.rs` — `probe_dv_timings` is the thin `VIDIOC_QUERY_DV_TIMINGS` ioctl (libc, Linux); `any_degenerate` / `mode_from_bt` / `refine_entries` are pure. Wired at wire-projection time in `crates/cerastream/src/engine/devices.rs::current_modes` (per `list-devices`, so a signal change is picked up on the next enumeration). See "DV-TIMINGS RECEIVERS" below. |
 | Input switching + failover state machine | `crates/cerastream-core/src/switching/` (`state` FSM · `engine` policy · `policy` · `graph` live video `fallbackswitch` · `audio_graph` live audio `fallbackswitch`, gated ≥2 audio sources); spec = [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 Diagram 3. Soak/failover evidence: `cargo run --example switch-soak [-- --failover]` |
 | Graph equivalence vs the 126 golden fixtures | `crates/cerastream-core/tests/golden_fixtures.rs` + [`tests/fixtures/WAIVERS.md`](tests/fixtures/WAIVERS.md) |
 | Audio codec support (v1) | [`docs/CRATES.md`](docs/CRATES.md) "Audio codec support (v1)" |
@@ -337,12 +338,47 @@ post-hello JSON-RPC method (one new dispatch arm — additive only; `hello` and
   (`crates/cerastream-hal/src/types.rs`): max aggregate bitrate, supported
   resolutions, supported framerates, board identifier.
 - **Tier 2 — Device caps.** Served by `list-devices` (registry-backed, wired to
-  `DeviceRegistry`). Not duplicated in `get-capabilities`.
+  `DeviceRegistry`). Not duplicated in `get-capabilities`. A DV-timings receiver's
+  `caps[]` carries the signal it is CURRENTLY carrying, not the driver's range
+  bounds — see "DV-TIMINGS RECEIVERS".
 - **Tier 3 — Encoder caps.** Per-board `bitrate_range` (`RangeInclusive<u32>`),
   supported codecs, and `supported_source_kinds` expressed in the VideoSource-id
   string space (`usb_mjpeg`, `v4l_mjpeg`, `hdmi`, `libuvch264`, `uvc_h265`, etc.).
   `usb_mjpeg` and `v4l_mjpeg` both map to `InputKind::Mjpeg` (many-to-one).
   Generic H.265 is offered with a "software encode — high CPU" warning badge.
+
+### DV-TIMINGS RECEIVERS [EXISTS]
+
+A fixed-mode camera answers `VIDIOC_ENUM_FRAMESIZES` / `VIDIOC_ENUM_FRAMEINTERVALS`
+with its discrete modes, and GStreamer's v4l2 provider turns those into fixed caps.
+An HDMI **receiver** cannot — its mode is whatever the cable carries — so on
+`rk_hdmirx` both ioctls fail and the provider falls back to the driver's declared
+`[min, max]` bounds. What used to reach the wire was therefore not modes at all:
+
+```
+video/x-raw  32768x32768  framerate 0/1  |  2147483647/1
+video/x-raw  1920x1080    framerate 0/1  |  2147483647/1
+```
+
+CeraUI snaps a cap's resolution DOWN to a rung and its framerate to a rung within
+0.01 fps, so `32768x32768` became a `2160p` ceiling while `0/1` and `2147483647/1`
+matched no framerate rung at all — the operator saw `Device max: 4K (3840×2160) · —`
+with the FPS control `aria-invalid`. **Range bounds are not modes.** Never report
+them as such.
+
+`VIDIOC_QUERY_DV_TIMINGS` is the only ioctl that answers what the ranges cannot
+(`VIDIOC_G_PARM` also fails on `rk_hdmirx`), and it is fast enough to run per
+`list-devices` — ~1 ms, measured on the board. `sources::dv_timings` owns it:
+
+| Probe outcome | Projection |
+|---|---|
+| `Locked(mode)` | the degenerate entries collapse to ONE entry per media type carrying the real mode; frame rate snapped to the canonical fraction (`60000/1001` for 59.94) when within 0.05 fps, else reported as the exact reduced measurement |
+| `NoSignal` (`ENOLINK`/`ENOLCK`/`ERANGE`) | the degenerate entries are DROPPED — a receiver with nothing plugged in has no modes, which feeds Todo 35's signal-less/degraded path instead of a broken empty-framerate control |
+| `Unsupported` (`ENODATA`/`ENOTTY`, or the node will not open) | nothing changes; a UVC camera keeps exactly the caps it enumerated |
+
+The probe is gated on `any_degenerate` — a device with honest discrete caps is never
+opened. Entries that are already real modes are always preserved, so a device mixing
+discrete and range caps keeps everything it can legitimately report.
 
 **SRT latency control (additive).** `get-capabilities` carries an additive optional
 `latency_range { min, default, max }` (ms: `100 / 1500 / 5000`, constants in
@@ -470,6 +506,16 @@ implement UVC XU bitrate control (the documented future unlock for adaptive pass
   drives the real `to_discovered` conversion — a hand-built `PlatformHints` fixture
   cannot catch a key mismatch, which is exactly why the classifier's own unit test
   stayed green while the product was broken.
+- **Never report a v4l2 RANGE bound as a device mode**, and never let a client
+  guess the mode of a DV-timings receiver from one. `32768x32768 @ 0/1` is the
+  driver saying "ask me later", not a capability. Query the current signal
+  (`sources::dv_timings`) or report NO modes; see "DV-TIMINGS RECEIVERS".
+- **A tier the engine cannot serve must be REFUSED IN WORDS, never by closing the
+  socket.** A bare WebSocket close is indistinguishable from a dropped connection,
+  so a client retries the same dead rung forever instead of descending its ladder.
+  A build without the `webrtc` feature answers a `tier: webrtc` dial with
+  `{"type":"webrtc-failed","reason":"unsupported"}` before closing — that frame is
+  CeraUI's descent trigger. Any future "cannot serve this" path owes the same.
 - **`SrtlaFeed` stays a named variant** (ADR-0001 Oracle caution — it is the
   in-process-bond swap point, never collapse it into `SrtDirect`-to-localhost).
 - **`Rist` is feature-gated, NOT uninhabited-by-default.** RIST simple-profile egress

@@ -184,6 +184,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-sdp",
  "gstreamer-webrtc",
+ "libc",
  "parking_lot",
  "serde",
  "serde_json",

@@ -16,6 +16,7 @@
 //! active device raises [`DeviceEvent::SourceLost`]; Task 25 owns switching.
 
 pub mod device;
+pub mod dv_timings;
 pub mod event;
 pub mod naming;
 pub mod reconnect;
@@ -28,6 +29,9 @@ pub mod monitor;
 mod props;
 
 pub use device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice, PlatformHints};
+pub use dv_timings::{
+    any_degenerate, mode_from_bt, probe_dv_timings, refine_entries, BtTimings, DvMode, DvProbe,
+};
 pub use event::{DeviceEvent, EventSink, NullSink};
 pub use naming::{
     device_transport, product_name, resolve_identities, stable_identity, DeviceIdentity, Transport,
