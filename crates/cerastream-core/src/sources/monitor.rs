@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+use super::alsa_hotplug::AlsaHotplug;
 use super::device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice};
 use super::event::EventSink;
 use super::props::{audio_card_ids, device_path, device_serial, platform_hints, str_prop};
@@ -76,7 +77,7 @@ impl Default for MonitorConfig {
 }
 
 impl MonitorConfig {
-    fn is_excluded_audio(&self, card_ids: &[String]) -> bool {
+    pub(super) fn is_excluded_audio(&self, card_ids: &[String]) -> bool {
         card_ids
             .iter()
             .any(|id| self.audio_excludes.contains(&id.to_ascii_lowercase()))
@@ -178,7 +179,7 @@ fn build_monitor(config: &MonitorConfig) -> Result<gst::DeviceMonitor, String> {
 /// Lock the registry, recovering the guard if the mutex was poisoned by a panic
 /// elsewhere. A poisoned registry must not take device discovery (and the
 /// hotplug-driven `list-devices` path) down with it.
-fn lock_recover(registry: &Mutex<DeviceRegistry>) -> MutexGuard<'_, DeviceRegistry> {
+pub(super) fn lock_recover(registry: &Mutex<DeviceRegistry>) -> MutexGuard<'_, DeviceRegistry> {
     registry.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -187,7 +188,7 @@ fn lock_recover(registry: &Mutex<DeviceRegistry>) -> MutexGuard<'_, DeviceRegist
 /// not unwind out of the thread (killing hotplug) or — were it to happen while a
 /// lock is held — poison the registry. A caught panic is logged and skips that
 /// one device.
-fn convert_guarded<T>(label: &str, convert: impl FnOnce() -> Option<T>) -> Option<T> {
+pub(super) fn convert_guarded<T>(label: &str, convert: impl FnOnce() -> Option<T>) -> Option<T> {
     match panic::catch_unwind(AssertUnwindSafe(convert)) {
         Ok(value) => value,
         Err(_) => {
@@ -219,6 +220,8 @@ fn run_loop(
 
     let bus = monitor.bus();
     let timeout = gst::ClockTime::from_mseconds(config.poll_interval.as_millis() as u64);
+    // `alsadeviceprovider` posts nothing to that bus — see `alsa_hotplug`.
+    let mut alsa = AlsaHotplug::new();
 
     while !stop.load(Ordering::SeqCst) {
         if let Some(msg) = bus.timed_pop(Some(timeout)) {
@@ -240,6 +243,7 @@ fn run_loop(
                 _ => {}
             }
         }
+        alsa.poll(registry, config, Instant::now());
         // Commit ready intents under the lock, then emit OUTSIDE it: a slow or
         // panicking sink can neither stall the caller's `list()` nor poison the
         // registry mutex (C5).
@@ -252,7 +256,10 @@ fn run_loop(
 
 /// Normalize a `GstDevice` into a [`DiscoveredDevice`], or `None` if it is not a
 /// `Video/Source`/`Audio/Source` or is an excluded audio card.
-fn to_discovered(device: &gst::Device, config: &MonitorConfig) -> Option<DiscoveredDevice> {
+pub(super) fn to_discovered(
+    device: &gst::Device,
+    config: &MonitorConfig,
+) -> Option<DiscoveredDevice> {
     let kind = device_kind(device)?;
     let props = device.properties();
 

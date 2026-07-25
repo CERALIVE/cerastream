@@ -15,6 +15,7 @@
 //! No switching policy lives here — selection is recorded only so a yanked
 //! active device raises [`DeviceEvent::SourceLost`]; Task 25 owns switching.
 
+mod alsa_hotplug;
 pub mod device;
 pub mod dv_timings;
 pub mod event;

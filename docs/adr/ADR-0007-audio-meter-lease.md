@@ -388,6 +388,63 @@ explicit `null` returns to the engine's auto-pick ("Auto" in the picker), and a 
 names the card. The §10 limitation note above ("operator-selectable … remains
 unimplemented") is resolved by this amendment.
 
+### 12. Amendment (2026-07-25) — the candidate list must SEE a card before it can order it
+
+§10 chose among candidates and §11 let the operator order them. Both assume the card
+is *in the list*. Live board QA found that assumption broken: the operator selected
+the DJI Mic Mini in CeraUI's picker while the engine's `list-devices` reported exactly
+one audio device, the RØDE. The preference was therefore inert (§11's documented and
+correct behaviour), the meter kept reporting the RØDE's real levels, and nothing in
+the UI said the meter was not tracking the selection.
+
+**The cause was not selection policy at all — it was discovery.** gst-plugins-base's
+`alsadeviceprovider` implements only the `probe` vfunc: no `start`, no `stop`, no
+watcher, and therefore no `DeviceAdded`/`DeviceRemoved` bus message under any
+circumstance. `sources::monitor` seeds the registry once from
+`GstDeviceMonitor::devices()` and then listens to that bus. On the device image —
+which ships neither PulseAudio nor PipeWire, so ALSA is the only `Audio/Source`
+provider — an ALSA capture card that appeared **after** the engine process started was
+invisible for the entire life of that process, and an unplugged one was never
+withdrawn. The DJI's USB-Audio personality enumerating 28 s after
+`cerastream.service` came up is exactly that. Video was never affected:
+`v4l2deviceprovider` runs a real `GUdevClient`.
+
+**Decision: the kernel owns card PRESENCE, GStreamer owns card DESCRIPTION**
+(`sources::alsa_hotplug`). `/proc/asound/cards` + `/proc/asound/pcm` yield the set of
+card ids owning a capture PCM; reading two small procfs tables is cheap enough to run
+on a 1 s timer. Only when that set **changes** is a fresh `alsadeviceprovider` probe
+run, and its devices pass through the same `to_discovered()` normalization — exclusion
+list, `alsa_card_id`, naming, caps — as the seed path. No new device semantics, no new
+IPC, no schema change.
+
+- **Edge-triggered on the kernel set, never level-triggered on registry gaps.** This
+  bounds probing to one pass per real hotplug, and — load-bearing — it keeps the
+  reconcile safe next to a live meter. The provider builds each device by
+  `snd_pcm_open`ing it, so a card the meter or the program pipeline already holds
+  returns `-EBUSY` and is simply MISSING from a probe while being perfectly healthy.
+  Removal is decided by the kernel set ALONE and never by the probe result, so a card
+  in use can never be evicted for being in use.
+- **The rescan owns its own provider instance.** `gst_device_provider_factory_get()`
+  returns a cached singleton, and the running `GstDeviceMonitor` has already started
+  it; `gst_device_provider_get_devices()` short-circuits on a started provider to the
+  list captured at start. Asking the factory therefore returns precisely the stale
+  answer this amendment exists to correct — the first cut of the module did exactly
+  that and was a no-op on hardware. The provider is instantiated from the factory's
+  `GType` instead, and a regression test asserts the two are never the same object.
+- **§10 and §11 are untouched.** Delivery confirmation, demotion, the
+  `is_idle_stable()` gate, `SILENT_RETRY_WINDOW`, preference-as-reordering and the
+  inert-absent-preference rule all keep their exact semantics. This amendment only
+  ensures the list they operate on reflects reality.
+- **Absent ALSA procfs is a no-op, not an empty set.** On a host without
+  `/proc/asound` the reconcile is skipped entirely; inferring "no cards" there would
+  evict every audio device.
+
+Board proof (RK3588, real hardware, one engine process, `NRestarts=0` throughout):
+`modprobe snd-aloop` took the engine 2 → 3 audio devices and `rmmod` returned it to 2;
+deauthorizing the DJI's USB port dropped it to 1 and reauthorizing restored `MINI` to
+the candidate list — all without a restart, while the meter stayed on the RØDE with
+zero `unavailable` events.
+
 ## Consequences
 
 - Todo 21 has a decision-complete contract: the 7-state lease, the full transition
