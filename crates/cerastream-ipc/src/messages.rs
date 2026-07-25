@@ -373,6 +373,32 @@ pub struct ReloadAudioConfig {
     /// engine prefers this when present, else the legacy unsigned `delay_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ms_signed: Option<i32>,
+    /// Additive (0.9.0): the ALSA capture device the operator picked in the audio
+    /// source selector, which the IDLE level meter should prefer. Three states, kept
+    /// apart by the nested `Option`s: `None` (key absent) leaves the engine's current
+    /// preference untouched, `Some(None)` (explicit `null`) clears it back to the
+    /// engine's own delivery-based auto-pick, and `Some(Some(dev))` prefers `dev`
+    /// (`hw:CARD=…`, the same string [`AudioConfig::device`] carries).
+    ///
+    /// A PREFERENCE, never a pin: a preferred device that opens but never delivers a
+    /// sample is still demoted, so the meter cannot park on a card that produces no
+    /// audio (ADR-0007 §11).
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub meter_device: Option<Option<String>>,
+}
+
+/// Deserialize a nested `Option<Option<T>>` so an ABSENT key stays distinguishable
+/// from an explicit `null` — serde's stock `Option` impl collapses both to `None`.
+fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Deserialize::deserialize(de).map(Some)
 }
 
 /// `reload-config` params (`reloadConfigParamsSchema`).
@@ -676,166 +702,11 @@ pub struct PreviewSessionResult {
     pub transport: PreviewTransport,
 }
 
-// ---- 8. get-capabilities ----
-
-/// Tier-1 platform capability flags (`platformCapsSchema`). Mirrors HAL's
-/// `cerastream-hal::Capabilities` as plain wire data; `max_resolution` is the
-/// `"<width>x<height>"` label (e.g. `"1920x1080"`), never a structured pair.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PlatformCaps {
-    /// Whether the platform can encode H.265.
-    pub supports_h265: bool,
-    /// Whether encoding is hardware-accelerated on this platform.
-    pub hardware_accelerated: bool,
-    /// e.g. `"1920x1080"`.
-    pub max_resolution: String,
-    /// Additive: the resolved [`cerastream_hal::HardwareKind`] token the engine
-    /// selected — `"rk3588" | "jetson" | "n100" | "generic"`. Absent on a legacy
-    /// producer that predates the field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hardware_kind: Option<String>,
-    /// Additive: how `hardware_kind` was resolved — `"detected"` (auto-detection)
-    /// or `"override"` (an explicit `[platform].hardware` config pin). Absent on a
-    /// legacy producer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-}
-
-/// Tier-3 bitrate range (`bitrateRangeCapsSchema`). `unit` is the wire string
-/// for HAL's `BitrateUnit` — `"bps"` (BitsPerSecond) or `"kbps"`
-/// (KilobitsPerSecond).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BitrateRangeCaps {
-    /// Minimum supported bitrate, in `unit`.
-    pub min: u32,
-    /// Maximum supported bitrate, in `unit`.
-    pub max: u32,
-    /// e.g. `"kbps"` or `"bps"`.
-    pub unit: String,
-}
-
-/// SRT receive-latency capability range (`latencyRangeCapsSchema`), in
-/// milliseconds. A CONTINUOUS control (not discrete buckets): CeraUI renders it
-/// as a slider with these bounds and default. `max` is the device-recommended
-/// ceiling; a receiver may advertise a lower cap that clamps the applied value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LatencyRangeCaps {
-    /// Minimum selectable latency (ms).
-    pub min: u32,
-    /// Default latency (ms) — the slider's initial value.
-    pub default: u32,
-    /// Maximum recommended latency (ms).
-    pub max: u32,
-}
-
-/// Tier-3 encoder capabilities (`encoderCapsSchema`). `codecs` carries the codec
-/// id strings (e.g. `"h264"`, `"h265"`) the platform can encode.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EncoderCaps {
-    /// Codec id strings the platform can encode (e.g. `"h264"`, `"h265"`).
-    pub codecs: Vec<String>,
-    /// The encoder's supported bitrate range.
-    pub bitrate_range: BitrateRangeCaps,
-}
-
-/// One supported video source in VideoSource-id string space
-/// (`videoSourceCapSchema`). Mirrors HAL's `VideoSourceDescriptor` — `id` is the
-/// persisted CeraUI pipeline id (e.g. `usb_mjpeg`, `hdmi`, `libuvch264`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct VideoSourceCap {
-    /// Persisted CeraUI pipeline id (e.g. `usb_mjpeg`, `hdmi`, `libuvch264`).
-    pub id: String,
-    /// Whether this source carries an audio leg.
-    pub supports_audio: bool,
-    /// Whether the capture resolution can be overridden.
-    pub supports_resolution_override: bool,
-    /// Whether the capture framerate can be overridden.
-    pub supports_framerate_override: bool,
-    /// Default capture resolution label (e.g. `"1080p"`).
-    pub default_resolution: String,
-    /// Default capture framerate in whole fps (e.g. `30`).
-    pub default_framerate: u32,
-}
-
-/// Preview-server availability (`previewAvailabilitySchema`), reported on
-/// `get-capabilities` as `preview`. Additive (0.4.0): lets the UI distinguish
-/// "engine up but preview unbound / port-conflicted" (`enabled:true, bound:false`)
-/// from "engine down" (no capabilities at all) so it renders "preview
-/// unavailable" instead of dialing forever. `port` is present when a listener is
-/// (or would be) bound. Absent on a legacy producer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreviewAvailability {
-    /// Whether the preview server is enabled by config.
-    pub enabled: bool,
-    /// The preview server port, when a listener is (or would be) bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
-    /// Whether the preview server actually bound its listener.
-    pub bound: bool,
-}
-
-/// `get-capabilities` result (`getCapabilitiesResultSchema`) — the single source
-/// of truth for the capability contract. Three tiers only: Tier-1 `platform`,
-/// Tier-3 `encoder`, and the supported `sources`. Tier-2 per-device caps stay in
-/// `list-devices`; Tier-4 add-on compatibility stays CeraUI-internal. Neither is
-/// ever embedded here.
-///
-/// Additive (Phase 1.5): `audio_live_switch` flag indicates the engine supports
-/// live audio switching (Task 20). Absent on legacy producers.
-///
-/// Additive (srt-receive-profiles): `supported_profiles` lists the SRT receive
-/// presets this engine offers and `profile_catalog_version` versions that list, so
-/// CeraUI can gate which presets it shows and detect a catalog it does not know.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GetCapabilitiesResult {
-    /// Tier-1 platform-level capabilities.
-    pub platform: PlatformCaps,
-    /// Tier-3 encoder capabilities.
-    pub encoder: EncoderCaps,
-    /// Supported video sources in VideoSource-id string space.
-    pub sources: Vec<VideoSourceCap>,
-    /// Additive (Phase 1.5): true if the engine supports live audio switching.
-    /// Absent on legacy producers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio_live_switch: Option<bool>,
-    /// Additive: SRT receive-latency range for the device-side latency control.
-    /// Absent on legacy producers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latency_range: Option<LatencyRangeCaps>,
-    /// Additive: whether this engine can encode FEC on the egress SRT socket
-    /// (`SRTO_PACKETFILTER`). `Some(false)` ⇒ FEC understood but not yet offered;
-    /// `Some(true)` ⇒ FEC encode available; `None` ⇒ legacy producer (unknown).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fec_capable: Option<bool>,
-    /// Additive: the SRT receive profiles this engine offers, as preset id strings
-    /// (the v1 catalog: `balanced`, `low-latency`, `resilient`, `classic`,
-    /// `low-latency-fec`). Absent on legacy producers (treat as "unknown — offer
-    /// none").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supported_profiles: Option<Vec<String>>,
-    /// Additive: semver of the profile catalog [`Self::supported_profiles`] comes
-    /// from. Absent on legacy producers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_catalog_version: Option<String>,
-    /// Additive (0.4.0): preview-server availability (enabled / port / bound), so
-    /// the UI can tell an unbound/port-conflicted preview from a down engine.
-    /// Absent on legacy producers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preview: Option<PreviewAvailability>,
-    /// Additive: `Some(true)` when the engine routes a network ingest source's
-    /// embedded audio into the program mux while no `audio.device` is configured.
-    /// Absent on legacy producers (treat as unsupported — today's ALSA/test-tone).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network_embedded_audio: Option<bool>,
-    /// Additive (0.5.0): the named engine features the caller can rely on, e.g.
-    /// `"video-passthrough"`. CeraUI reads this to fail-closed against an older
-    /// engine — a new out-of-schema field is sent ONLY when its feature is listed,
-    /// so an engine that predates the feature (and silently ignores the field)
-    /// never applies a semantic the caller assumed. Absent on legacy producers ⇒
-    /// treat as "no new features" and keep the exact legacy payload behavior.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub features: Option<Vec<String>>,
-}
+mod capabilities;
+pub use capabilities::{
+    BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps, PlatformCaps,
+    PreviewAvailability, VideoSourceCap,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1035,6 +906,46 @@ mod tests {
         assert!(signed.delay_ms.is_none());
         let wire = serde_json::to_value(&signed).unwrap();
         assert_eq!(wire, json!({ "delay_ms_signed": -1500 }));
+    }
+
+    /// The idle meter's device preference is a THREE-state field, and the three
+    /// states must be distinguishable on the wire: an absent key leaves the
+    /// engine's current preference alone (every legacy caller, and every reload
+    /// that only carries a delay), an explicit `null` returns the meter to its own
+    /// delivery-based auto-pick, and a string names the device to prefer.
+    #[test]
+    fn reload_audio_meter_device_distinguishes_absent_null_and_named() {
+        let absent: ReloadAudioConfig = serde_json::from_value(json!({ "delay_ms": 120 })).unwrap();
+        assert_eq!(
+            absent.meter_device, None,
+            "an absent key must mean `leave the preference unchanged`"
+        );
+        assert_eq!(
+            serde_json::to_value(&absent).unwrap(),
+            json!({ "delay_ms": 120 }),
+            "a legacy reload stays byte-identical"
+        );
+
+        let auto: ReloadAudioConfig =
+            serde_json::from_value(json!({ "meter_device": null })).unwrap();
+        assert_eq!(
+            auto.meter_device,
+            Some(None),
+            "an explicit null must mean `clear the preference` (Auto), NOT `unchanged`"
+        );
+        assert_eq!(
+            serde_json::to_value(&auto).unwrap(),
+            json!({ "meter_device": null }),
+            "clearing round-trips as an explicit null"
+        );
+
+        let named: ReloadAudioConfig =
+            serde_json::from_value(json!({ "meter_device": "hw:CARD=usbaudio" })).unwrap();
+        assert_eq!(named.meter_device, Some(Some("hw:CARD=usbaudio".into())));
+        assert_eq!(
+            serde_json::to_value(&named).unwrap(),
+            json!({ "meter_device": "hw:CARD=usbaudio" })
+        );
     }
 
     #[test]

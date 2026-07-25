@@ -61,6 +61,10 @@ export const reloadConfigParamsSchema = z.object({
 		.object({
 			delay_ms: z.number().int().min(0).max(AUDIO_DELAY_MAX_MS).optional(), // legacy unsigned; kept for 0.3.0 callers
 			delay_ms_signed: z.number().int().optional(), // signed sibling; clamped at apply, so unbounded
+			// additive (0.9.0): idle-meter card preference — absent leaves it unchanged,
+			// `null` restores the engine's auto-pick, `hw:CARD=…` prefers that card
+			// (a preference, not a pin: a card that never delivers is still demoted)
+			meter_device: z.string().nullable().optional(),
 		})
 		.optional(),
 });

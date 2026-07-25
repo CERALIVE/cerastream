@@ -342,9 +342,51 @@ additive `MeterUnavailableReason` variant, i.e. an IPC schema bump plus a bindin
 and CeraUI change; deliberately out of scope for a selection fix and recorded here
 as the follow-up.
 
-Making the idle meter's target operator-selectable at runtime remains unimplemented:
-`switch-audio` is stream-only (`-32001 cerastream.state.not_streaming` while idle),
-so enumeration order plus this delivery check are the only levers.
+### 11. Amendment (2026-07-25) — the operator's audio-source pick orders the candidates
+
+§10 fixed *which* card the meter settles on when one of them is silent, but left the
+choice entirely to the engine. Live board QA then surfaced the remaining half of the
+problem: an operator who explicitly selected the RØDE in CeraUI's audio-source picker
+still got the DJI (or "Meter unavailable"), because §10's candidate list is ordered by
+enumeration and knows nothing about the picker. Two healthy cards ⇒ the earlier one
+wins, regardless of what the operator asked for.
+
+**Decision: the selection is a PREFERENCE that reorders §10's candidate list, not a
+pin that replaces it.** `AudioMeter::set_preferred_device(Option<String>)` stores the
+operator's card; `preferred_first()` stable-sorts it to the head of the list
+`select_idle_candidates` produced. Everything downstream is byte-unchanged — the same
+`reconcile` walks the same list, skips the same demoted entries, applies the same
+`is_idle_stable()` gate, and re-arms on the same `SILENT_RETRY_WINDOW`.
+
+- **§10's delivery confirmation is fully preserved.** A preferred card that holds the
+  handle for `SILENT_PROBE_WINDOW` without clocking a sample is demoted exactly like
+  any other, and the meter advances to the next candidate. Selecting a powered-off
+  receiver therefore yields a *working* meter on another card, never a permanently
+  dead one. This is the invariant that makes a preference safe.
+- **Changing the selection clears every demotion.** An explicit operator action
+  re-opens the question for all cards: a demotion earned under the previous ordering
+  must not veto the new pick, and the newly selected card has to earn its own probe
+  window. Bounded — a card that still cannot deliver re-demotes within 2 s.
+- **Matching is on ALSA card IDENTITY, not the literal string.** `hw:CARD=usbaudio`,
+  `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all name one card
+  (`alsa_card_key`), so CeraUI's resolved selector value and the registry's own
+  `hw:CARD=<id>` form always agree.
+- **A preference naming an absent card is inert** — it simply matches nothing, and
+  the engine's own ordering stands. Unplugging the selected card can never silence
+  the meter.
+- **The state machine is untouched.** No state, input, or action added; §4's table,
+  §6's generation fence and §5's invariants are unchanged. This is one more layer of
+  selection policy above the lease, exactly as §10 was.
+
+**Transport: `reload-config`, not a new method.** The idle meter runs precisely when
+there is no stream, and `switch-audio` answers `-32001 cerastream.state.not_streaming`
+there. `reload-config` already carries an `audio` section and is idle-safe (it no-ops
+against an absent session), so the preference rides an additive
+`audio.meter_device` field — schema `0.8.0` → `0.9.0`. It is a THREE-state field:
+absent leaves the preference unchanged (a delay-only reload must not clear it),
+explicit `null` returns to the engine's auto-pick ("Auto" in the picker), and a string
+names the card. The §10 limitation note above ("operator-selectable … remains
+unimplemented") is resolved by this amendment.
 
 ## Consequences
 

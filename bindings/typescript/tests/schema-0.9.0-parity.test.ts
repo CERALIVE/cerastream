@@ -35,9 +35,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, "..", "fixtures", "ipc");
 
-describe("schema version is 0.8.0 in lockstep across languages", () => {
-	test("the TS constant is 0.8.0", () => {
-		expect(SCHEMA_VERSION).toBe("0.8.0");
+describe("schema version is 0.9.0 in lockstep across languages", () => {
+	test("the TS constant is 0.9.0", () => {
+		expect(SCHEMA_VERSION).toBe("0.9.0");
 	});
 
 	test("the Rust-emitted conformance manifest agrees", () => {
@@ -449,5 +449,54 @@ describe("0.3.0 ⇆ 0.4.0 additive compatibility, both directions", () => {
 		expect(parsed.resolution).toBeUndefined();
 		expect(parsed.framerate).toBeUndefined();
 		expect(parsed.audio).toBeUndefined();
+	});
+});
+
+// The 0.9.0 additive contract — one field, `reload-config` `audio.meter_device`,
+// carrying the operator's audio-source selection down to the ALWAYS-IDLE level
+// meter. Additive within `cerastream-ipc/1`: a prior consumer never sends it, and
+// an engine that predates it ignores the key (its meter keeps auto-picking).
+describe("0.9.0 idle-meter device preference (reload-config audio.meter_device)", () => {
+	const audioShape = () =>
+		Object.keys(reloadConfigParamsSchema.shape.audio.unwrap().shape);
+
+	test("the field is on reload-config's audio section", () => {
+		expect(audioShape()).toContain("meter_device");
+	});
+
+	test("absent, null and a named card are three distinguishable wire states", () => {
+		const unchanged = reloadConfigParamsSchema.parse({
+			audio: { delay_ms: 120 },
+		});
+		expect("meter_device" in (unchanged.audio ?? {})).toBe(false);
+
+		const auto = reloadConfigParamsSchema.parse({
+			audio: { meter_device: null },
+		});
+		expect(auto.audio?.meter_device).toBeNull();
+
+		const picked = reloadConfigParamsSchema.parse({
+			audio: { meter_device: "hw:CARD=usbaudio" },
+		});
+		expect(picked.audio?.meter_device).toBe("hw:CARD=usbaudio");
+	});
+
+	test("the result echoes the preference, and a legacy reload still parses", () => {
+		const echoed = reloadConfigResultSchema.parse({
+			applied: { audio: { meter_device: "hw:CARD=usbaudio" } },
+		});
+		expect(echoed.applied.audio?.meter_device).toBe("hw:CARD=usbaudio");
+
+		const legacy = reloadConfigParamsSchema.parse({
+			bitrate: { max_bitrate: 6000 },
+			srt: { latency_ms: 2000 },
+		});
+		expect(legacy.audio).toBeUndefined();
+	});
+
+	test("a non-string, non-null preference is rejected", () => {
+		expect(() =>
+			reloadConfigParamsSchema.parse({ audio: { meter_device: 7 } }),
+		).toThrow();
 	});
 });
