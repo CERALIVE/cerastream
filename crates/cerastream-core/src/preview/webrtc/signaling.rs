@@ -16,6 +16,10 @@ pub enum PreviewFailureReason {
     IceFailed,
     /// No ICE-connected transition within `ICE_FAILURE_TIMEOUT_MS`.
     IceTimeout,
+    /// This build cannot serve the WebRTC tier at all (compiled without the
+    /// `webrtc` feature). Reported so the client ladder DESCENDS to WebCodecs/MSE
+    /// on the first dial instead of retrying a rung that can never come up.
+    Unsupported,
 }
 
 impl PreviewFailureReason {
@@ -25,6 +29,7 @@ impl PreviewFailureReason {
         match self {
             PreviewFailureReason::IceFailed => "ice_failed",
             PreviewFailureReason::IceTimeout => "ice_timeout",
+            PreviewFailureReason::Unsupported => "unsupported",
         }
     }
 }

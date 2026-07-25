@@ -36,6 +36,10 @@ thiserror.workspace = true
 # Poison-free locks for the streaming-thread switch-graph pad probes (Task 9 C3):
 # a std Mutex poisoned by a probe panic cascades into the control/watchdog side.
 parking_lot = "0.12"
+# `VIDIOC_QUERY_DV_TIMINGS` against a v4l2 node (`sources::dv_timings`). libc only
+# — no v4l2 wrapper crate — matching the binary crate's sd-notify/statvfs
+# discipline so this still cross-compiles to the aarch64 device image.
+libc = "0.2"
 # Latest gstreamer-rs 0.25.x, with Rust API exposure capped at the device ABI:
 # GStreamer 1.22 (gst-plugins-rs fallbackswitch pin + bookworm image runtime).
 gstreamer = { version = "0.25", optional = true, features = ["v1_22"] }

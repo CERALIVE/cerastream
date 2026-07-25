@@ -10,7 +10,8 @@ use cerastream_core::graph::{
 };
 use cerastream_core::sources::InputKind;
 use cerastream_core::sources::{
-    CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice, NullSink, PlatformHints,
+    mode_from_bt, BtTimings, CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice,
+    DvProbe, NullSink, PlatformHints,
 };
 use cerastream_hal::{BitrateUnit, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
@@ -28,16 +29,16 @@ use gstreamer::prelude::*;
 use tokio::sync::Notify;
 
 use super::{
-    build_encode_tail_spec, classify_gop, decide_passthrough, default_video_codec,
-    detect_hardware_kind, device_capture_kind, driver_is_hdmi_rx, encoder_bitrate_property,
-    encoder_bitrate_unit, hardware_override_warning, leg_output_caps, libuvc_matched_kind,
-    resolve_hardware_kind, resolve_overrides, resolve_session_encode, resolve_video_codec,
-    resolved_encode_wire, select_idle_device, source_kind_from_pipeline, splice_preview,
-    static_passthrough_eligibility, streaming_status, video_codec_label, ActiveEncode, Engine,
-    Event, GopProbe, HardwareProbes, IdleBuildOutcome, IdlePreviewBuilder, LegControl,
-    PassthroughDecision, PassthroughIneligible, PreviewActivation, PreviewLegSpec,
-    PreviewSourceFailure, ResolvedEncode, Session, SessionFactory, SharedPreviewLeg, GOP_PROBE_MAX,
-    OUTPUT_CAPS,
+    build_encode_tail_spec, caps_for, classify_gop, current_modes, decide_passthrough,
+    default_video_codec, detect_hardware_kind, device_capture_kind, driver_is_hdmi_rx,
+    encoder_bitrate_property, encoder_bitrate_unit, hardware_override_warning, leg_output_caps,
+    libuvc_matched_kind, map_devices_with, resolve_hardware_kind, resolve_overrides,
+    resolve_session_encode, resolve_video_codec, resolved_encode_wire, select_idle_device,
+    source_kind_from_pipeline, splice_preview, static_passthrough_eligibility, streaming_status,
+    video_codec_label, ActiveEncode, Engine, Event, GopProbe, HardwareProbes, IdleBuildOutcome,
+    IdlePreviewBuilder, LegControl, PassthroughDecision, PassthroughIneligible, PreviewActivation,
+    PreviewLegSpec, PreviewSourceFailure, ResolvedEncode, Session, SessionFactory,
+    SharedPreviewLeg, GOP_PROBE_MAX, OUTPUT_CAPS,
 };
 
 /// A registry holding `device` as a committed entry, hardware-free: a
@@ -740,6 +741,128 @@ async fn list_devices_kind_and_transport_for_soc_hdmirx_are_hdmi() {
         Some(DeviceTransport::Hdmi),
         "the SoC hdmirx port is `hdmi` transport, never the onboard catch-all"
     );
+}
+
+/// The SoC HDMI-RX's caps, verbatim from `list-devices` on the shipping RK3588:
+/// v4l2 RANGE bounds, because a receiver has no discrete modes to enumerate
+/// (`VIDIOC_ENUM_FRAMESIZES`/`_FRAMEINTERVALS` both fail on `rk_hdmirx`, so
+/// GStreamer falls back to the driver's declared `[min, max]`).
+fn soc_hdmirx_range_caps() -> Vec<CapsEntry> {
+    vec![
+        CapsEntry::new("video/x-raw")
+            .dims(32768, 32768)
+            .framerate("0/1")
+            .framerate("2147483647/1"),
+        CapsEntry::new("video/x-raw")
+            .dims(1920, 1080)
+            .framerate("0/1")
+            .framerate("2147483647/1"),
+    ]
+}
+
+fn soc_hdmirx_device() -> DiscoveredDevice {
+    DiscoveredDevice::video("rk_hdmirx", "/dev/video0")
+        .with_caps_entries(soc_hdmirx_range_caps())
+        .with_hints(PlatformHints {
+            api: Some("v4l2".to_string()),
+            driver: Some("rk_hdmirx".to_string()),
+            bus: Some("fdee0000.hdmirx-controller".to_string()),
+            ..PlatformHints::default()
+        })
+}
+
+/// `v4l2-ctl -d /dev/video0 --query-dv-timings` on the board with the operator's
+/// camera plugged in: 1920x1080p, 148352000 Hz over a 2200x1125 frame = 59.94.
+fn board_dv_signal() -> DvProbe {
+    DvProbe::Locked(
+        mode_from_bt(&BtTimings {
+            width: 1920,
+            height: 1080,
+            interlaced: false,
+            pixelclock: 148_352_000,
+            hfrontporch: 88,
+            hsync: 44,
+            hbackporch: 148,
+            vfrontporch: 4,
+            vsync: 5,
+            vbackporch: 36,
+            ..BtTimings::default()
+        })
+        .expect("board timings resolve"),
+    )
+}
+
+/// A live HDMI signal projects as the mode the cable is carrying — NOT the
+/// driver's range bounds. Reported as-is those bounds gave CeraUI a `2160p`
+/// ceiling with NO legal framerate at all (`Device max: 4K (3840×2160) · —`,
+/// FPS control `aria-invalid`), because `0/1` and `2147483647/1` snap to no rung.
+#[test]
+fn a_live_hdmi_signal_projects_as_the_mode_on_the_cable_not_the_range_bounds() {
+    let modes = current_modes(&soc_hdmirx_device(), |_| board_dv_signal());
+    let caps = caps_for(&modes).expect("a locked signal has modes");
+
+    assert_eq!(caps.len(), 1, "a receiver carries exactly one current mode");
+    assert_eq!(caps[0].width, Some(1920));
+    assert_eq!(caps[0].height, Some(1080));
+    assert_eq!(caps[0].framerate.as_deref(), Some("60000/1001"));
+    assert!(
+        !caps
+            .iter()
+            .any(|c| c.width == Some(32768) || c.framerate.as_deref() == Some("0/1")),
+        "no range bound survives onto the wire"
+    );
+}
+
+/// Todo 35's contract, preserved: a receiver with nothing plugged in reports NO
+/// modes — the signal-less/degraded state — rather than a mode with an empty or
+/// nonsense framerate. `caps: None` is the shape `list-devices` already uses for
+/// a device that enumerated nothing.
+#[test]
+fn a_signal_less_receiver_reports_no_modes_rather_than_a_broken_one() {
+    let modes = current_modes(&soc_hdmirx_device(), |_| DvProbe::NoSignal);
+    assert!(caps_for(&modes).is_none());
+}
+
+/// A device that does not speak DV timings is never rewritten and never opened
+/// twice: a UVC camera's enumerated modes are the truth and pass through whole.
+#[test]
+fn a_uvc_camera_is_never_probed_and_never_rewritten() {
+    let uvc = DiscoveredDevice::video("RØDE HDMI to USB-C", "/dev/video1").with_caps_entries(vec![
+        fake_v4l2_enumerate("image/jpeg", &[(1920, 1080)], &["60/1", "30/1"]),
+    ]);
+    let probed = std::cell::Cell::new(false);
+    let modes = current_modes(&uvc, |_| {
+        probed.set(true);
+        DvProbe::NoSignal
+    });
+    assert!(!probed.get(), "discrete caps are never worth an ioctl");
+    assert_eq!(modes, uvc.caps_entries);
+}
+
+/// The whole `list-devices` wire projection with a live signal: the HDMI row
+/// keeps its `hdmi` kind AND carries exactly one real mode, which is what CeraUI
+/// needs to offer a valid resolution AND framerate in the Encoder dialog.
+#[test]
+fn the_list_devices_projection_carries_the_current_hdmi_signal() {
+    let wire = map_devices_with(&[soc_hdmirx_device()], |_| board_dv_signal());
+    let dev = &wire[0];
+    assert_eq!(dev.kind, Some(CaptureDeviceKind::Hdmi));
+
+    let caps = dev.caps.as_ref().expect("a locked signal has modes");
+    assert_eq!(caps.len(), 1);
+    assert_eq!(
+        (caps[0].width, caps[0].height, caps[0].framerate.as_deref()),
+        (Some(1920), Some(1080), Some("60000/1001"))
+    );
+}
+
+/// The same projection with the cable pulled: no modes at all, which is Todo 35's
+/// signal-less state, NOT a mode CeraUI would render as an empty framerate.
+#[test]
+fn the_list_devices_projection_reports_no_modes_when_the_cable_is_out() {
+    let wire = map_devices_with(&[soc_hdmirx_device()], |_| DvProbe::NoSignal);
+    assert_eq!(wire[0].kind, Some(CaptureDeviceKind::Hdmi));
+    assert!(wire[0].caps.is_none(), "no signal means no modes");
 }
 
 /// The full `list-devices` wire path: the engine-typed `kind` field advertised

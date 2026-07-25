@@ -164,10 +164,15 @@ impl PreviewServer {
 
         let (tier, input_id) = read_start(&mut read).await.ok_or(())?;
 
-        // A build without the `webrtc` feature cannot serve the WebRTC tier; close
-        // so the client tier ladder falls back to MSE rather than mis-serving it.
+        // A build without the `webrtc` feature cannot serve the WebRTC tier. SAY
+        // SO before closing: a bare close is indistinguishable from a dropped
+        // connection, so a client that gets only silence retries the same dead
+        // rung ("Reconnecting… (attempt N)") instead of descending to MSE.
         #[cfg(not(feature = "webrtc"))]
         if tier == PreviewTier::Webrtc {
+            let frame =
+                super::webrtc::failed_frame(None, super::webrtc::PreviewFailureReason::Unsupported);
+            let _ = write.send(Message::text(frame)).await;
             return Ok(());
         }
 

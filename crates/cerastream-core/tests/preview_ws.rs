@@ -587,6 +587,44 @@ async fn preview_ws_byte_level_parity_with_previewcanvas() {
     );
 }
 
+/// A build without the `webrtc` feature must SAY it cannot serve that tier.
+///
+/// It used to just close the socket. A bare close is indistinguishable from a
+/// dropped connection, so `PreviewCanvas` ran its bounded reconnect loop against
+/// a rung that can never come up — the operator saw "Reconnecting… (attempt 1)"
+/// under a WEBRTC badge and no video, ever. `webrtc-failed` is the client's
+/// ladder-descent trigger, so one typed frame lands it on WebCodecs/MSE instead.
+#[cfg(not(feature = "webrtc"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_without_webrtc_says_so_instead_of_closing_in_silence() {
+    let server = Arc::new(PreviewServer::new(640, 360));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(Arc::clone(&server).serve(listener));
+
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .expect("connect");
+    let (mut write, mut read) = ws.split();
+    write
+        .send(Message::text(
+            r#"{"action":"start","tier":"webrtc"}"#.to_string(),
+        ))
+        .await
+        .expect("send start");
+
+    let mut frame = None;
+    while let Some(msg) = recv_timeout(&mut read).await {
+        if let Message::Text(text) = msg {
+            frame = Some(serde_json::from_str::<serde_json::Value>(&text).expect("json"));
+            break;
+        }
+    }
+    let frame = frame.expect("a typed failure frame, not silence then close");
+    assert_eq!(frame["type"], "webrtc-failed");
+    assert_eq!(frame["reason"], "unsupported");
+}
+
 // Todo 15 (ADR-0006 §2/§9): the WebRTC tier over the preview WS. Gated behind the
 // `webrtc` feature (real `webrtcbin`) and skips when the media path is absent.
 #[cfg(feature = "webrtc")]
