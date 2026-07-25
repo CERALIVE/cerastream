@@ -12,7 +12,7 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.8.0";
+pub const SCHEMA_VERSION: &str = "0.9.0";
 
 /// Runtime dir holding both control + preview sockets. systemd provisions it via
 /// `RuntimeDirectory=cerastream`. Mirrors `DEFAULT_IPC_DIR`.

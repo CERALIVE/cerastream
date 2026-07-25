@@ -752,6 +752,12 @@ impl EngineControl for Engine {
             }
         }
         if let Some(audio) = applied.audio.as_mut() {
+            // Idle-safe by design: the meter's selection policy sits above the lease,
+            // so an operator changing the audio source while not streaming is exactly
+            // when this must take effect (`switch-audio` is stream-only).
+            if let Some(meter_device) = audio.meter_device.clone() {
+                self.audio_meter.lock().set_preferred_device(meter_device);
+            }
             if let Some(delay_ms) = audio.delay_ms.as_mut() {
                 let clamped = clamp_audio_delay_ms(*delay_ms);
                 let inner = self.inner.lock();

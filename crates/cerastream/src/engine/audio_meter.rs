@@ -102,6 +102,9 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     untriggered: BTreeSet<String>,
     /// When to re-arm every demotion, set only while EVERY candidate is demoted.
     retry_at: Option<Instant>,
+    /// The device the operator picked in CeraUI's audio-source selector, which the
+    /// meter should try FIRST. `None` = the picker is on Auto.
+    preferred: Option<String>,
 }
 
 impl<F: SidecarFactory + Default> Default for AudioMeter<F> {
@@ -111,6 +114,7 @@ impl<F: SidecarFactory + Default> Default for AudioMeter<F> {
             live: None,
             untriggered: BTreeSet::new(),
             retry_at: None,
+            preferred: None,
         }
     }
 }
@@ -120,8 +124,36 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// tick, returning the `audio-level` events to publish. Only re-selects the
     /// device while idle-stable (never mid-handoff or during a live stream), so a
     /// hotplug reconcile can never corrupt an in-flight lease.
+    /// Point the idle meter at the device the operator selected, or back to the
+    /// engine's own pick when the selector is on Auto (`None`). The preference only
+    /// REORDERS candidates — [`Self::reconcile`]'s delivery-confirmation still
+    /// demotes it if it cannot produce audio.
+    pub(crate) fn set_preferred_device(&mut self, preferred: Option<String>) {
+        if self.preferred == preferred {
+            return;
+        }
+        self.preferred = preferred;
+        // An explicit operator choice re-opens the question for every card: a
+        // demotion earned under the previous ordering must not veto the new pick,
+        // and the newly selected card has to earn its own probe window.
+        self.untriggered.clear();
+        self.retry_at = None;
+    }
+
+    /// Move the operator's selected card to the head of the candidate list. Only
+    /// the ORDER changes — `reconcile` still walks the list and skips a demoted
+    /// entry, so this cannot pin the meter to a card that delivers nothing.
+    fn preferred_first(&self, candidates: &mut [MeterTarget]) {
+        let Some(preferred) = self.preferred.as_deref() else {
+            return;
+        };
+        let wanted = alsa_card_key(preferred);
+        candidates.sort_by_key(|c| alsa_card_key(&c.device) != wanted);
+    }
+
     pub(crate) fn tick(&mut self, registry: &DeviceRegistry, now: Instant) -> Vec<Event> {
-        let candidates = select_idle_candidates(registry);
+        let mut candidates = select_idle_candidates(registry);
+        self.preferred_first(&mut candidates);
         self.reconcile(&candidates, now);
         let mut events = Vec::new();
         if let Some(live) = self.live.as_mut() {
@@ -301,6 +333,16 @@ fn select_idle_candidates(registry: &DeviceRegistry) -> Vec<MeterTarget> {
         .collect()
 }
 
+/// The ALSA card identity inside a capture-device string, so `hw:CARD=usbaudio`,
+/// `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all resolve to one card. The
+/// preference arrives from CeraUI's selector and is compared against the registry's
+/// own `hw:CARD=<id>` form, which only agree once both are reduced to the card id.
+fn alsa_card_key(device: &str) -> &str {
+    let head = device.trim().split(',').next().unwrap_or_default();
+    let tail = head.rsplit_once(':').map_or(head, |(_, after)| after);
+    tail.strip_prefix("CARD=").unwrap_or(tail)
+}
+
 fn drain_events<S: MeterSidecar>(host: &mut AudioMeterHost<S>) -> Vec<Event> {
     let identity = host.identity().map(str::to_owned);
     host.drain()
@@ -435,9 +477,29 @@ mod tests {
                 live: None,
                 untriggered: BTreeSet::new(),
                 retry_at: None,
+                preferred: None,
             },
             opened,
         )
+    }
+
+    /// Two working cards; the second is the one the operator selected.
+    fn two_live_cards() -> FakeFactory {
+        FakeFactory::default()
+            .with("hw:CARD=MINI", Card::Producing)
+            .with("hw:CARD=usbaudio", Card::Producing)
+    }
+
+    fn run(
+        meter: &mut AudioMeter<FakeFactory>,
+        registry: &DeviceRegistry,
+        t0: Instant,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        for i in 0..40 {
+            events.extend(meter.tick(registry, t0 + TICK * i));
+        }
+        events
     }
 
     /// A registry committing immediately (zero debounce), so a test controls
@@ -600,6 +662,130 @@ mod tests {
             last_level(&back),
             Some((Some("card:usbaudio".to_string()), 2)),
             "the meter must resume on the replugged card, got {back:?}"
+        );
+    }
+
+    /// The board bug this change fixes (live QA, 2026-07-25): the operator selected
+    /// the RØDE in the audio-source picker, both cards were healthy, and the meter
+    /// still reported the DJI because it enumerates first. Enumeration order must
+    /// not outrank an explicit operator choice.
+    #[test]
+    fn the_operator_selected_card_is_metered_over_an_earlier_enumerated_one() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+
+        let (mut auto, _) = meter(two_live_cards());
+        assert_eq!(
+            last_level(&run(&mut auto, &registry, t0)),
+            Some((Some("card:MINI".to_string()), 2)),
+            "baseline: with the picker on Auto the engine keeps its enumeration-order pick"
+        );
+
+        let (mut picked, opened) = meter(two_live_cards());
+        picked.set_preferred_device(Some("hw:CARD=usbaudio".to_string()));
+        let levels = run(&mut picked, &registry, t0);
+
+        assert_eq!(
+            last_level(&levels),
+            Some((Some("card:usbaudio".to_string()), 2)),
+            "the meter must follow the operator's audio-source selection, got {levels:?}"
+        );
+        assert_eq!(
+            *opened.borrow(),
+            vec!["hw:CARD=usbaudio".to_string()],
+            "the selected card is opened directly — the unselected one is never probed"
+        );
+    }
+
+    /// PR #71's contract survives the preference: a selected card that opens but
+    /// never clocks a sample is STILL demoted, so an operator who picks a
+    /// powered-off receiver gets a working meter rather than a permanently dead one.
+    #[test]
+    fn an_operator_selected_card_that_never_delivers_is_still_demoted() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+        let (mut meter, _) = meter(
+            FakeFactory::default()
+                .with("hw:CARD=MINI", Card::NeverTriggers)
+                .with("hw:CARD=usbaudio", Card::Producing),
+        );
+        meter.set_preferred_device(Some("hw:CARD=MINI".to_string()));
+
+        let levels = run(&mut meter, &registry, t0);
+
+        assert_eq!(
+            last_level(&levels),
+            Some((Some("card:usbaudio".to_string()), 2)),
+            "a preference is not a pin — a card that cannot deliver must still yield, got {levels:?}"
+        );
+    }
+
+    /// Returning the picker to Auto hands selection back to the engine, and a
+    /// preference naming a card that is not present is simply inert.
+    #[test]
+    fn clearing_or_missing_a_preference_falls_back_to_the_engines_own_pick() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+
+        let (mut cleared, _) = meter(two_live_cards());
+        cleared.set_preferred_device(Some("hw:CARD=usbaudio".to_string()));
+        run(&mut cleared, &registry, t0);
+        cleared.set_preferred_device(None);
+        assert_eq!(
+            last_level(&run(&mut cleared, &registry, t0 + TICK * 40)),
+            Some((Some("card:MINI".to_string()), 2)),
+            "Auto must restore the engine's own delivery-based pick"
+        );
+
+        let (mut absent, _) = meter(two_live_cards());
+        absent.set_preferred_device(Some("hw:CARD=ghost".to_string()));
+        assert_eq!(
+            last_level(&run(&mut absent, &registry, t0)),
+            Some((Some("card:MINI".to_string()), 2)),
+            "a preference for an unplugged card must not silence the meter"
+        );
+    }
+
+    /// CeraUI resolves the selector to `hw:CARD=<id>`, but the same card is spelled
+    /// several ways in ALSA. Matching keys on the card identity, never the literal.
+    #[test]
+    fn a_preference_matches_the_card_identity_not_the_literal_device_string() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+
+        for spelling in ["usbaudio", "plughw:CARD=usbaudio", "hw:CARD=usbaudio,DEV=0"] {
+            let (mut meter, _) = meter(two_live_cards());
+            meter.set_preferred_device(Some(spelling.to_string()));
+            assert_eq!(
+                last_level(&run(&mut meter, &registry, t0)),
+                Some((Some("card:usbaudio".to_string()), 2)),
+                "{spelling:?} names the same card as hw:CARD=usbaudio"
+            );
+        }
+    }
+
+    /// ADR-0007 §5 again: the preference is a selection policy above the lease, so a
+    /// selection made mid-stream may not rebuild a sidecar while the program
+    /// pipeline owns the ALSA handle.
+    #[test]
+    fn a_preference_set_mid_stream_never_reopens_the_device() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+        let (mut meter, opened) = meter(two_live_cards());
+
+        meter.tick(&registry, t0);
+        meter.begin_stream(t0).expect("sidecar released");
+        meter.confirm_stream(true, t0);
+        meter.set_preferred_device(Some("hw:CARD=usbaudio".to_string()));
+
+        for i in 1..40 {
+            meter.tick(&registry, t0 + TICK * i);
+        }
+
+        assert_eq!(
+            *opened.borrow(),
+            vec!["hw:CARD=MINI".to_string()],
+            "no sidecar may be built while the program pipeline owns the device"
         );
     }
 }

@@ -30,6 +30,33 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
+## [2026.7.4] — 2026-07-25
+
+One additive field, `SCHEMA_VERSION` `0.8.0` → `0.9.0` in lockstep across the Rust
+engine, these bindings and the conformance fixtures. Additive-only within protocol
+major `cerastream-ipc/1` (ADR-0002 §4): every prior export is frozen and a consumer
+that never sends the field is byte-compatible.
+
+### Added
+
+- **`reloadConfigParamsSchema.audio.meter_device`** (`string | null`, optional) — the
+  ALSA capture device the operator selected in the audio-source picker, which the
+  engine's ALWAYS-ON idle level meter should prefer. `reload-config` is the carrier
+  because it is the only audio-bearing method that works while IDLE (`switch-audio`
+  answers `cerastream.state.not_streaming` there), which is exactly when the idle
+  meter runs. Echoed verbatim on `reloadConfigResultSchema.applied`.
+
+  **Three wire states, and they are NOT interchangeable:** the key ABSENT leaves the
+  engine's current preference untouched (so a delay-only reload never clears it),
+  an explicit `null` restores the engine's own delivery-based auto-pick ("Auto" in
+  the picker), and a `"hw:CARD=…"` string prefers that card.
+
+  It is a PREFERENCE, not a pin. The engine only moves the named card to the head of
+  its candidate list; the delivery-confirmation demotion (a card that holds the ALSA
+  handle for 2 s without clocking a sample yields to the next candidate) is unchanged,
+  so selecting a powered-off receiver still ends with a working meter rather than a
+  permanently dead one. See ADR-0007 §11.
+
 ## [2026.7.3] — 2026-07-22
 
 The single sanctioned publish for the device-quality effort, carrying three additive
