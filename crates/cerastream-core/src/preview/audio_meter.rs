@@ -16,71 +16,11 @@ use super::audio_lease::{
     AudioLeaseMachine, LeaseAction, LeaseInput, LeaseState, MeterSource, StartFailure,
 };
 use super::levels::{AudioLevel, LevelThrottle};
+use super::meter_types::{owner_of, reason_of};
 
-/// The single ALSA capture handle the meter arbitrates — opened by exactly one
-/// party at a time (ADR-0007 §5, no-double-open). Production is the gst sidecar;
-/// tests inject a fake that counts opens and rejects a double-open.
-pub trait MeterSidecar {
-    /// Open the device and start sampling. `true` iff the handle is now held.
-    fn open(&mut self) -> bool;
-    /// Stop sampling and close the handle within the bound. `true` iff it reached
-    /// a closed state (device released); `false` means the release is unknown.
-    fn close(&mut self) -> bool;
-    /// The latest level sample since the last poll, if any (meaningful only open).
-    fn poll_level(&mut self) -> Option<AudioLevel>;
-    /// Whether this sidecar currently holds the handle.
-    fn is_open(&self) -> bool;
-}
-
-/// Which confirmed owner produced a level (mirrors the wire `MeterOwner`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MeterOwner {
-    Sidecar,
-    Streaming,
-}
-
-/// Why the meter reports no real level (mirrors the wire `MeterUnavailableReason`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnavailableReason {
-    DeviceBusy,
-    NoDevice,
-    ModeNone,
-    Handoff,
-}
-
-/// One meter output the host hands to the IPC layer — a real level from the current
-/// owner, or an `unavailable` marker. Never a fabricated silence level.
-#[derive(Debug, Clone, PartialEq)]
-pub enum MeterObservation {
-    Level {
-        owner: MeterOwner,
-        rms_db: Vec<f64>,
-        peak_db: Vec<f64>,
-    },
-    Unavailable {
-        reason: UnavailableReason,
-    },
-}
-
-/// The result of asking the host to begin a stream-start handoff: the sidecar has
-/// positively released the device (`Ok`, the caller may open the program graph) or
-/// it could not, typed [`StartFailure`] (`Err`, the caller fails the start).
-pub type HandoffResult = Result<(), StartFailure>;
-
-fn owner_of(source: MeterSource) -> Option<MeterOwner> {
-    match source {
-        MeterSource::Sidecar => Some(MeterOwner::Sidecar),
-        MeterSource::StreamingLeg => Some(MeterOwner::Streaming),
-        MeterSource::Unavailable => None,
-    }
-}
-
-fn reason_of(failure: StartFailure) -> UnavailableReason {
-    match failure {
-        StartFailure::DeviceBusy => UnavailableReason::DeviceBusy,
-        StartFailure::StartFailed => UnavailableReason::Handoff,
-    }
-}
+pub use super::meter_types::{
+    HandoffResult, MeterObservation, MeterOwner, MeterSidecar, UnavailableReason,
+};
 
 /// Binds one [`AudioLeaseMachine`] to a [`MeterSidecar`]. Drives the FSM's actions
 /// into device calls, tracks the current owner + a ≤10 Hz throttle, and buffers the
@@ -101,6 +41,12 @@ pub struct AudioMeterHost<S: MeterSidecar> {
     /// `true` for a permanently-parked `audio.mode = none/silence` host — its
     /// `unavailable` reason is always `ModeNone`, never a synthesized level.
     mode_none: bool,
+    /// Whether this device has ever delivered a real (≥1 channel) sample. Keys on
+    /// sample DELIVERY, not on loudness: a working card in a silent room still
+    /// posts levels (at the `-inf` floor), whereas a card that opens but is never
+    /// triggered posts nothing at all. The engine's device selection uses this to
+    /// tell "this device is quiet" apart from "this device is not running".
+    produced_level: bool,
     /// The `unavailable` reason an in-flight `FailStart` dictates for the next
     /// emit within the same drive (e.g. a `device_busy` release timeout), cleared
     /// after it is consumed.
@@ -123,6 +69,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             deadline: None,
             pending: Vec::new(),
             mode_none: false,
+            produced_level: false,
             fail_reason: None,
         }
     }
@@ -148,6 +95,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             deadline: None,
             pending: vec![MeterObservation::Unavailable { reason }],
             mode_none,
+            produced_level: false,
             fail_reason: None,
         }
     }
@@ -167,6 +115,30 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             self.machine.state(),
             LeaseState::IdleMeter | LeaseState::Unavailable
         )
+    }
+
+    /// True while the idle sidecar is the confirmed owner (`IdleMeter`) — the only
+    /// state in which this device is expected to be delivering samples.
+    #[must_use]
+    pub fn is_metering(&self) -> bool {
+        self.machine.state() == LeaseState::IdleMeter
+    }
+
+    /// True while parked with no confirmed owner (`Unavailable`). Recoverable via
+    /// [`Self::on_device_returned`] — the ADR's confirmation-gated re-entry.
+    #[must_use]
+    pub fn is_parked(&self) -> bool {
+        self.machine.state() == LeaseState::Unavailable
+    }
+
+    /// Whether this device has ever delivered a real (≥1 channel) sample. Keys on
+    /// sample delivery, not on loudness — a working card in a silent room still
+    /// posts levels at the floor, an untriggered card posts nothing — so a caller
+    /// can tell "quiet device" from "device that never started". Sticky: a device
+    /// that has proven it produces audio is never re-judged as untriggered.
+    #[must_use]
+    pub fn has_produced_level(&self) -> bool {
+        self.produced_level
     }
 
     /// The stable device identity (`stable_id`) the meter reports as its source.
@@ -363,6 +335,16 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     }
 
     fn emit_level(&mut self, owner: MeterOwner, level: AudioLevel, now: Instant) {
+        // A level with no channels carries no reading. Publishing it would claim a
+        // live meter for a device that has produced nothing — the same "never a
+        // fabricated level" rule ADR-0007 §8 states for silence. Dropped before the
+        // throttle so it cannot consume a real sample's emit slot either.
+        if level.rms_db.is_empty() && level.peak_db.is_empty() {
+            return;
+        }
+        // Delivery is what the flag records, so it is set before the rate limiter:
+        // a sample dropped by the throttle still proves the device is running.
+        self.produced_level = true;
         if !self.throttle.should_emit(self.now_us(now)) {
             return;
         }

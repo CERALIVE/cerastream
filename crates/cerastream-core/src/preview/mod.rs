@@ -12,6 +12,7 @@
 //!   * [`levels`] — RMS/peak dBFS + a ≤10 Hz throttle (pure; gst adapter gated).
 //!   * [`audio_lease`] — the always-on meter's ALSA lease/ownership FSM (pure;
 //!     ADR-0007).
+//!   * [`meter_types`] — the meter's device seam + value types (pure).
 //!   * [`audio_meter`] — the host wiring that FSM to a real ALSA sidecar effect,
 //!     the ≤10 Hz throttle, and the meter events.
 //!   * [`meter_sidecar`] — the idle `alsasrc → level → fakesink` sidecar pipeline
@@ -28,6 +29,7 @@ pub mod leg;
 pub mod leg_control;
 pub mod levels;
 pub mod meter_sidecar;
+pub mod meter_types;
 pub mod server;
 pub mod session;
 pub mod teardown;
