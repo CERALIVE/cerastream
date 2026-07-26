@@ -127,6 +127,8 @@ use self::pipeline::{kbps_to_bps_i32, wait_switch_gap};
 #[cfg(test)]
 pub(crate) use self::audio::{attach_device_audio, attach_silence_audio, resolve_audio_codec};
 #[cfg(test)]
+pub(crate) use self::audio_meter::StreamingLevelTap;
+#[cfg(test)]
 pub(crate) use self::capture::{
     auto_input_kind, capture_input_codec_token, capture_intent_from_pipeline, explicit_input_kind,
     input_kind_decoder_codec, libuvc_matched_kind, network_leg, resolve_input_kind, CaptureIntent,
@@ -175,6 +177,14 @@ const MAX_BITRATE_CEILING_KBPS: u32 = 100_000;
 /// GStreamer name of the `Role::AudioDelay` identity element (set by the graph
 /// builder via `identity_named("a_delay", Role::AudioDelay)`).
 const AUDIO_DELAY_ELEMENT: &str = "a_delay";
+
+/// GStreamer name of the program-audio `level` tap that feeds the meter while a
+/// stream owns the ALSA device (ADR-0007 §4 `Active ⇒ Meter(StreamingLeg)`).
+const PROGRAM_LEVEL_ELEMENT: &str = "program_level";
+
+/// `level` post interval for that tap: 100 ms ⇒ ≤10 Hz, matching the idle
+/// sidecar's own interval and `LevelThrottle::MIN_EMIT_INTERVAL_US`.
+const PROGRAM_LEVEL_INTERVAL_NS: u64 = 100_000_000;
 
 /// One measured manual switch: the inter-buffer gap at the `fallbackswitch` src
 /// pad between the last pre-switch buffer and the first post-switch buffer.
@@ -519,6 +529,10 @@ pub struct Engine {
     /// `alsasrc → level → fakesink` sidecar + the lease FSM, driven by the run-loop
     /// tick and the stream start/stop lifecycle.
     audio_meter: Mutex<audio_meter::AudioMeter>,
+    /// Latest program-audio `level` sample, published by the session's GStreamer bus
+    /// thread and consumed by [`Engine::audio_meter_tick`]. This is what keeps the
+    /// meter alive while a stream owns the ALSA device (ADR-0007 §4 `Active`).
+    streaming_levels: audio_meter::StreamingLevelTap,
     /// Monotonic ms of the last periodic liveness `Status` heartbeat, owned by
     /// [`Engine::liveness_status_tick`]. `0` until the first heartbeat fires.
     liveness_heartbeat_ms: AtomicU64,
@@ -578,6 +592,7 @@ impl Engine {
             )))),
             buffering: Mutex::new(BufferingState::default()),
             audio_meter: Mutex::new(audio_meter::AudioMeter::default()),
+            streaming_levels: audio_meter::StreamingLevelTap::default(),
             liveness_heartbeat_ms: AtomicU64::new(0),
             lifecycle: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -618,8 +633,16 @@ impl Engine {
     /// the resulting `audio-level` events. Driven from `run.rs` alongside the other
     /// periodic ticks.
     pub fn audio_meter_tick(&self) {
+        let now = Instant::now();
         let registry = self.device_registry_guard();
-        let events = self.audio_meter.lock().tick(&registry, Instant::now());
+        let mut meter = self.audio_meter.lock();
+        let mut events = meter.tick(&registry, now);
+        // AFTER the tick, so the tick's own reconcile has already resolved this
+        // session's streaming identity for the sample about to be published.
+        if let Some(level) = self.streaming_levels.take() {
+            events.extend(meter.note_streaming_level(level, now));
+        }
+        drop(meter);
         drop(registry);
         for event in events {
             self.publish(event);
@@ -637,12 +660,20 @@ impl Engine {
         Ok(())
     }
 
+    /// Name the ALSA device the program pipeline opened, so levels metered off its
+    /// audio tail are attributed to that card rather than to the idle sidecar's.
+    fn audio_meter_set_streaming_device(&self, device: Option<String>) {
+        self.audio_meter.lock().set_streaming_device(device);
+    }
+
     /// Confirm the program pipeline reached PLAYING (`started`) or failed to start.
     fn audio_meter_confirm_stream(&self, started: bool) {
-        let events = self
-            .audio_meter
-            .lock()
-            .confirm_stream(started, Instant::now());
+        let mut meter = self.audio_meter.lock();
+        if !started {
+            meter.set_streaming_device(None);
+        }
+        let events = meter.confirm_stream(started, Instant::now());
+        drop(meter);
         for event in events {
             self.publish(event);
         }
@@ -658,7 +689,10 @@ impl Engine {
     }
 
     fn audio_meter_stream_released(&self) {
-        let events = self.audio_meter.lock().stream_released(Instant::now());
+        let mut meter = self.audio_meter.lock();
+        meter.set_streaming_device(None);
+        let events = meter.stream_released(Instant::now());
+        drop(meter);
         for event in events {
             self.publish(event);
         }

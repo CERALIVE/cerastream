@@ -130,7 +130,14 @@ impl Engine {
         }
 
         // The program pipeline reached PLAYING and holds the ALSA device: confirm
-        // the audio-meter handoff so the lease moves to Active (streaming leg owner).
+        // the audio-meter handoff so the lease moves to Active (streaming leg owner),
+        // naming the card it opened so the meter attributes its levels correctly.
+        self.audio_meter_set_streaming_device(
+            session
+                .audio
+                .as_ref()
+                .map(|branch| branch.lock().device().to_string()),
+        );
         self.audio_meter_confirm_stream(true);
 
         self.spawn_threads(&mut session, algo);
@@ -264,9 +271,10 @@ impl Engine {
 
         if let Some(gst_bus) = session.pipeline.bus() {
             let bus = self.bus.get().cloned();
+            let levels = self.streaming_levels.clone();
             let stop = Arc::clone(&session.bus_stop);
             session.bus_thread = Some(thread::spawn(move || {
-                bus_loop(gst_bus, bus, stop);
+                bus_loop(gst_bus, bus, levels, stop);
             }));
         }
 

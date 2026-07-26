@@ -38,7 +38,7 @@ use super::{
     video_codec_label, ActiveEncode, Engine, Event, GopProbe, HardwareProbes, IdleBuildOutcome,
     IdlePreviewBuilder, LegControl, PassthroughDecision, PassthroughIneligible, PreviewActivation,
     PreviewLegSpec, PreviewSourceFailure, ResolvedEncode, Session, SessionFactory,
-    SharedPreviewLeg, GOP_PROBE_MAX, OUTPUT_CAPS,
+    SharedPreviewLeg, StreamingLevelTap, GOP_PROBE_MAX, OUTPUT_CAPS,
 };
 
 /// A registry holding `device` as a committed entry, hardware-free: a
@@ -1663,6 +1663,80 @@ fn program_audio_device_branch_muxes_device_and_silence_legs() {
     let _ = pipeline.set_state(gstreamer::State::Null);
 }
 
+/// FU-41-A regression (board soak, 2026-07-26): the meter went completely dark for
+/// a whole live session because the program graph carried NO `level` element at all
+/// — `splice_audio_level` keys on a `Role::AudioEncoder` in the encode-tail SPEC,
+/// and the program audio branch is assembled imperatively AFTER realization, so that
+/// splice was a permanent no-op on every real device pipeline. Every program-audio
+/// shape must carry the tap that ADR-0007 §4's `Active` state routes to.
+#[test]
+fn every_program_audio_shape_carries_the_meter_level_tap() {
+    use gstreamer::prelude::*;
+
+    if gstreamer::init().is_err() {
+        eprintln!("SKIP program_audio_level_tap: gstreamer init failed");
+        return;
+    }
+    for f in [
+        "mpegtsmux",
+        "alsasrc",
+        "audiotestsrc",
+        "audioconvert",
+        "audioresample",
+        "capsfilter",
+        "fallbackswitch",
+        "level",
+        "opusenc",
+        "opusparse",
+        "identity",
+        "queue",
+    ] {
+        if gstreamer::ElementFactory::find(f).is_none() {
+            eprintln!("SKIP program_audio_level_tap: '{f}' unavailable");
+            return;
+        }
+    }
+
+    let enc = super::NetworkAudioBranch {
+        encoder: "opusenc",
+        parser: "opusparse",
+    };
+
+    for shape in ["device", "silence"] {
+        let pipeline = gstreamer::Pipeline::new();
+        let mux = gstreamer::ElementFactory::make("mpegtsmux")
+            .name("mux")
+            .build()
+            .expect("mpegtsmux");
+        pipeline.add(&mux).expect("add mux");
+        match shape {
+            "device" => {
+                super::attach_device_audio(&pipeline, &mux, "usbaudio", "default", &enc, 0)
+                    .map(|_| ())
+                    .expect("device branch builds");
+            }
+            _ => super::attach_silence_audio(&pipeline, &mux, &enc, 0)
+                .expect("silence branch builds"),
+        }
+
+        let level = pipeline
+            .by_name(super::PROGRAM_LEVEL_ELEMENT)
+            .unwrap_or_else(|| {
+                panic!("{shape} program audio must carry the '{}' meter tap — without it the meter goes dark for the whole session", super::PROGRAM_LEVEL_ELEMENT)
+            });
+        assert!(
+            level.property::<bool>("post-messages"),
+            "{shape}: the tap must POST its levels — a silent level element meters nothing"
+        );
+        assert_eq!(
+            level.property::<u64>("interval"),
+            super::PROGRAM_LEVEL_INTERVAL_NS,
+            "{shape}: the tap posts at the same 10 Hz the host's throttle expects"
+        );
+        let _ = pipeline.set_state(gstreamer::State::Null);
+    }
+}
+
 #[test]
 fn silence_only_audio_muxes_a_single_leg() {
     use gstreamer::prelude::*;
@@ -2055,7 +2129,7 @@ async fn bus_loop_publishes_terminal_status_on_eos() {
         let stop = Arc::clone(&stop);
         let event_bus = event_bus.clone();
         std::thread::spawn(move || {
-            super::bus_loop(gst_bus, Some(event_bus), stop);
+            super::bus_loop(gst_bus, Some(event_bus), StreamingLevelTap::default(), stop);
         })
     };
 
