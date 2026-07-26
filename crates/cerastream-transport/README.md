@@ -131,6 +131,13 @@ permanent-vs-transient SRT reject classification ([`reason_is_permanent`]).
 [`drive_reconnect`] layers an injectable [`Clock`] on top so backoff *timing* is
 assertable without real sleeps.
 
+Two drivers share that one policy. [`drive_reconnect`] runs a whole episode in one
+call and **blocks** for the window (~181 s at the shipped defaults). Callers that must
+stay responsive poll [`ReconnectSchedule`] instead, which expresses the identical
+sequence as deadlines and returns every tick — that is what the engine uses, because
+its supervision thread also pets the systemd watchdog (`WatchdogSec=90`) and observes
+SIGTERM (ADR-0005).
+
 ## Tests
 
 ```bash

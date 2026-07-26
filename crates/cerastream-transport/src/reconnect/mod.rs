@@ -244,6 +244,10 @@ impl Clock for RealClock {
     }
 }
 
+mod schedule;
+
+pub use schedule::{ReconnectEpisode, ReconnectSchedule, ReconnectStep};
+
 /// Outcome of driving one reconnect episode to completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconnectOutcome {
@@ -264,6 +268,10 @@ pub enum ReconnectOutcome {
 ///
 /// The recorded `clock.sleep` durations are exactly the exponential schedule,
 /// which is what the timing test asserts.
+///
+/// This BLOCKS its caller for the whole window. Callers that must stay responsive
+/// (cerastream's single supervision thread — see [`ReconnectSchedule`]) poll the
+/// schedule directly instead; both drivers share the one policy implemented here.
 pub fn drive_reconnect<C, F>(
     controller: &mut ReconnectController,
     clock: &C,
@@ -273,25 +281,32 @@ where
     C: Clock,
     F: FnMut() -> Result<(), i32>,
 {
-    controller.begin();
+    let mut schedule = ReconnectSchedule::default();
+    schedule.begin(controller);
+    let mut now_ms: u64 = 0;
     loop {
-        let backoff = controller.next_backoff_ms();
-        if backoff < 0 {
-            return ReconnectOutcome::Exhausted {
-                attempts: controller.attempt_count(),
-            };
-        }
-        clock.sleep(Duration::from_millis(backoff as u64));
-        match connect() {
-            Ok(()) => {
-                let attempts = controller.attempt_count();
-                controller.succeeded();
-                return ReconnectOutcome::Reconnected { attempts };
+        match schedule.poll(controller, now_ms) {
+            ReconnectStep::Exhausted { attempts } => {
+                return ReconnectOutcome::Exhausted { attempts }
             }
-            Err(reason) if reason_is_permanent(reason) => {
-                return ReconnectOutcome::Permanent { reason };
+            ReconnectStep::Wait => {
+                let wait = schedule
+                    .next_attempt_at_ms()
+                    .map_or(0, |at| at.saturating_sub(now_ms));
+                clock.sleep(Duration::from_millis(wait));
+                now_ms = now_ms.saturating_add(wait);
             }
-            Err(_transient) => { /* keep retrying within the bounded window */ }
+            ReconnectStep::Attempt => match connect() {
+                Ok(()) => {
+                    let attempts = controller.attempt_count();
+                    schedule.succeeded(controller);
+                    return ReconnectOutcome::Reconnected { attempts };
+                }
+                Err(reason) if reason_is_permanent(reason) => {
+                    return ReconnectOutcome::Permanent { reason };
+                }
+                Err(_transient) => { /* keep retrying within the bounded window */ }
+            },
         }
     }
 }

@@ -46,7 +46,7 @@ use cerastream_ipc::messages::{
     SwitchInputParams, SwitchInputResult, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
-use cerastream_transport::reconnect::ReconnectController;
+use cerastream_transport::reconnect::ReconnectEpisode;
 use cerastream_transport::{Transport, TransportConfig, TransportError};
 
 use crate::spool::DiskSpool;
@@ -235,7 +235,7 @@ pub(crate) struct Session {
     transport_cfg: TransportConfig,
     /// In-process reconnect policy (ported backoff + bounded attempt window),
     /// driven by the supervision loop when `reconnect_request` is raised.
-    reconnect: ReconnectController,
+    reconnect: ReconnectEpisode,
     /// Raised (non-blocking) by the appsink callback on a transport send failure;
     /// drained by the supervision loop to drive `stop`→backoff→`start`.
     reconnect_request: Arc<AtomicBool>,
@@ -397,7 +397,7 @@ impl Session {
             legs: Vec::new(),
             transport,
             transport_cfg: TransportConfig::loopback(9000),
-            reconnect: ReconnectController::with_defaults(),
+            reconnect: ReconnectEpisode::default(),
             reconnect_request: Arc::new(AtomicBool::new(false)),
             switch_engine: SwitchEngine::new(SwitchPolicy::default()),
             metrics: Arc::new(Mutex::new(SwitchMetrics::default())),

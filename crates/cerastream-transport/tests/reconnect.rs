@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use cerastream_transport::{
     backoff_for_attempt, drive_reconnect, reason_is_permanent, Clock, ReconnectController,
-    ReconnectOutcome, ReconnectState, RECONNECT_DEFAULT_BASE_MS, RECONNECT_DEFAULT_MAX_MS,
-    RECONNECT_UNLIMITED,
+    ReconnectOutcome, ReconnectSchedule, ReconnectState, ReconnectStep, RECONNECT_DEFAULT_BASE_MS,
+    RECONNECT_DEFAULT_MAX_ATTEMPTS, RECONNECT_DEFAULT_MAX_MS, RECONNECT_UNLIMITED,
 };
 
 // SRT reject-reason wire values (mirror `<srt/srt.h>` enum + `<srt/access_control.h>`
@@ -291,4 +291,83 @@ fn driver_permanent_reject_exits_immediately() {
     );
     assert_eq!(clock.sleeps.lock().unwrap().len(), 1);
     assert_eq!(rc.total_reconnects(), 0);
+}
+
+/// REGRESSION (dead-receiver watchdog SIGABRT): the bounded window's CUMULATIVE
+/// backoff is ~181 s, far past the unit's `WatchdogSec=90` and the default 90 s
+/// `TimeoutStopSec`. cerastream drives reconnect from its single supervision
+/// thread — the same thread that pets the watchdog and observes SIGTERM — so
+/// sleeping the window out inside one call made systemd SIGABRT the engine
+/// mid-window (no `WATCHDOG withheld` was ever logged, because the ping branch
+/// was never reached) and turned `systemctl stop` into a 90 s stop-sigterm
+/// timeout + SIGKILL. Polling the schedule must return on EVERY tick instead.
+#[test]
+fn schedule_never_blocks_a_window_that_outlives_the_watchdog() {
+    const WATCHDOG_MS: u64 = 90_000;
+    const SUPERVISION_TICK_MS: u64 = 200;
+
+    let mut rc = ReconnectController::with_defaults();
+    let mut schedule = ReconnectSchedule::default();
+    schedule.begin(&mut rc);
+
+    let mut now = 0;
+    let mut attempts = 0;
+    let mut turns = 0u64;
+    let exhausted_at = loop {
+        turns += 1;
+        assert!(turns < 10_000, "schedule must terminate");
+        match schedule.poll(&mut rc, now) {
+            ReconnectStep::Exhausted { attempts: a } => {
+                assert_eq!(a, RECONNECT_DEFAULT_MAX_ATTEMPTS);
+                break now;
+            }
+            // Every transient attempt keeps the episode open.
+            ReconnectStep::Attempt => attempts += 1,
+            ReconnectStep::Wait => {}
+        }
+        now += SUPERVISION_TICK_MS;
+    };
+
+    assert_eq!(attempts, RECONNECT_DEFAULT_MAX_ATTEMPTS);
+    assert!(
+        exhausted_at > WATCHDOG_MS,
+        "window ({exhausted_at} ms) must really outlive WatchdogSec, else this \
+         test would not exercise the regression"
+    );
+    // The loop turned once per supervision tick for the whole window: control
+    // came back ~900 times where the blocking driver returned exactly once.
+    assert_eq!(turns, exhausted_at / SUPERVISION_TICK_MS + 1);
+}
+
+/// One `poll` yields AT MOST one connect attempt: the supervision loop can never
+/// be made to run a second attempt without first getting control back.
+#[test]
+fn schedule_yields_at_most_one_attempt_per_poll() {
+    let mut rc = ReconnectController::with_defaults();
+    let mut schedule = ReconnectSchedule::default();
+    schedule.begin(&mut rc);
+
+    assert_eq!(schedule.poll(&mut rc, 0), ReconnectStep::Wait);
+    assert_eq!(schedule.next_attempt_at_ms(), Some(1_000));
+    assert_eq!(schedule.poll(&mut rc, 999), ReconnectStep::Wait);
+    assert_eq!(schedule.poll(&mut rc, 1_000), ReconnectStep::Attempt);
+    // The attempt is consumed: the next poll re-arms for the 2 s backoff.
+    assert_eq!(schedule.poll(&mut rc, 1_000), ReconnectStep::Wait);
+    assert_eq!(schedule.next_attempt_at_ms(), Some(3_000));
+    assert_eq!(rc.attempt_count(), 2);
+}
+
+/// A reconnect request arriving mid-episode must not reset the attempt budget.
+#[test]
+fn schedule_begin_is_idempotent_within_an_episode() {
+    let mut rc = ReconnectController::with_defaults();
+    let mut schedule = ReconnectSchedule::default();
+    schedule.begin(&mut rc);
+
+    assert_eq!(schedule.poll(&mut rc, 0), ReconnectStep::Wait);
+    assert_eq!(schedule.poll(&mut rc, 1_000), ReconnectStep::Attempt);
+    schedule.begin(&mut rc);
+
+    assert_eq!(rc.attempt_count(), 1, "budget preserved");
+    assert!(schedule.is_active());
 }

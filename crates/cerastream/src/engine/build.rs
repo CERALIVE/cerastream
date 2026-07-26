@@ -22,7 +22,7 @@ use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::ActiveEncode;
 use cerastream_ipc::messages::{clamp_audio_delay_ms_signed, AudioConfig, StartParams};
-use cerastream_transport::reconnect::ReconnectController;
+use cerastream_transport::reconnect::ReconnectEpisode;
 
 use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
 
@@ -313,7 +313,7 @@ impl Engine {
             legs,
             transport,
             transport_cfg,
-            reconnect: ReconnectController::with_defaults(),
+            reconnect: ReconnectEpisode::default(),
             reconnect_request,
             switch_engine,
             metrics,

@@ -42,11 +42,13 @@ and a new systemd-managed startup sequence.
 
 **After:** `tx.send()` `Err` raises a non-blocking `Arc<AtomicBool>` reconnect request
 (Release store) in addition to returning `FlowError::Error`. The `run` loop drains it
-each tick via `Engine::reconnect_tick()`, which drives one episode through the existing
-`ReconnectController` (`cerastream-transport::reconnect`):
+each tick via `Engine::reconnect_tick()`, which advances one episode through the existing
+`ReconnectController` (`cerastream-transport::reconnect`) by **at most one attempt per
+tick**:
 
-1. `transport.stop()`
-2. Exponential backoff (injectable `Clock` seam; production uses `RealClock`)
+1. Exponential backoff, carried as a *deadline* in `ReconnectSchedule` — the tick returns
+   immediately until it comes due
+2. `transport.stop()`
 3. `transport.start(cfg)`
 
 On `ReconnectOutcome::Reconnected`, `FrameLiveness` is re-armed so the watchdog gets a
@@ -56,11 +58,23 @@ On `Exhausted` or `Permanent` (after the `with_defaults()` 10-attempt window), t
 engine publishes a terminal `Event::Error { SrtConnectionLost }` and leaves liveness
 stalled, deferring to the watchdog/systemd restart backstop.
 
-**Concurrency constraint:** `reconnect_tick` does **not** hold `inner` across the
-blocking backoff (watchdog pings and IPC calls take `inner`). It snapshots
-`{transport Arc, cfg clone, controller, liveness Arc}` under a short lock, drops it,
-drives the backoff, then re-acquires briefly to write the advanced controller back.
-`ReconnectController` derives `Copy`, making the copy-out/drive/copy-back clean.
+**Concurrency constraint:** `reconnect_tick` must **never block the supervision thread**,
+and must not hold `inner` while working (watchdog pings and IPC calls take `inner`). It
+snapshots `{transport Arc, cfg clone, episode, liveness Arc}` under a short lock, drops
+it, runs at most one connect attempt, then re-acquires briefly to write the advanced
+episode back. `ReconnectEpisode` (the controller + its schedule, which are always advanced
+together) derives `Copy`, making the copy-out/advance/copy-back clean.
+
+Releasing `inner` is necessary but **not sufficient**: the loop that pets the watchdog and
+observes SIGTERM is the *same single thread* that calls `reconnect_tick`, so a blocking
+backoff starves both regardless of who holds the lock. The bounded window's cumulative
+backoff is ~181 s (1+2+4+8+16+30×5) — past `WatchdogSec=90` **and** past the default 90 s
+`TimeoutStopSec`. Sleeping it out inside one call therefore made systemd SIGABRT the
+engine mid-window with no `WATCHDOG withheld` diagnostic (the ping branch was never
+reached) and no `SrtConnectionLost` event, and degraded `systemctl stop` from 0.5 s into a
+90 s stop-sigterm timeout ending in SIGKILL. `ReconnectSchedule` exists to make that
+structurally impossible; `drive_reconnect` retains the blocking form for the pure
+conformance tests only.
 
 **No infinite loop:** after an episode exhausts, the controller is in `Failed` state.
 `reconnect_tick` short-circuits on `state() == Failed`, so a re-raised flag cannot reset
@@ -83,16 +97,19 @@ cap was invented.
 
 - `reconnect_tick` adds a tick-level check to the `run` loop. The check is a single
   atomic load when no reconnect is pending — negligible cost.
-- The `inner` lock must not be held across the backoff sleep. This is enforced by the
-  snapshot-and-drop pattern; violating it would deadlock the watchdog ping.
+- The backoff must stay a deadline, never a sleep, on the supervision thread — and the
+  `inner` lock must not be held while it is pending. Both are load-bearing; violating
+  either starves the watchdog ping.
 
 ## Constraints this ADR binds on downstream work
 
 - **CeraUI must never respawn the engine.** The control-socket reconnect loop (ADR-0002
   §6) is the only client-side recovery action.
-- **`reconnect_tick` must not hold `inner` across backoff.** The snapshot-and-drop
-  pattern is load-bearing; any refactor that holds the lock across a sleep will deadlock
-  the watchdog.
+- **`reconnect_tick` must not block, and must not hold `inner` across backoff.** It runs
+  at most one connect attempt per call and carries the backoff as a deadline. Any refactor
+  that sleeps the window on the supervision thread — or holds the lock across it — starves
+  the watchdog ping and swallows SIGTERM. Locked by
+  `schedule_never_blocks_a_window_that_outlives_the_watchdog`.
 - **The 10-attempt cap is the `with_defaults()` window.** Do not add a separate cap or
   reset the controller on a re-raised flag after exhaustion.
 - **Liveness re-arm is required on `Reconnected`.** Without it, the watchdog kills the
