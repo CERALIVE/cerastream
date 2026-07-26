@@ -10,7 +10,7 @@
 //! the bounded device call and feeds the *positive* ack (or the failure) back into
 //! the machine under the same generation the action carried.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::audio_lease::{
     AudioLeaseMachine, LeaseAction, LeaseInput, LeaseState, MeterSource, StartFailure,
@@ -21,6 +21,17 @@ use super::meter_types::{owner_of, reason_of};
 pub use super::meter_types::{
     HandoffResult, MeterObservation, MeterOwner, MeterSidecar, UnavailableReason,
 };
+
+/// How long the streaming leg may own the meter without delivering a sample before
+/// the meter reports `unavailable`.
+///
+/// The streaming half of §10's delivery confirmation: owning the meter is a claim,
+/// delivering a sample is the proof. A program graph carrying no `level` tap at all
+/// (audio disabled, or embedded in a network ingest leg) would otherwise leave the
+/// meter emitting NOTHING for the whole session — the operator sees a meter stuck
+/// `pending` and cannot tell it apart from a hung UI. Generous next to the tap's
+/// 10 Hz post interval, so only a real stall trips it.
+const STREAMING_LEVEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Binds one [`AudioLeaseMachine`] to a [`MeterSidecar`]. Drives the FSM's actions
 /// into device calls, tracks the current owner + a ≤10 Hz throttle, and buffers the
@@ -51,6 +62,9 @@ pub struct AudioMeterHost<S: MeterSidecar> {
     /// emit within the same drive (e.g. a `device_busy` release timeout), cleared
     /// after it is consumed.
     fail_reason: Option<UnavailableReason>,
+    /// When the streaming leg's [`STREAMING_LEVEL_TIMEOUT`] expires. Armed while the
+    /// streaming leg owns the meter, re-armed by every delivered sample.
+    streaming_deadline: Option<Instant>,
 }
 
 impl<S: MeterSidecar> AudioMeterHost<S> {
@@ -71,6 +85,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             mode_none: false,
             produced_level: false,
             fail_reason: None,
+            streaming_deadline: None,
         }
     }
 
@@ -97,6 +112,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             mode_none,
             produced_level: false,
             fail_reason: None,
+            streaming_deadline: None,
         }
     }
 
@@ -255,14 +271,36 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
                 self.emit_level(MeterOwner::Sidecar, level, now);
             }
         }
+        self.check_streaming_delivery(now);
     }
 
     /// Feed a streaming-leg level (the program audio `level` tap) during `Active`.
     /// Ignored when the streaming leg is not the confirmed owner.
     pub fn note_streaming_level(&mut self, level: AudioLevel, now: Instant) {
-        if self.owner == Some(MeterOwner::Streaming) {
-            self.emit_level(MeterOwner::Streaming, level, now);
+        if self.owner != Some(MeterOwner::Streaming) {
+            return;
         }
+        // Delivery, not emission: a sample the ≤10 Hz throttle drops still proves the
+        // program leg is clocking audio, so it must clear the stall deadline too.
+        self.arm_streaming_deadline(now);
+        self.emit_level(MeterOwner::Streaming, level, now);
+    }
+
+    /// The streaming leg has owned the meter for a whole [`STREAMING_LEVEL_TIMEOUT`]
+    /// without delivering a sample: report the gap rather than going silently dark.
+    fn check_streaming_delivery(&mut self, now: Instant) {
+        if self.owner != Some(MeterOwner::Streaming) {
+            self.streaming_deadline = None;
+            return;
+        }
+        if self.streaming_deadline.is_some_and(|at| now >= at) {
+            self.arm_streaming_deadline(now);
+            self.emit_unavailable_reason(UnavailableReason::NoDevice);
+        }
+    }
+
+    fn arm_streaming_deadline(&mut self, now: Instant) {
+        self.streaming_deadline = Some(now + STREAMING_LEVEL_TIMEOUT);
     }
 
     /// Step the machine and execute the resulting actions, looping over the
@@ -285,7 +323,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
                             LeaseInput::SidecarReopenFailed { generation }
                         });
                     }
-                    LeaseAction::Meter(source) => self.set_owner(source),
+                    LeaseAction::Meter(source) => self.set_owner(source, now),
                     LeaseAction::FailStart(f) => {
                         failure = Some(f);
                         self.fail_reason = Some(reason_of(f));
@@ -313,10 +351,13 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
         self.drive(input, now)
     }
 
-    fn set_owner(&mut self, source: MeterSource) {
+    fn set_owner(&mut self, source: MeterSource, now: Instant) {
         self.owner = owner_of(source);
-        if self.owner.is_none() {
-            self.emit_unavailable();
+        match self.owner {
+            None => self.emit_unavailable(),
+            // The streaming leg is on the clock from the moment it takes the meter.
+            Some(MeterOwner::Streaming) => self.arm_streaming_deadline(now),
+            Some(MeterOwner::Sidecar) => self.streaming_deadline = None,
         }
     }
 
@@ -324,6 +365,15 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
         let reason = self
             .fail_reason
             .unwrap_or_else(|| self.unavailable_reason());
+        self.emit_unavailable_reason(reason);
+    }
+
+    fn emit_unavailable_reason(&mut self, reason: UnavailableReason) {
+        let reason = if self.mode_none {
+            UnavailableReason::ModeNone
+        } else {
+            reason
+        };
         let obs = MeterObservation::Unavailable { reason };
         // Coalesce a run of identical `unavailable` markers (e.g. Meter(Unavailable)
         // immediately followed by ParkUnavailable) into a single event.
@@ -344,7 +394,9 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
         }
         // Delivery is what the flag records, so it is set before the rate limiter:
         // a sample dropped by the throttle still proves the device is running.
-        self.produced_level = true;
+        // Sidecar-only: §10's demotion judges whether THIS host's own device can be
+        // opened and clocked, and the program leg may well be on a different card.
+        self.produced_level |= owner == MeterOwner::Sidecar;
         if !self.throttle.should_emit(self.now_us(now)) {
             return;
         }
