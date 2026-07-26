@@ -22,6 +22,7 @@ Keep this table and that unit in lockstep.
 | `StartLimitIntervalSec` | `60` s | Crash-loop measurement window. |
 | `StartLimitBurst` | `5` | ≥ 5 failures within `StartLimitIntervalSec` ⇒ systemd STOPS respawning and parks the unit `failed` — a terminal, operator-visible state. |
 | `RuntimeDirectory` | `cerastream` | `/run/cerastream` (0750) provisioned per-start; holds `control.sock` + `preview.sock`. |
+| `TimeoutStopSec` | unset (90 s default) | SIGTERM→SIGKILL budget for a clean stop. The supervision loop observes SIGTERM between ticks, so a stop is sub-second; anything that blocks that loop turns `systemctl stop` into a 90 s timeout ending in SIGKILL (why reconnect backoff is a deadline, never a sleep — ADR-0005). |
 
 ## The READY contract (what "active" means)
 

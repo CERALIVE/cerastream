@@ -14,7 +14,7 @@ use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::StartParams;
 use cerastream_transport::reconnect::{
-    drive_reconnect, Clock, RealClock, ReconnectController, ReconnectOutcome, ReconnectState,
+    reason_is_permanent, ReconnectEpisode, ReconnectOutcome, ReconnectState, ReconnectStep,
 };
 use cerastream_transport::{
     make_transport, RelayProtocol as TransportProtocol, Transport, TransportConfig,
@@ -35,34 +35,42 @@ pub(crate) fn map_protocol(protocol: RelayProtocol) -> TransportProtocol {
 }
 
 /// The transport-reconnect arm the supervision loop drives after a send failure:
-/// it borrows exactly what one `stop`→backoff→`start` episode needs and re-arms
-/// frame liveness on success. The backoff/attempt policy itself stays in
-/// `cerastream_transport::reconnect` (the ported [`ReconnectController`]).
+/// it borrows exactly what one `stop`→`start` attempt needs and re-arms frame
+/// liveness on success. The backoff/attempt policy itself stays in
+/// `cerastream_transport::reconnect` (the ported [`ReconnectEpisode`]).
 pub(crate) struct ReconnectArm<'a> {
     pub(crate) transport: &'a Arc<dyn Transport>,
     pub(crate) cfg: &'a TransportConfig,
-    pub(crate) controller: &'a mut ReconnectController,
+    pub(crate) episode: &'a mut ReconnectEpisode,
     pub(crate) liveness: &'a FrameLiveness,
 }
 
 impl ReconnectArm<'_> {
-    /// Drive one reconnect episode against `clock`. A successful reconnect records
-    /// a liveness tick at `now_ms` so the watchdog stops withholding and the flow
-    /// gets a fresh stall window; exhaustion or a permanent reject leaves liveness
-    /// stalled so the watchdog/systemd path owns recovery.
-    pub(crate) fn drive<C: Clock>(self, clock: &C, now_ms: u64) -> ReconnectOutcome {
-        let transport = self.transport;
-        let cfg = self.cfg;
-        let outcome = drive_reconnect(self.controller, clock, || {
-            transport.stop();
-            transport
-                .start(cfg)
-                .map_err(|e| reconnect_reject_reason(&e))
-        });
-        if matches!(outcome, ReconnectOutcome::Reconnected { .. }) {
-            self.liveness.record(now_ms);
+    /// Run exactly ONE `stop`→`start` connect attempt. Returns `Some` when the
+    /// episode ended, `None` to retry on a later supervision tick.
+    ///
+    /// A successful reconnect records a liveness tick at `now_ms` so the watchdog
+    /// stops withholding and the flow gets a fresh stall window; a permanent
+    /// reject leaves liveness stalled so the watchdog/systemd path owns recovery.
+    pub(crate) fn attempt(self, now_ms: u64) -> Option<ReconnectOutcome> {
+        self.transport.stop();
+        match self.transport.start(self.cfg) {
+            Ok(()) => {
+                let attempts = self.episode.attempt_count();
+                self.episode.succeeded();
+                self.liveness.record(now_ms);
+                Some(ReconnectOutcome::Reconnected { attempts })
+            }
+            Err(e) => {
+                let reason = reconnect_reject_reason(&e);
+                if reason_is_permanent(reason) {
+                    self.episode.end();
+                    Some(ReconnectOutcome::Permanent { reason })
+                } else {
+                    None
+                }
+            }
         }
-        outcome
     }
 }
 
@@ -104,25 +112,34 @@ impl Engine {
         Ok(Arc::from(transport))
     }
 
-    /// Drain the appsink's send-failure trigger and, when raised, drive ONE
-    /// in-process transport reconnect episode (`stop`→backoff→`start`) so a
-    /// transient drop recovers without waiting for the watchdog→systemd restart.
-    /// A spent bounded window (or a permanent reject) surfaces a terminal error
-    /// and defers to the watchdog/systemd backstop. Driven from the `run`
-    /// supervision loop (no extra thread); the backoff sleeps run WITHOUT holding
-    /// `inner` so the watchdog ping and other IPC calls keep progressing.
+    /// Advance the in-process transport reconnect by AT MOST ONE connect attempt,
+    /// so a transient drop recovers without waiting for the watchdog→systemd
+    /// restart. A spent bounded window (or a permanent reject) surfaces a terminal
+    /// error and defers to the watchdog/systemd backstop.
+    ///
+    /// Driven from the `run` supervision loop (no extra thread) and therefore
+    /// NON-BLOCKING: the backoff is a deadline carried in the session's
+    /// [`ReconnectEpisode`], never a sleep. The whole bounded window is ~181 s —
+    /// far past both `WatchdogSec=90` and the default 90 s `TimeoutStopSec` — so
+    /// sleeping it out here would starve the watchdog ping and swallow SIGTERM on
+    /// the one thread responsible for both.
     pub fn reconnect_tick(&self) {
-        let (transport, cfg, mut controller, liveness, spool, active_profile, active_encode) = {
-            let inner = self.inner.lock();
-            let Some(session) = inner.session.as_ref() else {
+        let now_ms = self.now_ms();
+        let (transport, cfg, mut episode, liveness, spool, active_profile, active_encode) = {
+            let mut inner = self.inner.lock();
+            let Some(session) = inner.session.as_mut() else {
                 return;
             };
-            if !session.reconnect_request.swap(false, Ordering::AcqRel) {
+            let requested = session.reconnect_request.swap(false, Ordering::AcqRel);
+            // A prior episode already exhausted the window: the backstop owns
+            // recovery from here, and re-arming would reset it (begin()).
+            if session.reconnect.state() == ReconnectState::Failed {
                 return;
             }
-            // A prior episode already exhausted the window: the backstop owns
-            // recovery from here, and re-driving would reset it (begin()).
-            if session.reconnect.state() == ReconnectState::Failed {
+            if requested {
+                session.reconnect.begin();
+            }
+            if !session.reconnect.is_active() {
                 return;
             }
             (
@@ -136,25 +153,29 @@ impl Engine {
             )
         };
 
-        let outcome = ReconnectArm {
-            transport: &transport,
-            cfg: &cfg,
-            controller: &mut controller,
-            liveness: &liveness,
-        }
-        .drive(&RealClock, self.now_ms());
+        let outcome = match episode.poll(now_ms) {
+            ReconnectStep::Wait => None,
+            ReconnectStep::Exhausted { attempts } => Some(ReconnectOutcome::Exhausted { attempts }),
+            ReconnectStep::Attempt => ReconnectArm {
+                transport: &transport,
+                cfg: &cfg,
+                episode: &mut episode,
+                liveness: &liveness,
+            }
+            .attempt(now_ms),
+        };
 
         // A successful reconnect with a ring that buffered while every link was
         // down opens a drain session: the bounded `drain_tick` replays it (so the
         // run loop and the watchdog ping stay live during a big flush) and
         // disengages once it catches up. Keep the ring engaged for now so the
         // appsink keeps buffering new chunks at the tail, preserving FIFO order.
-        let start_drain = matches!(outcome, ReconnectOutcome::Reconnected { .. })
+        let start_drain = matches!(outcome, Some(ReconnectOutcome::Reconnected { .. }))
             && spool.as_ref().is_some_and(|s| s.is_engaged());
         {
             let mut inner = self.inner.lock();
             if let Some(session) = inner.session.as_mut() {
-                session.reconnect = controller;
+                session.reconnect = episode;
                 if start_drain {
                     session.draining = true;
                     session.drain_first_packet = true;
@@ -162,6 +183,9 @@ impl Engine {
             }
         }
 
+        let Some(outcome) = outcome else {
+            return;
+        };
         match outcome {
             ReconnectOutcome::Reconnected { .. } => {
                 self.publish(streaming_status(None, active_profile, active_encode));

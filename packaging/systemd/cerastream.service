@@ -41,9 +41,16 @@ RestartSec=5
 # the ping is withheld, systemd kills the process (Result=watchdog) and Restart=
 # respawns it (boot-parity CHECK 3).
 #
-# WatchdogSec MUST exceed cerastream's in-process SRT reconnect backoff cap so a
-# legitimate reconnect window is never mistaken for a hang. 90s = 30s cap + headroom,
-# matching ceracoder.service. The ping cadence is capped to WatchdogSec/2 at runtime.
+# 90s = the 30s per-attempt backoff cap + headroom, matching ceracoder.service. The ping
+# cadence is capped to WatchdogSec/2 at runtime.
+#
+# NOTE: this does NOT cover the reconnect window as a whole — the bounded 10-attempt
+# window sums to ~181s, which deliberately outlives WatchdogSec. That is fine ONLY
+# because reconnect is tick-driven (ADR-0005): the supervision loop keeps petting the
+# watchdog and answering SIGTERM between attempts, so the ping reflects frame liveness
+# rather than whether a reconnect happens to be in flight. A reconnect that never
+# restores egress still (correctly) lets liveness lapse and hands over to the restart
+# backstop below.
 WatchdogSec=90
 
 KillMode=mixed

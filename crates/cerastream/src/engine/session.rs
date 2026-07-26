@@ -23,7 +23,7 @@ use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_hal::{BitrateUnit, HardwareKind};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{BalancerAlgorithm, StartParams, VideoPassthrough};
-use cerastream_transport::reconnect::ReconnectController;
+use cerastream_transport::reconnect::ReconnectEpisode;
 
 use super::capture::{
     capture_input_codec_token, capture_intent_from_pipeline, network_leg, resolve_input_kind,
@@ -304,7 +304,7 @@ impl Engine {
             legs: Vec::new(),
             transport,
             transport_cfg,
-            reconnect: ReconnectController::with_defaults(),
+            reconnect: ReconnectEpisode::default(),
             reconnect_request,
             switch_engine: SwitchEngine::new(SwitchPolicy::default()),
             metrics: Arc::new(Mutex::new(SwitchMetrics::default())),

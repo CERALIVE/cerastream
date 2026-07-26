@@ -100,7 +100,8 @@ transports now guard their native handles behind
 `parking_lot::RwLock<Option<Arc<Handle>>>` with a dedicated reaper thread; `rist_destroy`
 and `srt_close` run only on the reaper, never on the streaming thread, eliminating a
 use-after-free race. Engine: when the appsink `tx.send()` fails, the engine now drives an
-in-process reconnect via `ReconnectController` (stop → backoff → start) before falling
+in-process reconnect via `ReconnectController` (backoff → stop → start, one attempt per
+supervision tick so the backoff never starves the watchdog ping or SIGTERM) before falling
 back to the watchdog/systemd path; pipeline EOS now publishes
 `Event::Status { state: Idle, streaming: false }` instead of being silently swallowed;
 and the encoder bitrate is clamped to `max(target, min_kbps, 1)` at all three write

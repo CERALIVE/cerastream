@@ -630,11 +630,13 @@ the engine returned `FlowError::Error` and waited for the watchdog/systemd resta
 
 **After:** `tx.send()` `Err` raises a non-blocking `Arc<AtomicBool>` reconnect request
 (Release store) in addition to returning `FlowError::Error`. The `run` loop drains it
-each tick via `Engine::reconnect_tick()`, which drives one episode through the existing
-`ReconnectController` (`cerastream-transport::reconnect`):
+each tick via `Engine::reconnect_tick()`, which advances one episode through the existing
+`ReconnectController` (`cerastream-transport::reconnect`) by **at most one attempt per
+tick**:
 
-1. `transport.stop()`
-2. exponential backoff (injectable `Clock` seam; production uses `RealClock`)
+1. exponential backoff, carried as a *deadline* in `ReconnectSchedule` (the tick returns
+   immediately until it comes due)
+2. `transport.stop()`
 3. `transport.start(cfg)`
 
 On `ReconnectOutcome::Reconnected`, `FrameLiveness` is re-armed so the watchdog gets a
@@ -643,11 +645,20 @@ fresh stall window and the resumed flow is not immediately killed. On `Exhausted
 terminal `Event::Error { SrtConnectionLost }` and leaves liveness stalled, deferring to
 the watchdog/systemd restart backstop.
 
-`reconnect_tick` does **not** hold `inner` across the blocking backoff (watchdog pings
-and IPC calls take `inner`). It snapshots `{transport Arc, cfg clone, controller, liveness
-Arc}` under a short lock, drops it, drives the backoff, then re-acquires briefly to write
-the advanced controller back. `ReconnectController` derives `Copy`, making the
-copy-out/drive/copy-back clean.
+`reconnect_tick` must **never block the supervision thread**, and does not hold `inner`
+while working (watchdog pings and IPC calls take `inner`). It snapshots `{transport Arc,
+cfg clone, episode, liveness Arc}` under a short lock, drops it, runs at most one connect
+attempt, then re-acquires briefly to write the advanced episode back. `ReconnectEpisode`
+(the controller + its schedule) derives `Copy`, making that copy-out/advance/copy-back
+clean.
+
+Releasing `inner` is necessary but **not sufficient** — the thread that pets the watchdog
+and observes SIGTERM is the same thread that calls `reconnect_tick`. The bounded window
+sums to ~181 s, past both `WatchdogSec=90` and the default 90 s `TimeoutStopSec`, so
+sleeping it out inside one call made systemd SIGABRT the engine mid-window (no `WATCHDOG
+withheld`, no `SrtConnectionLost`) and turned `systemctl stop` into a 90 s timeout +
+SIGKILL. Keep the backoff a deadline; `drive_reconnect`'s blocking form is for the pure
+conformance tests only.
 
 ### C8 — EOS handling (`crates/cerastream/src/engine.rs`)
 

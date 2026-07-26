@@ -27,8 +27,9 @@ pub mod transport;
 
 pub use reconnect::{
     backoff_for_attempt, drive_reconnect, reason_is_permanent, Clock, RealClock,
-    ReconnectController, ReconnectOutcome, ReconnectState, RECONNECT_DEFAULT_BASE_MS,
-    RECONNECT_DEFAULT_MAX_ATTEMPTS, RECONNECT_DEFAULT_MAX_MS, RECONNECT_UNLIMITED,
+    ReconnectController, ReconnectEpisode, ReconnectOutcome, ReconnectSchedule, ReconnectState,
+    ReconnectStep, RECONNECT_DEFAULT_BASE_MS, RECONNECT_DEFAULT_MAX_ATTEMPTS,
+    RECONNECT_DEFAULT_MAX_MS, RECONNECT_UNLIMITED,
 };
 pub use rist::{make_rtmp, make_transport, Rist};
 pub use rtmp::{Rtmp, RtmpConfig};

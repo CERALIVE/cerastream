@@ -19,6 +19,32 @@ use crate::spool::{DiskSpool, DrainStep, FreeSpaceProbe, SpoolBudget, SEGMENT_BY
 const TS_PACKET_LEN: usize = 188;
 const TS_DISCONTINUITY_BIT: u8 = 0x80;
 
+/// Turn the supervision loop until the reconnect episode closes.
+///
+/// `reconnect_tick` runs AT MOST ONE connect attempt per call and carries the
+/// backoff as a deadline rather than sleeping it, so a test has to pump it the
+/// way `run` does instead of expecting a single call to finish the episode.
+fn pump_reconnect(engine: &Engine) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        engine.reconnect_tick();
+        let settled = engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .is_none_or(|s| !s.reconnect.is_active());
+        if settled {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reconnect episode did not settle within 10s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A transport whose link can be toggled up/down mid-test: while down, `send`
 /// and `start` fail (every link is down); while up, `send` records the payload
 /// and `start` succeeds (the reconnect lands).
@@ -381,7 +407,7 @@ fn engine_reconnect_then_drain_tick_replays_and_resumes() {
         inner.state = StreamState::Streaming;
     }
 
-    engine.reconnect_tick();
+    pump_reconnect(&engine);
     assert!(
         engine
             .inner
@@ -540,7 +566,7 @@ async fn streaming_status_reports_resolved_active_encode_and_follows_switch() {
         inner.state = StreamState::Streaming;
     }
 
-    engine.reconnect_tick();
+    pump_reconnect(&engine);
     let env = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("a streaming status within 2s")
@@ -758,7 +784,7 @@ fn raw_capture_reports_no_input_codec_and_no_extra_publish() {
         inner.state = StreamState::Streaming;
     }
 
-    engine.reconnect_tick();
+    pump_reconnect(&engine);
 
     let mut statuses = 0;
     while let Ok(env) = rx.try_recv() {
