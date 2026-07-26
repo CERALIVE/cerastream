@@ -28,6 +28,7 @@ pub mod idle;
 pub mod leg;
 pub mod leg_control;
 pub mod levels;
+pub mod meter_emit;
 pub mod meter_sidecar;
 pub mod meter_types;
 pub mod server;

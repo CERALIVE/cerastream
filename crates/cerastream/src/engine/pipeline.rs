@@ -26,8 +26,8 @@ use cerastream_transport::Transport;
 
 use crate::spool::DiskSpool;
 
-use super::audio_meter::StreamingLevelTap;
 use super::encode::{floor_bitrate_kbps, link, make};
+use super::meter_bridge::StreamingLevelTap;
 use super::SwitchMetrics;
 
 pub(crate) fn build_leg(

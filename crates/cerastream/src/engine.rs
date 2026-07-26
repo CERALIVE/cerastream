@@ -71,6 +71,8 @@ mod devices;
 mod encode;
 mod hardware;
 mod lifecycle;
+mod meter_bridge;
+mod meter_select;
 mod network;
 mod pipeline;
 mod probe;
@@ -127,8 +129,6 @@ use self::pipeline::{kbps_to_bps_i32, wait_switch_gap};
 #[cfg(test)]
 pub(crate) use self::audio::{attach_device_audio, attach_silence_audio, resolve_audio_codec};
 #[cfg(test)]
-pub(crate) use self::audio_meter::StreamingLevelTap;
-#[cfg(test)]
 pub(crate) use self::capture::{
     auto_input_kind, capture_input_codec_token, capture_intent_from_pipeline, explicit_input_kind,
     input_kind_decoder_codec, libuvc_matched_kind, network_leg, resolve_input_kind, CaptureIntent,
@@ -147,6 +147,8 @@ pub(crate) use self::encode::{
 pub(crate) use self::hardware::{
     default_video_codec, detect_hardware_kind, resolve_video_codec, source_kind_from_pipeline,
 };
+#[cfg(test)]
+pub(crate) use self::meter_bridge::StreamingLevelTap;
 #[cfg(test)]
 pub(crate) use self::network::{
     attach_embedded_audio, build_network_video_branch, install_predecode_codec_sniffer,
@@ -532,7 +534,7 @@ pub struct Engine {
     /// Latest program-audio `level` sample, published by the session's GStreamer bus
     /// thread and consumed by [`Engine::audio_meter_tick`]. This is what keeps the
     /// meter alive while a stream owns the ALSA device (ADR-0007 §4 `Active`).
-    streaming_levels: audio_meter::StreamingLevelTap,
+    streaming_levels: meter_bridge::StreamingLevelTap,
     /// Monotonic ms of the last periodic liveness `Status` heartbeat, owned by
     /// [`Engine::liveness_status_tick`]. `0` until the first heartbeat fires.
     liveness_heartbeat_ms: AtomicU64,
@@ -592,7 +594,7 @@ impl Engine {
             )))),
             buffering: Mutex::new(BufferingState::default()),
             audio_meter: Mutex::new(audio_meter::AudioMeter::default()),
-            streaming_levels: audio_meter::StreamingLevelTap::default(),
+            streaming_levels: meter_bridge::StreamingLevelTap::default(),
             liveness_heartbeat_ms: AtomicU64::new(0),
             lifecycle: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -625,76 +627,6 @@ impl Engine {
     fn publish(&self, event: Event) {
         if let Some(bus) = self.bus.get() {
             bus.publish(event);
-        }
-    }
-
-    /// Advance the always-on audio meter one run-loop tick: reconcile the selected
-    /// ALSA device against the hotplug registry, poll a throttled level, and publish
-    /// the resulting `audio-level` events. Driven from `run.rs` alongside the other
-    /// periodic ticks.
-    pub fn audio_meter_tick(&self) {
-        let now = Instant::now();
-        let registry = self.device_registry_guard();
-        let mut meter = self.audio_meter.lock();
-        let mut events = meter.tick(&registry, now);
-        // AFTER the tick, so the tick's own reconcile has already resolved this
-        // session's streaming identity for the sample about to be published.
-        if let Some(level) = self.streaming_levels.take() {
-            events.extend(meter.note_streaming_level(level, now));
-        }
-        drop(meter);
-        drop(registry);
-        for event in events {
-            self.publish(event);
-        }
-    }
-
-    /// Release the idle audio sidecar for a stream start (ADR-0007). `Ok` after the
-    /// device is positively released (the program graph may now open it); `Err` is
-    /// the typed `audio.device_busy`/`audio.start_failed` code the start fails with.
-    fn audio_meter_begin_stream(&self) -> Result<(), &'static str> {
-        let events = self.audio_meter.lock().begin_stream(Instant::now())?;
-        for event in events {
-            self.publish(event);
-        }
-        Ok(())
-    }
-
-    /// Name the ALSA device the program pipeline opened, so levels metered off its
-    /// audio tail are attributed to that card rather than to the idle sidecar's.
-    fn audio_meter_set_streaming_device(&self, device: Option<String>) {
-        self.audio_meter.lock().set_streaming_device(device);
-    }
-
-    /// Confirm the program pipeline reached PLAYING (`started`) or failed to start.
-    fn audio_meter_confirm_stream(&self, started: bool) {
-        let mut meter = self.audio_meter.lock();
-        if !started {
-            meter.set_streaming_device(None);
-        }
-        let events = meter.confirm_stream(started, Instant::now());
-        drop(meter);
-        for event in events {
-            self.publish(event);
-        }
-    }
-
-    /// Return the idle sidecar to the device after a stream stop: begin the release
-    /// (before teardown) and confirm it (after teardown), reacquiring the sidecar.
-    fn audio_meter_stream_stopping(&self) {
-        let events = self.audio_meter.lock().stream_stopping(Instant::now());
-        for event in events {
-            self.publish(event);
-        }
-    }
-
-    fn audio_meter_stream_released(&self) {
-        let mut meter = self.audio_meter.lock();
-        meter.set_streaming_device(None);
-        let events = meter.stream_released(Instant::now());
-        drop(meter);
-        for event in events {
-            self.publish(event);
         }
     }
 

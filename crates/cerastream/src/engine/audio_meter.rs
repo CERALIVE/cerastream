@@ -12,19 +12,16 @@
 //! protocol audio needs.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-use parking_lot::Mutex;
 
 use cerastream_core::preview::{
     AudioLevel, AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar, MeterSidecarPipeline,
-    UnavailableReason,
 };
-use cerastream_core::sources::{resolve_identities, DeviceKind, DeviceRegistry, DiscoveredDevice};
-use cerastream_ipc::events::{
-    Event, MeterOwner as WireOwner, MeterUnavailableReason as WireReason,
-};
+use cerastream_core::sources::DeviceRegistry;
+use cerastream_ipc::events::Event;
+
+use super::meter_bridge::{drain_events, observation_to_event};
+use super::meter_select::{alsa_card_key, select_idle_candidates, MeterTarget};
 
 /// How long a candidate may own the ALSA handle without delivering a single sample
 /// before it is demoted. Generous enough for a slow USB card to start (the sidecar's
@@ -37,31 +34,6 @@ const SILENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
 /// is switched off, while still picking that card up on its own once it is switched
 /// on — no operator action, no restart.
 const SILENT_RETRY_WINDOW: Duration = Duration::from_secs(10);
-
-/// The idle ALSA device the meter should sample, plus its stable identity.
-struct MeterTarget {
-    device: String,
-    identity: Option<String>,
-}
-
-/// The latest program-audio `level` sample, handed from the session's GStreamer bus
-/// thread to the engine tick that drives the meter.
-///
-/// Latest-wins rather than a queue: a meter is a live reading, so a backlog of stale
-/// samples is worthless and an unbounded one is a leak. The bus thread never blocks
-/// on the reader.
-#[derive(Clone, Default)]
-pub(crate) struct StreamingLevelTap(Arc<Mutex<Option<AudioLevel>>>);
-
-impl StreamingLevelTap {
-    pub(crate) fn note(&self, level: AudioLevel) {
-        *self.0.lock() = Some(level);
-    }
-
-    pub(crate) fn take(&self) -> Option<AudioLevel> {
-        self.0.lock().take()
-    }
-}
 
 /// How the coordinator realizes the idle sidecar for a device. Abstracted behind a
 /// trait so the *selection* policy is exercised against a fake ALSA device — the
@@ -387,97 +359,6 @@ impl<F: SidecarFactory> AudioMeter<F> {
     }
 }
 
-/// The idle meter's ALSA candidates in enumeration order: every audio device
-/// carrying an `alsa_card_id`, resolved to `hw:CARD=<id>` with its stable identity.
-///
-/// Enumeration order is a preference, not a verdict. It says nothing about whether a
-/// card can actually deliver samples — a powered-off wireless receiver enumerates and
-/// opens exactly like a live mic — so [`AudioMeter::reconcile`] walks this list and
-/// demotes any candidate that owns the handle without producing audio.
-fn select_idle_candidates(registry: &DeviceRegistry) -> Vec<MeterTarget> {
-    let devices: Vec<DiscoveredDevice> = registry.list().into_iter().cloned().collect();
-    let identities = resolve_identities(&devices);
-    devices
-        .iter()
-        .zip(identities.iter())
-        .filter_map(|(device, identity)| {
-            if device.kind != DeviceKind::Audio {
-                return None;
-            }
-            let card = device.alsa_card_id.as_deref()?;
-            Some(MeterTarget {
-                device: format!("hw:CARD={card}"),
-                identity: identity.stable_id.clone(),
-            })
-        })
-        .collect()
-}
-
-/// The ALSA card identity inside a capture-device string, so `hw:CARD=usbaudio`,
-/// `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all resolve to one card. The
-/// preference arrives from CeraUI's selector and is compared against the registry's
-/// own `hw:CARD=<id>` form, which only agree once both are reduced to the card id.
-fn alsa_card_key(device: &str) -> &str {
-    let head = device.trim().split(',').next().unwrap_or_default();
-    let tail = head.rsplit_once(':').map_or(head, |(_, after)| after);
-    tail.strip_prefix("CARD=").unwrap_or(tail)
-}
-
-fn drain_events<S: MeterSidecar>(
-    host: &mut AudioMeterHost<S>,
-    streaming_identity: Option<&str>,
-) -> Vec<Event> {
-    let sidecar_identity = host.identity().map(str::to_owned);
-    host.drain()
-        .iter()
-        .map(|obs| {
-            let identity = match obs {
-                MeterObservation::Level {
-                    owner: MeterOwner::Streaming,
-                    ..
-                } => streaming_identity,
-                _ => sidecar_identity.as_deref(),
-            };
-            observation_to_event(obs, identity)
-        })
-        .collect()
-}
-
-/// Map a host [`MeterObservation`] onto the wire `audio-level` [`Event`].
-fn observation_to_event(obs: &MeterObservation, identity: Option<&str>) -> Event {
-    match obs {
-        MeterObservation::Level {
-            owner,
-            rms_db,
-            peak_db,
-        } => Event::audio_level(
-            wire_owner(*owner),
-            identity.map(str::to_owned),
-            rms_db,
-            peak_db,
-        ),
-        MeterObservation::Unavailable { reason } => {
-            Event::audio_level_unavailable(wire_reason(*reason))
-        }
-    }
-}
-
-fn wire_owner(owner: MeterOwner) -> WireOwner {
-    match owner {
-        MeterOwner::Sidecar => WireOwner::Sidecar,
-        MeterOwner::Streaming => WireOwner::Streaming,
-    }
-}
-
-fn wire_reason(reason: UnavailableReason) -> WireReason {
-    match reason {
-        UnavailableReason::DeviceBusy => WireReason::DeviceBusy,
-        UnavailableReason::NoDevice => WireReason::NoDevice,
-        UnavailableReason::ModeNone => WireReason::ModeNone,
-        UnavailableReason::Handoff => WireReason::Handoff,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -487,7 +368,8 @@ mod tests {
     use std::time::Duration;
 
     use cerastream_core::preview::AudioLevel;
-    use cerastream_core::sources::NullSink;
+    use cerastream_core::sources::{DiscoveredDevice, NullSink};
+    use cerastream_ipc::events::MeterOwner as WireOwner;
 
     use super::*;
 

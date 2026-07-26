@@ -38,33 +38,33 @@ const STREAMING_LEVEL_TIMEOUT: Duration = Duration::from_secs(2);
 /// [`MeterObservation`]s the caller drains and publishes. `parked` mode
 /// (`audio.mode = none/silence`, or embedded-HDMI while idle) starts `Unavailable`.
 pub struct AudioMeterHost<S: MeterSidecar> {
-    machine: AudioLeaseMachine,
-    sidecar: S,
-    throttle: LevelThrottle,
-    origin: Instant,
-    identity: Option<String>,
-    owner: Option<MeterOwner>,
-    last: Option<MeterObservation>,
+    pub(super) machine: AudioLeaseMachine,
+    pub(super) sidecar: S,
+    pub(super) throttle: LevelThrottle,
+    pub(super) origin: Instant,
+    pub(super) identity: Option<String>,
+    pub(super) owner: Option<MeterOwner>,
+    pub(super) last: Option<MeterObservation>,
     /// The deadline armed for the current transient state, feeding `Timeout` when
     /// elapsed. `None` in a stable/parked state.
-    deadline: Option<Instant>,
-    pending: Vec<MeterObservation>,
+    pub(super) deadline: Option<Instant>,
+    pub(super) pending: Vec<MeterObservation>,
     /// `true` for a permanently-parked `audio.mode = none/silence` host — its
     /// `unavailable` reason is always `ModeNone`, never a synthesized level.
-    mode_none: bool,
+    pub(super) mode_none: bool,
     /// Whether this device has ever delivered a real (≥1 channel) sample. Keys on
     /// sample DELIVERY, not on loudness: a working card in a silent room still
     /// posts levels (at the `-inf` floor), whereas a card that opens but is never
     /// triggered posts nothing at all. The engine's device selection uses this to
     /// tell "this device is quiet" apart from "this device is not running".
-    produced_level: bool,
+    pub(super) produced_level: bool,
     /// The `unavailable` reason an in-flight `FailStart` dictates for the next
     /// emit within the same drive (e.g. a `device_busy` release timeout), cleared
     /// after it is consumed.
-    fail_reason: Option<UnavailableReason>,
+    pub(super) fail_reason: Option<UnavailableReason>,
     /// When the streaming leg's [`STREAMING_LEVEL_TIMEOUT`] expires. Armed while the
     /// streaming leg owns the meter, re-armed by every delivered sample.
-    streaming_deadline: Option<Instant>,
+    pub(super) streaming_deadline: Option<Instant>,
 }
 
 impl<S: MeterSidecar> AudioMeterHost<S> {
@@ -361,72 +361,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
         }
     }
 
-    fn emit_unavailable(&mut self) {
-        let reason = self
-            .fail_reason
-            .unwrap_or_else(|| self.unavailable_reason());
-        self.emit_unavailable_reason(reason);
-    }
-
-    fn emit_unavailable_reason(&mut self, reason: UnavailableReason) {
-        let reason = if self.mode_none {
-            UnavailableReason::ModeNone
-        } else {
-            reason
-        };
-        let obs = MeterObservation::Unavailable { reason };
-        // Coalesce a run of identical `unavailable` markers (e.g. Meter(Unavailable)
-        // immediately followed by ParkUnavailable) into a single event.
-        if self.last.as_ref() == Some(&obs) {
-            return;
-        }
-        self.last = Some(obs.clone());
-        self.pending.push(obs);
-    }
-
-    fn emit_level(&mut self, owner: MeterOwner, level: AudioLevel, now: Instant) {
-        // A level with no channels carries no reading. Publishing it would claim a
-        // live meter for a device that has produced nothing — the same "never a
-        // fabricated level" rule ADR-0007 §8 states for silence. Dropped before the
-        // throttle so it cannot consume a real sample's emit slot either.
-        if level.rms_db.is_empty() && level.peak_db.is_empty() {
-            return;
-        }
-        // Delivery is what the flag records, so it is set before the rate limiter:
-        // a sample dropped by the throttle still proves the device is running.
-        // Sidecar-only: §10's demotion judges whether THIS host's own device can be
-        // opened and clocked, and the program leg may well be on a different card.
-        self.produced_level |= owner == MeterOwner::Sidecar;
-        if !self.throttle.should_emit(self.now_us(now)) {
-            return;
-        }
-        let obs = MeterObservation::Level {
-            owner,
-            rms_db: level.rms_db,
-            peak_db: level.peak_db,
-        };
-        self.last = Some(obs.clone());
-        self.pending.push(obs);
-    }
-
-    /// The reason an `unavailable` carries when no `FailStart` dictates one: a
-    /// none/silence host is always `ModeNone`; a parked machine (device gone or
-    /// unconfirmed) is `NoDevice`; a transient handoff gap is `Handoff`.
-    fn unavailable_reason(&self) -> UnavailableReason {
-        if self.mode_none {
-            return UnavailableReason::ModeNone;
-        }
-        match self.machine.state() {
-            LeaseState::Unavailable => UnavailableReason::NoDevice,
-            _ => UnavailableReason::Handoff,
-        }
-    }
-
     fn arm_deadline(&mut self, now: Instant) {
         self.deadline = self.machine.timeout().map(|d| now + d);
-    }
-
-    fn now_us(&self, now: Instant) -> i64 {
-        i64::try_from(now.saturating_duration_since(self.origin).as_micros()).unwrap_or(i64::MAX)
     }
 }
