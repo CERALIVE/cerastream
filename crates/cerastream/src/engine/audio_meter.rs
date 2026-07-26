@@ -15,13 +15,13 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use cerastream_core::preview::{
-    AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar, MeterSidecarPipeline,
-    UnavailableReason,
+    AudioLevel, AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar, MeterSidecarPipeline,
 };
-use cerastream_core::sources::{resolve_identities, DeviceKind, DeviceRegistry, DiscoveredDevice};
-use cerastream_ipc::events::{
-    Event, MeterOwner as WireOwner, MeterUnavailableReason as WireReason,
-};
+use cerastream_core::sources::DeviceRegistry;
+use cerastream_ipc::events::Event;
+
+use super::meter_bridge::{drain_events, observation_to_event};
+use super::meter_select::{alsa_card_key, select_idle_candidates, MeterTarget};
 
 /// How long a candidate may own the ALSA handle without delivering a single sample
 /// before it is demoted. Generous enough for a slow USB card to start (the sidecar's
@@ -34,12 +34,6 @@ const SILENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
 /// is switched off, while still picking that card up on its own once it is switched
 /// on — no operator action, no restart.
 const SILENT_RETRY_WINDOW: Duration = Duration::from_secs(10);
-
-/// The idle ALSA device the meter should sample, plus its stable identity.
-struct MeterTarget {
-    device: String,
-    identity: Option<String>,
-}
 
 /// How the coordinator realizes the idle sidecar for a device. Abstracted behind a
 /// trait so the *selection* policy is exercised against a fake ALSA device — the
@@ -105,6 +99,13 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     /// The device the operator picked in CeraUI's audio-source selector, which the
     /// meter should try FIRST. `None` = the picker is on Auto.
     preferred: Option<String>,
+    /// The ALSA device the PROGRAM pipeline opened for this session, set while a
+    /// stream owns the handle. Levels metered off the program tail belong to this
+    /// card, which is not necessarily the one the idle sidecar had settled on.
+    streaming_device: Option<String>,
+    /// The stable identity of [`Self::streaming_device`], re-resolved each tick from
+    /// the same candidate list the idle meter uses.
+    streaming_identity: Option<String>,
 }
 
 impl<F: SidecarFactory + Default> Default for AudioMeter<F> {
@@ -115,6 +116,8 @@ impl<F: SidecarFactory + Default> Default for AudioMeter<F> {
             untriggered: BTreeSet::new(),
             retry_at: None,
             preferred: None,
+            streaming_device: None,
+            streaming_identity: None,
         }
     }
 }
@@ -151,28 +154,59 @@ impl<F: SidecarFactory> AudioMeter<F> {
         candidates.sort_by_key(|c| alsa_card_key(&c.device) != wanted);
     }
 
+    /// The ALSA device the program pipeline opened for the session that is starting,
+    /// or `None` once it has been released. Levels metered off the program tail are
+    /// attributed to THIS card — the idle sidecar may have settled on another one
+    /// (a demoted preference, ADR-0007 §10), and mislabelling them would make CeraUI
+    /// suppress the operator's own audio as a foreign-card reading.
+    pub(crate) fn set_streaming_device(&mut self, device: Option<String>) {
+        self.streaming_device = device;
+        self.streaming_identity = None;
+    }
+
+    /// Feed one program-audio `level` sample. Ignored unless the streaming leg is the
+    /// lease's confirmed owner, so a sample still in flight when a stream stops can
+    /// never be published against the idle sidecar.
+    pub(crate) fn note_streaming_level(&mut self, level: AudioLevel, now: Instant) -> Vec<Event> {
+        self.with_host(|host| host.note_streaming_level(level, now))
+    }
+
     pub(crate) fn tick(&mut self, registry: &DeviceRegistry, now: Instant) -> Vec<Event> {
         let mut candidates = select_idle_candidates(registry);
         self.preferred_first(&mut candidates);
+        self.resolve_streaming_identity(&candidates);
         self.reconcile(&candidates, now);
         let mut events = Vec::new();
         if let Some(live) = self.live.as_mut() {
             live.host.tick(now);
             live.note_owner_window(now);
-            events = drain_events(&mut live.host);
+            events = drain_events(&mut live.host, self.streaming_identity.as_deref());
         }
         events
+    }
+
+    fn resolve_streaming_identity(&mut self, candidates: &[MeterTarget]) {
+        let Some(device) = self.streaming_device.as_deref() else {
+            self.streaming_identity = None;
+            return;
+        };
+        let wanted = alsa_card_key(device);
+        self.streaming_identity = candidates
+            .iter()
+            .find(|c| alsa_card_key(&c.device) == wanted)
+            .and_then(|c| c.identity.clone());
     }
 
     /// The stream is starting: release the sidecar so the program graph can open
     /// the device. `Err` (typed `audio.device_busy`/`audio.start_failed`) means the
     /// caller must fail the start. `Ok` events are published by the caller.
     pub(crate) fn begin_stream(&mut self, now: Instant) -> Result<Vec<Event>, &'static str> {
+        let streaming = self.streaming_identity.clone();
         let Some(live) = self.live.as_mut() else {
             return Ok(Vec::new());
         };
         match live.host.begin_stream_handoff(now) {
-            Ok(()) => Ok(drain_events(&mut live.host)),
+            Ok(()) => Ok(drain_events(&mut live.host, streaming.as_deref())),
             Err(failure) => Err(failure.as_str()),
         }
     }
@@ -196,9 +230,26 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// The current hydration snapshot for a late `audio-level` subscriber, or
     /// `None` when no meter is configured (the server then sends no hydration).
     pub(crate) fn snapshot(&self) -> Option<Event> {
-        self.live
-            .as_ref()
-            .map(|live| observation_to_event(&live.host.snapshot(), live.host.identity()))
+        self.live.as_ref().map(|live| {
+            let obs = live.host.snapshot();
+            observation_to_event(&obs, self.identity_for(&obs, live.host.identity()))
+        })
+    }
+
+    /// A `Streaming`-owner observation names the PROGRAM's card; everything else
+    /// names the sidecar's.
+    fn identity_for<'a>(
+        &'a self,
+        obs: &MeterObservation,
+        sidecar: Option<&'a str>,
+    ) -> Option<&'a str> {
+        match obs {
+            MeterObservation::Level {
+                owner: MeterOwner::Streaming,
+                ..
+            } => self.streaming_identity.as_deref(),
+            _ => sidecar,
+        }
     }
 
     /// (Re)build the live host when the selected device changes, but only while the
@@ -297,92 +348,14 @@ impl<F: SidecarFactory> AudioMeter<F> {
     }
 
     fn with_host(&mut self, f: impl FnOnce(&mut AudioMeterHost<F::Sidecar>)) -> Vec<Event> {
+        let streaming = self.streaming_identity.clone();
         match self.live.as_mut() {
             Some(live) => {
                 f(&mut live.host);
-                drain_events(&mut live.host)
+                drain_events(&mut live.host, streaming.as_deref())
             }
             None => Vec::new(),
         }
-    }
-}
-
-/// The idle meter's ALSA candidates in enumeration order: every audio device
-/// carrying an `alsa_card_id`, resolved to `hw:CARD=<id>` with its stable identity.
-///
-/// Enumeration order is a preference, not a verdict. It says nothing about whether a
-/// card can actually deliver samples — a powered-off wireless receiver enumerates and
-/// opens exactly like a live mic — so [`AudioMeter::reconcile`] walks this list and
-/// demotes any candidate that owns the handle without producing audio.
-fn select_idle_candidates(registry: &DeviceRegistry) -> Vec<MeterTarget> {
-    let devices: Vec<DiscoveredDevice> = registry.list().into_iter().cloned().collect();
-    let identities = resolve_identities(&devices);
-    devices
-        .iter()
-        .zip(identities.iter())
-        .filter_map(|(device, identity)| {
-            if device.kind != DeviceKind::Audio {
-                return None;
-            }
-            let card = device.alsa_card_id.as_deref()?;
-            Some(MeterTarget {
-                device: format!("hw:CARD={card}"),
-                identity: identity.stable_id.clone(),
-            })
-        })
-        .collect()
-}
-
-/// The ALSA card identity inside a capture-device string, so `hw:CARD=usbaudio`,
-/// `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all resolve to one card. The
-/// preference arrives from CeraUI's selector and is compared against the registry's
-/// own `hw:CARD=<id>` form, which only agree once both are reduced to the card id.
-fn alsa_card_key(device: &str) -> &str {
-    let head = device.trim().split(',').next().unwrap_or_default();
-    let tail = head.rsplit_once(':').map_or(head, |(_, after)| after);
-    tail.strip_prefix("CARD=").unwrap_or(tail)
-}
-
-fn drain_events<S: MeterSidecar>(host: &mut AudioMeterHost<S>) -> Vec<Event> {
-    let identity = host.identity().map(str::to_owned);
-    host.drain()
-        .iter()
-        .map(|obs| observation_to_event(obs, identity.as_deref()))
-        .collect()
-}
-
-/// Map a host [`MeterObservation`] onto the wire `audio-level` [`Event`].
-fn observation_to_event(obs: &MeterObservation, identity: Option<&str>) -> Event {
-    match obs {
-        MeterObservation::Level {
-            owner,
-            rms_db,
-            peak_db,
-        } => Event::audio_level(
-            wire_owner(*owner),
-            identity.map(str::to_owned),
-            rms_db,
-            peak_db,
-        ),
-        MeterObservation::Unavailable { reason } => {
-            Event::audio_level_unavailable(wire_reason(*reason))
-        }
-    }
-}
-
-fn wire_owner(owner: MeterOwner) -> WireOwner {
-    match owner {
-        MeterOwner::Sidecar => WireOwner::Sidecar,
-        MeterOwner::Streaming => WireOwner::Streaming,
-    }
-}
-
-fn wire_reason(reason: UnavailableReason) -> WireReason {
-    match reason {
-        UnavailableReason::DeviceBusy => WireReason::DeviceBusy,
-        UnavailableReason::NoDevice => WireReason::NoDevice,
-        UnavailableReason::ModeNone => WireReason::ModeNone,
-        UnavailableReason::Handoff => WireReason::Handoff,
     }
 }
 
@@ -395,7 +368,8 @@ mod tests {
     use std::time::Duration;
 
     use cerastream_core::preview::AudioLevel;
-    use cerastream_core::sources::NullSink;
+    use cerastream_core::sources::{DiscoveredDevice, NullSink};
+    use cerastream_ipc::events::MeterOwner as WireOwner;
 
     use super::*;
 
@@ -478,6 +452,8 @@ mod tests {
                 untriggered: BTreeSet::new(),
                 retry_at: None,
                 preferred: None,
+                streaming_device: None,
+                streaming_identity: None,
             },
             opened,
         )
@@ -526,6 +502,35 @@ mod tests {
             } => Some((source.identity.clone(), *channels)),
             _ => None,
         })
+    }
+
+    /// Every `(owner, identity)` pair the batch published a real level for.
+    fn streaming_levels(events: &[Event]) -> Vec<(WireOwner, Option<String>)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::AudioLevel {
+                    source: Some(source),
+                    channels: Some(_),
+                    ..
+                } => Some((source.owner, source.identity.clone())),
+                _ => None,
+            })
+            .filter(|(owner, _)| *owner == WireOwner::Streaming)
+            .collect()
+    }
+
+    /// Drive the coordinator through a go-live handoff onto `device`.
+    fn go_live(
+        meter: &mut AudioMeter<FakeFactory>,
+        registry: &DeviceRegistry,
+        device: &str,
+        t0: Instant,
+    ) {
+        meter.tick(registry, t0);
+        meter.begin_stream(t0).expect("sidecar released");
+        meter.set_streaming_device(Some(device.to_string()));
+        meter.confirm_stream(true, t0);
     }
 
     fn is_unavailable(event: &Event) -> bool {
@@ -762,6 +767,94 @@ mod tests {
                 "{spelling:?} names the same card as hw:CARD=usbaudio"
             );
         }
+    }
+
+    /// FU-41-A (30-min RØDE soak, 2026-07-26): the coordinator published NOTHING on
+    /// `audio-level` for a whole live session — the lease routed the streaming leg
+    /// but nothing ever fed it, so the operator lost level monitoring for exactly the
+    /// period it matters. Program-tail samples must reach the wire as real levels.
+    #[test]
+    fn program_audio_levels_are_published_throughout_a_live_session() {
+        let t0 = Instant::now();
+        let registry = registry(&[("b-usb", "usbaudio")], t0);
+        let (mut meter, _) =
+            meter(FakeFactory::default().with("hw:CARD=usbaudio", Card::Producing));
+        go_live(&mut meter, &registry, "hw:CARD=usbaudio", t0);
+
+        let mut published = Vec::new();
+        for i in 1..40 {
+            let now = t0 + TICK * i;
+            published.extend(meter.note_streaming_level(
+                AudioLevel::new(0, vec![-18.0, -20.0], vec![-9.0, -11.0]),
+                now,
+            ));
+            published.extend(meter.tick(&registry, now));
+        }
+
+        let levels = streaming_levels(&published);
+        assert!(
+            levels.len() >= 30,
+            "the meter must publish streaming levels for the whole session, got {} in {published:?}",
+            levels.len()
+        );
+        assert!(
+            !published.iter().any(is_unavailable),
+            "a delivering program leg must never report a gap, got {published:?}"
+        );
+    }
+
+    /// The published level must name the card the PROGRAM opened. CeraUI drops a
+    /// level whose identity is not the operator's selected card (its foreign-card
+    /// gate), so mislabelling a streaming level as the sidecar's card would suppress
+    /// the operator's own audio on a board where the two differ.
+    #[test]
+    fn a_streaming_level_names_the_card_the_program_opened() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+        let (mut meter, _) = meter(two_live_cards());
+        // The idle sidecar settles on MINI (enumeration order, picker on Auto) while
+        // the program is started against the OTHER card.
+        go_live(&mut meter, &registry, "plughw:CARD=usbaudio,DEV=0", t0);
+
+        let mut published = Vec::new();
+        for i in 1..10 {
+            let now = t0 + TICK * i;
+            published.extend(meter.tick(&registry, now));
+            published.extend(
+                meter.note_streaming_level(AudioLevel::new(0, vec![-12.0], vec![-6.0]), now),
+            );
+        }
+
+        assert_eq!(
+            streaming_levels(&published).last(),
+            Some(&(WireOwner::Streaming, Some("card:usbaudio".to_string()))),
+            "a streaming level names the program's card, not the idle sidecar's, got {published:?}"
+        );
+    }
+
+    /// Releasing the device clears the program attribution, so the next idle level
+    /// cannot inherit a stale streaming identity.
+    #[test]
+    fn releasing_the_stream_clears_the_program_attribution() {
+        let t0 = Instant::now();
+        let registry = registry(&[("b-usb", "usbaudio")], t0);
+        let (mut meter, _) =
+            meter(FakeFactory::default().with("hw:CARD=usbaudio", Card::Producing));
+        go_live(&mut meter, &registry, "hw:CARD=usbaudio", t0);
+        meter.stream_stopping(t0);
+        meter.set_streaming_device(None);
+        meter.stream_released(t0);
+
+        let levels = run(&mut meter, &registry, t0 + TICK);
+        assert_eq!(
+            last_level(&levels),
+            Some((Some("card:usbaudio".to_string()), 2)),
+            "the idle sidecar resumes on its own card, got {levels:?}"
+        );
+        assert!(
+            streaming_levels(&levels).is_empty(),
+            "no level is attributed to the streaming leg once it released, got {levels:?}"
+        );
     }
 
     /// ADR-0007 §5 again: the preference is a selection policy above the lease, so a

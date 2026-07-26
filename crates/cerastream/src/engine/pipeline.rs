@@ -17,6 +17,7 @@ use cerastream_bitrate::{
 };
 use cerastream_core::config::Config;
 use cerastream_core::liveness::FrameLiveness;
+use cerastream_core::preview::AudioLevel;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{BalancerAlgorithm, StreamState};
@@ -26,6 +27,7 @@ use cerastream_transport::Transport;
 use crate::spool::DiskSpool;
 
 use super::encode::{floor_bitrate_kbps, link, make};
+use super::meter_bridge::StreamingLevelTap;
 use super::SwitchMetrics;
 
 pub(crate) fn build_leg(
@@ -265,7 +267,12 @@ pub(crate) fn bitrate_loop(
     }
 }
 
-pub(crate) fn bus_loop(gst_bus: gst::Bus, bus: Option<EventBus>, stop: Arc<AtomicBool>) {
+pub(crate) fn bus_loop(
+    gst_bus: gst::Bus,
+    bus: Option<EventBus>,
+    levels: StreamingLevelTap,
+    stop: Arc<AtomicBool>,
+) {
     while !stop.load(Ordering::Acquire) {
         let Some(msg) = gst_bus.timed_pop(gst::ClockTime::from_mseconds(200)) else {
             continue;
@@ -290,6 +297,14 @@ pub(crate) fn bus_loop(gst_bus: gst::Bus, bus: Option<EventBus>, stop: Arc<Atomi
                 eprintln!("pipeline EOS: active source ended");
                 if let Some(bus) = &bus {
                     bus.publish(Event::status(StreamState::Idle, false, None));
+                }
+            }
+            // The program-audio `level` tap (ADR-0007 §4's `Active` meter source).
+            // This loop already owns the session bus, so it is the only place those
+            // element messages can be read without a second, competing popper.
+            gst::MessageView::Element(_) => {
+                if let Some(level) = msg.structure().and_then(AudioLevel::from_structure) {
+                    levels.note(level);
                 }
             }
             _ => {}

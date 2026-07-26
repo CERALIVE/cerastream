@@ -445,6 +445,70 @@ deauthorizing the DJI's USB port dropped it to 1 and reauthorizing restored `MIN
 the candidate list — all without a restart, while the meter stayed on the RØDE with
 zero `unavailable` events.
 
+### 13. Amendment (2026-07-26) — the `Active` state was ROUTED but never FED
+
+§10-§12 all refined which device the **idle** meter settles on. A 30-minute RØDE soak
+then found the other half of the lease had never been wired at all: **the meter went
+completely dark the instant a stream started, and stayed dark for the entire
+session.** Measured on the raw control socket, bypassing CeraUI: the last
+`audio-level` frame was the `unavailable{handoff}` marker at `08:45:20.687`, the
+stream reached `state:"streaming"` at `08:45:23.332`, and across the next **9 min 38 s**
+the engine published **0** `audio-level` frames while **298** `status` frames flowed on
+that same connection. The operator therefore had no level monitoring during exactly
+the period it matters most.
+
+**This was never intentional.** §4's table has always said `Acquiring +
+StreamingStarted → Active / Meter(StreamingLeg)`, and `AudioMeterHost` has always
+carried `note_streaming_level`. Two gaps meant nothing ever reached it:
+
+- **There was no `level` element in the program graph.** The only program-side tap,
+  `preview/leg.rs::splice_audio_level`, keys on a `Role::AudioEncoder` in the *encode
+  tail spec* — but program audio is assembled imperatively, against the realized
+  pipeline, by `engine/audio.rs::build_program_audio`. The spec therefore never had an
+  audio encoder to find and the splice was a permanent no-op on every real device
+  pipeline. (It is also gated on a preview publisher being bound, which the meter has
+  nothing to do with.)
+- **Nothing called `note_streaming_level`.** Its only caller in the whole tree was a
+  test. The session bus loop discarded every `Element` message.
+
+`Active` therefore set the owner to `Streaming` — a non-`None` owner, so not even an
+`unavailable` marker was emitted — and then published nothing at all. The frontend
+correctly degraded to `pending`; the defect was entirely upstream of it.
+
+**Decision: the meter is fed from the PROGRAM's own audio, and owning the meter
+without delivering is a reportable gap.**
+
+- **One tap, on the shared tail.** `build_program_audio_tail` now assembles
+  `head → queue → level → a_delay → encoder → parser → mux`, so device, silence, and
+  passthrough audio are all metered by exactly one element, posting at the same 100 ms
+  the sidecar and `LevelThrottle` use. Tapping the tail rather than the `alsasrc` leg
+  is deliberate: it reports the audio actually being encoded, so a `fallbackswitch`
+  failover to the silence companion reads as the floor — truthfully — instead of
+  showing a live card that is no longer in the program.
+- **Bus-thread → tick handoff.** The session's existing `bus_loop` is the only party
+  that may pop the session bus, so it parses the `level` messages and stores the
+  latest into a `StreamingLevelTap` (latest-wins, never blocking). `audio_meter_tick`
+  drains it into `note_streaming_level`.
+- **Streaming levels name the PROGRAM's card.** The idle sidecar may have settled on a
+  different one (a demoted preference, §10), and CeraUI drops a level whose identity is
+  not the operator's pick — so attributing program audio to the sidecar's identity would
+  suppress the operator's own audio. The coordinator resolves the program device's
+  identity from the same candidate list §10 builds and uses it for `owner:"streaming"`
+  observations only.
+- **Streaming-side delivery confirmation.** The mirror of §10: owning the meter is a
+  claim, delivering a sample is the proof. A streaming leg that holds the meter for
+  `STREAMING_LEVEL_TIMEOUT` (2 s) without delivering reports `unavailable` instead of
+  going dark — so a program shape that genuinely carries no audio (mode `none`,
+  network-embedded) is *stated*, never silently indistinguishable from a hung feed.
+  §10's `no_device` limitation note applies verbatim to the reason it uses.
+
+**The state machine is untouched.** No state, input, or action was added; §4's table,
+§6's generation fence, §5's invariants, and §10-§12's selection policy all keep their
+exact semantics. `produced_level` is now recorded for **sidecar** deliveries only,
+because §10's demotion judges whether *that host's own* device can be clocked and the
+program leg may be on another card. This amendment wires the `Active` row that was
+always specified — it does not redesign it.
+
 ## Consequences
 
 - Todo 21 has a decision-complete contract: the 7-state lease, the full transition

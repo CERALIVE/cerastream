@@ -19,7 +19,7 @@ use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 
 use super::encode::{link, make, set_audio_delay_signed};
 use super::network::NetworkAudioBranch;
-use super::AUDIO_DELAY_ELEMENT;
+use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 
 /// Switch-pad id of the silence companion leg (`switch-audio` targets it, and the
 /// actuator names it on failover).
@@ -57,6 +57,11 @@ impl ProgramAudioBranch {
         };
         self.switch.set_property("active-pad", pad);
         self.active = leg;
+    }
+
+    /// The ALSA device string this branch opened (`hw:CARD=…`).
+    pub(crate) fn device(&self) -> &str {
+        &self.device
     }
 
     /// The wire id of the currently active leg (device id or `silence`).
@@ -151,12 +156,18 @@ pub(crate) fn build_audio_leg_chain(
     Ok((convert, sink_pad))
 }
 
-/// Build the shared audio tail `queue → a_delay(identity) → encoder → parser →
-/// mpegtsmux.sink_%d` from `head` into `mux` using PRE-MADE `encoder`/`parser`
-/// (so a missing factory fails before the pipeline is mutated), returning the mux
-/// request pad. The `a_delay` identity keeps
+/// Build the shared audio tail `queue → level → a_delay(identity) → encoder →
+/// parser → mpegtsmux.sink_%d` from `head` into `mux` using PRE-MADE
+/// `encoder`/`parser` (so a missing factory fails before the pipeline is mutated),
+/// returning the mux request pad. The `a_delay` identity keeps
 /// [`set_audio_delay`]/[`set_audio_delay_signed`] functional on the program
 /// pipeline.
+///
+/// The `level` element is the ACTIVE-state meter source ADR-0007 §4 routes
+/// (`Active ⇒ Meter(StreamingLeg)`). It sits on the shared tail rather than on the
+/// ALSA leg so every program-audio shape — device, silence, and passthrough alike —
+/// is metered by exactly one tap, and what it reports is the audio actually being
+/// encoded (a failover to the silence companion reads as the floor, truthfully).
 pub(crate) fn build_program_audio_tail(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
@@ -165,15 +176,17 @@ pub(crate) fn build_program_audio_tail(
     parser: &gst::Element,
 ) -> Result<gst::Pad, EngineError> {
     let queue = make("queue")?;
+    let level = make_program_level()?;
     let a_delay = make("identity")?;
     a_delay.set_property("name", AUDIO_DELAY_ELEMENT);
-    for e in [&queue, &a_delay, encoder, parser] {
+    for e in [&queue, &level, &a_delay, encoder, parser] {
         pipeline
             .add(e)
             .map_err(|err| EngineError::Internal(format!("add audio tail element: {err}")))?;
     }
     link(head, &queue)?;
-    link(&queue, &a_delay)?;
+    link(&queue, &level)?;
+    link(&level, &a_delay)?;
     link(&a_delay, encoder)?;
     link(encoder, parser)?;
 
@@ -187,6 +200,16 @@ pub(crate) fn build_program_audio_tail(
         .link(&mux_sink)
         .map_err(|e| EngineError::Internal(format!("link program audio into mux: {e}")))?;
     Ok(mux_sink)
+}
+
+/// The program-audio `level` tap: same 100 ms post interval as the idle sidecar and
+/// the host's `LevelThrottle`, so the ≤10 Hz meter contract holds on both owners.
+fn make_program_level() -> Result<gst::Element, EngineError> {
+    let level = make("level")?;
+    level.set_property("name", PROGRAM_LEVEL_ELEMENT);
+    level.set_property("post-messages", true);
+    level.set_property("interval", PROGRAM_LEVEL_INTERVAL_NS);
+    Ok(level)
 }
 
 /// Make the encode `(encoder, parser)` pair for a program audio branch up front —

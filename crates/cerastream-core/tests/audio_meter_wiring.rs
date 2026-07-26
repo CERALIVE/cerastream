@@ -223,6 +223,122 @@ fn stop_returns_ownership_to_the_sidecar_single_open() {
     );
 }
 
+// ---- the meter must stay ALIVE for the whole live session (FU-41-A) ----
+
+/// The board defect this suite failed to catch (30-min RØDE soak, 2026-07-26): the
+/// meter went dark the instant the stream started and stayed dark for the entire
+/// session. `go_live_handoff_preserves_single_open` above proves `Active` ROUTES the
+/// streaming leg, but a route nothing ever feeds emits nothing at all — the engine
+/// published zero `audio-level` frames for 9m38s while `status` flowed normally.
+///
+/// Sustained delivery, not one sample, is the contract: the operator needs level
+/// monitoring for as long as they are live.
+#[test]
+fn the_meter_keeps_delivering_streaming_levels_for_the_whole_session() {
+    let dev = Rc::new(RefCell::new(FakeAlsa::new(true)));
+    let mut h = host(&dev);
+    h.begin_stream_handoff(t0()).expect("release acked");
+    program_open(&dev);
+    h.confirm_stream_started(true, t0());
+    assert_eq!(h.state(), LeaseState::Active);
+    let _ = h.drain();
+
+    // 30 s of a live session at the program tap's 10 Hz, sampled every 100 ms.
+    let origin = Instant::now();
+    let mut levels = 0;
+    let mut gaps = 0;
+    for i in 0..300 {
+        let now = origin + Duration::from_millis(i * 100);
+        h.note_streaming_level(
+            AudioLevel::new(0, vec![-18.0, -20.0], vec![-9.0, -11.0]),
+            now,
+        );
+        h.tick(now);
+        for obs in h.drain() {
+            match obs {
+                MeterObservation::Level {
+                    owner: MeterOwner::Streaming,
+                    ..
+                } => levels += 1,
+                MeterObservation::Unavailable { .. } => gaps += 1,
+                MeterObservation::Level { .. } => {}
+            }
+        }
+    }
+
+    assert_eq!(
+        gaps, 0,
+        "a continuously-delivering streaming leg must never report a gap"
+    );
+    assert!(
+        levels >= 250,
+        "the meter must keep publishing throughout the session (≈10 Hz over 30 s), got {levels}"
+    );
+    assert_eq!(h.state(), LeaseState::Active, "still live");
+}
+
+/// A live session whose program graph delivers NO audio level (audio disabled, or
+/// embedded in a network ingest leg) must say so. Emitting nothing is what made the
+/// board defect invisible: the UI cannot tell "no audio" apart from a hung feed.
+#[test]
+fn a_streaming_leg_that_delivers_nothing_reports_unavailable_never_silence() {
+    let dev = Rc::new(RefCell::new(FakeAlsa::new(true)));
+    let mut h = host(&dev);
+    h.begin_stream_handoff(t0()).expect("release acked");
+    program_open(&dev);
+    h.confirm_stream_started(true, t0());
+    let _ = h.drain();
+
+    let origin = Instant::now();
+    let mut observed = Vec::new();
+    for i in 0..60 {
+        h.tick(origin + Duration::from_millis(i * 100));
+        observed.extend(h.drain());
+    }
+
+    assert!(
+        observed
+            .iter()
+            .any(|o| matches!(o, MeterObservation::Unavailable { .. })),
+        "a streaming leg that never delivers must report unavailable, got {observed:?}"
+    );
+    assert!(
+        !observed
+            .iter()
+            .any(|o| matches!(o, MeterObservation::Level { .. })),
+        "and it must never fabricate a level, got {observed:?}"
+    );
+}
+
+/// A sample that arrives after the stream released the device belongs to nobody: the
+/// sidecar owns the meter again, and publishing program audio against its identity
+/// would mislabel the reading.
+#[test]
+fn a_streaming_level_after_the_stop_handoff_is_ignored() {
+    let dev = Rc::new(RefCell::new(FakeAlsa::new(true)));
+    let mut h = host(&dev);
+    h.begin_stream_handoff(t0()).expect("release acked");
+    program_open(&dev);
+    h.confirm_stream_started(true, t0());
+    h.on_stream_stopping(t0());
+    program_close(&dev);
+    h.on_stream_released(t0());
+    assert_eq!(h.state(), LeaseState::IdleMeter);
+    let _ = h.drain();
+
+    h.note_streaming_level(AudioLevel::new(0, vec![-3.0], vec![-1.0]), t0());
+    assert!(
+        !h.drain().iter().any(|o| matches!(
+            o,
+            MeterObservation::Level {
+                owner: MeterOwner::Streaming,
+                ..
+            }
+        )),
+        "the streaming leg no longer owns the meter"
+    );
+}
+
 // ---- device vanish mid-idle ⇒ unavailable + reopen on return ----
 
 #[test]
