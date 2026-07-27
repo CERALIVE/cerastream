@@ -1,6 +1,7 @@
 # Note: capture-leg resilience — signal-less legs degrade, hotplug rebinds
 
-**Status:** decided (Todo 35, L6). Design gate ahead of implementation, per the
+**Status:** decided (Todo 35, L6), extended by Decision §5 (PR #66) and Decision §6
+(PR #80, post-splice bus errors). Design gate ahead of implementation, per the
 plan's DESIGN-FIRST requirement. The characterization test
 (`engine/tests/capture_resilience.rs`) pins the pre-fix behavior; this note fixes
 the policy the implementation realizes.
@@ -145,6 +146,95 @@ the persisted `config.source` id (self-heal across a renumber — CeraUI PR #197
 so the engine promotion and the UI's saved-selection resolution agree on the same
 stable identity.
 
+### 6. A POST-SPLICE failure degrades through the SAME machinery (PR #80)
+
+Decisions §1-§3 cover a leg that fails DURING pre-flight (excluded at start) and a
+leg whose device VANISHES from the hotplug registry (torn down mid-stream). A leg
+that PASSES pre-flight, is spliced, and then fails was covered by neither, and it
+had no graceful path at all.
+
+The gap was reachable and was hit on the board (Wave H, drill 4a). The pre-flight
+probe realizes a leg's spec into a throwaway pipeline and then realizes the SAME
+spec again into the program graph (the deliberate double-open, see Consequence
+below); a `v4l2src` can lose the buffer-allocation race in that re-open window and
+error out moments after being declared playable. `journalctl` recorded exactly that
+for `/dev/video0`: `Failed to allocate a buffer … gst_v4l2src_create() … Internal
+data stream error … streaming stopped, reason error (-5)`.
+
+Two things then went wrong, both because the failure landed in the ONE generic
+handler (`engine/pipeline.rs::bus_loop`), which had no idea which leg an error came
+from and no access to session state:
+
+- the operator got the raw GStreamer string as a `CaptureVideoError`, rendered as
+  "Capture card error (video). No automatic restart is scheduled." — instead of the
+  §4 calm notice, on a stream that was in fact still healthy on its other leg;
+- the leg never entered `Session::degraded_inputs`. That list is what `plan_rejoins`
+  iterates, so the §3 rejoin loop could never consider it. The onboard HDMI-RX is a
+  fixed SoC peripheral that never leaves the registry — losing cable signal is not a
+  hotplug vanish — so the §3 teardown branch, the only writer of `degraded_inputs`,
+  never fired for it either. The leg sat in an untracked limbo and every manual
+  `switch-input` to it answered `device not found` for ~90 s, until an unrelated
+  hotplug event happened to refresh the device list.
+
+A post-splice bus error is now routed into the SAME degrade the §3 teardown performs
+(`engine/capture_rebind/bus_error.rs`). `Session::degrade_capture_leg` is the single
+writer both paths share: tear the leg out of the graph, record its id in
+`degraded_inputs`. Nothing new is invented for recovery — the leg is simply handed
+to the §3 rejoin machinery, which re-splices it on a later tick once it probes
+playable again (Todo 36's re-promotion applies unchanged when it was the operator's
+source).
+
+**Attribution.** Every capture-leg element is named `capleg:<leg-id>:<n>` at
+construction (`bus_error::named_capture_leg_spec`, the single seam
+`realize_capture_leg_probed` resolves a spec through). A bus error's `src` object is
+walked up its ownership chain until one of those names is found, so an error raised
+against a pad resolves to its element's leg. Attribution is deliberately by NAME
+rather than by identity against the live leg list, because a failing leg commonly
+posts a second error (the source's own failure, then its queue's `Internal data
+stream error`) after the first one already tore it down — and because a concurrent
+hotplug reconcile can tear it down between the message being posted and popped. In
+both cases the leg is already gone from `Session::legs`, and the second message must
+still be recognised or it would republish the raw error and undo the calm notice.
+
+**Fatal vs degradable.** The split mirrors §1's `plan_capture_start` exactly, and
+§2's contract is unchanged:
+
+| Bus error | Disposition |
+|---|---|
+| not attributable to a capture leg (encoder, mux, transport, audio) | `Surface` — the generic `CaptureVideoError` is published verbatim, as before |
+| attributable, and ANOTHER capture leg is still live | `Degrade` — teardown + `degraded_inputs` + the §4 calm notice; the raw error is suppressed |
+| attributable, but it is the ONLY live capture leg | `Surface` — the only-source failure is never silently degraded |
+| attributable to a leg already in `degraded_inputs` | nothing is published — the calm notice is already out |
+
+The always-present test-pattern legs are NOT counted as live capture legs, so the
+last real source dying can never be silently reduced to a colour-bars stream. And
+`Surface` means exactly what it meant before this change: the event is published and
+teardown/restart stays the supervisor's call (ADR-0002) — no new termination
+behaviour is introduced.
+
+**Concurrency.** The bus watch runs on its own thread and previously touched no
+engine state. It now holds an `Arc<Mutex<Inner>>` — the SAME lock the run-loop ticks
+take — so a bus-error degrade and a `capture_rebind_tick` degrade are serialized by
+one mutex and cannot double-process a leg: whichever runs second finds the id already
+in `degraded_inputs` and publishes nothing. The lock covers only the decision,
+teardown and bookkeeping; the notice is published after it is released, matching the
+extract-then-publish shape the ticks already use.
+
+**Known bound (unchanged by this change).** Recovery is governed by §3's existing
+`REBIND_ATTEMPT_BUDGET` (5 probes per device, reset only on a successful rejoin). A
+leg whose device is present but stays unplayable past that budget remains degraded
+for the rest of the session. That bound predates this change and is deliberately left
+alone here; widening it is a separate decision.
+
+**Operator-copy note (CeraUI-side, NOT fixed here).** CeraUI resolves a runtime error's
+user-facing message from its `code` alone (`cerastream-error-mapping.ts` →
+`PROCESS_ERROR_MESSAGES`), and the §4 calm notice reuses `CaptureVideoError`. So the
+notice currently renders with the same "Capture card error (video)" copy as a real
+fault; what this change fixes engine-side is that the alarming event is no longer
+emitted at all for a degradable leg, and its reason string now carries the calm
+"streaming continues" text. Distinguishing the two on screen needs a CeraUI change
+(or a distinct wire code), which is deliberately out of scope for this engine fix.
+
 ## Consequence
 
 - Starting a stream on a board with a signal-less HDMI-RX input alongside a live
@@ -168,5 +258,10 @@ stable identity.
   DEGRADED-START software behavior (health degraded-not-dead with a second live
   leg). Plugging a real signal back in mid-stream to confirm the physical rejoin
   is deferred to the H3 hardware drill (Todo 42), where an operator is present.
+- **No new operator-facing error code (§6).** The bus-error degrade reuses the §4
+  notice verbatim, so no wire schema moves and no npm publish is needed. Splitting
+  "degraded" from "capture fault" in the operator's toast is a CeraUI-side change.
+- **No change to the rebind attempt budget (§6).** A leg that stays unplayable past
+  `REBIND_ATTEMPT_BUDGET` is still left degraded for the session.
 - **No schema/bindings change.** Degraded state rides existing events; the richer
   `degraded_inputs` field is deferred (see Decision §4).
