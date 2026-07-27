@@ -242,6 +242,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Same-codec passthrough graph (no decode/re-encode) | `crates/cerastream-core/src/graph/builder.rs::build_passthrough`; golden fixtures `tests/fixtures/passthrough/` + `crates/cerastream-core/tests/passthrough_fixtures.rs` |
 | Passthrough session mode + eligibility (layers A/B/C) | `crates/cerastream/src/engine.rs` (`SessionMode`, `libuvc_matched_kind`, `static_passthrough_eligibility`, `decide_passthrough`, `probe_gop`, `build_passthrough_session`); see "SAME-CODEC PASSTHROUGH" below |
 | Capture-source builders + hotplug device registry | `crates/cerastream-core/src/sources/` (`spec` builders · `registry` · `monitor` · `alsa_hotplug`) |
+| Which UVC camera `libuvch264src` actually opens (it is NOT `device_path`) | `crates/cerastream-core/src/sources/naming.rs::uvc_device_selector` → `InputKind::UvcH264/UvcH265 { index }` → `SourceSpec::build`'s `index` prop; threaded by `crates/cerastream/src/engine/capture.rs`. See "UVC DEVICE SELECTION" below |
 | ALSA capture-card hotplug (audio only — video hotplug is `v4l2deviceprovider`'s gudev watcher) | `crates/cerastream-core/src/sources/alsa_hotplug.rs`. gst-plugins-base's `alsadeviceprovider` implements ONLY the `probe` vfunc — no `start`/`stop`, so it posts NO bus message ever, and the device image ships no PulseAudio/PipeWire to cover for it. A card appearing after the engine started was invisible for the whole process lifetime. `/proc/asound/cards` + `/proc/asound/pcm` give card PRESENCE; a fresh probe (run only when that set CHANGES) gives DESCRIPTION, normalized through the same `monitor::to_discovered`. Two traps, both regression-tested: **removal is the kernel's call alone** (the provider `snd_pcm_open`s each device, so a card the meter holds is `-EBUSY` and missing from a healthy probe — never evict it), and **the rescan must instantiate the factory's `GType`, not call `factory.get()`** (that returns the cached singleton the monitor already started, whose `devices()` replays the startup list). See ADR-0007 §12. |
 | `GstDevice` property lookup across provider namespaces (driver / bus / path / serial hints) | `crates/cerastream-core/src/sources/props.rs` — every lookup is a CANDIDATE LIST, GStreamer's own provider first (`v4l2.device.*`, `alsa.*`), PipeWire's SPA namespace (`api.v4l2.cap.*`) as fallback. Regression tests drive the REAL `monitor::to_discovered` through a `GstDevice` subclass carrying the exact structure `gstv4l2deviceprovider` emits (`sources::monitor` tests). |
 | Current-signal recovery for DV-timings receivers (v4l2 RANGE caps → the real mode) | `crates/cerastream-core/src/sources/dv_timings.rs` — `probe_dv_timings` is the thin `VIDIOC_QUERY_DV_TIMINGS` ioctl (libc, Linux); `any_degenerate` / `mode_from_bt` / `refine_entries` are pure. Wired at wire-projection time in `crates/cerastream/src/engine/devices.rs::current_modes` (per `list-devices`, so a signal change is picked up on the next enumeration). See "DV-TIMINGS RECEIVERS" below. |
@@ -696,6 +697,63 @@ once per process on librga's first use) 1 → **0**, i.e. librga is never entere
 
 Evidence: [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) §3.2.
 
+## UVC DEVICE SELECTION (`libuvch264src` index, 2026-07-27) [EXISTS]
+
+**`libuvch264src` does not open `/dev/videoN`.** It drives the USB device through
+libuvc, so the `device_path` every other capture family threads through
+(`HdmiV4l2 { device }`, `Mjpeg { device }`, `Camlink { device }`) means nothing to
+it. Its one selection input is the `index` property — a device SELECTOR accepting
+an ordinal (`"0"`), `"vid:pid"`, `"serial:<sn>"`, or `"bus:<bus>:<addr>"`.
+
+`InputKind::UvcH264`/`UvcH265` used to hardcode `index: None` at every construction
+site, and the field was typed `Option<u32>` so it could not have carried anything
+else. The element therefore ran on its `"0"` default — **whichever UVC device
+libuvc enumerates first, which has nothing to do with the operator's pick.**
+
+On a Rock 5B+ with a DJI Osmo Pocket 3 (`2ca3:0023`, `/dev/video3`) selected and a
+RØDE HDMI-to-USB-C (`19f7:0080`) also attached, that default opened the RØDE
+3 runs out of 3:
+
+```
+index=0            → "device exposes no H264/H265 format" (YUY2 + MJPG only)
+                   → uvc_error_t=-12 → not-negotiated (-4)
+index=2ca3:0023    → Negotiated caps: video/x-h264 3840x2160@60/1, frames flow
+```
+
+The two operator-visible faces of the same defect:
+
+- **Idle preview** has ONE leg, so the failure surfaces: `preview-error` /
+  `pipeline-failed` within ~110 ms, deterministic.
+- **A stream session** has `fallbackswitch` and the post-splice degrade path, so
+  the dead leg is dropped and another takes over — `start` answers
+  `success: true` while `active_encode.active_input` reports `/dev/video0`. The
+  operator picked the Osmo and got HDMI, silently. (This is also the most likely
+  explanation for the ~30 % intermittent `set PLAYING: Element failed to change its
+  state` recorded during PR #82's verification.)
+
+`sources::uvc_device_selector(device)` now builds the selector and
+`libuvc_matched_kind` / `explicit_input_kind` thread it in; the field is
+`Option<String>`.
+
+**`vid:pid` is the only usable form, and that is measured, not preferred.**
+`DiscoveredDevice::serial` carries GStreamer's udev-style `ID_SERIAL`
+(`DJI_DJIPocket3_123456789ABCDEF`) while libuvc matches the bare USB
+`iSerialNumber` (`123456789ABCDEF`) — passing the former is worse than passing
+nothing, because the element answers `No UVC device matching "serial:…"` and the
+leg fails outright (verified on the board). `bus:<bus>:<addr>` needs libusb's
+runtime bus/address, which the probe never sees (`PlatformHints::bus` holds the
+physical port path `usb-fc880000.usb-1`, a different namespace).
+
+**Known bound:** two attached cameras of the SAME model share a `vid:pid`, so the
+element still takes the first of that pair. Strictly narrower than the previous
+"first UVC device of ANY model"; closing it needs libuvc's own serial on the probe.
+
+Coverage: `sources::naming` tests (the selector itself, hex normalization, the
+half-a-pair and no-serial negatives) + `engine::capture_source_tests`
+(`uvc_input_kinds_carry_the_selected_device_selector`,
+`uvc_source_spec_sets_the_libuvch264src_index_property`, and the
+no-vendor-product negative control).
+
 ## ANTI-PATTERNS
 
 - **Never rename a HAL `VideoSourceDescriptor::id` to match `SourceKind::as_str`.**
@@ -710,6 +768,12 @@ Evidence: [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.m
   `ADVERTISED_SOURCE_IDS` row** — an advertised id the engine cannot accept is an
   operator-visible `unknown pipeline id` reject on start.
   `every_advertised_source_id_is_accepted_by_start` fails the build if you do.
+- **Never leave a UVC `InputKind`'s `index` unset when the device carries a
+  vendor:product** — `libuvch264src` selects by libuvc ordinal, not by
+  `device_path`, so an unset selector opens whichever UVC device enumerated first
+  and the operator streams (or fails to preview) a camera they did not pick. Build
+  it with `sources::uvc_device_selector`, and never substitute
+  `DiscoveredDevice::serial` for it (see "UVC DEVICE SELECTION").
 - **Never let the preview tap reach an MPP encoder without the format tap** — a `tee`
   strips the encoder's dmabuf pool, and a same-format `videoconvert` stays in
   passthrough and fixes nothing. `MPP_TAP_FORMAT` must stay different from the

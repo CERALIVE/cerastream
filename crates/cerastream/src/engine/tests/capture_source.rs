@@ -458,12 +458,124 @@ async fn list_devices_ids_are_all_accepted_switch_input_targets() {
     assert!(video_ids.contains(&"/dev/video4".to_string()));
 }
 
+/// A UVC H.264 camera carrying a USB vendor:product — the DJI Osmo Pocket 3
+/// shape. Its caps advertise BOTH compressed codecs so the codec-matched picker
+/// can be steered to either `InputKind` from one fixture.
+fn uvc_camera(path: &str, vid: &str, pid: &str) -> DiscoveredDevice {
+    video(
+        "DJIPocket3: OsmoPocket3",
+        path,
+        &["video/x-h264", "video/x-h265"],
+    )
+    .with_hints(PlatformHints {
+        driver: Some("uvcvideo".into()),
+        bus: Some("usb-fc880000.usb-1".into()),
+        vendor_id: Some(vid.into()),
+        product_id: Some(pid.into()),
+        ..Default::default()
+    })
+}
+
+fn uvc_index_of(kind: &InputKind) -> Option<String> {
+    match kind {
+        InputKind::UvcH264 { index, .. } | InputKind::UvcH265 { index, .. } => index.clone(),
+        other => panic!("expected a UVC input kind, got {other:?}"),
+    }
+}
+
+/// `libuvch264src` opens a USB device through libuvc, NOT a `/dev/videoN` node,
+/// so the operator's selection only reaches it through the `index` selector. Left
+/// unset the element takes its `"0"` default and opens whichever UVC device
+/// libuvc enumerates first — on a two-camera board that is a different camera
+/// than the one the operator picked.
+#[test]
+fn uvc_input_kinds_carry_the_selected_device_selector() {
+    let device = uvc_camera("/dev/video3", "2ca3", "0023");
+
+    for (intent, video, expected_tag) in [
+        (CaptureIntent::Auto, VideoCodec::H264, "uvc_h264"),
+        (CaptureIntent::Auto, VideoCodec::H265, "uvc_h265"),
+        (
+            CaptureIntent::Explicit(SourceKind::LibuvcH264),
+            VideoCodec::H264,
+            "uvc_h264",
+        ),
+        (
+            CaptureIntent::Explicit(SourceKind::UvcH265),
+            VideoCodec::H265,
+            "uvc_h265",
+        ),
+    ] {
+        let kind = resolve_input_kind(intent, &device, &Overrides::default(), video)
+            .expect("uvc kind resolves");
+        assert_eq!(kind.tag(), expected_tag);
+        assert_eq!(
+            uvc_index_of(&kind).as_deref(),
+            Some("2ca3:0023"),
+            "{expected_tag}: the selected device must reach libuvch264src"
+        );
+    }
+}
+
+/// The selector has to survive into the realized element, not just the kind —
+/// `SourceSpec::build` is the one seam that turns it into the `index` property.
+#[test]
+fn uvc_source_spec_sets_the_libuvch264src_index_property() {
+    let device = uvc_camera("/dev/video3", "2ca3", "0023");
+    let kind = resolve_input_kind(
+        CaptureIntent::Auto,
+        &device,
+        &Overrides::default(),
+        VideoCodec::H264,
+    )
+    .expect("uvc kind resolves");
+
+    let spec = SourceSpec::build(kind);
+    let src = spec
+        .elements
+        .iter()
+        .find(|e| e.factory == "libuvch264src")
+        .expect("the uvc source element");
+    let index = src
+        .props
+        .iter()
+        .find(|(k, _)| k == "index")
+        .map(|(_, v)| v.as_str());
+    assert_eq!(index, Some("2ca3:0023"));
+}
+
+/// A device with no vendor:product yields no selector, so the element keeps its
+/// own default rather than being handed a string that matches nothing.
+#[test]
+fn uvc_input_kind_omits_the_selector_when_the_device_has_no_vendor_product() {
+    let device = video("Nameless UVC", "/dev/video9", &["video/x-h264"]);
+    let kind = resolve_input_kind(
+        CaptureIntent::Auto,
+        &device,
+        &Overrides::default(),
+        VideoCodec::H264,
+    )
+    .expect("uvc kind resolves");
+    assert_eq!(uvc_index_of(&kind), None);
+
+    let spec = SourceSpec::build(kind);
+    let src = spec
+        .elements
+        .iter()
+        .find(|e| e.factory == "libuvch264src")
+        .expect("the uvc source element");
+    assert!(
+        !src.props.iter().any(|(k, _)| k == "index"),
+        "no selector ⇒ no index property at all"
+    );
+}
+
 #[test]
 fn uvc_h264_capture_leg_plus_encode_tail_is_source_decode_ladder_encode() {
     let out = leg_output_caps(&Overrides::default());
     let leg = graph::build_capture_leg(
         &SourceSpec::build(InputKind::UvcH264 {
-            index: Some(0),
+            index: Some("0".to_string()),
             resolution: Some(Resolution::P1080),
             framerate: None,
             profile_high: false,
