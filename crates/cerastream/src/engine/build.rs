@@ -51,6 +51,16 @@ use super::probe::NetworkCodecCell;
 use super::session::ResolvedEncode;
 use super::{Engine, Leg, Session, SessionMode, SwitchMetrics, LEG_A, LEG_B};
 
+fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
+    Leg {
+        id,
+        sink_pad,
+        elements: Vec::new(),
+        is_capture: false,
+        held_device: None,
+    }
+}
+
 impl Engine {
     pub(crate) fn build_transcode_session(
         &self,
@@ -166,12 +176,7 @@ impl Engine {
                 audio_branch,
                 Some(codec_cell),
             ) {
-                Ok(pad) => legs.push(Leg {
-                    id: source_kind.as_str().to_string(),
-                    sink_pad: pad,
-                    elements: Vec::new(),
-                    is_capture: false,
-                }),
+                Ok(pad) => legs.push(passive_leg(source_kind.as_str().to_string(), pad)),
                 Err(e) => eprintln!(
                     "network ingest '{}' unavailable, skipping: {e}",
                     source_kind.as_str()
@@ -233,12 +238,7 @@ impl Engine {
         // Test-pattern fallback legs (always present behind the same switch).
         for (id, pattern) in [LEG_A, LEG_B] {
             let pad = build_leg(&pipeline, &switch, &caps, legs.len(), pattern)?;
-            legs.push(Leg {
-                id: id.to_string(),
-                sink_pad: pad,
-                elements: Vec::new(),
-                is_capture: false,
-            });
+            legs.push(passive_leg(id.to_string(), pad));
         }
 
         let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));

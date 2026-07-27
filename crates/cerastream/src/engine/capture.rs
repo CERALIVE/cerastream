@@ -365,8 +365,7 @@ pub(crate) fn capture_leg_spec(
     build: &CaptureLegBuild,
     device: &DiscoveredDevice,
 ) -> Result<GraphSpec, EngineError> {
-    let intent = capture_intent_for_device(build.intent, build.selected, device);
-    let kind = resolve_input_kind(intent, device, build.overrides, build.video)?;
+    let kind = super::held_devices::leg_input_kind(build, device)?;
     build_capture_leg_spec(&kind, build.out_caps, build.platform)
 }
 

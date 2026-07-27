@@ -26,6 +26,7 @@ use super::capture_resilience::{
     LegReadiness,
 };
 use super::devices::capture_video_devices;
+use super::held_devices::{held_for, merge_held};
 use super::{Engine, Leg, Session};
 
 /// Post-splice bus-error attribution + degrade: the same reconciliation this tick
@@ -149,6 +150,7 @@ impl Engine {
                         sink_pad: realized.sink_pad,
                         elements: realized.elements,
                         is_capture: true,
+                        held_device: held_for(build, device),
                     });
                     outcomes.push(CaptureLegOutcome::playable(device.id.clone()));
                 }
@@ -179,8 +181,7 @@ impl Engine {
     /// probes playable, bounded by the per-device attempt budget. Idle/passthrough/
     /// test-pattern sessions (no rebind context) are a no-op. Driven from `run.rs`.
     pub fn capture_rebind_tick(&self) {
-        let present: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
-        let present_ids: Vec<String> = present.iter().map(|d| d.id.clone()).collect();
+        let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
 
         let mut notices: Vec<Event> = Vec::new();
         {
@@ -191,6 +192,13 @@ impl Engine {
             if session.rebind.is_none() {
                 return;
             }
+
+            // A libuvc-driven leg detaches the kernel driver, so its device is
+            // absent from the v4l2 registry for as long as the leg holds it.
+            // Counting it present is what stops this tick reading the engine's
+            // OWN open as an unplug and tearing the leg down (see `held_devices`).
+            let present = merge_held(registry, &session.held_devices());
+            let present_ids: Vec<String> = present.iter().map(|d| d.id.clone()).collect();
 
             let live_capture: Vec<String> = session
                 .legs
@@ -292,6 +300,7 @@ impl Engine {
                     sink_pad: leg.sink_pad,
                     elements: leg.elements,
                     is_capture: true,
+                    held_device: held_for(&build, device),
                 });
                 if session.switch_engine.state(&device.id).is_some() {
                     let _ = session.switch_engine.source_reattached(&device.id);
