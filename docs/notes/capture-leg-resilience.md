@@ -1,7 +1,7 @@
 # Note: capture-leg resilience — signal-less legs degrade, hotplug rebinds
 
-**Status:** decided (Todo 35, L6), extended by Decision §5 (PR #66) and Decision §6
-(PR #80, post-splice bus errors). Design gate ahead of implementation, per the
+**Status:** decided (Todo 35, L6), extended by Decision §5 (PR #66), Decision §6
+(PR #80, post-splice bus errors) and Decision §7 (libuvc-held devices). Design gate ahead of implementation, per the
 plan's DESIGN-FIRST requirement. The characterization test
 (`engine/tests/capture_resilience.rs`) pins the pre-fix behavior; this note fixes
 the policy the implementation realizes.
@@ -235,6 +235,54 @@ emitted at all for a degradable leg, and its reason string now carries the calm
 "streaming continues" text. Distinguishing the two on screen needs a CeraUI change
 (or a distinct wire code), which is deliberately out of scope for this engine fix.
 
+### 7. A device this engine holds through libuvc is NOT absent
+
+Every decision above reads the v4l2 `DeviceRegistry` as the authority on whether a
+capture device is present. For one capture family that authority is wrong, and it
+is wrong about a device the engine is actively streaming from.
+
+`libuvch264src` does not open `/dev/videoN`. It drives the USB device through
+libuvc, which **detaches the kernel `uvcvideo` driver** for the whole session, so
+the camera's v4l2 node disappears the instant the leg opens it. `GstDeviceMonitor`
+reports that as a device removal — byte-identical, from the registry's point of
+view, to an unplug. Measured on a Rock 5B+ with a DJI Osmo Pocket 3: the node
+vanished ~1 s after `start` and `capture_rebind_tick` tore the leg down as
+"device vanished mid-stream" ~2 s later, failing the operator's chosen camera over
+to HDMI while `list-devices` dropped it entirely and CeraUI badged it `Lost` /
+"Device disconnected".
+
+**The element, not the registry, is the authority for a libuvc-driven leg.** Only
+the element holds the device, so only its failure is evidence of a real
+disconnect — and that path already exists (Decision §6). `engine/held_devices.rs`
+is the seam that stops the registry overruling it: a capture leg whose resolved
+`InputKind` is `UvcH264`/`UvcH265` records the `DiscoveredDevice` it holds, and
+both consumers of "is this device present" — `capture_rebind_tick` and
+`list-devices` — union that set over the registry snapshot.
+
+Three properties make this a scoping, not a suppression:
+
+- **Keyed on the leg's resolved `InputKind`, never on a model.** No vendor,
+  product, or display-name test appears anywhere in it. Every UVC-H.264/H.265
+  camera behaves the same way because they all go through libuvc; every
+  v4l2-driven family (`HdmiV4l2`, `Mjpeg`, `Camlink`) is untouched, because for
+  those a missing node genuinely IS a disconnect.
+- **Bound to the LEG, not the device.** The record lives on `Leg`, so
+  `teardown_capture_leg` (the single path both the hotplug reconcile and the
+  bus-error degrade go through) removes it. A camera whose leg was degraded by a
+  genuine mid-stream USB failure stops being vouched for on the very next tick.
+- **Nothing is held while idle.** With no live leg the set is empty, so a real
+  unplug of the same camera between sessions reports lost exactly as before.
+
+`held_for` is deliberately best-effort: a device whose `InputKind` cannot be
+resolved holds nothing, because claiming to hold a device whose leg then fails to
+build would keep a genuinely absent device listed for the whole session — the very
+failure this decision exists to prevent.
+
+**This does not remove the node's absence, it removes the misreading of it.** The
+node is still gone while the camera is open; the companion libuvc fix
+(CeraLive/libuvc, `uvc_close` teardown) is what makes it come BACK afterwards
+instead of the interface being left bound to no driver at all.
+
 ## Consequence
 
 - Starting a stream on a board with a signal-less HDMI-RX input alongside a live
@@ -265,3 +313,9 @@ emitted at all for a degradable leg, and its reason string now carries the calm
   `REBIND_ATTEMPT_BUDGET` is still left degraded for the session.
 - **No schema/bindings change.** Degraded state rides existing events; the richer
   `degraded_inputs` field is deferred (see Decision §4).
+- **No held-device state on the wire (§7).** `list-devices` reports a held device
+  exactly as it reported it before the leg opened it; there is no new "held" flag,
+  so no schema moves and no npm publish is needed.
+- **§7 does not make the v4l2 node survive.** Keeping the kernel driver attached
+  across a libuvc session is a libuvc concern, fixed there; §7 only stops the
+  engine reading its own open as an unplug.

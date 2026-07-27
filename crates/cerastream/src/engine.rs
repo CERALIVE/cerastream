@@ -70,6 +70,7 @@ mod capture_resilience;
 mod devices;
 mod encode;
 mod hardware;
+mod held_devices;
 mod lifecycle;
 mod meter_bridge;
 mod meter_select;
@@ -117,7 +118,6 @@ pub use self::hardware::{hardware_override_warning, resolve_hardware_kind, Hardw
 
 // The engine facade's own production use of relocated helpers.
 use self::audio::ProgramAudioBranch;
-use self::devices::map_devices;
 use self::encode::{
     clamp_audio_delay_ms, floor_bitrate_kbps, set_audio_delay, set_encoder_bitrate,
 };
@@ -208,6 +208,9 @@ pub(crate) struct Leg {
     /// Whether this is a device-backed capture leg (subject to hotplug rebind),
     /// as opposed to a test-pattern fallback or a network ingest leg.
     is_capture: bool,
+    /// The device this leg holds open through libuvc — its v4l2 node is gone for
+    /// the leg's life. `None` for v4l2-driven legs. See [`held_devices`].
+    held_device: Option<Box<DiscoveredDevice>>,
 }
 
 /// A live, streaming session: pipeline + transport + control threads.
@@ -894,11 +897,7 @@ impl EngineControl for Engine {
         &self,
         _params: Option<ListDevicesParams>,
     ) -> Result<ListDevicesResult, EngineError> {
-        let registry = self.device_registry_guard();
-        let devices: Vec<_> = registry.list().into_iter().cloned().collect();
-        Ok(ListDevicesResult {
-            devices: map_devices(&devices),
-        })
+        Ok(self.list_devices_result())
     }
 
     async fn preview_session(

@@ -1055,3 +1055,208 @@ fn a_bus_error_degraded_leg_rejoins_through_the_existing_rebind_tick() {
 
     teardown_live_session(&engine);
 }
+
+// === libuvc-held devices: the engine must not read its OWN open as an unplug ===
+
+/// A video device advertising a compressed UVC codec, so the capture family
+/// resolves to `InputKind::UvcH264`/`UvcH265` — i.e. a leg driven through libuvc,
+/// which detaches the kernel driver and takes the v4l2 node with it.
+fn uvc_video(display_name: &str, path: &str, media_type: &str) -> DiscoveredDevice {
+    let mut d = DiscoveredDevice::video(display_name, path);
+    d.caps_summary.media_types = vec![media_type.to_string()];
+    d
+}
+
+fn start_streaming_session(engine: &Engine, params: &StartParams) {
+    let session = engine
+        .build_session(params)
+        .expect("a playable capture start builds");
+    let mut inner = engine.inner.lock();
+    inner.session = Some(session);
+    inner.state = StreamState::Streaming;
+}
+
+fn teardown_session(engine: &Engine) {
+    let session = engine.inner.lock().session.take();
+    if let Some(mut session) = session {
+        let _ = session.pipeline.set_state(gst::State::Null);
+        session.teardown();
+    }
+}
+
+/// The defect: `libuvch264src` drives the camera through libuvc, which detaches
+/// `uvcvideo` for the whole session, so the device's `/dev/videoN` disappears the
+/// moment the leg opens it. The v4l2 device monitor reported that as a removal
+/// and the rebind tick tore the leg down as "device vanished mid-stream" seconds
+/// after `start` — the engine reading its OWN open as an unplug, which failed the
+/// operator's chosen camera over to another input.
+#[test]
+fn a_device_this_engine_holds_through_libuvc_is_not_torn_down_when_its_node_vanishes() {
+    if gst::init().is_err() {
+        eprintln!("SKIP libuvc_held_not_torn_down: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let bus = EventBus::new();
+    engine.set_bus(bus.clone());
+    let mut rx = bus.subscribe();
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![uvc_video("DJIPocket3", "uvc", "video/x-h264")]);
+
+    start_streaming_session(&engine, &capture_start_params());
+    assert!(
+        engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .legs
+            .iter()
+            .any(|l| l.id == "uvc" && l.held_device.is_some()),
+        "the libuvc-driven leg records the device it holds",
+    );
+
+    // libuvc detaches uvcvideo: the node -- and so the registry entry -- is gone
+    // for as long as the leg holds the camera.
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    engine.capture_rebind_tick();
+
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert!(
+            session.legs.iter().any(|l| l.id == "uvc" && l.is_capture),
+            "the held leg survives its own node's disappearance",
+        );
+        assert!(
+            !session.degraded_inputs.iter().any(|d| d == "uvc"),
+            "a self-inflicted node absence is not a degrade",
+        );
+    }
+    let notices = drain_error_reasons(&mut rx);
+    assert!(
+        !notices.iter().any(|r| r.contains("vanished")),
+        "no vanish notice is published for a device we hold, got: {notices:?}",
+    );
+
+    teardown_session(&engine);
+}
+
+/// The other half of the same bug: `list-devices` dropped the held camera, so
+/// CeraUI badged it `Lost` / "Device disconnected" while the engine was streaming
+/// from it.
+#[tokio::test]
+async fn a_device_this_engine_holds_through_libuvc_stays_in_list_devices() {
+    if gst::init().is_err() {
+        eprintln!("SKIP libuvc_held_stays_listed: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![uvc_video("DJIPocket3", "uvc", "video/x-h264")]);
+    start_streaming_session(&engine, &capture_start_params());
+
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    let listed = engine.list_devices(None).await.expect("list-devices");
+    assert!(
+        listed.devices.iter().any(|d| d.input_id == "uvc"),
+        "a held camera stays listed while we hold it, got: {:?}",
+        listed
+            .devices
+            .iter()
+            .map(|d| &d.input_id)
+            .collect::<Vec<_>>(),
+    );
+
+    teardown_session(&engine);
+    let after = engine.list_devices(None).await.expect("list-devices");
+    assert!(
+        !after.devices.iter().any(|d| d.input_id == "uvc"),
+        "once no leg holds it, an absent device is absent again",
+    );
+}
+
+/// NEGATIVE CONTROL — the suppression must be scoped to the leg that holds the
+/// device, never to a device kind. An MJPEG leg opens `/dev/videoN` directly, so
+/// its node vanishing IS a real unplug and must still degrade.
+#[test]
+fn a_v4l2_driven_leg_still_degrades_when_its_node_vanishes() {
+    if gst::init().is_err() {
+        eprintln!("SKIP v4l2_leg_still_degrades: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![uvc_video("USB Capture", "mjpeg", "image/jpeg")]);
+    start_streaming_session(&engine, &capture_start_params());
+    assert!(
+        engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .legs
+            .iter()
+            .any(|l| l.id == "mjpeg" && l.held_device.is_none()),
+        "a v4l2-driven leg holds nothing",
+    );
+
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    engine.capture_rebind_tick();
+
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().unwrap();
+    assert!(
+        !session.legs.iter().any(|l| l.id == "mjpeg"),
+        "a real unplug still tears the leg down",
+    );
+    assert!(
+        session.degraded_inputs.iter().any(|d| d == "mjpeg"),
+        "a real unplug is still recorded degraded",
+    );
+    drop(inner);
+    teardown_session(&engine);
+}
+
+/// The suppression is bound to the LEG, not to the device: once the leg is gone
+/// (here, torn down by the bus-error degrade a genuine mid-stream USB disconnect
+/// produces), the same camera stops being vouched for and reports lost normally.
+#[tokio::test]
+async fn a_held_device_stops_being_vouched_for_once_its_leg_is_degraded() {
+    if gst::init().is_err() {
+        eprintln!("SKIP held_stops_after_degrade: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() = registry(vec![
+        uvc_video("DJIPocket3", "uvc", "video/x-h264"),
+        DiscoveredDevice::video("HDMI", "hdmi"),
+    ]);
+    start_streaming_session(&engine, &capture_start_params());
+
+    // A genuine disconnect: the element fails, the leg is degraded through the
+    // single writer the bus-error path shares with the hotplug reconcile.
+    engine
+        .inner
+        .lock()
+        .session
+        .as_mut()
+        .unwrap()
+        .degrade_capture_leg("uvc");
+
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("HDMI", "hdmi")]);
+    let listed = engine.list_devices(None).await.expect("list-devices");
+    assert!(
+        !listed.devices.iter().any(|d| d.input_id == "uvc"),
+        "a degraded leg no longer vouches for its device",
+    );
+
+    teardown_session(&engine);
+}

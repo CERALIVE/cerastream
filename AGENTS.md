@@ -243,6 +243,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Passthrough session mode + eligibility (layers A/B/C) | `crates/cerastream/src/engine.rs` (`SessionMode`, `libuvc_matched_kind`, `static_passthrough_eligibility`, `decide_passthrough`, `probe_gop`, `build_passthrough_session`); see "SAME-CODEC PASSTHROUGH" below |
 | Capture-source builders + hotplug device registry | `crates/cerastream-core/src/sources/` (`spec` builders · `registry` · `monitor` · `alsa_hotplug`) |
 | Which UVC camera `libuvch264src` actually opens (it is NOT `device_path`) | `crates/cerastream-core/src/sources/naming.rs::uvc_device_selector` → `InputKind::UvcH264/UvcH265 { index }` → `SourceSpec::build`'s `index` prop; threaded by `crates/cerastream/src/engine/capture.rs`. See "UVC DEVICE SELECTION" below |
+| Why a UVC camera does NOT go `Lost` while the engine streams from it | `crates/cerastream/src/engine/held_devices.rs` (`releases_v4l2_node` · `held_for` · `merge_held` · `Session::held_devices`); consumed by `engine/capture_rebind.rs::capture_rebind_tick` and `engine.rs::list_devices`. See "LIBUVC-HELD DEVICES" below |
 | ALSA capture-card hotplug (audio only — video hotplug is `v4l2deviceprovider`'s gudev watcher) | `crates/cerastream-core/src/sources/alsa_hotplug.rs`. gst-plugins-base's `alsadeviceprovider` implements ONLY the `probe` vfunc — no `start`/`stop`, so it posts NO bus message ever, and the device image ships no PulseAudio/PipeWire to cover for it. A card appearing after the engine started was invisible for the whole process lifetime. `/proc/asound/cards` + `/proc/asound/pcm` give card PRESENCE; a fresh probe (run only when that set CHANGES) gives DESCRIPTION, normalized through the same `monitor::to_discovered`. Two traps, both regression-tested: **removal is the kernel's call alone** (the provider `snd_pcm_open`s each device, so a card the meter holds is `-EBUSY` and missing from a healthy probe — never evict it), and **the rescan must instantiate the factory's `GType`, not call `factory.get()`** (that returns the cached singleton the monitor already started, whose `devices()` replays the startup list). See ADR-0007 §12. |
 | `GstDevice` property lookup across provider namespaces (driver / bus / path / serial hints) | `crates/cerastream-core/src/sources/props.rs` — every lookup is a CANDIDATE LIST, GStreamer's own provider first (`v4l2.device.*`, `alsa.*`), PipeWire's SPA namespace (`api.v4l2.cap.*`) as fallback. Regression tests drive the REAL `monitor::to_discovered` through a `GstDevice` subclass carrying the exact structure `gstv4l2deviceprovider` emits (`sources::monitor` tests). |
 | Current-signal recovery for DV-timings receivers (v4l2 RANGE caps → the real mode) | `crates/cerastream-core/src/sources/dv_timings.rs` — `probe_dv_timings` is the thin `VIDIOC_QUERY_DV_TIMINGS` ioctl (libc, Linux); `any_degenerate` / `mode_from_bt` / `refine_entries` are pure. Wired at wire-projection time in `crates/cerastream/src/engine/devices.rs::current_modes` (per `list-devices`, so a signal change is picked up on the next enumeration). See "DV-TIMINGS RECEIVERS" below. |
@@ -754,6 +755,71 @@ half-a-pair and no-serial negatives) + `engine::capture_source_tests`
 `uvc_source_spec_sets_the_libuvch264src_index_property`, and the
 no-vendor-product negative control).
 
+## LIBUVC-HELD DEVICES (the engine's own open is not an unplug, 2026-07-27) [EXISTS]
+
+`libuvch264src` drives its camera through libuvc, and libuvc **detaches the kernel
+`uvcvideo` driver** for the whole session. The camera's `/dev/videoN` therefore
+DISAPPEARS the moment a UVC-H.264/H.265 leg opens it, and `GstDeviceMonitor`
+reports that as a device removal — indistinguishable, to the registry, from an
+unplug.
+
+Every presence decision in the engine read that registry, so the engine treated
+its OWN open as a disconnect, twice over. Measured on a Rock 5B+ with a DJI Osmo
+Pocket 3, from a `start` that had just succeeded:
+
+```
+20:43:14  start success=true, pipeline=libuvch264, source=/dev/video1
+20:43:16  sources broadcast: /dev/video1 lost=true      <- ~2 s later
+20:43:19  active_encode.active_input = /dev/video0      <- failed over to HDMI
+```
+
+- `capture_rebind_tick` tore the leg down as `device vanished mid-stream`, so the
+  operator's chosen camera was dropped and the stream failed over to another
+  input seconds after starting.
+- `list-devices` dropped the camera entirely, so CeraUI badged it `Lost` and
+  rendered "Device disconnected — Reconnect the device to resume streaming from
+  this source" **while the engine was streaming from it**.
+
+`engine/held_devices.rs` makes the ELEMENT the authority for a libuvc-driven leg,
+which it already was in fact: only the element holds the device, so only its bus
+error is evidence of a real disconnect — and that path exists (see "CAPTURE-LEG
+BUS ERRORS"). A capture leg whose resolved `InputKind` is `UvcH264`/`UvcH265`
+records the `DiscoveredDevice` it holds on `Leg::held_device`, and both consumers
+of "is this device present" union that set over the registry snapshot.
+
+**This is a scoping, not a suppression** — three properties, each regression-locked:
+
+- **Keyed on the leg's resolved `InputKind`, never on a model.** No vendor,
+  product or name test appears in it. Every UVC-H.264/H.265 camera behaves the
+  same because they all go through libuvc; `HdmiV4l2`/`Mjpeg`/`Camlink` are
+  untouched, because for those a missing node genuinely IS a disconnect.
+- **Bound to the LEG, not the device.** The record lives on `Leg`, so
+  `teardown_capture_leg` — the single path the hotplug reconcile and the
+  bus-error degrade share — removes it. A camera whose leg died from a real
+  mid-stream USB failure stops being vouched for on the next tick.
+- **Nothing is held while idle.** No live leg ⇒ empty set ⇒ a real unplug between
+  sessions reports lost exactly as before.
+
+`held_for` is best-effort on purpose: a device whose `InputKind` cannot be
+resolved holds nothing, because claiming to hold a device whose leg then fails to
+build would keep a genuinely absent device listed for the whole session — the
+exact failure this exists to prevent.
+
+**It does not make the node survive, and it is not the whole fix.** The node is
+still gone while the camera is open. Making it come BACK afterwards — rather than
+leaving the USB interface bound to no driver at all until a manual
+`unbind`/`bind` — is a libuvc-side teardown fix (CeraLive/libuvc: `uvc_close` now
+stops the self-re-arming VideoControl status transfer before releasing that
+interface, and releases every claimed interface with VideoControl LAST).
+
+Coverage: `engine::held_devices` unit tests (the predicate over every capture
+family, and the merge) plus four `engine/tests/capture_resilience.rs` cases — a
+held leg survives its node vanishing, a held device stays in `list-devices`, an
+MJPEG leg still degrades (the negative control), and a degraded leg stops
+vouching for its device.
+
+Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §7.
+
 ## ANTI-PATTERNS
 
 - **Never rename a HAL `VideoSourceDescriptor::id` to match `SourceKind::as_str`.**
@@ -787,6 +853,14 @@ no-vendor-product negative control).
   SRTLA registration handshake and made ~half of all stream starts fail. Keep the
   `SrtlaFeed` budget above the measured registration latency and below CeraUI's 10 s
   `start` RPC deadline (see "SRT CONNECT TIMEOUT").
+- **Never treat a missing v4l2 node as a disconnect without asking whether THIS
+  engine is holding the device.** A `UvcH264`/`UvcH265` leg detaches `uvcvideo`,
+  so its `/dev/videoN` is legitimately absent for the leg's whole life; reading
+  that as an unplug tore the operator's camera out of a healthy stream and badged
+  it `Lost` in CeraUI. Union `Session::held_devices()` over the registry snapshot
+  (`held_devices::merge_held`) at every presence decision. Equally: never widen
+  that to a blanket "UVC devices are never lost" — the record is bound to the leg
+  precisely so a real unplug still reports (see "LIBUVC-HELD DEVICES").
 - **Never drop a capture leg without recording it in `Session::degraded_inputs`** —
   that list is the ONLY input to `plan_rejoins`, so a leg torn out without it is
   unrecoverable for the whole session and answers `device not found` on every switch.

@@ -118,6 +118,19 @@ and failing roughly half of all stream starts with `SRT_REJ_TIMEOUT` (reason 16)
 `AGENTS.md §SRT CONNECT TIMEOUT` and
 [`crates/cerastream-transport/README.md`](crates/cerastream-transport/README.md).
 
+**libuvc-held devices (2026-07-27):** a UVC-H.264/H.265 capture leg drives its
+camera through libuvc, which detaches the kernel `uvcvideo` driver, so the
+camera's `/dev/videoN` disappears for the leg's whole life. The engine read that
+registry removal as an unplug — tearing the operator's chosen camera out of a
+stream it had just started (failing over to another input) and dropping it from
+`list-devices`, which CeraUI renders as `Lost` / "Device disconnected" while the
+stream is live. A capture leg now records the device it holds, and both presence
+decisions union that set over the registry. It is keyed on the leg's resolved
+`InputKind` and bound to the leg, never to a model or a device kind, so a
+v4l2-driven leg still degrades on a real unplug and a camera with no live leg is
+still reported lost. See `AGENTS.md §LIBUVC-HELD DEVICES` and
+[`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §7.
+
 **Capture-leg bus errors (2026-07-27):** a capture leg that fails AFTER passing its
 pre-flight probe now degrades through the same machinery a hotplug vanish uses,
 instead of publishing a raw GStreamer error the operator can do nothing about. The
