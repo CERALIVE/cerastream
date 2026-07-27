@@ -14,7 +14,7 @@ use cerastream_core::sources::{
     mode_from_bt, BtTimings, CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice,
     DvProbe, NullSink, PlatformHints,
 };
-use cerastream_hal::{BitrateUnit, HardwareKind};
+use cerastream_hal::{BitrateUnit, HardwareKind, VideoSourceDescriptor};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
@@ -30,16 +30,16 @@ use gstreamer::prelude::*;
 use tokio::sync::Notify;
 
 use super::{
-    build_encode_tail_spec, caps_for, classify_gop, current_modes, decide_passthrough,
-    default_video_codec, detect_hardware_kind, device_capture_kind, driver_is_hdmi_rx,
-    encoder_bitrate_property, encoder_bitrate_unit, hardware_override_warning, leg_output_caps,
-    libuvc_matched_kind, map_devices_with, resolve_hardware_kind, resolve_overrides,
-    resolve_session_encode, resolve_video_codec, resolved_encode_wire, select_idle_device,
-    source_kind_from_pipeline, splice_preview, static_passthrough_eligibility, streaming_status,
-    video_codec_label, ActiveEncode, Engine, Event, GopProbe, HardwareProbes, IdleBuildOutcome,
-    IdlePreviewBuilder, LegControl, PassthroughDecision, PassthroughIneligible, PreviewActivation,
-    PreviewLegSpec, PreviewSourceFailure, ResolvedEncode, Session, SessionFactory,
-    SharedPreviewLeg, StreamingLevelTap, GOP_PROBE_MAX, OUTPUT_CAPS,
+    build_encode_tail_spec, caps_for, capture_intent_from_pipeline, classify_gop, current_modes,
+    decide_passthrough, default_video_codec, detect_hardware_kind, device_capture_kind,
+    driver_is_hdmi_rx, encoder_bitrate_property, encoder_bitrate_unit, hardware_override_warning,
+    leg_output_caps, libuvc_matched_kind, map_devices_with, resolve_hardware_kind,
+    resolve_overrides, resolve_session_encode, resolve_video_codec, resolved_encode_wire,
+    select_idle_device, source_kind_from_pipeline, splice_preview, static_passthrough_eligibility,
+    streaming_status, video_codec_label, ActiveEncode, CaptureIntent, Engine, Event, GopProbe,
+    HardwareProbes, IdleBuildOutcome, IdlePreviewBuilder, LegControl, PassthroughDecision,
+    PassthroughIneligible, PreviewActivation, PreviewLegSpec, PreviewSourceFailure, ResolvedEncode,
+    Session, SessionFactory, SharedPreviewLeg, StreamingLevelTap, GOP_PROBE_MAX, OUTPUT_CAPS,
 };
 
 /// A registry holding `device` as a committed entry, hardware-free: a
@@ -376,6 +376,133 @@ fn pipeline_reverse_map_resolves_aliases_and_typed_rejects_garbage() {
         source_kind_from_pipeline("totally-bogus-id"),
         Err(EngineError::ParamsInvalid(_))
     ));
+}
+
+/// Every VideoSource id the HAL advertises, paired with the [`SourceKind`] a
+/// `start.pipeline` carrying it must resolve to. Stated independently of the
+/// engine's own alias tables so a wrong alias row fails rather than agrees.
+const ADVERTISED_SOURCE_IDS: [(&str, SourceKind); 8] = [
+    ("camlink", SourceKind::Camlink),
+    ("hdmi", SourceKind::Hdmi),
+    ("libuvch264", SourceKind::LibuvcH264),
+    ("usb_mjpeg", SourceKind::UsbMjpeg),
+    ("v4l_mjpeg", SourceKind::V4lMjpeg),
+    ("rtmp", SourceKind::RtmpLocalhost),
+    ("srt", SourceKind::SrtPort4000),
+    ("test", SourceKind::TestPattern),
+];
+
+/// The four HAL boards, read through the SAME accessor `capabilities_impl` uses
+/// to fill `get-capabilities` `sources[].id` (`engine/devices.rs`).
+fn advertised_boards() -> [(&'static str, &'static [VideoSourceDescriptor]); 4] {
+    use cerastream_hal::PlatformProfile as _;
+    [
+        ("generic", cerastream_hal::Generic.supported_source_kinds()),
+        ("jetson", cerastream_hal::Jetson.supported_source_kinds()),
+        ("n100", cerastream_hal::N100.supported_source_kinds()),
+        ("rk3588", cerastream_hal::Rk3588.supported_source_kinds()),
+    ]
+}
+
+/// The linchpin cross-table invariant: an id the engine ADVERTISES over
+/// `get-capabilities` must be an id the engine ACCEPTS on `streaming.start`.
+///
+/// CeraUI builds its offered-pipeline registry from `sources[].id` verbatim and
+/// echoes the operator's pick back as `start.pipeline`, so any drift between the
+/// HAL tables and `source_kind_from_pipeline` is an immediately operator-visible
+/// `unknown pipeline id` reject. Before `HAL_SOURCE_ID_ALIASES` this failed on
+/// `libuvch264`, `rtmp`, and `srt` — every UVC-H.264/H.265 camera and both
+/// network ingests were unstartable on all four boards.
+#[test]
+fn every_advertised_source_id_is_accepted_by_start() {
+    let mut drift = Vec::new();
+    for (board, descriptors) in advertised_boards() {
+        for descriptor in descriptors {
+            let id = descriptor.id;
+            let Some((_, expected)) = ADVERTISED_SOURCE_IDS.iter().find(|(row, _)| *row == id)
+            else {
+                drift.push(format!(
+                    "{board}/{id}: advertised, but this test's expectation table \
+                     has no row for it — add one"
+                ));
+                continue;
+            };
+
+            match source_kind_from_pipeline(id) {
+                Err(err) => drift.push(format!(
+                    "{board}/{id}: advertised over get-capabilities, but \
+                     streaming.start rejects it: {err:?}"
+                )),
+                Ok(resolved) if resolved != *expected => drift.push(format!(
+                    "{board}/{id}: resolved to {:?}, expected {expected:?}",
+                    resolved
+                )),
+                Ok(_) => {}
+            }
+
+            let expected_intent = match *expected {
+                SourceKind::TestPattern => CaptureIntent::TestPattern,
+                kind => CaptureIntent::Explicit(kind),
+            };
+            match capture_intent_from_pipeline(id) {
+                Ok(intent) if intent == expected_intent => {}
+                other => drift.push(format!(
+                    "{board}/{id}: capture intent {other:?}, expected {expected_intent:?}"
+                )),
+            }
+        }
+    }
+    assert!(
+        drift.is_empty(),
+        "the engine advertises source ids it will not accept on start:\n  {}",
+        drift.join("\n  ")
+    );
+}
+
+/// Guards the expectation table from the other side: a row naming an id no board
+/// advertises any more is stale and must be dropped, not left to rot.
+#[test]
+fn advertised_source_id_expectations_have_no_stale_rows() {
+    for (id, _) in ADVERTISED_SOURCE_IDS {
+        assert!(
+            advertised_boards()
+                .iter()
+                .any(|(_, descriptors)| descriptors.iter().any(|d| d.id == id)),
+            "expectation table names {id:?}, which no HAL board advertises"
+        );
+    }
+}
+
+/// Keeps the fix minimal: an alias row is only warranted for an id whose HAL
+/// spelling actually differs from [`SourceKind::as_str`]. A row that duplicates a
+/// canonical spelling is dead weight and hides the real vocabulary.
+#[test]
+fn hal_alias_rows_are_all_genuinely_non_canonical() {
+    for (id, kind) in super::hardware::HAL_SOURCE_ID_ALIASES {
+        assert_ne!(
+            id,
+            kind.as_str(),
+            "alias row {id:?} duplicates the canonical spelling"
+        );
+        assert!(
+            !super::hardware::TEST_PATTERN_ALIASES.contains(&id),
+            "alias row {id:?} is already covered by TEST_PATTERN_ALIASES"
+        );
+    }
+}
+
+/// The canonical `as_str` spellings keep resolving — the alias table is additive,
+/// so nothing that worked before this fix regresses.
+#[test]
+fn canonical_source_kind_spellings_still_resolve() {
+    for kind in super::hardware::ALL_SOURCE_KINDS {
+        assert_eq!(
+            source_kind_from_pipeline(kind.as_str()).unwrap(),
+            kind,
+            "canonical spelling {:?} stopped resolving",
+            kind.as_str()
+        );
+    }
 }
 
 #[test]
