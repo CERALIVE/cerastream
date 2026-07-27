@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::config::Config;
 use cerastream_core::graph::{
-    self, AudioCodec, EncodeSpec, Overrides, PlatformProfile, Resolution, Role, SourceKind,
-    VideoCodec,
+    self, AudioCodec, EncodeSpec, Framerate, GraphSpec, Overrides, PlatformProfile, Resolution,
+    Role, SourceKind, VideoCodec,
 };
+use cerastream_core::preview::{MPP_ENCODERS, MPP_TAP_FORMAT};
 use cerastream_core::sources::InputKind;
 use cerastream_core::sources::{
     mode_from_bt, BtTimings, CapsEntry, CapsSummary, DeviceKind, DeviceRegistry, DiscoveredDevice,
@@ -1210,6 +1211,115 @@ fn preview_leg_keyframe_wait_is_bounded_and_program_encode_untouched() {
         tail.elements[program_enc], program_before,
         "program encoder element must be byte-identical after the preview splice"
     );
+}
+
+/// The chain feeding the program encoder after a preview splice, tee-first.
+fn program_input_chain(tail: &GraphSpec) -> Vec<String> {
+    let mut idx = tail.role_index(Role::Encoder).expect("program encoder");
+    let mut chain = Vec::new();
+    while let Some(link) = tail.links.iter().find(|l| l.to == idx) {
+        idx = link.from;
+        let e = &tail.elements[idx];
+        chain.push(e.name.clone().unwrap_or_else(|| e.factory.clone()));
+        if e.name.as_deref() == Some("preview_tee") {
+            break;
+        }
+    }
+    chain.reverse();
+    chain
+}
+
+fn spliced_tail(platform: PlatformProfile, video: VideoCodec) -> GraphSpec {
+    let base = graph::build(
+        platform,
+        SourceKind::TestPattern,
+        EncodeSpec::new(video, AudioCodec::Aac),
+        &Overrides::default(),
+    )
+    .expect("base encode graph");
+    let mut tail = build_encode_tail_spec(&base, video).expect("encode tail");
+    splice_preview(&mut tail, &PreviewLegSpec::default()).expect("splice preview leg");
+    tail
+}
+
+/// A `tee` never forwards a downstream buffer pool, so tapping the preview in
+/// front of an MPP encoder costs the program path its zero-copy dmabuf import and
+/// forces a per-frame librga stride-pad blit that fails outright on an RK3588 with
+/// RAM above 4 GiB. The splice must restore a real (non-passthrough) `videoconvert`
+/// so the encoder is fed from its own proposed MPP pool again.
+#[test]
+fn preview_splice_restores_the_mpp_program_pool_path() {
+    let tail = spliced_tail(PlatformProfile::Rk3588, VideoCodec::H265);
+    assert_eq!(
+        program_input_chain(&tail),
+        vec!["preview_tee", "program_mpp_convert", "program_mpp_caps"],
+        "an MPP program encoder must be fed through the tee's format tap"
+    );
+
+    let caps = tail
+        .elements
+        .iter()
+        .find(|e| e.name.as_deref() == Some("program_mpp_caps"))
+        .and_then(|e| e.prop_value("caps"))
+        .expect("program tap capsfilter carries caps");
+    assert_eq!(caps, format!("video/x-raw,format={MPP_TAP_FORMAT}"));
+    assert!(
+        tail.elements.iter().any(
+            |e| e.name.as_deref() == Some("program_mpp_convert") && e.factory == "videoconvert"
+        ),
+        "the tap element must be a videoconvert (it is what allocates from the MPP pool)"
+    );
+}
+
+/// The tap is MPP-only: every other encoder either negotiates its own pool through
+/// the tee happily or takes system memory natively, so a convert would be pure cost.
+#[test]
+fn preview_splice_leaves_a_non_mpp_program_encoder_on_the_tee() {
+    for (platform, video) in [
+        (PlatformProfile::Generic, VideoCodec::X264),
+        (PlatformProfile::N100, VideoCodec::H265),
+    ] {
+        let tail = spliced_tail(platform, video);
+        assert_eq!(
+            program_input_chain(&tail),
+            vec!["preview_tee"],
+            "{platform:?}/{video:?} must stay linked straight off the tee"
+        );
+        assert!(
+            !tail
+                .elements
+                .iter()
+                .any(|e| e.name.as_deref() == Some("program_mpp_convert")),
+            "{platform:?}/{video:?} must not gain an MPP format tap"
+        );
+    }
+}
+
+/// The tap only restores the pool because `videoconvert` has a real format change
+/// to do — a same-format `videoconvert` stays in passthrough, allocates nothing,
+/// and the RGA failure returns silently. Every leg is switch-normalized to
+/// [`leg_output_caps`], so that format and [`MPP_TAP_FORMAT`] must never converge.
+#[test]
+fn mpp_tap_format_differs_from_every_switch_normalized_leg_format() {
+    let mut overrides = Overrides::default();
+    let all_legs = [leg_output_caps(&overrides), {
+        overrides.resolution = Some(Resolution::P1080);
+        overrides.framerate = Some(Framerate::F60);
+        leg_output_caps(&overrides)
+    }];
+    for caps in all_legs {
+        assert!(
+            !caps.contains(&format!("format={MPP_TAP_FORMAT}")),
+            "leg caps `{caps}` already carry the MPP tap format `{MPP_TAP_FORMAT}`, \
+             which puts the program tap's videoconvert into passthrough and silently \
+             reintroduces the RK3588 librga stride-pad failure"
+        );
+        assert!(
+            caps.contains("format="),
+            "leg caps `{caps}` must pin a format for the tap divergence to be checkable"
+        );
+    }
+    assert_eq!(MPP_ENCODERS, ["mpph264enc", "mpph265enc"]);
 }
 
 /// A builder that counts invocations and yields the given typed failure (no
