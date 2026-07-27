@@ -220,6 +220,62 @@ not-negotiated (-4)` on the signal-less HDMI leg. The mppjpegdec HW-decode proof
 egress + a 60 s soak remain to be re-run once the `gstreamer1.0-alsa` image gap and the
 local SRTLA receiver are in place.
 
+**Preview tee vs. the MPP encoder buffer pool — RGA stride-pad failure (2026-07-27, FIXED):**
+On the same Rock 5B+ (8 GiB), any stream with the preview leg spliced flooded
+`journalctl -u cerastream.service` with `RgaBlit(1513) RGA_BLIT fail: Invalid argument`
+from the first frame onward, paired 1:1 with kernel `rga: RGA_MMU unsupported memory
+larger than 4G!` + `scheduler core[4] unsupported mm_flag[0x8]!`. Measured **13 497
+`RGA_BLIT fail` lines and 54 003 total journal lines in a 136 s run**.
+
+Chain, established by live A/B on the board (`GST_DEBUG=mppenc:5`, which reports
+`using imported buffer` / `using RGA converted buffer` / `using software converted
+buffer` per frame):
+
+1. `mpph26xenc` proposes a DRM/dmabuf pool upstream, with a `GstVideoAlignment`
+   padding 1080 rows to MPP's 16-row-aligned 1088. It can only take input
+   zero-copy from that pool: `gst_mpp_allocator_import_gst_memory()` returns NULL
+   for anything that is not dmabuf memory.
+2. `GstTee` never forwards a downstream pool. Its allocation-query handler
+   aggregates every src pad, keeps only size/min-buffers, and re-adds a **NULL**
+   pool (`gsttee.c`, "ignore the allocators … tied to downstream allocation").
+   This happens even with a single src pad — verified.
+3. So the preview tap in front of the program encoder makes upstream deliver plain
+   system memory, the encoder falls into `gst_mpp_enc_convert()`, and librga is
+   asked for a per-frame `1920x1080 -> 1920x1088` stride-pad blit
+   (`rect[0,0,1920,1080,1920,1080,2816,0]` → `rect[…,1088,2816,0]`, format 2816 =
+   `RK_FORMAT_YCbCr_420_P`/I420 — the switch-normalized leg format).
+4. The blit is submitted with a bare **user virtual address** (`vir` set, `fd` 0),
+   so only RGA2 can serve it — and RGA2 drives a 32-bit MMU. On a board with RAM
+   above the 4 GiB line the pages are unmappable and every blit fails forever; the
+   encoder then does a full **software** frame copy per frame.
+
+`fallbackswitch` was cleared as a cause (it proxies the query correctly), as were
+`videoconvert`/`videoscale`/`videocrop`/`videobalance` inserted after the tee — all
+stay in passthrough and allocate nothing. **This is source-independent**: it was
+reproduced with the test-pattern source and with a decoder-fed leg at its real
+runtime shape, because every capture leg is switch-normalized to system-memory
+I420 before the encoder regardless of source.
+
+Fixed by `preview::mpp_tap::splice_program_tap`: for an MPP program encoder the
+splice re-points `tee -> encoder` through `videoconvert ! video/x-raw,format=NV12`.
+The format change is load-bearing — with real work to do `videoconvert` leaves
+passthrough and allocates its output from the encoder's own MPP pool, restoring the
+zero-copy import. `NV12` is also the HAL's RK3588 `source_caps_preference` and MPP's
+native encode format.
+
+**Verification (same board, real `cerastream.service`, test-pattern source at
+1920x1080/60, H.265, 135 s each):**
+
+| | `RGA_BLIT fail` | `rga_api version` init | journal lines |
+|---|---|---|---|
+| before (`2026.7.2`) | 13 497 | 1 | 54 003 |
+| after (this fix) | **0** | **0** | **10** |
+
+`rga_api version` prints exactly once per process on librga's first use, so a zero
+count proves librga was never entered at all — not merely that the blit stopped
+failing. Frames flowed in both runs (SRT receiver accepted the connection; encoder
+configured `h265e_proc_prep_cfg w:h [1920:1080] stride [1920:1088]` in both).
+
 ### 3.3 N100 / Intel (`qsv*` or VA-API, NV12, kilobits/second) — REQUIRED
 
 HAL claims (`profiles.rs::N100`): H.265 `qsvh265enc` {gop-size, rate-control,

@@ -3,14 +3,16 @@
 //! [`splice_preview`] is pure `GraphSpec` surgery (unit tested without gst): it
 //! taps the raw video feeding the program encoder through a `tee`, adds a
 //! scale→preview-encode→appsink branch gated by a `valve`, and taps the program
-//! audio through a second `tee` into a `level` element. The program path is left
-//! byte-for-byte intact — only re-pointed through the tees — so program-leg
-//! timing is unaffected.
+//! audio through a second `tee` into a `level` element. The program encoder
+//! element itself is left byte-for-byte intact; the program *path* is re-pointed
+//! through the tees, plus — for a Rockchip MPP encoder only — the format tap
+//! [`super::mpp_tap`] restores, which the tee would otherwise cost it.
 //!
 //! [`PreviewLeg`] (gst) drives that branch on demand: idle keeps the preview
 //! encoder out of PLAYING (zero cost); activating brings it up to emit access
 //! units; deactivating returns it to idle.
 
+use super::mpp_tap::splice_program_tap;
 use crate::graph::spec::{ElementSpec, GraphSpec, Role};
 use crate::graph::GraphError;
 
@@ -109,10 +111,11 @@ fn preview_encoder(opts: &PreviewLegSpec) -> ElementSpec {
     }
 }
 
-/// Splice the preview tee leg into a built program graph. The program graph is
-/// preserved; its raw-video and raw-audio links are merely re-pointed through
-/// tees. Returns [`GraphError::Unsupported`] if there is no program video encoder
-/// to tap.
+/// Splice the preview tee leg into a built program graph. Every program element
+/// is preserved; its raw-video and raw-audio links are re-pointed through tees,
+/// and an MPP program encoder additionally gains the [`super::mpp_tap`] format
+/// tap. Returns [`GraphError::Unsupported`] if there is no program video
+/// encoder to tap.
 ///
 /// # Errors
 /// [`GraphError::Unsupported`] when the spec has no [`Role::Encoder`].
@@ -127,7 +130,9 @@ pub fn splice_preview(spec: &mut GraphSpec, opts: &PreviewLegSpec) -> Result<(),
     // Re-point `pre -> enc` to `pre -> tee`, then `tee -> enc` keeps the program.
     let tee = spec.push(named("tee", names::VIDEO_TEE).prop("allow-not-linked", "true"));
     spec.links[link_pos].to = tee;
-    spec.link(tee, enc);
+    let encoder_factory = spec.elements[enc].factory.clone();
+    let program_tail = splice_program_tap(spec, tee, &encoder_factory);
+    spec.link(program_tail, enc);
 
     let valve = spec.push(named("valve", names::VALVE).prop("drop", bool_str(opts.idle)));
     spec.link(tee, valve);

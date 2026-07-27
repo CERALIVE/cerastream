@@ -31,6 +31,7 @@ pub mod levels;
 pub mod meter_emit;
 pub mod meter_sidecar;
 pub mod meter_types;
+pub mod mpp_tap;
 pub mod server;
 pub mod session;
 pub mod teardown;
@@ -48,6 +49,7 @@ pub use leg::{splice_preview, PreviewEncode, PreviewLegSpec, PREVIEW_HEIGHT, PRE
 pub use leg_control::{LegControl, NoopLeg, PreviewActivation, PreviewSourceFailure};
 pub use levels::{AudioLevel, LevelThrottle};
 pub use meter_sidecar::build_meter_sidecar_spec;
+pub use mpp_tap::{MPP_ENCODERS, MPP_TAP_FORMAT};
 pub use server::{preview_bind_port, PreviewEvent, PreviewServer};
 pub use session::{LegState, PreviewTier, SessionId, SessionRegistry};
 pub use teardown::PreviewTimings;
