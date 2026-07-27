@@ -20,6 +20,7 @@ use cerastream_ipc::messages::{
 use cerastream_transport::PAYLOAD_FULL;
 
 use super::audio::audio_actuator_loop;
+use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::capture_resilience::capture_degraded_notice;
 use super::encode::{set_encoder_bitrate, streaming_status};
 use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, kbps_to_bps_i32};
@@ -272,9 +273,13 @@ impl Engine {
         if let Some(gst_bus) = session.pipeline.bus() {
             let bus = self.bus.get().cloned();
             let levels = self.streaming_levels.clone();
+            // The bus thread's only reach into engine state, and it degrades a leg
+            // under the SAME lock the run-loop ticks take — so a bus-error degrade
+            // and a hotplug degrade can never double-process one leg.
+            let capture_errors = CaptureErrorRouter::new(Arc::clone(&self.inner));
             let stop = Arc::clone(&session.bus_stop);
             session.bus_thread = Some(thread::spawn(move || {
-                bus_loop(gst_bus, bus, levels, stop);
+                bus_loop(gst_bus, bus, levels, capture_errors, stop);
             }));
         }
 

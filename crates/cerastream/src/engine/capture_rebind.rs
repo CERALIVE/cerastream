@@ -18,8 +18,7 @@ use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 
 use super::capture::{
-    capture_leg_spec, probe_capture_leg_spec, realize_capture_leg, CaptureIntent, CaptureLegBuild,
-    RealizedCaptureLeg,
+    probe_capture_leg_spec, realize_capture_leg, CaptureIntent, CaptureLegBuild, RealizedCaptureLeg,
 };
 use super::capture_resilience::{
     capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice, plan_capture_start,
@@ -28,6 +27,10 @@ use super::capture_resilience::{
 };
 use super::devices::capture_video_devices;
 use super::{Engine, Leg, Session};
+
+/// Post-splice bus-error attribution + degrade: the same reconciliation this tick
+/// performs, driven by a leg's own GStreamer failure instead of a hotplug vanish.
+pub(super) mod bus_error;
 
 /// The pre-flight probe bound at start (the full negotiation budget, matching the
 /// audio `probe_alsa_open`); the mid-stream rebind uses a shorter bound so the
@@ -55,6 +58,19 @@ pub(crate) struct CaptureRebindCtx {
 }
 
 impl Session {
+    /// Drop one live capture leg out of the program and record it degraded — the
+    /// SINGLE path into [`Self::degraded_inputs`], shared by the hotplug-vanish
+    /// teardown below and the post-splice bus-error degrade
+    /// (`engine::capture_bus_error`). Recording the id is what hands the leg to
+    /// `plan_rejoins`, so a leg that skips this is unrecoverable for the session.
+    /// Idempotent: a leg both reconcilers reach is recorded once.
+    pub(super) fn degrade_capture_leg(&mut self, id: &str) {
+        self.teardown_capture_leg(id);
+        if !self.degraded_inputs.iter().any(|d| d == id) {
+            self.degraded_inputs.push(id.to_string());
+        }
+    }
+
     /// Tear one capture leg's source subtree down: unlink and release its
     /// `fallbackswitch` pad, bring its elements to NULL, drop them from the
     /// pipeline, and forget the leg. Best-effort — a vanished device's elements
@@ -96,7 +112,7 @@ impl Engine {
         if let Some(realizer) = self.test_leg_realizer.lock().clone() {
             return realizer(pipeline, switch, &device.id, index);
         }
-        let spec = capture_leg_spec(build, device)?;
+        let spec = bus_error::named_capture_leg_spec(build, device)?;
         match probe_capture_leg_spec(&spec, timeout)? {
             LegReadiness::SignalLess => Ok(None),
             LegReadiness::Playable => realize_capture_leg(pipeline, switch, &spec, index).map(Some),
@@ -196,10 +212,7 @@ impl Engine {
             );
 
             for id in &actions.teardown {
-                session.teardown_capture_leg(id);
-                if !session.degraded_inputs.iter().any(|d| d == id) {
-                    session.degraded_inputs.push(id.clone());
-                }
+                session.degrade_capture_leg(id);
                 notices.push(capture_degraded_notice(id, "device vanished mid-stream"));
             }
             if actions.teardown.iter().any(|id| id == &session.active) {
@@ -309,7 +322,7 @@ impl Engine {
 impl Session {
     /// Point the active input at the first still-present leg after the active leg
     /// was torn down — the fallbackswitch fail-over the degrade relies on.
-    fn repoint_active_to_first_leg(&mut self) {
+    pub(super) fn repoint_active_to_first_leg(&mut self) {
         let Some(first) = self.legs.first().map(|l| l.id.clone()) else {
             return;
         };

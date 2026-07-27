@@ -118,6 +118,19 @@ and failing roughly half of all stream starts with `SRT_REJ_TIMEOUT` (reason 16)
 `AGENTS.md §SRT CONNECT TIMEOUT` and
 [`crates/cerastream-transport/README.md`](crates/cerastream-transport/README.md).
 
+**Capture-leg bus errors (2026-07-27):** a capture leg that fails AFTER passing its
+pre-flight probe now degrades through the same machinery a hotplug vanish uses,
+instead of publishing a raw GStreamer error the operator can do nothing about. The
+failing leg is attributed from the bus message's source object (every capture-leg
+element is named `capleg:<leg-id>:<n>`), torn out of the graph, and recorded in
+`Session::degraded_inputs` — which is what hands it to the existing rejoin loop.
+Without that record the leg was unrecoverable: the onboard HDMI-RX never leaves the
+device registry, so the hotplug teardown that used to be the list's only writer could
+never fire for it, and every `switch-input` to the crashed leg answered `device not
+found`. A leg that is the ONLY live capture source, and any error not scoped to a leg,
+still surface unchanged. See `AGENTS.md §CAPTURE-LEG BUS ERRORS` and
+[`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §6.
+
 ### CLI
 
 ```bash

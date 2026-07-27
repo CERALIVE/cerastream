@@ -190,6 +190,18 @@ pub(crate) fn make(factory: &str) -> Result<gst::Element, EngineError> {
         .map_err(|e| EngineError::Internal(format!("build '{factory}': {e}")))
 }
 
+/// [`make`] honoring a spec's `name`, applied BEFORE the element is added to any
+/// bin — `gst_object_set_name` fails on a parented object, so this is the only
+/// window. Capture legs rely on it to carry their leg-scoped, bus-error-attributable
+/// names (`engine::capture_rebind::bus_error`).
+pub(crate) fn make_from_spec(spec: &ElementSpec) -> Result<gst::Element, EngineError> {
+    let element = make(&spec.factory)?;
+    if let Some(name) = &spec.name {
+        element.set_property("name", name.as_str());
+    }
+    Ok(element)
+}
+
 pub(crate) fn link(from: &gst::Element, to: &gst::Element) -> Result<(), EngineError> {
     from.link(to)
         .map_err(|e| EngineError::Internal(format!("link {} -> {}: {e}", from.name(), to.name())))

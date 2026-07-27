@@ -1,0 +1,318 @@
+//! Post-splice capture-leg failures (the mid-stream half of Todo 35): attributing
+//! a GStreamer bus `Error` back to the capture leg that raised it, and routing a
+//! degradable one through the SAME teardown + `degraded_inputs` tracking + calm
+//! notice the hotplug rebind already uses.
+//!
+//! The pre-flight probe (`engine::capture::probe_capture_leg_spec`) protects only
+//! the START decision. A leg that PASSES the probe, is spliced, and then fails —
+//! the v4l2 buffer-allocation race inside the deliberate double-open window, or a
+//! genuine later failure — reached the operator ONLY as the generic
+//! `CaptureVideoError` the bus watch publishes for ANY pipeline error, and it never
+//! entered [`super::Session::degraded_inputs`], so `capture_rebind_tick`'s rejoin
+//! machinery could never bring it back: the leg sat in an untracked limbo and every
+//! `switch-input` to it answered `device not found`.
+//!
+//! Attribution is by ELEMENT NAME, not by element identity against the live leg
+//! list. That is load-bearing: one failing leg commonly posts TWO errors (the
+//! source's own failure, then its queue's `Internal data stream error`), and a
+//! concurrent hotplug reconcile can tear the leg down between the post and the pop
+//! — in both cases the leg is already gone from `Session::legs` by the time the
+//! second message is read, yet it must still be recognised so the raw error does
+//! not undo the calm notice that was already published.
+//!
+//! The router reaches the live session through the `Arc<Mutex<Inner>>` the engine
+//! holds — the bus thread's ONLY access to engine state, and deliberately the SAME
+//! lock the run-loop ticks take, so a bus-error degrade and a hotplug degrade are
+//! serialized and can never double-process one leg.
+//!
+//! `docs/notes/capture-leg-resilience.md` records the policy.
+
+use std::sync::Arc;
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use parking_lot::Mutex;
+
+use cerastream_core::graph::GraphSpec;
+use cerastream_core::sources::DiscoveredDevice;
+use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::events::Event;
+
+use crate::engine::capture::{capture_leg_spec, CaptureLegBuild};
+use crate::engine::capture_resilience::capture_degraded_notice;
+use crate::engine::{Inner, Session};
+
+/// Element-name prefix every capture-leg element carries so a bus `Error` can be
+/// attributed back to its leg. The leg id is embedded VERBATIM, which also makes
+/// the raw GStreamer log line self-describing — it names `capleg:/dev/video0:0`
+/// instead of an anonymous `v4l2src3`.
+const CAPTURE_LEG_NAME_PREFIX: &str = "capleg:";
+
+/// The GStreamer name for element `index` of the capture leg serving `leg_id`.
+pub(crate) fn capture_leg_element_name(leg_id: &str, index: usize) -> String {
+    format!("{CAPTURE_LEG_NAME_PREFIX}{leg_id}:{index}")
+}
+
+/// One device's capture-leg spec with the leg-scoped element names already stamped.
+/// The SINGLE seam `realize_capture_leg_probed` resolves a spec through, so a leg
+/// can never be probed or spliced without attributable names.
+pub(crate) fn named_capture_leg_spec(
+    build: &CaptureLegBuild,
+    device: &DiscoveredDevice,
+) -> Result<GraphSpec, EngineError> {
+    let mut leg = capture_leg_spec(build, device)?;
+    name_capture_leg_elements(&mut leg, &device.id);
+    Ok(leg)
+}
+
+/// Stamp the leg-scoped names onto a resolved capture-leg spec.
+///
+/// They ride the SPEC rather than the realized elements because
+/// `gst_object_set_name` fails once an object is parented, and `realize_capture_leg`
+/// adds each element to the pipeline as it builds it — there is no post-pass window.
+pub(crate) fn name_capture_leg_elements(leg: &mut GraphSpec, leg_id: &str) {
+    for (index, spec) in leg.elements.iter_mut().enumerate() {
+        spec.name = Some(capture_leg_element_name(leg_id, index));
+    }
+}
+
+/// Recover the capture leg id from a name produced by [`capture_leg_element_name`],
+/// or `None` for any other element. The id is taken up to the LAST `:` so an id
+/// that itself contains a colon still round-trips.
+pub(crate) fn capture_leg_id_from_element_name(name: &str) -> Option<&str> {
+    let (id, index) = name
+        .strip_prefix(CAPTURE_LEG_NAME_PREFIX)?
+        .rsplit_once(':')?;
+    let indexed = !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit());
+    (!id.is_empty() && indexed).then_some(id)
+}
+
+/// Attribute a bus message's `src` object to a capture leg id. GStreamer reports an
+/// error against an element or against one of its pads/children, so the ownership
+/// chain is walked upward until a name carrying the capture-leg convention is
+/// found. Independent of session state by design (see the module note).
+pub(crate) fn attribute_bus_error(src: Option<&gst::Object>) -> Option<String> {
+    let mut current = src.cloned();
+    while let Some(object) = current {
+        if let Some(id) = capture_leg_id_from_element_name(object.name().as_str()) {
+            return Some(id.to_string());
+        }
+        current = object.parent();
+    }
+    None
+}
+
+/// What the session bus watch should do with one pipeline `Error` message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BusErrorDisposition {
+    /// Attributed to ONE live capture leg while at least one other capture leg is
+    /// still live: tear it down, record it degraded, publish the calm notice.
+    Degrade,
+    /// Attributed to a leg already recorded degraded — the first error of the same
+    /// failure, or a concurrent hotplug reconcile, already handled it. Publish
+    /// nothing: the calm notice is already out and the raw error would undo it.
+    AlreadyDegraded,
+    /// Not degradable: not leg-scoped at all (encoder, mux, transport, audio), or
+    /// the failing leg is the ONLY live capture leg. The generic
+    /// `CaptureVideoError` is published verbatim — the unchanged existing path.
+    Surface,
+}
+
+/// Decide a bus error's disposition. The degrade rule mirrors
+/// [`super::capture_resilience::plan_capture_start`]: a capture leg may be dropped
+/// ONLY while another REAL capture leg survives. The always-present test-pattern
+/// legs are not in `live_capture_ids`, so a stream that requested a real capture can
+/// never be silently reduced to colour bars — the only-source failure stays a
+/// surfaced error exactly as before.
+pub(crate) fn plan_bus_error(
+    leg: Option<&str>,
+    live_capture_ids: &[String],
+    degraded_ids: &[String],
+) -> BusErrorDisposition {
+    let Some(id) = leg else {
+        return BusErrorDisposition::Surface;
+    };
+    if degraded_ids.iter().any(|d| d == id) {
+        return BusErrorDisposition::AlreadyDegraded;
+    }
+    // An id that is neither live nor degraded is a leg this session does not own:
+    // fail closed and surface it rather than silently swallow an unknown failure.
+    if !live_capture_ids.iter().any(|l| l == id) {
+        return BusErrorDisposition::Surface;
+    }
+    if live_capture_ids.iter().any(|l| l != id) {
+        BusErrorDisposition::Degrade
+    } else {
+        BusErrorDisposition::Surface
+    }
+}
+
+/// The seam the session's bus thread routes a pipeline `Error` through. It holds
+/// the SAME `Inner` mutex the engine's own run-loop ticks lock, so a bus-error
+/// degrade and a concurrent `capture_rebind_tick` degrade are serialized by one
+/// lock and cannot double-process a leg — whichever runs second finds the id
+/// already in `degraded_inputs` and publishes nothing.
+#[derive(Clone, Default)]
+pub(crate) struct CaptureErrorRouter {
+    inner: Option<Arc<Mutex<Inner>>>,
+}
+
+impl CaptureErrorRouter {
+    pub(in crate::engine) fn new(inner: Arc<Mutex<Inner>>) -> Self {
+        Self { inner: Some(inner) }
+    }
+
+    /// The event the bus watch should publish for one pipeline `Error`, or `None`
+    /// for none. A degradable capture-leg error is TORN DOWN AND RECORDED by this
+    /// call before its calm notice is returned, so the leg is handed to the
+    /// existing rejoin machinery in the same critical section that suppresses the
+    /// raw error. A detached router (no engine state, e.g. a bus-only unit test)
+    /// always surfaces the raw error — the pre-fix behavior.
+    pub(crate) fn route(&self, src: Option<&gst::Object>, reason: &str) -> Option<Event> {
+        let Some(inner) = self.inner.as_ref() else {
+            return Some(raw_capture_error(reason));
+        };
+        let leg = attribute_bus_error(src);
+        // The lock covers the decision + teardown + bookkeeping only; the caller
+        // publishes after it is released, matching the run-loop ticks' shape.
+        let mut guard = inner.lock();
+        let Some(session) = guard.session.as_mut() else {
+            return Some(raw_capture_error(reason));
+        };
+        let live = session.live_capture_ids();
+        match plan_bus_error(leg.as_deref(), &live, &session.degraded_inputs) {
+            BusErrorDisposition::Surface => Some(raw_capture_error(reason)),
+            BusErrorDisposition::AlreadyDegraded => None,
+            BusErrorDisposition::Degrade => {
+                let id = leg.expect("Degrade is only reached for an attributed leg");
+                session.degrade_capture_leg(&id);
+                if session.active == id {
+                    session.repoint_active_to_first_leg();
+                }
+                Some(capture_degraded_notice(
+                    &id,
+                    &format!("capture error mid-stream: {reason}"),
+                ))
+            }
+        }
+    }
+}
+
+/// The generic capture error the bus watch has always published for a pipeline
+/// error, retained verbatim for every non-degradable case.
+fn raw_capture_error(reason: &str) -> Event {
+    Event::Error {
+        seq: 0,
+        code: ProcessErrorCode::CaptureVideoError,
+        source: ProcessErrorSource::Engine,
+        reason: Some(reason.to_string()),
+    }
+}
+
+impl Session {
+    /// The ids of the live DEVICE-backed capture legs. Test-pattern fallback and
+    /// network ingest legs are excluded — they are not real capture sources and
+    /// must never make a dying capture leg look degradable.
+    pub(super) fn live_capture_ids(&self) -> Vec<String> {
+        self.legs
+            .iter()
+            .filter(|l| l.is_capture)
+            .map(|l| l.id.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn element_name_round_trips_a_device_path_id() {
+        let name = capture_leg_element_name("/dev/video0", 3);
+        assert_eq!(name, "capleg:/dev/video0:3");
+        assert_eq!(capture_leg_id_from_element_name(&name), Some("/dev/video0"));
+    }
+
+    #[test]
+    fn element_name_round_trips_an_id_containing_a_colon() {
+        // The index is split off the RIGHT, so a colon inside the id survives.
+        let name = capture_leg_element_name("hw:CARD=usbaudio", 0);
+        assert_eq!(
+            capture_leg_id_from_element_name(&name),
+            Some("hw:CARD=usbaudio"),
+        );
+    }
+
+    #[test]
+    fn a_foreign_element_name_is_not_a_capture_leg() {
+        for name in ["v4l2src3", "mux", "a_delay", "capleg:", "capleg:x:", "x:0"] {
+            assert_eq!(
+                capture_leg_id_from_element_name(name),
+                None,
+                "'{name}' must not attribute to a capture leg",
+            );
+        }
+    }
+
+    #[test]
+    fn an_unattributable_error_surfaces() {
+        // The encoder/mux/transport case: no leg id, so the generic error stands.
+        assert_eq!(
+            plan_bus_error(None, &ids(&["usb0", "hdmi"]), &[]),
+            BusErrorDisposition::Surface,
+        );
+    }
+
+    #[test]
+    fn a_leg_error_with_another_live_capture_leg_degrades() {
+        // The repro: the HDMI leg crashes mid-stream while the RØDE leg is live.
+        assert_eq!(
+            plan_bus_error(Some("hdmi"), &ids(&["usb0", "hdmi"]), &[]),
+            BusErrorDisposition::Degrade,
+        );
+    }
+
+    #[test]
+    fn the_only_capture_leg_erroring_still_surfaces() {
+        // The negative case: no other real source, so the typed failure semantics
+        // are preserved — never a silent colour-bars-only stream.
+        assert_eq!(
+            plan_bus_error(Some("hdmi"), &ids(&["hdmi"]), &[]),
+            BusErrorDisposition::Surface,
+        );
+    }
+
+    #[test]
+    fn a_second_error_from_an_already_degraded_leg_publishes_nothing() {
+        // Both the source's own error and its queue's follow-up, and the race with
+        // a concurrent hotplug teardown, land here.
+        assert_eq!(
+            plan_bus_error(Some("hdmi"), &ids(&["usb0"]), &ids(&["hdmi"])),
+            BusErrorDisposition::AlreadyDegraded,
+        );
+    }
+
+    #[test]
+    fn an_unknown_leg_id_fails_closed() {
+        assert_eq!(
+            plan_bus_error(Some("cam9"), &ids(&["usb0", "hdmi"]), &[]),
+            BusErrorDisposition::Surface,
+        );
+    }
+
+    #[test]
+    fn a_detached_router_surfaces_the_raw_error() {
+        let event = CaptureErrorRouter::default().route(None, "boom");
+        match event {
+            Some(Event::Error { code, reason, .. }) => {
+                assert_eq!(code, ProcessErrorCode::CaptureVideoError);
+                assert_eq!(reason.as_deref(), Some("boom"));
+            }
+            other => panic!("expected the raw capture error, got {other:?}"),
+        }
+    }
+}

@@ -2129,7 +2129,13 @@ async fn bus_loop_publishes_terminal_status_on_eos() {
         let stop = Arc::clone(&stop);
         let event_bus = event_bus.clone();
         std::thread::spawn(move || {
-            super::bus_loop(gst_bus, Some(event_bus), StreamingLevelTap::default(), stop);
+            super::bus_loop(
+                gst_bus,
+                Some(event_bus),
+                StreamingLevelTap::default(),
+                super::capture_rebind::bus_error::CaptureErrorRouter::default(),
+                stop,
+            );
         })
     };
 

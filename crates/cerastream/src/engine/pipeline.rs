@@ -18,7 +18,7 @@ use cerastream_bitrate::{
 use cerastream_core::config::Config;
 use cerastream_core::liveness::FrameLiveness;
 use cerastream_core::preview::AudioLevel;
-use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{BalancerAlgorithm, StreamState};
 use cerastream_ipc::EventBus;
@@ -26,6 +26,7 @@ use cerastream_transport::Transport;
 
 use crate::spool::DiskSpool;
 
+use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::encode::{floor_bitrate_kbps, link, make};
 use super::meter_bridge::StreamingLevelTap;
 use super::SwitchMetrics;
@@ -271,6 +272,7 @@ pub(crate) fn bus_loop(
     gst_bus: gst::Bus,
     bus: Option<EventBus>,
     levels: StreamingLevelTap,
+    capture_errors: CaptureErrorRouter,
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Acquire) {
@@ -278,15 +280,17 @@ pub(crate) fn bus_loop(
             continue;
         };
         match msg.view() {
+            // An error scoped to ONE capture leg, while another capture leg is
+            // still live, degrades through the same teardown/tracking/notice path
+            // the hotplug rebind uses (Todo 35) instead of alarming the operator
+            // with a raw GStreamer string they can do nothing about. Everything
+            // else — including a leg that is the only remaining real source —
+            // still surfaces the generic error unchanged.
             gst::MessageView::Error(err) => {
                 eprintln!("pipeline error: {} ({:?})", err.error(), err.debug());
-                if let Some(bus) = &bus {
-                    bus.publish(Event::Error {
-                        seq: 0,
-                        code: ProcessErrorCode::CaptureVideoError,
-                        source: ProcessErrorSource::Engine,
-                        reason: Some(err.error().to_string()),
-                    });
+                let publish = capture_errors.route(msg.src(), &err.error().to_string());
+                if let (Some(bus), Some(event)) = (&bus, publish) {
+                    bus.publish(event);
                 }
             }
             // End-of-stream: the active source ended (capture unplugged, ingest

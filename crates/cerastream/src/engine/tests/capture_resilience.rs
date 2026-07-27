@@ -18,6 +18,7 @@
 //! against the hotplug registry with fake device events.
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,8 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 
 use cerastream_core::config::Config;
-use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, NullSink};
+use cerastream_core::graph::{self, Framerate, Overrides, Resolution, SourceKind, VideoCodec};
+use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode};
@@ -37,8 +39,13 @@ use cerastream_ipc::messages::{
 use cerastream_ipc::EventBus;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
-use super::capture::RealizedCaptureLeg;
-use super::{Engine, Session, OUTPUT_CAPS};
+use super::capture::{realize_capture_leg, CaptureIntent, CaptureLegBuild, RealizedCaptureLeg};
+use super::capture_rebind::bus_error::{
+    attribute_bus_error, capture_leg_element_name, name_capture_leg_elements,
+    named_capture_leg_spec, CaptureErrorRouter,
+};
+use super::pipeline::bus_loop;
+use super::{Engine, Session, StreamingLevelTap, OUTPUT_CAPS};
 
 /// The program output caps every leg is reconciled to (mirrors [`super::OUTPUT_CAPS`]).
 const CAPS: &str = "video/x-raw,format=I420,width=320,height=240,framerate=30/1";
@@ -173,9 +180,14 @@ fn characterization_signal_less_leg_is_fatal_to_whole_pipeline_current_behavior(
 /// chain reconciled to the program output caps, spliced onto the live switch. It
 /// stands in for a real device that reaches PLAYING, hardware-free, so the
 /// degrade/rebind paths run in CI.
+///
+/// Its elements carry the SAME leg-scoped names `realize_capture_leg` applies in
+/// production, so a bus error posted against one of them is attributed by the real
+/// `capture_bus_error` path rather than a test-only shortcut.
 fn realize_fake_playable(
     pipeline: &gst::Pipeline,
     switch: &gst::Element,
+    leg_id: &str,
     index: usize,
 ) -> Result<RealizedCaptureLeg, EngineError> {
     let src = gst::ElementFactory::make("videotestsrc")
@@ -191,6 +203,9 @@ fn realize_fake_playable(
         .unwrap();
     let queue = gst::ElementFactory::make("queue").build().unwrap();
     let elements = vec![src, convert, scale, rate, capsfilter, queue];
+    for (slot, element) in elements.iter().enumerate() {
+        element.set_property("name", capture_leg_element_name(leg_id, slot));
+    }
     pipeline
         .add_many(elements.iter())
         .map_err(|e| EngineError::Internal(format!("add fake leg: {e}")))?;
@@ -217,7 +232,7 @@ fn realizer_marking(signal_less: &'static [&'static str]) -> Arc<super::LegReali
         if signal_less.contains(&id) {
             Ok(None)
         } else {
-            realize_fake_playable(pipeline, switch, index).map(Some)
+            realize_fake_playable(pipeline, switch, id, index).map(Some)
         }
     })
 }
@@ -358,7 +373,7 @@ fn selected_capture_build_error_is_fatal_with_a_playable_fallback() {
                 "selected device is incompatible".to_string(),
             ))
         } else {
-            realize_fake_playable(pipeline, switch, index).map(Some)
+            realize_fake_playable(pipeline, switch, id, index).map(Some)
         }
     }));
     *engine.device_registry.lock().unwrap() = registry(vec![
@@ -702,4 +717,341 @@ async fn degraded_inputs_publish_a_notice_at_start() {
         saw_notice,
         "start publishes a degraded-input notice for hdmi"
     );
+}
+
+/// The PRODUCTION realize path stamps attributable names. The leg-realizer the
+/// behavior tests use stands in for a device, so this drives the real
+/// `name_capture_leg_elements` → `realize_capture_leg` chain instead: a change that
+/// stops stamping the spec, or stops honoring `ElementSpec::name`, silently breaks
+/// every degrade below and is caught here.
+#[test]
+fn the_production_realize_path_names_elements_for_attribution() {
+    if gst::init().is_err() {
+        eprintln!("SKIP production_realize_path_names_elements: gstreamer init failed");
+        return;
+    }
+    let Some((pipeline, switch)) = switch_pipeline() else {
+        eprintln!("SKIP production_realize_path_names_elements: fallbackswitch unavailable");
+        return;
+    };
+    let source = SourceSpec::build(InputKind::TestPattern {
+        resolution: Resolution::P1080,
+        framerate: Framerate::F30,
+    });
+    let mut spec = graph::build_capture_leg(&source, None, OUTPUT_CAPS);
+    name_capture_leg_elements(&mut spec, "/dev/video0");
+
+    let realized = realize_capture_leg(&pipeline, &switch, &spec, 0)
+        .expect("the capture leg realizes into the switch");
+    let head = realized.elements.first().expect("the leg owns elements");
+    assert_eq!(
+        attribute_bus_error(Some(head.upcast_ref())),
+        Some("/dev/video0".to_string()),
+        "an error against the element itself is attributed to its leg",
+    );
+    let pad = head
+        .static_pad("src")
+        .expect("the head element has a src pad");
+    assert_eq!(
+        attribute_bus_error(Some(pad.upcast_ref())),
+        Some("/dev/video0".to_string()),
+        "and so is one against a PAD, by walking the ownership chain up",
+    );
+    let _ = pipeline.set_state(gst::State::Null);
+}
+
+/// The seam every probed leg resolves its spec through stamps the names, so no
+/// production path can splice a leg the bus watch cannot attribute.
+#[test]
+fn the_probed_leg_spec_seam_always_stamps_the_names() {
+    if gst::init().is_err() {
+        eprintln!("SKIP probed_leg_spec_seam_stamps_names: gstreamer init failed");
+        return;
+    }
+    let overrides = Overrides::default();
+    let build = CaptureLegBuild {
+        out_caps: OUTPUT_CAPS,
+        intent: CaptureIntent::Explicit(SourceKind::Hdmi),
+        selected: Some("/dev/video0"),
+        overrides: &overrides,
+        platform: HardwareKind::Generic,
+        video: VideoCodec::X264,
+    };
+    let device = DiscoveredDevice::video("HDMI", "/dev/video0");
+
+    let spec = named_capture_leg_spec(&build, &device).expect("the HDMI leg spec resolves");
+
+    assert!(!spec.elements.is_empty(), "the leg has elements to name");
+    for (index, element) in spec.elements.iter().enumerate() {
+        assert_eq!(
+            element.name.as_deref(),
+            Some(capture_leg_element_name("/dev/video0", index).as_str()),
+            "element {index} carries its leg-scoped name",
+        );
+    }
+}
+
+// === post-splice bus errors (the mid-stream half of Todo 35) ===
+//
+// The pre-flight probe only guards the START decision. These drive a REAL
+// GStreamer `Error` message through the REAL `bus_loop` + `CaptureErrorRouter`,
+// which is the path a leg takes when it passes pre-flight and then crashes.
+
+/// Build a capture session over `devices` (all playable, so each leg passes
+/// pre-flight and IS spliced) and commit it as the live streaming session.
+fn streaming_engine(
+    devices: Vec<DiscoveredDevice>,
+) -> (Engine, tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>) {
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let bus = EventBus::new();
+    engine.set_bus(bus.clone());
+    let rx = bus.subscribe();
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() = registry(devices);
+
+    let session = engine
+        .build_session(&capture_start_params())
+        .expect("a playable capture start builds");
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.state = StreamState::Streaming;
+    }
+    (engine, rx)
+}
+
+/// The head element of a live capture leg — the object a real v4l2 failure names
+/// as its bus message's `src`.
+fn leg_head_element(engine: &Engine, id: &str) -> gst::Element {
+    engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .expect("a live session")
+        .legs
+        .iter()
+        .find(|l| l.id == id)
+        .unwrap_or_else(|| panic!("capture leg '{id}' is live"))
+        .elements
+        .first()
+        .expect("a capture leg owns its elements")
+        .clone()
+}
+
+/// Post one real `Error` message against `src` and run it through the real
+/// `bus_loop`, returning every error reason published.
+///
+/// A trailing EOS is the synchronization barrier: `bus_loop` drains the bus in
+/// order, so observing the terminal status EOS publishes proves the error ahead of
+/// it was already routed — no sleep, nothing timing-dependent.
+fn route_bus_error(
+    engine: &Engine,
+    rx: &mut tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>,
+    src: &gst::Element,
+    message: &str,
+) -> Vec<String> {
+    let gst_bus = gst::Bus::new();
+    gst_bus
+        .post(
+            gst::message::Error::builder(gst::ResourceError::Failed, message)
+                .src(src)
+                .build(),
+        )
+        .expect("post the capture error onto the test bus");
+    gst_bus
+        .post(gst::message::Eos::new())
+        .expect("post the EOS barrier onto the test bus");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let event_bus = engine.bus.get().cloned();
+        let router = CaptureErrorRouter::new(Arc::clone(&engine.inner));
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            bus_loop(
+                gst_bus,
+                event_bus,
+                StreamingLevelTap::default(),
+                router,
+                stop,
+            );
+        })
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reasons = Vec::new();
+    let mut reached_barrier = false;
+    while !reached_barrier && Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(env) => match &env.params {
+                Event::Error {
+                    reason: Some(reason),
+                    ..
+                } => reasons.push(reason.clone()),
+                Event::Status {
+                    streaming: false, ..
+                } => reached_barrier = true,
+                _ => {}
+            },
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    stop.store(true, Ordering::Release);
+    handle.join().expect("the bus loop thread joins");
+    assert!(
+        reached_barrier,
+        "the bus loop never drained the EOS barrier"
+    );
+    reasons
+}
+
+fn teardown_live_session(engine: &Engine) {
+    let session = engine.inner.lock().session.take();
+    if let Some(mut session) = session {
+        let _ = session.pipeline.set_state(gst::State::Null);
+        session.teardown();
+    }
+}
+
+/// A capture leg that fails AFTER passing pre-flight, while another capture leg is
+/// still live, degrades gracefully: it leaves the live pipeline, it is RECORDED
+/// degraded so the existing rejoin machinery owns its recovery, the operator gets
+/// the calm notice, and the raw GStreamer string never reaches the event stream.
+#[test]
+fn a_post_splice_capture_error_degrades_while_another_leg_is_live() {
+    if gst::init().is_err() {
+        eprintln!("SKIP a_post_splice_capture_error_degrades: gstreamer init failed");
+        return;
+    }
+    let (engine, mut rx) = streaming_engine(vec![
+        DiscoveredDevice::video("USB Capture", "usb"),
+        DiscoveredDevice::video("HDMI", "hdmi"),
+    ]);
+    let head = leg_head_element(&engine, "hdmi");
+
+    // The exact shape journalctl recorded on the board when /dev/video0 crashed
+    // moments after being spliced.
+    let raw = "Failed to allocate a buffer";
+    let reasons = route_bus_error(&engine, &mut rx, &head, raw);
+
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert!(
+            !session.legs.iter().any(|l| l.id == "hdmi"),
+            "the crashed leg is removed from the live pipeline",
+        );
+        assert!(
+            session.degraded_inputs.iter().any(|d| d == "hdmi"),
+            "and RECORDED degraded, so capture_rebind_tick can recover it",
+        );
+        assert!(
+            session.legs.iter().any(|l| l.id == "usb" && l.is_capture),
+            "the surviving capture leg keeps the stream up",
+        );
+    }
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("hdmi") && r.contains("streaming continues")),
+        "the operator gets the calm degraded notice, got: {reasons:?}",
+    );
+    assert!(
+        !reasons.iter().any(|r| r == raw),
+        "the raw GStreamer error must NOT reach the operator, got: {reasons:?}",
+    );
+
+    teardown_live_session(&engine);
+}
+
+/// The negative/regression case: the SAME failure with no other capture leg still
+/// surfaces as a genuine engine error, and the leg is neither torn down nor
+/// degraded. The only-source contract Todo 35 established is unchanged — a stream
+/// that requested a real capture is never silently reduced to the pattern fill.
+#[test]
+fn the_only_capture_leg_erroring_still_surfaces_the_engine_error() {
+    if gst::init().is_err() {
+        eprintln!("SKIP only_capture_leg_erroring_surfaces: gstreamer init failed");
+        return;
+    }
+    let (engine, mut rx) = streaming_engine(vec![DiscoveredDevice::video("HDMI", "hdmi")]);
+    let head = leg_head_element(&engine, "hdmi");
+
+    let raw = "Internal data stream error";
+    let reasons = route_bus_error(&engine, &mut rx, &head, raw);
+
+    assert!(
+        reasons.iter().any(|r| r == raw),
+        "the raw engine error still reaches the operator, got: {reasons:?}",
+    );
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().unwrap();
+    assert!(
+        session.legs.iter().any(|l| l.id == "hdmi"),
+        "the only real source is NOT silently torn down",
+    );
+    assert!(
+        session.degraded_inputs.is_empty(),
+        "and it is NOT silently degraded",
+    );
+    drop(inner);
+
+    teardown_live_session(&engine);
+}
+
+/// The unification proof: a leg degraded through the BUS-ERROR path is picked up
+/// and re-spliced by `capture_rebind_tick`'s EXISTING rejoin logic. The registry is
+/// UNCHANGED throughout — a fixed SoC HDMI-RX never leaves it, which is exactly why
+/// the pre-fix code could not recover: the leg was absent from `degraded_inputs`,
+/// so `plan_rejoins` never considered it and every switch answered "device not
+/// found" until an unrelated hotplug event happened by.
+#[test]
+fn a_bus_error_degraded_leg_rejoins_through_the_existing_rebind_tick() {
+    if gst::init().is_err() {
+        eprintln!("SKIP bus_error_degraded_leg_rejoins: gstreamer init failed");
+        return;
+    }
+    let (engine, mut rx) = streaming_engine(vec![
+        DiscoveredDevice::video("USB Capture", "usb"),
+        DiscoveredDevice::video("HDMI", "hdmi"),
+    ]);
+    let head = leg_head_element(&engine, "hdmi");
+    route_bus_error(&engine, &mut rx, &head, "Failed to allocate a buffer");
+    assert!(
+        engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .degraded_inputs
+            .iter()
+            .any(|d| d == "hdmi"),
+        "the bus-error degrade recorded the leg",
+    );
+
+    engine.capture_rebind_tick();
+
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert!(
+            session.legs.iter().any(|l| l.id == "hdmi" && l.is_capture),
+            "the recovered leg is re-spliced by the existing rejoin machinery",
+        );
+        assert!(
+            !session.degraded_inputs.iter().any(|d| d == "hdmi"),
+            "and is no longer recorded degraded",
+        );
+    }
+    let rejoin_notices = drain_error_reasons(&mut rx);
+    assert!(
+        rejoin_notices
+            .iter()
+            .any(|r| r.contains("hdmi") && r.contains("rejoined")),
+        "the rejoin publishes the SAME notice a hotplug return does, got: {rejoin_notices:?}",
+    );
+
+    teardown_live_session(&engine);
 }

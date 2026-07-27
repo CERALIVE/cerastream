@@ -497,7 +497,7 @@ struct BufferingState {
 pub struct Engine {
     cfg: Mutex<Config>,
     platform: HardwareKind,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
     bus: OnceLock<EventBus>,
     origin: Instant,
     /// On-demand WebRTC remote-preview sessions: the concurrent cap, signaling
@@ -577,11 +577,11 @@ impl Engine {
         Self {
             cfg: Mutex::new(cfg),
             platform,
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 session: None,
                 state: StreamState::Idle,
                 counter: 0,
-            }),
+            })),
             bus: OnceLock::new(),
             origin: Instant::now(),
             remote_preview: Mutex::new(RemoteSessionManager::with_capacity(max_remote)),

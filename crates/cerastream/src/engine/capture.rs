@@ -14,7 +14,7 @@ use cerastream_ipc::error::EngineError;
 
 use super::capture_resilience::LegReadiness;
 use super::devices::{capture_family_from_caps, CaptureFamily};
-use super::encode::{link, make};
+use super::encode::{link, make, make_from_spec};
 use super::hardware::{source_kind_from_pipeline, TEST_PATTERN_ALIASES};
 use super::probe::resolve_leg_decoder;
 
@@ -224,7 +224,7 @@ pub(crate) fn realize_capture_leg(
 ) -> Result<RealizedCaptureLeg, EngineError> {
     let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len());
     for spec in &leg.elements {
-        let element = make(&spec.factory)?;
+        let element = make_from_spec(spec)?;
         for (key, value) in &spec.props {
             if key == "caps" {
                 let parsed = gst::Caps::from_str(value)

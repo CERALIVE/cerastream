@@ -54,6 +54,7 @@ cerastream/
 │       │   ├── transport.rs                  # transport-config + reconnect arming
 │       │   ├── audio.rs · network.rs         # program/silence audio + rtmp/srt ingest legs
 │       │   ├── capture.rs · devices.rs       # capture-leg splicing + device→InputKind wiring
+│       │   ├── capture_rebind.rs             # hotplug leg reconcile tick (+ bus_error/: post-splice degrade)
 │       │   ├── encode.rs · pipeline.rs       # encode-tail + bitrate/bus loops + leg/switch wiring
 │       │   ├── hardware.rs · probe.rs        # platform/codec resolve + GOP/codec probes
 │       │   └── buffering.rs                  # spool build + drain/buffering/liveness ticks
@@ -293,6 +294,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | HAL `supported_source_kinds()` + `bitrate_range` | `crates/cerastream-hal/src/types.rs` — `Capabilities` struct exposes `supported_source_kinds: Vec<SourceKind>` and `bitrate_range: RangeInclusive<u32>`; `PlatformProfile` is the per-board static source of truth |
 | Registry-backed `list_devices()` | `crates/cerastream/src/engine.rs` — `list_devices` wired to `DeviceRegistry` (not hardcoded stubs). The registry is `Arc<std::sync::Mutex<DeviceRegistry>>` (engine `device_registry()` accessor); the daemon STARTS the `GstDeviceMonitor` in `crates/cerastream/src/run.rs` (`DeviceMonitor::start(engine.device_registry(), …)`) so its worker thread commits real hardware into the SAME registry — without that start the list is always empty on-device. The registry snapshot is projected to the wire in ONE batch by `engine::devices::map_devices` so identical product names de-duplicate by stable identity, never enumeration order. |
 | Device naming / transport / stable identity (Todo 20) | `crates/cerastream-core/src/sources/naming.rs` — the PURE UI-identity projection of `DiscoveredDevice` (mirrors `graph::device_selection`): `product_name` (real ALSA card / display name, generic-label filtered, `#N`-deduped by `stable_id`), `transport` (`usb`/`hdmi`/`bluetooth`/`onboard` from driver/bus hints), and `stable_id` (`usb:<vid>:<pid>[:serial|@port]`, NEVER the reorder-fragile node index). Batch entry `resolve_identities(&[DiscoveredDevice])`. Wire enums live in `crates/cerastream-ipc/src/device_class.rs` (`CaptureDeviceKind` + `DeviceTransport`); the three additive `CaptureDevice` fields ride both `list-devices` and the `device` event. Additive/unpublished — the bindings publish + CeraUI consumption is Todo 22. |
+| Post-splice capture-leg failure (bus error → degrade, not a raw toast) | `crates/cerastream/src/engine/capture_rebind/bus_error.rs` (`named_capture_leg_spec` · `attribute_bus_error` · `plan_bus_error` · `CaptureErrorRouter`), wired at `engine/pipeline.rs::bus_loop` + `engine/lifecycle.rs::spawn_threads`; shared writer `Session::degrade_capture_leg` in `capture_rebind.rs`. See "CAPTURE-LEG BUS ERRORS" below |
 | Per-device capture intent | `crates/cerastream/src/engine/capture.rs` + `capture_rebind.rs` — an explicit `start.pipeline` family is retained for the effective selected device only. Non-selected initial and hotplug-rebound fallback legs resolve `Auto` from their own probed caps, so heterogeneous raw + MJPEG registries never force the raw leg through `image/jpeg`. The selected device's construction/resolution error remains fatal; unselected incompatible devices remain skippable. Signal-less readiness keeps the separate degrade policy below. |
 | Hardware-platform auto-detect | `crates/cerastream/src/engine.rs` — `detect_hardware_kind` probes `/proc/device-tree/compatible` FIRST (reliable `rockchip,rk3588` marker, present even when `model` omits it — e.g. Radxa ROCK 5B+), then `/proc/device-tree/model`, then DMI. Fail-safe to `Generic`. Mirrors CeraUI `isRealDevice()` compatible-first rule. |
 
@@ -546,12 +548,90 @@ the `SrtlaFeed` budget, that `Direct` still fails fast, and — via a real in-pr
 libsrt listener — reads `SRTO_CONNTIMEO` back off the live socket for each role.
 Reverting the `set_flag` call makes that round-trip read 3000 ms and fail.
 
+## CAPTURE-LEG BUS ERRORS (post-splice degrade, 2026-07-27) [EXISTS]
+
+Todo 35 gave a capture leg two graceful paths: excluded at start when the pre-flight
+probe finds no frame, and torn down mid-stream when its device VANISHES from the
+hotplug registry. A leg that PASSES pre-flight, is spliced, and THEN fails had
+neither, and that gap was hit on the board.
+
+The pre-flight probe realizes a leg's spec into a throwaway pipeline and then
+realizes the SAME spec again into the program graph (the deliberate double-open,
+mirroring `probe_alsa_open` → `attach_device_audio`). A `v4l2src` can lose the
+buffer-allocation race in that re-open window: `journalctl` recorded `Failed to
+allocate a buffer … gst_v4l2src_create() … Internal data stream error … streaming
+stopped, reason error (-5)` for `/dev/video0` seconds after it was declared playable.
+
+`bus_loop` was the only handler, and it had no idea which leg an error came from and
+no access to session state. So the operator got the raw GStreamer string as a generic
+`CaptureVideoError` on a stream that was still healthy on its other leg — and, worse,
+the leg never entered `Session::degraded_inputs`. That list is what `plan_rejoins`
+iterates, and the hotplug teardown was its only writer; **an onboard HDMI-RX never
+leaves the registry** (losing cable signal is not a device-vanish event), so nothing
+could ever record it. The leg sat in an untracked limbo and every `switch-input` to it
+answered `device not found` for ~90 s.
+
+`engine/capture_rebind/bus_error.rs` unifies the two paths. It is a SUBMODULE of
+`capture_rebind` on purpose: this is the same reconciliation that tick performs, with
+a different trigger. `Session::degrade_capture_leg` is the single writer both share
+(teardown + record in `degraded_inputs`); recovery is then the EXISTING rejoin
+machinery, unchanged.
+
+- **Attribution is by ELEMENT NAME.** Every capture-leg element is named
+  `capleg:<leg-id>:<n>` (`bus_error::named_capture_leg_spec` — the single seam
+  `realize_capture_leg_probed` resolves a spec through, so a leg cannot be probed or
+  spliced unattributable). The names ride the `ElementSpec`, applied by
+  `encode::make_from_spec` BEFORE the element is parented, because
+  `gst_object_set_name` fails on a parented object. A bus message's `src` is walked up
+  its ownership chain, so an error against a pad resolves to its element's leg — and
+  the leg id in the name makes the raw log line self-describing too.
+- **Name, not element identity — this is load-bearing.** A failing leg commonly posts
+  a SECOND error (the source's own failure, then its queue's `Internal data stream
+  error`), and a concurrent hotplug reconcile can tear the leg down between a message
+  being posted and popped. In both cases the leg is already out of `Session::legs`;
+  an identity match would miss it and republish the raw error, undoing the calm notice.
+- **Fatal vs degradable** mirrors `plan_capture_start`: an unattributable error
+  (encoder/mux/transport/audio) surfaces verbatim; an attributable one degrades ONLY
+  while another capture leg is still live; the ONLY live capture leg surfaces
+  (the only-source contract is unchanged — test-pattern legs never count, so a real
+  capture is never silently reduced to colour bars); an already-degraded leg publishes
+  nothing. `Surface` means what it always meant — publish and let the supervisor own
+  teardown (ADR-0002); no new termination behaviour.
+- **Concurrency:** the bus thread now holds an `Arc<Mutex<Inner>>` — the SAME lock the
+  run-loop ticks take — so a bus-error degrade and a `capture_rebind_tick` degrade are
+  serialized and cannot double-process a leg. The lock covers decision + teardown +
+  bookkeeping only; the notice is published after release, matching the ticks' shape.
+- **Recovery bound (pre-existing):** governed by `REBIND_ATTEMPT_BUDGET` (5 probes per
+  device, reset only on a successful rejoin), deliberately unchanged here.
+- **Operator copy is a CeraUI concern.** CeraUI resolves the toast from the error
+  `code` alone, and the calm notice reuses `CaptureVideoError`, so both still render
+  the same string. What this fixes engine-side is that the alarming event is no longer
+  EMITTED for a degradable leg. Splitting them on screen needs a CeraUI change.
+
+Regression lock (`engine/tests/capture_resilience.rs`): the naming seam always stamps;
+the production realize path is attributable from an element AND from a pad; a
+post-splice error with a live peer degrades and suppresses the raw string; the
+only-source error still surfaces and neither tears down nor degrades the leg; and a
+bus-error-degraded leg rejoins through the untouched `capture_rebind_tick` with the
+registry never changing. Each link fails red when its half of the fix is removed.
+
+Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §6.
+
 ## ANTI-PATTERNS
 
 - **Never leave `SRTO_CONNTIMEO` at libsrt's default** — 3000 ms is shorter than the
   SRTLA registration handshake and made ~half of all stream starts fail. Keep the
   `SrtlaFeed` budget above the measured registration latency and below CeraUI's 10 s
   `start` RPC deadline (see "SRT CONNECT TIMEOUT").
+- **Never drop a capture leg without recording it in `Session::degraded_inputs`** —
+  that list is the ONLY input to `plan_rejoins`, so a leg torn out without it is
+  unrecoverable for the whole session and answers `device not found` on every switch.
+  Go through `Session::degrade_capture_leg`, never a bare `teardown_capture_leg`.
+- **Never bypass `bus_error::named_capture_leg_spec`** when resolving a capture-leg
+  spec, and never name a capture-leg element after it has been added to a bin —
+  `gst_object_set_name` fails on a parented object, so the leg would splice with an
+  anonymous name and its later failures would surface raw instead of degrading
+  (see "CAPTURE-LEG BUS ERRORS").
 - **No 7th crate without written justification** in the PR description (six is the
   ceiling — see `docs/CRATES.md`). Update `docs/CRATES.md` + `docs/ARCHITECTURE.md` §1
   if the set ever changes.
