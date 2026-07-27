@@ -37,6 +37,43 @@ const REAP_POLL: Duration = Duration::from_micros(100);
 /// resolve, `-2` socket, `-4` sockopt) so operator logs name the failing step.
 pub(crate) const ERR_REAPER_SPAWN: i32 = -20;
 
+/// `SRTO_CONNTIMEO` for [`SrtRole::Direct`] (ms) — libsrt's own caller default,
+/// pinned here so the budget is ours rather than a library default that can move
+/// under us. A direct connect waits on nothing but the ingest server: libsrt
+/// re-sends the induction request every 250 ms inside the window, so 3 s is a
+/// dozen attempts. Keeping it short is deliberate — an unreachable ingest host
+/// must still surface to the operator quickly.
+const DIRECT_CONNECT_TIMEOUT_MS: i32 = 3_000;
+
+/// `SRTO_CONNTIMEO` for [`SrtRole::SrtlaFeed`] (ms).
+///
+/// The loopback socket does not hand-shake with `srtla_send`'s local listener; it
+/// hand-shakes end-to-end with the SRT socket `srtla_rec` creates on the far side,
+/// and that socket does not exist until the SRTLA group is registered. Measured on
+/// hardware against three correlated logs (`ceralive.service`, `cerastream.service`,
+/// `srtla_rec` stdout): the first registration attempt ALWAYS fails (`No group
+/// found`), a retry ~1 s later succeeds, and the downstream `Created SRT socket`
+/// lands a consistent 2.6–2.7 s after the first attempt. libsrt's 3000 ms caller
+/// default therefore left the real handshake ~300 ms of margin, and roughly half of
+/// all stream starts died on `SRT_REJ_TIMEOUT` (reason 16).
+///
+/// The budget is bounded from BOTH ends, which is what picks 6 s:
+///
+/// * **Floor** — the measured 2.7 s registration plus ~3 s, enough to absorb one
+///   further ~1 s registration retry under loss AND a handshake over a lossy
+///   high-RTT bond. That is ~11× the margin the 3000 ms default allowed.
+/// * **Ceiling** — CeraUI abandons the `start` JSON-RPC call after 10 s (the
+///   `@ceralive/cerastream` client default, which the streaming backend does not
+///   override). A budget at or near that deadline would make the CLIENT time out
+///   first on every failed connect, replacing the real SRT reject reason with an
+///   opaque RPC timeout — strictly worse observability than the bug being fixed.
+///
+/// The only cost is on failure, and it stays inside both limits: an unreachable
+/// `srtla_send` is reported in 6 s instead of 3 s, still ~4 s inside CeraUI's
+/// deadline. On the reconnect path this blocks the supervision thread for up to 6 s,
+/// far inside the unit's `WatchdogSec=90`.
+const SRTLA_FEED_CONNECT_TIMEOUT_MS: i32 = 6_000;
+
 /// Which named configuration of [`SrtTransport`] this is. Behaviourally identical
 /// SRT senders; the variant preserves the `SrtlaFeed` seam (ADR-0001 §c).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +92,20 @@ impl SrtRole {
         match self {
             Self::Direct => "SrtDirect",
             Self::SrtlaFeed => "SrtlaFeed",
+        }
+    }
+
+    /// The `SRTO_CONNTIMEO` budget (ms) this role's `srt_connect` runs under.
+    ///
+    /// The ROLE is the authority, not the config: only `SrtlaFeed` sits behind the
+    /// SRTLA registration handshake, so only it needs to outlast it. Deriving the
+    /// budget here — rather than from the endpoint or a `TransportConfig` field —
+    /// makes it impossible for the timeout and the transport actually in use to
+    /// drift apart.
+    pub(crate) fn connect_timeout_ms(self) -> i32 {
+        match self {
+            Self::Direct => DIRECT_CONNECT_TIMEOUT_MS,
+            Self::SrtlaFeed => SRTLA_FEED_CONNECT_TIMEOUT_MS,
         }
     }
 }
@@ -291,8 +342,9 @@ impl Transport for SrtTransport {
         // the chunk size must match what `connect` hands SRTO_PAYLOADSIZE. With
         // FEC off this is the configured `payload_size` unchanged.
         let payload_size = cfg.effective_payload_size();
+        let connect_timeout_ms = self.role.connect_timeout_ms();
         self.start_inner(|| {
-            let socket = srt::connect(cfg)?;
+            let socket = srt::connect(cfg, connect_timeout_ms)?;
             Ok(SrtHandle::Live {
                 socket,
                 payload_size,
@@ -443,6 +495,99 @@ impl SrtTransport {
 
     fn reaper_thread_id(&self) -> ThreadId {
         self.reaper.thread_id
+    }
+
+    /// The live `SRTSOCKET`, so a test can read back a sockopt the real connect
+    /// path applied through the real slot.
+    fn live_socket(&self) -> Option<ffi::SRTSOCKET> {
+        match self.state.read().as_deref() {
+            Some(SrtHandle::Live { socket, .. }) => Some(*socket),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod connect_timeout_tests {
+    use super::*;
+    use crate::srt::read_i32_flag;
+    use crate::srt::test_listener::Listener;
+    use crate::transport::TransportConfig;
+
+    /// The SRTLA registration latency measured on hardware: `srtla_rec` creates the
+    /// downstream SRT socket a consistent 2.6–2.7 s after `srtla_send`'s first
+    /// (always-failing) group-registration attempt.
+    const MEASURED_SRTLA_REGISTRATION_MS: i32 = 2_700;
+
+    /// Slack the handshake needs ON TOP of registration: one further ~1 s
+    /// registration retry under loss, plus a handshake over a lossy high-RTT bond.
+    const HANDSHAKE_HEADROOM_MS: i32 = 3_000;
+
+    /// CeraUI abandons the `start` JSON-RPC call at this deadline (the
+    /// `@ceralive/cerastream` client default, not overridden by its streaming
+    /// backend). A connect budget that reaches it makes the client time out first,
+    /// hiding the real SRT reject reason behind an opaque RPC timeout.
+    const CERAUI_START_RPC_DEADLINE_MS: i32 = 10_000;
+
+    #[test]
+    fn srtla_feed_budget_is_bounded_at_both_ends() {
+        let budget = SrtRole::SrtlaFeed.connect_timeout_ms();
+        assert!(
+            budget >= MEASURED_SRTLA_REGISTRATION_MS + HANDSHAKE_HEADROOM_MS,
+            "SrtlaFeed budget {budget} ms leaves too little margin over the measured \
+             {MEASURED_SRTLA_REGISTRATION_MS} ms SRTLA registration — libsrt's 3000 ms \
+             default is exactly what made stream starts fail on SRT_REJ_TIMEOUT"
+        );
+        assert!(
+            budget < CERAUI_START_RPC_DEADLINE_MS,
+            "SrtlaFeed budget {budget} ms reaches CeraUI's {CERAUI_START_RPC_DEADLINE_MS} ms \
+             start deadline — the client would time out before the engine can report why"
+        );
+    }
+
+    #[test]
+    fn direct_keeps_the_fast_fail_budget() {
+        assert_eq!(
+            SrtRole::Direct.connect_timeout_ms(),
+            3_000,
+            "a direct connect waits on no registration step; it must keep failing fast"
+        );
+        assert!(SrtRole::Direct.connect_timeout_ms() < SrtRole::SrtlaFeed.connect_timeout_ms());
+    }
+
+    /// End-to-end proof that the role's budget reaches the socket: connect each role
+    /// to a real in-process SRT listener through the real `Transport::start`, then
+    /// read `SRTO_CONNTIMEO` back off the live socket. Before the fix both roles read
+    /// libsrt's 3000 ms default because the option was never set.
+    #[test]
+    fn each_role_applies_its_connect_timeout_to_the_live_socket() {
+        for role in [SrtRole::SrtlaFeed, SrtRole::Direct] {
+            // Tear the pair down BEFORE asserting: the listener's drain thread only
+            // unblocks once the sender's socket is closed, so a failed assertion
+            // between the two would deadlock instead of reporting.
+            let applied = {
+                let listener = Listener::bind();
+                let transport = SrtTransport::new(role).expect("reaper thread must spawn");
+                let cfg = TransportConfig::loopback(listener.port).with_latency_ms(200);
+                transport
+                    .start(&cfg)
+                    .expect("connect to in-process listener");
+                let sock = transport.live_socket().expect("a live socket after start");
+                let applied = read_i32_flag(sock, ffi::SRT_SOCKOPT_SRTO_CONNTIMEO)
+                    .expect("SRTO_CONNTIMEO is readable on a live socket");
+                drop(transport);
+                drop(listener);
+                applied
+            };
+
+            assert_eq!(
+                applied,
+                role.connect_timeout_ms(),
+                "{} connected with SRTO_CONNTIMEO={applied} ms, not its {} ms budget",
+                role.name(),
+                role.connect_timeout_ms()
+            );
+        }
     }
 }
 

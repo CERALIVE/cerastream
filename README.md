@@ -108,6 +108,16 @@ and the encoder bitrate is clamped to `max(target, min_kbps, 1)` at all three wr
 sites so it can never be set to 0. See `AGENTS.md §ROBUSTNESS FIXES` and
 `docs/adr/ADR-0001-transport-boundary.md §Transport lifecycle` for details.
 
+**SRT connect timeout (2026-07-27):** `srt::connect` now sets `SRTO_CONNTIMEO`
+explicitly instead of inheriting libsrt's 3000 ms caller default, as a **per-role**
+budget (`SrtRole::connect_timeout_ms`: `Direct` 3000 ms, `SrtlaFeed` 6000 ms). The
+srtla path could not make the default: `srtla_rec` creates the downstream SRT socket
+a measured 2.6–2.7 s after registration begins, leaving the real handshake ~300 ms
+and failing roughly half of all stream starts with `SRT_REJ_TIMEOUT` (reason 16).
+`Direct` keeps the short budget because it waits on no registration step. See
+`AGENTS.md §SRT CONNECT TIMEOUT` and
+[`crates/cerastream-transport/README.md`](crates/cerastream-transport/README.md).
+
 ### CLI
 
 ```bash

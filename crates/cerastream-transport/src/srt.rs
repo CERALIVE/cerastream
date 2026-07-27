@@ -206,7 +206,10 @@ fn set_fec_filter(
 /// or a [`TransportError::Connect`] carrying the SRT reject reason (or a negative
 /// local-setup code: `-1` resolve, `-2` socket create, `-4` sockopt) so the
 /// reconnect controller can classify it.
-pub fn connect(cfg: &TransportConfig) -> Result<ffi::SRTSOCKET, TransportError> {
+///
+/// `timeout_ms` is applied to `SRTO_CONNTIMEO` before `srt_connect`. This module
+/// owns no policy for it — the caller's `SrtRole::connect_timeout_ms` does.
+pub fn connect(cfg: &TransportConfig, timeout_ms: i32) -> Result<ffi::SRTSOCKET, TransportError> {
     ensure_startup()?;
 
     // Resolve host:port (getaddrinfo under the hood), like ceracoder's AF_UNSPEC
@@ -229,6 +232,10 @@ pub fn connect(cfg: &TransportConfig) -> Result<ffi::SRTSOCKET, TransportError> 
         // SRTO_MAXBW = 0 (auto, input-rate based) + SRTO_OHEADBW overhead, guarded
         // by SRT_MAX_OHEAD > 0 exactly as the C `#if`.
         let setup = (|| -> Result<(), i32> {
+            // Never left at libsrt's 3000 ms default: the srtla path cannot make it
+            // (the far-side SRT socket appears only ~2.7 s in), so the default failed
+            // roughly half of all stream starts on SRT_REJ_TIMEOUT.
+            set_flag(sock, ffi::SRT_SOCKOPT_SRTO_CONNTIMEO, &timeout_ms)?;
             let max_bw: i64 = 0;
             set_flag(sock, ffi::SRT_SOCKOPT_SRTO_MAXBW, &max_bw)?;
             let ohead: i32 = SRT_MAX_OHEAD;
@@ -595,6 +602,30 @@ mod fec_tests {
             err, -14,
             "a failed SRTO_PACKETFILTER surfaces its error code"
         );
+    }
+}
+
+/// Read back a scalar socket option from a live socket, so a test can prove what
+/// [`connect`] actually applied rather than what it was asked to apply. Test-gated
+/// and next to the FFI it wraps — production reads only `SRTO_SNDDATA`.
+#[cfg(test)]
+pub(crate) fn read_i32_flag(sock: ffi::SRTSOCKET, opt: ffi::SRT_SOCKOPT) -> Result<i32, i32> {
+    let mut val: c_int = 0;
+    let mut len = std::mem::size_of::<c_int>() as c_int;
+    // SAFETY: `sock` is a live SRT socket and `val` is the `int` width every
+    // scalar SRTO_* option this helper is used with expects.
+    let rc = unsafe {
+        ffi::srt_getsockflag(
+            sock,
+            opt,
+            std::ptr::addr_of_mut!(val).cast::<c_void>(),
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(val)
+    } else {
+        Err(rc)
     }
 }
 
