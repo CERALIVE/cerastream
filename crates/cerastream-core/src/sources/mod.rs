@@ -35,7 +35,8 @@ pub use dv_timings::{
 };
 pub use event::{DeviceEvent, EventSink, NullSink};
 pub use naming::{
-    device_transport, product_name, resolve_identities, stable_identity, DeviceIdentity, Transport,
+    device_transport, product_name, resolve_identities, stable_identity, uvc_device_selector,
+    DeviceIdentity, Transport,
 };
 pub use reconnect::{
     drive_source_reconnect, Clock, RealClock, SourceReconnectOutcome, SourceStartAttempt,

@@ -233,6 +233,40 @@ pub fn stable_identity(device: &DiscoveredDevice) -> Option<String> {
         .map(|port| format!("port:{port}"))
 }
 
+/// The `libuvch264src` `index` property value that selects THIS device, or `None`
+/// when the device exposes no attribute the element can match on.
+///
+/// `libuvch264src` does not open a `/dev/videoN` node — it drives the USB device
+/// through libuvc, so a v4l2 path means nothing to it. Its `index` property is a
+/// device SELECTOR accepting an ordinal (`"0"`), `"vid:pid"`, `"serial:<sn>"`, or
+/// `"bus:<bus>:<addr>"`, and it defaults to ordinal `"0"` — **whichever UVC device
+/// libuvc happens to enumerate first**, which has nothing to do with the operator's
+/// pick. On a board with a second UVC device attached that default silently opens
+/// the wrong camera; if that camera exposes no H.264/H.265 format the leg dies
+/// `not-negotiated`, and if it does, the operator streams the wrong picture.
+///
+/// **`vid:pid` is the only form derivable from what we already know**, and that is
+/// a measured constraint, not a preference: `DiscoveredDevice::serial` carries
+/// GStreamer's udev-style `ID_SERIAL` (`DJI_DJIPocket3_123456789ABCDEF`), whereas
+/// libuvc matches the bare USB `iSerialNumber` (`123456789ABCDEF`). Passing the
+/// former as `serial:…` is not merely weaker — the element answers
+/// `No UVC device matching "serial:DJI_DJIPocket3_123456789ABCDEF"` and the leg
+/// fails outright. `bus:<bus>:<addr>` needs libusb's runtime bus/address, which the
+/// probe never sees (`PlatformHints::bus` holds the physical port path
+/// `usb-fc880000.usb-1`, a different namespace).
+///
+/// KNOWN BOUND: two attached cameras of the SAME model share a `vid:pid`, so the
+/// element still picks the first of that pair. That is strictly narrower than
+/// today's "first UVC device of ANY model" and is the most precise selector the
+/// available data supports; widening it needs libuvc's own serial on the probe.
+#[must_use]
+pub fn uvc_device_selector(device: &DiscoveredDevice) -> Option<String> {
+    let hints = &device.platform_hints;
+    let vid = normalize_hex_id(hints.vendor_id.as_deref())?;
+    let pid = normalize_hex_id(hints.product_id.as_deref())?;
+    Some(format!("{vid}:{pid}"))
+}
+
 /// Product-name candidates in preference order for the device's kind.
 fn name_candidates(device: &DiscoveredDevice) -> Vec<String> {
     let mut candidates = Vec::new();
@@ -404,6 +438,85 @@ mod tests {
         assert_eq!(
             device_transport(&DiscoveredDevice::audio("Mic", "hw:9")),
             None
+        );
+    }
+
+    // === libuvc device selector =============================================
+
+    /// The DJI Osmo Pocket 3 as the RK3588 board enumerates it: a UVC H.264
+    /// camera whose GStreamer `serial` is udev's `ID_SERIAL`, NOT the bare USB
+    /// `iSerialNumber` libuvc matches on.
+    fn osmo_pocket() -> DiscoveredDevice {
+        DiscoveredDevice::new(
+            DeviceKind::Video,
+            "DJIPocket3: OsmoPocket3",
+            Some("/dev/video3".to_string()),
+            Some("DJI_DJIPocket3_123456789ABCDEF".to_string()),
+        )
+        .with_hints(PlatformHints {
+            api: Some("v4l2".to_string()),
+            driver: Some("uvcvideo".to_string()),
+            bus: Some("usb-fc880000.usb-1".to_string()),
+            vendor_id: Some("2ca3".to_string()),
+            product_id: Some("0023".to_string()),
+            object_path: None,
+        })
+    }
+
+    #[test]
+    fn uvc_selector_is_the_vendor_product_pair() {
+        assert_eq!(
+            uvc_device_selector(&osmo_pocket()).as_deref(),
+            Some("2ca3:0023")
+        );
+    }
+
+    #[test]
+    fn uvc_selector_normalizes_hex_case_and_prefix() {
+        let device = osmo_pocket().with_hints(PlatformHints {
+            vendor_id: Some("0x2CA3".to_string()),
+            product_id: Some("0X0023".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            uvc_device_selector(&device).as_deref(),
+            Some("2ca3:0023"),
+            "a 0x-prefixed / upper-case id must produce the same selector"
+        );
+    }
+
+    #[test]
+    fn uvc_selector_is_none_without_a_vendor_product_pair() {
+        // Half a pair is not a selector: emitting `2ca3:` would match nothing and
+        // fail the leg outright, which is strictly worse than the element default.
+        for hints in [
+            PlatformHints {
+                vendor_id: Some("2ca3".to_string()),
+                ..Default::default()
+            },
+            PlatformHints {
+                product_id: Some("0023".to_string()),
+                ..Default::default()
+            },
+            PlatformHints::default(),
+        ] {
+            assert_eq!(uvc_device_selector(&osmo_pocket().with_hints(hints)), None);
+        }
+    }
+
+    #[test]
+    fn uvc_selector_never_uses_the_gstreamer_serial() {
+        // Measured on hardware: libuvc matches the bare USB iSerialNumber, so the
+        // udev-style ID_SERIAL GStreamer reports here answers
+        // `No UVC device matching "serial:DJI_DJIPocket3_..."` and kills the leg.
+        let selector = uvc_device_selector(&osmo_pocket()).expect("selector");
+        assert!(
+            !selector.contains("serial"),
+            "selector must not be a serial: form, got {selector}"
+        );
+        assert!(
+            !selector.contains("DJI_DJIPocket3"),
+            "the GStreamer ID_SERIAL must never reach the element, got {selector}"
         );
     }
 

@@ -28,13 +28,13 @@ fn fixture(name: &str) -> GraphSpec {
 fn uvc_source(codec_h265: bool) -> SourceSpec {
     if codec_h265 {
         SourceSpec::build(InputKind::UvcH265 {
-            index: Some(0),
+            index: Some("0".to_string()),
             resolution: Some(Resolution::P1080),
             framerate: Some(Framerate::F30),
         })
     } else {
         SourceSpec::build(InputKind::UvcH264 {
-            index: Some(0),
+            index: Some("0".to_string()),
             resolution: Some(Resolution::P1080),
             framerate: Some(Framerate::F30),
             profile_high: false,

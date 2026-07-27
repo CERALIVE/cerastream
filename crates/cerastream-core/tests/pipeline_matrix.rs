@@ -127,7 +127,7 @@ fn render_graph(g: &GraphSpec) -> String {
 /// index-0 dual-codec source (matches the engine's passthrough eligibility path).
 fn uvc_h264_source() -> SourceSpec {
     SourceSpec::build(InputKind::UvcH264 {
-        index: Some(0),
+        index: Some("0".to_string()),
         resolution: Some(Resolution::P1080),
         framerate: Some(Framerate::F30),
         profile_high: false,

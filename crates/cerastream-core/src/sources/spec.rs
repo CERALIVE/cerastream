@@ -47,18 +47,18 @@ pub enum InputKind {
         resolution: Option<Resolution>,
         framerate: Option<Framerate>,
     },
-    /// UVC hardware-H.264 camera (`libuvch264src`). `profile_high` adds
-    /// `profile=high` to the negotiated caps (the N100 path).
+    /// UVC hardware-H.264 camera (`libuvch264src`); `profile_high` adds
+    /// `profile=high` to the caps (N100). `index`: [`crate::sources::uvc_device_selector`].
     UvcH264 {
-        index: Option<u32>,
+        index: Option<String>,
         resolution: Option<Resolution>,
         framerate: Option<Framerate>,
         profile_high: bool,
     },
     /// UVC hardware-H.265 camera (same dual-codec `libuvch264src` element as
-    /// [`InputKind::UvcH264`], negotiated to `video/x-h265`; no `profile=high`).
+    /// [`InputKind::UvcH264`], `video/x-h265`, no `profile=high`; same `index`).
     UvcH265 {
-        index: Option<u32>,
+        index: Option<String>,
         resolution: Option<Resolution>,
         framerate: Option<Framerate>,
     },
@@ -182,7 +182,7 @@ impl SourceSpec {
             } => {
                 let mut src = ElementSpec::new("libuvch264src").with_role(Role::VideoSource);
                 if let Some(i) = index {
-                    src = src.prop("index", i.to_string());
+                    src = src.prop("index", i.clone());
                 }
                 match h264_caps(*resolution, *framerate, *profile_high) {
                     Some(caps) => Self {
@@ -202,7 +202,7 @@ impl SourceSpec {
             } => {
                 let mut src = ElementSpec::new("libuvch264src").with_role(Role::VideoSource);
                 if let Some(i) = index {
-                    src = src.prop("index", i.to_string());
+                    src = src.prop("index", i.clone());
                 }
                 match h265_caps(*resolution, *framerate) {
                     Some(caps) => Self {
@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn uvc_h264_negotiates_h264_caps_with_optional_profile() {
         let plain = SourceSpec::build(InputKind::UvcH264 {
-            index: Some(0),
+            index: Some("0".to_string()),
             resolution: Some(Resolution::P720),
             framerate: Some(Framerate::F30),
             profile_high: false,
@@ -494,7 +494,7 @@ mod tests {
     #[test]
     fn uvc_h265_caps_emits_h265_media_type() {
         let s = SourceSpec::build(InputKind::UvcH265 {
-            index: Some(0),
+            index: Some("0".to_string()),
             resolution: Some(Resolution::P1080),
             framerate: Some(Framerate::F30),
         });

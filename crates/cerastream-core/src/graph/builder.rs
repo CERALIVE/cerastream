@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn uvc_h264_capture_leg_is_source_parse_ladder_normalize() {
         let source = SourceSpec::build(InputKind::UvcH264 {
-            index: Some(0),
+            index: Some("0".to_string()),
             resolution: Some(Resolution::P1080),
             framerate: Some(Framerate::F30),
             profile_high: false,
@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn h264_passthrough_has_parser_mux_sink_and_no_decode_or_encode() {
         let source = SourceSpec::build(InputKind::UvcH264 {
-            index: Some(0),
+            index: Some("0".to_string()),
             resolution: Some(Resolution::P1080),
             framerate: Some(Framerate::F30),
             profile_high: false,
@@ -582,7 +582,7 @@ mod tests {
     #[test]
     fn h265_passthrough_uses_h265parse_and_no_transcode_elements() {
         let source = SourceSpec::build(InputKind::UvcH265 {
-            index: Some(0),
+            index: Some("0".to_string()),
             resolution: Some(Resolution::P1080),
             framerate: Some(Framerate::F30),
         });
@@ -621,7 +621,7 @@ mod tests {
     fn passthrough_graph_realizes_with_zero_encoder_elements() {
         gstreamer::init().expect("gst init");
         let source = SourceSpec::build(InputKind::UvcH264 {
-            index: Some(0),
+            index: Some("0".to_string()),
             resolution: Some(Resolution::P1080),
             framerate: Some(Framerate::F30),
             profile_high: false,
