@@ -24,6 +24,7 @@ use cerastream_hal::HardwareKind;
 
 use super::capture::{resolve_input_kind, CaptureIntent};
 use super::devices::capture_video_devices;
+use super::held_devices::releases_v4l2_node;
 use super::preview_leg::IdleBuildOutcome;
 use super::probe::resolve_leg_decoder;
 
@@ -236,6 +237,7 @@ pub(crate) fn build_idle_preview_pipeline(
         Ok(decoder) => decoder,
         Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
     };
+    let held_kind = kind.clone();
     let source = SourceSpec::build(kind);
     let spec = build_idle_preview_spec(&source, decoder.as_deref(), &IdlePreviewSpec::default());
     let mut pipeline = match IdlePreviewPipeline::realize(&spec) {
@@ -252,8 +254,12 @@ pub(crate) fn build_idle_preview_pipeline(
         src
     });
     attach_preview_publisher(&sink, publisher.clone(), mse_src);
+    // Recorded only once the pipeline is actually PLAYING: a device we failed to
+    // open is not a device we hold, and vouching for it would keep a genuinely
+    // absent camera listed (`engine::held_devices`).
+    let held = releases_v4l2_node(&held_kind).then(|| Box::new(device.clone()));
     match pipeline.play_bounded(IDLE_PLAY_PROBE) {
-        PlayOutcome::Playing => IdleBuildOutcome::Built(pipeline),
+        PlayOutcome::Playing => IdleBuildOutcome::Built(pipeline, held),
         PlayOutcome::Busy => IdleBuildOutcome::Failed(PreviewSourceFailure::DeviceBusy),
         PlayOutcome::Failed => IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
     }

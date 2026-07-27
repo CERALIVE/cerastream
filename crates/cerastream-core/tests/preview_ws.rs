@@ -824,3 +824,133 @@ async fn failed_activation_is_reported_again_on_the_next_dial() {
         "a failed activation must be re-attempted on the next dial, never latched"
     );
 }
+
+/// A production-shaped MSE producer: the fMP4 **init segment is published exactly
+/// once**, at leg start, then only media segments — which is what the real
+/// `mp4mux` sidecar (`preview/idle.rs`) does.
+///
+/// [`spawn_producer`] above republishes the init segment on every iteration, and
+/// that is precisely why this defect survived review: a late joiner there is
+/// re-configured within 2 ms, so the tests could never observe a consumer that
+/// misses it.
+#[derive(Default)]
+struct ProduceOnceConfigLeg {
+    tx: std::sync::OnceLock<broadcast::Sender<PreviewEvent>>,
+    activations: AtomicUsize,
+    running: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl LegControl for ProduceOnceConfigLeg {
+    fn activate(&self, _input_id: Option<&str>) -> PreviewActivation {
+        self.activations.fetch_add(1, Ordering::SeqCst);
+        let tx = self.tx.get().expect("publisher wired").clone();
+        let handle = tokio::spawn(async move {
+            let _ = tx.send(PreviewEvent::Config(CodecConfig::Mse {
+                mime: "video/mp4; codecs=\"avc1.640028\"".to_string(),
+                init_segment: vec![0, 0, 0, 0x18, b'f', b't', b'y', b'p'],
+            }));
+            loop {
+                let _ = tx.send(PreviewEvent::MseSegment(vec![
+                    0, 0, 0, 0x08, b'm', b'o', b'o', b'f', 0, 0, 0, 0x08, b'm', b'd', b'a', b't',
+                ]));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        if let Some(previous) = self.running.lock().expect("running").replace(handle) {
+            previous.abort();
+        }
+        PreviewActivation::Active
+    }
+
+    fn deactivate(&self) {
+        if let Some(handle) = self.running.lock().expect("running").take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Connect one MSE client, hold it for `hold`, and report what it received.
+async fn mse_dial(addr: std::net::SocketAddr, hold: Duration) -> (bool, usize) {
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .expect("connect");
+    let (mut write, mut read) = ws.split();
+    write
+        .send(Message::text(
+            r#"{"action":"start","tier":"mse","input_id":"/dev/video1"}"#.to_string(),
+        ))
+        .await
+        .expect("send start");
+
+    let mut config_seen = false;
+    let mut segments = 0usize;
+    let deadline = tokio::time::Instant::now() + hold;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), read.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: serde_json::Value = serde_json::from_str(&t).expect("json");
+                if v["type"] == "codec-config" {
+                    config_seen = true;
+                }
+            }
+            Ok(Some(Ok(Message::Binary(_)))) => segments += 1,
+            Ok(None) | Err(_) => continue,
+            _ => {}
+        }
+    }
+    (config_seen, segments)
+}
+
+/// A consumer that joins a leg ALREADY RUNNING must still be opened.
+///
+/// `broadcast` never replays to a late subscriber, and a real leg publishes its
+/// decoder init exactly once. The MSE tier has no keyframe-derived recovery path
+/// (unlike WebCodecs), so before the server cached and replayed the config, this
+/// consumer received the init segment never, dropped every media segment, and the
+/// viewer hung on "Connecting…" with no error frame to descend on.
+///
+/// This is the stop→start cycle an operator actually performs: the re-dial lands
+/// INSIDE the idle-teardown debounce, so the leg is deliberately kept warm and
+/// `activate` is skipped — the exact path that produced no config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_consumer_joining_a_warm_leg_is_still_sent_the_codec_config() {
+    let leg = Arc::new(ProduceOnceConfigLeg::default());
+    let server = Arc::new(PreviewServer::with_leg(640, 360, leg.clone()).with_timings(
+        PreviewTimings {
+            ping_interval: Duration::from_millis(500),
+            pong_deadline: Duration::from_secs(30),
+            // Long enough that the re-dial below is guaranteed to land inside it.
+            teardown_debounce: Duration::from_secs(30),
+        },
+    ));
+    leg.tx.set(server.publisher()).expect("wire publisher once");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(Arc::clone(&server).serve(listener));
+
+    let (first_config, first_segments) = mse_dial(addr, Duration::from_millis(600)).await;
+    assert!(first_config, "the activating consumer receives the config");
+    assert!(first_segments > 0, "the activating consumer receives media");
+
+    // Re-dial well inside the debounce: the leg is still warm and is NOT
+    // re-activated, so no second config is published for this consumer to catch.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (warm_config, warm_segments) = mse_dial(addr, Duration::from_millis(600)).await;
+
+    assert_eq!(
+        leg.activations.load(Ordering::SeqCst),
+        1,
+        "the warm re-dial must reuse the leg, not re-activate it — otherwise this \
+         test proves nothing about the late-joiner path"
+    );
+    assert!(
+        warm_config,
+        "a consumer joining the warm leg received NO codec-config — every media \
+         segment is dropped and the viewer hangs on Connecting…"
+    );
+    assert!(
+        warm_segments > 0,
+        "a consumer joining the warm leg received no media segments"
+    );
+}

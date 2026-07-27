@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use cerastream_core::preview::{
     IdlePreviewPipeline, LegControl, PreviewActivation, PreviewLeg, PreviewSourceFailure,
 };
+use cerastream_core::sources::DiscoveredDevice;
 
 /// Builds a fresh standalone idle-preview pipeline (Todo 58) for a specific applied
 /// capture-device id — realized, publisher-attached, and PLAYING — or a typed
@@ -22,8 +23,10 @@ pub(crate) type IdlePreviewBuilder = Box<dyn Fn(&str) -> IdleBuildOutcome + Send
 
 /// The result of one idle-pipeline build attempt for a resolved applied device id.
 pub(crate) enum IdleBuildOutcome {
-    /// A realized, playing, publisher-attached pipeline for the applied device.
-    Built(IdlePreviewPipeline),
+    /// A realized, playing, publisher-attached pipeline for the applied device,
+    /// plus the device it holds open through libuvc (`None` for every capture
+    /// family that keeps its `/dev/videoN` alive).
+    Built(IdlePreviewPipeline, Option<Box<DiscoveredDevice>>),
     /// A typed failure (device gone / busy / build or PLAYING error) to surface to
     /// the connecting preview client.
     Failed(PreviewSourceFailure),
@@ -73,6 +76,11 @@ struct SharedPreviewLegState {
     /// The applied device id the current idle pipeline previews — used to detect a
     /// re-apply (a new source id) so the pipeline is rebuilt for the new device.
     idle_source: Option<String>,
+    /// The device the idle pipeline holds open through libuvc, whose v4l2 node is
+    /// therefore absent from the registry for as long as the preview runs. Kept so
+    /// `list-devices` does not report the engine's OWN preview open as an unplug
+    /// (see `engine::held_devices`). Always taken together with `idle`.
+    idle_held: Option<Box<DiscoveredDevice>>,
     /// The last applied capture-device id (CeraUI's `start.input_id`). Drives which
     /// device idle preview opens; survives session transitions so a re-arm after a
     /// stream reuses it. `None` ⇒ no source applied yet.
@@ -88,6 +96,16 @@ struct SharedPreviewLegState {
     /// The most recent idle activation failure, surfaced to a late-joining consumer.
     last_failure: Option<PreviewSourceFailure>,
     builder: Option<IdlePreviewBuilder>,
+}
+
+impl SharedPreviewLegState {
+    /// Detach the idle pipeline together with everything scoped to its lifetime,
+    /// so a held-device record can never outlive the pipeline holding the device.
+    fn take_idle(&mut self) -> Option<IdlePreviewPipeline> {
+        self.idle_source = None;
+        self.idle_held = None;
+        self.idle.take()
+    }
 }
 
 impl SharedPreviewLeg {
@@ -107,8 +125,7 @@ impl SharedPreviewLeg {
         let idle = {
             let mut state = self.state.lock();
             state.session_active = true;
-            state.idle_source = None;
-            state.idle.take()
+            state.take_idle()
         };
         if let Some(idle) = idle {
             if !idle.stop_bounded(IDLE_SUSPEND_TIMEOUT) {
@@ -160,18 +177,16 @@ impl SharedPreviewLeg {
             return None;
         }
         if !state.active {
-            if let Some(idle) = state.idle.take() {
+            if let Some(idle) = state.take_idle() {
                 idle.stop();
             }
-            state.idle_source = None;
             return None;
         }
         // A consumer wants frames: an applied source is required.
         let Some(id) = state.applied_source.clone() else {
-            if let Some(idle) = state.idle.take() {
+            if let Some(idle) = state.take_idle() {
                 idle.stop();
             }
-            state.idle_source = None;
             state.last_failure = Some(PreviewSourceFailure::NoSourceApplied);
             return Some(PreviewSourceFailure::NoSourceApplied);
         };
@@ -180,15 +195,15 @@ impl SharedPreviewLeg {
             return None;
         }
         // (Re)build for the applied source. Tear down any stale pipeline first.
-        if let Some(idle) = state.idle.take() {
+        if let Some(idle) = state.take_idle() {
             idle.stop();
         }
-        state.idle_source = None;
         let builder = state.builder.as_ref()?;
         match builder(&id) {
-            IdleBuildOutcome::Built(pipeline) => {
+            IdleBuildOutcome::Built(pipeline, held) => {
                 state.idle = Some(pipeline);
                 state.idle_source = Some(id);
+                state.idle_held = held;
                 state.last_failure = None;
                 None
             }
@@ -197,6 +212,19 @@ impl SharedPreviewLeg {
                 Some(failure)
             }
         }
+    }
+
+    /// The device the running idle preview holds open through libuvc, if any.
+    ///
+    /// Derived from the live pipeline, so it can never outlive it: the moment the
+    /// preview is torn down this is empty again and a genuine unplug reports lost.
+    pub(crate) fn held_device(&self) -> Option<DiscoveredDevice> {
+        let state = self.state.lock();
+        state
+            .idle
+            .is_some()
+            .then(|| state.idle_held.as_deref().cloned())
+            .flatten()
     }
 
     #[cfg(test)]

@@ -76,6 +76,47 @@ impl CodecConfig {
     }
 }
 
+/// The decoder-init message the RUNNING leg published, replayed to consumers that
+/// join it warm.
+///
+/// `broadcast` never replays to a receiver that subscribed late, and a leg
+/// publishes its `Config` once, at start. WebCodecs survives that — [`render_au`]
+/// rebuilds a config from the next keyframe — but MSE has no such path: its
+/// `sent_config` can ONLY be set by an explicit `Config`, so a warm joiner drops
+/// every fMP4 segment and hangs on "Connecting…" with no error.
+///
+/// Cleared when the leg is (re)activated and when it is torn down, so a cached
+/// config can never outlive the pipeline that produced it.
+///
+/// [`render_au`]: PreviewServer::render_au
+#[derive(Debug, Default)]
+struct ConfigCache {
+    webcodecs: Option<CodecConfig>,
+    mse: Option<CodecConfig>,
+}
+
+impl ConfigCache {
+    fn record(&mut self, cfg: &CodecConfig) {
+        match cfg {
+            CodecConfig::WebCodecs { .. } => self.webcodecs = Some(cfg.clone()),
+            CodecConfig::Mse { .. } => self.mse = Some(cfg.clone()),
+        }
+    }
+
+    fn take_for(&self, tier: PreviewTier) -> Option<CodecConfig> {
+        match tier {
+            PreviewTier::WebCodecs => self.webcodecs.clone(),
+            PreviewTier::Mse => self.mse.clone(),
+            PreviewTier::Webrtc => None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.webcodecs = None;
+        self.mse = None;
+    }
+}
+
 /// The preview WebSocket server. Construct, hand out [`PreviewServer::publisher`]
 /// to the encode leg, then [`PreviewServer::serve`] a bound listener.
 pub struct PreviewServer {
@@ -92,6 +133,7 @@ pub struct PreviewServer {
     remote_preview: Arc<SyncMutex<RemoteSessionManager>>,
     /// STUN config handed to each session's `webrtcbin`; host-only by default.
     stun: StunConfig,
+    config_cache: Arc<SyncMutex<ConfigCache>>,
 }
 
 impl PreviewServer {
@@ -116,6 +158,7 @@ impl PreviewServer {
             timings: PreviewTimings::default(),
             remote_preview: Arc::new(SyncMutex::new(RemoteSessionManager::new())),
             stun: StunConfig::default(),
+            config_cache: Arc::new(SyncMutex::new(ConfigCache::default())),
         }
     }
 
@@ -202,11 +245,22 @@ impl PreviewServer {
             let mut reg = self.registry.lock().await;
             reg.start(tier)
         };
+
+        // Subscribe BEFORE activating. A leg publishes its `Config` as soon as it
+        // starts producing, and `broadcast` drops anything sent before this
+        // receiver exists — subscribing after `activate` raced the very config this
+        // connection needs, which is why a COLD start failed intermittently.
+        let mut rx = self.tx.subscribe();
+        let mut sent_config = false;
+        let mut seen_keyframe = false;
+        let mut level_seq = 0u64;
+
         // Activation may build and start a standalone idle-preview pipeline (Todo
         // 58) — a blocking gst operation — so run it OFF the tokio worker and
         // outside the registry lock, keeping every other preview connection
         // answerable while it builds. A typed failure surfaces to this client.
         if activate {
+            self.config_cache.lock().clear();
             let leg = Arc::clone(&self.leg);
             let applied = applied.clone();
             if let Ok(PreviewActivation::Failed(reason)) =
@@ -217,6 +271,14 @@ impl PreviewServer {
                 // SILENCE instead of this reason — the endless "Connecting…".
                 self.shared.lock().leg_active = false;
                 let _ = write.send(Message::text(reason.to_json())).await;
+            }
+        } else {
+            // Warm rejoin: the running leg already published its config and will
+            // not publish another, so replay it or this consumer is served nothing.
+            let cached = self.config_cache.lock().take_for(tier);
+            if let Some(cfg) = cached {
+                sent_config = true;
+                let _ = write.send(Message::text(cfg.to_json())).await;
             }
         }
 
@@ -236,11 +298,6 @@ impl PreviewServer {
             self.finish_session(&session_id).await;
             return Ok(());
         }
-
-        let mut rx = self.tx.subscribe();
-        let mut sent_config = false;
-        let mut seen_keyframe = false;
-        let mut level_seq = 0u64;
 
         // Server-issued liveness ping: a healthy viewer is application-silent after
         // `start`, so a dead/stale peer is caught by a missed pong deadline (never
@@ -332,6 +389,7 @@ impl PreviewServer {
                 if still_idle && shared.teardown.should_fire(token) {
                     shared.teardown.fired(token);
                     shared.leg_active = false;
+                    self.config_cache.lock().clear();
                     true
                 } else {
                     false
@@ -354,6 +412,9 @@ impl PreviewServer {
         seen_keyframe: &mut bool,
         level_seq: &mut u64,
     ) -> Vec<Message> {
+        if let PreviewEvent::Config(cfg) = event {
+            self.config_cache.lock().record(cfg);
+        }
         match event {
             PreviewEvent::Config(cfg) if !*sent_config && cfg.matches_tier(tier) => {
                 *sent_config = true;

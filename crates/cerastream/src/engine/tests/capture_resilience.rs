@@ -39,6 +39,9 @@ use cerastream_ipc::messages::{
 use cerastream_ipc::EventBus;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
+use crate::engine::preview_leg::IdleBuildOutcome;
+use cerastream_core::preview::LegControl as _;
+
 use super::capture::{realize_capture_leg, CaptureIntent, CaptureLegBuild, RealizedCaptureLeg};
 use super::capture_rebind::bus_error::{
     attribute_bus_error, capture_leg_element_name, name_capture_leg_elements,
@@ -1259,4 +1262,114 @@ async fn a_held_device_stops_being_vouched_for_once_its_leg_is_degraded() {
     );
 
     teardown_session(&engine);
+}
+
+/// The IDLE preview opens a capture device too, and for a libuvc family it
+/// detaches `uvcvideo` exactly like a streaming leg does — so the camera's node
+/// vanishes from the registry while its OWN preview is on screen.
+///
+/// `Session::held_devices` only sees streaming legs, so before this the engine
+/// dropped the camera from `list-devices` for the whole preview, and CeraUI (which
+/// asks the engine first) removed the row. Measured on the board: a 12 s window in
+/// which the previewed camera was simply gone from the operator's source list, and
+/// any hotplug of an UNRELATED device forced the rescan that made it visible.
+#[tokio::test]
+async fn a_device_the_idle_preview_holds_stays_in_list_devices() {
+    if gst::init().is_err() {
+        eprintln!("SKIP idle_preview_held_stays_listed: gstreamer init failed");
+        return;
+    }
+    let Some(pipeline) = trivial_idle_pipeline() else {
+        eprintln!("SKIP idle_preview_held_stays_listed: missing test elements");
+        return;
+    };
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let camera = uvc_video("DJIPocket3", "uvc", "video/x-h264");
+    *engine.device_registry.lock().unwrap() = registry(vec![camera.clone()]);
+
+    let held = Some(Box::new(camera.clone()));
+    let slot = std::sync::Mutex::new(Some((pipeline, held)));
+    engine.preview_leg.set_idle_builder(Box::new(move |_id| {
+        let (pipeline, held) = slot.lock().expect("slot").take().expect("built once");
+        IdleBuildOutcome::Built(pipeline, held)
+    }));
+    engine.preview_leg.activate(Some("uvc"));
+
+    // libuvc has now detached `uvcvideo`: the node is legitimately gone.
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    let listed = engine.list_devices(None).await.expect("list-devices");
+    assert!(
+        listed.devices.iter().any(|d| d.input_id == "uvc"),
+        "a camera the idle preview holds stays listed, got: {:?}",
+        listed
+            .devices
+            .iter()
+            .map(|d| &d.input_id)
+            .collect::<Vec<_>>(),
+    );
+
+    // Scoping, not suppression: once the preview releases it, an absent device is
+    // absent again — a genuine unplug between previews still reports lost.
+    engine.preview_leg.deactivate();
+    let after = engine.list_devices(None).await.expect("list-devices");
+    assert!(
+        !after.devices.iter().any(|d| d.input_id == "uvc"),
+        "once no preview holds it, an absent device is absent again",
+    );
+}
+
+/// NEGATIVE CONTROL — the record is keyed on the resolved [`InputKind`], never on
+/// "this device is previewing". A v4l2-driven preview keeps its node open, so its
+/// disappearance IS a real unplug and must still be reported.
+#[tokio::test]
+async fn a_v4l2_driven_idle_preview_vouches_for_nothing() {
+    if gst::init().is_err() {
+        eprintln!("SKIP v4l2_idle_preview_holds_nothing: gstreamer init failed");
+        return;
+    }
+    let Some(pipeline) = trivial_idle_pipeline() else {
+        eprintln!("SKIP v4l2_idle_preview_holds_nothing: missing test elements");
+        return;
+    };
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let dongle = uvc_video("USB Capture", "mjpeg", "image/jpeg");
+    *engine.device_registry.lock().unwrap() = registry(vec![dongle]);
+
+    let slot = std::sync::Mutex::new(Some(pipeline));
+    engine.preview_leg.set_idle_builder(Box::new(move |_id| {
+        IdleBuildOutcome::Built(slot.lock().expect("slot").take().expect("built once"), None)
+    }));
+    engine.preview_leg.activate(Some("mjpeg"));
+
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    let listed = engine.list_devices(None).await.expect("list-devices");
+    assert!(
+        !listed.devices.iter().any(|d| d.input_id == "mjpeg"),
+        "a v4l2-driven preview holds nothing, so a vanished node is a real unplug",
+    );
+    engine.preview_leg.deactivate();
+}
+
+/// The smallest realizable idle pipeline: the held-device bookkeeping under test
+/// is independent of the encode chain, so this avoids depending on an encoder.
+fn trivial_idle_pipeline() -> Option<cerastream_core::preview::IdlePreviewPipeline> {
+    use cerastream_core::graph::spec::{ElementSpec, GraphSpec, Link};
+    use cerastream_core::graph::Role;
+    for factory in ["videotestsrc", "appsink"] {
+        gst::ElementFactory::find(factory)?;
+    }
+    let mut spec = GraphSpec::new();
+    let src = spec.push(ElementSpec::new("videotestsrc").prop("is-live", "true"));
+    let sink = spec.push(
+        ElementSpec::new("appsink")
+            .named("appsink", Role::ProgramSink)
+            .prop("sync", "false"),
+    );
+    spec.links.push(Link {
+        from: src,
+        from_pad: None,
+        to: sink,
+        to_pad: None,
+    });
+    cerastream_core::preview::IdlePreviewPipeline::realize(&spec).ok()
 }
