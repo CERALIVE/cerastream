@@ -289,6 +289,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Idle-meter device PREFERENCE — the operator's audio-source pick (ADR-0007 §11) | `AudioMeter::set_preferred_device(Option<String>)` + `preferred_first()` stable-sort the operator's card to the HEAD of the §10 candidate list; `alsa_card_key` matches on ALSA card IDENTITY so `hw:CARD=usbaudio`, `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all name one card. It is a PREFERENCE **layered on top of** §10's delivery confirmation, never a replacement: `reconcile` still demotes a preferred card that owns the handle for `SILENT_PROBE_WINDOW` without clocking a sample, so picking a powered-off receiver still ends on a working card rather than a dead meter. Changing the selection clears every demotion (an explicit operator action re-opens the question for all cards; bounded — a card that still cannot deliver re-demotes in 2 s). A preference naming an absent card is inert. Carried by `reload-config` `audio.meter_device` (schema 0.9.0) because that is the only audio-bearing method that works while IDLE — `switch-audio` answers `cerastream.state.not_streaming` there. THREE wire states: absent = unchanged, `null` = Auto (engine's own pick), string = prefer. Tests inline in `engine/audio_meter.rs` |
 | In-STREAM meter source — the program audio tail (ADR-0007 §13) | The `Active` half of the lease was routed but never fed: the meter went dark for a WHOLE live session (board soak 2026-07-26 — 0 `audio-level` frames across 9m38s while 298 `status` frames flowed on the same socket). `preview/leg.rs::splice_audio_level` keys on a `Role::AudioEncoder` in the encode-tail SPEC, but program audio is built imperatively against the REALIZED pipeline (`engine/audio.rs::build_program_audio`), so it was a permanent no-op — and `note_streaming_level`'s only caller was a test. Now `build_program_audio_tail` splices ONE `level` (`PROGRAM_LEVEL_ELEMENT`, 100 ms) into the SHARED tail, so device/silence/passthrough are all metered and a `fallbackswitch` failover to silence truthfully reads as the floor. The session `bus_loop` — the only party allowed to pop that bus — parses the messages into `StreamingLevelTap` (latest-wins, non-blocking) and `audio_meter_tick` drains it. Streaming levels are attributed to the PROGRAM's card, not the sidecar's (they can differ after a §10 demotion, and CeraUI drops a level whose identity is not the operator's pick). A streaming leg that owns the meter for `STREAMING_LEVEL_TIMEOUT` (2 s) without delivering reports `unavailable` — the mirror of §10, so a genuinely audio-less program is STATED, never silently dark. FSM untouched. Tests: `every_program_audio_shape_carries_the_meter_level_tap` (engine/tests), `the_meter_keeps_delivering_streaming_levels_for_the_whole_session` + `a_streaming_leg_that_delivers_nothing_reports_unavailable_never_silence` (audio_meter_wiring), plus attribution tests inline in `engine/audio_meter.rs` |
 | Capture-source decisions (Cam Link 4K, UVC/DJI H.264) | [`docs/notes/camlink.md`](docs/notes/camlink.md), [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) |
+| VideoSource-id vocabulary (advertise ⇒ accept, alias table) | [`docs/notes/source-id-vocabulary.md`](docs/notes/source-id-vocabulary.md) |
 | Capability contract (`get-capabilities` IPC method, tiered response) | `crates/cerastream-ipc/src/messages.rs` (`GetCapabilitiesResult`); dispatch arm in `crates/cerastream-ipc/src/dispatch.rs`; HAL surface in `crates/cerastream-hal/src/types.rs` (`Capabilities`, `PlatformProfile`) |
 | `InputKind` variants (source type enum) | `crates/cerastream-core/src/sources/spec.rs` — includes `UvcH264`, `UvcH265`, `Mjpeg`, `Hdmi`, `Rtmp`, `Srt`, `Test`, and others; `UvcH265` reuses the dual-codec `libuvch264src` element negotiated to `video/x-h265` |
 | HAL `supported_source_kinds()` + `bitrate_range` | `crates/cerastream-hal/src/types.rs` — `Capabilities` struct exposes `supported_source_kinds: Vec<SourceKind>` and `bitrate_range: RangeInclusive<u32>`; `PlatformProfile` is the per-board static source of truth |
@@ -350,9 +351,52 @@ post-hello JSON-RPC method (one new dispatch arm — additive only; `hello` and
   bounds — see "DV-TIMINGS RECEIVERS".
 - **Tier 3 — Encoder caps.** Per-board `bitrate_range` (`RangeInclusive<u32>`),
   supported codecs, and `supported_source_kinds` expressed in the VideoSource-id
-  string space (`usb_mjpeg`, `v4l_mjpeg`, `hdmi`, `libuvch264`, `uvc_h265`, etc.).
-  `usb_mjpeg` and `v4l_mjpeg` both map to `InputKind::Mjpeg` (many-to-one).
-  Generic H.265 is offered with a "software encode — high CPU" warning badge.
+  string space (`hdmi`, `libuvch264`, `usb_mjpeg`, `v4l_mjpeg`, `camlink`, `rtmp`,
+  `srt`, `test`). `usb_mjpeg` and `v4l_mjpeg` both map to `InputKind::Mjpeg`
+  (many-to-one). Generic H.265 is offered with a "software encode — high CPU"
+  warning badge.
+
+### SOURCE-ID VOCABULARY (advertise ⇒ accept) [EXISTS]
+
+**An id this engine ADVERTISES must be an id this engine ACCEPTS.** These are two
+different code paths that were free to drift, and did:
+
+| Stage | Table | Spelling |
+|-------|-------|----------|
+| advertise (`get-capabilities` `sources[].id`) | `cerastream-hal/src/source_kinds.rs` `*_SOURCE_KINDS` | `libuvch264`, `rtmp`, `srt`, `test` |
+| accept (`start.pipeline`) | `SourceKind::as_str` (`cerastream-core/src/graph/spec.rs`) | `libuvc_h264`, `rtmp_localhost`, `srt_port_4000`, `test_pattern` |
+
+`Engine::capabilities_impl` (`engine/devices.rs`) copies `VideoSourceDescriptor::id`
+onto the wire verbatim, and CeraUI builds its offered-pipeline registry from those
+ids and echoes the operator's pick straight back as `start.pipeline` — it never
+renames. So the HAL spelling IS the wire contract, and
+`source_kind_from_pipeline` matching only `as_str` meant the engine rejected its
+own advertised vocabulary with `unknown pipeline id '<id>'` (`-32602`) before ever
+opening a device. Live impact: every UVC-H.264/H.265 camera and both network
+ingests were unstartable on jetson, n100, and rk3588 (8 board/id pairs; `generic`
+was unaffected — it offers only already-matching ids).
+
+Bridged by `HAL_SOURCE_ID_ALIASES` (`engine/hardware.rs`), checked in
+`source_kind_from_pipeline` after `TEST_PATTERN_ALIASES` and before the `as_str`
+scan. Additive — canonical spellings keep resolving unchanged.
+
+`test` needs no alias row: `TEST_PATTERN_ALIASES` already carried it, which is why
+the test pattern was the one HAL id that always worked.
+
+**There is no `libuvch265` wire id.** CeraUI maps BOTH device kinds `uvc_h264` and
+`uvc_h265` to the single pipeline id `libuvch264`; the engine then picks the
+capture codec matching the requested output inside `libuvc_matched_kind`
+(`engine/capture.rs`). `SourceKind::UvcH265` / `libuvc_h265` is reachable only
+through the canonical spelling (`dump-pipeline`, golden fixtures), never from
+CeraUI.
+
+Drift is now a test failure, not a field report:
+`every_advertised_source_id_is_accepted_by_start` (`engine/tests/general.rs`) walks
+all four HAL boards and asserts each advertised id resolves — through both
+`source_kind_from_pipeline` and the production entry point
+`capture_intent_from_pipeline` — to the expected `SourceKind`, reporting every
+mismatch at once. Three companion tests pin the table from the other sides (no
+stale rows, no redundant alias rows, canonical spellings still resolve).
 
 ### DV-TIMINGS RECEIVERS [EXISTS]
 
@@ -654,6 +698,18 @@ Evidence: [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.m
 
 ## ANTI-PATTERNS
 
+- **Never rename a HAL `VideoSourceDescriptor::id` to match `SourceKind::as_str`.**
+  It looks like the tidy fix for a spelling mismatch and it is a breaking wire
+  change: those ids are advertised over `get-capabilities`, persisted in live
+  devices' `config.json` as `pipeline`, and published in
+  `@ceraui/rpc`'s `DEVICE_KIND_TO_PIPELINE_ID`, which CeraUI consumes as a
+  version-pinned npm dependency. Renaming strands every already-configured device
+  on an id the new engine no longer offers. Add a row to `HAL_SOURCE_ID_ALIASES`
+  instead — accept both spellings engine-side (see "SOURCE-ID VOCABULARY").
+- **Never add a source id to a `*_SOURCE_KINDS` table without a matching
+  `ADVERTISED_SOURCE_IDS` row** — an advertised id the engine cannot accept is an
+  operator-visible `unknown pipeline id` reject on start.
+  `every_advertised_source_id_is_accepted_by_start` fails the build if you do.
 - **Never let the preview tap reach an MPP encoder without the format tap** — a `tee`
   strips the encoder's dmabuf pool, and a same-format `videoconvert` stays in
   passthrough and fixes nothing. `MPP_TAP_FORMAT` must stay different from the

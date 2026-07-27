@@ -115,6 +115,22 @@ pub(crate) const VIDEO_SWITCH_NAME: &str = "video_switch";
 pub(crate) const TEST_PATTERN_ALIASES: [&str; 4] =
     ["", "test", "test_pattern", "generic_test_pattern"];
 
+/// VideoSource ids this engine ADVERTISES whose spelling differs from the
+/// canonical [`SourceKind::as_str`] form.
+///
+/// `capabilities_impl` puts `VideoSourceDescriptor::id` (the `cerastream-hal`
+/// tables) straight on the wire and CeraUI echoes it back verbatim as
+/// `start.pipeline` — so without these three rows the engine rejects its own
+/// advertised vocabulary. `test` needs no row; [`TEST_PATTERN_ALIASES`] has it.
+///
+/// Additive — canonical spellings keep resolving. Completeness against the HAL is
+/// pinned by `every_advertised_source_id_is_accepted_by_start`.
+pub(crate) const HAL_SOURCE_ID_ALIASES: [(&str, SourceKind); 3] = [
+    ("libuvch264", SourceKind::LibuvcH264),
+    ("rtmp", SourceKind::RtmpLocalhost),
+    ("srt", SourceKind::SrtPort4000),
+];
+
 pub(crate) const ALL_SOURCE_KINDS: [SourceKind; 11] = [
     SourceKind::Camlink,
     SourceKind::Hdmi,
@@ -164,12 +180,16 @@ pub(crate) fn resolve_video_codec(
 
 /// Reverse-map a wire `pipeline` id onto a [`SourceKind`]. The legacy
 /// test-pattern aliases plus the canonical `test_pattern` resolve to
-/// [`SourceKind::TestPattern`]; any other id is matched against
+/// [`SourceKind::TestPattern`]; the advertised HAL spellings resolve through
+/// [`HAL_SOURCE_ID_ALIASES`]; any other id is matched against
 /// [`SourceKind::as_str`]. An id matching none is a typed reject — never a silent
 /// test-pattern fallback for a garbage id.
 pub(crate) fn source_kind_from_pipeline(pipeline: &str) -> Result<SourceKind, EngineError> {
     if TEST_PATTERN_ALIASES.contains(&pipeline) {
         return Ok(SourceKind::TestPattern);
+    }
+    if let Some((_, kind)) = HAL_SOURCE_ID_ALIASES.iter().find(|(id, _)| *id == pipeline) {
+        return Ok(*kind);
     }
     ALL_SOURCE_KINDS
         .into_iter()
