@@ -103,11 +103,38 @@ hand-rolled with `bindgen` in [`build.rs`](build.rs) against the **system** head
 `SRT_TRACEBSTATS` (`CBytePerfMon`) layout always matches the runtime ABI. The
 generated bindings live in the private `ffi` module; only `src/srt.rs` wraps them.
 
-`SrtTransport::start` replicates ceracoder's `srt_client.c` exactly: `SRTO_MAXBW=0`,
-`SRTO_OHEADBW=20`, `SRTO_LATENCY`, `SRTO_STREAMID` (when set), `SRTO_RETRANSMITALGO=1`,
-then `srt_connect`. `send` segments the payload into `srt_send` chunks (1316 full /
-1128 reduced — ceracoder's `-r`). `stats` reads `srt_bstats(clear=1)` + the
-`SRTO_SNDDATA` send-buffer depth into [`TransportStats`].
+`SrtTransport::start` replicates ceracoder's `srt_client.c`: `SRTO_CONNTIMEO`,
+`SRTO_MAXBW=0`, `SRTO_OHEADBW=20`, `SRTO_LATENCY`, `SRTO_STREAMID` (when set),
+`SRTO_RETRANSMITALGO=1`, then `srt_connect`. `send` segments the payload into
+`srt_send` chunks (1316 full / 1128 reduced — ceracoder's `-r`). `stats` reads
+`srt_bstats(clear=1)` + the `SRTO_SNDDATA` send-buffer depth into [`TransportStats`].
+
+**The connect timeout is a per-role budget** (`SrtRole::connect_timeout_ms`), never
+libsrt's default. `srt::connect` applies whatever it is handed; the ROLE decides,
+because only one role sits behind an extra handshake:
+
+| Role | `SRTO_CONNTIMEO` | Why |
+|------|------------------|-----|
+| `Direct` | 3000 ms | Nothing to wait for — the handshake is device ↔ ingest. libsrt re-sends the induction request every 250 ms, so this is ~12 attempts, and an unreachable ingest host still fails fast for the operator. |
+| `SrtlaFeed` | 6000 ms | Must outlast the SRTLA registration handshake (below). |
+
+`SrtlaFeed` does not hand-shake with `srtla_send`'s local listener — it hand-shakes
+end-to-end with the SRT socket `srtla_rec` creates on the far side, and that socket
+does not exist until the SRTLA group is registered. Measured on hardware against
+three correlated logs (`ceralive.service`, `cerastream.service`, `srtla_rec` stdout):
+the first registration attempt **always** fails (`Connection registration failed: No
+group found`), a retry ~1 s later succeeds (`Group registered`), and the downstream
+`Created SRT socket` lands a consistent **2.6–2.7 s** after the first attempt.
+
+libsrt's caller default is 3000 ms (`srt.h`: `SRTO_CONNTIMEO = 36 // Caller default:
+3000`), so before this was set the real handshake had only ~300 ms of the budget left
+and roughly **half of all stream starts failed** with `SRT_REJ_TIMEOUT` (reason 16),
+surfacing to the operator as `engine_internal`. The 6000 ms budget is bounded at both
+ends: at least the measured 2.7 s plus ~3 s (one further registration retry under loss
+plus a lossy high-RTT handshake), and strictly below CeraUI's 10 s `start` RPC deadline
+so a genuinely unreachable `srtla_send` still reports the real SRT reject reason rather
+than an opaque client-side timeout. `connect_timeout_tests` locks both bounds and reads
+`SRTO_CONNTIMEO` back off a live socket per role.
 
 **FEC encode is capability-gated** (`set_fec_filter`): `SRTO_PACKETFILTER` is set to
 the sender full config (e.g. `fec,layout:staircase,rows:10,cols:10,arq:onreq`) ONLY
@@ -155,6 +182,7 @@ cargo clippy -p cerastream-transport -- -D warnings
 | [`tests/rtmp_conformance.rs`](tests/rtmp_conformance.rs) | The SAME trait-conformance suite the SRT transports satisfy, run against `Rtmp` — proves RTMP is pluggable behind `dyn Transport`. `Rtmp::mock()` drives the full start→send→stats→stop lifecycle. |
 | [`tests/rtmp_remux.rs`](tests/rtmp_remux.rs) | Headless: a REAL H.264 MPEG-TS (synthesized in-process) remuxes through `Rtmp::mock()`'s `tsdemux→flvmux→fakesink` graph with every buffer accepted (network-free). |
 | `src/srt_transport.rs` (unit) | In-process real-FFI loopback: send + 20 ms stats concurrently. |
+| `src/srt_transport.rs` `connect_timeout_tests` (unit) | The per-role `SRTO_CONNTIMEO` budget: both bounds on `SrtlaFeed` (clears the measured SRTLA registration, stays under CeraUI's `start` deadline), `Direct` still fails fast, and a real-FFI round-trip that reads the option back off the live socket per role. |
 
 [`tests/check-gst-plugins.sh`](tests/check-gst-plugins.sh) is the GStreamer element
 availability gate: it prints a per-element table and fails **closed** if any required
@@ -191,6 +219,11 @@ cargo test -p cerastream-transport --test loopback -- --ignored --nocapture
 - **No GStreamer `srtsink`** — egress is `appsink → libsrt FFI` only (ADR-0001 §a).
 - **`SrtlaFeed` stays a named role** — it is the swap point for a future in-process
   Rust bond; don't collapse it into `SrtDirect`-to-localhost (ADR-0001 Oracle caution).
+- **`SRTO_CONNTIMEO` is always set explicitly** — never fall back to libsrt's 3000 ms
+  default, which is shorter than the SRTLA registration handshake and made ~half of all
+  stream starts fail. Keep the `SrtlaFeed` budget above the measured registration
+  latency AND below CeraUI's 10 s `start` RPC deadline; `connect_timeout_tests` fails
+  the build on either violation.
 - **`Rist` is feature-gated** (`rist`), never a hard default dep — with the feature
   OFF the seam stays uninhabited + `NotImplemented` (default gate builds with no
   librist); with it ON it is a real librist sender and the one `make_transport` arm
