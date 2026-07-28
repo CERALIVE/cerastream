@@ -15,9 +15,9 @@ use crate::error::{
     METHOD_NOT_FOUND_NUMERIC,
 };
 use crate::messages::{
-    EventTopic, HelloParams, HelloResult, ListDevicesParams, PreviewSessionParams,
-    ReloadConfigParams, SetBitrateParams, StartParams, StopParams, SubscribeEventsParams,
-    SwitchAudioParams, SwitchInputParams,
+    ChangeConfigParams, EventTopic, HelloParams, HelloResult, ListDevicesParams,
+    PreviewSessionParams, ReloadConfigParams, SetBitrateParams, StartParams, StopParams,
+    SubscribeEventsParams, SwitchAudioParams, SwitchInputParams,
 };
 use crate::protocol::{ErrorResponse, RequestId};
 
@@ -217,6 +217,21 @@ pub async fn handle_method(
             let p: SetBitrateParams = required(params)?;
             engine
                 .set_bitrate(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        "change-config" => {
+            let p: ChangeConfigParams = required(params)?;
+            if p.is_empty() {
+                return Err(DispatchError::application(
+                    RpcErrorCode::ParamsInvalid,
+                    "change-config requires at least one field to change".to_owned(),
+                ));
+            }
+            engine
+                .change_config(p)
                 .await
                 .map_err(engine_fail)
                 .and_then(to_value)
@@ -809,7 +824,10 @@ mod tests {
         match out {
             Dispatch::Subscribe { topics, result } => {
                 assert_eq!(topics, EventTopic::ALL.to_vec());
-                assert_eq!(result["subscribed"].as_array().unwrap().len(), 8);
+                assert_eq!(
+                    result["subscribed"].as_array().unwrap().len(),
+                    EventTopic::ALL.len()
+                );
             }
             other => panic!("expected subscribe, got {other:?}"),
         }

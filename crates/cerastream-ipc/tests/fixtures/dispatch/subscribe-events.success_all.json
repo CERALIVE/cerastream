@@ -16,7 +16,8 @@
         "srt-stats",
         "error",
         "preview",
-        "audio-level"
+        "audio-level",
+        "config-change"
       ]
     }
   }

@@ -8,7 +8,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProcessErrorCode, ProcessErrorSource};
-use crate::messages::{CaptureDevice, EventTopic, InputMode, MediaClass, StreamState};
+use crate::messages::{
+    CaptureDevice, ConfigChangePhase, EventTopic, InputMode, MediaClass, StreamState,
+};
+
+#[cfg(doc)]
+use crate::messages::REASON_TEARDOWN_TIMEOUT;
 
 // Re-exported so the stable path `cerastream_ipc::events::{MeterOwner, …}` still
 // resolves after the audio-level wire types moved to `crate::audio_level`.
@@ -207,6 +212,21 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<MeterUnavailableReason>,
     },
+    /// Transactional live config change (Todo 9): one `applying` at entry, then
+    /// exactly ONE terminal phase for the same `attempt_id`. A terminal phase is
+    /// published only after the outcome gate resolved, so `applied` means
+    /// "PLAYING and frames actually advancing", never merely "PLAYING".
+    /// [`StreamState`] is unchanged — this is a transaction over the live stream.
+    ConfigChange {
+        seq: u64,
+        /// Correlates every phase of one attempt (also echoed on the RPC result).
+        attempt_id: String,
+        phase: ConfigChangePhase,
+        /// Machine-stable failure reason on a non-`applied` phase;
+        /// [`REASON_TEARDOWN_TIMEOUT`] marks the terminal supervisor escalation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 impl Event {
@@ -277,6 +297,22 @@ impl Event {
         }
     }
 
+    /// One phase of a `change-config` transaction. `seq` is filled by the bus at
+    /// publish time; `reason` is absent on `applying`/`applied`.
+    #[must_use]
+    pub fn config_change(
+        attempt_id: impl Into<String>,
+        phase: ConfigChangePhase,
+        reason: Option<String>,
+    ) -> Self {
+        Self::ConfigChange {
+            seq: 0,
+            attempt_id: attempt_id.into(),
+            phase,
+            reason,
+        }
+    }
+
     /// The topic this event belongs to (its `type` discriminant), used for
     /// per-topic `seq` assignment and subscription filtering.
     #[must_use]
@@ -290,6 +326,7 @@ impl Event {
             Self::Error { .. } => EventTopic::Error,
             Self::Preview { .. } => EventTopic::Preview,
             Self::AudioLevel { .. } => EventTopic::AudioLevel,
+            Self::ConfigChange { .. } => EventTopic::ConfigChange,
         }
     }
 
@@ -304,7 +341,8 @@ impl Event {
             | Self::SrtStats { seq, .. }
             | Self::Error { seq, .. }
             | Self::Preview { seq, .. }
-            | Self::AudioLevel { seq, .. } => *seq,
+            | Self::AudioLevel { seq, .. }
+            | Self::ConfigChange { seq, .. } => *seq,
         }
     }
 
@@ -318,7 +356,8 @@ impl Event {
             | Self::SrtStats { seq, .. }
             | Self::Error { seq, .. }
             | Self::Preview { seq, .. }
-            | Self::AudioLevel { seq, .. } => *seq = value,
+            | Self::AudioLevel { seq, .. }
+            | Self::ConfigChange { seq, .. } => *seq = value,
         }
     }
 }
@@ -668,6 +707,45 @@ mod tests {
         };
         let v = serde_json::to_value(&audio).unwrap();
         assert_eq!(v["media_class"], "audio");
+    }
+
+    #[test]
+    fn config_change_event_uses_kebab_type_and_snake_case_phase() {
+        let mut ev = Event::config_change("cc-1", ConfigChangePhase::Applying, None);
+        ev.set_seq(4);
+        assert_eq!(ev.topic(), EventTopic::ConfigChange);
+        assert_eq!(ev.seq(), 4);
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["type"], "config-change");
+        assert_eq!(v["attempt_id"], "cc-1");
+        assert_eq!(v["phase"], "applying");
+        assert!(
+            v.get("reason").is_none(),
+            "absent reason must not serialize"
+        );
+        let back: Event = serde_json::from_value(v).unwrap();
+        assert_eq!(back, ev);
+    }
+
+    #[test]
+    fn config_change_terminal_phases_carry_a_reason() {
+        let ev = Event::config_change(
+            "cc-7",
+            ConfigChangePhase::RollbackFailed,
+            Some("teardown_timeout".into()),
+        );
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["phase"], "rollback_failed");
+        assert_eq!(v["reason"], "teardown_timeout");
+
+        let reverted = Event::config_change(
+            "cc-7",
+            ConfigChangePhase::Reverted,
+            Some("gate_timeout".into()),
+        );
+        let v = serde_json::to_value(&reverted).unwrap();
+        assert_eq!(v["type"], "config-change");
+        assert_eq!(v["phase"], "reverted");
     }
 
     #[test]

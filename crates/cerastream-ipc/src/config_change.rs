@@ -1,0 +1,235 @@
+//! `change-config` wire types — the transactional live config change (Todo 9).
+//!
+//! Additive to the v1 protocol: a `change-config` request carries a **delta** of
+//! [`crate::messages::StartParams`], not a whole config, so a caller can retune
+//! one field without re-sending (and possibly re-deriving) the rest. The engine
+//! merges the delta onto the params of the live session and runs the whole
+//! stop → rebuild → connect → play → outcome-gate → commit sequence under the
+//! SAME lifecycle mutex `start`/`stop` hold.
+//!
+//! The transaction reports through the additive `config-change` event
+//! ([`crate::events::Event::ConfigChange`]), one per [`ConfigChangePhase`]; the
+//! RPC result echoes the terminal phase and the `attempt_id` that correlates the
+//! two. [`crate::messages::StreamState`] is deliberately UNCHANGED — a config
+//! change is not a new stream state, it is a transaction over the existing one.
+//!
+//! These types live in their own module (rather than `messages.rs`) purely to
+//! respect the pure-LOC ceiling registered for `messages.rs`; they are re-exported
+//! from `crate::messages` so the stable path callers already use still resolves.
+
+use serde::{Deserialize, Serialize};
+
+use crate::messages::{StreamState, VideoCodec};
+
+/// Phase of one `change-config` transaction (`configChangePhaseSchema`).
+///
+/// `Applying` is published once, at entry. Exactly ONE terminal phase follows:
+/// `Applied` (the new config satisfied the outcome gate), `Reverted` (it did not,
+/// and the single known-good rollback attempt DID), or `RollbackFailed` (no
+/// rollback was possible, or the one attempt also failed — the engine is Idle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigChangePhase {
+    /// The transaction has begun; the live session is being replaced.
+    Applying,
+    /// The new config reached PLAYING and satisfied the outcome gate.
+    Applied,
+    /// The new config failed; the known-good config was restored and IT
+    /// satisfied the outcome gate. The stream is live on the previous config.
+    Reverted,
+    /// Terminal failure: no rollback was possible (no config ever satisfied the
+    /// gate this process lifetime), or the single rollback attempt also failed,
+    /// or a phase deadline overran. The engine is Idle — the stream is stopped,
+    /// which is the truthful terminal state, never a silent dead pipeline.
+    RollbackFailed,
+}
+
+impl ConfigChangePhase {
+    /// The stable wire token (matches the serde rename / TS enum value).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Applying => "applying",
+            Self::Applied => "applied",
+            Self::Reverted => "reverted",
+            Self::RollbackFailed => "rollback_failed",
+        }
+    }
+
+    /// Whether this phase ends the transaction (no further event will follow for
+    /// the same `attempt_id`).
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Applying)
+    }
+
+    /// The four phases, in transaction order (count-assertion source).
+    pub const ALL: [Self; 4] = [
+        Self::Applying,
+        Self::Applied,
+        Self::Reverted,
+        Self::RollbackFailed,
+    ];
+}
+
+/// Distinct `reason` token for a teardown-deadline overrun, published with
+/// [`ConfigChangePhase::RollbackFailed`].
+///
+/// This is a TERMINAL supervisor escalation, not an ordinary failure: the engine
+/// could not prove the old session released its devices within the bound, so it
+/// refuses to build a second session (which would race the first for the same
+/// capture hardware) and goes Idle instead. Consumers render it distinctly from a
+/// plain rollback failure.
+pub const REASON_TEARDOWN_TIMEOUT: &str = "teardown_timeout";
+
+/// `change-config` params (`changeConfigParamsSchema`) — a delta of
+/// [`crate::messages::StartParams`].
+///
+/// Every field is optional and absent ⇒ "keep the live value". At least one must
+/// be present; an empty delta is a typed `cerastream.params.invalid`. The merged
+/// result is validated BEFORE the live session is touched (prevention first), so
+/// an unrealizable request fails synchronously with the stream still running and
+/// NO `config-change` event published at all.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChangeConfigParams {
+    /// New pipeline id / profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<String>,
+    /// New capture/encode resolution as `"WxH"` pixels (e.g. `"3840x2160"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    /// New capture/encode framerate in fps (e.g. `29.97`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framerate: Option<f64>,
+    /// New egress video codec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<VideoCodec>,
+    /// New active input device id. A source change rides this same transaction —
+    /// it is NOT the live `switch-input` path (which cannot change caps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_id: Option<String>,
+}
+
+impl ChangeConfigParams {
+    /// Whether the delta carries no field at all (a no-op request).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.pipeline.is_none()
+            && self.resolution.is_none()
+            && self.framerate.is_none()
+            && self.codec.is_none()
+            && self.input_id.is_none()
+    }
+}
+
+/// `change-config` result (`changeConfigResultSchema`).
+///
+/// Returned `Ok` for every phase the transaction actually reached — including
+/// [`ConfigChangePhase::RollbackFailed`], which is an honest outcome rather than
+/// an RPC error. A Tier-1 error is returned ONLY when the transaction never
+/// started (not streaming, busy, or invalid params), so a caller can tell
+/// "nothing happened" from "something happened and here is what".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChangeConfigResult {
+    /// Correlates this result with every `config-change` event of the attempt.
+    pub attempt_id: String,
+    /// The terminal phase the transaction reached.
+    pub phase: ConfigChangePhase,
+    /// Engine stream state after the transaction (`streaming` for
+    /// applied/reverted, `idle` for `rollback_failed`).
+    pub state: StreamState,
+    /// Machine-stable failure reason for a non-`applied` phase; absent on success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_tokens_are_snake_case_and_match_as_str() {
+        for phase in ConfigChangePhase::ALL {
+            let wire = serde_json::to_string(&phase).unwrap();
+            assert_eq!(wire, format!("\"{}\"", phase.as_str()));
+        }
+        assert_eq!(
+            serde_json::to_string(&ConfigChangePhase::RollbackFailed).unwrap(),
+            "\"rollback_failed\""
+        );
+    }
+
+    #[test]
+    fn only_applying_is_non_terminal() {
+        assert!(!ConfigChangePhase::Applying.is_terminal());
+        for phase in [
+            ConfigChangePhase::Applied,
+            ConfigChangePhase::Reverted,
+            ConfigChangePhase::RollbackFailed,
+        ] {
+            assert!(phase.is_terminal(), "{phase:?} ends the transaction");
+        }
+    }
+
+    #[test]
+    fn empty_delta_is_detected_and_absent_fields_do_not_serialize() {
+        let empty = ChangeConfigParams::default();
+        assert!(empty.is_empty());
+        let v = serde_json::to_value(&empty).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({}),
+            "an empty delta is an empty object"
+        );
+
+        let one = ChangeConfigParams {
+            resolution: Some("3840x2160".into()),
+            ..Default::default()
+        };
+        assert!(!one.is_empty());
+        let v = serde_json::to_value(&one).unwrap();
+        assert_eq!(v["resolution"], "3840x2160");
+        assert!(v.get("framerate").is_none());
+        assert!(v.get("input_id").is_none());
+    }
+
+    #[test]
+    fn delta_carries_input_id_so_a_source_change_rides_the_transaction() {
+        let delta = ChangeConfigParams {
+            input_id: Some("video1".into()),
+            ..Default::default()
+        };
+        let wire = serde_json::to_string(&delta).unwrap();
+        assert_eq!(wire, r#"{"input_id":"video1"}"#);
+        let back: ChangeConfigParams = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back, delta);
+    }
+
+    #[test]
+    fn result_round_trips_and_omits_absent_reason() {
+        let ok = ChangeConfigResult {
+            attempt_id: "cc-1".into(),
+            phase: ConfigChangePhase::Applied,
+            state: StreamState::Streaming,
+            reason: None,
+        };
+        let v = serde_json::to_value(&ok).unwrap();
+        assert_eq!(v["attempt_id"], "cc-1");
+        assert_eq!(v["phase"], "applied");
+        assert_eq!(v["state"], "streaming");
+        assert!(v.get("reason").is_none());
+        let back: ChangeConfigResult = serde_json::from_value(v).unwrap();
+        assert_eq!(back, ok);
+
+        let failed = ChangeConfigResult {
+            attempt_id: "cc-2".into(),
+            phase: ConfigChangePhase::RollbackFailed,
+            state: StreamState::Idle,
+            reason: Some(REASON_TEARDOWN_TIMEOUT.into()),
+        };
+        let v = serde_json::to_value(&failed).unwrap();
+        assert_eq!(v["phase"], "rollback_failed");
+        assert_eq!(v["state"], "idle");
+        assert_eq!(v["reason"], "teardown_timeout");
+    }
+}

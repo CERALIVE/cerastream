@@ -22,11 +22,11 @@ use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
-    AppliedBitrate, BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult, ListDevicesParams,
-    ListDevicesResult, PlatformCaps, PreviewSessionParams, PreviewSessionResult, PreviewTier,
-    PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
-    StartParams, StartResult, StopParams, StopResult, StreamState, SwitchAudioParams,
-    SwitchAudioResult, SwitchInputParams, SwitchInputResult,
+    AppliedBitrate, BitrateRangeCaps, EncoderCaps, EventTopic, GetCapabilitiesResult,
+    ListDevicesParams, ListDevicesResult, PlatformCaps, PreviewSessionParams, PreviewSessionResult,
+    PreviewTier, PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
+    SetBitrateResult, StartParams, StartResult, StopParams, StopResult, StreamState,
+    SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult,
 };
 use cerastream_ipc::server::{bind_at, IpcServer};
 
@@ -234,14 +234,14 @@ async fn two_subscribers_receive_identical_event_sequences() {
             .as_array()
             .unwrap()
             .len(),
-        8
+        EventTopic::ALL.len()
     );
     assert_eq!(
         b.subscribe().await["result"]["subscribed"]
             .as_array()
             .unwrap()
             .len(),
-        8
+        EventTopic::ALL.len()
     );
 
     bus.publish(status_event(true));
@@ -419,8 +419,8 @@ async fn late_audio_level_subscriber_is_hydrated_with_a_snapshot() {
     let reply = c.subscribe().await;
     assert_eq!(
         reply["result"]["subscribed"].as_array().unwrap().len(),
-        8,
-        "subscribe-events defaults to all eight topics"
+        EventTopic::ALL.len(),
+        "subscribe-events defaults to every topic"
     );
     let hydration = c.recv().await.expect("hydration snapshot");
     assert_eq!(hydration["method"], "event");

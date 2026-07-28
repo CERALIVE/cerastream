@@ -188,6 +188,13 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
 
     let _ = notifier.notify(State::Ready);
     eprintln!("READY=1 (control plane up)");
+    // The number a `change-config` caller must size its own timeout from. Logged
+    // at boot so it is discoverable on any device without reading the source.
+    eprintln!(
+        "change-config worst-case transaction bound: {} ms (attempt {} ms + one rollback)",
+        crate::engine::CHANGE_CONFIG_WORST_CASE_BOUND_MS,
+        crate::engine::CHANGE_CONFIG_ATTEMPT_BOUND_MS,
+    );
 
     let ping_default = env_u64(
         "CERASTREAM_WATCHDOG_PING_MS",
@@ -226,6 +233,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         engine.buffering_tick();
         engine.liveness_status_tick();
         engine.audio_meter_tick();
+        engine.known_good_tick();
         engine.capture_rebind_tick();
         thread::sleep(Duration::from_millis(loop_tick));
     }

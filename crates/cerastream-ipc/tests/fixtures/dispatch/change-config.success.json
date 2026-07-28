@@ -1,0 +1,20 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "change-config",
+    "params": {
+      "framerate": 30.0,
+      "resolution": "3840x2160"
+    }
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "attempt_id": "cc-1",
+      "phase": "applied",
+      "state": "streaming"
+    }
+  }
+}

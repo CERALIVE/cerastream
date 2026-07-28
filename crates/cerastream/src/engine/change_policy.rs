@@ -1,0 +1,216 @@
+//! Policy half of the transactional config change (Todo 9) — the deadlines, the
+//! outcome gate, the known-good store, and the delta merge.
+//!
+//! Deliberately PURE: no GStreamer, no engine handle, no clock. Every rule the
+//! transaction in [`super::config_change`] enforces is decided here, so the FSM's
+//! hard parts (what counts as success, what may be rolled back to, how long the
+//! whole thing can possibly take) are unit-testable without hardware.
+
+use std::time::Duration;
+
+use cerastream_ipc::messages::{ChangeConfigParams, StartParams};
+
+/// Frames a session must have produced for the frame leg of the gate to pass.
+///
+/// Two, not one: a single buffer can be a flush artefact of the state change. Two
+/// means the pipeline produced, then produced AGAIN — it is running, not twitching.
+pub(crate) const GATE_MIN_FRAMES: u64 = 2;
+
+/// The new config reached PLAYING but never produced frames inside the gate window.
+pub(crate) const REASON_GATE_TIMEOUT: &str = "gate_timeout";
+
+/// The live session disappeared mid-transaction (a supervision teardown raced us).
+pub(crate) const REASON_SESSION_VANISHED: &str = "session_vanished";
+
+/// No config has ever satisfied the outcome gate this process lifetime, so there
+/// was nothing honest to roll back TO.
+pub(crate) const REASON_NO_KNOWN_GOOD: &str = "no_known_good";
+
+/// Per-phase deadlines of one `change-config` attempt.
+///
+/// ## Where the numbers come from, and what enforces them
+///
+/// | phase      | ms      | enforced by                                           | dominates                                    |
+/// |------------|---------|-------------------------------------------------------|----------------------------------------------|
+/// | `teardown` | `5_000` | an explicit `tokio::time::timeout` added by this todo  | previously UNBOUNDED (runs up to 3× — see [`MAX_TEARDOWNS`]) |
+/// | `build`    | `8_000` | the graph builder's own preflight budget               | `GOP_PROBE_MAX` = 4 000 ms                   |
+/// | `connect`  | `8_000` | `SRTO_CONNTIMEO`, set per transport role               | `SRTLA_FEED_CONNECT_TIMEOUT_MS` = 6 000 ms   |
+/// | `play`     | `6_000` | the PLAYING state wait in the start path               | 5 000 ms                                     |
+/// | `gate`     | `3_000` | `Engine::await_gate`                                   | `DEFAULT_STALL_MS` = 3 000 ms                |
+///
+/// Only `teardown` and `gate` are enforced by a timer. `build`/`connect`/`play` are
+/// declared to DOMINATE the internal budget that already bounds them, which is
+/// deliberate: cancelling a half-built GStreamer pipeline would abandon a PLAYING
+/// graph still holding the capture device — strictly worse than the overrun such a
+/// timer would prevent. `production_deadlines_dominate_their_mechanisms` asserts
+/// each domination, so shrinking a budget upstream fails the build rather than
+/// silently invalidating the bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChangeDeadlines {
+    pub(crate) teardown_ms: u64,
+    pub(crate) build_ms: u64,
+    pub(crate) connect_ms: u64,
+    pub(crate) play_ms: u64,
+    pub(crate) gate_ms: u64,
+}
+
+/// Teardowns one transaction can run, worst case: the live session, the failed
+/// replacement, and the failed rollback session.
+///
+/// THREE, not two — the third is easy to miss and it is not optional. A rollback
+/// session that reached PLAYING but failed the gate is still committed; dropping
+/// it without an ordered unwind would leave its bus/bitrate/audio threads running
+/// and its pipeline out of NULL, so the capture device would never be released.
+pub(crate) const MAX_TEARDOWNS: u64 = 3;
+
+/// Build→connect→play→gate sequences one transaction can run: the replacement and
+/// the single rollback. There is no retry loop.
+pub(crate) const MAX_START_ATTEMPTS: u64 = 2;
+
+impl ChangeDeadlines {
+    /// The shipped deadlines ⇒ WORST-CASE TRANSACTION BOUND **65 000 ms**, the
+    /// number CeraUI's orchestrator sizes on.
+    pub(crate) const PRODUCTION: Self = Self {
+        teardown_ms: 5_000,
+        build_ms: 8_000,
+        connect_ms: 8_000,
+        play_ms: 6_000,
+        gate_ms: 3_000,
+    };
+
+    /// Upper bound on ONE start attempt: build + connect + play + gate.
+    #[must_use]
+    pub(crate) const fn start_bound_ms(self) -> u64 {
+        self.build_ms + self.connect_ms + self.play_ms + self.gate_ms
+    }
+
+    /// Upper bound on ONE attempt: a teardown plus the start that follows it.
+    #[must_use]
+    pub(crate) const fn attempt_bound_ms(self) -> u64 {
+        self.teardown_ms + self.start_bound_ms()
+    }
+
+    /// Upper bound on the WHOLE transaction, derived from the transaction's real
+    /// shape rather than from `attempt × 2`: at most [`MAX_TEARDOWNS`] teardowns
+    /// and [`MAX_START_ATTEMPTS`] starts. A concurrent change is refused rather
+    /// than queued, so nothing else can extend this.
+    #[must_use]
+    pub(crate) const fn worst_case_bound_ms(self) -> u64 {
+        MAX_TEARDOWNS * self.teardown_ms + MAX_START_ATTEMPTS * self.start_bound_ms()
+    }
+
+    pub(crate) const fn teardown(self) -> Duration {
+        Duration::from_millis(self.teardown_ms)
+    }
+
+    pub(crate) const fn gate(self) -> Duration {
+        Duration::from_millis(self.gate_ms)
+    }
+}
+
+/// What the outcome gate observes about a session.
+///
+/// The egress leg deserves a note, because it looks like it is missing: the
+/// appsink records frame liveness ONLY after `transport.send` returned `Ok`, or
+/// after diverting the chunk into an ALREADY-ENGAGED spool. So an advanced frame
+/// counter with the links UP is, by construction, "at least one successful egress
+/// send"; and with the links DOWN there is no connected transport, which is
+/// exactly when the egress requirement does not apply. A link outage is not a
+/// config fault and must never trigger a rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GateSample {
+    pub(crate) playing: bool,
+    pub(crate) frames: u64,
+    pub(crate) links_down: bool,
+}
+
+impl GateSample {
+    #[must_use]
+    pub(crate) const fn frames_leg(self) -> bool {
+        self.frames >= GATE_MIN_FRAMES
+    }
+
+    #[must_use]
+    pub(crate) const fn egress_leg(self) -> bool {
+        self.links_down || self.frames_leg()
+    }
+
+    #[must_use]
+    pub(crate) const fn satisfied(self) -> bool {
+        self.playing && self.frames_leg() && self.egress_leg()
+    }
+}
+
+/// The rollback target: the last [`StartParams`] that PROVED itself, plus the
+/// candidate still waiting for that proof.
+///
+/// In-memory and per process by design. Persisting it would make a config that
+/// was good on the last boot (different cable, different camera) look proven on
+/// this one — the opposite of what the gate is for.
+#[derive(Debug, Default)]
+pub(crate) struct KnownGood {
+    candidate: Option<StartParams>,
+    confirmed: Option<StartParams>,
+}
+
+impl KnownGood {
+    /// A session was just committed; it is not proven yet.
+    pub(crate) fn propose(&mut self, params: StartParams) {
+        self.candidate = Some(params);
+    }
+
+    /// The pending candidate satisfied the gate.
+    pub(crate) fn confirm_candidate(&mut self) {
+        if let Some(candidate) = self.candidate.take() {
+            self.confirmed = Some(candidate);
+        }
+    }
+
+    /// These params satisfied the gate under direct observation.
+    pub(crate) fn confirm(&mut self, params: StartParams) {
+        self.candidate = None;
+        self.confirmed = Some(params);
+    }
+
+    /// Whether a candidate is still awaiting proof.
+    #[must_use]
+    pub(crate) fn has_candidate(&self) -> bool {
+        self.candidate.is_some()
+    }
+
+    /// The proven rollback target, if any.
+    #[must_use]
+    pub(crate) fn confirmed(&self) -> Option<StartParams> {
+        self.confirmed.clone()
+    }
+
+    /// The session is gone; nothing is pending proof any more.
+    pub(crate) fn forget_candidate(&mut self) {
+        self.candidate = None;
+    }
+}
+
+/// Merge a `change-config` delta onto the params of the live session. An absent
+/// field keeps the live value; `input_id` is included, so a SOURCE change rides
+/// this transaction rather than the live `switch-input` path (which cannot
+/// renegotiate caps).
+#[must_use]
+pub(crate) fn merge_delta(base: &StartParams, delta: &ChangeConfigParams) -> StartParams {
+    let mut merged = base.clone();
+    if let Some(pipeline) = &delta.pipeline {
+        merged.pipeline = pipeline.clone();
+    }
+    if delta.resolution.is_some() {
+        merged.resolution = delta.resolution.clone();
+    }
+    if delta.framerate.is_some() {
+        merged.framerate = delta.framerate;
+    }
+    if delta.codec.is_some() {
+        merged.codec = delta.codec;
+    }
+    if delta.input_id.is_some() {
+        merged.input_id = delta.input_id.clone();
+    }
+    merged
+}
