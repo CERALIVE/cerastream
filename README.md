@@ -131,6 +131,23 @@ v4l2-driven leg still degrades on a real unplug and a camera with no live leg is
 still reported lost. See `AGENTS.md §LIBUVC-HELD DEVICES` and
 [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §7.
 
+**Local preview: warm rejoins and the idle preview's own device (2026-07-27):**
+two independent defects behind "the preview only works if you wait 5-10 s before
+retrying". First, a consumer that joined an ALREADY-RUNNING preview leg was never
+sent the decoder init: `broadcast` does not replay to a late subscriber and a leg
+publishes its config once, at start. WebCodecs recovers from the next keyframe;
+the MSE tier cannot, so it dropped every fMP4 segment and hung on "Connecting…"
+with no error — and the ordinary stop→start re-dial lands inside the 2 s teardown
+debounce, which deliberately keeps the leg warm and skips activation. The server
+now caches the running leg's config and replays it to a warm joiner, and
+subscribes to the bus before activating so a cold start cannot race its own
+config. Second, the IDLE preview opens a capture device through libuvc exactly as
+a streaming leg does, but it is not a session leg, so `list-devices` reported the
+engine's own preview open as an unplug and the camera vanished from the operator's
+source list while its preview was on screen. The idle pipeline now records the
+device it holds and `list-devices` unions it. See `AGENTS.md §PREVIEW LATE
+JOINERS + THE IDLE PREVIEW'S OWN DEVICE`.
+
 **Capture-leg bus errors (2026-07-27):** a capture leg that fails AFTER passing its
 pre-flight probe now degrades through the same machinery a hotplug vanish uses,
 instead of publishing a raw GStreamer error the operator can do nothing about. The

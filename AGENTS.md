@@ -820,8 +820,85 @@ vouching for its device.
 
 Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §7.
 
+## PREVIEW LATE JOINERS + THE IDLE PREVIEW'S OWN DEVICE (2026-07-27) [EXISTS]
+
+Two independent defects, both surfacing as "the local preview is broken", both
+found by driving the real preview WebSocket on a Rock 5B+.
+
+### A consumer that joins a WARM leg must still be sent the decoder init
+
+`PreviewServer` fans events out over a `tokio::broadcast`, which never replays to
+a receiver that subscribed late — and a leg publishes its `Config` exactly ONCE,
+when it starts. Two consequences, and the tiers do NOT behave the same:
+
+- **WebCodecs self-heals.** `render_au` rebuilds a config from the next keyframe
+  (`CodecConfig::webcodecs_from_keyframe`), so a late joiner recovers within one
+  GOP.
+- **MSE cannot.** Its `sent_config` is settable ONLY by an explicit `Config`
+  event, so a late joiner drops EVERY fMP4 segment, forever, and the viewer hangs
+  on "Connecting…" with no error frame to descend on.
+
+That is the whole "preview fails unless you wait 5-10 s before retrying" report.
+The re-dial an operator performs on stop→start lands INSIDE
+`IDLE_TEARDOWN_DEBOUNCE` (2 s), which deliberately keeps the leg warm and skips
+`activate` — the exact path that publishes no new config. Worse, it is
+self-sustaining: the hung client retries, each retry cancels the pending teardown,
+so the pipeline is never rebuilt. The operator has to stop clicking long enough
+for the debounce to actually fire.
+
+Measured on the board, MSE, same binary, same source, only the gap changing:
+
+| stop→start gap | pre-fix warm re-dial | post-fix |
+|---|---|---|
+| 200 ms | **0 frames, 0 bytes** | 36 frames |
+| 1000 ms | **0 frames, 0 bytes** | 36 frames |
+
+Two changes, both in `preview/server.rs`:
+
+- **`ConfigCache`** records the latest `Config` per tier and replays it to a
+  consumer that did NOT activate the leg. It is cleared when the leg is
+  (re)activated and when the debounced teardown fires, so a cached config can
+  never describe a pipeline that no longer exists.
+- **`tx.subscribe()` moved BEFORE `activate()`.** A leg publishes its config as
+  soon as it starts producing; subscribing afterwards raced that very config,
+  which is why a COLD start also failed intermittently. This ordering is
+  load-bearing — do not move the subscription back below activation.
+
+### The IDLE preview holds a device too
+
+`held_devices` (see below) taught `list-devices` not to read a STREAMING leg's
+libuvc open as an unplug. The idle preview opens a capture device the same way
+and detaches `uvcvideo` identically, but it is not a `Session` leg, so
+`Session::held_devices` could not see it. Measured: with an idle preview on the
+DJI, the camera was absent from `list-devices` for a 12 s window — and CeraUI
+asks the engine first, so the operator's source row disappeared while its own
+preview was on screen. Any hotplug of an UNRELATED device forced the rescan that
+made it visible, which is why it read as "touching one camera makes the other
+one vanish".
+
+`SharedPreviewLeg` now records the device its idle pipeline holds
+(`IdleBuildOutcome::Built(pipeline, held)`), and `list_devices_result` unions it
+alongside the session set. Same three scoping properties as the streaming half:
+keyed on the resolved `InputKind` (never a model), bound to the pipeline
+(`SharedPreviewLegState::take_idle` drops the record with it — never call
+`idle.take()` directly), and empty while no preview runs. Recorded only once the
+pipeline reaches PLAYING.
+
+Post-fix on the board: `/dev/video1` retained in `list-devices` for a whole 20 s
+preview (pre-fix: dropped for 12 s). A ~0.8 s transient remains at teardown,
+between the held record being dropped and the registry debounce committing the
+returning node — bounded and self-correcting, deliberately not papered over.
+
 ## ANTI-PATTERNS
 
+- **Never let a preview consumer subscribe to the bus AFTER activating the leg**,
+  and never drop the warm-rejoin config replay — the MSE tier has no
+  keyframe-derived recovery path, so either mistake serves it permanent silence
+  with no error frame (see "PREVIEW LATE JOINERS").
+- **Never treat "a leg holds this device" as streaming-only.** The idle preview
+  opens the same devices through the same libuvc path; a presence decision that
+  consults only `Session::held_devices` drops the camera the operator is
+  previewing right now.
 - **Never rename a HAL `VideoSourceDescriptor::id` to match `SourceKind::as_str`.**
   It looks like the tidy fix for a spelling mismatch and it is a breaking wire
   change: those ids are advertised over `get-capabilities`, persisted in live

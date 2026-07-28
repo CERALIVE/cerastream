@@ -94,13 +94,19 @@ impl Engine {
             let registry = self.device_registry_guard();
             registry.list().into_iter().cloned().collect()
         };
-        let held = self
+        let mut held = self
             .inner
             .lock()
             .session
             .as_ref()
             .map(Session::held_devices)
             .unwrap_or_default();
+        // The IDLE preview opens a capture device too, and for a libuvc family it
+        // detaches `uvcvideo` exactly like a streaming leg does. It is not a
+        // `Session` leg, so `Session::held_devices` cannot see it — without this
+        // the camera vanished from `list-devices` for as long as its own preview
+        // was on screen, and CeraUI dropped the row.
+        held.extend(self.preview_leg.held_device());
         ListDevicesResult {
             devices: map_devices(&merge_held(present, &held)),
         }
