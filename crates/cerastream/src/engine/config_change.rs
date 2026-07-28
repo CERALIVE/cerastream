@@ -1,0 +1,329 @@
+//! Transactional live config change (Todo 9) — `change-config`.
+//!
+//! There is no live-mutation path for capture geometry: resolution, framerate,
+//! codec, pipeline profile and input device are all baked into the graph at build
+//! time. Changing any of them therefore means REPLACING the session, and a naive
+//! stop-then-start leaves the operator with a dead stream whenever the new
+//! settings turn out to be unrealizable on the actual hardware.
+//!
+//! This module makes that replacement a TRANSACTION with exactly three possible
+//! endings, each published as a typed `config-change` event:
+//!
+//! ```text
+//!            ┌──────────┐
+//!            │ applying │  (published once, after the lifecycle mutex is held)
+//!            └────┬─────┘
+//!    teardown → build → connect → PLAYING → outcome gate
+//!                 │                              │
+//!          gate satisfied                   gate failed
+//!                 │                              │
+//!            ┌────▼────┐                 known-good?  ── no ──┐
+//!            │ applied │                      │ yes           │
+//!            └─────────┘            teardown → restart → gate │
+//!                                        │            │       │
+//!                                    satisfied      failed    │
+//!                                        │            │       │
+//!                                  ┌─────▼────┐  ┌────▼───────▼────┐
+//!                                  │ reverted │  │ rollback_failed │
+//!                                  └──────────┘  └─────────────────┘
+//!                                                   engine → Idle
+//! ```
+//!
+//! Four properties are load-bearing, and each has a named test:
+//!
+//! 1. **The outcome gate is not "PLAYING".** A GStreamer pipeline reaches PLAYING
+//!    long before anyone knows whether the capture device honours the requested
+//!    mode; a camera asked for a format it cannot produce sits in PLAYING emitting
+//!    nothing. `applied`/`reverted` are published only after the session PRODUCES
+//!    frames — see [`super::change_policy::GateSample`].
+//! 2. **No blind rollback.** The rollback target is a config that satisfied that
+//!    same gate this process lifetime. With no such config, a failure goes STRAIGHT
+//!    to `rollback_failed` — restarting against never-proven params would just be a
+//!    second guess dressed up as a recovery.
+//! 3. **Exactly ONE rollback attempt.** If the restore also fails, the engine goes
+//!    Idle and says so. A retry loop would hold the capture device hostage for an
+//!    unbounded time and destroy the worst-case bound.
+//! 4. **Every phase is bounded**, so the whole transaction has a worst-case bound
+//!    the CeraUI-side orchestrator sizes its own timeout from — see
+//!    [`super::change_policy::ChangeDeadlines`].
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use cerastream_ipc::error::EngineError;
+use cerastream_ipc::events::Event;
+use cerastream_ipc::messages::{
+    ChangeConfigParams, ChangeConfigResult, ConfigChangePhase, StartParams, StreamState,
+    REASON_TEARDOWN_TIMEOUT,
+};
+
+use super::change_policy::{
+    merge_delta, ChangeDeadlines, REASON_GATE_TIMEOUT, REASON_NO_KNOWN_GOOD,
+    REASON_SESSION_VANISHED,
+};
+use super::session::resolve_session_encode;
+use super::teardown::{teardown_bounded, TeardownTimeout};
+use super::{Engine, Inner, Session};
+
+/// How often the outcome gate re-samples the session.
+const GATE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Releases the in-flight claim on EVERY exit path, including a panic — a stuck
+/// claim would refuse every future `change-config` for the life of the process.
+struct ChangeClaim {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl Drop for ChangeClaim {
+    fn drop(&mut self) {
+        self.inner.lock().change_in_flight = false;
+    }
+}
+
+impl Engine {
+    pub(crate) async fn change_config_impl(
+        &self,
+        delta: ChangeConfigParams,
+    ) -> Result<ChangeConfigResult, EngineError> {
+        if delta.is_empty() {
+            return Err(EngineError::ParamsInvalid(
+                "change-config requires at least one field to change".to_string(),
+            ));
+        }
+        // Claim the transaction BEFORE reaching for the lifecycle mutex. Queueing a
+        // second change behind the first would double the worst-case bound the
+        // orchestrator sizes on, so a concurrent change is refused, not delayed.
+        let (attempt_id, base) = {
+            let mut inner = self.inner.lock();
+            if inner.change_in_flight {
+                return Err(EngineError::AlreadyStreaming);
+            }
+            if inner.session.is_none() || inner.state != StreamState::Streaming {
+                return Err(EngineError::NotStreaming);
+            }
+            let Some(base) = inner.current_params.clone() else {
+                return Err(EngineError::NotStreaming);
+            };
+            inner.change_counter += 1;
+            inner.change_in_flight = true;
+            (format!("cc-{}", inner.change_counter), base)
+        };
+        let _claim = ChangeClaim {
+            inner: Arc::clone(&self.inner),
+        };
+
+        let merged = merge_delta(&base, &delta);
+        // Prevention first (the rollback is only the backstop): an unrealizable
+        // request is refused with the stream STILL RUNNING and no `config-change`
+        // event published at all, so a typo never costs a restart.
+        resolve_session_encode(self.platform, &merged)?;
+
+        let deadlines = *self.change_deadlines.lock();
+        let _lifecycle = self.lifecycle.lock().await;
+        // A `stop` may have won the lifecycle race while we waited for it.
+        {
+            let inner = self.inner.lock();
+            if inner.session.is_none() || inner.state != StreamState::Streaming {
+                return Err(EngineError::NotStreaming);
+            }
+        }
+        self.publish(Event::config_change(
+            &attempt_id,
+            ConfigChangePhase::Applying,
+            None,
+        ));
+        Ok(self.run_change(&attempt_id, merged, deadlines).await)
+    }
+
+    async fn run_change(
+        &self,
+        attempt_id: &str,
+        merged: StartParams,
+        deadlines: ChangeDeadlines,
+    ) -> ChangeConfigResult {
+        if self.teardown_for_change(deadlines).await.is_err() {
+            return self.terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT);
+        }
+        match self.start_and_gate(&merged, deadlines).await {
+            Ok(()) => {
+                self.known_good.lock().confirm(merged);
+                self.publish(Event::config_change(
+                    attempt_id,
+                    ConfigChangePhase::Applied,
+                    None,
+                ));
+                ChangeConfigResult {
+                    attempt_id: attempt_id.to_string(),
+                    phase: ConfigChangePhase::Applied,
+                    state: StreamState::Streaming,
+                    reason: None,
+                }
+            }
+            Err(reason) => self.rollback(attempt_id, &reason, deadlines).await,
+        }
+    }
+
+    /// The single rollback attempt. Never a loop: if the restore also fails the
+    /// engine goes Idle and reports it, because a stopped stream the operator can
+    /// see is better than an unbounded fight for the capture device.
+    async fn rollback(
+        &self,
+        attempt_id: &str,
+        cause: &str,
+        deadlines: ChangeDeadlines,
+    ) -> ChangeConfigResult {
+        if self.teardown_for_change(deadlines).await.is_err() {
+            return self.terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT);
+        }
+        let Some(good) = self.known_good.lock().confirmed() else {
+            return self.terminal_idle(attempt_id, &format!("{cause}; {REASON_NO_KNOWN_GOOD}"));
+        };
+        match self.start_and_gate(&good, deadlines).await {
+            Ok(()) => {
+                self.known_good.lock().confirm(good);
+                let reason = cause.to_string();
+                self.publish(Event::config_change(
+                    attempt_id,
+                    ConfigChangePhase::Reverted,
+                    Some(reason.clone()),
+                ));
+                ChangeConfigResult {
+                    attempt_id: attempt_id.to_string(),
+                    phase: ConfigChangePhase::Reverted,
+                    state: StreamState::Streaming,
+                    reason: Some(reason),
+                }
+            }
+            Err(rollback_cause) => {
+                if self.teardown_for_change(deadlines).await.is_err() {
+                    return self.terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT);
+                }
+                self.terminal_idle(attempt_id, &format!("{cause}; rollback: {rollback_cause}"))
+            }
+        }
+    }
+
+    /// Release the live session under the teardown deadline. Mirrors `stop`'s
+    /// ordered unwind but publishes NO `Stopping`/`Idle` status: mid-transaction the
+    /// stream is being REPLACED, not stopped, and a status flash would make every
+    /// consumer render a stop that never happened.
+    async fn teardown_for_change(&self, deadlines: ChangeDeadlines) -> Result<(), TeardownTimeout> {
+        let session = {
+            let mut inner = self.inner.lock();
+            inner.current_params = None;
+            inner.state = StreamState::Idle;
+            inner.session.take()
+        };
+        self.known_good.lock().forget_candidate();
+        let was_streaming = session.is_some();
+        if was_streaming {
+            self.audio_meter_stream_stopping();
+        }
+        if let Some(session) = session {
+            teardown_bounded(session, deadlines.teardown()).await?;
+        }
+        if was_streaming {
+            self.audio_meter_stream_released();
+        }
+        self.preview_leg.leave_session();
+        Ok(())
+    }
+
+    /// Build → connect → PLAYING through the SAME proven start path (device
+    /// handoff, audio-meter lease, control threads), then hold the result against
+    /// the outcome gate.
+    async fn start_and_gate(
+        &self,
+        params: &StartParams,
+        deadlines: ChangeDeadlines,
+    ) -> Result<(), String> {
+        self.start_locked(params.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.await_gate(deadlines).await
+    }
+
+    /// Wait for the committed session to PROVE itself: PLAYING, frames actually
+    /// advancing, and (when a transport is connected) at least one successful
+    /// egress send.
+    async fn await_gate(&self, deadlines: ChangeDeadlines) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + deadlines.gate();
+        loop {
+            let sample = self.inner.lock().session.as_ref().map(Session::gate_sample);
+            match sample {
+                None => return Err(REASON_SESSION_VANISHED.to_string()),
+                Some(sample) if sample.satisfied() => return Ok(()),
+                Some(_) => {}
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(REASON_GATE_TIMEOUT.to_string());
+            }
+            tokio::time::sleep_until(deadline.min(now + GATE_POLL)).await;
+        }
+    }
+
+    /// Terminal escalation: publish `rollback_failed` FIRST (so a consumer — and
+    /// todo 12's renderer — sees the honest cause before anything else reacts),
+    /// then settle the engine on Idle. A stopped stream is the truthful state; a
+    /// silent dead pipeline is not.
+    fn terminal_idle(&self, attempt_id: &str, reason: &str) -> ChangeConfigResult {
+        {
+            let mut inner = self.inner.lock();
+            inner.session = None;
+            inner.current_params = None;
+            inner.state = StreamState::Idle;
+        }
+        self.known_good.lock().forget_candidate();
+        self.preview_leg.leave_session();
+        self.publish(Event::config_change(
+            attempt_id,
+            ConfigChangePhase::RollbackFailed,
+            Some(reason.to_string()),
+        ));
+        self.publish(Event::status(StreamState::Idle, false, None));
+        ChangeConfigResult {
+            attempt_id: attempt_id.to_string(),
+            phase: ConfigChangePhase::RollbackFailed,
+            state: StreamState::Idle,
+            reason: Some(reason.to_string()),
+        }
+    }
+
+    /// Run-loop tick: promote a pending candidate once the LIVE session has
+    /// satisfied the same outcome gate a config change uses.
+    ///
+    /// This is what gives a plain `start` a rollback target without making `start`
+    /// itself block on the gate — the alternative would add the gate window to every
+    /// start latency, for a value only `change-config` ever reads.
+    pub fn known_good_tick(&self) {
+        if !self.known_good.lock().has_candidate() {
+            return;
+        }
+        let satisfied = self
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .is_some_and(|session| session.gate_sample().satisfied());
+        if satisfied {
+            self.known_good.lock().confirm_candidate();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_change_deadlines(&self, deadlines: ChangeDeadlines) {
+        *self.change_deadlines.lock() = deadlines;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn known_good_confirmed(&self) -> Option<StartParams> {
+        self.known_good.lock().confirmed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_known_good(&self, params: StartParams) {
+        self.known_good.lock().confirm(params);
+    }
+}

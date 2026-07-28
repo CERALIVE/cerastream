@@ -613,6 +613,115 @@ subscriber can tell an audio program switch (`media_class:"audio"`, emitted by
 
 ---
 
+### 11. `change-config` — client → server (request/response)
+
+Change the live capture/encode configuration as ONE transaction. Resolution,
+framerate, codec, pipeline profile and input device are baked into the graph at
+build time, so changing any of them means REPLACING the session — this method
+makes that replacement recoverable instead of leaving a dead stream when the new
+settings turn out to be unrealizable on the actual hardware. **Additive**
+(ADR-0002 §4), kept out of the frozen eight-method `V1_METHODS` count like
+`get-capabilities` and `switch-audio`. `StreamState` is UNCHANGED — a config
+change is a transaction over the live stream, not a new stream state.
+
+The params are a **delta** of `startParamsSchema`: every field is optional and
+absent ⇒ "keep the live value". An empty delta is rejected with
+`cerastream.params.invalid` — a no-op that restarted the pipeline would be the
+worst possible outcome. `input_id` is part of the delta, so a **source change
+rides this transaction** rather than the live `switch-input` path (which switches
+a pad and cannot renegotiate caps).
+
+```ts
+export const changeConfigParamsSchema = z.object({
+  pipeline: z.string().optional(),        // new profile name
+  resolution: z.string().optional(),      // "WxH" pixels, e.g. "3840x2160"
+  framerate: z.number().optional(),       // fps, e.g. 29.97
+  codec: videoCodecSchema.optional(),     // new egress video codec
+  input_id: z.string().optional(),        // new active input device
+}).refine((d) => Object.keys(d).length > 0); // empty delta ⇒ params.invalid
+
+export const configChangePhaseSchema = z.enum([
+  "applying", "applied", "reverted", "rollback_failed",
+]);
+
+export const changeConfigResultSchema = z.object({
+  attempt_id: z.string(),                 // correlates with every config-change event
+  phase: configChangePhaseSchema,         // the TERMINAL phase reached
+  state: streamStateSchema,               // streaming for applied/reverted, idle for rollback_failed
+  reason: z.string().optional(),          // machine-stable cause on a non-applied phase
+});
+```
+
+**Ok vs error.** The response is `Ok` for every phase the transaction actually
+reached — including `rollback_failed`, which is an honest terminal outcome, not
+an RPC fault. A Tier-1 error is returned ONLY when the transaction never started
+(`cerastream.state.not_streaming`, `cerastream.state.already_streaming` for a
+concurrent change, `cerastream.params.invalid`), so a caller can distinguish
+"nothing happened" from "something happened and here is what".
+
+**Prevention first.** The merged params are validated BEFORE the live session is
+touched. An unrealizable request fails synchronously with the stream still
+running and NO `config-change` event published at all — a typo never costs a
+restart. The rollback below is the backstop, not the first line of defence.
+
+**Outcome gate — `applied` is never merely PLAYING.** A GStreamer pipeline
+reaches PLAYING long before anyone knows whether the capture device honours the
+requested mode; a camera asked for a format it cannot produce sits in PLAYING
+emitting nothing. A terminal `applied`/`reverted` is therefore published only
+after the new (or restored) session is PLAYING **and has recorded advancing
+frames** within the gate deadline, and — when a transport is connected — has
+completed at least one successful egress send.
+
+**Rollback, exactly once.** The rollback target ("known-good") is the last
+config that satisfied that same gate *this process lifetime*; it is held in
+memory and never persisted, because a config that was good on the last boot
+(different cable, different camera) is not proven on this one. If no config has
+ever satisfied the gate, a failing change goes STRAIGHT to `rollback_failed` —
+restarting against never-proven params would be a second guess dressed up as a
+recovery. Otherwise the known-good config is restarted **once**; if that also
+fails the engine goes Idle and says so. There is no retry loop: one would hold
+the capture device hostage and destroy the bound below.
+
+**DECLARED WORST-CASE TRANSACTION BOUND — 65 000 ms.** Every phase carries a
+deadline, including teardown (previously unbounded), so the whole transaction is
+bounded and a client can size its own timeout from a published number rather than
+guessing. A `stop` issued mid-change shares the lifecycle mutex, so it queues
+BEHIND the transaction and resolves within this same bound.
+
+| phase | ms | bounded by | dominates |
+|-------|---:|------------|-----------|
+| `teardown` | 5 000 | explicit timeout on the ordered unwind | previously UNBOUNDED |
+| `build` | 8 000 | the graph builder's preflight budget | `GOP_PROBE_MAX` = 4 000 ms |
+| `connect` | 8 000 | `SRTO_CONNTIMEO` per transport role | SRTLA feed connect = 6 000 ms |
+| `play` | 6 000 | the PLAYING state wait in the start path | 5 000 ms |
+| `gate` | 3 000 | the outcome-gate window | `DEFAULT_STALL_MS` = 3 000 ms |
+| **one start** | **25 000** | build + connect + play + gate | |
+| **one attempt** | **30 000** | one teardown + one start | |
+| **worst case** | **65 000** | **3** teardowns + **2** starts | |
+
+The worst case is `3 × teardown + 2 × start`, not the intuitive `attempt × 2`.
+A transaction runs at most two start attempts (the replacement and the single
+rollback) but **three** teardowns: the live session, the failed replacement, and
+the failed rollback session. That third unwind is not optional — a rollback
+session that reached PLAYING but failed the gate is still committed, and dropping
+it without the ordered unwind would leave its control threads running and its
+pipeline out of NULL, so the capture device would never be released.
+
+`build`/`connect`/`play` have no timer of their own: they are declared to DOMINATE
+the internal budget that already bounds them, because cancelling a half-built
+pipeline would abandon a PLAYING graph still holding the capture device — strictly
+worse than the overrun such a timer would prevent. The engine asserts each
+domination at test time and logs the bound at boot, so shrinking an upstream
+budget fails the build rather than silently invalidating the published number.
+
+A **teardown**-deadline overrun is special: it is a terminal supervisor escalation
+published as `phase:"rollback_failed"` with the distinct `reason:"teardown_timeout"`.
+The engine could not prove the old session released its devices, so it refuses to
+build a replacement (which would race the first for the same capture hardware) and
+goes Idle instead.
+
+---
+
 ## Events (server → client notifications, after `subscribe-events`)
 
 All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
@@ -627,6 +736,7 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 | `error` | runtime error (replaces stderr scraping) | `code` (Tier 2), `reason?`, `source` |
 | `preview` | preview session lifecycle | `session_id`, `phase` |
 | `audio-level` | always-on audio meter (ADR-0007) | `source?{identity?,owner}`, `channels?`, `rms_db?[]`, `peak_db?[]`, `floor_db?`, `unavailable?`, `reason?` |
+| `config-change` | `change-config` transaction phase | `attempt_id`, `phase`, `reason?` |
 
 The additive (0.4.0) `status.active_encode` reports the engine's RESOLVED runtime
 encode — the encode actually running (realized graph), not the requested params
@@ -702,6 +812,23 @@ export const audioLevelEventSchema = z.object({
   unavailable: z.literal(true).optional(),  // set only on an unavailable event
   reason: z.enum(["device_busy", "no_device", "mode_none", "handoff"]).optional(),
 });
+```
+
+The additive (Todo 9) `config-change` topic reports one `change-config`
+transaction. Exactly one `applying` is published at entry, then exactly ONE
+terminal phase for the same `attempt_id` — which the RPC result also echoes, so a
+caller that missed an event can still correlate. A terminal phase is published
+only after the outcome gate resolved, so `applied` means "PLAYING and frames
+actually advancing", never merely "PLAYING":
+
+```ts
+export const configChangeEventSchema = z.object({
+  type: z.literal("config-change"),
+  seq: z.number().int().nonnegative(),
+  attempt_id: z.string(),                 // same id the change-config result carries
+  phase: configChangePhaseSchema,
+  reason: z.string().optional(),          // absent on applying/applied; "teardown_timeout"
+});                                       // marks the terminal supervisor escalation
 ```
 
 A level event carries `source`/`channels`/`rms_db`/`peak_db`/`floor_db` and omits
@@ -817,6 +944,7 @@ pinned by the bindings impl (Task 31).
 | `subscribe-events` | stderr regex scraping → typed events |
 | `preview-session` | new (local preview, Decision 12) |
 | `get-capabilities` | new (replaces CeraUI per-board capability tables) |
+| `change-config` | new (additive; transactional live reconfigure — previously a client-driven stop+start with no rollback) |
 
 ---
 
@@ -834,6 +962,7 @@ pinned by the bindings impl (Task 31).
 | `0.7.0` | Health-liveness telemetry, additive: `status.active_encode.{frames_emitted,pipeline_playing}` + a periodic 2 s streaming `status` liveness heartbeat carrying them, so a consumer detects frame advancement (a monotonic egress-buffer counter) across two consecutive reads without a reconnect/start edge. |
 | `0.8.0` | Three additive contracts batched for the single `@ceralive/cerastream` `2026.7.3` publish (staged unpublished across the effort): device naming/identity — `list-devices.device.{product_name,transport,stable_id}` (`transport` ∈ `usb\|hdmi\|bluetooth\|onboard`; `stable_id` a reboot-stable hardware identity distinct from `input_id`/`device_path`); the always-on audio-level meter — a new `audio-level` event topic (the 8th `EVENT_TOPICS` entry, ADR-0007) carrying `{source{identity?,owner},channels?,rms_db?,peak_db?,floor_db?}` OR an `{unavailable,reason}` marker (never a fabricated silence level); and classified connect-error codes — `CerastreamConnectionError.code` ∈ `absent\|refused\|unreachable\|lost\|closed`. All additive within `cerastream-ipc/1`; a prior consumer field-ignores the new keys and never receives the opt-in topic. |
 | `0.9.0` | Idle audio-meter device preference, additive: `reload-config.audio.meter_device` (`string\|null`, optional) carries the card the operator selected in CeraUI's audio-source picker so the ALWAYS-ON idle level meter (ADR-0007 §11) tracks it instead of enumeration order. `reload-config` is the carrier because it is the only audio-bearing method that works while IDLE — `switch-audio` answers `cerastream.state.not_streaming` there. THREE distinct wire states: key ABSENT leaves the preference unchanged (a delay-only reload must not clear it), explicit `null` restores the engine's own delivery-based auto-pick ("Auto"), a `"hw:CARD=…"` string prefers that card. A PREFERENCE, never a pin — the ADR-0007 §10 delivery-confirmation demotion is unchanged, so a selected card that clocks no sample still yields to one that does. Echoed on `reload-config.applied`. |
+| `0.10.0` | **Staged, not yet stamped** — the `SCHEMA_VERSION` constant still reads `0.9.0` on BOTH sides and moves to `0.10.0` at the single bindings publish (Todo 10), because the Rust constant and `bindings/typescript/src/constants.ts` must advance in lockstep with the Zod schemas and the parity test; stamping Rust alone would make `hello` advertise a schema version whose TS counterpart does not exist. Transactional live config change (Todo 9), additive: the `change-config` method (a `startParamsSchema` delta over `{pipeline,resolution,framerate,codec,input_id}` → `{attempt_id,phase,state,reason?}`) plus a new `config-change` event topic (the 9th `EVENT_TOPICS` entry) carrying `{attempt_id,phase,reason?}` with `phase` ∈ `applying\|applied\|reverted\|rollback_failed`. `StreamState` is UNCHANGED — the change is a transaction over the live stream, not a new state. `applied`/`reverted` require the session to reach PLAYING **and** record advancing frames within the gate deadline (plus ≥1 successful egress send when a transport is connected); PLAYING alone is never success. Rollback targets the last gate-satisfying config of this process lifetime and is attempted exactly ONCE — with no such config a failure goes directly to `rollback_failed`. Every phase is bounded, giving a **declared worst-case transaction bound of 65 000 ms** that clients size their own timeouts from; a teardown overrun escalates to `rollback_failed` with `reason:"teardown_timeout"`. `V1_METHODS` count stays at 8; a prior consumer never receives the opt-in topic. |
 
 ---
 
@@ -841,8 +970,9 @@ pinned by the bindings impl (Task 31).
 
 The Rust IPC server (`crates/cerastream-ipc`) and these bindings agree on the exact
 wire bytes through a shared corpus. `crates/cerastream-ipc/tests/conformance.rs`
-serializes a canonical sample of every message (params + result), the seven events,
-and the three envelope shapes into `bindings/typescript/fixtures/ipc/` plus a
+serializes a canonical sample of every message (params + result), the eight events
+covered so far (`config-change` joins with the next bindings publish, which adds
+its Zod schema), and the three envelope shapes into `bindings/typescript/fixtures/ipc/` plus a
 `manifest.json` index, asserting each round-trips on the Rust side. The bindings test
 `tests/ipc-conformance.test.ts` then parses every fixture against the matching Zod
 schema — so a drift on either side fails CI in **both** languages over the **same**

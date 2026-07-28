@@ -37,13 +37,13 @@ use cerastream_core::switching::SwitchEngine;
 use cerastream_hal::{BitrateUnit, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::{ActiveEncode, Event};
+use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
-    AppliedBitrate, BitrateControl, GetCapabilitiesResult, ListDevicesParams, ListDevicesResult,
-    MediaClass, PreviewAvailability, PreviewSessionParams, PreviewSessionResult,
-    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams,
-    StartResult, StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult,
-    SwitchInputParams, SwitchInputResult, VideoPassthrough,
+    AppliedBitrate, BitrateControl, ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult,
+    ListDevicesParams, ListDevicesResult, MediaClass, PreviewAvailability, PreviewSessionParams,
+    PreviewSessionResult, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
+    SetBitrateResult, StartParams, StartResult, StopParams, StopResult, StreamState,
+    SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::ReconnectEpisode;
@@ -67,6 +67,8 @@ mod build;
 mod capture;
 mod capture_rebind;
 mod capture_resilience;
+mod change_policy;
+mod config_change;
 mod devices;
 mod encode;
 mod hardware;
@@ -77,7 +79,9 @@ mod meter_select;
 mod network;
 mod pipeline;
 mod probe;
+mod reporting;
 mod state;
+mod teardown;
 mod types;
 pub(crate) use self::preview_leg::SharedPreviewLeg;
 #[cfg(test)]
@@ -98,11 +102,14 @@ pub(crate) use cerastream_core::preview::{splice_preview, PreviewLegSpec};
 #[cfg(test)]
 pub(crate) use cerastream_core::switching::SwitchPolicy;
 #[cfg(test)]
+pub(crate) use cerastream_ipc::events::ActiveEncode;
+#[cfg(test)]
 pub(crate) use cerastream_ipc::messages::clamp_audio_delay_ms_signed;
 
 pub(crate) use self::state::{
     decide_passthrough, static_passthrough_eligibility, GopProbe, PassthroughDecision, SessionMode,
 };
+pub(crate) use self::teardown::teardown_off_worker;
 pub(crate) use self::types::{mark_chunk_discontinuous, reconnect_reject_reason};
 // These re-exports have no production caller; the moved test modules reach them
 // through `super::*`, so gate them to the test build to avoid unused-import errors.
@@ -115,6 +122,17 @@ pub(crate) use self::types::{
 
 // Public API surface preserved for `run.rs` (crate::engine::…).
 pub use self::hardware::{hardware_override_warning, resolve_hardware_kind, HardwareProbes};
+
+/// Upper bound on ONE `change-config` attempt, in ms (Todo 9).
+pub const CHANGE_CONFIG_ATTEMPT_BOUND_MS: u64 =
+    change_policy::ChangeDeadlines::PRODUCTION.attempt_bound_ms();
+
+/// DECLARED WORST-CASE TRANSACTION BOUND for `change-config`, in ms: one failing
+/// attempt plus the single rollback attempt. CeraUI's orchestrator sizes its own
+/// deadline from THIS number — it is a published contract, not an implementation
+/// detail, so changing any phase deadline changes it and must be re-published.
+pub const CHANGE_CONFIG_WORST_CASE_BOUND_MS: u64 =
+    change_policy::ChangeDeadlines::PRODUCTION.worst_case_bound_ms();
 
 // The engine facade's own production use of relocated helpers.
 use self::audio::ProgramAudioBranch;
@@ -322,60 +340,6 @@ pub(crate) struct Session {
     rebind: Option<capture_rebind::CaptureRebindCtx>,
 }
 
-impl Session {
-    fn leg_pad(&self, id: &str) -> Option<&gst::Pad> {
-        self.legs.iter().find(|l| l.id == id).map(|l| &l.sink_pad)
-    }
-
-    /// Whether this session is a same-codec passthrough graph (no encoder/switch).
-    fn is_passthrough(&self) -> bool {
-        self.mode == SessionMode::Passthrough
-    }
-
-    /// The session's RESOLVED runtime encode state for `active_encode` reporting:
-    /// the realized codec/resolution/framerate (never the requested params), the
-    /// current `active` input, and the transcode decoder when present. Every
-    /// session-bearing `Status` carries this (the engine is the reporter of record).
-    fn active_encode(&self) -> ActiveEncode {
-        ActiveEncode {
-            codec: self.encode_codec.clone(),
-            resolution: self.encode_resolution.clone(),
-            framerate: self.encode_framerate,
-            active_input: Some(self.active.clone()),
-            decoder: self.encode_decoder.clone(),
-            input_codec: self.input_codec.lock().clone(),
-            passthrough: Some(self.is_passthrough()),
-            gop_probe_outcome: Some(self.gop_probe_outcome.to_string()),
-            gop_probe_ms: self.gop_probe_ms,
-            frames_emitted: Some(self.liveness.count()),
-            pipeline_playing: Some(self.pipeline.current_state() == gst::State::Playing),
-        }
-    }
-
-    /// Tear the session down in the ADR-0005 order: stop the bitrate loop, bring
-    /// the pipeline to NULL (which ends the appsink → transport sends), then close
-    /// the transport, then stop the bus reader.
-    fn teardown(&mut self) {
-        self.audio_stop.store(true, Ordering::Release);
-        if let Some(h) = self.audio_thread.take() {
-            let _ = h.join();
-        }
-        self.bitrate_stop.store(true, Ordering::Release);
-        if let Some(h) = self.bitrate_thread.take() {
-            let _ = h.join();
-        }
-        // The bus stop flag goes up BEFORE the NULL transition so the flush a
-        // NULL transition produces cannot be re-published as a spurious
-        // runtime_error after a clean stop; the join still happens last.
-        self.bus_stop.store(true, Ordering::Release);
-        let _ = self.pipeline.set_state(gst::State::Null);
-        self.transport.stop();
-        if let Some(h) = self.bus_thread.take() {
-            let _ = h.join();
-        }
-    }
-}
-
 /// Test-only builder for a plugin-light session: an empty pipeline, two `identity`
 /// stand-ins, and a caller-supplied transport whose `start()`/`stop()` the
 /// lifecycle tests observe. No real encoder or egress — just enough structure for
@@ -433,6 +397,15 @@ impl Session {
         }
     }
 
+    /// A fake session whose frame counter the TEST owns, so the config-change
+    /// outcome gate can be driven deterministically: pre-record frames for a
+    /// session that proves itself, record none for a PLAYING-but-frozen one.
+    fn fake_with_liveness(transport: Arc<dyn Transport>, liveness: Arc<FrameLiveness>) -> Session {
+        let mut session = Self::fake(transport);
+        session.liveness = liveness;
+        session
+    }
+
     /// A test-only PASSTHROUGH session: no encoder, no switch, `mode = Passthrough`.
     /// Exercises the passthrough guards (`set-bitrate`/`reload-config` non-applied,
     /// `switch-input` restart-required) and the spawn-threads split without hardware.
@@ -470,19 +443,20 @@ type LegRealizer = dyn Fn(
     + Send
     + Sync;
 
-/// Run a session's blocking [`Session::teardown`] (thread joins + the GStreamer
-/// NULL transition + transport close) on a `spawn_blocking` thread, so the async
-/// IPC worker that called `stop`/`shutdown` stays free to answer other RPCs. The
-/// whole ADR-0005 ordered sequence (pipeline NULL → transport close) lives inside
-/// the single closure, never split.
-async fn teardown_off_worker(mut session: Session) {
-    let _ = tokio::task::spawn_blocking(move || session.teardown()).await;
-}
-
 struct Inner {
     session: Option<Session>,
     state: StreamState,
     counter: u64,
+    /// The `StartParams` the live session was built from, so a `change-config`
+    /// delta has something to merge onto. `None` whenever `session` is `None`.
+    current_params: Option<StartParams>,
+    /// Monotonic counter behind `attempt_id` on the config-change transaction.
+    change_counter: u64,
+    /// A `change-config` transaction is between its `applying` and its terminal
+    /// phase. Claimed BEFORE the lifecycle mutex is taken, so a second change
+    /// fails fast with the typed busy error instead of queueing behind the first
+    /// — queueing would double the worst-case bound the orchestrator sizes on.
+    change_in_flight: bool,
 }
 
 /// Last-published egress-spool telemetry, so [`Engine::buffering_tick`] only emits
@@ -551,6 +525,15 @@ pub struct Engine {
     /// (`list-devices`, `set-bitrate`, `switch-*`) do NOT take it, so they stay
     /// answerable while a `start`/`stop` is mid-flight.
     lifecycle: tokio::sync::Mutex<()>,
+    /// The last `StartParams` that PROVED itself (outcome gate satisfied), and the
+    /// candidate awaiting that proof. In-memory, per process — the rollback target
+    /// of a `change-config` transaction (Todo 9). Persisting it across a restart is
+    /// deliberately CeraUI's concern, not the engine's.
+    known_good: Mutex<change_policy::KnownGood>,
+    /// Per-phase deadlines the config-change transaction runs under. Production
+    /// uses [`change_policy::ChangeDeadlines::PRODUCTION`]; tests shrink them so
+    /// the FSM is exercised in milliseconds rather than the real worst case.
+    change_deadlines: Mutex<change_policy::ChangeDeadlines>,
     /// Test seam: when set, `start` builds its session through this hook (which
     /// can hand back a fake session whose transport sleeps in the offloaded
     /// connect, widening the lifecycle race) instead of the real
@@ -584,6 +567,9 @@ impl Engine {
                 session: None,
                 state: StreamState::Idle,
                 counter: 0,
+                current_params: None,
+                change_counter: 0,
+                change_in_flight: false,
             })),
             bus: OnceLock::new(),
             origin: Instant::now(),
@@ -600,6 +586,8 @@ impl Engine {
             streaming_levels: meter_bridge::StreamingLevelTap::default(),
             liveness_heartbeat_ms: AtomicU64::new(0),
             lifecycle: tokio::sync::Mutex::new(()),
+            known_good: Mutex::new(change_policy::KnownGood::default()),
+            change_deadlines: Mutex::new(change_policy::ChangeDeadlines::PRODUCTION),
             #[cfg(test)]
             test_session_factory: Mutex::new(None),
             #[cfg(test)]
@@ -663,8 +651,10 @@ impl Engine {
         let session = {
             let mut inner = self.inner.lock();
             inner.state = StreamState::Stopping;
+            inner.current_params = None;
             inner.session.take()
         };
+        self.known_good.lock().forget_candidate();
         if let Some(session) = session {
             teardown_off_worker(session).await;
         }
@@ -802,6 +792,13 @@ impl EngineControl for Engine {
             bitrate_control: Some(BitrateControl::Encoder),
             reason: None,
         })
+    }
+
+    async fn change_config(
+        &self,
+        params: ChangeConfigParams,
+    ) -> Result<ChangeConfigResult, EngineError> {
+        self.change_config_impl(params).await
     }
 
     async fn switch_input(
@@ -958,3 +955,10 @@ mod capture_source_tests;
 #[cfg(test)]
 #[path = "engine/tests/capture_resilience.rs"]
 mod capture_resilience_tests;
+
+/// Todo 9 (device-quality wave 3) — the `change-config` transaction FSM: the pure
+/// policy half (deadlines, outcome gate, known-good, delta merge) and every path
+/// through the transaction against a planned fake-session factory.
+#[cfg(test)]
+#[path = "engine/tests/config_change.rs"]
+mod config_change_tests;

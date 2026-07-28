@@ -170,9 +170,22 @@ mod tests {
 
     #[test]
     fn audio_level_topic_is_the_eighth_additive_topic() {
-        // The additive topic appends after the original seven, preserving order.
-        assert_eq!(EventTopic::ALL.len(), 8);
-        assert_eq!(EventTopic::ALL[7], EventTopic::AudioLevel);
+        // Pin the whole prefix rather than just the length: an additive topic
+        // APPENDS, so every earlier index must survive unchanged, and asserting
+        // that directly keeps holding as later topics are added.
+        assert_eq!(
+            EventTopic::ALL[..8],
+            [
+                EventTopic::Status,
+                EventTopic::Switch,
+                EventTopic::Device,
+                EventTopic::Bitrate,
+                EventTopic::SrtStats,
+                EventTopic::Error,
+                EventTopic::Preview,
+                EventTopic::AudioLevel,
+            ]
+        );
         assert_eq!(
             serde_json::to_value(EventTopic::AudioLevel).unwrap(),
             "audio-level"

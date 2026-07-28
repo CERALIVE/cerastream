@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::config_change::{
+    ChangeConfigParams, ChangeConfigResult, ConfigChangePhase, REASON_TEARDOWN_TIMEOUT,
+};
 pub use crate::device_class::{CaptureDeviceKind, DeviceTransport};
 
 /// `skip_serializing_if` predicate for a `bool` that defaults `false`: keeps an
@@ -373,16 +376,10 @@ pub struct ReloadAudioConfig {
     /// engine prefers this when present, else the legacy unsigned `delay_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ms_signed: Option<i32>,
-    /// Additive (0.9.0): the ALSA capture device the operator picked in the audio
-    /// source selector, which the IDLE level meter should prefer. Three states, kept
-    /// apart by the nested `Option`s: `None` (key absent) leaves the engine's current
-    /// preference untouched, `Some(None)` (explicit `null`) clears it back to the
-    /// engine's own delivery-based auto-pick, and `Some(Some(dev))` prefers `dev`
-    /// (`hw:CARD=…`, the same string [`AudioConfig::device`] carries).
-    ///
-    /// A PREFERENCE, never a pin: a preferred device that opens but never delivers a
-    /// sample is still demoted, so the meter cannot park on a card that produces no
-    /// audio (ADR-0007 §11).
+    /// Additive (0.9.0): the ALSA card the IDLE level meter should prefer. Nested
+    /// `Option` keeps three wire states apart — absent leaves it unchanged, explicit
+    /// `null` restores auto-pick, a string prefers that card. A PREFERENCE, never a
+    /// pin (ADR-0007 §11). Full contract: `docs/adr/schema.md` 0.9.0.
     #[serde(
         default,
         deserialize_with = "double_option",
@@ -622,13 +619,15 @@ pub enum EventTopic {
     /// `unavailable` marker — independent of the preview-scoped `audio-level` WS
     /// frame. A legacy subscriber that omits it simply never receives it.
     AudioLevel,
+    /// Transactional live config change (Todo 9): one `applying` then exactly one
+    /// terminal phase per attempt. Additive — a legacy subscriber never gets it.
+    ConfigChange,
 }
 
 impl EventTopic {
-    /// All eight topics, in schema.md order (the default subscription set). The
-    /// eighth (`AudioLevel`) is additive (Todo 21); it appends after the original
-    /// seven so the existing order and every prior index is preserved.
-    pub const ALL: [Self; 8] = [
+    /// All nine topics, in schema.md order (the default subscription set). Each
+    /// additive topic APPENDS, so every prior order and index is preserved.
+    pub const ALL: [Self; 9] = [
         Self::Status,
         Self::Switch,
         Self::Device,
@@ -637,6 +636,7 @@ impl EventTopic {
         Self::Error,
         Self::Preview,
         Self::AudioLevel,
+        Self::ConfigChange,
     ];
 }
 

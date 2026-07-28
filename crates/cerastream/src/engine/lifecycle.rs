@@ -34,6 +34,17 @@ impl Engine {
         // (C2/C4). Held until start returns; legal across the spawn_blocking awaits
         // below because it is a tokio (not std) guard.
         let _lifecycle = self.lifecycle.lock().await;
+        self.start_locked(params).await
+    }
+
+    /// The `start` body, with the caller ALREADY holding `lifecycle`. Split out so
+    /// the config-change transaction can rebuild a session through the same proven
+    /// path (device handoff → connect → PLAYING → threads) without re-entering the
+    /// mutex it is itself holding. Behaviour is byte-identical to the old inline body.
+    pub(crate) async fn start_locked(
+        &self,
+        params: StartParams,
+    ) -> Result<StartResult, EngineError> {
         {
             // Session presence AND state are claimed under ONE lock: a concurrent
             // start that already moved to Starting (but has not committed its
@@ -158,7 +169,12 @@ impl Engine {
             session.session_id = session_id.clone();
             inner.session = Some(session);
             inner.state = StreamState::Streaming;
+            inner.current_params = Some(params.clone());
         }
+        // The committed params are a CANDIDATE, not yet a rollback target: they
+        // become known-good only once the run loop sees this session satisfy the
+        // outcome gate (`known_good_tick`).
+        self.known_good.lock().propose(params);
 
         self.publish(streaming_status(
             Some(active),
@@ -181,8 +197,16 @@ impl Engine {
     ) -> Result<StopResult, EngineError> {
         // Serialize against an in-flight start() for this whole call so we never
         // no-op on the transient Starting/session:None state and orphan the late
-        // start's session (C2). Held until stop returns.
+        // start's session (C2). Held until stop returns. A config change holds the
+        // SAME mutex for its whole transaction, so a stop issued mid-change queues
+        // behind it and resolves within the declared worst-case bound.
         let _lifecycle = self.lifecycle.lock().await;
+        self.stop_locked().await
+    }
+
+    /// The `stop` body, with the caller ALREADY holding `lifecycle` (see
+    /// [`Self::start_locked`] for why the split exists).
+    pub(crate) async fn stop_locked(&self) -> Result<StopResult, EngineError> {
         let was_streaming = {
             let mut inner = self.inner.lock();
             if inner.session.is_none() {
@@ -203,8 +227,10 @@ impl Engine {
         // other RPCs and the watchdog ping keeps acquiring `inner` meanwhile.
         let session = {
             let mut inner = self.inner.lock();
+            inner.current_params = None;
             inner.session.take()
         };
+        self.known_good.lock().forget_candidate();
         // Signal the audio meter that the program is tearing down (→ Restoring)
         // BEFORE the device is released, then confirm the release AFTER teardown so
         // the idle sidecar only reacquires the ALSA handle once the program has let

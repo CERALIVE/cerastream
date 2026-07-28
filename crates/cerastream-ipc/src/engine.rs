@@ -14,10 +14,10 @@ use async_trait::async_trait;
 
 use crate::error::EngineError;
 use crate::messages::{
-    GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, PreviewSessionParams,
-    PreviewSessionResult, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
-    SetBitrateResult, StartParams, StartResult, StopParams, StopResult, SwitchAudioParams,
-    SwitchAudioResult, SwitchInputParams, SwitchInputResult,
+    ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult, ListDevicesParams,
+    ListDevicesResult, PreviewSessionParams, PreviewSessionResult, ReloadConfigParams,
+    ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
+    StopResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult,
 };
 
 /// The control surface the IPC server drives. Implementations carry the real
@@ -70,6 +70,28 @@ pub trait EngineControl: Send + Sync + 'static {
 
     /// Report the static capability contract (Tier-1 platform, Tier-3 encoder, supported sources).
     async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError>;
+
+    /// Apply a live config change (resolution/framerate/codec/pipeline/input) as
+    /// ONE transaction: the live session is replaced under the same lifecycle
+    /// serialization `start`/`stop` use, and the new config is committed only
+    /// after it proves it is actually producing frames. A failure restores the
+    /// last known-good config exactly once.
+    ///
+    /// `Ok` for every phase the transaction reached — including
+    /// `rollback_failed`, an honest terminal outcome. `Err` means the transaction
+    /// never started (not streaming / busy / invalid params).
+    ///
+    /// Additive (Todo 9) with a default that reports the capability is absent, so
+    /// a legacy or mock engine opts out without a breaking trait change.
+    async fn change_config(
+        &self,
+        params: ChangeConfigParams,
+    ) -> Result<ChangeConfigResult, EngineError> {
+        let _ = params;
+        Err(EngineError::Internal(
+            "change-config is not supported by this engine".to_string(),
+        ))
+    }
 
     /// The current always-on audio-meter snapshot (ADR-0007 §8), for hydrating a
     /// late `audio-level` subscriber: the last known level, or an `unavailable`

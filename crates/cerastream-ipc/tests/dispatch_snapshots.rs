@@ -30,11 +30,12 @@ use cerastream_ipc::dispatch::{handle_method, Dispatch, HandshakeConfig};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
-    AppliedBitrate, BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult, ListDevicesParams,
-    ListDevicesResult, PlatformCaps, PreviewSessionParams, PreviewSessionResult, PreviewTier,
-    PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
-    StartParams, StartResult, StopParams, StopResult, StreamState, SwitchAudioParams,
-    SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoSourceCap,
+    AppliedBitrate, BitrateRangeCaps, ChangeConfigParams, ChangeConfigResult, ConfigChangePhase,
+    EncoderCaps, GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, PlatformCaps,
+    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams,
+    ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
+    StopResult, StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, RequestId, Response};
 
@@ -52,6 +53,7 @@ struct ScriptedEngine {
     set_bitrate_err: Option<EngineError>,
     switch_input_err: Option<EngineError>,
     switch_audio_err: Option<EngineError>,
+    change_config_err: Option<EngineError>,
     list_devices_err: Option<EngineError>,
     preview_err: Option<EngineError>,
     get_caps_err: Option<EngineError>,
@@ -117,6 +119,20 @@ impl EngineControl for ScriptedEngine {
         Ok(SwitchAudioResult {
             active_audio_input: p.audio_input_id,
             mode: p.mode.unwrap_or_default(),
+        })
+    }
+    async fn change_config(
+        &self,
+        _p: ChangeConfigParams,
+    ) -> Result<ChangeConfigResult, EngineError> {
+        if let Some(e) = self.change_config_err.clone() {
+            return Err(e);
+        }
+        Ok(ChangeConfigResult {
+            attempt_id: "cc-1".into(),
+            phase: ConfigChangePhase::Applied,
+            state: StreamState::Streaming,
+            reason: None,
         })
     }
     async fn list_devices(
@@ -474,6 +490,25 @@ fn cases() -> Vec<Case> {
         .with_engine(|e| {
             e.switch_audio_err = Some(EngineError::AudioDeviceNotFound("ghost-audio".into()))
         }),
+        // ---- change-config ----
+        Case::ok(
+            "change-config.success",
+            "change-config",
+            json!({ "resolution": "3840x2160", "framerate": 30.0 }),
+        ),
+        // An empty delta is rejected by the dispatcher itself, BEFORE the engine
+        // is reached — the live session must never be restarted for a no-op.
+        Case::ok(
+            "change-config.error.params_empty_delta",
+            "change-config",
+            json!({}),
+        ),
+        Case::ok(
+            "change-config.error.not_streaming",
+            "change-config",
+            json!({ "input_id": "video1" }),
+        )
+        .with_engine(|e| e.change_config_err = Some(EngineError::NotStreaming)),
         // ---- list-devices ----
         Case::ok(
             "list-devices.success",
@@ -546,6 +581,7 @@ fn dispatch_case_set_covers_every_method_and_error_code() {
         "set-bitrate",
         "switch-input",
         "switch-audio",
+        "change-config",
         "list-devices",
         "subscribe-events",
         "preview-session",
@@ -600,7 +636,7 @@ fn dispatch_case_set_covers_every_method_and_error_code() {
     // The corpus size is asserted so a dropped snapshot is caught, not silently lost.
     assert_eq!(
         cases.len(),
-        32,
+        35,
         "dispatch characterization corpus size drifted"
     );
 }
