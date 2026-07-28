@@ -100,12 +100,12 @@ cap was invented.
   > reconciled with it.
   >
   > [ADR-0009](ADR-0009-transport-survivability.md) is the change that makes the
-  > claim true for the shipped default: survivability becomes unconditional (the
-  > appsink stops returning `FlowError::Error` for a transport fault) and egress
-  > liveness is recorded only on a successful `transport.send()`. ADR-0009 binds
-  > none of this ADR's four constraints below — it re-arms liveness on the first
-  > successful send after `Reconnected`, which is a strictly stronger reading of the
-  > last one.
+  > claim true for the shipped default, and it has **landed**: survivability is now
+  > unconditional (the appsink no longer returns `FlowError::Error` for a transport
+  > fault — it only pushes onto a bounded RAM catch-up ring) and egress liveness is
+  > recorded only on a successful `transport.send()`. ADR-0009 binds none of this
+  > ADR's four constraints below — it re-arms liveness on the first successful send
+  > after `Reconnected`, which is a strictly stronger reading of the last one.
 - The watchdog/systemd path remains the backstop for persistent failures. The two layers
   are complementary, not competing.
 - The reconnect logic is testable without GStreamer: `ReconnectArm` is a borrow-struct
@@ -123,13 +123,26 @@ cap was invented.
 
 - **CeraUI must never respawn the engine.** The control-socket reconnect loop (ADR-0002
   §6) is the only client-side recovery action.
-- **`reconnect_tick` must not block, and must not hold `inner` across backoff.** It runs
+- **The reconnect step must not block, and must not hold `inner` across backoff.** It runs
   at most one connect attempt per call and carries the backoff as a deadline. Any refactor
-  that sleeps the window on the supervision thread — or holds the lock across it — starves
-  the watchdog ping and swallows SIGTERM. Locked by
+  that sleeps the window — or holds the lock across it — starves the watchdog ping and
+  swallows SIGTERM. Locked by
   `schedule_never_blocks_a_window_that_outlives_the_watchdog`.
+
+  > **Where it runs changed (ADR-0009 §7.2/§7.6), the constraint did not.** The step
+  > is now driven by the session's exclusive egress worker (`reconnect_step`), not by
+  > the `run` supervision loop, because that worker is the sole owner of
+  > `transport.send`/`start`/`stop` and a single unpaced `srt_send` was measured
+  > blocking ~2.0 s. The supervision loop performs no egress work at all, which makes
+  > this constraint easier to hold, not harder.
 - **The 10-attempt cap is the `with_defaults()` window.** Do not add a separate cap or
   reset the controller on a re-raised flag after exhaustion.
 - **Liveness re-arm is required on `Reconnected`.** Without it, the watchdog kills the
   process immediately after a successful reconnect (the stall window started at the
   original `tx.send()` failure and has not been reset).
+
+  > **Read strictly (ADR-0009 §7/§9.5): the re-arm is the first genuinely successful
+  > `transport.send()` after the reconnect, not the connect itself.** That still
+  > satisfies this constraint — the stall window is reset before it can expire on a
+  > link that actually came back — while refusing to buy a watchdog window for a
+  > socket that connected and immediately failed again.

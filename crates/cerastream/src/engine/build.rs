@@ -37,6 +37,7 @@ use super::capture::{
 use super::capture_rebind::CaptureRebindCtx;
 use super::capture_resilience::resolve_initial_active;
 use super::devices::capture_video_devices;
+use super::egress::EgressHandles;
 use super::encode::{
     build_encode_tail_spec, encoder_bitrate_property, encoder_bitrate_unit, leg_output_caps,
     map_graph_error, resolved_encode_wire, set_encoder_bitrate, video_codec_label,
@@ -278,14 +279,9 @@ impl Engine {
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
         let reconnect_request = Arc::new(AtomicBool::new(false));
         let spool = self.build_spool()?;
-        attach_appsink(
-            &appsink,
-            &transport,
-            Arc::clone(&liveness),
-            Arc::clone(&reconnect_request),
-            self.origin,
-            spool.clone(),
-        )?;
+        // ADR-0009 §6.1: sized once here, on the start path, never on the hot path.
+        let egress = EgressHandles::for_start(params);
+        attach_appsink(&appsink, Arc::clone(&egress.ring), self.origin)?;
 
         // Recover the spliced preview leg (if the tee splice ran), pump its appsink
         // onto the preview bus (and its sidecar MSE muxer, so an MSE-tier client is
@@ -315,9 +311,12 @@ impl Engine {
             transport_cfg,
             reconnect: ReconnectEpisode::default(),
             reconnect_request,
+            egress,
+            egress_thread: None,
             switch_engine,
             metrics,
             liveness,
+            origin: self.origin,
             audio,
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,

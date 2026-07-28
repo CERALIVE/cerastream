@@ -3004,16 +3004,15 @@ mod reconnect {
 
     use crate::engine::ReconnectArm;
 
-    /// Pump one episode exactly the way `reconnect_tick` does: poll, run AT MOST
+    /// Pump one episode exactly the way `reconnect_step` does: poll, run AT MOST
     /// one attempt, and jump the clock to the next deadline instead of sleeping.
     /// Returns the outcome, the virtual time it landed at, and how many polls
-    /// yielded without attempting — the turns on which the real supervision loop
-    /// is free to pet the watchdog and observe SIGTERM.
+    /// yielded without attempting — the turns on which the driving loop is free to
+    /// do other work.
     fn pump_episode(
         transport: &Arc<dyn Transport>,
         cfg: &TransportConfig,
         episode: &mut ReconnectEpisode,
-        liveness: &FrameLiveness,
         start_ms: u64,
     ) -> (ReconnectOutcome, u64, u32) {
         episode.begin();
@@ -3035,9 +3034,8 @@ mod reconnect {
                         transport,
                         cfg,
                         episode,
-                        liveness,
                     };
-                    if let Some(outcome) = arm.attempt(now) {
+                    if let Some(outcome) = arm.attempt() {
                         return (outcome, now, yields);
                     }
                 }
@@ -3104,12 +3102,10 @@ mod reconnect {
         let now_ms = DEFAULT_STALL_MS + 10_000;
         assert!(!liveness.advancing_at(now_ms), "precondition: stalled");
 
-        // When the supervision loop pumps an in-process reconnect episode.
-        let (outcome, ended_ms, yields) =
-            pump_episode(&transport, &cfg, &mut episode, &liveness, now_ms);
+        // When the egress worker pumps an in-process reconnect episode.
+        let (outcome, ended_ms, yields) = pump_episode(&transport, &cfg, &mut episode, now_ms);
 
-        // Then the same transport is stopped+started until it reconnects, and
-        // liveness re-arms so the watchdog ping resumes (no systemd restart).
+        // Then the same transport is stopped+started until it reconnects.
         assert_eq!(outcome, ReconnectOutcome::Reconnected { attempts: 2 });
         assert_eq!(spy.starts(), 2, "start retried once then succeeded");
         assert_eq!(spy.stops(), 2, "stop called once per attempt before start");
@@ -3117,8 +3113,21 @@ mod reconnect {
         // back before each one rather than sleeping through the window.
         assert_eq!(ended_ms, now_ms + 1_000 + 2_000);
         assert_eq!(yields, 2, "one yield per backoff");
-        assert!(liveness.advancing_at(ended_ms), "frame liveness re-armed");
-        assert_eq!(liveness.last_frame_ms(), ended_ms);
+        // ADR-0009 §7/§9.5: a connected socket does NOT re-arm frame liveness. The
+        // first genuinely successful `transport.send` does — a strictly stronger
+        // reading of ADR-0005's "re-arm on Reconnected", and the reason a socket
+        // that connects and then immediately fails again cannot buy the stream
+        // another watchdog window.
+        assert!(
+            !liveness.advancing_at(ended_ms),
+            "the reconnect alone leaves liveness where it was"
+        );
+        assert_eq!(liveness.count(), 0, "no frame is invented by a connect");
+        liveness.record(ended_ms);
+        assert!(
+            liveness.advancing_at(ended_ms),
+            "a real delivered chunk is what re-arms it"
+        );
     }
 
     #[test]
@@ -3131,9 +3140,8 @@ mod reconnect {
         let liveness = FrameLiveness::new(DEFAULT_STALL_MS, 0);
         let now_ms = DEFAULT_STALL_MS + 10_000;
 
-        // When the supervision loop pumps the reconnect episode to completion.
-        let (outcome, _ended_ms, yields) =
-            pump_episode(&transport, &cfg, &mut episode, &liveness, now_ms);
+        // When the egress worker pumps the reconnect episode to completion.
+        let (outcome, _ended_ms, yields) = pump_episode(&transport, &cfg, &mut episode, now_ms);
 
         // Then it stops after exactly the bounded window (never an infinite
         // loop) and leaves liveness stalled for the watchdog/systemd backstop.

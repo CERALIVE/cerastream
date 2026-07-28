@@ -30,6 +30,7 @@ use super::capture::{
     CaptureIntent,
 };
 use super::devices::capture_video_devices;
+use super::egress::EgressHandles;
 use super::encode::{map_graph_error, resolved_encode_wire, video_codec_label};
 use super::hardware::{platform_profile, resolve_video_codec};
 use super::pipeline::{attach_appsink, kbps_to_bps_i32};
@@ -272,14 +273,8 @@ impl Engine {
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
         let reconnect_request = Arc::new(AtomicBool::new(false));
         let spool = self.build_spool()?;
-        attach_appsink(
-            &appsink,
-            &transport,
-            Arc::clone(&liveness),
-            Arc::clone(&reconnect_request),
-            self.origin,
-            spool.clone(),
-        )?;
+        let egress = EgressHandles::for_start(params);
+        attach_appsink(&appsink, Arc::clone(&egress.ring), self.origin)?;
 
         // No preview leg is spliced (there is no encoder to tap): mark the shared
         // preview director so the WS server reports `passthrough-active`.
@@ -306,9 +301,12 @@ impl Engine {
             transport_cfg,
             reconnect: ReconnectEpisode::default(),
             reconnect_request,
+            egress,
+            egress_thread: None,
             switch_engine: SwitchEngine::new(SwitchPolicy::default()),
             metrics: Arc::new(Mutex::new(SwitchMetrics::default())),
             liveness,
+            origin: self.origin,
             audio,
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,

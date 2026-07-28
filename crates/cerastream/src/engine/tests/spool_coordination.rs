@@ -172,7 +172,7 @@ fn uplink_loss_buffers_then_drains_fifo_and_resumes_live() {
     let chunks: Vec<Vec<u8>> = (0..50u8).map(ts_chunk).collect();
     for c in &chunks {
         assert!(
-            egress_chunk(c, &transport, Some(&spool), &rr),
+            egress_chunk(c, &transport, Some(&spool), &rr).disposed(),
             "the pipeline stays alive (Ok) while every link is down"
         );
     }
@@ -213,7 +213,7 @@ fn uplink_loss_buffers_then_drains_fifo_and_resumes_live() {
     }
 
     assert!(
-        egress_chunk(&chunks[0], &transport, Some(&spool), &rr),
+        egress_chunk(&chunks[0], &transport, Some(&spool), &rr).disposed(),
         "post-drain egress is live again"
     );
     assert_eq!(
@@ -239,7 +239,7 @@ fn full_spool_drops_oldest_and_producer_never_blocks() {
     for i in 0..n {
         let chunk = vec![(i & 0xff) as u8; 1024];
         assert!(
-            egress_chunk(&chunk, &transport, Some(&spool), &rr),
+            egress_chunk(&chunk, &transport, Some(&spool), &rr).disposed(),
             "the producer returns immediately under overflow (never blocks)"
         );
     }
@@ -317,7 +317,7 @@ fn low_space_drops_incoming_producer_never_blocks_drain_continues() {
     let rr = AtomicBool::new(false);
 
     for _ in 0..5 {
-        assert!(egress_chunk(&vec![1u8; 256], &transport, Some(&spool), &rr));
+        assert!(egress_chunk(&vec![1u8; 256], &transport, Some(&spool), &rr).disposed());
     }
     let staged = spool.spooled_bytes();
     assert!(staged > 0);
@@ -328,7 +328,7 @@ fn low_space_drops_incoming_producer_never_blocks_drain_continues() {
     let start = Instant::now();
     for _ in 0..5 {
         assert!(
-            egress_chunk(&vec![9u8; 256], &transport, Some(&spool), &rr),
+            egress_chunk(&vec![9u8; 256], &transport, Some(&spool), &rr).disposed(),
             "the producer never blocks on low-space (drops incoming)"
         );
     }
@@ -350,9 +350,11 @@ fn low_space_drops_incoming_producer_never_blocks_drain_continues() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// Watchdog distinction: while buffering, the appsink keeps returning Ok so a
-// frame-liveness tick is recorded every chunk (watchdog stays alive); only a
-// true frame stall (no egress at all) lets liveness lapse and withholds.
+// Watchdog distinction. The appsink keeps flowing while every link is down (the
+// chunk is disposed of, so the pipeline never dies), but under ADR-0009 §7 that
+// is NOT by itself a frame-liveness tick: only a real successful `transport.send`
+// records one. Frames arriving keep the watchdog alive; a true frame stall — or a
+// link that never comes back — lets liveness lapse and withholds the ping.
 #[test]
 fn buffering_keeps_watchdog_alive_only_encode_death_withholds() {
     let dir = temp_dir("watchdog");
@@ -363,7 +365,7 @@ fn buffering_keeps_watchdog_alive_only_encode_death_withholds() {
 
     for i in 0..20u64 {
         assert!(
-            egress_chunk(&ts_chunk(i as u8), &transport, Some(&spool), &rr),
+            egress_chunk(&ts_chunk(i as u8), &transport, Some(&spool), &rr).disposed(),
             "buffering keeps the appsink flowing (Ok)"
         );
         liveness.record((i + 1) * 100);
@@ -375,6 +377,22 @@ fn buffering_keeps_watchdog_alive_only_encode_death_withholds() {
     assert!(
         !liveness.advancing_at(20 * 100 + DEFAULT_STALL_MS + 1),
         "a true encode stall (no frames) does withhold the ping"
+    );
+
+    // ADR-0009 §9.1: retention on its own must never pet the watchdog. Twenty more
+    // chunks absorbed by the ring with NOTHING delivered leave the counter where it
+    // was, so the stall window keeps running — this is the zombie's fuel line cut.
+    let retained_before = liveness.count();
+    for i in 20..40u64 {
+        assert!(
+            egress_chunk(&ts_chunk(i as u8), &transport, Some(&spool), &rr).disposed(),
+            "buffering keeps the appsink flowing (Ok)"
+        );
+    }
+    assert_eq!(
+        liveness.count(),
+        retained_before,
+        "buffered-but-undelivered bytes are not liveness"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -567,6 +585,24 @@ async fn streaming_status_reports_resolved_active_encode_and_follows_switch() {
     }
 
     pump_reconnect(&engine);
+    assert!(
+        rx.try_recv().is_err(),
+        "ADR-0009 §9.3: a connected socket alone publishes no resume"
+    );
+    // The replay is what delivers bytes, so the replay is what announces the
+    // resume. Drain until the ring catches up and the status lands.
+    for _ in 0..100 {
+        engine.drain_tick();
+        let still = engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .is_some_and(|s| s.draining);
+        if !still {
+            break;
+        }
+    }
     let env = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("a streaming status within 2s")
@@ -597,6 +633,17 @@ async fn streaming_status_reports_resolved_active_encode_and_follows_switch() {
     {
         let mut inner = engine.inner.lock();
         inner.session.as_mut().unwrap().active = "b".to_string();
+    }
+    // Re-arm a second replay so there is a NEXT status frame to inspect.
+    spool.set_engaged(true);
+    for i in 4..8u8 {
+        spool.write_chunk(&ts_chunk(i)).expect("buffer chunk");
+    }
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.draining = true;
+        session.drain_first_packet = true;
     }
     let mut switched = None;
     for _ in 0..100 {
@@ -785,6 +832,22 @@ fn raw_capture_reports_no_input_codec_and_no_extra_publish() {
     }
 
     pump_reconnect(&engine);
+    assert!(
+        rx.try_recv().is_err(),
+        "ADR-0009 §9.3: the reconnect itself publishes nothing"
+    );
+    // Emit one real session status frame so the raw-capture assertion still has a
+    // status to inspect — the reconnect no longer produces one (ADR-0009 §9.3).
+    let status = {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().expect("session");
+        streaming_status(
+            Some(session.active.clone()),
+            session.active_profile.clone(),
+            session.active_encode(),
+        )
+    };
+    engine.publish(status);
 
     let mut statuses = 0;
     while let Ok(env) = rx.try_recv() {
@@ -802,6 +865,6 @@ fn raw_capture_reports_no_input_codec_and_no_extra_publish() {
     }
     assert_eq!(
         statuses, 1,
-        "only the reconnect status — no self-repair publish for a raw capture"
+        "only the session status frame — no self-repair publish for a raw capture"
     );
 }

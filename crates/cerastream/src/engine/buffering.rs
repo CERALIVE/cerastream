@@ -2,14 +2,16 @@
 //! from the engine facade (E5, no behavior change).
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 
 use crate::spool::{DiskSpool, DrainStep, SpoolBudget};
 
+use super::egress::EgressCtx;
 use super::encode::streaming_status;
 use super::{mark_chunk_discontinuous, Engine, Session};
 
@@ -54,12 +56,102 @@ pub(crate) enum DrainBatch {
     ReadFailed,
 }
 
-/// Chunks replayed per [`Engine::drain_tick`] call. Bounds the work one run-loop
-/// iteration does so a large backlog drains across several ticks WITHOUT blocking
-/// the loop long enough to starve the watchdog ping or SIGTERM handling. The
-/// replayed buffers are the small TS chunks mpegtsmux emits, so a full batch is a
-/// short burst of `transport.send`s on the recovered link.
-pub(crate) const DRAIN_BATCH_CHUNKS: usize = 256;
+/// Replay the engaged disk spool back to the transport, from the exclusive
+/// egress worker. Returns `true` while the drain session is still open — the
+/// caller has more to do — and `false` once it settled.
+///
+/// `slice` bounds how long ONE call spends replaying before handing control back;
+/// `None` replays to completion. It is deliberately a wall-clock slice and NOT a
+/// chunk budget: nothing inside it caps how many chunks go out, so it cannot
+/// re-create the 13.468 Mbps ceiling. Its only job is to let the caller keep the
+/// RAM ring drained into this spool's TAIL while the replay runs, so content
+/// produced during a long replay stays in FIFO order behind it instead of ageing
+/// out of the ring's window.
+///
+/// There is deliberately NO per-iteration chunk budget: the old
+/// `DRAIN_BATCH_CHUNKS = 256`-per-200 ms-tick cap was a pure software ceiling of
+/// 13.468 Mbps (measured, ADR-0009 §3.3), which at a 12 Mbps encode leaves
+/// 1.47 Mbps of headroom and 8.16 s of catch-up per second of backlog — a backlog
+/// that can essentially never be repaid. It is REMOVED rather than retuned
+/// (§6.3), which is safe only because this no longer runs on the supervision
+/// thread that pets `WatchdogSec` and observes SIGTERM.
+///
+/// The first replayed TS packet of the session is marked discontinuous (Task 30);
+/// the spool stays engaged — so anything still arriving queues behind it,
+/// preserving FIFO order — until [`DiskSpool::drain_next`] disengages it under the
+/// ring lock and a resumed-streaming status is published. The blocking
+/// `transport.send`s run WITHOUT holding `inner`.
+pub(crate) fn drain_step(ctx: &EgressCtx, stop: &AtomicBool, slice: Option<Duration>) -> bool {
+    let (transport, spool, mut first_packet, active_profile, active_encode) = {
+        let inner = ctx.inner.lock();
+        let Some(session) = inner.session.as_ref() else {
+            return false;
+        };
+        if !session.draining {
+            return false;
+        }
+        let Some(spool) = session.spool.clone() else {
+            return false;
+        };
+        (
+            Arc::clone(&session.transport),
+            spool,
+            session.drain_first_packet,
+            session.active_profile.clone(),
+            session.active_encode(),
+        )
+    };
+
+    let deadline = slice.map(|slice| Instant::now() + slice);
+    let mut result = DrainBatch::More;
+    while !stop.load(Ordering::Acquire) {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            break;
+        }
+        match spool.drain_next() {
+            Ok(DrainStep::Chunk(mut chunk)) => {
+                if first_packet {
+                    mark_chunk_discontinuous(&mut chunk);
+                    first_packet = false;
+                }
+                if transport.send(&chunk).is_err() {
+                    result = DrainBatch::SendFailed;
+                    break;
+                }
+            }
+            Ok(DrainStep::Done) => {
+                result = DrainBatch::Done;
+                break;
+            }
+            Err(e) => {
+                eprintln!("spool drain read failed: {e}");
+                result = DrainBatch::ReadFailed;
+                break;
+            }
+        }
+    }
+
+    if matches!(result, DrainBatch::ReadFailed) {
+        spool.set_engaged(false);
+    }
+    {
+        let mut inner = ctx.inner.lock();
+        if let Some(session) = inner.session.as_mut() {
+            session.drain_first_packet = first_packet;
+            if !matches!(result, DrainBatch::More) {
+                session.draining = false;
+            }
+            if matches!(result, DrainBatch::SendFailed) {
+                session.reconnect_request.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    if matches!(result, DrainBatch::Done | DrainBatch::ReadFailed) {
+        ctx.publish(streaming_status(None, active_profile, active_encode));
+    }
+    matches!(result, DrainBatch::More)
+}
 
 impl Engine {
     pub(crate) fn build_spool(&self) -> Result<Option<Arc<DiskSpool>>, EngineError> {
@@ -84,107 +176,58 @@ impl Engine {
         Ok(Some(Arc::new(spool)))
     }
 
-    /// Replay the engaged spool back to the transport in ONE bounded batch — one
-    /// per run-loop iteration ([`DRAIN_BATCH_CHUNKS`]) — so a large backlog drains
-    /// over several ticks while the loop keeps petting the watchdog and answering
-    /// SIGTERM. The first replayed TS packet of the session is marked discontinuous
-    /// (Task 30); the spool stays engaged (appsink still buffers to the tail,
-    /// preserving FIFO order) until the ring catches up, at which point
-    /// [`DiskSpool::drain_next`] disengages it under the ring lock and the engine
-    /// publishes a resumed-streaming status. A no-op unless a drain session is open
-    /// (set by `reconnect_tick` on recovery). The blocking `transport.send`s run
-    /// WITHOUT holding `inner`, mirroring `reconnect_tick`.
+    /// Drive the disk-spool replay against the live session.
+    ///
+    /// The production driver is the egress worker (ADR-0009 §7.6); this shim
+    /// carries no logic of its own and exists so a caller holding only an `Engine`
+    /// — the coordination tests — drives byte-for-byte the same replay code.
+    #[cfg(test)]
     pub fn drain_tick(&self) {
-        let (transport, spool, mut first_packet, active_profile, active_encode) = {
-            let inner = self.inner.lock();
-            let Some(session) = inner.session.as_ref() else {
-                return;
-            };
-            if !session.draining {
-                return;
-            }
-            let Some(spool) = session.spool.clone() else {
-                return;
-            };
-            (
-                Arc::clone(&session.transport),
-                spool,
-                session.drain_first_packet,
-                session.active_profile.clone(),
-                session.active_encode(),
-            )
-        };
-
-        let mut result = DrainBatch::More;
-        for _ in 0..DRAIN_BATCH_CHUNKS {
-            match spool.drain_next() {
-                Ok(DrainStep::Chunk(mut chunk)) => {
-                    if first_packet {
-                        mark_chunk_discontinuous(&mut chunk);
-                        first_packet = false;
-                    }
-                    if transport.send(&chunk).is_err() {
-                        result = DrainBatch::SendFailed;
-                        break;
-                    }
-                }
-                Ok(DrainStep::Done) => {
-                    result = DrainBatch::Done;
-                    break;
-                }
-                Err(e) => {
-                    eprintln!("spool drain read failed: {e}");
-                    result = DrainBatch::ReadFailed;
-                    break;
-                }
-            }
-        }
-
-        if matches!(result, DrainBatch::ReadFailed) {
-            spool.set_engaged(false);
-        }
-        {
-            let mut inner = self.inner.lock();
-            if let Some(session) = inner.session.as_mut() {
-                session.drain_first_packet = first_packet;
-                if !matches!(result, DrainBatch::More) {
-                    session.draining = false;
-                }
-                if matches!(result, DrainBatch::SendFailed) {
-                    session.reconnect_request.store(true, Ordering::Release);
-                }
-            }
-        }
-
-        if matches!(result, DrainBatch::Done | DrainBatch::ReadFailed) {
-            self.publish(streaming_status(None, active_profile, active_encode));
-        }
+        let never = AtomicBool::new(false);
+        drain_step(&self.egress_ctx(), &never, None);
     }
 
     /// Publish rate-limited egress-spool buffering telemetry (Task 32). Driven
     /// each supervision-loop iteration; emits a `Status` only on a state edge —
     /// the ring engaging (buffering starts) or draining (recovered), or a newly
     /// crossed disk-usage warning — or on the 1 s heartbeat while buffering, so
-    /// the bus is never spammed (the SRT-stats cadence). A no-op with no session
-    /// or no spool configured. Reads the ring snapshot WITHOUT holding `inner`
-    /// across the spool locks, mirroring `drain_tick`.
+    /// the bus is never spammed (the SRT-stats cadence). A no-op with no session.
+    /// Reads the ring/spool snapshots WITHOUT holding `inner` across their locks,
+    /// mirroring `drain_step`.
     pub fn buffering_tick(&self) {
-        let spool = {
+        let Some((ring, spool, down)) = ({
             let inner = self.inner.lock();
-            inner.session.as_ref().and_then(|s| s.spool.clone())
-        };
-        let Some(spool) = spool else {
+            inner.session.as_ref().map(|s| {
+                (
+                    Arc::clone(&s.egress.ring),
+                    s.spool.clone(),
+                    s.egress.down.load(Ordering::Acquire),
+                )
+            })
+        }) else {
             let mut st = self.buffering.lock();
             st.engaged = false;
             st.warning = false;
             return;
         };
 
-        let engaged = spool.is_engaged();
-        let spooled = spool.spooled_bytes();
-        let budget = spool.effective_budget();
-        let headroom = budget.saturating_sub(spooled);
-        let warning = spool_disk_warning(spooled, budget);
+        // ADR-0009 §10.1: the RAM catch-up window reports through the SAME
+        // `Status` shape the disk spool does — no new IPC field. "Buffering" now
+        // means the egress is down or the ring is holding an unsent backlog, which
+        // is true whether or not an operator opted into the disk tier.
+        let stats = ring.stats();
+        let mut engaged = down || stats.backlog_chunks > 0;
+        let mut spooled = stats.bytes;
+        let mut headroom = ring.capacity_bytes().saturating_sub(stats.bytes);
+        let mut warning = false;
+        if let Some(spool) = spool {
+            let disk = spool.spooled_bytes();
+            let budget = spool.effective_budget();
+            engaged = engaged || spool.is_engaged();
+            spooled = spooled.saturating_add(disk);
+            headroom = headroom.saturating_add(budget.saturating_sub(disk));
+            warning = spool_disk_warning(disk, budget);
+        }
         let now = self.now_ms();
 
         let publish = {

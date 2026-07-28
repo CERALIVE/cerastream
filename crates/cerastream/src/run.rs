@@ -227,9 +227,10 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
             }
             last_ping = Some(Instant::now());
         }
+        // No egress work runs here (ADR-0009 §7.6): reconnect and replay live on
+        // the session's exclusive egress worker, so this thread never sits behind
+        // a blocking `srt_send` while it owes systemd a watchdog ping.
         engine.sweep_preview_timeouts();
-        engine.reconnect_tick();
-        engine.drain_tick();
         engine.buffering_tick();
         engine.liveness_status_tick();
         engine.audio_meter_tick();

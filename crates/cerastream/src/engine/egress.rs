@@ -1,0 +1,395 @@
+//! The ONE exclusive egress worker (ADR-0009 §7). The signals that arm it — the
+//! `SRTO_SNDDATA` detector, the resume point, the edge log — live beside it in
+//! [`super::egress_signals`].
+//!
+//! Concurrency ownership, non-negotiable and load-bearing rather than tidy:
+//!
+//! * this thread owns ALL of `transport.send` / `start` / `stop`; reconnect,
+//!   disk-spool replay and live egress all execute here and nowhere else;
+//! * the supervision loop performs NO egress work — a single unpaced `srt_send`
+//!   was measured blocking ~2.0 s, and that thread pets `WatchdogSec` and
+//!   observes SIGTERM;
+//! * ONLY a successful `transport.send` records egress liveness. Retained bytes
+//!   and dropped bytes NEVER do, which is what makes the watchdog backstop mean
+//!   something again (§9.1);
+//! * shutdown is bounded: [`join_bounded`] never waits past its deadline.
+
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+use cerastream_core::liveness::FrameLiveness;
+use cerastream_ipc::events::Event;
+use cerastream_ipc::messages::StartParams;
+use cerastream_ipc::EventBus;
+use cerastream_transport::reconnect::ReconnectOutcome;
+use cerastream_transport::Transport;
+
+use crate::spool::DiskSpool;
+
+use super::buffering::drain_step;
+use super::catchup::CatchUpRing;
+use super::egress_signals::{
+    resume_rewind_chunks, LinkEdgeLog, SendBufferDetector, RECONNECT_POLL_MS, STATS_POLL_MS,
+};
+use super::encode::streaming_status;
+use super::pipeline::{egress_chunk, EgressOutcome};
+use super::transport::reconnect_step;
+use super::{mark_chunk_discontinuous, Engine, Inner};
+
+/// Upper bound on the shutdown join of the egress worker. It must clear ONE
+/// blocking `srt_send` — measured at ~2.0 s on a saturated socket (ADR-0009
+/// §3.3) — and still leave room inside the 5 000 ms config-change teardown
+/// deadline. An overrun detaches the thread rather than waiting: `TimeoutStopSec`
+/// does not forgive.
+pub(crate) const EGRESS_JOIN_DEADLINE_MS: u64 = 2_500;
+
+/// How long the worker parks when there is nothing to send, no reconnect to
+/// advance, or the episode is waiting out its backoff.
+const WORKER_IDLE_MS: u64 = 20;
+
+/// How long ONE disk-spool replay pass runs before the worker hands the ring's
+/// accumulated tail over to it. NOT a chunk budget — nothing inside a slice caps
+/// throughput — purely the interleave granularity (see [`drain_spool`]).
+const DRAIN_SLICE_MS: u64 = 50;
+
+/// The slice of engine state the egress worker (and the supervision-side
+/// `reconnect_tick`/`drain_tick` shims) reach the live session through. It is
+/// deliberately NOT an `Engine` handle: the worker owns transport lifecycle, not
+/// engine lifecycle.
+#[derive(Clone)]
+pub(crate) struct EgressCtx {
+    pub(crate) inner: Arc<Mutex<Inner>>,
+    pub(crate) bus: Option<EventBus>,
+    pub(crate) origin: Instant,
+}
+
+impl EgressCtx {
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+
+    pub(crate) fn publish(&self, event: Event) {
+        if let Some(bus) = &self.bus {
+            bus.publish(event);
+        }
+    }
+
+    /// The resumed-streaming `Status` for the live session, or `None` if it went
+    /// away underneath us.
+    fn resumed_status(&self) -> Option<Event> {
+        let inner = self.inner.lock();
+        let session = inner.session.as_ref()?;
+        Some(streaming_status(
+            None,
+            session.active_profile.clone(),
+            session.active_encode(),
+        ))
+    }
+}
+
+/// The per-session egress flags the worker, the bus-error classifier and the
+/// bounded shutdown all share. Grouped because they are created, cloned and torn
+/// down as one unit, and because five parallel `Arc<AtomicBool>` fields on
+/// `Session` invite exactly one of them being forgotten at a construction site.
+#[derive(Clone)]
+pub(crate) struct EgressHandles {
+    /// The bounded RAM catch-up ring (ADR-0009 §6): the ONE buffer, holding both
+    /// already-sent chunks retained for replay and chunks not yet sent, in one
+    /// FIFO. The appsink pushes; the egress worker consumes.
+    pub(crate) ring: Arc<CatchUpRing>,
+    /// Set once the reconnect window is spent (§9.1). While it is set the worker
+    /// attempts no sends and records no liveness, so the stall window runs out and
+    /// the watchdog/systemd backstop fires instead of a zombie living forever
+    /// behind a dead transport.
+    pub(crate) terminal: Arc<AtomicBool>,
+    /// Whether egress is currently known-down. Read by the bus-error classifier so
+    /// an egress-induced pipeline error is not misdiagnosed as a capture fault
+    /// (§9.4), and by the buffering telemetry.
+    pub(crate) down: Arc<AtomicBool>,
+    pub(crate) stop: Arc<AtomicBool>,
+    /// Flipped by the worker as its LAST act, so shutdown can join it under a
+    /// deadline instead of parking on a blocking `srt_send` (§7.5).
+    pub(crate) finished: Arc<AtomicBool>,
+    /// Last `SRTO_SNDDATA` depth the worker observed — the resume point a replay
+    /// rewinds to after a reconnect (§6.4).
+    pub(crate) snd_buf_pkts: Arc<AtomicI32>,
+}
+
+impl EgressHandles {
+    /// Sized for one `start` request (ADR-0009 §6.1).
+    pub(crate) fn for_start(params: &StartParams) -> Self {
+        Self::for_session(
+            params.srt.latency_ms,
+            u64::from(params.bitrate.max_bitrate) * 1_000,
+        )
+    }
+
+    /// Sized for one session from its SRT latency and configured ceiling bitrate.
+    pub(crate) fn for_session(srt_latency_ms: u32, max_bitrate_bps: u64) -> Self {
+        Self {
+            ring: Arc::new(CatchUpRing::for_session(srt_latency_ms, max_bitrate_bps)),
+            terminal: Arc::new(AtomicBool::new(false)),
+            down: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(false)),
+            snd_buf_pkts: Arc::new(AtomicI32::new(0)),
+        }
+    }
+}
+
+impl Engine {
+    /// The slice of engine state the egress worker and the `reconnect_tick` /
+    /// `drain_tick` shims reach the live session through.
+    pub(crate) fn egress_ctx(&self) -> EgressCtx {
+        EgressCtx {
+            inner: Arc::clone(&self.inner),
+            bus: self.bus.get().cloned(),
+            origin: self.origin,
+        }
+    }
+}
+
+/// Everything the worker owns for the life of one session.
+pub(crate) struct EgressWorker {
+    pub(crate) transport: Arc<dyn Transport>,
+    pub(crate) spool: Option<Arc<DiskSpool>>,
+    pub(crate) liveness: Arc<FrameLiveness>,
+    pub(crate) reconnect_request: Arc<AtomicBool>,
+    pub(crate) handles: EgressHandles,
+    pub(crate) latency_ms: u32,
+    pub(crate) max_bitrate_bps: u64,
+    pub(crate) payload_size: usize,
+    pub(crate) ctx: EgressCtx,
+}
+
+/// The worker body. Event-driven throughout: there is deliberately NO per-tick
+/// chunk budget anywhere on this path — the 13.47 Mbps replay ceiling the old
+/// tick-bound drain imposed is removed by construction, not retuned (§6.3).
+pub(crate) fn egress_loop(worker: EgressWorker) {
+    let mut buf: Vec<u8> = Vec::with_capacity(worker.payload_size.max(1) * 8);
+    let mut detector = SendBufferDetector::default();
+    let mut log = LinkEdgeLog::default();
+    let mut last_stats = Instant::now();
+    let mut last_reconnect_poll = Instant::now();
+    let mut resume_pending = false;
+    // An episode stays open across many iterations: `reconnect_request` is a
+    // one-shot edge that `reconnect_step` consumes, so the worker — not the flag —
+    // is what remembers the episode still needs pumping.
+    let mut reconnecting = false;
+    // Distinct from `down`: `down` is the reported FACT that nothing is reaching
+    // the receiver; `blocked` is the decision to stop offering the socket bytes.
+    // With a disk spool behind the ring the egress is down yet the worker must
+    // keep draining the ring INTO that spool — stopping there would let the ring
+    // age out and skip-to-live would discard media the operator asked us to keep.
+    // So a failure only blocks the worker when nothing can absorb the chunk.
+    let blocks_on_failure = worker.spool.is_none();
+    let mut blocked = false;
+    let idle = Duration::from_millis(WORKER_IDLE_MS);
+    let reconnect_poll = Duration::from_millis(RECONNECT_POLL_MS);
+
+    while !worker.handles.stop.load(Ordering::Acquire) {
+        let now_ms = worker.ctx.now_ms();
+
+        // A disk spool engaged behind the ring changes what the ring IS: a hand-off
+        // queue to a deeper tier, not the last line. Keep it emptied into that
+        // tier's tail — including right before a connect attempt, which blocks for
+        // seconds against a dead endpoint — and do NOT age it out underneath the
+        // operator who explicitly chose completeness over liveness.
+        let spool_absorbing = worker.spool.as_ref().is_some_and(|s| s.is_engaged());
+        if let (true, Some(spool)) = (spool_absorbing, worker.spool.as_ref()) {
+            absorb_into_spool_tail(&worker, spool, &mut buf);
+        }
+
+        // §6.5 — evaluated on EVERY iteration, never on a timer.
+        if !spool_absorbing && worker.handles.ring.skip_to_live(now_ms) {
+            eprintln!("egress backlog aged past the catch-up window; resuming at live");
+        }
+
+        // §9.1 — the reconnect window is spent. Stop attempting sends and stop
+        // touching liveness so the stall window actually runs out and the
+        // watchdog/systemd backstop fires for real instead of a zombie sitting
+        // forever with a dead transport.
+        if worker.handles.terminal.load(Ordering::Acquire) {
+            thread::sleep(idle);
+            continue;
+        }
+
+        if worker.reconnect_request.load(Ordering::Acquire) {
+            reconnecting = true;
+        }
+        if reconnecting && (blocked || last_reconnect_poll.elapsed() >= reconnect_poll) {
+            last_reconnect_poll = Instant::now();
+            match reconnect_step(&worker.ctx) {
+                Some(ReconnectOutcome::Reconnected { .. }) => {
+                    let rewind = resume_rewind_chunks(
+                        worker.handles.snd_buf_pkts.load(Ordering::Relaxed),
+                        worker.latency_ms,
+                        worker.max_bitrate_bps,
+                        worker.payload_size,
+                    );
+                    worker.handles.ring.rewind(rewind);
+                    detector.rearm();
+                    reconnecting = false;
+                    blocked = false;
+                    worker.handles.down.store(false, Ordering::Release);
+                    log.note_up(now_ms);
+                    resume_pending = true;
+                    // A disk spool that engaged behind the ring holds the OLDER
+                    // content: replay it first, unbounded, on this thread.
+                    drain_spool(&worker, &mut buf);
+                }
+                // Exhausted / Permanent already latched `terminal` and published
+                // the honest terminal event inside `reconnect_step`.
+                Some(_) => {
+                    reconnecting = false;
+                    blocked = false;
+                    continue;
+                }
+                None => {}
+            }
+        }
+        if blocked {
+            thread::sleep(idle);
+            continue;
+        }
+
+        if last_stats.elapsed() >= Duration::from_millis(STATS_POLL_MS) {
+            last_stats = Instant::now();
+            if let Ok(stats) = worker.transport.stats() {
+                let depth = stats.send_buf_pkts.unwrap_or(0);
+                worker.handles.snd_buf_pkts.store(depth, Ordering::Relaxed);
+                if detector.observe(depth, stats.rtt_ms) {
+                    log.note_down(
+                        now_ms,
+                        "send buffer saturating (SRTO_SNDDATA) with a stale RTT",
+                    );
+                    worker.handles.down.store(true, Ordering::Release);
+                    // The detector is a SIGNAL, not a send failure, so nothing has
+                    // set the session-level request `reconnect_step` needs in order
+                    // to `begin()` an episode. Without this the early path detects
+                    // the outage in 450 ms and then waits forever on an episode
+                    // nobody opened — measured on the board as a 30 s outage that
+                    // never recovered and died to the watchdog 73 s later.
+                    worker.reconnect_request.store(true, Ordering::Release);
+                    reconnecting = true;
+                    blocked = blocks_on_failure;
+                    continue;
+                }
+            }
+        }
+
+        let Some(pending) = worker.handles.ring.next_unsent(&mut buf, idle) else {
+            continue;
+        };
+        if pending.discontinuous {
+            mark_chunk_discontinuous(&mut buf);
+        }
+        let outcome = egress_chunk(
+            &buf,
+            worker.transport.as_ref(),
+            worker.spool.as_deref(),
+            &worker.reconnect_request,
+        );
+        match outcome {
+            EgressOutcome::Sent => {
+                worker.handles.ring.commit_sent(pending.seq);
+                // §7 — the ONLY place egress liveness is recorded.
+                worker.liveness.record(now_ms);
+                log.note_up(now_ms);
+                blocked = false;
+                worker.handles.down.store(false, Ordering::Release);
+                if resume_pending {
+                    // §9.3 — the resume is announced by a delivered byte, never
+                    // by a socket that merely connected.
+                    if let Some(status) = worker.ctx.resumed_status() {
+                        worker.ctx.publish(status);
+                    }
+                    resume_pending = false;
+                }
+            }
+            // Absorbed by the disk spool behind the ring: the chunk left the
+            // ring's responsibility, but nothing was delivered — so no liveness,
+            // and the worker keeps feeding that tier while the reconnect runs.
+            EgressOutcome::Absorbed => {
+                worker.handles.ring.commit_absorbed(pending.seq);
+                log.note_down(
+                    now_ms,
+                    "transport send failed; the disk spool behind the ring is absorbing",
+                );
+                worker.handles.down.store(true, Ordering::Release);
+                reconnecting = true;
+            }
+            EgressOutcome::Failed => {
+                log.note_down(now_ms, "transport send failed");
+                worker.handles.down.store(true, Ordering::Release);
+                reconnecting = true;
+                blocked = blocks_on_failure;
+            }
+        }
+    }
+    worker.handles.finished.store(true, Ordering::Release);
+}
+
+/// Replay the engaged disk spool on the worker thread, interleaved with moving
+/// whatever the producer queued meanwhile onto that spool's TAIL. A no-op without
+/// a spool — the shipped default, where the RAM ring is the whole story.
+///
+/// The interleave is what keeps store-and-forward's promise. Replaying to
+/// completion first would leave everything encoded during the replay sitting
+/// unsent in the RAM ring, ageing past `window_secs` — so skip-to-live would then
+/// correctly, and uselessly, throw it away. An operator who opted into the disk
+/// tier chose completeness over liveness; the tail hand-off is how they get it.
+fn drain_spool(worker: &EgressWorker, buf: &mut Vec<u8>) {
+    let Some(spool) = worker.spool.as_ref() else {
+        return;
+    };
+    let slice = Duration::from_millis(DRAIN_SLICE_MS);
+    while spool.is_engaged() && !worker.handles.stop.load(Ordering::Acquire) {
+        absorb_into_spool_tail(worker, spool, buf);
+        if !drain_step(&worker.ctx, &worker.handles.stop, Some(slice)) {
+            break;
+        }
+    }
+}
+
+/// Move every chunk the ring currently holds unsent onto the engaged spool's
+/// tail, preserving FIFO. Non-blocking: it stops as soon as the ring is caught up
+/// or the spool disengages under it.
+fn absorb_into_spool_tail(worker: &EgressWorker, spool: &DiskSpool, buf: &mut Vec<u8>) {
+    while let Some(pending) = worker.handles.ring.next_unsent(buf, Duration::ZERO) {
+        if pending.discontinuous {
+            mark_chunk_discontinuous(buf);
+        }
+        match spool.try_spool(buf) {
+            Ok(Some(_)) => worker.handles.ring.commit_absorbed(pending.seq),
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("spool write failed: {e}");
+                worker.handles.ring.commit_absorbed(pending.seq);
+            }
+        }
+    }
+}
+
+/// Join `handle` but never past `deadline`; `false` when the deadline expired and
+/// the thread was detached instead (§7.5).
+pub(crate) fn join_bounded(
+    handle: JoinHandle<()>,
+    finished: &AtomicBool,
+    deadline: Duration,
+) -> bool {
+    let start = Instant::now();
+    while !finished.load(Ordering::Acquire) {
+        if start.elapsed() >= deadline {
+            eprintln!("egress worker did not finish within {deadline:?}; detaching");
+            return false;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let _ = handle.join();
+    true
+}

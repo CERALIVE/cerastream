@@ -67,9 +67,12 @@ mod build;
 mod capture;
 mod capture_rebind;
 mod capture_resilience;
+mod catchup;
 mod change_policy;
 mod config_change;
 mod devices;
+mod egress;
+mod egress_signals;
 mod encode;
 mod hardware;
 mod held_devices;
@@ -174,7 +177,7 @@ pub(crate) use self::network::{
     NetworkAudioBranch,
 };
 #[cfg(test)]
-pub(crate) use self::pipeline::{bitrate_loop, bus_loop, egress_chunk};
+pub(crate) use self::pipeline::{bitrate_loop, bus_loop, egress_chunk, EgressOutcome};
 #[cfg(test)]
 pub(crate) use self::probe::{
     classify_gop, network_input_codec_token, NetworkCodecCell, GOP_PROBE_MAX,
@@ -257,12 +260,19 @@ pub(crate) struct Session {
     /// In-process reconnect policy (ported backoff + bounded attempt window),
     /// driven by the supervision loop when `reconnect_request` is raised.
     reconnect: ReconnectEpisode,
-    /// Raised (non-blocking) by the appsink callback on a transport send failure;
-    /// drained by the supervision loop to drive `stop`→backoff→`start`.
+    /// Raised (non-blocking) by the egress worker on a send failure or by the
+    /// `SRTO_SNDDATA` detector; drained by the SAME worker (ADR-0009 §7.2).
     reconnect_request: Arc<AtomicBool>,
+    /// The catch-up ring and the egress flags every survivability surface shares
+    /// (see [`egress::EgressHandles`]).
+    egress: egress::EgressHandles,
+    egress_thread: Option<JoinHandle<()>>,
     switch_engine: SwitchEngine,
     metrics: Arc<Mutex<SwitchMetrics>>,
     liveness: Arc<FrameLiveness>,
+    /// Copied in so the session can evaluate frame liveness for its own
+    /// `pipeline_playing` report without an engine handle.
+    origin: Instant,
     /// Program-owned device⇄silence audio branch feeding the program `mpegtsmux`
     /// (Task 17). Present only for the `device` audio plan (a selected ALSA leg
     /// with a silence failover companion); the `default`/silence and network
@@ -366,9 +376,12 @@ impl Session {
             transport_cfg: TransportConfig::loopback(9000),
             reconnect: ReconnectEpisode::default(),
             reconnect_request: Arc::new(AtomicBool::new(false)),
+            egress: egress::EgressHandles::for_session(2_000, 6_000_000),
+            egress_thread: None,
             switch_engine: SwitchEngine::new(SwitchPolicy::default()),
             metrics: Arc::new(Mutex::new(SwitchMetrics::default())),
             liveness: Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, 0)),
+            origin: Instant::now(),
             audio: None,
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
@@ -443,7 +456,7 @@ type LegRealizer = dyn Fn(
     + Send
     + Sync;
 
-struct Inner {
+pub(crate) struct Inner {
     session: Option<Session>,
     state: StreamState,
     counter: u64,
@@ -962,3 +975,12 @@ mod capture_resilience_tests;
 #[cfg(test)]
 #[path = "engine/tests/config_change.rs"]
 mod config_change_tests;
+
+/// Todo 21 (device-quality wave 3) — ADR-0009 transport survivability: the RAM
+/// catch-up ring's sizing/overflow/skip-to-live/discontinuity contract, the
+/// exclusive egress worker's liveness + resume + terminal semantics, and the
+/// concurrency stress cases (blocked send during stop, rapid reconnect,
+/// producer-faster-than-drain, clear-vs-append).
+#[cfg(test)]
+#[path = "engine/tests/transport_survivability.rs"]
+mod transport_survivability_tests;

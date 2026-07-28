@@ -16,7 +16,6 @@ use cerastream_bitrate::{
     AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig, LinkStats,
 };
 use cerastream_core::config::Config;
-use cerastream_core::liveness::FrameLiveness;
 use cerastream_core::preview::AudioLevel;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
@@ -27,6 +26,7 @@ use cerastream_transport::Transport;
 use crate::spool::DiskSpool;
 
 use super::capture_rebind::bus_error::CaptureErrorRouter;
+use super::catchup::CatchUpRing;
 use super::encode::{floor_bitrate_kbps, link, make};
 use super::meter_bridge::StreamingLevelTap;
 use super::SwitchMetrics;
@@ -97,13 +97,19 @@ pub(crate) fn attach_switch_metrics(
     Ok(())
 }
 
+/// Wire the program appsink to the session's catch-up ring.
+///
+/// ADR-0009 §5: the callback does ONE thing — a non-blocking bounded push onto
+/// the ring — and always reports `Ok`. It never calls `transport.send`, never
+/// observes a transport error, and never decides liveness, so a transport fault
+/// can no longer pause the streaming task, kill the pipeline, or trigger the 3 s
+/// `audio_actuator_loop` rebuild storm that came with it. Survivability is now
+/// unconditional rather than a property of whether a disk spool happened to
+/// exist.
 pub(crate) fn attach_appsink(
     sink: &gst::Element,
-    transport: &Arc<dyn Transport>,
-    liveness: Arc<FrameLiveness>,
-    reconnect_request: Arc<AtomicBool>,
+    ring: Arc<CatchUpRing>,
     origin: Instant,
-    spool: Option<Arc<DiskSpool>>,
 ) -> Result<(), EngineError> {
     let appsink = sink
         .clone()
@@ -112,23 +118,13 @@ pub(crate) fn attach_appsink(
     appsink.set_property("emit-signals", false);
     appsink.set_property("sync", false);
 
-    let tx = Arc::clone(transport);
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                 if let Some(buffer) = sample.buffer() {
                     if let Ok(map) = buffer.map_readable() {
-                        if egress_chunk(
-                            map.as_slice(),
-                            tx.as_ref(),
-                            spool.as_deref(),
-                            &reconnect_request,
-                        ) {
-                            liveness.record(origin.elapsed().as_millis() as u64);
-                        } else {
-                            return Err(gst::FlowError::Error);
-                        }
+                        ring.push(map.as_slice(), origin.elapsed().as_millis() as u64);
                     }
                 }
                 Ok(gst::FlowSuccess::Ok)
@@ -138,54 +134,82 @@ pub(crate) fn attach_appsink(
     Ok(())
 }
 
-/// Egress one encoded MPEG-TS chunk from the appsink, never blocking on disk I/O
-/// beyond a single synchronous segment write (sub-ms for the tens-of-KB chunks
-/// mpegtsmux emits to eMMC — cheaper than threading it off and the GStreamer
-/// streaming thread stays the only writer, so the ordering is trivially correct):
+/// What one chunk's trip through the egress seam actually achieved. The three
+/// concerns `egress_chunk` used to fuse into one `bool` are now distinct
+/// (ADR-0009 §5): survivability is unconditional, retention belongs to the ring,
+/// and ONLY [`EgressOutcome::Sent`] is liveness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EgressOutcome {
+    /// Delivered to the transport. The one outcome that records egress liveness.
+    Sent,
+    /// Absorbed by the disk spool sitting behind the RAM ring. The chunk left the
+    /// ring's responsibility, but nothing reached the receiver — so it is NOT
+    /// liveness, and the watchdog window keeps running.
+    Absorbed,
+    /// Neither delivered nor absorbed: the chunk stays retained in the ring and is
+    /// replayed once the reconnect lands.
+    Failed,
+}
+
+impl EgressOutcome {
+    /// The historical boolean this function returned before ADR-0009 §5 split the
+    /// three fused concerns apart: `true` iff the chunk left the ring's
+    /// responsibility. The disk-spool coordination tests assert exactly the
+    /// property they always did through it; production reads the variant, because
+    /// only `Sent` is liveness.
+    #[cfg(test)]
+    pub(crate) fn disposed(self) -> bool {
+        !matches!(self, Self::Failed)
+    }
+}
+
+/// Egress ONE encoded MPEG-TS chunk, from the exclusive egress worker.
+///
+/// Never blocking on disk I/O beyond a single synchronous segment write (sub-ms
+/// for the tens-of-KB chunks mpegtsmux emits to eMMC — and the worker is the only
+/// writer, so the ordering is trivially correct):
 ///
 ///   * online (or no spool) — the common case, a single relaxed atomic load then
 ///     the unchanged `transport.send`;
-///   * all links down (`is_engaged`) — divert the chunk to `/data` via
-///     [`DiskSpool::try_spool`] instead of dropping it;
-///   * a live send that fails — "all links down" detection: engage the ring,
-///     divert THIS chunk, and signal the supervisor to reconnect.
+///   * disk spool engaged (`is_engaged`) — divert the chunk to `/data` via
+///     [`DiskSpool::try_spool`], the opt-in tier BEHIND the RAM ring;
+///   * a live send that fails — engage that deeper tier if it exists, and signal
+///     a reconnect either way.
 ///
-/// Returns `true` when the appsink should report flow success (`Ok`) and record a
-/// frame-liveness tick — true whenever the chunk was sent OR spooled, so the
-/// watchdog sees the unit as alive-just-buffering. It is `false` only when a send
-/// failed and there is no spool to absorb it (the legacy reconnect-and-error
-/// path), so liveness stalls and the watchdog/systemd backstop owns recovery.
+/// The caller (never the GStreamer streaming thread any more) decides what a
+/// [`EgressOutcome::Failed`] means for retention; the pipeline is unaffected
+/// by any of the three.
 pub(crate) fn egress_chunk(
     chunk: &[u8],
     transport: &dyn Transport,
     spool: Option<&DiskSpool>,
     reconnect_request: &AtomicBool,
-) -> bool {
+) -> EgressOutcome {
     if let Some(s) = spool {
         if s.is_engaged() {
             match s.try_spool(chunk) {
-                Ok(Some(_)) => return true,
+                Ok(Some(_)) => return EgressOutcome::Absorbed,
                 // Disengaged between the fast-path load and the lock (a drain just
                 // caught up): the ring is empty, so fall through and send live.
                 Ok(None) => {}
                 Err(e) => {
                     eprintln!("spool write failed: {e}");
-                    return true;
+                    return EgressOutcome::Absorbed;
                 }
             }
         }
     }
     if let Err(e) = transport.send(chunk) {
-        eprintln!("transport send failed: {e}");
         reconnect_request.store(true, Ordering::Release);
         if let Some(s) = spool {
             s.set_engaged(true);
             let _ = s.try_spool(chunk);
-            return true;
+            return EgressOutcome::Absorbed;
         }
-        return false;
+        let _ = e;
+        return EgressOutcome::Failed;
     }
-    true
+    EgressOutcome::Sent
 }
 /// Wait briefly for the post-switch buffer so the switch gap is measured before
 /// the IPC reply returns (the gap is reported on stderr for the E2E gate).
