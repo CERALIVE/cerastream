@@ -85,6 +85,20 @@ run("client drives the live engine", () => {
 		expect(capabilities.sources).toHaveLength(1);
 	});
 
+	test("change-config round-trips a delta over the real Rust dispatcher", async () => {
+		const result = await client.changeConfig({
+			resolution: "1280x720",
+			framerate: 30,
+		});
+		expect(result.phase).toBe("applied");
+		expect(result.state).toBe("streaming");
+		expect(typeof result.attempt_id).toBe("string");
+	});
+
+	test("an empty delta is refused before it reaches the socket", async () => {
+		await expect(client.changeConfig({})).rejects.toThrow();
+	});
+
 	test("subscribe + start → bitrate → switch → stop round-trips", async () => {
 		const statuses: StatusEvent[] = [];
 		const sub = await client.subscribeEvents(

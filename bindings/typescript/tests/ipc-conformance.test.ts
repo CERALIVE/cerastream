@@ -24,6 +24,8 @@ import {
 } from "../src/envelope.js";
 import { cerastreamEventSchema, EVENT_TOPICS } from "../src/events.js";
 import {
+	changeConfigParamsSchema,
+	changeConfigResultSchema,
 	getCapabilitiesResultSchema,
 	requestSchemas,
 	switchAudioParamsSchema,
@@ -44,6 +46,10 @@ const additiveMethodSchemas: Record<
 	"get-capabilities": {
 		params: z.object({}).optional(),
 		result: getCapabilitiesResultSchema,
+	},
+	"change-config": {
+		params: changeConfigParamsSchema,
+		result: changeConfigResultSchema,
 	},
 };
 
@@ -109,8 +115,8 @@ describe("Rust IPC fixtures conform to the TS Zod contract", () => {
 	test("manifest is well-formed and protocol-pinned", () => {
 		expect(manifest.protocol).toBe("cerastream-ipc/1");
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
-		// 2 hello + 19 method (9×2 + 1 get-capabilities result, incl. additive switch-audio) + 8 events (additive audio-level) + 3 envelopes.
-		expect(manifest.fixtures.length).toBe(32);
+		// 2 hello + 21 method (10×2 + 1 get-capabilities result, incl. additive switch-audio + change-config) + 9 events (additive audio-level, config-change) + 3 envelopes.
+		expect(manifest.fixtures.length).toBe(35);
 	});
 
 	test("every fixture parses against its schema and re-encodes stably", () => {

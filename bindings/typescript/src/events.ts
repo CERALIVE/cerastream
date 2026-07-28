@@ -5,6 +5,7 @@ import {
 } from "./errors.js";
 import {
 	captureDeviceSchema,
+	configChangePhaseSchema,
 	inputModeSchema,
 	mediaClassSchema,
 	streamStateSchema,
@@ -164,6 +165,24 @@ export const audioLevelEventSchema = z.object({
 /** Payload of a {@link audioLevelEventSchema} event. */
 export type AudioLevelEvent = z.infer<typeof audioLevelEventSchema>;
 
+/**
+ * `config-change` event — one phase of a `change-config` transaction (0.10.0,
+ * additive Todo 9). Exactly one `applying` at entry, then exactly ONE terminal
+ * phase for the same `attempt_id` (which the RPC result also echoes, so a caller
+ * that missed an event can still correlate). A terminal phase is published only
+ * after the outcome gate resolved, so `applied` means "PLAYING **and** frames
+ * actually advancing", never merely "PLAYING".
+ */
+export const configChangeEventSchema = z.object({
+	type: z.literal("config-change"),
+	seq,
+	attempt_id: z.string(),
+	phase: configChangePhaseSchema,
+	reason: z.string().optional(), // absent on applying/applied; "teardown_timeout" marks the supervisor escalation
+});
+/** Payload of a {@link configChangeEventSchema} event. */
+export type ConfigChangeEvent = z.infer<typeof configChangeEventSchema>;
+
 /** Discriminated union of every v1 event payload (the inner `params`). */
 export const eventParamsSchema = z.discriminatedUnion("type", [
 	statusEventSchema,
@@ -174,6 +193,7 @@ export const eventParamsSchema = z.discriminatedUnion("type", [
 	runtimeErrorEventSchema,
 	previewEventSchema,
 	audioLevelEventSchema,
+	configChangeEventSchema,
 ]);
 export type EventParams = z.infer<typeof eventParamsSchema>;
 
@@ -185,8 +205,9 @@ export const cerastreamEventSchema = z.object({
 });
 export type CerastreamEvent = z.infer<typeof cerastreamEventSchema>;
 
-/** The eight event topics (schema.md "Events" table) — count-assertion source.
- * `audio-level` is additive (Todo 21) and appended last, preserving order. */
+/** The nine event topics (schema.md "Events" table) — count-assertion source.
+ * `audio-level` (Todo 21) and `config-change` (Todo 9) are additive and appended
+ * last, preserving the order of every prior topic. */
 export const EVENT_TOPICS = [
 	"status",
 	"switch",
@@ -196,6 +217,7 @@ export const EVENT_TOPICS = [
 	"error",
 	"preview",
 	"audio-level",
+	"config-change",
 ] as const;
 export type EventTopicName = (typeof EVENT_TOPICS)[number];
 
@@ -209,4 +231,5 @@ export const eventSchemas = {
 	error: runtimeErrorEventSchema,
 	preview: previewEventSchema,
 	"audio-level": audioLevelEventSchema,
+	"config-change": configChangeEventSchema,
 } as const;

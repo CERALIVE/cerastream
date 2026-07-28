@@ -16,8 +16,12 @@ import {
 import { eventParamsSchema, type EventParams } from "./events.js";
 import { controlSocketPath } from "./paths.js";
 import {
+	changeConfigParamsSchema,
+	changeConfigResultSchema,
 	getCapabilitiesResultSchema,
 	requestSchemas,
+	type ChangeConfigParams,
+	type ChangeConfigResult,
 	type EventTopic,
 	type GetCapabilitiesResult,
 	type ListDevicesParams,
@@ -130,6 +134,21 @@ export interface CerastreamClient {
 	 * availability. This request intentionally sits outside the frozen v1 map.
 	 */
 	getCapabilities(): Promise<GetCapabilitiesResult>;
+
+	/**
+	 * Reconfigure the LIVE session as one transaction (resolution, framerate,
+	 * codec, pipeline, source). Also sits outside the frozen v1 map.
+	 *
+	 * Resolves for every phase the transaction reached — including
+	 * `rollback_failed`, an honest terminal outcome. Callers must branch on
+	 * `result.phase`, not on whether the promise settled. The engine's declared
+	 * worst-case transaction bound is 65 000 ms, so size any caller-side deadline
+	 * from that, not from the default per-request timeout.
+	 * @param params A delta of the live config; absent field ⇒ keep live value.
+	 * @throws {CerastreamRpcError} ONLY when the transaction never started (not
+	 * streaming, a concurrent change, or an empty/invalid delta).
+	 */
+	changeConfig(params: ChangeConfigParams): Promise<ChangeConfigResult>;
 
 	/**
 	 * Subscribe to the live event stream; `handler` fires for each pushed event.
@@ -256,6 +275,11 @@ class ClientImpl implements CerastreamClient {
 	async getCapabilities(): Promise<GetCapabilitiesResult> {
 		return getCapabilitiesResultSchema.parse(
 			await this.rawRequest("get-capabilities", undefined),
+		);
+	}
+	async changeConfig(params: ChangeConfigParams): Promise<ChangeConfigResult> {
+		return changeConfigResultSchema.parse(
+			await this.rawRequest("change-config", changeConfigParamsSchema.parse(params)),
 		);
 	}
 	previewSession(

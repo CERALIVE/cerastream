@@ -9,10 +9,12 @@ import {
 	bitrateControlSchema,
 	captureDeviceSchema,
 	cerastreamConfigSchema,
+	configChangePhaseSchema,
 	inputModeSchema,
 	mediaClassSchema,
 	previewTierSchema,
 	streamStateSchema,
+	videoCodecSchema,
 } from "./types.js";
 
 // The eight v1 control methods (schema.md "v1 messages"). Each is matched
@@ -146,6 +148,7 @@ export const eventTopicSchema = z.enum([
 	"error",
 	"preview",
 	"audio-level",
+	"config-change",
 ]);
 export type EventTopic = z.infer<typeof eventTopicSchema>;
 
@@ -257,6 +260,47 @@ export const getCapabilitiesResultSchema = z.object({
 	features: z.array(z.string()).optional(), // named engine features (e.g. "video-passthrough") for fail-closed negotiation
 });
 export type GetCapabilitiesResult = z.infer<typeof getCapabilitiesResultSchema>;
+
+// ---- 10. change-config (0.10.0, additive) ----
+// Deliberately absent from V1_METHODS / requestSchemas, like get-capabilities and
+// switch-audio, so the frozen eight-method contract count stays eight. Params are
+// a DELTA of startParamsSchema: absent ⇒ keep the live value. An empty delta is
+// refused with `cerastream.params.invalid` — a no-op that restarted the pipeline
+// would be the worst possible outcome. `input_id` rides the transaction, so a
+// source change renegotiates caps instead of going through `switch-input`.
+export const changeConfigParamsSchema = z
+	.object({
+		pipeline: z.string().optional(),
+		resolution: z.string().optional(), // "WxH" pixels, e.g. "3840x2160"
+		framerate: z.number().optional(),
+		codec: videoCodecSchema.optional(),
+		input_id: z.string().optional(),
+	})
+	.refine((delta) => Object.keys(delta).length > 0, {
+		message: "change-config delta must carry at least one field",
+	});
+export type ChangeConfigParams = z.infer<typeof changeConfigParamsSchema>;
+
+// `Ok` for every phase the transaction actually reached — INCLUDING
+// `rollback_failed`, an honest terminal outcome rather than an RPC fault. A
+// Tier-1 error means the transaction never started, so a caller can tell
+// "nothing happened" from "something happened and here is what".
+export const changeConfigResultSchema = z.object({
+	attempt_id: z.string(), // correlates with every config-change event of the attempt
+	phase: configChangePhaseSchema, // the TERMINAL phase reached
+	state: streamStateSchema, // streaming for applied/reverted, idle for rollback_failed
+	reason: z.string().optional(), // machine-stable cause on a non-applied phase
+});
+export type ChangeConfigResult = z.infer<typeof changeConfigResultSchema>;
+
+/**
+ * The `reason` a `rollback_failed` carries when a teardown deadline overran.
+ * A TERMINAL supervisor escalation, not an ordinary failure: the engine could not
+ * prove the old session released its capture devices within the bound, so it
+ * refuses to build a second session that would race it. Mirrors the Rust
+ * `REASON_TEARDOWN_TIMEOUT`; consumers render it distinctly.
+ */
+export const REASON_TEARDOWN_TIMEOUT = "teardown_timeout" as const;
 
 // ---- method registry (count-assertion source of truth) ----
 

@@ -17,27 +17,35 @@ import { CERASTREAM_CONNECT_ERROR_CODES } from "../src/errors.js";
 import {
 	activeEncodeSchema,
 	audioLevelEventSchema,
+	configChangeEventSchema,
+	EVENT_TOPICS,
 	statusEventSchema,
 } from "../src/events.js";
 import {
+	changeConfigParamsSchema,
+	changeConfigResultSchema,
 	getCapabilitiesResultSchema,
 	previewAvailabilitySchema,
+	REASON_TEARDOWN_TIMEOUT,
 	reloadConfigParamsSchema,
 	reloadConfigResultSchema,
 	setBitrateResultSchema,
+	V1_METHODS,
 } from "../src/messages.js";
 import {
 	audioConfigSchema,
 	captureDeviceSchema,
 	cerastreamConfigSchema,
+	configChangePhaseSchema,
 	deviceTransportSchema,
+	streamStateSchema,
 } from "../src/types.js";
 
 const FIXTURES_DIR = join(import.meta.dir, "..", "fixtures", "ipc");
 
-describe("schema version is 0.9.0 in lockstep across languages", () => {
-	test("the TS constant is 0.9.0", () => {
-		expect(SCHEMA_VERSION).toBe("0.9.0");
+describe("schema version is 0.10.0 in lockstep across languages", () => {
+	test("the TS constant is 0.10.0", () => {
+		expect(SCHEMA_VERSION).toBe("0.10.0");
 	});
 
 	test("the Rust-emitted conformance manifest agrees", () => {
@@ -498,5 +506,140 @@ describe("0.9.0 idle-meter device preference (reload-config audio.meter_device)"
 		expect(() =>
 			reloadConfigParamsSchema.parse({ audio: { meter_device: 7 } }),
 		).toThrow();
+	});
+});
+
+// The 0.10.0 additive batch — the single wave-3 schema bump carrying two contracts
+// landed unpublished across the effort: physical device identity (ADR-0008) and the
+// transactional live config change (Todo 9). Both additive within protocol major
+// `cerastream-ipc/1`: every field is optional, the new topic is opt-in via
+// subscribe, and `V1_METHODS` is unchanged — a prior consumer stays wire-compatible.
+describe("0.10.0 physical device identity additive contract (ADR-0008)", () => {
+	test("CaptureDevice carries physical_group_id + hardware_serial", () => {
+		for (const key of ["physical_group_id", "hardware_serial"]) {
+			expect(Object.keys(captureDeviceSchema.shape)).toContain(key);
+		}
+	});
+
+	test("a grouped device round-trips; a legacy one still parses with both absent", () => {
+		const grouped = captureDeviceSchema.parse({
+			input_id: "video1",
+			device_path: "/dev/video1",
+			display_name: "DJI Osmo Pocket 3",
+			media_class: "video",
+			stable_id: "usb:2ca3:0023:123456789ABCDEF",
+			physical_group_id: "usb:5-1",
+			hardware_serial: "123456789ABCDEF",
+		});
+		expect(grouped.physical_group_id).toBe("usb:5-1");
+		expect(grouped.hardware_serial).toBe("123456789ABCDEF");
+
+		const legacy = captureDeviceSchema.parse({
+			input_id: "video0",
+			device_path: "/dev/video0",
+			display_name: "HDMI",
+			media_class: "video",
+		});
+		expect(legacy.physical_group_id).toBeUndefined();
+		expect(legacy.hardware_serial).toBeUndefined();
+	});
+
+	test("a camera and its own audio interface share one group id", () => {
+		const parse = (input_id: string, media_class: "video" | "audio") =>
+			captureDeviceSchema.parse({
+				input_id,
+				device_path: `/dev/${input_id}`,
+				display_name: input_id,
+				media_class,
+				physical_group_id: "usb:5-1",
+			});
+		expect(parse("video1", "video").physical_group_id).toBe(
+			parse("audio1", "audio").physical_group_id,
+		);
+	});
+});
+
+describe("0.10.0 transactional config change additive contract (Todo 9)", () => {
+	test("V1_METHODS is unchanged — change-config is additive like get-capabilities", () => {
+		expect(V1_METHODS.length).toBe(8);
+		expect([...V1_METHODS]).not.toContain("change-config");
+	});
+
+	test("config-change is the 9th event topic, appended last", () => {
+		expect(EVENT_TOPICS[EVENT_TOPICS.length - 1]).toBe("config-change");
+		expect(EVENT_TOPICS.length).toBe(9);
+	});
+
+	test("the four phases parse and a bogus one is rejected", () => {
+		for (const phase of [
+			"applying",
+			"applied",
+			"reverted",
+			"rollback_failed",
+		]) {
+			expect(configChangePhaseSchema.parse(phase)).toBe(phase);
+		}
+		expect(() => configChangePhaseSchema.parse("rolling_back")).toThrow();
+	});
+
+	test("a delta carrying one field parses; an EMPTY delta is refused", () => {
+		const one = changeConfigParamsSchema.parse({ resolution: "3840x2160" });
+		expect(one.resolution).toBe("3840x2160");
+		expect(one.framerate).toBeUndefined();
+
+		// A no-op change that restarted the pipeline is the worst possible outcome,
+		// so the empty delta is a client-side refusal, not a server round-trip.
+		expect(() => changeConfigParamsSchema.parse({})).toThrow();
+	});
+
+	test("input_id rides the delta, so a source change renegotiates caps", () => {
+		const parsed = changeConfigParamsSchema.parse({ input_id: "video1" });
+		expect(parsed.input_id).toBe("video1");
+	});
+
+	test("the result echoes the terminal phase, and rollback_failed lands on idle", () => {
+		const applied = changeConfigResultSchema.parse({
+			attempt_id: "cc-1",
+			phase: "applied",
+			state: "streaming",
+		});
+		expect(applied.phase).toBe("applied");
+		expect(applied.reason).toBeUndefined();
+
+		const failed = changeConfigResultSchema.parse({
+			attempt_id: "cc-2",
+			phase: "rollback_failed",
+			state: "idle",
+			reason: REASON_TEARDOWN_TIMEOUT,
+		});
+		expect(failed.state).toBe("idle");
+		expect(failed.reason).toBe("teardown_timeout");
+	});
+
+	test("StreamState is UNCHANGED — a change is a transaction, not a new state", () => {
+		expect([...streamStateSchema.options]).toEqual([
+			"idle",
+			"starting",
+			"streaming",
+			"stopping",
+		]);
+	});
+
+	test("the event carries attempt_id + phase and correlates with the result", () => {
+		const event = configChangeEventSchema.parse({
+			type: "config-change",
+			seq: 3,
+			attempt_id: "cc-1",
+			phase: "reverted",
+			reason: "capture-source-unavailable",
+		});
+		const result = changeConfigResultSchema.parse({
+			attempt_id: "cc-1",
+			phase: "reverted",
+			state: "streaming",
+			reason: "capture-source-unavailable",
+		});
+		expect(event.attempt_id).toBe(result.attempt_id);
+		expect(event.phase).toBe(result.phase);
 	});
 });
