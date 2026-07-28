@@ -34,6 +34,7 @@ use gstreamer::prelude::*;
 use super::alsa_hotplug::AlsaHotplug;
 use super::device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice};
 use super::event::EventSink;
+use super::physical_group;
 use super::props::{audio_card_ids, device_path, device_serial, platform_hints, str_prop};
 use super::registry::DeviceRegistry;
 
@@ -290,7 +291,9 @@ pub(super) fn to_discovered(
         .unwrap_or_default();
     let caps_summary = CapsSummary::from_entries(&caps_entries);
 
-    Some(DiscoveredDevice {
+    // The physical group is resolved HERE, while the sysfs class entry still
+    // exists — never at projection time (see `attach_physical_identity`).
+    Some(physical_group::attach_physical_identity(DiscoveredDevice {
         id,
         kind,
         display_name,
@@ -300,7 +303,9 @@ pub(super) fn to_discovered(
         caps_entries,
         platform_hints: platform_hints(props.as_ref(), kind, object_path),
         alsa_card_id,
-    })
+        physical_group_id: None,
+        hardware_serial: None,
+    }))
 }
 
 /// The de-dup id only, for removal (avoids re-summarizing caps).

@@ -686,6 +686,8 @@ mod tests {
                 product_name: None,
                 transport: None,
                 stable_id: None,
+                physical_group_id: None,
+                hardware_serial: None,
             },
         };
         ev.set_seq(42);

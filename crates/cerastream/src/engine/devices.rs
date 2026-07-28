@@ -56,6 +56,10 @@ pub(crate) fn map_device(
         product_name: identity.product_name.clone(),
         transport: identity.transport.map(transport_to_wire),
         stable_id: identity.stable_id.clone(),
+        // Copied from the record, never re-derived: the sysfs walk already ran
+        // at discovery, and a held camera has no v4l2 node left to walk here.
+        physical_group_id: device.physical_group_id.clone(),
+        hardware_serial: device.hardware_serial.clone(),
     }
 }
 

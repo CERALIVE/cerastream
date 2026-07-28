@@ -315,6 +315,8 @@ export const captureDeviceSchema = z.object({
     "usb", "hdmi", "bluetooth", "onboard",
   ]).optional(),
   stable_id: z.string().optional(),       // additive (Todo 20): reboot-stable hardware identity, distinct from input_id/device_path
+  physical_group_id: z.string().optional(), // additive (ADR-0008): which single PHYSICAL device this row belongs to, `usb:<sysfs-topology-token>`; absent on non-USB sources + legacy producers
+  hardware_serial: z.string().optional(),   // additive (ADR-0008): USB serial, DIAGNOSTIC ONLY — never match, group or select on it
 });
 
 export const listDevicesParamsSchema = z.object({
@@ -368,6 +370,33 @@ resolves all three in `cerastream-core/src/sources/naming.rs`:
 - `stable_id` is a reboot-stable hardware identity (`usb:<vid>:<pid>[:serial | @port]`,
   or a `serial:` / `card:` / `port:` fallback), NEVER the reorder-fragile device
   node index. A saved selection binds to this, not to `input_id` / `device_path`.
+
+The additive (ADR-0008) `physical_group_id` and `hardware_serial` answer a
+question none of the identities above can: **which audio interface belongs to
+the camera I just picked?** A UVC camera is ONE USB device the kernel surfaces
+twice — a video node and an ALSA card — and those two rows share no identity.
+The engine derives both fields in `cerastream-core/src/sources/physical_group.rs`
+by walking sysfs from each device's own class link up to the USB device
+directory they have in common:
+
+- `physical_group_id` is that directory's basename, `usb:<topology-token>` (e.g.
+  `usb:5-1`). A camera and its own audio interface carry the SAME value; two
+  identical units on different ports carry different ones. It is TOPOLOGY ONLY —
+  the serial is never in the key, because vendors ship placeholder serials
+  duplicated across every unit (the DJI Osmo Pocket 3 reports
+  `123456789ABCDEF`), which would make the key collide on exactly the case it
+  exists to separate. Absent for every non-USB source (SoC HDMI-RX, onboard
+  codec, Bluetooth, test pattern) and on legacy producers.
+- **An ABSENT group NEVER matches another absent group.** Two devices are in the
+  same physical group if and only if BOTH carry a value AND the values are
+  equal. Treating absent-and-absent as a match would merge every onboard and
+  HDMI source into one bogus group.
+- `hardware_serial` is the USB `serial` attribute, carried for support triage
+  ("which unit is this") and NOTHING else. No consumer may match, group or
+  select on it.
+- Moving a device to another port CHANGES its `physical_group_id`, by design:
+  grouping is a same-moment relation re-evaluated on each enumeration, never a
+  persisted handle. Cross-port selection continuity remains `stable_id`'s job.
 
 **Provenance note — audio `display_name` quality is UNVERIFIED; prefer
 `product_name`.** An audio device's `display_name` comes from GStreamer's generic

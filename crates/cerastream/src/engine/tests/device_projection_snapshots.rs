@@ -22,7 +22,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use cerastream_core::sources::{
-    CapsEntry, DeviceKind, DiscoveredDevice, DvMode, DvProbe, PlatformHints,
+    same_physical_group, CapsEntry, DeviceKind, DiscoveredDevice, DvMode, DvProbe, PlatformHints,
 };
 use cerastream_ipc::messages::ListDevicesResult;
 
@@ -41,6 +41,13 @@ const PLACEHOLDER_SERIAL: &str = "123456789ABCDEF";
 /// not coincide, which is why the group key cannot be derived from this hint.
 const PORT_A: &str = "usb-xhci-hcd.0.auto-1.2";
 const PORT_B: &str = "usb-xhci-hcd.0.auto-1.3";
+
+/// The ADR-0008 group keys the sysfs walk resolves for those same two ports —
+/// the `usb:<sysfs-basename>` namespace, which does NOT coincide with the port
+/// paths above. Derivation itself is unit-tested in `sources::physical_group`;
+/// here the keys are inputs, exactly as the discovery path caches them.
+const GROUP_A: &str = "usb:5-1";
+const GROUP_B: &str = "usb:5-2";
 
 /// The board's SoC HDMI-RX port: NON-USB (no `idVendor`/`idProduct` ancestor),
 /// and its caps are v4l2 RANGE bounds because a receiver enumerates no discrete
@@ -61,14 +68,23 @@ fn soc_hdmirx() -> DiscoveredDevice {
 }
 
 /// A UVC camera on a USB port. `serial` is GStreamer's udev-style `ID_SERIAL`,
-/// `port` the physical port path `PlatformHints::bus` carries.
-fn uvc_camera(display_name: &str, node: &str, serial: &str, port: &str) -> DiscoveredDevice {
+/// `port` the physical port path `PlatformHints::bus` carries, and `group` the
+/// ADR-0008 key `monitor::to_discovered` resolved by walking sysfs AT DISCOVERY
+/// — a cached fact on the record, never re-derived downstream.
+fn uvc_camera(
+    display_name: &str,
+    node: &str,
+    serial: &str,
+    port: &str,
+    group: &str,
+) -> DiscoveredDevice {
     DiscoveredDevice::new(
         DeviceKind::Video,
         display_name,
         Some(node.to_string()),
         Some(serial.to_string()),
     )
+    .with_physical_group_id(group)
     .with_caps_entries(vec![
         CapsEntry::new("video/x-h264")
             .dims(1920, 1080)
@@ -97,9 +113,10 @@ fn uvc_camera(display_name: &str, node: &str, serial: &str, port: &str) -> Disco
 /// PipeWire/gudev property keys (`props.rs`), and the device image ships neither
 /// — `alsadeviceprovider` publishes only `alsa.*`. That absence is exactly why
 /// ADR-0008 walks sysfs instead of reading provider props.
-fn uvc_camera_audio(card_id: &str, node: &str, port: &str) -> DiscoveredDevice {
+fn uvc_camera_audio(card_id: &str, node: &str, port: &str, group: &str) -> DiscoveredDevice {
     DiscoveredDevice::audio("USB Audio", node)
         .with_alsa_card_id(card_id)
+        .with_physical_group_id(group)
         .with_hints(PlatformHints {
             api: Some("alsa".to_string()),
             driver: Some("snd_usb_audio".to_string()),
@@ -197,15 +214,20 @@ fn first_diff(expected: &str, actual: &str) -> String {
 fn mixed_devices() -> Vec<DiscoveredDevice> {
     vec![
         soc_hdmirx(),
-        uvc_camera(
-            "DJI Osmo Pocket 3",
-            "/dev/video1",
-            PLACEHOLDER_SERIAL,
-            PORT_A,
-        ),
-        uvc_camera_audio("Pocket3", "hw:1,0", PORT_A),
+        osmo_on_port_a(),
+        uvc_camera_audio("Pocket3", "hw:1,0", PORT_A, GROUP_A),
         onboard_audio(),
     ]
+}
+
+fn osmo_on_port_a() -> DiscoveredDevice {
+    uvc_camera(
+        "DJI Osmo Pocket 3",
+        "/dev/video1",
+        PLACEHOLDER_SERIAL,
+        PORT_A,
+        GROUP_A,
+    )
 }
 
 fn cases() -> Vec<Case> {
@@ -221,16 +243,8 @@ fn cases() -> Vec<Case> {
         // held row must project IDENTICALLY to the unheld one.
         Case {
             name: "mixed_video_audio.held_libuvc_camera",
-            present: mixed_devices()
-                .into_iter()
-                .filter(|d| d.path.as_deref() != Some("/dev/video1"))
-                .collect(),
-            held: vec![uvc_camera(
-                "DJI Osmo Pocket 3",
-                "/dev/video1",
-                PLACEHOLDER_SERIAL,
-                PORT_A,
-            )],
+            present: registry_without_the_held_camera(),
+            held: vec![osmo_on_port_a()],
         },
         // TWO cameras of the same model on DISTINCT ports, shipping the SAME
         // placeholder serial (live board evidence, 2026-07-28), each with its own
@@ -240,20 +254,16 @@ fn cases() -> Vec<Case> {
         Case {
             name: "identical_cameras_placeholder_serial",
             present: vec![
-                uvc_camera(
-                    "DJI Osmo Pocket 3",
-                    "/dev/video1",
-                    PLACEHOLDER_SERIAL,
-                    PORT_A,
-                ),
-                uvc_camera_audio("Pocket3", "hw:1,0", PORT_A),
+                osmo_on_port_a(),
+                uvc_camera_audio("Pocket3", "hw:1,0", PORT_A, GROUP_A),
                 uvc_camera(
                     "DJI Osmo Pocket 3",
                     "/dev/video2",
                     PLACEHOLDER_SERIAL,
                     PORT_B,
+                    GROUP_B,
                 ),
-                uvc_camera_audio("Pocket3_1", "hw:2,0", PORT_B),
+                uvc_camera_audio("Pocket3_1", "hw:2,0", PORT_B, GROUP_B),
             ],
             held: Vec::new(),
         },
@@ -310,8 +320,20 @@ fn no_wire_field_today_relates_a_camera_to_its_own_audio_interface() {
 #[test]
 fn identical_cameras_with_a_placeholder_serial_collide_on_stable_id_today() {
     let devices = vec![
-        uvc_camera("DJI Osmo Pocket 3", "/dev/video1", "123456789ABCDEF", "5-1"),
-        uvc_camera("DJI Osmo Pocket 3", "/dev/video2", "123456789ABCDEF", "5-2"),
+        uvc_camera(
+            "DJI Osmo Pocket 3",
+            "/dev/video1",
+            PLACEHOLDER_SERIAL,
+            "5-1",
+            GROUP_A,
+        ),
+        uvc_camera(
+            "DJI Osmo Pocket 3",
+            "/dev/video2",
+            PLACEHOLDER_SERIAL,
+            "5-2",
+            GROUP_B,
+        ),
     ];
     let wire = map_devices_with(&devices, |_| board_dv_signal());
 
@@ -320,4 +342,130 @@ fn identical_cameras_with_a_placeholder_serial_collide_on_stable_id_today() {
         "a vendor placeholder serial makes `usb:<vid>:<pid>:<serial>` collide — \
          the reason ADR-0008's group key is topology-only"
     );
+    // And the field that closes that gap does separate them.
+    assert_ne!(wire[0].physical_group_id, wire[1].physical_group_id);
+}
+
+// --- ADR-0008 todo 8: the field is additive, and it survives a held device ---
+
+/// The registry AFTER libuvc took the camera: `uvcvideo` is detached, so
+/// `/dev/video1` is gone from the snapshot entirely.
+fn registry_without_the_held_camera() -> Vec<DiscoveredDevice> {
+    mixed_devices()
+        .into_iter()
+        .filter(|d| d.path.as_deref() != Some("/dev/video1"))
+        .collect()
+}
+
+/// The same record with the ADR-0008 fields cleared — what a producer built
+/// before this change emitted, byte for byte.
+fn without_group(mut device: DiscoveredDevice) -> DiscoveredDevice {
+    device.physical_group_id = None;
+    device.hardware_serial = None;
+    device
+}
+
+fn render_legacy(case: &Case) -> String {
+    let merged = merge_held(
+        case.present.iter().cloned().map(without_group).collect(),
+        &case
+            .held
+            .iter()
+            .cloned()
+            .map(without_group)
+            .collect::<Vec<_>>(),
+    );
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&ListDevicesResult {
+            devices: map_devices_with(&merged, |_| board_dv_signal()),
+        })
+        .unwrap()
+    )
+}
+
+/// The additive proof, asserted rather than eyeballed: the wire payload with the
+/// new fields populated is the legacy payload with `physical_group_id` lines
+/// INSERTED and nothing else. Any reordering, or any value change in an existing
+/// field, shows up here as a non-matching line.
+///
+/// The comparison ignores a line's trailing comma, which is a JSON punctuation
+/// artifact of appending a key — `"stable_id": "x"` gaining a comma is not a
+/// change to `stable_id`.
+#[test]
+fn the_physical_group_id_is_the_only_new_key_on_the_wire() {
+    for case in cases() {
+        let legacy = render_legacy(&case);
+        let current = render(&case);
+
+        let mut old = legacy.lines().map(strip_comma);
+        let mut pending = old.next();
+        for line in current.lines() {
+            if pending.as_deref() == Some(strip_comma(line).as_str()) {
+                pending = old.next();
+                continue;
+            }
+            assert!(
+                line.trim_start().starts_with("\"physical_group_id\":"),
+                "{}: unexpected wire change\n  - legacy: {:?}\n  + actual: {line}",
+                case.name,
+                pending,
+            );
+        }
+        assert_eq!(pending, None, "{}: a legacy line vanished", case.name);
+    }
+}
+
+fn strip_comma(line: &str) -> String {
+    line.trim_end().trim_end_matches(',').to_string()
+}
+
+/// The timing property the whole design rests on: the group id is resolved once,
+/// at discovery, and CACHED on the record — so it survives the device losing the
+/// sysfs node it was derived from.
+///
+/// While libuvc drives the camera its `uvcvideo` driver is detached and
+/// `/sys/class/video4linux/video1` no longer exists. The registry has therefore
+/// dropped the row (asserted below, so the value provably cannot come from
+/// there); `merge_held` puts back the snapshot taken while the node WAS present,
+/// and the cached key rides along. A walk performed here instead would answer
+/// `None` for exactly the device being streamed.
+#[test]
+fn a_held_libuvc_camera_keeps_the_group_id_it_was_discovered_with() {
+    let present = registry_without_the_held_camera();
+    assert!(
+        present
+            .iter()
+            .all(|d| d.path.as_deref() != Some("/dev/video1")),
+        "the held camera must be absent from the registry for this to prove anything",
+    );
+
+    let wire = map_devices_with(&merge_held(present, &[osmo_on_port_a()]), |_| {
+        board_dv_signal()
+    });
+    let camera = wire
+        .iter()
+        .find(|d| d.device_path == "/dev/video1")
+        .expect("the held camera is still listed");
+    let camera_audio = wire
+        .iter()
+        .find(|d| d.device_path == "hw:1,0")
+        .expect("its audio interface is listed");
+
+    assert_eq!(camera.physical_group_id.as_deref(), Some(GROUP_A));
+    // And the relation the field exists for still holds while streaming.
+    assert!(same_physical_group(
+        camera.physical_group_id.as_deref(),
+        camera_audio.physical_group_id.as_deref(),
+    ));
+    // The two non-USB sources stay ungrouped, and stay unmatched.
+    let hdmirx = wire
+        .iter()
+        .find(|d| d.device_path == "/dev/video0")
+        .expect("the HDMI-RX port is listed");
+    assert_eq!(hdmirx.physical_group_id, None);
+    assert!(!same_physical_group(
+        hdmirx.physical_group_id.as_deref(),
+        camera.physical_group_id.as_deref(),
+    ));
 }

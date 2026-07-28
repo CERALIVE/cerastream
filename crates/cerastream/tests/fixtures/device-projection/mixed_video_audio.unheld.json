@@ -46,7 +46,8 @@
       "kind": "uvc_h264",
       "product_name": "DJI Osmo Pocket 3",
       "transport": "usb",
-      "stable_id": "usb:2ca3:0023:123456789ABCDEF"
+      "stable_id": "usb:2ca3:0023:123456789ABCDEF",
+      "physical_group_id": "usb:5-1"
     },
     {
       "input_id": "hw:1,0",
@@ -57,7 +58,8 @@
       "alsa_card_id": "Pocket3",
       "product_name": "Pocket3",
       "transport": "usb",
-      "stable_id": "card:Pocket3"
+      "stable_id": "card:Pocket3",
+      "physical_group_id": "usb:5-1"
     },
     {
       "input_id": "hw:0,0",

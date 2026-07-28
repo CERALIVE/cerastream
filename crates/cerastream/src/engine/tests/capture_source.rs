@@ -7,13 +7,15 @@ use cerastream_core::graph::{
     VideoCodec,
 };
 use cerastream_core::sources::{
-    CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, InputKind, NullSink, PlatformHints,
-    SourceSpec, SRT_INGEST_DEFAULT_PORT,
+    CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, DvProbe, InputKind, NullSink,
+    PlatformHints, SourceSpec, SRT_INGEST_DEFAULT_PORT,
 };
 use cerastream_hal::{DecoderCodec, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::messages::{AudioConfig, CaptureDeviceKind, MediaClass};
+use cerastream_ipc::messages::{AudioConfig, CaptureCap, CaptureDeviceKind, MediaClass};
+
+use crate::engine::devices::map_devices_with;
 
 use super::capture::{capture_leg_spec, CaptureLegBuild};
 use super::{
@@ -732,4 +734,62 @@ fn network_source_elements_builds_srtsrc_caller_for_srt_ingest() {
         !source.property::<bool>("wait-for-connection"),
         "wait-for-connection must be off so a down publisher never blocks PLAYING"
     );
+}
+
+// --- ADR-0008 §10: the exact-capability contract ----------------------------
+
+/// A device whose two media types offer HONESTLY DIFFERENT ladders — the shape
+/// that produced frontend #244. H.264 tops out at 1080p30; MJPEG offers 720p60
+/// and nothing at 1080p at all.
+fn asymmetric_ladders() -> DiscoveredDevice {
+    DiscoveredDevice::video("DJI Osmo Pocket 3", "/dev/video1").with_caps_entries(vec![
+        CapsEntry::new("video/x-h264")
+            .dims(1920, 1080)
+            .framerate("30/1"),
+        CapsEntry::new("image/jpeg")
+            .dims(1280, 720)
+            .framerate("60/1"),
+    ])
+}
+
+fn cap(width: u32, height: u32, framerate: &str, media_type: &str) -> CaptureCap {
+    CaptureCap {
+        width: Some(width),
+        height: Some(height),
+        framerate: Some(framerate.to_string()),
+        media_type: Some(media_type.to_string()),
+    }
+}
+
+#[test]
+fn the_engine_reports_each_media_types_mode_ladder_verbatim() {
+    let wire = map_devices_with(&[asymmetric_ladders()], |_| DvProbe::Unsupported);
+    let caps = wire[0].caps.as_ref().expect("the device reported caps");
+
+    // Every mode carries its own media_type, in the order the device advertised
+    // them: no widening, no re-ordering, no ladder merged into another.
+    assert_eq!(
+        caps,
+        &vec![
+            cap(1920, 1080, "30/1", "video/x-h264"),
+            cap(1280, 720, "60/1", "image/jpeg"),
+        ]
+    );
+}
+
+#[test]
+fn no_mode_is_synthesized_for_a_media_type_the_device_never_advertised() {
+    let wire = map_devices_with(&[asymmetric_ladders()], |_| DvProbe::Unsupported);
+    let caps = wire[0].caps.as_ref().expect("the device reported caps");
+
+    // A media type the device never advertised gets no entry at all — not even a
+    // "reasonable default".
+    assert!(caps
+        .iter()
+        .all(|c| c.media_type.as_deref() != Some("video/x-h265")));
+    // And neither ladder inherits the other's modes. Unioning them is what
+    // produced a 1080p60 the device could not deliver (`not-negotiated`).
+    assert!(!caps.contains(&cap(1920, 1080, "60/1", "image/jpeg")));
+    assert!(!caps.contains(&cap(1280, 720, "60/1", "video/x-h264")));
+    assert!(!caps.contains(&cap(1920, 1080, "60/1", "video/x-h264")));
 }

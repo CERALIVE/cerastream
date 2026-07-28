@@ -539,7 +539,9 @@ pub struct CaptureCap {
     pub media_type: Option<String>,
 }
 
-/// A capture device (`captureDeviceSchema`) — used by `list-devices` + `device` events.
+/// A capture device (`captureDeviceSchema`) — `list-devices` + `device` events.
+/// Every `Option` field is ADDITIVE (absent on a legacy producer, and whenever
+/// the engine has nothing true to report); `docs/adr/schema.md` is the contract.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureDevice {
     /// Stable id used by `switch-input`.
@@ -553,32 +555,31 @@ pub struct CaptureDevice {
     /// Supported capture formats, when probed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<Vec<CaptureCap>>,
-    /// Additive (0.4.0): the engine's typed device family; absent on a legacy
-    /// producer (CeraUI then falls back to a name/bus heuristic).
+    /// The engine's typed device family (CeraUI falls back to a name/bus heuristic).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<CaptureDeviceKind>,
-    /// Additive: ALSA card id for `media_class: audio` devices ONLY, from the
-    /// GStreamer props `alsa.id` / `alsa.card_name` / `api.alsa.card.name` (first
-    /// non-empty wins). Absent on video devices and on legacy producers. Distinct
-    /// from `display_name` (which is GStreamer's generic `device.display_name()`).
+    /// ALSA card id — `media_class: audio` ONLY; distinct from `display_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alsa_card_id: Option<String>,
-    /// Additive (Todo 20): the real product name, de-duplicated with a `#N` suffix
-    /// when another enumerated device shares it (`sources::naming`). `None` when no
-    /// name better than the generic `display_name` is available — the consumer then
-    /// keeps `display_name` as the fallback.
+    /// The real product name, de-duplicated with a `#N` suffix when another device
+    /// shares it (`sources::naming`). Absent ⇒ the consumer keeps `display_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product_name: Option<String>,
-    /// Additive (Todo 20): how the device is physically attached. Absent on a
-    /// legacy producer or when no hint identifies a transport.
+    /// How the device is physically attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<DeviceTransport>,
-    /// Additive (Todo 20): a reboot-stable hardware identity (`vendor:product` +
-    /// serial, or the physical USB port), independent of the reorder-fragile
-    /// `input_id` / `device_path`. Absent on a legacy producer or when the device
-    /// exposes no persistent attribute to key on.
+    /// A reboot-stable hardware identity (`vendor:product` + serial, or the physical
+    /// USB port), NOT the reorder-fragile path. A saved selection binds to THIS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stable_id: Option<String>,
+    /// Which single PHYSICAL device this row belongs to (ADR-0008) — a camera and
+    /// its own audio interface share it. Absent ⇒ non-USB, and NEVER a match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_group_id: Option<String>,
+    /// The USB serial, DIAGNOSTIC ONLY (ADR-0008) — vendors ship placeholder
+    /// serials, so no consumer may match, group or select on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_serial: Option<String>,
 }
 
 /// `list-devices` params (`listDevicesParamsSchema`, optional).

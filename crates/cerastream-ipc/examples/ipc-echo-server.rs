@@ -107,6 +107,8 @@ impl EngineControl for DemoEngine {
                 product_name: None,
                 transport: None,
                 stable_id: None,
+                physical_group_id: None,
+                hardware_serial: None,
             }],
         })
     }
