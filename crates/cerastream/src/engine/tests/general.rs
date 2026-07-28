@@ -42,6 +42,15 @@ use super::{
     Session, SessionFactory, SharedPreviewLeg, StreamingLevelTap, GOP_PROBE_MAX, OUTPUT_CAPS,
 };
 
+/// Todo 7 (device-quality wave 3) — GREEN-FIRST characterization of the whole
+/// `list-devices` wire projection against committed fixtures, so ADR-0008's
+/// `physical_group_id` can be proven ADDITIVE: nothing already on the wire may
+/// move when the field lands. Declared here, beside the other `map_devices_with`
+/// projection tests, rather than in `engine.rs` — a `#[path]` mod declaration
+/// costs PURE LOC there, and `engine.rs` is at its no-regrowth register ceiling.
+#[path = "device_projection_snapshots.rs"]
+mod device_projection_snapshots;
+
 /// A registry holding `device` as a committed entry, hardware-free: a
 /// zero-debounce window so a single observe+flush commits immediately.
 fn registry_with(device: DiscoveredDevice) -> DeviceRegistry {
