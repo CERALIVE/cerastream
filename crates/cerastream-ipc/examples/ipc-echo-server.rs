@@ -19,12 +19,12 @@ use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
-    AppliedBitrate, BitrateRangeCaps, CaptureCap, CaptureDevice, EncoderCaps,
-    GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
-    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams,
-    ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
-    StopResult, StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
-    SwitchInputResult, VideoSourceCap,
+    AppliedBitrate, BitrateRangeCaps, CaptureCap, CaptureDevice, ChangeConfigParams,
+    ChangeConfigResult, ConfigChangePhase, EncoderCaps, GetCapabilitiesResult, ListDevicesParams,
+    ListDevicesResult, MediaClass, PlatformCaps, PreviewSessionParams, PreviewSessionResult,
+    PreviewTier, PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
+    SetBitrateResult, StartParams, StartResult, StopParams, StopResult, StreamState,
+    SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
 
@@ -76,6 +76,21 @@ impl EngineControl for DemoEngine {
         Ok(SwitchInputResult {
             active_input: p.input_id,
             mode: p.mode,
+        })
+    }
+
+    // Reports the happy path only: the demo engine has no pipeline to fail, so it
+    // cannot exercise reverted/rollback_failed. The FSM behind those lives in the
+    // real engine's `config_change` tests.
+    async fn change_config(
+        &self,
+        _p: ChangeConfigParams,
+    ) -> Result<ChangeConfigResult, EngineError> {
+        Ok(ChangeConfigResult {
+            attempt_id: "demo-change-1".into(),
+            phase: ConfigChangePhase::Applied,
+            state: StreamState::Streaming,
+            reason: None,
         })
     }
 

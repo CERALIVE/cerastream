@@ -30,14 +30,80 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
-## [2026.7.4] — 2026-07-25
+## [2026.7.4] — 2026-07-28
 
-One additive field, `SCHEMA_VERSION` `0.8.0` → `0.9.0` in lockstep across the Rust
-engine, these bindings and the conformance fixtures. Additive-only within protocol
-major `cerastream-ipc/1` (ADR-0002 §4): every prior export is frozen and a consumer
-that never sends the field is byte-compatible.
+The single sanctioned publish for the device-quality wave-3 effort, carrying three
+additive batches staged in-tree across two efforts: the idle-meter device preference
+(first staged 2026-07-25 under an unpublished `0.9.0`), physical device identity
+(ADR-0008), and the transactional live config change (Todo 9). `SCHEMA_VERSION`
+`0.8.0` → `0.10.0` — the intermediate `0.9.0` was staged in-tree and never reached
+the registry, so it publishes here as part of this one bump rather than on its own.
+All additive within protocol major `cerastream-ipc/1` (ADR-0002 §4): every prior
+export is frozen, `V1_METHODS` stays at eight, and a consumer that never sends the
+new fields nor subscribes to the new topic is byte-compatible.
 
-### Added
+### Added — physical device identity (ADR-0008)
+
+- **`captureDeviceSchema.physical_group_id`** (`string`, optional) — which single
+  PHYSICAL device a row belongs to, as `usb:<sysfs-topology-token>` (e.g.
+  `usb:5-1`), so a camera and its own audio interface are provably the same piece
+  of hardware. Absent on non-USB sources (HDMI-RX, onboard audio, test) and on
+  legacy producers.
+
+  **Topology only — never the serial.** Vendors ship placeholder serials identical
+  on every unit (a DJI Osmo Pocket 3 reports `123456789ABCDEF`), so a serial-bearing
+  key collides across identical devices. An ABSENT group never matches anything,
+  not even another absent group: grouping requires `Some(a) === Some(b)`.
+
+  It SUPPLEMENTS `stable_id`, never replaces it. Saved operator selections stay
+  keyed on `stable_id`; moving a device to another port changes its group id (which
+  is harmless — grouping is a same-moment relation) while cross-port selection
+  continuity remains `stable_id`'s job.
+
+- **`captureDeviceSchema.hardware_serial`** (`string`, optional) — the USB serial,
+  **diagnostic only**. Carried for support triage; no consumer may match, group or
+  select on it.
+
+### Added — transactional live config change (Todo 9)
+
+- **`changeConfigParamsSchema` / `changeConfigResultSchema`** and the
+  `client.changeConfig()` method — reconfigure the LIVE session (resolution,
+  framerate, codec, pipeline, source) as ONE transaction. Additive and deliberately
+  outside `V1_METHODS`, like `get-capabilities` and `switch-audio`.
+
+  Params are a **delta** of `startParamsSchema`: an absent field keeps the live
+  value, and an EMPTY delta is refused with `cerastream.params.invalid` (a no-op
+  that restarted the pipeline would be the worst possible outcome). `input_id` is
+  part of the delta, so a **source change rides this transaction** rather than
+  `switch-input`, which switches a pad and cannot renegotiate caps.
+
+  **The promise RESOLVES on failure.** `changeConfig()` resolves for every phase the
+  transaction actually reached — including `rollback_failed`. Branch on
+  `result.phase`, never on whether the `await` succeeded. It rejects ONLY when the
+  transaction never started (not streaming, a concurrent change, an invalid delta),
+  so a caller can distinguish "nothing happened" from "something happened and here
+  is what".
+
+  **`applied` is never merely PLAYING.** A terminal `applied`/`reverted` is
+  published only after the new (or restored) session reached PLAYING **and**
+  recorded advancing frames within the gate deadline. The engine's declared
+  worst-case transaction bound is **65 000 ms** — size caller-side deadlines from
+  that, not from the client's default per-request timeout.
+
+- **`configChangePhaseSchema`** (`applying | applied | reverted | rollback_failed`)
+  and **`REASON_TEARDOWN_TIMEOUT`**, the distinct `reason` marking a terminal
+  supervisor escalation (the engine could not prove the old session released its
+  capture devices, so it refuses to build a second one that would race it).
+
+- **`configChangeEventSchema`** — the additive 9th `EVENT_TOPICS` entry,
+  `config-change`. Exactly one `applying` at entry, then exactly ONE terminal phase
+  for the same `attempt_id`, which the RPC result also echoes so a caller that
+  missed an event can still correlate.
+
+  `streamStateSchema` is UNCHANGED: a config change is a transaction over the live
+  stream, not a new stream state.
+
+### Added — idle audio-meter device preference (first staged 2026-07-25)
 
 - **`reloadConfigParamsSchema.audio.meter_device`** (`string | null`, optional) — the
   ALSA capture device the operator selected in the audio-source picker, which the

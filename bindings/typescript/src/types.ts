@@ -79,6 +79,20 @@ export const deviceTransportSchema = z.enum([
 ]);
 export type DeviceTransport = z.infer<typeof deviceTransportSchema>;
 
+// Phase of one `change-config` transaction (0.10.0, additive). `applying` is
+// published once at entry, then exactly ONE terminal phase for the same
+// attempt_id: `applied` (the new config satisfied the outcome gate),
+// `reverted` (it did not and the single known-good rollback attempt did), or
+// `rollback_failed` (no rollback was possible, or the one attempt also failed —
+// the engine is idle, which is the truthful terminal state).
+export const configChangePhaseSchema = z.enum([
+	"applying",
+	"applied",
+	"reverted",
+	"rollback_failed",
+]);
+export type ConfigChangePhase = z.infer<typeof configChangePhaseSchema>;
+
 // ---- config sub-schemas (canonical; reused by `start` + the unified config) ----
 
 /** SRT transport config. Mirrors schema.md `start.srt` exactly. */
@@ -186,6 +200,8 @@ export const captureDeviceSchema = z.object({
 	product_name: z.string().optional(), // additive (Todo 20): real product name, deduped with a #N suffix when shared; absent ⇒ use display_name
 	transport: deviceTransportSchema.optional(), // additive (Todo 20): how the device is attached; absent on legacy producers
 	stable_id: z.string().optional(), // additive (Todo 20): reboot-stable hardware identity, distinct from input_id/device_path
+	physical_group_id: z.string().optional(), // additive (0.10.0, ADR-0008): `usb:<topology-token>` shared by one physical device's rows; absent on non-USB + legacy producers, and an absent group NEVER matches
+	hardware_serial: z.string().optional(), // additive (0.10.0, ADR-0008): USB serial, DIAGNOSTIC ONLY — vendors ship placeholder serials, so never match/group/select on it
 });
 export type CaptureDevice = z.infer<typeof captureDeviceSchema>;
 

@@ -85,9 +85,10 @@ file is the F1 audit reference.
 | `DEFAULT_SRT_LATENCY_MS` | const | convenience default |
 | `captureCapSchema` / `CaptureCap` | schema + type | device capability |
 | `captureDeviceSchema` / `CaptureDevice` | schema + type | capture device |
+| `configChangePhaseSchema` / `ConfigChangePhase` | schema + type | `change-config` transaction phase |
 | `srtStatsSchema` / `SrtStats` | schema + type | transport stats |
 
-## `messages.ts` — the eight v1 methods
+## `messages.ts` — the eight v1 methods (plus the additive ones)
 
 Each method exports `<name>ParamsSchema` + `<name>Params` and
 `<name>ResultSchema` + `<name>Result`.
@@ -111,14 +112,20 @@ Additive (outside the frozen eight, like `get-capabilities`):
 `SwitchAudioResult` for the `switch-audio` method (drives the live audio
 `fallbackswitch`). Deliberately kept out of `V1_METHODS` / `requestSchemas`.
 
-## `events.ts` — the eight event payloads
+Also additive: `changeConfigParamsSchema` / `ChangeConfigParams` +
+`changeConfigResultSchema` / `ChangeConfigResult` for `change-config`, the
+transactional live reconfigure (Todo 9), plus the `REASON_TEARDOWN_TIMEOUT`
+`reason` token. Params are a DELTA of `startParamsSchema` — an absent field keeps
+the live value and an empty delta is refused. Likewise kept out of `V1_METHODS`.
+
+## `events.ts` — the nine event payloads
 
 Each topic exports `<name>EventSchema` + `<name>Event`:
 `statusEventSchema`, `switchEventSchema`, `deviceEventSchema`,
 `bitrateEventSchema`, `srtStatsEventSchema`, `runtimeErrorEventSchema`,
-`previewEventSchema`, `audioLevelEventSchema`.
+`previewEventSchema`, `audioLevelEventSchema`, `configChangeEventSchema`.
 
-Plus: `eventParamsSchema` / `EventParams` (discriminated union of all eight),
+Plus: `eventParamsSchema` / `EventParams` (discriminated union of all nine),
 `cerastreamEventSchema` / `CerastreamEvent` (full envelope), `EVENT_TOPICS`,
 `EventTopicName`, `eventSchemas` (topic → schema).
 
@@ -129,6 +136,12 @@ Plus: `eventParamsSchema` / `EventParams` (discriminated union of all eight),
 (ADR-0007): a real per-channel level from the idle `sidecar` or the `streaming`
 audio leg, or `unavailable: true` + `reason` — never a fabricated level. Distinct
 from the preview-scoped `audio-level` WebSocket frame.
+
+`configChangeEventSchema` (additive, Todo 9) reports one `change-config`
+transaction: exactly one `applying` at entry, then exactly ONE terminal phase for
+the same `attempt_id` (which the RPC result also echoes). A terminal phase is
+published only after the outcome gate resolved, so `applied` means "PLAYING **and**
+frames actually advancing", never merely "PLAYING".
 
 ## `paths.ts` — path/exec helpers
 

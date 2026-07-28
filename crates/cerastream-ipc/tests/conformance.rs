@@ -1,7 +1,7 @@
 //! Cross-language conformance fixtures (ADR-0002 / schema.md).
 //!
 //! This test is the single source of the shared corpus: it serializes a canonical
-//! sample of every v1 message (params + result), the `hello` handshake, all seven
+//! sample of every v1 message (params + result), the `hello` handshake, all nine
 //! events, and the three envelope shapes, writing each to
 //! `bindings/typescript/fixtures/ipc/` plus a `manifest.json` index.
 //!
@@ -28,14 +28,14 @@ use cerastream_ipc::events::{
 };
 use cerastream_ipc::messages::{
     AppliedBitrate, AudioConfig, AudioMode, BalancerAlgorithm, BitrateConfig, BitrateControl,
-    BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, EncoderCaps, EventTopic,
-    GetCapabilitiesResult, HelloParams, HelloResult, InputMode, LatencyRangeCaps,
-    ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps, PreviewSessionParams,
-    PreviewSessionResult, PreviewTier, PreviewTransport, ReloadAudioConfig, ReloadBitrate,
-    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, SrtConfig,
-    StartParams, StartResult, StopParams, StopResult, StreamState, SubscribeEventsParams,
-    SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
-    SwitchInputResult, VideoPassthrough, VideoSourceCap,
+    BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, ChangeConfigParams,
+    ChangeConfigResult, ConfigChangePhase, EncoderCaps, EventTopic, GetCapabilitiesResult,
+    HelloParams, HelloResult, InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult,
+    MediaClass, PlatformCaps, PreviewSessionParams, PreviewSessionResult, PreviewTier,
+    PreviewTransport, ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult,
+    SetBitrateParams, SetBitrateResult, SrtConfig, StartParams, StartResult, StopParams,
+    StopResult, StreamState, SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams,
+    SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 
@@ -313,6 +313,15 @@ fn emit_events(e: &mut Emitter) {
             reason: None,
         }),
     );
+    e.event(
+        EventTopic::ConfigChange,
+        &EventEnvelope::new(Event::ConfigChange {
+            seq: 9,
+            attempt_id: "cc-1".into(),
+            phase: ConfigChangePhase::Applied,
+            reason: None,
+        }),
+    );
 }
 
 #[test]
@@ -521,6 +530,25 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         },
     );
 
+    // ---- 10. change-config (additive) ----
+    e.method_params(
+        "change-config",
+        &ChangeConfigParams {
+            resolution: Some("1280x720".into()),
+            framerate: Some(30.0),
+            ..Default::default()
+        },
+    );
+    e.method_result(
+        "change-config",
+        &ChangeConfigResult {
+            attempt_id: "cc-1".into(),
+            phase: ConfigChangePhase::Applied,
+            state: StreamState::Streaming,
+            reason: None,
+        },
+    );
+
     emit_events(&mut e);
 
     // ---- raw envelopes ----
@@ -554,8 +582,8 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
 
     let count = e.finish();
 
-    // 2 hello + 19 method (9×2 + 1 get-capabilities result, incl. additive switch-audio) + 8 events (additive audio-level) + 3 envelopes = 32.
-    assert_eq!(count, 32, "fixture corpus count drifted");
+    // 2 hello + 21 method (10×2 + 1 get-capabilities result, incl. additive switch-audio + change-config) + 9 events (additive audio-level, config-change) + 3 envelopes = 35.
+    assert_eq!(count, 35, "fixture corpus count drifted");
 }
 
 #[test]

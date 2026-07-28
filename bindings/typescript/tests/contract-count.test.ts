@@ -68,9 +68,21 @@ describe("ADR-0002 message inventory count", () => {
 });
 
 describe("ADR-0002 event inventory count", () => {
-	test("exactly the eight event topics are declared", () => {
-		expect(EVENT_TOPICS.length).toBe(8);
-		expect(eventTopicSchema.options.length).toBe(8);
+	test("the prior topics keep their order and every addition is appended", () => {
+		// Pinning the whole PRIOR prefix (not a bare count) is strictly stronger and
+		// survives the next additive topic: a reorder or removal still fails loudly.
+		expect([...EVENT_TOPICS].slice(0, 8)).toEqual([
+			"status",
+			"switch",
+			"device",
+			"bitrate",
+			"srt-stats",
+			"error",
+			"preview",
+			"audio-level",
+		]);
+		expect(EVENT_TOPICS.length).toBe(9);
+		expect(eventTopicSchema.options.length).toBe(EVENT_TOPICS.length);
 		expect([...eventTopicSchema.options]).toEqual([...EVENT_TOPICS]);
 	});
 
@@ -82,7 +94,7 @@ describe("ADR-0002 event inventory count", () => {
 	});
 
 	test("the event discriminated union has one member per topic", () => {
-		expect(eventParamsSchema.options.length).toBe(8);
+		expect(eventParamsSchema.options.length).toBe(EVENT_TOPICS.length);
 	});
 });
 
