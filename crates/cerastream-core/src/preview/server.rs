@@ -18,7 +18,7 @@ use tokio::sync::{broadcast, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::framing::{encode_au_frame, AccessUnit, CodecConfig};
-use super::leg_control::{LegControl, NoopLeg, PreviewActivation};
+use super::leg_control::{LegControl, NoopLeg, PreviewActivation, PreviewSourceFailure};
 use super::levels::AudioLevel;
 use super::session::{LegState, PreviewTier, SessionRegistry};
 use super::teardown::{PreviewShared, PreviewTimings};
@@ -64,6 +64,11 @@ pub enum PreviewEvent {
     MseSegment(Vec<u8>),
     /// A per-channel audio level sample.
     Level(AudioLevel),
+    /// The live preview source died AFTER it was already producing (an async
+    /// pipeline error). Rendered to every connected consumer as the same
+    /// `preview-error` frame activation uses, so a mid-stream death is a typed
+    /// state instead of a feed that silently stops.
+    SourceFailed(PreviewSourceFailure),
 }
 
 impl CodecConfig {
@@ -438,6 +443,9 @@ impl PreviewServer {
                 vec![Message::binary(seg.clone())]
             }
             PreviewEvent::MseSegment(_) => Vec::new(),
+            // Tier-independent: a dead source is control-channel news for every
+            // consumer, in the same shape activation already failed with.
+            PreviewEvent::SourceFailed(reason) => vec![Message::text(reason.to_json())],
         }
     }
 

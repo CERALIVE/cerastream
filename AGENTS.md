@@ -922,8 +922,64 @@ stale messages from the dead handle cannot revive it. Any future sidecar bus con
 must use that shared drain rather than adding a second filtered pop. This is the
 `419c9d4` handle-release fix plus the `cb60027` bus-drain correction.
 
+## IDLE PREVIEW: POST-PROBE ERRORS + FRAMERATE-AWARE fMP4 FRAGMENTS (2026-07-30) [EXISTS]
+
+Two residual preview defects, both in `engine/preview_publish.rs`.
+
+### `play_bounded` only watches its own window
+
+`IdlePreviewPipeline::play_bounded` drains the bus for errors inside
+`IDLE_PLAY_PROBE` (1.5 s) and then returns. Nothing watched the bus afterwards, so
+a capture that opened cleanly and died a second later — a mid-preview unplug, a
+decoder blow-up — left the client on a feed that simply STOPPED: no log line, no
+`preview-error`, an endless "Connecting…" with the engine believing the pipeline
+was healthy.
+
+`watch_post_probe_errors` now installs a bus **sync handler** on a pipeline the
+probe declared PLAYING. Each error is logged and republished as
+`PreviewEvent::SourceFailed(PreviewSourceFailure)` — the SAME typed vocabulary
+activation already fails with (`{"type":"preview-error","reason":…}`), classified
+the same way (`ResourceError::Busy` ⇒ `device-busy`, else `pipeline-failed`), so
+CeraUI needed no new case. `render` forwards it to every tier: a dead source is
+control-channel news regardless of what the consumer was decoding. A sync handler,
+not a bus-watch thread, because the idle pipeline is rebuilt on every consumer
+connect/disconnect and the handler dies with the bus. It returns `Pass`, leaving
+the message queued exactly as before.
+
+### The MSE fragment boundary was a frame COUNT, not a duration
+
+The MSE muxer is fed a synthetic timeline because idle decode PTS are absent or
+non-monotonic (`mppjpegdec` "cannot generate pts") and mp4mux's aggregator stalls
+on those. That mechanism is correct and stays. Its STEP was the bug: a fixed
+`33_333 µs` regardless of the real source rate, which made `mp4mux`'s media-time
+`fragment-duration=250` resolve to exactly 7.5 access units for EVERY source:
+
+| source rate | units per fragment | wall-clock wait (before) | after |
+|---|---|---|---|
+| 30 fps (Osmo) | 7.5 | ~250 ms | ~250 ms |
+| 60 fps (HDMI-RX) | 7.5 | **~125 ms** | ~250 ms |
+
+`mse_frame_step_us` now derives the step from the framerate negotiated on the
+preview appsink's caps — `1e6 × den / num`, rounded, latched off the first sample
+— so synthetic media time tracks wall clock and a fragment's wall-clock span is
+framerate-independent. A source that negotiates no framerate keeps the historical
+30 fps step, so the change can only improve on prior behavior.
+`preview_sink_caps_carry_the_negotiated_framerate` proves a real spliced leg does
+publish `framerate` on those caps — without it every source would silently take
+the fallback and nothing would change on the board.
+
 ## ANTI-PATTERNS
 
+- **Never let an error posted after the bounded PLAYING probe go unwatched.**
+  `play_bounded` classifies only its own 1.5 s window; a pipeline that dies later
+  is invisible unless `watch_post_probe_errors` is still armed, and the operator
+  gets a frozen preview with nothing in the log (see "IDLE PREVIEW: POST-PROBE
+  ERRORS").
+- **Never make the MSE synthetic timeline a fixed rate again, and never replace it
+  with real-PTS passthrough.** A fixed step turns `fragment-duration` into a frame
+  count and charges slow sources double the latency; real PTS reintroduce the
+  non-monotonic timestamps the synthetic timeline exists to avoid. Derive the step
+  from the negotiated framerate — that is the only correct axis.
 - **Never let a preview consumer subscribe to the bus AFTER activating the leg**,
   and never drop the warm-rejoin config replay — the MSE tier has no
   keyframe-derived recovery path, so either mistake serves it permanent silence
