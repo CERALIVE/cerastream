@@ -202,6 +202,15 @@ pub struct DiscoveredDevice {
     /// ALSA card id for audio devices only, carried through to the IPC
     /// `CaptureDevice`; `None` on video devices. Distinct from `display_name`.
     pub alsa_card_id: Option<String>,
+    /// Which single PHYSICAL device this personality belongs to — see
+    /// [`physical_group`](super::physical_group), which owns the whole contract.
+    /// Resolved ONCE at discovery and CACHED here, because a camera held open
+    /// through libuvc has no v4l2 node left to re-derive it from.
+    pub physical_group_id: Option<String>,
+    /// The USB serial behind [`physical_group_id`](Self::physical_group_id),
+    /// DIAGNOSTIC ONLY — never matched or selected on. Distinct from
+    /// [`serial`](Self::serial), GStreamer's udev-style `ID_SERIAL`.
+    pub hardware_serial: Option<String>,
 }
 
 impl DiscoveredDevice {
@@ -228,6 +237,8 @@ impl DiscoveredDevice {
             caps_entries: Vec::new(),
             platform_hints: PlatformHints::default(),
             alsa_card_id: None,
+            physical_group_id: None,
+            hardware_serial: None,
         }
     }
 
@@ -286,6 +297,12 @@ impl DiscoveredDevice {
     #[must_use]
     pub fn with_alsa_card_id(mut self, alsa_card_id: &str) -> Self {
         self.alsa_card_id = Some(alsa_card_id.to_string());
+        self
+    }
+
+    #[must_use]
+    pub fn with_physical_group_id(mut self, physical_group_id: &str) -> Self {
+        self.physical_group_id = Some(physical_group_id.to_string());
         self
     }
 }

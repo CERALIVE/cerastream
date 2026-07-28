@@ -20,6 +20,7 @@ pub mod device;
 pub mod dv_timings;
 pub mod event;
 pub mod naming;
+pub mod physical_group;
 pub mod reconnect;
 pub mod registry;
 pub mod spec;
@@ -37,6 +38,9 @@ pub use event::{DeviceEvent, EventSink, NullSink};
 pub use naming::{
     device_transport, product_name, resolve_identities, stable_identity, uvc_device_selector,
     DeviceIdentity, Transport,
+};
+pub use physical_group::{
+    physical_group_id, physical_identity, same_physical_group, PhysicalIdentity,
 };
 pub use reconnect::{
     drive_source_reconnect, Clock, RealClock, SourceReconnectOutcome, SourceStartAttempt,
