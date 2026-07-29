@@ -39,6 +39,8 @@ Subsequent chunks route to disk via `try_spool`, which re-checks engagement **un
 
 With no spool configured, the legacy path is kept: `egress_chunk` returns `Err` and the watchdog/systemd restart path takes over.
 
+> **Superseded by [ADR-0009](../adr/ADR-0009-transport-survivability.md) (design accepted, implementation pending).** ADR-0009 makes survivability unconditional — the appsink never returns `FlowError::Error` for a transport fault — and puts a bounded RAM catch-up ring in front of this disk spool. The disk spool stays **opt-in and off by default**, and sits **behind** the RAM ring: the ring is the first line (seconds, in memory, to return to live without a hole), the spool is what absorbs an outage longer than the ring's window for operators who have chosen completeness over liveness. The measurements behind that decision — including that `transport.send()` does not fail for ~5.2 s after all links drop, so this "legacy path" does not even engage for a short outage — are in ADR-0009 §3. **What that legacy path costs when it *does* engage is now measured on the board** (ADR-0009 §2.3): five all-uplinks-down cells at 2 s / 5 s / 15 s on the shipping stack, and every one of them ends the same way — `SRT_ECONNLOST` at 5107–5129 ms, the appsink flow error taking the pipeline down 20–40 ms later (surfacing as `GstAlsaSrc … reason error (-5)`), **zero** media delivered afterwards, and a watchdog restart 75.6–99.1 s later that comes back idle. Outage length does not change the outcome. The watchdog contract below is preserved unchanged: only a successful `transport.send()` records egress liveness.
+
 ---
 
 ## Reconnect and bounded FIFO drain

@@ -14,6 +14,8 @@ load-bearing boundary decisions, see the ADRs directly:
   (`appsink → libsrt FFI`, `Transport` trait, rejection of `srtsink`)
 - **[ADR-0002](adr/ADR-0002-control-ipc.md)** — control-IPC wire format
   (JSON-RPC 2.0 / NDJSON over Unix domain socket, preview binary socket)
+- **[ADR-0009](adr/ADR-0009-transport-survivability.md)** — transport survivability
+  (drop-through, RAM catch-up ring, one egress worker, the measured recovery contract)
 
 ---
 
