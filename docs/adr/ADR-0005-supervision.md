@@ -88,6 +88,24 @@ cap was invented.
 - Transient transport blips (brief network interruption, momentary send-buffer overflow)
   recover in-process without a full systemd restart cycle. The stream resumes faster and
   without the ~5 s startup overhead.
+
+  > **Correction (ADR-0009 §9.5).** As shipped, this bullet holds only when
+  > `spool.enabled = true`, which is **not** the default. With the default
+  > `spool.enabled = false`, a failed `transport.send()` makes `egress_chunk` return
+  > `false`, the appsink returns `FlowError::Error`, and the pipeline is dead before
+  > the reconnect runs — so a *successful* reconnect cannot resume the stream and the
+  > watchdog→systemd restart is still what recovers it. This ADR's own "After:"
+  > paragraph records the coupling honestly (the reconnect request is raised *"in
+  > addition to returning `FlowError::Error`"*); this Consequences bullet was never
+  > reconciled with it.
+  >
+  > [ADR-0009](ADR-0009-transport-survivability.md) is the change that makes the
+  > claim true for the shipped default: survivability becomes unconditional (the
+  > appsink stops returning `FlowError::Error` for a transport fault) and egress
+  > liveness is recorded only on a successful `transport.send()`. ADR-0009 binds
+  > none of this ADR's four constraints below — it re-arms liveness on the first
+  > successful send after `Reconnected`, which is a strictly stronger reading of the
+  > last one.
 - The watchdog/systemd path remains the backstop for persistent failures. The two layers
   are complementary, not competing.
 - The reconnect logic is testable without GStreamer: `ReconnectArm` is a borrow-struct

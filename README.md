@@ -312,6 +312,7 @@ part of graph identity (see `crates/cerastream-core/src/graph/signature.rs`).
 | [`docs/CRATES.md`](docs/CRATES.md) | The approved six-crate set + the add-a-crate policy |
 | [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) | encoder ↔ transport boundary (`appsink → libsrt FFI`, `Transport` trait) |
 | [`docs/adr/ADR-0002-control-ipc.md`](docs/adr/ADR-0002-control-ipc.md) | control-IPC wire format (JSON-RPC 2.0 / NDJSON over UDS) |
+| [`docs/adr/ADR-0009-transport-survivability.md`](docs/adr/ADR-0009-transport-survivability.md) | transport survivability: drop-through, RAM catch-up ring, one egress worker, and the measured recovery contract |
 | [`docs/adr/schema.md`](docs/adr/schema.md) | v1 IPC message inventory (Zod-first) |
 | [`docs/boot-parity-gate.md`](docs/boot-parity-gate.md) | the cutover gate (`tests/boot-parity.sh`) |
 | [`docs/notes/cloud-obs-compat.md`](docs/notes/cloud-obs-compat.md) | cloud-OBS ingest compatibility review |
