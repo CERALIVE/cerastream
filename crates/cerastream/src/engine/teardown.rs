@@ -17,6 +17,7 @@ use std::time::Duration;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+use super::egress::{join_bounded, EGRESS_JOIN_DEADLINE_MS};
 use super::Session;
 
 /// A teardown that did not finish inside its deadline.
@@ -47,6 +48,22 @@ impl Session {
         // runtime_error after a clean stop; the join still happens last.
         self.bus_stop.store(true, Ordering::Release);
         let _ = self.pipeline.set_state(gst::State::Null);
+        // The producer is stopped; retire the egress worker BEFORE closing the
+        // transport. Order is load-bearing twice over: `transport.stop()` sets
+        // `SRTO_LINGER = 0` and DISCARDS whatever libsrt still had buffered, so
+        // calling it under a live worker throws away bytes the worker was about to
+        // account for; and the join must be BOUNDED, because one blocking
+        // `srt_send` was measured at ~2.0 s and `TimeoutStopSec` does not forgive.
+        // Closing the ring is what makes the worker leave `next_unsent` at once.
+        self.egress.stop.store(true, Ordering::Release);
+        self.egress.ring.close();
+        if let Some(h) = self.egress_thread.take() {
+            join_bounded(
+                h,
+                &self.egress.finished,
+                Duration::from_millis(EGRESS_JOIN_DEADLINE_MS),
+            );
+        }
         self.transport.stop();
         if let Some(h) = self.bus_thread.take() {
             let _ = h.join();

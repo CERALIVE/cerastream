@@ -27,6 +27,7 @@
 //!
 //! `docs/notes/capture-leg-resilience.md` records the policy.
 
+use std::sync::atomic;
 use std::sync::Arc;
 
 use gstreamer as gst;
@@ -173,12 +174,16 @@ impl CaptureErrorRouter {
             return Some(raw_capture_error(reason));
         };
         let leg = attribute_bus_error(src);
+        let egress_origin = leg.is_none() && names_egress_leg(src);
         // The lock covers the decision + teardown + bookkeeping only; the caller
         // publishes after it is released, matching the run-loop ticks' shape.
         let mut guard = inner.lock();
         let Some(session) = guard.session.as_mut() else {
             return Some(raw_capture_error(reason));
         };
+        if leg.is_none() && (egress_origin || session.egress.down.load(atomic::Ordering::Acquire)) {
+            return Some(egress_transport_error(reason));
+        }
         let live = session.live_capture_ids();
         match plan_bus_error(leg.as_deref(), &live, &session.degraded_inputs) {
             BusErrorDisposition::Surface => Some(raw_capture_error(reason)),
@@ -204,6 +209,42 @@ fn raw_capture_error(reason: &str) -> Event {
     Event::Error {
         seq: 0,
         code: ProcessErrorCode::CaptureVideoError,
+        source: ProcessErrorSource::Engine,
+        reason: Some(reason.to_string()),
+    }
+}
+
+/// GStreamer names of the program EGRESS leg — the muxer and the appsink the
+/// transport hangs off (`graph::builder`).
+const EGRESS_ELEMENT_NAMES: [&str; 2] = ["appsink", "mux"];
+
+/// Whether a bus message's `src` belongs to the egress leg rather than to any
+/// capture source, walking the ownership chain the same way
+/// [`attribute_bus_error`] does.
+fn names_egress_leg(src: Option<&gst::Object>) -> bool {
+    let mut current = src.cloned();
+    while let Some(object) = current {
+        if EGRESS_ELEMENT_NAMES.contains(&object.name().as_str()) {
+            return true;
+        }
+        current = object.parent();
+    }
+    false
+}
+
+/// An egress-origin bus error, published as the TRANSPORT fault it is
+/// (ADR-0009 §9.4).
+///
+/// `raw_capture_error` maps every non-degradable bus ERROR to `CaptureVideoError`,
+/// so an egress-induced "Internal data stream error" reached CeraUI as a *capture*
+/// fault — the exact misdiagnosis the PR #75 investigation burned time on
+/// (`alsasrc reason error (-5)` first read as an ALSA problem). `SrtConnectionLost`
+/// is an EXISTING variant: no new code, no new IPC field. Errors that cannot be
+/// attributed to egress keep today's behaviour byte-for-byte.
+fn egress_transport_error(reason: &str) -> Event {
+    Event::Error {
+        seq: 0,
+        code: ProcessErrorCode::SrtConnectionLost,
         source: ProcessErrorSource::Engine,
         reason: Some(reason.to_string()),
     }

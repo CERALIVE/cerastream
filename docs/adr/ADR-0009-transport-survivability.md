@@ -2,13 +2,15 @@
 
 ## Status
 
-Accepted (design). Implementation is a separate change; §12 lists what it must do.
+Accepted. **Implemented** — every item of §12's checklist has landed, each with a
+red-first test (`crates/cerastream/src/engine/tests/transport_survivability.rs`).
+The implementation map is §14.
 
 Contract cells C5–C7 — the **before**-picture on the shipping stack — are
 **MEASURED** on the board (§2.3): five all-uplinks-down cells at 2 s / 5 s / 15 s
-plus a clean-run rig proof. C1–C4 are the declared contract for the change §12
-specifies; they are measured against real hardware by that change's own board
-drill, not here. Nothing in this ADR is guessed.
+plus a clean-run rig proof. C1–C4 — the contract this implementation must meet —
+are **MEASURED** on the same board, same rig, against this change (§8.1). Nothing
+in this ADR is guessed.
 
 ## Context
 
@@ -743,7 +745,7 @@ ping cadence + `WatchdogSec = 90`.
 
 | # | Condition | Declared outcome | Receiver gap | Restart? | Basis |
 |---|---|---|---|---|---|
-| C1 | outage ≤ `window_secs` (spike-validated bound) | detect ≤ 450 ms; reconnect; replay from the `SNDDATA` resume point | **≤ 450 ms** — the pre-detection hole, NOT zero | no | §3.5 detector at +0.45 s; §3.4 replay landed 100 % at ring lags to 6039 ms |
+| C1 | outage ≤ `window_secs` (spike-validated bound) | detect ≤ 450 ms; reconnect; replay from the `SNDDATA` resume point | **≤ 450 ms** — the pre-detection hole, NOT zero. **SUPERSEDED by measurement: 1.13 s on the board, and unreachable at the shipped 2 s window — see §8.1.4** | no | §3.5 detector at +0.45 s; §3.4 replay landed 100 % at ring lags to 6039 ms |
 | C2 | `window` < outage < watchdog window | skip-to-live fires; resume at live | **== outage** (± one chunk) | **no** | §6.5; §3.4 deadline resets on reconnect |
 | C3 | outage ≥ watchdog window (**75.6–99.1 s measured**) | liveness lapses, ping withheld, **deliberate** systemd restart | == outage + 5.4–5.5 s restart | **yes — and this is a PASS** | §7; §2.3 measured the full kill→restart path on the board; PR #75 proved it clean |
 | C4 | any restart **inside** C1 or C2 | contract violation | — | — | **FAIL** |
@@ -762,6 +764,8 @@ that decides the outcome is the 5.1 s detection delay, not the outage (§2.3 fin
 watchdog restart is not a crash; it is the backstop doing its job. What is forbidden
 is a restart *within* C1 or C2 — that is C4, and it is a FAIL. C5–C7 show today's
 stack doing exactly the forbidden thing.
+
+**C1–C4 are now measured on the board (§8.1), not merely declared.** C2, C3 and the §9.1 backstop PASS as written. C1 is measured and out of its originally declared 450 ms, for a reason the drill names: the board's bond re-formation floor (≈ 6.2 s) exceeds the 2 s window the shipped `srt_latency` permits, so C1's own precondition cannot be met there. §8.1.4 supersedes the estimate with the measurement.
 
 **C1 does not claim zero, because zero was not proven.** The measured floor is the
 ~450 ms of content the detector cannot see. The QA framing for this todo said it
@@ -795,6 +799,173 @@ And the board's own numbers, at its shipped 4500 kbps ceiling (§2.3, n = 5 cell
 | Watchdog kill | **75.6 / 86.5 / 99.1 s** after the cut |
 | Restart after kill | **5.4–5.5 s**, and the engine returns **idle** — no stream |
 | Receiver noise floor, clean run | CC gaps 0; video PTS max 33.34 ms; largest inter-arrival 78 ms |
+
+---
+
+## 8.1 The C1–C4 board link-drill — measured against this implementation
+
+Same board, same rig (§1.5), same receiver binaries, same port-scoped `nft` gate and
+`dqw3-net-restore` safety timer as §2.3's before-picture. What changed is the engine:
+`cerastream 2026.7.2+313132d`, HDMI-RX `/dev/video0` at 1080p59.94, `max_br 4500`,
+one bonded uplink.
+
+**Read this section together with §2.3.** The comparison is the point: every cell
+below is the same fault injection that killed the session outright before.
+
+### 8.1.1 Result table
+
+`window` = `window_secs` from §6.1, which the shipped `srt_latency = 2000` clamps to
+its **2 s minimum**. The 8 s rows raise `srt_latency` to 8000 — an ordinary operator
+knob, no board config surgery — because §8.1.4 explains why 2 s cannot satisfy C1's
+own precondition on this hardware.
+
+| Cell | Outage | Window | Media pkts after cut | Wall gap at receiver | Media-time gap | Ring credit | Restart | skip-to-live | Verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| `clean` (no cut) | — | 2 s | n/a | max inter-arrival **78 ms** | **0 gaps** | — | **no** | 0 | rig floor reproduced exactly |
+| `c1-2s-shipped` | **2.069 s** | 2 s | **10 536** | 6.18 s | 4.13 s | **2.05 s** | **no** | 1 | **C1 — see §8.1.4** |
+| `c1w-2s-lat8000-v2` | **2.070 s** | 8 s | **11 935** | 6.20 s | **1.13 s** | **5.07 s** | **no** | **0** | **C1 — see §8.1.4** |
+| `c2-30s-v2` | **30.068 s** | 8 s | **11 081** | 35.25 s | 38.17 s | — | **no** | 4 | **C2 PASS** |
+| `c3-110s` | **110.08 s** | 8 s | 0 *(by design)* | — | — | — | **yes, +88.043 s** | 9 | **C3 PASS** |
+| `c4-spool-200s` (spool **ON**) | **200.055 s** | 8 s | 0 *(by design)* | — | — | — | **yes, +81.063 s** | **0** | **§9.1 PASS** |
+
+*Ring credit* = wall gap − media-time gap: how much media the RAM window actually
+put back. It lands at **2.05 s** against a 2 s window and **5.07 s** against an 8 s
+one — the ring returns its window, and the formula in §6.1 is doing exactly what it
+says.
+
+*"0 by design"* for C3/C4: those outages outlive the watchdog, so the process is
+deliberately killed before the uplink returns. **That is the declared C3 outcome, not
+the §2.3 failure** — §8.1.3 separates the two, because on the metrics alone they look
+identical, which is precisely the trap §2.3 flagged.
+
+### 8.1.2 The before/after, one line per claim
+
+| | §2.3 — shipping stack | §8.1 — this implementation |
+|---|---|---|
+| Media delivered after the cut | **0**, at every duration | **10 536 – 11 935** at 2 s and 30 s |
+| Session survives a 2 s outage | **NO** | **YES**, no restart |
+| Session survives a 30 s outage | **NO** | **YES**, no restart |
+| Receiver gap | **unbounded** — never resumes | **bounded**: 6.2 s at a 2 s outage, 35.3 s at a 30 s outage |
+| Pipeline killed by the appsink flow error | every cell | **0 occurrences, every cell** |
+| `GstAlsaSrc … reason error (-5)` misdiagnosis | 22–31 lines/cell | **0 lines, every cell** (§9.4) |
+| Outcome of a 2 s vs a 15 s outage | byte-identical death | genuinely different, and proportionate |
+
+The `alsasrc` row is §9.4 landing: a transport outage is no longer reported as a
+capture-audio fault. It is the misread PR #75 burned time on, and it is gone.
+
+### 8.1.3 C3 and the §9.1 zombie, measured
+
+`c3-110s`, all offsets from the cut:
+
+| t | Event |
+|---|---|
+| +2.071 s | `egress link down: send buffer saturating (SRTO_SNDDATA) with a stale RTT` |
+| +27.976 s, +58.039 s | `WATCHDOG withheld: frames-not-advancing (streaming stalled)` |
+| **+87.995 s** | `Watchdog timeout (limit 1min 30s)!` → `SIGABRT` |
+| +88.043 s | `Failed with result 'watchdog'` |
+| +93.531 s | `READY=1` — engine back, **idle** |
+
+The kill lands at **88.043 s**, inside §2.3's measured 75.6–99.1 s window, and the
+restart follows in **5.5 s** — both exactly as C3 declares. The two `WATCHDOG
+withheld` lines are the §7 liveness rule working: **retention did not count as
+liveness**, so the stall window ran out. Under the pre-change rule this is the case
+that hung forever.
+
+`c4-spool-200s` is the §9.1 scenario with the disk tier **enabled**:
+
+- the spool absorbed **0 → 10 563 632 B** (10.6 MB) over 81 s, bounded far under its
+  1 GiB budget and 512 MiB `/data` reserve;
+- **`skip_to_live` fired 0 times** — §6.5 correctly does not age the ring out while
+  the spool absorbs behind it (the refinement §14 records), so nothing the operator
+  opted to keep was discarded;
+- the watchdog still killed at **+81.063 s**. **That is the anti-zombie proof**: the
+  pre-change engine counted every spooled chunk as liveness and would have sat behind
+  a dead transport indefinitely;
+- `egress link down` logged **14 times in 81 s** — the §11 rate limiter holding at one
+  line per 5 s, against the ~570/s `eprintln` hazard it replaced;
+- `spool.enabled` was restored to **`false`** afterwards and verified.
+
+The `Exhausted` branch's terminal event did **not** fire in either cell, and that is
+correct rather than missing: the reconnect window is ~181 s and the watchdog backstop
+preempts it at ~81–88 s. The branch stays locked by
+`reconnect_exhausted_while_engaged` in the test suite.
+
+### 8.1.4 C1 is not reachable at the shipped `srt_latency`, and the reason is measurable
+
+C1 declares a **≤ 450 ms** gap for an outage inside the window. On this board:
+
+- the detector declares the egress down at **+2.07 … +2.15 s**, not the ~450 ms §3.5
+  projected from the dev-host rig;
+- healing the *uplink* does not heal the *bond*: `srtla_rec` re-registers a connection
+  at **cut + 5.28 … 5.38 s** (§2.3 finding 2), and media follows ~0.8 s later.
+
+So the shortest egress outage this hardware can produce is **≈ 6.2 s**, whatever the
+uplink does. An outage can therefore never be "≤ `window_secs`" while `window_secs` is
+the 2 s the shipped `srt_latency = 2000` clamps it to. **C1's precondition is
+unsatisfiable at the shipped config** — not because the ring fails, but because the
+window is smaller than the floor the bond imposes.
+
+Raising `srt_latency` to 8000 makes the window 8 s > that 6.2 s floor, and the cell
+then behaves as C1 intends: **no skip-to-live at all**, one discontinuity, and the
+media-time gap collapses from **4.13 s to 1.13 s**. The residual 1.13 s is content the
+socket accepted before detection and never delivered (§3.2), beyond the reach of the
+§6.4 resume point.
+
+**Superseding the estimate with the measurement**, exactly as §2.3 did for the
+watchdog window:
+
+| Quantity | Declared (dev-host derived) | **Measured on the board** |
+|---|---|---|
+| Detection delay | ~450 ms | **2.07 – 2.15 s** |
+| C1 receiver gap | ≤ 450 ms | **1.13 s** at an 8 s window; **4.13 s** at the shipped 2 s |
+| Minimum achievable egress outage | not stated | **≈ 6.2 s** (bond re-formation floor) |
+
+C1 is therefore recorded as **measured and out of its originally declared bound**, with
+the cause named. The ADR's own rule applies: the contract records the measured
+achievable bound honestly, never a fictional one.
+
+**Consequence for operators, stated plainly:** on hardware with a multi-second bond
+re-formation floor, `srt_latency` is not only a receiver-buffer knob — it sizes the
+catch-up window, and setting it below that floor guarantees skip-to-live on every
+outage. §6.1's coupling of `window_secs` to `srt_latency` is what makes this true, and
+decoupling them is the obvious follow-up; it is deliberately **not** done here, because
+this drill is the first evidence that it matters and the change deserves its own ADR.
+
+### 8.1.5 A receiver-side coupling the drill exposed
+
+`c1-2s-v2` ran the sender at `srt_latency = 8000` while the receiver still listened at
+`latency=2000`, and its media-time gap was **8.0 s** — worse than the same cell with
+both ends at 2000. Replayed content that arrives later than the receiver's own playout
+deadline is dropped *at the receiver*, so a catch-up window wider than the receiver's
+buffer buys nothing. §8's "in-session receiver playout deadline = `latency_ms` + ~35 ms"
+row predicts this; the drill is the first time it was observed end to end. Every
+contract row above therefore has the two latencies matched.
+
+### 8.1.6 What the drill found that 866 green unit tests did not
+
+Two defects, both fixed in the same change, both locked red-first:
+
+1. **The early detector armed no reconnect.** `reconnect_step` opens an episode only
+   when the session-level `reconnect_request` flag is set, and only the `send()`
+   -failure path set it. A detector-declared outage therefore polled an episode that
+   was never opened — the 30 s cell never recovered and died to the watchdog at
+   +73.6 s with **3** media packets after the cut. The 2 s cell had passed purely
+   because its uplink healed before the detector's 200 ms staleness run completed,
+   dropping it onto the `send()` path that works. Locked by
+   `the_early_detector_alone_arms_a_reconnect_and_the_stream_returns`.
+
+2. **The replay burst declared itself a link failure.** A catch-up replay is deep and
+   reports a constant freshly-handshaked RTT, so it is indistinguishable from a dead
+   peer on §3.5's two signals alone; the detector re-fired ~280 ms after its own
+   reconnect, costing a second reconnect and a second receiver discontinuity for one
+   outage — violating §6.6. Drainage is the discriminator: a dead peer acks nothing so
+   depth only grows, while a replay drains. Locked by
+   `a_draining_send_buffer_never_trips_the_detector_during_a_replay_burst` and
+   `a_send_buffer_that_only_grows_still_trips_the_detector`.
+
+Both live at seams *between* components that were each individually correct and
+individually tested — which is the argument for this drill being a merge gate rather
+than a formality.
 
 ---
 
@@ -1021,3 +1192,54 @@ A checklist for the change that follows, and for its reviewer:
 | In-process reconnect decision + its four binding constraints | `docs/adr/ADR-0005-supervision.md` |
 | Transport boundary (`appsink → Transport::send`) | `docs/adr/ADR-0001-transport-boundary.md` |
 | Control IPC additive-only rule | `docs/adr/ADR-0002-control-ipc.md` |
+
+---
+
+## 14. Where the implementation landed
+
+| §12 item | Where |
+|---|---|
+| 1. Appsink pushes only, never fails the pipeline | `engine/pipeline.rs::attach_appsink` |
+| 2. One preallocated bounded deque, drop-oldest, sent + unsent in one FIFO | `engine/catchup.rs::CatchUpRing` |
+| 3. One exclusive worker; supervision loop does no egress work; bounded join | `engine/egress.rs::{egress_loop, join_bounded}`, `run.rs`, `engine/teardown.rs` |
+| 4. `SRTO_SNDDATA` + stale-RTT detection at 20 ms, ≈200 packets | `engine/egress_signals.rs::SendBufferDetector` |
+| 5. Event-driven replay, no per-tick chunk budget | `engine/buffering.rs::drain_step` (`DRAIN_BATCH_CHUNKS` deleted) |
+| 6. Resume point + first replayed chunk marked | `engine/egress_signals.rs::resume_rewind_chunks`, `CatchUpRing::rewind` |
+| 7. Skip-to-live as one atomic deque operation | `CatchUpRing::skip_to_live` |
+| 8. Liveness only on a successful send | `engine/egress.rs` (`EgressOutcome::Sent` arm) |
+| 9.1 zombie | `engine/transport.rs::reconnect_step` → `EgressHandles::terminal` |
+| 9.2 `pipeline_playing` | `engine/reporting.rs::Session::is_producing` |
+| 9.3 resume on real egress | `engine/egress.rs` (first `Sent` after a reconnect) |
+| 9.4 egress bus errors as transport | `engine/capture_rebind/bus_error.rs::egress_transport_error` |
+| 9.5 ADR-0005 consequences | `docs/adr/ADR-0005-supervision.md` |
+| 10. Zero new IPC/binding fields; `spool.enabled` still `false` | `bindings/` untouched; `Config::default()` unchanged |
+| 11. Edge-triggered link logging | `engine/egress_signals.rs::LinkEdgeLog` |
+
+**Two defects the board link-drill found after the suite was green, both fixed here
+and both locked red-first** (the narrative is §8.1.6):
+
+| Defect | Fix | Test |
+|---|---|---|
+| The `SNDDATA` detector declared the egress down but never armed a reconnect episode — a 30 s board outage never recovered | the detector path now sets the session-level `reconnect_request` `reconnect_step` needs to `begin()` (`engine/egress.rs`) | `the_early_detector_alone_arms_a_reconnect_and_the_stream_returns` |
+| A catch-up replay tripped the detector on its own burst, producing a second discontinuity for one outage | drainage discriminates: a stale-RTT run resets whenever depth falls below its peak, because a dead peer's buffer only grows (`engine/egress_signals.rs`) | `a_draining_send_buffer_never_trips_the_detector_during_a_replay_burst`, `a_send_buffer_that_only_grows_still_trips_the_detector` |
+
+**Two refinements the implementation made, both deliberate and both tested.**
+
+1. **The detector reads `transport.stats()` on the egress worker, not on the
+   `bitrate_loop`.** §3.5 described the signal and its 20 ms cadence, which are
+   unchanged; the reader moved because `bitrate_loop` only runs for a *transcode*
+   session — a passthrough session has no encoder to drive and would therefore have
+   had no early detection at all. The worker also owns the reconnect it triggers, so
+   the signal and the action it arms no longer live on different threads. No new
+   thread: the worker is the one §7 already sanctions.
+
+2. **The RAM ring is not aged out while the disk spool is engaged behind it, and it
+   keeps handing its tail to that spool during a replay.** §6.5's skip-to-live exists
+   so the ring never becomes a latency debt the stream cannot repay. With the opt-in
+   disk tier engaged the ring is not the last line — it is a hand-off queue to a tier
+   whose entire purpose is completeness over liveness — so ageing it out there would
+   discard exactly the media that operator asked to keep. The end-to-end
+   `store_and_forward` test found this: replaying the disk backlog to completion first
+   left everything encoded meanwhile unsent and stale, producing a second
+   discontinuity for one outage. The replay now interleaves on a wall-clock slice,
+   which is not a chunk budget and caps no throughput.

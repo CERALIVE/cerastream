@@ -5,6 +5,7 @@
 //! the per-session control-thread spawn. As a child module it reaches the
 //! engine's private session state and the sibling concern helpers directly.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 
@@ -22,6 +23,7 @@ use cerastream_transport::PAYLOAD_FULL;
 use super::audio::audio_actuator_loop;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::capture_resilience::capture_degraded_notice;
+use super::egress::{egress_loop, EgressWorker};
 use super::encode::{set_encoder_bitrate, streaming_status};
 use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, kbps_to_bps_i32};
 use super::preview_leg::CaptureLeaseError;
@@ -315,5 +317,23 @@ impl Engine {
                 audio_actuator_loop(branch, stop);
             }));
         }
+
+        // The ONE exclusive egress worker (ADR-0009 §7.2). Everything that touches
+        // `transport.send`/`start`/`stop` for this session runs on it — live
+        // egress, reconnect, and replay alike — because a single unpaced
+        // `srt_send` was measured blocking ~2.0 s and that cannot sit on the
+        // thread that pets `WatchdogSec`.
+        let worker = EgressWorker {
+            transport: Arc::clone(&session.transport),
+            spool: session.spool.clone(),
+            liveness: Arc::clone(&session.liveness),
+            reconnect_request: Arc::clone(&session.reconnect_request),
+            handles: session.egress.clone(),
+            latency_ms: u32::try_from(session.transport_cfg.latency_ms).unwrap_or_default(),
+            max_bitrate_bps: u64::try_from(session.max_bps.load(Ordering::Relaxed)).unwrap_or(0),
+            payload_size: session.transport_cfg.effective_payload_size(),
+            ctx: self.egress_ctx(),
+        };
+        session.egress_thread = Some(thread::spawn(move || egress_loop(worker)));
     }
 }

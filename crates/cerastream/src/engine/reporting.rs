@@ -41,8 +41,24 @@ impl Session {
             gop_probe_outcome: Some(self.gop_probe_outcome.to_string()),
             gop_probe_ms: self.gop_probe_ms,
             frames_emitted: Some(self.liveness.count()),
-            pipeline_playing: Some(self.pipeline.current_state() == gst::State::Playing),
+            pipeline_playing: Some(self.is_producing()),
         }
+    }
+
+    /// `pipeline_playing` means "this pipeline is PRODUCING", not "its elements
+    /// are in the PLAYING state" (ADR-0009 §9.2).
+    ///
+    /// A `FlowError::Error` pauses the streaming task and posts a bus ERROR but
+    /// does NOT change element state, so `current_state()` alone reported `true`
+    /// on a functionally dead pipeline while `frames_emitted` silently stopped —
+    /// the operator's one "is it alive?" flag lying at exactly the moment it
+    /// matters. It is now the same predicate `watchdog_healthy()` uses, so the two
+    /// surfaces can never disagree.
+    fn is_producing(&self) -> bool {
+        self.pipeline.current_state() == gst::State::Playing
+            && self
+                .liveness
+                .advancing_at(self.origin.elapsed().as_millis() as u64)
     }
 
     /// The gate sample this session currently presents (Todo 9): whether it is
