@@ -53,7 +53,23 @@ RestartSec=5
 # backstop below.
 WatchdogSec=90
 
-KillMode=mixed
+# KillMode=process, NOT mixed: the stop signal goes to the main process and to
+# nothing else. `mixed` SIGKILLs every REMAINING process in the unit cgroup once
+# the main process is gone, and one of those processes is libuvc's kernel-driver
+# reattach helper — the out-of-process repair that hands the UVC interfaces back
+# to `uvcvideo` after a SIGKILL/SIGABRT that ran no cleanup code in the engine.
+# The helper double-forks and setsid()s, so it escapes the process group, but
+# nothing moves it out of the cgroup; under `mixed` the sweep killed it mid-repair
+# and left both interfaces bound to no driver, needing a physical replug.
+# Measured on the board across the three ways this unit dies (systemctl stop,
+# SIGKILL of MainPID, WatchdogSec SIGABRT): 0/15 repairs completed under `mixed`,
+# 15/15 under `process`. Reproduce with packaging/tests/killmode-helper-survival/.
+#
+# The daemon itself forks NOTHING — GStreamer runs in-process threads and the
+# SRTLA sender is a separate unit reached over a socket — so `process` gives up
+# no cleanup this unit was relying on. The only cgroup survivor is that helper,
+# which exits on its own within ~2 s of finishing the rebind.
+KillMode=process
 SyslogIdentifier=cerastream
 
 [Install]

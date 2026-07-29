@@ -7,10 +7,24 @@ consumed by `image-building-pipeline` (`v2/lib/fetch-debs.sh` `REPOS`).
 
 | Path | Role |
 |------|------|
-| `systemd/cerastream.service` | `Type=notify` unit (`WatchdogSec=90`), installed to `/usr/lib/systemd/system/`. |
+| `systemd/cerastream.service` | `Type=notify` unit (`WatchdogSec=90`, `KillMode=process`), installed to `/usr/lib/systemd/system/`. |
 | `postinst` | fpm `--after-install`: legacy migration or native config seed + `daemon-reload`. |
 | `cerastream.toml.example` | Commented reference config (the `/etc/cerastream.toml` schema, every key optional). Documents the additive `[platform] hardware` selector. |
+| `tests/killmode-helper-survival/` | Hardware-free systemd probe proving the unit's `KillMode` lets libuvc's reattach helper finish its repair. Manual — CI containers have no systemd. |
 | `../.github/workflows/publish-release.yml` | CalVer build (per arch) → fpm `.deb` → signed apt repo → R2 + GitHub release. |
+
+## Why the unit is `KillMode=process`
+
+`mixed` SIGKILLs every process left in the unit cgroup once the main process is
+gone. libuvc's kernel-driver reattach helper is one of them: it double-forks and
+`setsid()`s (so it leaves the process group) but nothing moves it out of the
+cgroup, and killing it mid-repair leaves both UVC interfaces bound to no driver
+until the camera is physically replugged. The engine forks no child processes of
+its own — GStreamer is in-process threads, the SRTLA sender is a separate unit
+reached over a socket — so `process` gives up no cleanup this unit relied on.
+Measured 0/15 repairs under `mixed` and 15/15 under `process`; reproduce with
+`tests/killmode-helper-survival/probe.sh`. `package-contract.sh` fails the build
+if the directive ever changes back.
 
 ## What the `.deb` ships
 
