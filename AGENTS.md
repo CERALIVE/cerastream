@@ -64,8 +64,9 @@ cerastream/
 │       ├── src/run.rs              # `run --config`: control plane + engine + shutdown ordering
 │       └── src/{notify,watchdog,supervise}.rs  # sd_notify + watchdog gating + simulated run loop
 ├── packaging/                       # Debian .deb recipe (Task 37)
-│   ├── systemd/cerastream.service   # Type=notify unit (WatchdogSec=90)
+│   ├── systemd/cerastream.service   # Type=notify unit (WatchdogSec=90, KillMode=process)
 │   ├── postinst                     # fpm after-install: ceracoder.conf → cerastream.toml migration
+│   ├── tests/killmode-helper-survival/  # hardware-free systemd probe for the KillMode contract
 │   └── README.md                    # recipe doc (payload, Depends, migration contract)
 ├── bindings/typescript/            # @ceralive/cerastream (Bun + Zod, npm-published)
 ├── docs/                            # ARCHITECTURE, CRATES, adr/, boot-parity, notes/
@@ -287,6 +288,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Public IPC contract package | `bindings/typescript/` |
 | Golden fixtures (read-only) | `tests/fixtures/pipelines/` |
 | Process supervision (sd_notify READY/WATCHDOG/STOPPING, run loop). `READY=1` is sent once the control plane is **bound + healthy** — an idle daemon is ready (readiness is NOT gated on a live stream); `WATCHDOG=1` is the SEPARATE frame-liveness/streaming-stall signal. systemd interplay windows (RestartSec/crash-loop/WatchdogSec) → [`docs/systemd-interplay.md`](docs/systemd-interplay.md) | `crates/cerastream/src/{notify,watchdog,supervise}.rs` + `packaging/systemd/cerastream.service` + [`docs/systemd-interplay.md`](docs/systemd-interplay.md) |
+| Unit kill semantics (`KillMode=process`, NOT `mixed`): the sweep `mixed` performs over the unit cgroup killed libuvc's kernel-driver reattach helper mid-repair and left the camera bound to no driver. The engine forks no children, so nothing else is affected. | `packaging/systemd/cerastream.service` + `packaging/tests/killmode-helper-survival/` (probe) + `packaging/package-contract.sh` (CI lock) + [`docs/systemd-interplay.md`](docs/systemd-interplay.md) |
 | Control-socket bind + connect-error observability | `crates/cerastream-ipc/src/server.rs` (`bind_at`/`clear_stale_socket` classify+log a stale-socket replacement at `warn`, bind failures at `error`); bindings surface a machine-readable connect classification `CerastreamConnectionError.code` (`absent`/`refused`/`unreachable`/`lost`/`closed`, `bindings/typescript/src/errors.ts` `CERASTREAM_CONNECT_ERROR_CODES`) — a handshake rejection stays a `CerastreamRpcError`. Feeds CeraUI's start-failure taxonomy (see `docs/systemd-interplay.md`) |
 | Frame liveness / zombie-encode detector | `crates/cerastream-core/src/liveness.rs` (port of `ceracoder/src/gst/frame_liveness.c`) |
 | On-demand local preview (WebCodecs WS leg + audio levels) | `crates/cerastream-core/src/preview/` (`leg`/`server`/`framing`/`levels`, Task 27, ADR-0002 §5) |

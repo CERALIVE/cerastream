@@ -8,6 +8,10 @@ workflow="${root}/.github/workflows/publish-release.yml"
 config="${root}/packaging/cerastream.toml.example"
 
 grep -qx 'ExecStart=/usr/bin/cerastream run --config /etc/cerastream.toml' "${unit}"
+# KillMode=mixed sweeps the whole cgroup and kills libuvc's reattach helper
+# mid-repair, wedging the camera. See the unit's own comment and
+# packaging/tests/killmode-helper-survival/.
+grep -qx 'KillMode=process' "${unit}"
 grep -q 'CERASTREAM_DEFAULT_CONFIG="/usr/share/cerastream/cerastream.toml.example"' "${postinst}"
 grep -q "install -D -m 0644 \"\\\$CERASTREAM_DEFAULT_CONFIG\" \"\\\$CERASTREAM_TOML\"" "${postinst}"
 grep -q 'packaging/cerastream.toml.example=/usr/share/cerastream/cerastream.toml.example' "${workflow}"

@@ -91,6 +91,14 @@ leaves a stale `control.sock` the restart clears on bind. The engine assembly li
 `crates/cerastream/src/engine.rs`, the run lifecycle in `src/run.rs`, and the supervision
 primitives in `src/{notify,watchdog,supervise}.rs`.
 
+The unit is `KillMode=process`, deliberately not `mixed`: `mixed` SIGKILLs everything
+left in the unit cgroup once the main process is gone, and libuvc's kernel-driver
+reattach helper — the out-of-process repair that hands the UVC interfaces back after
+an uncatchable exit — lives in that cgroup. Killing it mid-repair left the camera
+bound to no driver until a physical replug. The engine forks no child processes of
+its own, so `process` gives up no cleanup. Reproduce without hardware with
+[`packaging/tests/killmode-helper-survival/`](packaging/tests/killmode-helper-survival/).
+
 The Debian package always seeds `/etc/cerastream.toml` and the systemd unit always passes
 it to `run --config`; omitting the argument is reserved for simulation-only test smokes.
 

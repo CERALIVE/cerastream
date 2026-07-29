@@ -179,6 +179,18 @@ process cleanly with no orphaned GStreamer/child processes.
 - **Pass:** `ExecMainStatus` is `0`, the unit reaches `inactive`/`dead`, and no orphan
   child process remains. A non-zero exit, a failed stop, or any surviving child is FAIL.
 
+**Amendment (follow-up A, `KillMode=mixed` → `KillMode=process`).** One process may
+outlive the unit and is NOT a CHECK 6 failure: libuvc's kernel-driver reattach helper.
+It is not a child of the engine — it double-forks to `ppid=1` precisely so the engine
+never has to reap it — so the stated command (`pgrep -P <former MainPID>`) never saw it
+and its result is unchanged by this amendment. What changed is that the unit no longer
+SIGKILLs it: `KillMode=mixed` swept the whole cgroup, killing the helper mid-repair and
+leaving the UVC interfaces bound to no driver. The carve-out is bounded and falsifiable:
+the helper waits on one pipe EOF, rebinds, and `_exit(0)`s — measured to self-exit within
+~2 s. Anything ELSE surviving in the cgroup is still a FAIL, and a helper still alive
+well past that bound is a FAIL too. Verify with
+`packaging/tests/killmode-helper-survival/`.
+
 ---
 
 ## Change control
