@@ -15,6 +15,9 @@ use cerastream_core::preview::{
 };
 use cerastream_core::sources::DiscoveredDevice;
 
+use super::devices::capture_video_devices;
+use super::Engine;
+
 /// Builds a fresh standalone idle-preview pipeline (Todo 58) for a specific applied
 /// capture-device id — realized, publisher-attached, and PLAYING — or a typed
 /// failure the director surfaces to the client. Set once in
@@ -214,6 +217,41 @@ impl SharedPreviewLeg {
         }
     }
 
+    /// The idle preview's capture device has left the registry: release it, and
+    /// report whether a pipeline was actually torn down.
+    ///
+    /// [`Self::reconcile_idle`] rebuilds only when the applied source *changes*, so
+    /// without this a hot-unplugged device leaves `v4l2src` holding a handle to a
+    /// `/dev/videoN` the kernel has already deleted — for the life of the process.
+    /// That is the video twin of the meter sidecar's leaked ALSA handle, and the same
+    /// fix applies: drop the pipeline so the fd closes, and let the existing rebuild
+    /// path re-establish the preview when the device re-enumerates.
+    ///
+    /// One absence is deliberately NOT treated as an unplug: a device held through
+    /// libuvc, whose `/dev/videoN` we detached ourselves. That absence is the engine's
+    /// own doing (see `engine::held_devices`), it holds no v4l2 fd to leak, and
+    /// tearing down on it would kill every healthy UVC preview.
+    pub(crate) fn release_vanished_idle(&self, present: &[String]) -> bool {
+        let idle = {
+            let mut state = self.state.lock();
+            if state.session_active || state.idle_held.is_some() {
+                return false;
+            }
+            match state.idle_source.as_deref() {
+                Some(id) if !present.iter().any(|p| p == id) => state.take_idle(),
+                _ => None,
+            }
+        };
+        let Some(idle) = idle else {
+            return false;
+        };
+        // Advisory here, unlike `enter_session`: there is no program graph waiting to
+        // open this device, so a slow release has nothing to race and nothing to fail
+        // closed against. The pipeline is discarded either way.
+        let _ = idle.stop_bounded(IDLE_SUSPEND_TIMEOUT);
+        true
+    }
+
     /// The device the running idle preview holds open through libuvc, if any.
     ///
     /// Derived from the live pipeline, so it can never outlive it: the moment the
@@ -250,6 +288,23 @@ impl SharedPreviewLeg {
     #[cfg(test)]
     pub(crate) fn last_failure(&self) -> Option<PreviewSourceFailure> {
         self.state.lock().last_failure
+    }
+}
+
+impl Engine {
+    /// Release the idle preview when its capture device has vanished, so the engine
+    /// does not sit on a dead `/dev/videoN` while idle.
+    ///
+    /// The streaming twin of this is [`Engine::capture_rebind_tick`], which reconciles
+    /// live capture legs against the same registry. That tick returns early without a
+    /// session, so the idle preview — the only capture holder while idle — had no
+    /// presence reconciliation at all.
+    pub fn preview_idle_vanish_tick(&self) {
+        let present: Vec<String> = capture_video_devices(&self.device_registry_guard())
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        self.preview_leg.release_vanished_idle(&present);
     }
 }
 

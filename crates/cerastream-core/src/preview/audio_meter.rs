@@ -267,7 +267,13 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             }
         }
         if self.machine.state() == LeaseState::IdleMeter {
-            if let Some(level) = self.sidecar.poll_level() {
+            // The sidecar's own bus error is the in-band "device is gone" signal, and
+            // it lands before the 1 s `/proc/asound` presence poll withdraws the card.
+            // Treating it as a removal is what releases the handle promptly instead of
+            // leaving `alsasrc` retrying reads against a deleted node.
+            if self.sidecar.take_device_error() {
+                self.on_device_removed(now);
+            } else if let Some(level) = self.sidecar.poll_level() {
                 self.emit_level(MeterOwner::Sidecar, level, now);
             }
         }
@@ -328,7 +334,10 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
                         failure = Some(f);
                         self.fail_reason = Some(reason_of(f));
                     }
-                    LeaseAction::ParkUnavailable => self.emit_unavailable(),
+                    LeaseAction::ParkUnavailable => {
+                        self.release_parked_handle();
+                        self.emit_unavailable();
+                    }
                     LeaseAction::ReleaseSidecar { .. } | LeaseAction::StartStreaming { .. } => {}
                 }
             }
@@ -349,6 +358,21 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             LeaseInput::Timeout
         };
         self.drive(input, now)
+    }
+
+    /// Parking means "no confirmed owner" (ADR-0007 §5), so the sidecar must not
+    /// still be holding the ALSA handle when we get there. Releasing it is what
+    /// actually closes the capture fd: a hot-unplugged device leaves `alsasrc`
+    /// PLAYING on a handle to a node the kernel has already deleted, which pins the
+    /// dead substream for the life of the process and keeps the reconnected card
+    /// from ever being metered again.
+    ///
+    /// A failed release is not escalated: `Unavailable` is already the fail-closed
+    /// terminal, and it forbids a reopen without a fresh positive confirmation.
+    fn release_parked_handle(&mut self) {
+        if self.sidecar.is_open() {
+            let _ = self.sidecar.close();
+        }
     }
 
     fn set_owner(&mut self, source: MeterSource, now: Instant) {

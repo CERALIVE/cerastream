@@ -131,6 +131,25 @@ mod live {
             errored
         }
 
+        /// Drive `pipeline` to NULL under [`RELEASE_TIMEOUT`], reporting whether it
+        /// positively reached it.
+        ///
+        /// The state change runs on a scratch thread because it is not bounded by
+        /// GStreamer: an `alsasrc` whose device was unplugged can sit in its read
+        /// retry loop, and the engine drives the meter from the same single
+        /// supervision thread as the video capture rebind — so a blocking release
+        /// here would stall every other tick-driven recovery.
+        fn release_bounded(pipeline: &gst::Pipeline) -> bool {
+            let pipeline = pipeline.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let reached = pipeline.set_state(gst::State::Null).is_ok()
+                    && pipeline.current_state() == gst::State::Null;
+                let _ = tx.send(reached);
+            });
+            matches!(rx.recv_timeout(RELEASE_TIMEOUT), Ok(true))
+        }
+
         /// The device string this sidecar opens (`hw:CARD=…`).
         #[must_use]
         pub fn device(&self) -> &str {
@@ -140,19 +159,29 @@ mod live {
 
     impl MeterSidecar for MeterSidecarPipeline {
         fn open(&mut self) -> bool {
+            // Re-acquiring the device means a full NULL -> PLAYING cycle, never a
+            // bare re-assert of PLAYING: `set_state(Playing)` on a pipeline already
+            // in PLAYING succeeds without touching the device, so an `alsasrc` still
+            // holding a handle to a removed (and since recreated) node would report a
+            // healthy reopen while reading the dead handle forever. Cycling through
+            // NULL forces `alsasrc` to close and reopen the ALSA device.
+            let released = self.close();
+            // Fail closed: a handle we could not release must not be reported as a
+            // fresh open, or the lease re-enters `IdleMeter` on a dead device.
+            if !released && self.open {
+                return false;
+            }
+            // Discard the dead device's errors before replaying. GStreamer does not
+            // flush the bus on a state change, so an ERROR posted when the node
+            // disappeared would otherwise still be queued and `take_device_error`
+            // would tear the fresh handle straight back down.
+            let _ = self.has_bus_error();
             self.open = self.play_bounded();
             self.open
         }
 
         fn close(&mut self) -> bool {
-            let pipeline = self.realized.pipeline().clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let reached = pipeline.set_state(gst::State::Null).is_ok()
-                    && pipeline.current_state() == gst::State::Null;
-                let _ = tx.send(reached);
-            });
-            let released = matches!(rx.recv_timeout(RELEASE_TIMEOUT), Ok(true));
+            let released = Self::release_bounded(self.realized.pipeline());
             if released {
                 self.open = false;
             }
@@ -178,11 +207,15 @@ mod live {
         fn is_open(&self) -> bool {
             self.open
         }
+
+        fn take_device_error(&mut self) -> bool {
+            self.has_bus_error()
+        }
     }
 
     impl Drop for MeterSidecarPipeline {
         fn drop(&mut self) {
-            let _ = self.realized.pipeline().set_state(gst::State::Null);
+            let _ = Self::release_bounded(self.realized.pipeline());
         }
     }
 }

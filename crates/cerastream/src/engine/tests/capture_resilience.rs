@@ -1350,6 +1350,79 @@ async fn a_v4l2_driven_idle_preview_vouches_for_nothing() {
     engine.preview_leg.deactivate();
 }
 
+/// The idle preview's own fd leak (F16): a v4l2-driven preview keeps `/dev/videoN`
+/// open, so when its device is unplugged the engine must release it. On the board this
+/// was `fd/44 -> /dev/video1 (deleted)`, retained for the whole process lifetime —
+/// `reconcile_idle` rebuilds only on a source CHANGE, and `capture_rebind_tick`
+/// returns early with no session, so nothing reconciled the idle preview against
+/// device presence at all.
+#[test]
+fn a_v4l2_idle_preview_is_released_when_its_device_vanishes() {
+    if gst::init().is_err() {
+        eprintln!("SKIP v4l2_idle_preview_released_on_vanish: gstreamer init failed");
+        return;
+    }
+    let Some(pipeline) = trivial_idle_pipeline() else {
+        eprintln!("SKIP v4l2_idle_preview_released_on_vanish: missing test elements");
+        return;
+    };
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![uvc_video("USB Capture", "mjpeg", "image/jpeg")]);
+
+    let slot = std::sync::Mutex::new(Some(pipeline));
+    engine.preview_leg.set_idle_builder(Box::new(move |_id| {
+        IdleBuildOutcome::Built(slot.lock().expect("slot").take().expect("built once"), None)
+    }));
+    engine.preview_leg.activate(Some("mjpeg"));
+    assert!(engine.preview_leg.has_idle(), "the idle preview is running");
+
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    engine.preview_idle_vanish_tick();
+
+    assert!(
+        !engine.preview_leg.has_idle(),
+        "the vanished device's idle preview is torn down, closing its /dev/videoN fd",
+    );
+    engine.preview_leg.deactivate();
+}
+
+/// NEGATIVE CONTROL for the tick above, and the trap it must not fall into: a camera
+/// held through libuvc is ABSENT from the registry BY DESIGN — our own open detached
+/// `uvcvideo` — and it holds no v4l2 fd to leak. Reading that absence as an unplug
+/// would tear down every healthy UVC preview on the board.
+#[test]
+fn an_idle_preview_holding_its_camera_through_libuvc_survives_the_vanish_tick() {
+    if gst::init().is_err() {
+        eprintln!("SKIP libuvc_idle_preview_survives_vanish: gstreamer init failed");
+        return;
+    }
+    let Some(pipeline) = trivial_idle_pipeline() else {
+        eprintln!("SKIP libuvc_idle_preview_survives_vanish: missing test elements");
+        return;
+    };
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let camera = uvc_video("DJIPocket3", "uvc", "video/x-h264");
+    *engine.device_registry.lock().unwrap() = registry(vec![camera.clone()]);
+
+    let slot = std::sync::Mutex::new(Some((pipeline, Some(Box::new(camera)))));
+    engine.preview_leg.set_idle_builder(Box::new(move |_id| {
+        let (pipeline, held) = slot.lock().expect("slot").take().expect("built once");
+        IdleBuildOutcome::Built(pipeline, held)
+    }));
+    engine.preview_leg.activate(Some("uvc"));
+    assert!(engine.preview_leg.has_idle(), "the idle preview is running");
+
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    engine.preview_idle_vanish_tick();
+
+    assert!(
+        engine.preview_leg.has_idle(),
+        "a libuvc-held camera's absence is the engine's OWN doing, never an unplug",
+    );
+    engine.preview_leg.deactivate();
+}
+
 /// The smallest realizable idle pipeline: the held-device bookkeeping under test
 /// is independent of the encode chain, so this avoids depending on an encoder.
 fn trivial_idle_pipeline() -> Option<cerastream_core::preview::IdlePreviewPipeline> {

@@ -363,6 +363,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::Arc;
     use std::time::Duration;
@@ -441,6 +443,87 @@ mod tests {
             self.opened.borrow_mut().push(device.to_string());
             Some(FakeSidecar { card, open: true })
         }
+    }
+
+    /// A sidecar that holds a REAL file descriptor while open, so a teardown
+    /// assertion can be made at the fd boundary — the thing that actually leaked on
+    /// hardware — instead of on a call count. It always delivers a sample, which is
+    /// what makes `has_produced_level` sticky and demotion unable to fire.
+    struct FdSidecar {
+        path: PathBuf,
+        handle: Option<File>,
+    }
+
+    impl MeterSidecar for FdSidecar {
+        fn open(&mut self) -> bool {
+            self.handle = File::open(&self.path).ok();
+            self.handle.is_some()
+        }
+
+        fn close(&mut self) -> bool {
+            self.handle = None;
+            true
+        }
+
+        fn poll_level(&mut self) -> Option<AudioLevel> {
+            self.handle
+                .as_ref()
+                .map(|_| AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
+        }
+
+        fn is_open(&self) -> bool {
+            self.handle.is_some()
+        }
+    }
+
+    struct FdFactory {
+        path: PathBuf,
+    }
+
+    impl SidecarFactory for FdFactory {
+        type Sidecar = FdSidecar;
+
+        fn open(&mut self, _device: &str) -> Option<FdSidecar> {
+            let mut sidecar = FdSidecar {
+                path: self.path.clone(),
+                handle: None,
+            };
+            sidecar.open().then_some(sidecar)
+        }
+    }
+
+    /// How many of this process's open fds resolve to `path` — the same evidence that
+    /// proved the hardware leak (`/proc/<pid>/fd/31 -> /dev/snd/pcmC5D0c (deleted)`).
+    fn open_fd_count(path: &Path) -> usize {
+        let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+            return 0;
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| std::fs::read_link(e.path()).is_ok_and(|target| target == path))
+            .count()
+    }
+
+    /// A scratch file standing in for the ALSA capture node, plus a meter wired to it.
+    fn fd_meter(tag: &str) -> (AudioMeter<FdFactory>, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "cerastream-meter-fd-{tag}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let node = dir.join("pcm-capture");
+        std::fs::write(&node, b"pcm").expect("scratch capture node");
+        let node = node.canonicalize().expect("canonical scratch path");
+        let meter = AudioMeter {
+            factory: FdFactory { path: node.clone() },
+            live: None,
+            untriggered: BTreeSet::new(),
+            retry_at: None,
+            preferred: None,
+            streaming_device: None,
+            streaming_identity: None,
+        };
+        (meter, node, dir)
     }
 
     fn meter(factory: FakeFactory) -> (AudioMeter<FakeFactory>, Rc<RefCell<Vec<String>>>) {
@@ -880,5 +963,85 @@ mod tests {
             vec!["hw:CARD=MINI".to_string()],
             "no sidecar may be built while the program pipeline owns the device"
         );
+    }
+
+    /// The hardware leak (F16), asserted at the fd boundary: a card that DELIVERED
+    /// audio and was then unplugged must not leave its capture handle open.
+    ///
+    /// Delivery matters — it is what made this leak invisible. `has_produced_level`
+    /// is sticky, so the delivery-confirmation demotion that would eventually drop a
+    /// dead sidecar can never fire for a card that once worked. On the board the
+    /// handle survived three re-enumerations: `fd/31 -> /dev/snd/pcmC5D0c (deleted)`,
+    /// inode 844, while the live recreated node was inode 930.
+    #[test]
+    fn a_vanished_card_that_had_delivered_audio_closes_its_capture_fd() {
+        let (mut meter, node, dir) = fd_meter("vanish");
+        let t0 = Instant::now();
+
+        let present = registry(&[("audio0", "DJIPocket3")], t0);
+        meter.tick(&present, t0);
+        meter.tick(&present, t0 + TICK);
+
+        assert!(
+            meter
+                .live
+                .as_ref()
+                .is_some_and(|live| live.host.has_produced_level()),
+            "the card must have delivered a sample, or the leak condition is not modelled",
+        );
+        assert_eq!(
+            open_fd_count(&node),
+            1,
+            "the idle sidecar holds exactly one capture fd while metering",
+        );
+
+        let gone = registry(&[], t0 + TICK * 2);
+        meter.tick(&gone, t0 + TICK * 2);
+
+        assert_eq!(
+            open_fd_count(&node),
+            0,
+            "the capture fd must be CLOSED once the device is gone, not pinned for the \
+             life of the process",
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other half of the fix: the meter re-acquires the card when it comes back,
+    /// so the reconnected device is metered again instead of reporting a dead handle
+    /// as healthy (the mechanism behind the `Meter unavailable` symptom, F14).
+    #[test]
+    fn a_returning_card_reopens_the_capture_fd() {
+        let (mut meter, node, dir) = fd_meter("return");
+        let t0 = Instant::now();
+
+        let present = registry(&[("audio0", "DJIPocket3")], t0);
+        meter.tick(&present, t0);
+        meter.tick(&present, t0 + TICK);
+        assert_eq!(open_fd_count(&node), 1, "metering the card");
+
+        let gone = registry(&[], t0 + TICK * 2);
+        meter.tick(&gone, t0 + TICK * 2);
+        assert_eq!(open_fd_count(&node), 0, "released while absent");
+
+        // Re-enumerated under the same ALSA card id, exactly as the board saw it.
+        let back = registry(&[("audio0", "DJIPocket3")], t0 + TICK * 3);
+        meter.tick(&back, t0 + TICK * 3);
+
+        assert_eq!(
+            open_fd_count(&node),
+            1,
+            "the returning card is re-opened, so the meter comes back to life",
+        );
+        assert!(
+            meter
+                .live
+                .as_ref()
+                .is_some_and(|live| live.host.is_metering()),
+            "and the lease is metering again, not parked on a dead handle",
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

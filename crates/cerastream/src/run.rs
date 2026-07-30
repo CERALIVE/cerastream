@@ -236,6 +236,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         engine.audio_meter_tick();
         engine.known_good_tick();
         engine.capture_rebind_tick();
+        engine.preview_idle_vanish_tick();
         thread::sleep(Duration::from_millis(loop_tick));
     }
 
