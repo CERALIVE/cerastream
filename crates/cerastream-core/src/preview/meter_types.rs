@@ -22,6 +22,14 @@ pub trait MeterSidecar {
     fn poll_level(&mut self) -> Option<AudioLevel>;
     /// Whether this sidecar currently holds the handle.
     fn is_open(&self) -> bool;
+    /// Whether the sidecar reported a fatal device error since the last call
+    /// (draining it). An `alsasrc` whose device node is removed posts an ERROR on
+    /// its own bus, so this is the in-band "the device is gone" signal — it arrives
+    /// without waiting for the 1 s `/proc/asound` presence poll to withdraw the
+    /// card. Defaults to `false` for fakes that model no error path.
+    fn take_device_error(&mut self) -> bool {
+        false
+    }
 }
 
 /// Which confirmed owner produced a level (mirrors the wire `MeterOwner`).

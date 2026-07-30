@@ -308,6 +308,9 @@ mod live {
         /// thread joined with a deadline — on timeout the engine fails the capture
         /// handoff closed rather than racing the program graph into an `EBUSY`
         /// (Todo 10 item 6: bounded-NULL fail-closed).
+        ///
+        /// Also the DROP path: a discarded pipeline whose device vanished must not block
+        /// the engine's supervision thread; a timed-out scratch thread still reaches NULL.
         #[must_use]
         pub fn stop_bounded(&self, timeout: Duration) -> bool {
             if let Some(muxer) = &self.mse_muxer {
@@ -326,7 +329,7 @@ mod live {
 
     impl Drop for IdlePreviewPipeline {
         fn drop(&mut self) {
-            self.stop();
+            let _ = self.stop_bounded(Duration::from_secs(3));
         }
     }
 
