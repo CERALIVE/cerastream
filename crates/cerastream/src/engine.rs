@@ -463,6 +463,9 @@ pub(crate) struct Inner {
     /// The `StartParams` the live session was built from, so a `change-config`
     /// delta has something to merge onto. `None` whenever `session` is `None`.
     current_params: Option<StartParams>,
+    /// Last resolved capture geometry, retained across stop so idle preview
+    /// follows the operator's persisted stream configuration.
+    preview_overrides: Overrides,
     /// Monotonic counter behind `attempt_id` on the config-change transaction.
     change_counter: u64,
     /// A `change-config` transaction is between its `applying` and its terminal
@@ -581,6 +584,7 @@ impl Engine {
                 state: StreamState::Idle,
                 counter: 0,
                 current_params: None,
+                preview_overrides: Overrides::default(),
                 change_counter: 0,
                 change_in_flight: false,
             })),

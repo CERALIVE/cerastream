@@ -82,10 +82,18 @@ impl Engine {
     /// an idle engine gets a fresh capture→encode pipeline off the same device.
     pub fn set_preview_publisher(&self, publisher: broadcast::Sender<PreviewEvent>) {
         let registry = Arc::clone(&self.device_registry);
+        let inner = Arc::clone(&self.inner);
         let platform = self.platform;
         let builder_publisher = publisher.clone();
         self.preview_leg.set_idle_builder(Box::new(move |input_id| {
-            build_idle_preview_pipeline(&registry, platform, &builder_publisher, input_id)
+            let overrides = inner.lock().preview_overrides.clone();
+            build_idle_preview_pipeline(
+                &registry,
+                platform,
+                &builder_publisher,
+                input_id,
+                &overrides,
+            )
         }));
         let _ = self.preview_publisher.set(publisher);
     }

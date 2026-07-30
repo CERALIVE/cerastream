@@ -27,6 +27,7 @@ use super::egress::{egress_loop, EgressWorker};
 use super::encode::{set_encoder_bitrate, streaming_status};
 use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, kbps_to_bps_i32};
 use super::preview_leg::CaptureLeaseError;
+use super::session::resolve_overrides;
 use super::{teardown_off_worker, Engine, Session};
 
 impl Engine {
@@ -172,6 +173,9 @@ impl Engine {
             inner.session = Some(session);
             inner.state = StreamState::Streaming;
             inner.current_params = Some(params.clone());
+            if let Ok(overrides) = resolve_overrides(&params) {
+                inner.preview_overrides = overrides;
+            }
         }
         // The committed params are a CANDIDATE, not yet a rollback target: they
         // become known-good only once the run loop sees this session satisfy the

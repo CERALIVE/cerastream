@@ -247,6 +247,7 @@ pub(crate) fn build_idle_preview_pipeline(
     platform: HardwareKind,
     publisher: &broadcast::Sender<PreviewEvent>,
     input_id: &str,
+    overrides: &Overrides,
 ) -> IdleBuildOutcome {
     let devices = match registry.lock() {
         Ok(guard) => capture_video_devices(&guard),
@@ -258,12 +259,7 @@ pub(crate) fn build_idle_preview_pipeline(
     };
     // Idle preview always re-encodes to H.264 for the WS tap, so the output codec
     // here does not affect the picked capture kind; H.264 keeps the prior behavior.
-    let kind = match resolve_input_kind(
-        CaptureIntent::Auto,
-        device,
-        &Overrides::default(),
-        VideoCodec::H264,
-    ) {
+    let kind = match resolve_idle_input_kind(device, overrides) {
         Ok(kind) => kind,
         Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::SourceUnavailable),
     };
@@ -293,6 +289,16 @@ pub(crate) fn build_idle_preview_pipeline(
     // absent camera listed (`engine::held_devices`).
     let held = releases_v4l2_node(&held_kind).then(|| Box::new(device.clone()));
     play_and_watch(pipeline, publisher, held)
+}
+
+/// Resolve idle-preview capture with the same geometry constraints as the live
+/// stream. An empty override set intentionally preserves device-driven mode
+/// selection for configurations without an explicit resolution or framerate.
+fn resolve_idle_input_kind(
+    device: &DiscoveredDevice,
+    overrides: &Overrides,
+) -> Result<cerastream_core::sources::InputKind, cerastream_ipc::error::EngineError> {
+    resolve_input_kind(CaptureIntent::Auto, device, overrides, VideoCodec::H264)
 }
 
 /// Classify a pipeline bus error into the typed preview failure CeraUI switches
@@ -353,6 +359,46 @@ fn watch_post_probe_errors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_preview_kind_carries_configured_capture_geometry() {
+        use cerastream_core::graph::{Framerate, Resolution};
+        use cerastream_core::sources::{CapsEntry, CapsSummary, DiscoveredDevice, InputKind};
+
+        let device = DiscoveredDevice::video("camera", "/dev/video1").with_caps(
+            CapsSummary::from_entries(&[CapsEntry::new("video/x-h264")
+                .dims(3840, 2160)
+                .framerate("30/1")]),
+        );
+        let configured = Overrides {
+            resolution: Some(Resolution::P720),
+            framerate: Some(Framerate::F30),
+            ..Default::default()
+        };
+
+        let kind = resolve_idle_input_kind(&device, &configured).expect("H.264 fixture resolves");
+        assert_eq!(
+            kind,
+            InputKind::UvcH264 {
+                index: None,
+                resolution: Some(Resolution::P720),
+                framerate: Some(Framerate::F30),
+                profile_high: false,
+            }
+        );
+
+        let default_kind = resolve_idle_input_kind(&device, &Overrides::default())
+            .expect("default H.264 fixture resolves");
+        assert_eq!(
+            default_kind,
+            InputKind::UvcH264 {
+                index: None,
+                resolution: None,
+                framerate: None,
+                profile_high: false,
+            }
+        );
+    }
 
     #[test]
     fn publish_preview_au_skips_copy_without_subscriber() {
