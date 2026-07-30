@@ -209,6 +209,27 @@ Every other `(state, control-event)` pair is a typed
   operator `RecoveryTrigger`) reopens via `Reacquiring`, which confirms ownership
   before re-entering `IdleMeter` — the same gate as every other return.
 
+#### 5.1 Shipped sidecar safety details (2026-07-29)
+
+The `ParkUnavailable` action is not merely an IPC-state change in the shipped
+sidecar: parking must release the sidecar's ALSA handle. `AudioMeterHost` therefore
+calls `close()` before emitting `unavailable`; a failed bounded release remains
+fail-closed and does not permit a reopen. Re-entry through `ReopenSidecar` performs a
+full NULL→PLAYING cycle. Re-asserting PLAYING on an already-PLAYING pipeline is a
+successful no-op and can leave `alsasrc` attached to the deleted inode from before a
+device's re-enumeration. This is the concrete handle-release requirement behind the
+abstract `ParkUnavailable` action above.
+
+The idle sidecar's error and level observations also share one GStreamer bus. A
+`GstBus::pop_filtered`/`gst_bus_timed_pop_filtered` call destructively unrefs every
+message it passes while searching, including non-matching messages. Two filtered
+drains therefore cannibalise one another: polling `Error` first can consume the
+queued `level` messages before the level poll sees them. The implementation in
+`preview/meter_sidecar.rs` drains the bus exactly once, unfiltered, and classifies the
+pass into `BusDrain { errored, level }`; reopening flushes both classifications so a
+dead handle's stale messages cannot make its replacement look healthy. Future sidecar
+consumers must route through that shared drain rather than add another filtered pop.
+
 ### 6. Generation fence — stale acks from superseded attempts are dropped
 
 **Decision: every accepted transition increments a `generation` counter. Each
