@@ -64,16 +64,42 @@ mod live {
     use crate::preview::audio_meter::MeterSidecar;
     use crate::preview::levels::AudioLevel;
 
+    /// What ONE pass over the pipeline bus yielded.
+    ///
+    /// The sidecar has TWO interested readers on a single bus — the device-error
+    /// check and the level poll — and a `GstBus` pop is destructive not just for
+    /// the message it returns but for every message it walks past:
+    /// `gst_bus_timed_pop_filtered` unrefs each non-matching message while it
+    /// searches for the mask. Two type-filtered drains therefore cannibalise each
+    /// other. Polling errors first (as [`AudioMeterHost::tick`] does) looped until
+    /// the bus was empty and threw away EVERY queued `level` message, so the meter
+    /// starved on a card that was clocking audio perfectly well.
+    ///
+    /// One unfiltered drain, classified here, is the only safe discipline. Anything
+    /// added to this pipeline that also wants bus messages must be routed through
+    /// this struct — never through a second filtered pop.
+    ///
+    /// [`AudioMeterHost::tick`]: crate::preview::AudioMeterHost::tick
+    #[derive(Default)]
+    struct BusDrain {
+        /// An ERROR was posted: the in-band "this device is gone" signal.
+        errored: bool,
+        /// The most recent reading. Only the latest matters — the meter publishes at
+        /// ≤10 Hz and a backlog of older levels is stale by definition.
+        level: Option<AudioLevel>,
+    }
+
     /// A realized `alsasrc → level → fakesink` sidecar. Implements [`MeterSidecar`]:
     /// `open` brings it to PLAYING (acquiring the ALSA handle) with a bounded wait
     /// that distinguishes a real open from an `EBUSY`; `close` returns it to NULL
     /// with a bounded join (fail-closed — an un-released device is reported as
-    /// still held, never optimistically "released"); `poll_level` drains the
-    /// `level` element's bus messages.
+    /// still held, never optimistically "released"); `poll_level` and
+    /// `take_device_error` both read from the single shared [`BusDrain`].
     pub struct MeterSidecarPipeline {
         realized: RealizedGraph,
         device: String,
         open: bool,
+        drain: BusDrain,
     }
 
     impl MeterSidecarPipeline {
@@ -87,6 +113,7 @@ mod live {
                 realized,
                 device: device.to_string(),
                 open: false,
+                drain: BusDrain::default(),
             })
         }
 
@@ -103,8 +130,8 @@ mod live {
         /// Bring the pipeline to PLAYING within [`REACQUIRE_TIMEOUT`], returning
         /// `true` only if it confirmed PLAYING with no `Busy`/error posted — the
         /// device is held. A slow async preroll with no error also counts as held.
-        fn play_bounded(&self) -> bool {
-            let pipeline = self.realized.pipeline();
+        fn play_bounded(&mut self) -> bool {
+            let pipeline = self.realized.pipeline().clone();
             if pipeline.set_state(gst::State::Playing).is_err() {
                 return false;
             }
@@ -115,20 +142,41 @@ mod live {
             if res.is_ok() && current == gst::State::Playing {
                 return true;
             }
-            !self.has_bus_error()
+            !self.take_error()
         }
 
-        fn has_bus_error(&self) -> bool {
+        /// Pop EVERY queued bus message exactly once and file it under
+        /// [`BusDrain`]. Deliberately UNFILTERED — see [`BusDrain`].
+        fn drain_bus(&mut self) {
             let Some(bus) = self.realized.pipeline().bus() else {
-                return false;
+                return;
             };
-            let mut errored = false;
-            while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
-                if let gst::MessageView::Error(_) = msg.view() {
-                    errored = true;
+            while let Some(msg) = bus.pop() {
+                match msg.view() {
+                    gst::MessageView::Error(_) => self.drain.errored = true,
+                    gst::MessageView::Element(_) => {
+                        if let Some(level) = msg.structure().and_then(AudioLevel::from_structure) {
+                            self.drain.level = Some(level);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            errored
+        }
+
+        /// Drain the bus and take the error flag, LEAVING any reading the same pass
+        /// collected for [`MeterSidecar::poll_level`].
+        fn take_error(&mut self) -> bool {
+            self.drain_bus();
+            std::mem::take(&mut self.drain.errored)
+        }
+
+        /// Discard everything queued, including a reading from the handle we are
+        /// about to replace: a reopen must inherit neither the dead device's error
+        /// nor its last level.
+        fn flush_bus(&mut self) {
+            self.drain_bus();
+            self.drain = BusDrain::default();
         }
 
         /// Drive `pipeline` to NULL under [`RELEASE_TIMEOUT`], reporting whether it
@@ -175,7 +223,7 @@ mod live {
             // flush the bus on a state change, so an ERROR posted when the node
             // disappeared would otherwise still be queued and `take_device_error`
             // would tear the fresh handle straight back down.
-            let _ = self.has_bus_error();
+            self.flush_bus();
             self.open = self.play_bounded();
             self.open
         }
@@ -192,16 +240,8 @@ mod live {
             if !self.open {
                 return None;
             }
-            let bus = self.realized.pipeline().bus()?;
-            let mut latest = None;
-            while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Element]) {
-                if let Some(s) = msg.structure() {
-                    if let Some(level) = AudioLevel::from_structure(s) {
-                        latest = Some(level);
-                    }
-                }
-            }
-            latest
+            self.drain_bus();
+            self.drain.level.take()
         }
 
         fn is_open(&self) -> bool {
@@ -209,13 +249,119 @@ mod live {
         }
 
         fn take_device_error(&mut self) -> bool {
-            self.has_bus_error()
+            self.take_error()
         }
     }
 
     impl Drop for MeterSidecarPipeline {
         fn drop(&mut self) {
             let _ = Self::release_bounded(self.realized.pipeline());
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::time::{Duration, Instant};
+
+        use super::*;
+        use crate::graph::spec::ElementSpec;
+
+        /// Enough `audiotestsrc` buffers (1024 samples @ 44.1 kHz ⇒ ~23 ms each) to
+        /// cross the `level` element's 100 ms post interval many times over.
+        const TONE_BUFFERS: u32 = 200;
+
+        const DRAIN_BUDGET: Duration = Duration::from_secs(5);
+
+        /// The production sidecar over a FINITE, non-live tone instead of a capture
+        /// device. Only element 0 changes: the real `level` properties, the real
+        /// links, the real `fakesink`, and every line of the bus-draining code under
+        /// test are untouched.
+        ///
+        /// A finite source is what makes the assertion below exact rather than timed
+        /// — once it has run dry, nothing can post to the bus, so what a poll finds
+        /// is decided entirely by the drain discipline.
+        fn finite_tone_sidecar() -> Option<MeterSidecarPipeline> {
+            gst::init().ok()?;
+            for factory in ["audiotestsrc", "level", "fakesink"] {
+                if gst::ElementFactory::find(factory).is_none() {
+                    eprintln!("skipping: '{factory}' is not installed");
+                    return None;
+                }
+            }
+            let mut spec = build_meter_sidecar_spec("unused");
+            spec.elements[0] = ElementSpec::new("audiotestsrc")
+                .with_name(super::super::names::SRC)
+                .prop("is-live", "false")
+                .prop("num-buffers", TONE_BUFFERS.to_string());
+            let mut me = MeterSidecarPipeline {
+                realized: RealizedGraph::realize(&spec).ok()?,
+                device: "audiotestsrc".to_string(),
+                open: false,
+                drain: BusDrain::default(),
+            };
+            me.open = me.play_bounded();
+            me.open.then_some(me)
+        }
+
+        /// The regression this file exists for. `AudioMeterHost::tick` asks for the
+        /// device error BEFORE the level, and a type-filtered `GstBus` pop unrefs
+        /// every message it walks past — so the error poll used to destroy the whole
+        /// `level` backlog and the meter starved on a healthy card forever.
+        ///
+        /// The pass condition is a pair, and the second half is what makes it exact:
+        /// `first` proves the error poll left a reading behind, and `second` being
+        /// empty proves NOTHING was producing at the time — so `first` cannot have
+        /// been a lucky race against a live source.
+        #[test]
+        fn polling_for_a_device_error_does_not_consume_the_queued_levels() {
+            let Some(mut sidecar) = finite_tone_sidecar() else {
+                return;
+            };
+
+            let deadline = Instant::now() + DRAIN_BUDGET;
+            loop {
+                let errored = sidecar.take_device_error();
+                let first = sidecar.poll_level();
+                sidecar.take_device_error();
+                let second = sidecar.poll_level();
+
+                match (&first, &second) {
+                    (Some(level), None) => {
+                        assert!(
+                            !level.rms_db.is_empty() && level.is_valid(),
+                            "a reading must carry real per-channel dBFS, got {level:?}"
+                        );
+                        return;
+                    }
+                    // Still rendering: a fresh reading arrived between the polls, so
+                    // this round proves nothing either way. Try again once it is dry.
+                    (Some(_), Some(_)) => {}
+                    (None, _) => assert!(
+                        Instant::now() < deadline,
+                        "the error poll consumed every queued level: a drained source \
+                         left {TONE_BUFFERS} buffers' worth of `level` messages on the \
+                         bus and the sidecar reported none (device error: {errored})"
+                    ),
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// A reopen must not serve the replaced handle's last reading: after
+        /// `flush_bus` the meter has to earn a fresh sample, or a dead card would
+        /// look alive on the strength of a stale level.
+        #[test]
+        fn a_reopen_discards_the_previous_handles_queued_level() {
+            let Some(mut sidecar) = finite_tone_sidecar() else {
+                return;
+            };
+            std::thread::sleep(Duration::from_millis(300));
+
+            assert!(sidecar.open(), "the tone source reopens");
+            assert!(
+                sidecar.drain.level.is_none(),
+                "a reopen must start with no carried-over reading"
+            );
         }
     }
 }

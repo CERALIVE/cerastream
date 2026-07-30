@@ -506,10 +506,8 @@ mod tests {
 
     /// A scratch file standing in for the ALSA capture node, plus a meter wired to it.
     fn fd_meter(tag: &str) -> (AudioMeter<FdFactory>, PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "cerastream-meter-fd-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("cerastream-meter-fd-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch dir");
         let node = dir.join("pcm-capture");
         std::fs::write(&node, b"pcm").expect("scratch capture node");
