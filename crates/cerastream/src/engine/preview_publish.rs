@@ -32,6 +32,28 @@ use super::probe::resolve_leg_decoder;
 /// open error (V4L2 `EBUSY`) before declaring the pipeline PLAYING.
 const IDLE_PLAY_PROBE: Duration = Duration::from_millis(1500);
 
+/// The framerate assumed when a source negotiates none: the historical fixed
+/// 30 fps synthetic step.
+const MSE_FALLBACK_FPS: (u64, u64) = (30, 1);
+
+/// µs of synthetic media time per access unit pushed at the MSE muxer: `1e6 ×
+/// den / num` of the source's own rate, so synthetic media time tracks wall clock
+/// and `mp4mux`'s media-time `fragment-duration` stops being a frame COUNT. A
+/// source that negotiates no usable framerate keeps the historical 30 fps step.
+/// (Why the timeline is synthetic at all: AGENTS.md "IDLE PREVIEW".)
+fn mse_frame_step_us(framerate: Option<gst::Fraction>) -> u64 {
+    let (num, den) = framerate
+        .map(|f| (i64::from(f.numer()), i64::from(f.denom())))
+        .filter(|(num, den)| *num > 0 && *den > 0)
+        .map_or(MSE_FALLBACK_FPS, |(num, den)| (num as u64, den as u64));
+    (((1_000_000 * den) + num / 2) / num).max(1)
+}
+
+/// The framerate the source negotiated, if it declared one.
+fn framerate_from_caps(caps: &gst::CapsRef) -> Option<gst::Fraction> {
+    caps.structure(0)?.get::<gst::Fraction>("framerate").ok()
+}
+
 /// Broadcast a preview [`PreviewEvent::Au`] only when a subscriber exists,
 /// reporting whether the per-frame payload copy was taken. Safe because
 /// `broadcast::send` already drops the AU with zero receivers, so eliding the
@@ -66,12 +88,14 @@ pub(crate) fn attach_preview_publisher(
     publisher: broadcast::Sender<PreviewEvent>,
     mse_src: Option<gst_app::AppSrc>,
 ) {
-    // A monotonic 30 fps timeline for the MSE muxer: the idle decode PTS can be
-    // absent or non-monotonic (mppjpegdec "cannot generate pts"), and mp4mux's
+    // A monotonic synthetic timeline for the MSE muxer: the idle decode PTS can
+    // be absent or non-monotonic (mppjpegdec "cannot generate pts"), and mp4mux's
     // aggregator stalls on out-of-order timestamps. Clean synthetic PTS keep the
     // fMP4 sample durations sane; a preview does not need frame-accurate timing.
+    // Its step is latched off the first sample's caps (`mse_frame_step_us`), so
+    // it runs at the source's real rate — 0 means "not latched yet".
     let mse_frame = std::sync::atomic::AtomicU64::new(0);
-    const MSE_FRAME_STEP_US: u64 = 33_333;
+    let mse_step_us = std::sync::atomic::AtomicU64::new(0);
     sink.set_property("emit-signals", false);
     sink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
@@ -90,13 +114,23 @@ pub(crate) fn attach_preview_publisher(
                         .unwrap_or(0);
                     if let Ok(map) = buffer.map_readable() {
                         if let Some(src) = &mse_src {
+                            let step = match mse_step_us.load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                0 => {
+                                    let rate = sample.caps().and_then(framerate_from_caps);
+                                    let step = mse_frame_step_us(rate);
+                                    mse_step_us.store(step, std::sync::atomic::Ordering::Relaxed);
+                                    step
+                                }
+                                step => step,
+                            };
                             let n = mse_frame.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let ts = gst::ClockTime::from_useconds(n * MSE_FRAME_STEP_US);
+                            let ts = gst::ClockTime::from_useconds(n * step);
                             let mut mbuf = gst::Buffer::from_mut_slice(map.as_slice().to_vec());
                             if let Some(b) = mbuf.get_mut() {
                                 b.set_pts(ts);
                                 b.set_dts(ts);
-                                b.set_duration(gst::ClockTime::from_useconds(MSE_FRAME_STEP_US));
+                                b.set_duration(gst::ClockTime::from_useconds(step));
                             }
                             let _ = src.push_buffer(mbuf);
                         }
@@ -258,11 +292,62 @@ pub(crate) fn build_idle_preview_pipeline(
     // open is not a device we hold, and vouching for it would keep a genuinely
     // absent camera listed (`engine::held_devices`).
     let held = releases_v4l2_node(&held_kind).then(|| Box::new(device.clone()));
+    play_and_watch(pipeline, publisher, held)
+}
+
+/// Classify a pipeline bus error into the typed preview failure CeraUI switches
+/// on — the same split [`IdlePreviewPipeline::play_bounded`] makes for errors
+/// posted DURING its probe, applied to errors posted after it.
+fn failure_from_bus_error(err: &gst::message::Error) -> PreviewSourceFailure {
+    if err.error().kind::<gst::ResourceError>() == Some(gst::ResourceError::Busy) {
+        PreviewSourceFailure::DeviceBusy
+    } else {
+        PreviewSourceFailure::PipelineFailed
+    }
+}
+
+/// Run the bounded PLAYING probe and, once it says the pipeline is up, keep
+/// watching the bus: `play_bounded` classifies only its own window, so a capture
+/// that opened and then died used to leave the client on a feed that just stopped.
+fn play_and_watch(
+    pipeline: IdlePreviewPipeline,
+    publisher: &broadcast::Sender<PreviewEvent>,
+    held: Option<Box<DiscoveredDevice>>,
+) -> IdleBuildOutcome {
     match pipeline.play_bounded(IDLE_PLAY_PROBE) {
-        PlayOutcome::Playing => IdleBuildOutcome::Built(pipeline, held),
+        PlayOutcome::Playing => {
+            watch_post_probe_errors(&pipeline, publisher.clone());
+            IdleBuildOutcome::Built(pipeline, held)
+        }
         PlayOutcome::Busy => IdleBuildOutcome::Failed(PreviewSourceFailure::DeviceBusy),
         PlayOutcome::Failed => IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
     }
+}
+
+/// Log and republish every error the running idle pipeline posts as a typed
+/// preview failure. A sync handler rather than a bus-watch thread because the
+/// idle pipeline is rebuilt on every consumer connect/disconnect and this dies
+/// with the bus; `Pass` leaves the message queued exactly as before.
+fn watch_post_probe_errors(
+    pipeline: &IdlePreviewPipeline,
+    publisher: broadcast::Sender<PreviewEvent>,
+) {
+    let Some(bus) = pipeline.pipeline().bus() else {
+        return;
+    };
+    bus.set_sync_handler(move |_, msg| {
+        if let gst::MessageView::Error(err) = msg.view() {
+            let failure = failure_from_bus_error(err);
+            eprintln!(
+                "idle preview error after PLAYING ({}): {} ({:?})",
+                failure.as_str(),
+                err.error(),
+                err.debug()
+            );
+            let _ = publisher.send(PreviewEvent::SourceFailed(failure));
+        }
+        gst::BusSyncReply::Pass
+    });
 }
 
 #[cfg(test)]
@@ -316,6 +401,238 @@ mod tests {
         assert_eq!(
             with_sub, FRAMES,
             "1 subscriber ⇒ 1 copy per frame (unchanged)"
+        );
+    }
+
+    /// `mp4mux`'s `fragment-duration` in the standalone MSE muxer
+    /// ([`mse_muxer_spec`]), in µs. The muxer closes a fragment on MEDIA time, so
+    /// this is the media-time budget one fragment holds; production code only ever
+    /// needs the per-unit step, so it is pinned against the spec here instead.
+    const MSE_FRAGMENT_DURATION_US: u64 = 250_000;
+
+    /// Wall-clock milliseconds a source at `num/den` fps waits for one fMP4
+    /// fragment to close: `mp4mux` closes on MEDIA time, so a fragment holds
+    /// `MSE_FRAGMENT_DURATION_US / step` access units, and each of those units
+    /// takes `den/num` seconds to actually arrive off a real camera.
+    fn fragment_wall_clock_ms(num: i32, den: i32) -> f64 {
+        let step = mse_frame_step_us(Some(gst::Fraction::new(num, den))) as f64;
+        let units_per_fragment = MSE_FRAGMENT_DURATION_US as f64 / step;
+        units_per_fragment * 1000.0 * f64::from(den) / f64::from(num)
+    }
+
+    /// A fragment must take the same WALL-CLOCK time to close at any source rate.
+    /// With a fixed 30 fps synthetic step, `fragment-duration=250` degenerated
+    /// into a frame COUNT (7.5 units, always), so a 60 fps source closed a
+    /// fragment in ~125 ms and a 30 fps source paid ~250 ms for the same picture.
+    #[test]
+    fn mse_fragment_wall_clock_span_is_framerate_independent() {
+        let at30 = fragment_wall_clock_ms(30, 1);
+        let at60 = fragment_wall_clock_ms(60, 1);
+        let at5994 = fragment_wall_clock_ms(60_000, 1001);
+
+        assert!(
+            (at30 - at60).abs() <= 5.0,
+            "30 fps waits {at30:.1} ms for a fragment but 60 fps waits {at60:.1} ms — \
+             the boundary is still a frame COUNT, not a wall-clock duration"
+        );
+        for (label, span) in [("30fps", at30), ("60fps", at60), ("59.94fps", at5994)] {
+            assert!(
+                (span - 250.0).abs() <= 5.0,
+                "{label}: fragment closes after {span:.1} ms wall clock, expected ~250 ms"
+            );
+        }
+    }
+
+    /// A source that negotiates no framerate keeps the historical 30 fps step, so
+    /// the fix can only ever improve on the previous behavior, never break it.
+    #[test]
+    fn mse_frame_step_falls_back_to_thirty_fps_when_no_framerate_is_negotiated() {
+        assert_eq!(mse_frame_step_us(None), 33_333);
+        assert_eq!(mse_frame_step_us(Some(gst::Fraction::new(0, 1))), 33_333);
+    }
+
+    /// The engine's media-time budget must equal what the core muxer spec really
+    /// configures on `mp4mux` — the two live in different crates and would
+    /// otherwise drift silently, making every span above wrong.
+    #[test]
+    fn mse_fragment_duration_matches_the_muxer_spec() {
+        let spec = mse_muxer_spec();
+        let mux = spec
+            .elements
+            .iter()
+            .find(|e| e.factory == "mp4mux")
+            .expect("the MSE muxer spec has an mp4mux");
+        let configured: u64 = mux
+            .prop_value("fragment-duration")
+            .expect("mp4mux carries fragment-duration")
+            .parse()
+            .expect("fragment-duration is a number of milliseconds");
+        assert_eq!(configured * 1_000, MSE_FRAGMENT_DURATION_US);
+    }
+
+    /// The arithmetic above only helps if a REAL preview leg actually negotiates a
+    /// framerate onto the appsink caps the step is latched from — otherwise every
+    /// source silently takes the 30 fps fallback and nothing changes on the board.
+    #[test]
+    fn preview_sink_caps_carry_the_negotiated_framerate() {
+        use cerastream_core::graph::{
+            self, AudioCodec, EncodeSpec, Framerate, PlatformProfile, RealizedGraph, Resolution,
+            SourceKind,
+        };
+        use cerastream_core::preview::{splice_preview, PreviewLegSpec};
+
+        if gst::init().is_err() {
+            eprintln!("SKIP preview_sink_caps_framerate: gstreamer init failed");
+            return;
+        }
+        for f in [
+            "videotestsrc",
+            "x264enc",
+            "h264parse",
+            "appsink",
+            "tee",
+            "valve",
+        ] {
+            if gst::ElementFactory::find(f).is_none() {
+                eprintln!("SKIP preview_sink_caps_framerate: '{f}' unavailable");
+                return;
+            }
+        }
+
+        let base = graph::build(
+            PlatformProfile::Generic,
+            SourceKind::TestPattern,
+            EncodeSpec::new(VideoCodec::X264, AudioCodec::Opus),
+            &Overrides {
+                resolution: Some(Resolution::P720),
+                framerate: Some(Framerate::F60),
+                ..Default::default()
+            },
+        )
+        .expect("base program graph");
+        let mut spec = video_only(&base);
+        splice_preview(&mut spec, &PreviewLegSpec::default()).expect("splice preview leg");
+        let realized = RealizedGraph::realize(&spec).expect("realize spliced pipeline");
+        let pipeline = realized.pipeline().clone();
+
+        let mut leg = PreviewLeg::from_pipeline(&pipeline).expect("preview leg present");
+        pipeline.set_state(gst::State::Playing).expect("PLAYING");
+        leg.activate();
+
+        let sink = leg.sink().clone();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut caps = None;
+        while std::time::Instant::now() < deadline && caps.is_none() {
+            caps = sink.static_pad("sink").and_then(|p| p.current_caps());
+            if caps.is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = pipeline.set_state(gst::State::Null);
+
+        let caps = caps.expect("the preview appsink negotiated caps");
+        let rate = framerate_from_caps(&caps);
+        assert_eq!(
+            rate,
+            Some(gst::Fraction::new(60, 1)),
+            "a 60 fps preview leg must publish framerate on its appsink caps, got {rate:?} \
+             from {caps}"
+        );
+        assert_eq!(mse_frame_step_us(rate), 16_667);
+    }
+
+    /// A minimal realizable stand-in for the idle-preview pipeline: it reaches
+    /// PLAYING like the real one and owns a real bus, which is all the post-probe
+    /// error path needs. No capture device is involved, so the test is hermetic.
+    #[cfg(test)]
+    fn fake_playing_pipeline() -> Option<IdlePreviewPipeline> {
+        use cerastream_core::graph::spec::{ElementSpec, GraphSpec, Role};
+
+        if gst::init().is_err() {
+            return None;
+        }
+        for f in ["videotestsrc", "appsink"] {
+            gst::ElementFactory::find(f)?;
+        }
+        let mut g = GraphSpec::new();
+        let src = g.push(ElementSpec::new("videotestsrc").prop("is-live", "true"));
+        let sink = g.push(
+            ElementSpec::new("appsink")
+                .named("appsink", Role::ProgramSink)
+                .prop("sync", "false")
+                .prop("max-buffers", "1")
+                .prop("drop", "true"),
+        );
+        g.link(src, sink);
+        IdlePreviewPipeline::realize(&g).ok()
+    }
+
+    /// The `play_bounded` masking defect: an error the pipeline posts AFTER the
+    /// bounded probe already declared it PLAYING must still reach the preview
+    /// client as a typed `preview-error`, never vanish into an unread bus.
+    #[test]
+    fn post_probe_pipeline_error_surfaces_as_a_typed_preview_error() {
+        let Some(pipeline) = fake_playing_pipeline() else {
+            eprintln!("SKIP post_probe_pipeline_error: gstreamer unavailable");
+            return;
+        };
+        let (publisher, mut rx) = broadcast::channel(8);
+
+        let outcome = play_and_watch(pipeline, &publisher, None);
+        let IdleBuildOutcome::Built(pipeline, _) = outcome else {
+            panic!("the fake pipeline must reach PLAYING so the probe passes first");
+        };
+
+        let bus = pipeline.pipeline().bus().expect("pipeline bus");
+        bus.post(
+            gst::message::Error::builder(gst::ResourceError::Read, "capture died after PLAYING")
+                .build(),
+        )
+        .expect("post the post-probe error");
+
+        let event = rx.try_recv();
+        pipeline.stop();
+        match event {
+            Ok(PreviewEvent::SourceFailed(reason)) => {
+                assert_eq!(reason, PreviewSourceFailure::PipelineFailed);
+            }
+            other => panic!(
+                "a post-probe pipeline error was swallowed: expected a typed \
+                 PreviewEvent::SourceFailed, got {other:?}"
+            ),
+        }
+    }
+
+    /// A post-probe V4L2 `EBUSY` keeps its own reason: the device was taken by
+    /// someone else, which CeraUI renders differently from a broken pipeline.
+    #[test]
+    fn post_probe_busy_error_surfaces_as_device_busy() {
+        let Some(pipeline) = fake_playing_pipeline() else {
+            eprintln!("SKIP post_probe_busy_error: gstreamer unavailable");
+            return;
+        };
+        let (publisher, mut rx) = broadcast::channel(8);
+
+        let IdleBuildOutcome::Built(pipeline, _) = play_and_watch(pipeline, &publisher, None)
+        else {
+            panic!("the fake pipeline must reach PLAYING so the probe passes first");
+        };
+
+        let bus = pipeline.pipeline().bus().expect("pipeline bus");
+        bus.post(
+            gst::message::Error::builder(gst::ResourceError::Busy, "device claimed elsewhere")
+                .build(),
+        )
+        .expect("post the post-probe error");
+
+        let event = rx.try_recv();
+        pipeline.stop();
+        assert!(
+            matches!(
+                event,
+                Ok(PreviewEvent::SourceFailed(PreviewSourceFailure::DeviceBusy))
+            ),
+            "a post-probe EBUSY must surface as device-busy, got {event:?}"
         );
     }
 
