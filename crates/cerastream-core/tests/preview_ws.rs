@@ -51,6 +51,7 @@ fn fast_timings() -> PreviewTimings {
         ping_interval: Duration::from_millis(500),
         pong_deadline: Duration::from_secs(30),
         teardown_debounce: Duration::from_millis(50),
+        init_deadline: Duration::from_secs(5),
     }
 }
 
@@ -921,6 +922,7 @@ async fn a_consumer_joining_a_warm_leg_is_still_sent_the_codec_config() {
             pong_deadline: Duration::from_secs(30),
             // Long enough that the re-dial below is guaranteed to land inside it.
             teardown_debounce: Duration::from_secs(30),
+            init_deadline: Duration::from_secs(5),
         },
     ));
     leg.tx.set(server.publisher()).expect("wire publisher once");
@@ -953,4 +955,204 @@ async fn a_consumer_joining_a_warm_leg_is_still_sent_the_codec_config() {
         warm_segments > 0,
         "a consumer joining the warm leg received no media segments"
     );
+}
+
+/// The ACTIVE-SESSION publisher: a live stream's program tap feeding a sidecar
+/// `mp4mux` that emits `ftyp`+`moov` exactly ONCE per session. Activation only
+/// re-opens the valve in front of a producer that never stops, so no second init
+/// is ever published.
+///
+/// [`ProduceOnceConfigLeg`] above cannot model this: there the producer is
+/// (re)STARTED by the activation, so every activation republishes an init. That
+/// is precisely why the warm-rejoin fix left this path broken — on the board,
+/// every MSE dial after the first one of a stream session received zero bytes.
+#[derive(Default)]
+struct SessionPublisherLeg {
+    tx: std::sync::OnceLock<broadcast::Sender<PreviewEvent>>,
+    published_init: std::sync::Mutex<Option<CodecConfig>>,
+    activations: AtomicUsize,
+    pump: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl SessionPublisherLeg {
+    fn session_init() -> CodecConfig {
+        CodecConfig::Mse {
+            mime: "video/mp4; codecs=\"avc1.640028\"".to_string(),
+            init_segment: vec![0, 0, 0, 0x18, b'f', b't', b'y', b'p'],
+        }
+    }
+
+    fn pump_segments(&self, tx: broadcast::Sender<PreviewEvent>) {
+        let handle = tokio::spawn(async move {
+            loop {
+                let _ = tx.send(PreviewEvent::MseSegment(vec![
+                    0, 0, 0, 0x08, b'm', b'o', b'o', b'f', 0, 0, 0, 0x08, b'm', b'd', b'a', b't',
+                ]));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        if let Some(previous) = self.pump.lock().expect("pump").replace(handle) {
+            previous.abort();
+        }
+    }
+}
+
+impl LegControl for SessionPublisherLeg {
+    fn activate(&self, _input_id: Option<&str>) -> PreviewActivation {
+        self.activations.fetch_add(1, Ordering::SeqCst);
+        let tx = self.tx.get().expect("publisher wired").clone();
+        let already_published = self.published_init.lock().expect("init slot").clone();
+        if already_published.is_none() {
+            // First frames reach the muxer: it emits its one init onto the bus.
+            *self.published_init.lock().expect("init slot") = Some(Self::session_init());
+            let _ = tx.send(PreviewEvent::Config(Self::session_init()));
+        }
+        self.pump_segments(tx);
+        PreviewActivation::Resumed(already_published)
+    }
+
+    fn deactivate(&self) {
+        // A valve close, NOT a teardown: the session's muxer keeps its `moov`.
+        if let Some(handle) = self.pump.lock().expect("pump").take() {
+            handle.abort();
+        }
+    }
+}
+
+/// A dial into an ALREADY-STREAMING session must be replayed the init segment its
+/// publisher already sent.
+///
+/// The sidecar `mp4mux` emits `ftyp`+`moov` once per session, so only the FIRST
+/// dial of that session ever sees one on the bus. Every later dial re-activates a
+/// publisher that stays silent on the control channel — and the server clears its
+/// per-tier cache on activation, because for the IDLE leg (rebuilt on every
+/// activation) a retained init would describe a pipeline that no longer exists.
+///
+/// Measured on a Rock 5B+ against a live stream, before this fix: dial 1 delivered
+/// 39 fMP4 fragments / 1 516 517 B; dials 2 and 3 delivered 0 frames, 0 control
+/// frames and no error, for 8 s each, while WebCodecs on the same warm leg kept
+/// delivering 199 access units.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dial_into_an_active_session_is_replayed_the_init_its_publisher_already_sent() {
+    let leg = Arc::new(SessionPublisherLeg::default());
+    let server =
+        Arc::new(PreviewServer::with_leg(640, 360, leg.clone()).with_timings(fast_timings()));
+    leg.tx.set(server.publisher()).expect("wire publisher once");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(Arc::clone(&server).serve(listener));
+
+    let (first_config, first_segments) = mse_dial(addr, Duration::from_millis(600)).await;
+    assert!(first_config, "the session's first dial receives the init");
+    assert!(
+        first_segments > 0,
+        "the session's first dial receives media"
+    );
+
+    // Past the teardown debounce, so the next dial genuinely RE-ACTIVATES — the
+    // board sequence: a viewer leaves, a later one arrives, the stream never stops.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let (second_config, second_segments) = mse_dial(addr, Duration::from_millis(600)).await;
+
+    assert!(
+        leg.activations.load(Ordering::SeqCst) >= 2,
+        "the second dial must re-activate the leg (past the debounce), or this test \
+         proves nothing about the active-session publisher path"
+    );
+    assert!(
+        second_config,
+        "a dial into an ACTIVE session received NO init segment — its `mp4mux` sent \
+         `ftyp`+`moov` once, at session start, so every fMP4 fragment is dropped and \
+         the viewer hangs on Connecting… for the rest of the stream"
+    );
+    assert!(
+        second_segments > 0,
+        "a dial into an ACTIVE session received no media segments"
+    );
+}
+
+/// A leg that activates cleanly but whose publisher never emits a decoder init —
+/// a muxer that reached PLAYING and produced media boxes but no `moov`.
+#[derive(Default)]
+struct NoInitLeg {
+    tx: std::sync::OnceLock<broadcast::Sender<PreviewEvent>>,
+    pump: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl LegControl for NoInitLeg {
+    fn activate(&self, _input_id: Option<&str>) -> PreviewActivation {
+        let tx = self.tx.get().expect("publisher wired").clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let _ = tx.send(PreviewEvent::MseSegment(vec![
+                    0, 0, 0, 0x08, b'm', b'o', b'o', b'f', 0, 0, 0, 0x08, b'm', b'd', b'a', b't',
+                ]));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        if let Some(previous) = self.pump.lock().expect("pump").replace(handle) {
+            previous.abort();
+        }
+        PreviewActivation::Active
+    }
+
+    fn deactivate(&self) {
+        if let Some(handle) = self.pump.lock().expect("pump").take() {
+            handle.abort();
+        }
+    }
+}
+
+/// A tier that cannot be initialised must SAY SO. Never silence.
+///
+/// An MSE consumer whose init never arrives renders nothing for as long as it
+/// stays connected. Before this, the socket stayed open and completely quiet, so
+/// the client had no event to descend the tier ladder on and the operator sat on
+/// "Connecting…" indefinitely — the one preview outcome `AGENTS.md` forbids.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tier_whose_init_never_arrives_is_told_so_instead_of_being_left_silent() {
+    let leg = Arc::new(NoInitLeg::default());
+    let server = Arc::new(PreviewServer::with_leg(640, 360, leg.clone()).with_timings(
+        PreviewTimings {
+            ping_interval: Duration::from_millis(500),
+            pong_deadline: Duration::from_secs(30),
+            teardown_debounce: Duration::from_millis(50),
+            init_deadline: Duration::from_millis(300),
+        },
+    ));
+    leg.tx.set(server.publisher()).expect("wire publisher once");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(Arc::clone(&server).serve(listener));
+
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .expect("connect");
+    let (mut write, mut read) = ws.split();
+    write
+        .send(Message::text(
+            r#"{"action":"start","tier":"mse","input_id":"/dev/video0"}"#.to_string(),
+        ))
+        .await
+        .expect("send start");
+
+    let mut reported = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && reported.is_none() {
+        if let Ok(Some(Ok(Message::Text(t)))) =
+            tokio::time::timeout(Duration::from_millis(200), read.next()).await
+        {
+            reported = Some(t.to_string());
+        }
+    }
+
+    let text = reported.expect(
+        "a tier that never received its decoder init was left SILENT — the client has \
+         nothing to descend the ladder on and the operator waits on Connecting… forever",
+    );
+    let json: serde_json::Value = serde_json::from_str(&text).expect("frame is json");
+    assert_eq!(json["type"], "preview-error", "frame type");
+    assert_eq!(json["reason"], "pipeline-failed", "typed reason");
 }

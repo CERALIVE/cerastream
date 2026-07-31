@@ -239,6 +239,7 @@ async fn idle_preview_ws_connect_flow_disconnect_reconnect() {
             ping_interval: Duration::from_millis(500),
             pong_deadline: Duration::from_secs(30),
             teardown_debounce: Duration::from_millis(50),
+            init_deadline: Duration::from_secs(5),
         },
     ));
     // Wire the leg onto the server's bus now that the server exists.

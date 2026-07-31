@@ -290,7 +290,8 @@ impl Engine {
         // cost) until a WS consumer connects — the server flips `LegControl` then.
         if let Some(publisher) = preview_publisher {
             if let Some(mut leg) = PreviewLeg::from_pipeline(&pipeline) {
-                attach_session_preview_publisher(&mut leg, publisher);
+                let init = self.preview_leg.session_mse_init();
+                attach_session_preview_publisher(&mut leg, publisher, init);
                 self.preview_leg.install(leg);
             }
         }

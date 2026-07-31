@@ -14,7 +14,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use cerastream_core::preview::{
-    IdlePreviewPipeline, LegControl, PreviewActivation, PreviewLeg, PreviewSourceFailure,
+    CodecConfig, IdlePreviewPipeline, LegControl, PreviewActivation, PreviewLeg,
+    PreviewSourceFailure,
 };
 use cerastream_core::sources::DiscoveredDevice;
 
@@ -75,6 +76,15 @@ pub(crate) struct SharedPreviewLeg {
     /// OWN lock, never [`Self::state`]: `reconcile_idle` invokes the builder WITH
     /// `state` held, so a geometry read sharing that lock would self-deadlock.
     geometry: Arc<CaptureGeometryStore>,
+    /// The fMP4 init the LIVE session's sidecar muxer already published. Its
+    /// `mp4mux` emits `ftyp`+`moov` once per session, so every preview dial after
+    /// the first has no other way to obtain it (see [`PreviewActivation::Resumed`]).
+    ///
+    /// Behind its own lock for the same reason as `geometry`, and additionally
+    /// because the writer is the gst streaming thread inside the appsink callback.
+    /// Reset wherever the leg it belongs to is replaced or dropped, so it can never
+    /// describe a muxer that no longer exists.
+    session_mse_init: Arc<Mutex<Option<CodecConfig>>>,
 }
 
 #[derive(Default)]
@@ -126,7 +136,13 @@ impl SharedPreviewLeg {
         Self {
             state: Mutex::default(),
             geometry: Arc::new(CaptureGeometryStore::for_process()),
+            session_mse_init: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// The slot the live session's MSE publisher stashes its init segment into.
+    pub(crate) fn session_mse_init(&self) -> Arc<Mutex<Option<CodecConfig>>> {
+        Arc::clone(&self.session_mse_init)
     }
 
     /// The geometry store the idle builder reads on every build, and `build_session`
@@ -173,6 +189,9 @@ impl SharedPreviewLeg {
     /// (so an already-connected consumer resumes the instant the session starts).
     pub(crate) fn install(&self, mut leg: PreviewLeg) {
         let mut state = self.state.lock();
+        // A new leg brings a new sidecar muxer, so the init the previous one
+        // published is dead — never replay it against this session's fragments.
+        *self.session_mse_init.lock() = None;
         if state.active {
             leg.activate();
         } else {
@@ -189,6 +208,7 @@ impl SharedPreviewLeg {
         state.leg = None;
         state.session_active = false;
         state.passthrough_active = false;
+        *self.session_mse_init.lock() = None;
         let _ = Self::reconcile_idle(&mut state);
     }
 
@@ -347,8 +367,12 @@ impl LegControl for SharedPreviewLeg {
             state.last_failure = Some(PreviewSourceFailure::PassthroughActive);
             return PreviewActivation::Failed(PreviewSourceFailure::PassthroughActive);
         }
+        // A live session's program tap is already publishing: this only re-opens
+        // the valve in front of it, and its sidecar muxer will not emit a second
+        // init — so hand back the one it already emitted.
         if let Some(leg) = state.leg.as_mut() {
             leg.activate();
+            return PreviewActivation::Resumed(self.session_mse_init.lock().clone());
         }
         match Self::reconcile_idle(&mut state) {
             Some(failure) => PreviewActivation::Failed(failure),
