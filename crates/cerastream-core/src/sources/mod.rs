@@ -21,6 +21,7 @@ pub mod device;
 pub mod dv_timings;
 pub mod event;
 pub mod mode_barrier;
+pub mod mode_ladders;
 pub mod naming;
 pub mod node_loss;
 pub mod physical_group;
@@ -46,6 +47,7 @@ pub use mode_barrier::{
     await_v4l2_node, classify_barrier, find_by_identity, BarrierOutcome,
     DEFAULT_MODE_BARRIER_BOUND, REASON_MODE_BARRIER_IDENTITY, REASON_MODE_BARRIER_TIMEOUT,
 };
+pub use mode_ladders::carry_mode_ladders;
 pub use naming::{
     device_transport, product_name, resolve_identities, stable_identity, uvc_device_selector,
     DeviceIdentity, Transport,

@@ -25,7 +25,9 @@
 //! before — so a genuine unplug of the same camera while it is idle still
 //! surfaces immediately.
 
-use cerastream_core::sources::{carry_physical_identity, DiscoveredDevice, InputKind};
+use cerastream_core::sources::{
+    carry_mode_ladders, carry_physical_identity, DiscoveredDevice, InputKind,
+};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::ListDevicesResult;
 
@@ -137,7 +139,10 @@ pub(crate) fn merge_held(
 ) -> Vec<DiscoveredDevice> {
     for device in held {
         match present.iter_mut().find(|p| p.id == device.id) {
-            Some(fresh) => carry_physical_identity(fresh, device),
+            Some(fresh) => {
+                carry_physical_identity(fresh, device);
+                carry_mode_ladders(fresh, device);
+            }
             None => present.push(device.clone()),
         }
     }
@@ -148,6 +153,7 @@ pub(crate) fn merge_held(
 mod tests {
     use super::*;
     use cerastream_core::graph::{Framerate, Resolution};
+    use cerastream_core::sources::CapsEntry;
 
     fn uvc_h264() -> InputKind {
         InputKind::UvcH264 {
@@ -233,5 +239,83 @@ mod tests {
     fn holding_nothing_leaves_the_registry_untouched() {
         let present = vec![DiscoveredDevice::video("HDMI", "/dev/video0")];
         assert_eq!(merge_held(present.clone(), &[]), present);
+    }
+
+    /// The Osmo's two REAL ladders, one entry per `VIDIOC_ENUM_FMT` format, as
+    /// measured on the shipping board (2026-07-31). Only the geometry that
+    /// separates them is modelled here; the full ladder lives in
+    /// `deliverable.rs`.
+    fn dual_format_entries() -> Vec<CapsEntry> {
+        vec![
+            CapsEntry::new("image/jpeg")
+                .dims(3840, 2160)
+                .framerate("30/1"),
+            CapsEntry::new("video/x-h264")
+                .dims(3840, 2160)
+                .framerate("30/1"),
+        ]
+    }
+
+    /// The same failure as the physical-group one directly above, one level up,
+    /// and the reason the ladders must be CACHED rather than re-derived.
+    ///
+    /// Board-measured 2026-07-31: while the engine holds a camera through
+    /// libuvc, `uvcvideo` is fully detached — `/dev/video1`, `/dev/video2` and
+    /// their `/sys/class/video4linux` entries are all GONE and `v4l2-ctl`
+    /// cannot open the node. So a re-enumeration landing in that window can
+    /// enumerate NO format at all, and letting that capless record win erases
+    /// BOTH mode ladders of the very camera being streamed — the operator's
+    /// MJPEG modes disappear mid-session with the device still listed.
+    #[test]
+    fn a_capless_registry_record_never_erases_the_held_devices_mode_ladders() {
+        let held = DiscoveredDevice::video("DJIPocket3", "/dev/video1")
+            .with_caps_entries(dual_format_entries());
+        let merged = merge_held(
+            vec![DiscoveredDevice::video("DJIPocket3", "/dev/video1")],
+            &[held],
+        );
+
+        assert_eq!(merged.len(), 1, "still one row, not a duplicate");
+        assert_eq!(
+            merged[0].caps_entries,
+            dual_format_entries(),
+            "a held camera must keep BOTH ladders across a capless re-observation",
+        );
+    }
+
+    /// A fresh observation that DID enumerate a media type is the truth for
+    /// that media type — the camera really can change what it offers. The rule
+    /// may only ever refuse to ERASE, never refuse to UPDATE, or the projection
+    /// latches a ladder the hardware no longer has.
+    ///
+    /// It is applied per media type, so the H.264 half this partial re-read
+    /// never answered for is still carried: dropping it would be the same
+    /// vanishing-ladder defect as above, only in the other direction.
+    #[test]
+    fn a_registry_record_that_did_enumerate_wins_for_the_type_it_answered() {
+        let narrowed = CapsEntry::new("image/jpeg")
+            .dims(1920, 1080)
+            .framerate("30/1");
+        let merged = merge_held(
+            vec![DiscoveredDevice::video("DJIPocket3", "/dev/video1")
+                .with_caps_entries(vec![narrowed.clone()])],
+            &[DiscoveredDevice::video("DJIPocket3", "/dev/video1")
+                .with_caps_entries(dual_format_entries())],
+        );
+
+        let by_type = |media_type: &str| {
+            merged[0]
+                .caps_entries
+                .iter()
+                .filter(|e| e.media_type == media_type)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(by_type("image/jpeg"), vec![narrowed], "the fresh read wins");
+        assert_eq!(
+            by_type("video/x-h264"),
+            vec![dual_format_entries()[1].clone()],
+            "an unanswered media type is still carried, not erased",
+        );
     }
 }
