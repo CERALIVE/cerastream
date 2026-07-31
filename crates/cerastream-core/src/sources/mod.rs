@@ -45,7 +45,8 @@ pub use naming::{
     DeviceIdentity, Transport,
 };
 pub use physical_group::{
-    physical_group_id, physical_identity, same_physical_group, PhysicalIdentity,
+    carry_physical_identity, physical_group_id, physical_identity, same_physical_group,
+    PhysicalIdentity,
 };
 pub use reconnect::{
     drive_source_reconnect, Clock, RealClock, SourceReconnectOutcome, SourceStartAttempt,

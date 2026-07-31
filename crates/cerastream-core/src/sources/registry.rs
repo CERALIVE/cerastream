@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use super::device::DiscoveredDevice;
 use super::event::{DeviceEvent, EventSink};
+use super::physical_group::carry_physical_identity;
 
 /// The default debounce window. Long enough to swallow PipeWire/provider churn
 /// and the initial-enumeration vs `device-added` overlap, short enough that a
@@ -141,7 +142,10 @@ impl DeviceRegistry {
                 (true, true) => {
                     // Already present: a metadata refresh, not an add. Update the
                     // record in place; emit nothing.
-                    if let Some(device) = pending.device {
+                    if let Some(mut device) = pending.device {
+                        if let Some(previous) = self.committed.get(&key) {
+                            carry_physical_identity(&mut device, previous);
+                        }
                         self.committed.insert(key, device);
                     }
                 }
@@ -272,6 +276,53 @@ mod tests {
         assert_eq!(emitted, 1);
         assert_eq!(sink.tags(), vec!["device-added", "device-removed"]);
         assert!(r.list().is_empty());
+    }
+
+    /// A re-enumeration re-runs the sysfs walk, and that walk answers `None`
+    /// whenever the class entry is momentarily absent — which is the whole time
+    /// libuvc holds a camera, and a window in the middle of any otherwise healthy
+    /// session for a device that re-registers its node without leaving the bus.
+    /// Copying that `None` into the committed record drops the camera out of its own
+    /// physical group, and Auto audio — whose ONLY link from a camera to its ALSA
+    /// card is that group — unbinds, then flaps back one enumeration later.
+    #[test]
+    fn a_metadata_refresh_may_update_a_group_but_never_erase_it() {
+        let sink = CollectingSink::default();
+        let mut r = reg(&sink);
+        let t0 = Instant::now();
+
+        r.observe_added(
+            DiscoveredDevice::video("DJI Osmo Pocket 3", "/dev/video1")
+                .with_physical_group_id("usb:5-1"),
+            t0,
+        );
+        r.flush(t0 + DB);
+
+        let t1 = t0 + DB;
+        r.observe_added(
+            DiscoveredDevice::video("DJI Osmo Pocket 3", "/dev/video1"),
+            t1,
+        );
+        r.flush(t1 + DB);
+        assert_eq!(
+            r.get("/dev/video1").unwrap().physical_group_id.as_deref(),
+            Some("usb:5-1"),
+            "a refresh whose walk found nothing must not unbind the device from its group",
+        );
+
+        // A unit that really moved ports: the fresh topology IS the truth.
+        let t2 = t1 + DB;
+        r.observe_added(
+            DiscoveredDevice::video("DJI Osmo Pocket 3", "/dev/video1")
+                .with_physical_group_id("usb:5-2"),
+            t2,
+        );
+        r.flush(t2 + DB);
+        assert_eq!(
+            r.get("/dev/video1").unwrap().physical_group_id.as_deref(),
+            Some("usb:5-2"),
+            "a refresh that DID resolve a group replaces the stale one",
+        );
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub mod leg_control;
 pub mod levels;
 pub mod meter_emit;
 pub mod meter_sidecar;
+mod meter_streaming;
 pub mod meter_types;
 pub mod mpp_tap;
 pub mod server;
