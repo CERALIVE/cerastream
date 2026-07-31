@@ -140,6 +140,14 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
         self.machine.state() == LeaseState::IdleMeter
     }
 
+    /// True while the sidecar has released and the program pipeline is opening the
+    /// device — the window whose bounded timer reopens the sidecar, which a caller
+    /// that can positively resolve the handoff itself must be able to suppress.
+    #[must_use]
+    pub fn is_acquiring(&self) -> bool {
+        self.machine.state() == LeaseState::Acquiring
+    }
+
     /// True while parked with no confirmed owner (`Unavailable`). Recoverable via
     /// [`Self::on_device_returned`] — the ADR's confirmation-gated re-entry.
     #[must_use]
@@ -161,6 +169,15 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     #[must_use]
     pub fn identity(&self) -> Option<&str> {
         self.identity.as_deref()
+    }
+
+    /// Whether the sidecar still holds its ALSA handle. The lease state says what
+    /// the protocol BELIEVES; this says what the device layer actually reports, and
+    /// a caller handing the device to a stream needs the second one — a release the
+    /// sidecar acked but did not perform would hand out a device we still hold.
+    #[must_use]
+    pub fn holds_device(&self) -> bool {
+        self.sidecar.is_open()
     }
 
     /// The hydration snapshot for a late subscriber: the last known level, or an

@@ -116,11 +116,18 @@ impl Engine {
         }
     }
 
-    /// Release the idle audio sidecar for a stream start (ADR-0007). `Ok` after the
-    /// device is positively released (the program graph may now open it); `Err` is
-    /// the typed `audio.device_busy`/`audio.start_failed` code the start fails with.
-    pub(super) fn audio_meter_begin_stream(&self) -> Result<(), &'static str> {
-        let events = self.audio_meter.lock().begin_stream(Instant::now())?;
+    /// Reserve `device` for the launch and release the idle audio sidecar (ADR-0007).
+    /// `Ok` after the device is positively released and off-limits to the meter (the
+    /// program graph may now open it); `Err` is the typed
+    /// `audio.device_busy`/`audio.start_failed` code the start fails with.
+    pub(super) fn audio_meter_begin_stream(
+        &self,
+        device: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let events = self
+            .audio_meter
+            .lock()
+            .begin_stream(device, Instant::now())?;
         for event in events {
             self.publish(event);
         }
