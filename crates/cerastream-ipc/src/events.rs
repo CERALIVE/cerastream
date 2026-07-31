@@ -172,6 +172,13 @@ pub enum Event {
         source: ProcessErrorSource,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// Additive (0.11.0): the degraded input is the operator's OWN selection,
+        /// so the stream will not move itself and only they can pick another —
+        /// a materially different operator response than a degraded non-selected
+        /// input, and one a consumer must branch on rather than string-match.
+        /// Omitted from the wire when `false`, so 0.10.0 peers are unaffected.
+        #[serde(default, skip_serializing_if = "crate::messages::is_false")]
+        selected: bool,
     },
     /// Preview session lifecycle.
     Preview {
@@ -655,12 +662,52 @@ mod tests {
             code: ProcessErrorCode::SrtConnectFailed,
             source: ProcessErrorSource::Engine,
             reason: Some("connection timed out".into()),
+            selected: false,
         };
         let v = serde_json::to_value(&ev).unwrap();
         assert_eq!(v["type"], "error");
         assert_eq!(v["code"], "srt_connect_failed");
         assert_eq!(v["source"], "engine");
         assert_eq!(v["reason"], "connection timed out");
+        assert!(
+            v.get("selected").is_none(),
+            "an ordinary error stays byte-identical for a 0.10.0 consumer"
+        );
+    }
+
+    #[test]
+    fn a_degraded_selection_is_flagged_rather_than_described() {
+        let ev = Event::Error {
+            seq: 7,
+            code: ProcessErrorCode::CaptureVideoError,
+            source: ProcessErrorSource::Engine,
+            reason: Some("selected capture input 'hdmi' unavailable".into()),
+            selected: true,
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["selected"], true);
+
+        let back: Event = serde_json::from_value(v).unwrap();
+        assert_eq!(back, ev);
+    }
+
+    #[test]
+    fn an_absent_selected_deserializes_as_not_the_selection() {
+        let back: Event = serde_json::from_value(serde_json::json!({
+            "type": "error",
+            "seq": 8,
+            "code": "capture_video_error",
+            "source": "engine",
+            "reason": "capture input 'usb1' unavailable (device vanished mid-stream)",
+        }))
+        .unwrap();
+        assert!(matches!(
+            back,
+            Event::Error {
+                selected: false,
+                ..
+            }
+        ));
     }
 
     #[test]

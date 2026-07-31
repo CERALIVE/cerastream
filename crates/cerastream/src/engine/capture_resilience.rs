@@ -315,41 +315,53 @@ impl CaptureRebindCtx {
 /// The non-fatal `Event::Error` a health consumer renders as DEGRADED-not-dead
 /// when a capture input drops out (signal-less at start, or vanished mid-stream).
 pub(crate) fn capture_degraded_notice(id: &str, why: &str) -> Event {
-    capture_notice(format!(
-        "capture input '{id}' unavailable ({why}); streaming continues on remaining inputs"
-    ))
+    capture_notice(
+        format!(
+            "capture input '{id}' unavailable ({why}); streaming continues on remaining inputs"
+        ),
+        false,
+    )
 }
 
 /// The degraded notice for the operator's OWN selection, kept distinct from
 /// [`capture_degraded_notice`] because the two need different operator responses:
 /// a degraded non-selected input is informational, while a degraded SELECTION
 /// means the stream is deliberately NOT going out on that camera and will not
-/// move itself — only the operator can pick another input.
+/// move itself — only the operator can pick another input. Carries the additive
+/// `selected` flag (0.11.0) so a consumer branches on the fact, not the prose.
 pub(crate) fn capture_degraded_selected_notice(id: &str, why: &str) -> Event {
-    capture_notice(format!(
-        "selected capture input '{id}' unavailable ({why}); streaming continues \
-         degraded and will NOT switch to another input on its own"
-    ))
+    capture_notice(
+        format!(
+            "selected capture input '{id}' unavailable ({why}); streaming continues \
+             degraded and will NOT switch to another input on its own"
+        ),
+        true,
+    )
 }
 
 /// The notice published when a previously-degraded capture input rejoins.
 pub(crate) fn capture_rejoined_notice(id: &str) -> Event {
-    capture_notice(format!("capture input '{id}' rejoined after returning"))
+    capture_notice(
+        format!("capture input '{id}' rejoined after returning"),
+        false,
+    )
 }
 
 /// The notice published when the operator's original source is re-promoted to active.
 pub(crate) fn capture_promoted_notice(id: &str) -> Event {
-    capture_notice(format!(
-        "capture input '{id}' restored as the active source"
-    ))
+    capture_notice(
+        format!("capture input '{id}' restored as the active source"),
+        false,
+    )
 }
 
-fn capture_notice(reason: String) -> Event {
+fn capture_notice(reason: String, selected: bool) -> Event {
     Event::Error {
         seq: 0,
         code: ProcessErrorCode::CaptureVideoError,
         source: ProcessErrorSource::Engine,
         reason: Some(reason),
+        selected,
     }
 }
 

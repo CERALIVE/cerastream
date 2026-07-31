@@ -211,6 +211,7 @@ fn raw_capture_error(reason: &str) -> Event {
         code: ProcessErrorCode::CaptureVideoError,
         source: ProcessErrorSource::Engine,
         reason: Some(reason.to_string()),
+        selected: false,
     }
 }
 
@@ -247,6 +248,7 @@ fn egress_transport_error(reason: &str) -> Event {
         code: ProcessErrorCode::SrtConnectionLost,
         source: ProcessErrorSource::Engine,
         reason: Some(reason.to_string()),
+        selected: false,
     }
 }
 
