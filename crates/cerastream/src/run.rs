@@ -29,7 +29,7 @@ use cerastream_core::config::Config;
 use cerastream_core::preview::{
     preview_bind_port, PreviewServer, StunConfig, PREVIEW_HEIGHT, PREVIEW_WIDTH,
 };
-use cerastream_core::sources::{DeviceMonitor, MonitorConfig};
+use cerastream_core::sources::{DeviceMonitor, MonitorConfig, INITIAL_ENUMERATION_BOUND};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::messages::PreviewAvailability;
 use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
@@ -90,7 +90,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     // A start failure (no device provider in this environment) degrades to an empty
     // list and never blocks READY=1; the handle is held for the process lifetime and
     // its worker thread is stopped when it drops at shutdown.
-    let _device_monitor =
+    let device_monitor =
         match DeviceMonitor::start(engine.device_registry(), MonitorConfig::default()) {
             Ok(monitor) => Some(monitor),
             Err(e) => {
@@ -186,8 +186,28 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         .ok()
         .and_then(|v| v.parse().ok());
 
+    // READY=1 is the only signal an orchestrator gets that this engine may be
+    // driven, so it must not fire while `list-devices` is still empty — a restart
+    // restoration that enumerates on that edge would see no hardware at all.
+    if let Some(monitor) = device_monitor.as_ref() {
+        let waited = Instant::now();
+        if monitor.wait_initial_enumeration(INITIAL_ENUMERATION_BOUND) {
+            eprintln!(
+                "device enumeration settled after {} ms ({} device(s))",
+                waited.elapsed().as_millis(),
+                engine.device_count(),
+            );
+        } else {
+            eprintln!(
+                "device enumeration did not settle within {} ms; \
+                 becoming ready anyway (list-devices may fill in late)",
+                INITIAL_ENUMERATION_BOUND.as_millis()
+            );
+        }
+    }
+
     let _ = notifier.notify(State::Ready);
-    eprintln!("READY=1 (control plane up)");
+    eprintln!("READY=1 (control plane up, device enumeration settled)");
     // The number a `change-config` caller must size its own timeout from. Logged
     // at boot so it is discoverable on any device without reading the source.
     eprintln!(

@@ -139,6 +139,68 @@ pub enum ProcessErrorCode {
     PipelineStall,
     SrtConnectFailed,
     SrtConnectionLost,
+    /// Additive (Task 41): a capture device the engine can still see on the USB
+    /// bus is permanently unusable, and the engine has exhausted its own
+    /// recovery. Distinct from [`CaptureVideoError`](Self::CaptureVideoError),
+    /// which is a *retryable* capture failure — this one tells the operator that
+    /// only physical intervention will help, so the UI must stop implying a wait
+    /// will fix it. Always carries a [`CaptureUnrecoverableReason`].
+    CaptureUnrecoverable,
+}
+
+/// Why a capture device became [`ProcessErrorCode::CaptureUnrecoverable`] — the
+/// `reason` field of the event.
+///
+/// Additive (Task 41). Serializes to snake_case, mirroring the Tier-2 code enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureUnrecoverableReason {
+    /// The USB device is still enumerated with a driver bound, but it exposes no
+    /// `/dev/video*` node and did not regain one within the observation window.
+    /// Recovery was not attempted because the device-level re-probe is disabled.
+    NodeAbsentReprobeDisabled,
+    /// The bounded one-shot re-probe ran and the device never re-enumerated.
+    ReprobeNoReenumeration,
+    /// The device re-enumerated after the re-probe but came back as a *different*
+    /// device — the stable-identity barrier rejected it, so nothing may be
+    /// silently repointed at it.
+    ReprobeIdentityChanged,
+    /// The device re-enumerated with its identity intact but still exposes no
+    /// video node, so the re-probe fixed nothing.
+    ReprobeNodeStillAbsent,
+    /// The re-probe could not be performed at all (sysfs attribute missing or not
+    /// writable).
+    ReprobeUnavailable,
+}
+
+impl CaptureUnrecoverableReason {
+    /// The stable snake_case wire value (matches the serde rename).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NodeAbsentReprobeDisabled => "node_absent_reprobe_disabled",
+            Self::ReprobeNoReenumeration => "reprobe_no_reenumeration",
+            Self::ReprobeIdentityChanged => "reprobe_identity_changed",
+            Self::ReprobeNodeStillAbsent => "reprobe_node_still_absent",
+            Self::ReprobeUnavailable => "reprobe_unavailable",
+        }
+    }
+
+    /// Every reason, for the count assertion that keeps the enum and the TS
+    /// binding schema in lockstep.
+    pub const ALL: [Self; 5] = [
+        Self::NodeAbsentReprobeDisabled,
+        Self::ReprobeNoReenumeration,
+        Self::ReprobeIdentityChanged,
+        Self::ReprobeNodeStillAbsent,
+        Self::ReprobeUnavailable,
+    ];
+}
+
+impl std::fmt::Display for CaptureUnrecoverableReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Origin of a Tier-2 runtime error (the notification channel CeraUI routes on).
@@ -247,6 +309,39 @@ mod tests {
             serde_json::to_string(&ProcessErrorCode::SrtConnectionLost).unwrap(),
             "\"srt_connection_lost\""
         );
+    }
+
+    #[test]
+    fn capture_unrecoverable_serializes_to_its_wire_code() {
+        assert_eq!(
+            serde_json::to_string(&ProcessErrorCode::CaptureUnrecoverable).unwrap(),
+            "\"capture_unrecoverable\""
+        );
+    }
+
+    #[test]
+    fn capture_unrecoverable_reasons_serialize_to_snake_case() {
+        for reason in CaptureUnrecoverableReason::ALL {
+            assert_eq!(
+                serde_json::to_string(&reason).unwrap(),
+                format!("\"{}\"", reason.as_str()),
+                "as_str() and the serde rename must agree"
+            );
+            assert_eq!(format!("{reason}"), reason.as_str());
+        }
+        assert_eq!(
+            serde_json::to_string(&CaptureUnrecoverableReason::ReprobeIdentityChanged).unwrap(),
+            "\"reprobe_identity_changed\""
+        );
+    }
+
+    #[test]
+    fn capture_unrecoverable_reasons_round_trip_from_the_wire() {
+        for reason in CaptureUnrecoverableReason::ALL {
+            let wire = format!("\"{}\"", reason.as_str());
+            let parsed: CaptureUnrecoverableReason = serde_json::from_str(&wire).unwrap();
+            assert_eq!(parsed, reason);
+        }
     }
 
     #[test]

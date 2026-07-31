@@ -42,6 +42,16 @@ max_remote_sessions = 2
 [switching]
 mode = "manual"           # manual | auto
 
+# Privileged device-recovery escalation. A USB capture device that still has
+# `uvcvideo` bound but has lost its /dev/video* node can be recovered by a
+# device-level `authorized` 0->1 toggle (a logical disconnect + re-enumerate).
+# It is OFF because the recovery is unproven against the real state on hardware —
+# the fault has been observed once and never reproduced. Detection and typed
+# reporting run regardless; only the sysfs write is gated. Do not enable without
+# a board-proven recovery.
+[recovery]
+usb_reprobe_enabled = false
+
 [spool]
 enabled            = false        # egress store-and-forward ring (off = zero live-path impact)
 max_bytes          = 1073741824   # 1 GiB

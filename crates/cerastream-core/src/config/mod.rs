@@ -293,6 +293,31 @@ impl PlatformConfig {
     }
 }
 
+/// Privileged device-recovery escalations (Task 41).
+///
+/// `usb_reprobe_enabled` gates the device-level `authorized` 0→1 toggle used to
+/// recover a USB capture device that still has a driver bound but has lost its
+/// `/dev/video*` node. It defaults to **off** and MUST stay off until the
+/// recovery has been proven to work against the real state on real hardware:
+/// the toggle is a logical disconnect, so enabling it on the strength of
+/// fault-injection evidence alone would risk flapping a working bus to chase a
+/// fault that has been observed exactly once and never reproduced.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecoveryConfig {
+    pub usb_reprobe_enabled: bool,
+}
+
+impl RecoveryConfig {
+    /// `skip_serializing_if` predicate: a default (all-off) section emits no
+    /// `[recovery]` table, keeping serialized output byte-stable with configs
+    /// written before this section existed.
+    #[must_use]
+    fn is_default(&self) -> bool {
+        !self.usb_reprobe_enabled
+    }
+}
+
 /// Full engine configuration. Each field is a TOML table; missing tables/keys
 /// resolve to their `Default` (ceracoder missing-key semantics).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -306,6 +331,10 @@ pub struct Config {
     pub preview: PreviewConfig,
     pub switching: SwitchingConfig,
     pub spool: SpoolConfig,
+    /// Privileged recovery escalations (Task 41). Skipped when default so an
+    /// untouched config emits no `[recovery]` table.
+    #[serde(skip_serializing_if = "RecoveryConfig::is_default")]
+    pub recovery: RecoveryConfig,
     /// Hardware-platform selector (Todo 38). Serialization is skipped when unset so
     /// a default/auto-detect config emits no `[platform]` table (byte-stable).
     #[serde(skip_serializing_if = "PlatformConfig::is_unset")]

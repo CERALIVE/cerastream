@@ -145,8 +145,27 @@ export const processErrorCodeSchema = z.enum([
 	"pipeline_stall",
 	"srt_connect_failed",
 	"srt_connection_lost",
+	// TERMINAL, unlike capture_video_error: the device is still on the bus but the
+	// engine has exhausted recovery, so a UI that keeps showing "reconnecting"
+	// would be lying. Always carries a captureUnrecoverableReasonSchema `reason`.
+	"capture_unrecoverable",
 ]);
 export type ProcessErrorCode = z.infer<typeof processErrorCodeSchema>;
+
+/**
+ * Why a capture device became `capture_unrecoverable` — the `reason` field of the
+ * `error` event. Mirrors the Rust `CaptureUnrecoverableReason`.
+ */
+export const captureUnrecoverableReasonSchema = z.enum([
+	"node_absent_reprobe_disabled",
+	"reprobe_no_reenumeration",
+	"reprobe_identity_changed",
+	"reprobe_node_still_absent",
+	"reprobe_unavailable",
+]);
+export type CaptureUnrecoverableReason = z.infer<
+	typeof captureUnrecoverableReasonSchema
+>;
 
 /** Origin of a Tier 2 runtime error (the notification channel CeraUI routes on). */
 export const processErrorSourceSchema = z.enum(["srtla", "engine"]);

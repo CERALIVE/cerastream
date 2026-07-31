@@ -288,7 +288,9 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Cutover gate | [`docs/boot-parity-gate.md`](docs/boot-parity-gate.md) + [`tests/boot-parity.sh`](tests/boot-parity.sh) |
 | Public IPC contract package | `bindings/typescript/` |
 | Golden fixtures (read-only) | `tests/fixtures/pipelines/` |
-| Process supervision (sd_notify READY/WATCHDOG/STOPPING, run loop). `READY=1` is sent once the control plane is **bound + healthy** — an idle daemon is ready (readiness is NOT gated on a live stream); `WATCHDOG=1` is the SEPARATE frame-liveness/streaming-stall signal. systemd interplay windows (RestartSec/crash-loop/WatchdogSec) → [`docs/systemd-interplay.md`](docs/systemd-interplay.md) | `crates/cerastream/src/{notify,watchdog,supervise}.rs` + `packaging/systemd/cerastream.service` + [`docs/systemd-interplay.md`](docs/systemd-interplay.md) |
+| Process supervision (sd_notify READY/WATCHDOG/STOPPING, run loop). `READY=1` is sent once the control plane is **bound + healthy AND the initial device enumeration has settled** — an idle daemon is ready (readiness is NOT gated on a live stream); `WATCHDOG=1` is the SEPARATE frame-liveness/streaming-stall signal. systemd interplay windows (RestartSec/crash-loop/WatchdogSec) → [`docs/systemd-interplay.md`](docs/systemd-interplay.md) | `crates/cerastream/src/{notify,watchdog,supervise}.rs` + `packaging/systemd/cerastream.service` + [`docs/systemd-interplay.md`](docs/systemd-interplay.md) |
+| Restart completeness — why `READY=1` waits for device enumeration (Task 41) | `DeviceMonitor::wait_initial_enumeration` (`crates/cerastream-core/src/sources/monitor.rs`) + the gate in `crates/cerastream/src/run.rs`. `DeviceMonitor::start` returns as soon as the GStreamer providers are installed, BEFORE the seed enumeration and its 250 ms debounce commit anything — so readiness used to mean "socket bound", not "usable". Measured on the board, 3/3: the unit went active at ~300 ms while `list-devices` stayed EMPTY for a further ~340 ms, which is exactly the edge an orchestrator restoring state after a restart acts on. The barrier is bounded by `INITIAL_ENUMERATION_BOUND` (2 s) and NEVER blocks boot — on timeout the engine becomes ready anyway and logs it. Post-fix on the board: 5/5 complete on the first call, and a device-backed `start` resolves `/dev/video0` immediately after restart. Tests: `crates/cerastream/tests/restart_completeness.rs` |
+| Driver-bound-but-node-absent capture devices + the bounded one-shot USB re-probe (Task 41) | `crates/cerastream-core/src/sources/node_loss.rs`. See "CAPTURE NODE LOSS" below |
 | Unit kill semantics (`KillMode=process`, NOT `mixed`): the sweep `mixed` performs over the unit cgroup killed libuvc's kernel-driver reattach helper mid-repair and left the camera bound to no driver. The engine forks no children, so nothing else is affected. | `packaging/systemd/cerastream.service` + `packaging/tests/killmode-helper-survival/` (probe) + `packaging/package-contract.sh` (CI lock) + [`docs/systemd-interplay.md`](docs/systemd-interplay.md) |
 | Control-socket bind + connect-error observability | `crates/cerastream-ipc/src/server.rs` (`bind_at`/`clear_stale_socket` classify+log a stale-socket replacement at `warn`, bind failures at `error`); bindings surface a machine-readable connect classification `CerastreamConnectionError.code` (`absent`/`refused`/`unreachable`/`lost`/`closed`, `bindings/typescript/src/errors.ts` `CERASTREAM_CONNECT_ERROR_CODES`) — a handshake rejection stays a `CerastreamRpcError`. Feeds CeraUI's start-failure taxonomy (see `docs/systemd-interplay.md`) |
 | Frame liveness / zombie-encode detector | `crates/cerastream-core/src/liveness.rs` (port of `ceracoder/src/gst/frame_liveness.c`) |
@@ -904,6 +906,62 @@ MJPEG leg still degrades (the negative control), and a degraded leg stops
 vouching for its device.
 
 Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §7.
+
+## CAPTURE NODE LOSS (driver bound, node gone — Task 41) [PARTIAL — detection ships, recovery ships DISABLED]
+
+`crates/cerastream-core/src/sources/node_loss.rs`.
+
+**The state.** A USB device is still enumerated, at least one interface is still
+bound to `uvcvideo`, and yet it exposes no `/dev/video*`. Seen ONCE on a RØDE
+device in device-quality-wave3 (`/dev/video3`+`/dev/video4` vanished while
+`10-1:1.0`/`10-1:1.1` still read `uvcvideo`) and **not reproduced in two targeted
+re-tests**. It is therefore treated as a possible state to survive, not a confirmed
+trigger.
+
+**Why nothing already catches it.** The wave3 rig watched driver symlinks, and the
+driver symlink is *present* here — that is what makes it a half-wedge rather than a
+detach. The registry is equally blind: GStreamer reports devices by node, and there
+is no node. Detection has to come from the USB side, which is why `scan_usb_video`
+walks `/sys/bus/usb/devices` instead of `/sys/class/video4linux`. The predicate is
+per **device**, never per interface (a UVC camera binds `uvcvideo` on both
+VideoControl and VideoStreaming, and only one of them carries the node).
+
+**Two things it must never do.** It must not fire on a libuvc-held device — that
+device's node is *supposed* to be gone; structurally such a device fails the
+predicate anyway (its interfaces are bound to `usbfs`), and callers additionally
+pass their held set as an explicit second guard. And it must not loop: recovery is
+one-shot per device per observation, because the mechanism is a logical disconnect
+and re-running it on a genuinely dead device would flap the bus forever.
+
+**The knob is the DEVICE-level `authorized`, not the port-level one.** This is the
+precise inverse of device-platform-wave4 todo 9: that fault leaves NO USB device
+object, so only `usbN-portM/disable` exists there. Here the device object is still
+present (its driver is bound), so `/sys/bus/usb/devices/<busN-portM>/authorized`
+exists and a `0`→`1` toggle is a logical disconnect + re-enumerate. Verified on the
+board rather than assumed — device level: `6-1/authorized` and `6-1.3/authorized`
+both present; port level: `authorized` **ABSENT on all 10 ports**, `disable`
+present on all 10. Same mechanism as todo 11's rung, different precondition,
+different home.
+
+Recovery only counts as recovery if the device comes back past a **stable-identity
+barrier** (vendor/product/serial must match, and a video node must exist).
+`classify_reenumeration` is split out from the polling loop so the whole decision
+table is unit-testable.
+
+**Shipping state: DISABLED by default** (`[recovery] usb_reprobe_enabled = false`).
+The detection logic is proven by fault injection (a synthetic sysfs tree presenting
+the exact predicate) but the **real-state recovery is unproven** — the board had no
+UVC device attached during the drill, so the honest verdict is
+`not-reproduced-under-declared-bounds`. Note that a sysfs unbind does NOT reproduce
+the target predicate: it removes the *bound* condition, producing a different state.
+Enabling by default requires a separate, board-proven commit.
+
+Typed surfacing: `ProcessErrorCode::CaptureUnrecoverable` +
+`CaptureUnrecoverableReason` (`crates/cerastream-ipc/src/error.rs`), mirrored in
+`bindings/typescript/src/errors.ts`. **Schema only — nothing publishes it yet**; the
+binding publish rides the next release. The core→wire mapping is pinned by
+`crates/cerastream/tests/capture_unrecoverable_contract.rs` (the two crates cannot
+see each other, so the bin is the only place it can be enforced).
 
 ## PREVIEW LATE JOINERS + THE IDLE PREVIEW'S OWN DEVICE (2026-07-27) [EXISTS]
 

@@ -205,9 +205,12 @@ describe("cerastream bindings version-skew guard", () => {
 		expect(rpcErrorCodeSchema.options).toContain(
 			"cerastream.bitrate.out_of_range",
 		);
-		// Tier 2 must map 1:1 onto CeraUI's PROCESS_ERROR_CODES (Task 32 table swap).
+		// Tier 2 maps onto CeraUI's PROCESS_ERROR_CODES (Task 32 table swap), plus
+		// engine-side codes CeraUI has yet to adopt — the exact set is pinned in
+		// contract-count.test.ts; this guard only catches a bulk count change.
 		expect(processErrorCodeSchema.options).toContain("srt_connection_lost");
-		expect(processErrorCodeSchema.options.length).toBe(7);
+		expect(processErrorCodeSchema.options).toContain("capture_unrecoverable");
+		expect(processErrorCodeSchema.options.length).toBe(8);
 	});
 
 	test("connect-error codes distinguish absent/refused/handshake for the taxonomy", () => {
