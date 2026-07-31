@@ -3,8 +3,9 @@
 //! behavior change).
 
 use cerastream_core::sources::{
-    any_degenerate, probe_dv_timings, refine_entries, resolve_identities, CapsEntry, CapsSummary,
-    DeviceIdentity, DeviceKind, DeviceRegistry, DiscoveredDevice, DvProbe, Transport,
+    probe_deliverable_modes, probe_dv_timings, resolve_identities, CapsEntry, CapsSummary,
+    DeliverableModes, DeviceIdentity, DeviceKind, DeviceRegistry, DiscoveredDevice, DvProbe,
+    Transport,
 };
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
@@ -12,28 +13,37 @@ use cerastream_ipc::messages::{
     GetCapabilitiesResult, LatencyRangeCaps, MediaClass, PlatformCaps, VideoSourceCap,
 };
 
+/// Per-`list-devices` mode resolution: the DV-timings current-signal probe and
+/// the capture element's deliverable-mode verdict.
+pub(crate) mod modes;
+
 use super::encode::{bitrate_unit_str, codec_str};
 use super::Engine;
+pub(crate) use modes::current_modes;
+#[cfg(test)]
+pub(crate) use modes::no_deliverable_verdict;
 
 /// Project a whole registry snapshot onto the wire, resolving the Todo-20 real
 /// names / transport tags / stable identities in ONE batch so identical product
 /// names de-duplicate by stable identity (never by enumeration order).
 pub(crate) fn map_devices(devices: &[DiscoveredDevice]) -> Vec<CaptureDevice> {
-    map_devices_with(devices, probe_dv_timings)
+    map_devices_with(devices, probe_dv_timings, probe_deliverable_modes)
 }
 
-/// [`map_devices`] with the DV-timings probe injected, so the whole wire
+/// [`map_devices`] with both capability probes injected, so the whole wire
 /// projection can be driven against a known signal (or a known absence of one)
-/// with no capture hardware present.
+/// and a known capture-element verdict with no capture hardware — and no
+/// installed GStreamer plugin — present.
 pub(crate) fn map_devices_with(
     devices: &[DiscoveredDevice],
     probe: impl Fn(&str) -> DvProbe + Copy,
+    deliverable: impl Fn(&DiscoveredDevice) -> DeliverableModes + Copy,
 ) -> Vec<CaptureDevice> {
     let identities = resolve_identities(devices);
     devices
         .iter()
         .zip(identities.iter())
-        .map(|(device, identity)| map_device(device, identity, probe))
+        .map(|(device, identity)| map_device(device, identity, probe, deliverable))
         .collect()
 }
 
@@ -41,6 +51,7 @@ pub(crate) fn map_device(
     device: &DiscoveredDevice,
     identity: &DeviceIdentity,
     probe: impl Fn(&str) -> DvProbe,
+    deliverable: impl Fn(&DiscoveredDevice) -> DeliverableModes,
 ) -> CaptureDevice {
     CaptureDevice {
         input_id: device.id.clone(),
@@ -50,7 +61,7 @@ pub(crate) fn map_device(
             DeviceKind::Video => MediaClass::Video,
             DeviceKind::Audio => MediaClass::Audio,
         },
-        caps: caps_for(&current_modes(device, probe)),
+        caps: caps_for(&current_modes(device, probe, deliverable)),
         kind: Some(device_capture_kind(device)),
         alsa_card_id: device.alsa_card_id.clone(),
         product_name: identity.product_name.clone(),
@@ -61,32 +72,6 @@ pub(crate) fn map_device(
         physical_group_id: device.physical_group_id.clone(),
         hardware_serial: device.hardware_serial.clone(),
     }
-}
-
-/// A device's probed modes with v4l2 range BOUNDS replaced by the signal it is
-/// actually carrying.
-///
-/// An HDMI receiver has no discrete modes to enumerate — its mode is whatever the
-/// cable carries — so GStreamer reports the driver's declared `[min, max]` bounds
-/// instead (`32768x32768`, `0/1`, `2147483647/1` on `rk_hdmirx`). Those are not
-/// modes: reported as-is they clamp to a nonsense 4K ceiling with an EMPTY
-/// framerate half. `VIDIOC_QUERY_DV_TIMINGS` answers what the ranges cannot, and
-/// runs here — per `list-devices`, not once at discovery — so replugging a
-/// different signal is reflected on the next enumeration.
-///
-/// A device with honest discrete caps is never opened: the probe is gated on
-/// [`any_degenerate`].
-pub(crate) fn current_modes(
-    device: &DiscoveredDevice,
-    probe: impl Fn(&str) -> DvProbe,
-) -> Vec<CapsEntry> {
-    if device.kind != DeviceKind::Video || !any_degenerate(&device.caps_entries) {
-        return device.caps_entries.clone();
-    }
-    let Some(path) = device.path.as_deref() else {
-        return device.caps_entries.clone();
-    };
-    refine_entries(&device.caps_entries, &probe(path))
 }
 
 fn transport_to_wire(transport: Transport) -> DeviceTransport {

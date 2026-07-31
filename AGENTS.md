@@ -445,6 +445,42 @@ The probe is gated on `any_degenerate` — a device with honest discrete caps is
 opened. Entries that are already real modes are always preserved, so a device mixing
 discrete and range caps keeps everything it can legitimately report.
 
+## DELIVERABLE MODES (UVC cameras)
+
+A second, independent narrowing runs after DV timings, in the same
+`devices.rs::current_modes` seam. It exists because **a UVC camera's advertised
+ladder is not a promise either**.
+
+The DJI Osmo Pocket 3 advertises `3840x2160` at 60, 50 and 48 fps and streams none
+of them. `gstlibuvch264src` carries a `2ca3:0023` quirk row
+(`max_pixel_rate = 248832000`, i.e. 3840×2160×30) whose `negotiate()` refuses all
+three. That exclusion used to live ONLY inside the element, so discovery walked the
+raw v4l2 ladder and `list-devices` advertised the phantom rates — an operator
+selected `2160p50` and got twelve `Unable to negotiate common caps` and no stream
+(board `192.168.78.131`, 2026-07-30).
+
+`sources::deliverable` closes the split by asking the capture element itself:
+
+| Verdict | Projection |
+|---|---|
+| `Accepted(modes)` | the advertised H.264/H.265 entries are REPLACED by the element's filtered ladder; entries of other media types pass through in advertised order |
+| `Unknown` | nothing changes — the advertised ladder stands |
+
+`probe_deliverable_modes` instantiates `libuvch264src` and emits its
+`filter-deliverable-caps` action signal with the advertised caps plus the device's
+USB vid:pid. It **never opens the camera**: the signal is pure caps arithmetic. This
+is not optional politeness — opening a UVC device through libuvc detaches
+`uvcvideo` and destroys `/dev/videoN` for 0.4–2.0 s, which is its own tracked
+defect. The signal is looked up before it is emitted, so a board running an older
+plugin degrades to `Unknown` rather than aborting enumeration.
+
+Only `video/x-h264` and `video/x-h265` are in scope — the media types that element
+negotiates. MJPEG and raw are reached through `v4l2src` and are never filtered by a
+quirk that describes the H.264 path.
+
+Both probes are INJECTED into `map_devices_with` so the whole wire projection is
+deterministic with no capture hardware AND no installed GStreamer plugin present.
+
 **SRT latency control (additive).** `get-capabilities` carries an additive optional
 `latency_range { min, default, max }` (ms: `100 / 1500 / 5000`, constants in
 `crates/cerastream-ipc/src/constants.rs`) — a **continuous** device-side control
@@ -1062,6 +1098,17 @@ the fallback and nothing would change on the board.
   guess the mode of a DV-timings receiver from one. `32768x32768 @ 0/1` is the
   driver saying "ask me later", not a capability. Query the current signal
   (`sources::dv_timings`) or report NO modes; see "DV-TIMINGS RECEIVERS".
+- **Never re-derive `gstlibuvch264src`'s quirk exclusion here.** It is tempting to
+  copy the vid:pid pixel-rate cap into the caps projection — it is a dozen lines and
+  removes a GStreamer dependency from enumeration. Do not: that puts device
+  knowledge in two repos that will drift, and the drift IS the defect
+  (`list-devices` offering `2160p50` on a camera the element always refused). Ask
+  the element through `filter-deliverable-caps`; see "DELIVERABLE MODES".
+- **An absent verdict must never subtract a mode.** `DeliverableModes::Unknown` —
+  no plugin installed, an older plugin, a device with no USB ids — keeps the
+  advertised ladder verbatim. Reporting fewer modes than a camera really has is a
+  worse failure than reporting one too many: the first strands the operator with no
+  usable option, the second fails one negotiation loudly.
 - **A tier the engine cannot serve must be REFUSED IN WORDS, never by closing the
   socket.** A bare WebSocket close is indistinguishable from a dropped connection,
   so a client retries the same dead rung forever instead of descending its ladder.

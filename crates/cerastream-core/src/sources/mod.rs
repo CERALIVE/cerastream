@@ -16,6 +16,7 @@
 //! active device raises [`DeviceEvent::SourceLost`]; Task 25 owns switching.
 
 mod alsa_hotplug;
+pub mod deliverable;
 pub mod device;
 pub mod dv_timings;
 pub mod event;
@@ -30,6 +31,9 @@ pub mod monitor;
 #[cfg(feature = "gst")]
 mod props;
 
+pub use deliverable::{is_uvc_compressed, parse_usb_id, refine_deliverable, DeliverableModes};
+#[cfg(feature = "gst")]
+pub use deliverable::{probe_deliverable_modes, DELIVERABLE_FILTER_SIGNAL, UVC_SOURCE_FACTORY};
 pub use device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice, PlatformHints};
 pub use dv_timings::{
     any_degenerate, mode_from_bt, probe_dv_timings, refine_entries, BtTimings, DvMode, DvProbe,

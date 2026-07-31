@@ -340,7 +340,7 @@ pub fn summarize_caps(caps: &gst::Caps) -> CapsSummary {
 }
 
 /// Flatten a `GstCaps` into one [`CapsEntry`] per structure.
-fn caps_to_entries(caps: &gst::Caps) -> Vec<CapsEntry> {
+pub(crate) fn caps_to_entries(caps: &gst::Caps) -> Vec<CapsEntry> {
     caps.iter()
         .map(|s| CapsEntry {
             media_type: s.name().to_string(),

@@ -26,7 +26,7 @@ use cerastream_core::sources::{
 };
 use cerastream_ipc::messages::ListDevicesResult;
 
-use crate::engine::devices::map_devices_with;
+use crate::engine::devices::{map_devices_with, no_deliverable_verdict};
 use crate::engine::held_devices::merge_held;
 
 // --- the fake device registries ---------------------------------------------
@@ -169,7 +169,7 @@ fn fixtures_dir() -> PathBuf {
 fn render(case: &Case) -> String {
     let merged = merge_held(case.present.clone(), &case.held);
     let result = ListDevicesResult {
-        devices: map_devices_with(&merged, |_| board_dv_signal()),
+        devices: map_devices_with(&merged, |_| board_dv_signal(), no_deliverable_verdict),
     };
     format!("{}\n", serde_json::to_string_pretty(&result).unwrap())
 }
@@ -300,7 +300,11 @@ fn the_projection_is_deterministic_across_runs() {
 /// by `stable_id`. Both are the gap ADR-0008 closes.
 #[test]
 fn no_wire_field_today_relates_a_camera_to_its_own_audio_interface() {
-    let wire = map_devices_with(&mixed_devices(), |_| board_dv_signal());
+    let wire = map_devices_with(
+        &mixed_devices(),
+        |_| board_dv_signal(),
+        no_deliverable_verdict,
+    );
 
     let camera = wire
         .iter()
@@ -335,7 +339,7 @@ fn identical_cameras_with_a_placeholder_serial_collide_on_stable_id_today() {
             GROUP_B,
         ),
     ];
-    let wire = map_devices_with(&devices, |_| board_dv_signal());
+    let wire = map_devices_with(&devices, |_| board_dv_signal(), no_deliverable_verdict);
 
     assert_eq!(
         wire[0].stable_id, wire[1].stable_id,
@@ -378,7 +382,7 @@ fn render_legacy(case: &Case) -> String {
     format!(
         "{}\n",
         serde_json::to_string_pretty(&ListDevicesResult {
-            devices: map_devices_with(&merged, |_| board_dv_signal()),
+            devices: map_devices_with(&merged, |_| board_dv_signal(), no_deliverable_verdict),
         })
         .unwrap()
     )
@@ -440,9 +444,11 @@ fn a_held_libuvc_camera_keeps_the_group_id_it_was_discovered_with() {
         "the held camera must be absent from the registry for this to prove anything",
     );
 
-    let wire = map_devices_with(&merge_held(present, &[osmo_on_port_a()]), |_| {
-        board_dv_signal()
-    });
+    let wire = map_devices_with(
+        &merge_held(present, &[osmo_on_port_a()]),
+        |_| board_dv_signal(),
+        no_deliverable_verdict,
+    );
     let camera = wire
         .iter()
         .find(|d| d.device_path == "/dev/video1")
