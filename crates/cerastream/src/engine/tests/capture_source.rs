@@ -15,7 +15,7 @@ use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{AudioConfig, CaptureCap, CaptureDeviceKind, MediaClass};
 
-use crate::engine::devices::map_devices_with;
+use crate::engine::devices::{map_devices_with, no_deliverable_verdict};
 
 use super::capture::{capture_leg_spec, CaptureLegBuild};
 use super::{
@@ -763,7 +763,11 @@ fn cap(width: u32, height: u32, framerate: &str, media_type: &str) -> CaptureCap
 
 #[test]
 fn the_engine_reports_each_media_types_mode_ladder_verbatim() {
-    let wire = map_devices_with(&[asymmetric_ladders()], |_| DvProbe::Unsupported);
+    let wire = map_devices_with(
+        &[asymmetric_ladders()],
+        |_| DvProbe::Unsupported,
+        no_deliverable_verdict,
+    );
     let caps = wire[0].caps.as_ref().expect("the device reported caps");
 
     // Every mode carries its own media_type, in the order the device advertised
@@ -779,7 +783,11 @@ fn the_engine_reports_each_media_types_mode_ladder_verbatim() {
 
 #[test]
 fn no_mode_is_synthesized_for_a_media_type_the_device_never_advertised() {
-    let wire = map_devices_with(&[asymmetric_ladders()], |_| DvProbe::Unsupported);
+    let wire = map_devices_with(
+        &[asymmetric_ladders()],
+        |_| DvProbe::Unsupported,
+        no_deliverable_verdict,
+    );
     let caps = wire[0].caps.as_ref().expect("the device reported caps");
 
     // A media type the device never advertised gets no entry at all — not even a

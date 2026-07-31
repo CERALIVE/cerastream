@@ -29,6 +29,10 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use tokio::sync::Notify;
 
+use cerastream_core::sources::DeliverableModes;
+
+use crate::engine::devices::no_deliverable_verdict;
+
 use super::{
     build_encode_tail_spec, caps_for, capture_intent_from_pipeline, classify_gop, current_modes,
     decide_passthrough, default_video_codec, detect_hardware_kind, device_capture_kind,
@@ -935,7 +939,11 @@ fn board_dv_signal() -> DvProbe {
 /// FPS control `aria-invalid`), because `0/1` and `2147483647/1` snap to no rung.
 #[test]
 fn a_live_hdmi_signal_projects_as_the_mode_on_the_cable_not_the_range_bounds() {
-    let modes = current_modes(&soc_hdmirx_device(), |_| board_dv_signal());
+    let modes = current_modes(
+        &soc_hdmirx_device(),
+        |_| board_dv_signal(),
+        no_deliverable_verdict,
+    );
     let caps = caps_for(&modes).expect("a locked signal has modes");
 
     assert_eq!(caps.len(), 1, "a receiver carries exactly one current mode");
@@ -956,7 +964,11 @@ fn a_live_hdmi_signal_projects_as_the_mode_on_the_cable_not_the_range_bounds() {
 /// a device that enumerated nothing.
 #[test]
 fn a_signal_less_receiver_reports_no_modes_rather_than_a_broken_one() {
-    let modes = current_modes(&soc_hdmirx_device(), |_| DvProbe::NoSignal);
+    let modes = current_modes(
+        &soc_hdmirx_device(),
+        |_| DvProbe::NoSignal,
+        no_deliverable_verdict,
+    );
     assert!(caps_for(&modes).is_none());
 }
 
@@ -968,12 +980,112 @@ fn a_uvc_camera_is_never_probed_and_never_rewritten() {
         fake_v4l2_enumerate("image/jpeg", &[(1920, 1080)], &["60/1", "30/1"]),
     ]);
     let probed = std::cell::Cell::new(false);
-    let modes = current_modes(&uvc, |_| {
-        probed.set(true);
-        DvProbe::NoSignal
-    });
+    let modes = current_modes(
+        &uvc,
+        |_| {
+            probed.set(true);
+            DvProbe::NoSignal
+        },
+        no_deliverable_verdict,
+    );
     assert!(!probed.get(), "discrete caps are never worth an ioctl");
     assert_eq!(modes, uvc.caps_entries);
+}
+
+/// The DJI Osmo Pocket 3 as it enumerates on the board: a v4l2 ladder that
+/// advertises 4K at 60, 50 and 48 fps, none of which the camera can stream.
+/// `gstlibuvch264src`'s `2ca3:0023` quirk row excludes exactly those three
+/// (`max_pixel_rate = 248832000`, i.e. 3840×2160×30).
+fn osmo_advertised_ladder() -> DiscoveredDevice {
+    DiscoveredDevice::video("DJIPocket3: OsmoPocket3", "/dev/video1").with_caps_entries(vec![
+        fake_v4l2_enumerate("video/x-h264", &[(3840, 2160)], &["60/1", "50/1", "30/1"]),
+        fake_v4l2_enumerate("video/x-h264", &[(1920, 1080)], &["30/1", "25/1"]),
+    ])
+}
+
+/// What the element answers for that camera: the 4K row keeps only 30 fps.
+fn osmo_deliverable_verdict(_device: &DiscoveredDevice) -> DeliverableModes {
+    DeliverableModes::Accepted(vec![
+        fake_v4l2_enumerate("video/x-h264", &[(3840, 2160)], &["30/1"]),
+        fake_v4l2_enumerate("video/x-h264", &[(1920, 1080)], &["30/1", "25/1"]),
+    ])
+}
+
+/// THE DEFECT, at the layer that publishes it. Discovery walked the raw v4l2
+/// ladder, so `list-devices` advertised 4K@50 for a camera whose own quirk row
+/// guarantees `negotiate()` will refuse it — which is exactly what the operator
+/// hit on 2026-07-30 (twelve requests, twelve `Unable to negotiate common caps`,
+/// and a stream that never started). The element's verdict must reach the wire.
+#[test]
+fn an_undeliverable_mode_never_reaches_the_wire() {
+    let modes = current_modes(
+        &osmo_advertised_ladder(),
+        |_| DvProbe::Unsupported,
+        osmo_deliverable_verdict,
+    );
+    let caps = caps_for(&modes).expect("the camera still has deliverable modes");
+
+    let rate_at = |w: u32, fps: &str| {
+        caps.iter()
+            .any(|c| c.width == Some(w) && c.framerate.as_deref() == Some(fps))
+    };
+
+    assert!(!rate_at(3840, "60/1"), "4K@60 is undeliverable: {caps:?}");
+    assert!(
+        !rate_at(3840, "50/1"),
+        "4K@50 is the rate that lost a stream"
+    );
+    assert!(
+        rate_at(3840, "30/1"),
+        "4K@30 is board-proven and must survive"
+    );
+    assert!(rate_at(1920, "30/1"), "1080p30 must survive");
+    assert!(rate_at(1920, "25/1"), "1080p25 must survive");
+}
+
+/// The same projection through the whole `list-devices` wire mapping, because
+/// `CaptureDevice.caps` — not `current_modes` — is what CeraUI renders the
+/// Encoder dialog's resolution and framerate axes from.
+#[test]
+fn the_list_devices_projection_offers_only_deliverable_modes() {
+    let wire = map_devices_with(
+        &[osmo_advertised_ladder()],
+        |_| DvProbe::Unsupported,
+        osmo_deliverable_verdict,
+    );
+    let caps = wire[0].caps.as_ref().expect("the camera reports modes");
+
+    assert_eq!(
+        wire[0].kind,
+        Some(CaptureDeviceKind::UvcH264),
+        "the row must still classify as a UVC H.264 camera"
+    );
+    assert!(
+        !caps
+            .iter()
+            .any(|c| matches!(c.framerate.as_deref(), Some("60/1") | Some("50/1"))),
+        "no undeliverable rate may reach the wire: {caps:?}"
+    );
+    assert!(
+        caps.iter()
+            .any(|c| c.width == Some(3840) && c.framerate.as_deref() == Some("30/1")),
+        "4K@30 must still be offered: {caps:?}"
+    );
+}
+
+/// The asymmetry that keeps this fix from becoming an outage: when the element
+/// gives NO verdict — the plugin is not installed, or is older than the filter
+/// contract — the advertised ladder stands untouched. Reporting fewer modes than
+/// a camera really has is a worse failure than reporting one too many.
+#[test]
+fn no_verdict_leaves_the_advertised_ladder_alone() {
+    let device = osmo_advertised_ladder();
+    let modes = current_modes(&device, |_| DvProbe::Unsupported, no_deliverable_verdict);
+
+    assert_eq!(
+        modes, device.caps_entries,
+        "an absent capture plugin must not subtract modes"
+    );
 }
 
 /// The whole `list-devices` wire projection with a live signal: the HDMI row
@@ -981,7 +1093,11 @@ fn a_uvc_camera_is_never_probed_and_never_rewritten() {
 /// needs to offer a valid resolution AND framerate in the Encoder dialog.
 #[test]
 fn the_list_devices_projection_carries_the_current_hdmi_signal() {
-    let wire = map_devices_with(&[soc_hdmirx_device()], |_| board_dv_signal());
+    let wire = map_devices_with(
+        &[soc_hdmirx_device()],
+        |_| board_dv_signal(),
+        no_deliverable_verdict,
+    );
     let dev = &wire[0];
     assert_eq!(dev.kind, Some(CaptureDeviceKind::Hdmi));
 
@@ -997,7 +1113,11 @@ fn the_list_devices_projection_carries_the_current_hdmi_signal() {
 /// signal-less state, NOT a mode CeraUI would render as an empty framerate.
 #[test]
 fn the_list_devices_projection_reports_no_modes_when_the_cable_is_out() {
-    let wire = map_devices_with(&[soc_hdmirx_device()], |_| DvProbe::NoSignal);
+    let wire = map_devices_with(
+        &[soc_hdmirx_device()],
+        |_| DvProbe::NoSignal,
+        no_deliverable_verdict,
+    );
     assert_eq!(wire[0].kind, Some(CaptureDeviceKind::Hdmi));
     assert!(wire[0].caps.is_none(), "no signal means no modes");
 }
