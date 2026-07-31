@@ -245,20 +245,25 @@ pub fn stable_identity(device: &DiscoveredDevice) -> Option<String> {
 /// the wrong camera; if that camera exposes no H.264/H.265 format the leg dies
 /// `not-negotiated`, and if it does, the operator streams the wrong picture.
 ///
-/// **`vid:pid` is the only form derivable from what we already know**, and that is
-/// a measured constraint, not a preference: `DiscoveredDevice::serial` carries
+/// **`vid:pid` is the only form derivable from THIS record**, and that is a
+/// measured constraint, not a preference: `DiscoveredDevice::serial` carries
 /// GStreamer's udev-style `ID_SERIAL` (`DJI_DJIPocket3_123456789ABCDEF`), whereas
 /// libuvc matches the bare USB `iSerialNumber` (`123456789ABCDEF`). Passing the
 /// former as `serial:…` is not merely weaker — the element answers
 /// `No UVC device matching "serial:DJI_DJIPocket3_123456789ABCDEF"` and the leg
-/// fails outright. `bus:<bus>:<addr>` needs libusb's runtime bus/address, which the
-/// probe never sees (`PlatformHints::bus` holds the physical port path
+/// fails outright. `bus:<bus>:<addr>` needs libusb's runtime bus/address, which
+/// this record never carries (`PlatformHints::bus` holds the physical port path
 /// `usb-fc880000.usb-1`, a different namespace).
 ///
-/// KNOWN BOUND: two attached cameras of the SAME model share a `vid:pid`, so the
-/// element still picks the first of that pair. That is strictly narrower than
-/// today's "first UVC device of ANY model" and is the most precise selector the
-/// available data supports; widening it needs libuvc's own serial on the probe.
+/// KNOWN BOUND: two attached cameras of the SAME model share a `vid:pid`, so on
+/// this form alone the element still picks the first of that pair.
+///
+/// **This function is the LAST-RESORT tier, not the engine's answer.** Both
+/// sharper forms are derivable — just not from this record — by reading the
+/// device's own USB directory out of `/sys`.
+/// [`uvc_selector::resolve_uvc_selector`](super::uvc_selector::resolve_uvc_selector)
+/// does that at open time and falls back to this function; the engine calls IT.
+/// This one stays pure and hardware-free, which is why it is separate.
 #[must_use]
 pub fn uvc_device_selector(device: &DiscoveredDevice) -> Option<String> {
     let hints = &device.platform_hints;
@@ -369,7 +374,7 @@ fn usb_port_path(hints: &PlatformHints) -> Option<String> {
 }
 
 /// Normalize a USB/PCI hex id (`0x19f7` / `19F7` → `19f7`), dropping an empty one.
-fn normalize_hex_id(id: Option<&str>) -> Option<String> {
+pub(super) fn normalize_hex_id(id: Option<&str>) -> Option<String> {
     let id = id?.trim().trim_start_matches("0x").trim_start_matches("0X");
     (!id.is_empty()).then(|| id.to_ascii_lowercase())
 }

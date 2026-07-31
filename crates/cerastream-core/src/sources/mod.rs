@@ -25,6 +25,7 @@ pub mod physical_group;
 pub mod reconnect;
 pub mod registry;
 pub mod spec;
+pub mod uvc_selector;
 
 #[cfg(feature = "gst")]
 pub mod monitor;
@@ -56,6 +57,7 @@ pub use spec::{
     srt_ingest_uri, InputKind, SourceSpec, SpliceTaps, Tap, SRT_INGEST_DEFAULT_PORT,
     SRT_INGEST_STREAMID,
 };
+pub use uvc_selector::{is_plausible_serial, resolve_uvc_selector};
 
 #[cfg(feature = "gst")]
 pub use monitor::{summarize_caps, DeviceMonitor, MonitorConfig, AUDIO_CARD_EXCLUDES};

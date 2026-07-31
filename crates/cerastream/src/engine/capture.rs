@@ -8,7 +8,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
 use cerastream_core::graph::{self, GraphSpec, Overrides, SourceKind, VideoCodec};
-use cerastream_core::sources::uvc_device_selector;
+use cerastream_core::sources::resolve_uvc_selector;
 use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT};
 use cerastream_hal::{DecoderCodec, HardwareKind};
 use cerastream_ipc::error::EngineError;
@@ -85,13 +85,13 @@ pub(crate) fn libuvc_matched_kind(
     };
     if use_h265 {
         InputKind::UvcH265 {
-            index: uvc_device_selector(device),
+            index: resolve_uvc_selector(device),
             resolution: overrides.resolution,
             framerate: overrides.framerate,
         }
     } else {
         InputKind::UvcH264 {
-            index: uvc_device_selector(device),
+            index: resolve_uvc_selector(device),
             resolution: overrides.resolution,
             framerate: overrides.framerate,
             profile_high: false,
@@ -122,7 +122,7 @@ pub(crate) fn explicit_input_kind(
         // codec matching the output (layer A), never a fixed H.264.
         SourceKind::LibuvcH264 => libuvc_matched_kind(video, device, overrides),
         SourceKind::UvcH265 => InputKind::UvcH265 {
-            index: uvc_device_selector(device),
+            index: resolve_uvc_selector(device),
             resolution,
             framerate,
         },

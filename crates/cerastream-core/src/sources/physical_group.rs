@@ -108,14 +108,26 @@ pub(super) fn group_id_under_root(root: &Path, device: &DiscoveredDevice) -> Opt
     identity_under_root(root, device).group_id
 }
 
+/// The USB **device** directory `device`'s class entry hangs off, or `None` when
+/// it does not sit behind one.
+///
+/// This is the shared first half of every USB-fact derivation: the group key
+/// below reads its basename, and [`super::uvc_selector`] reads the `serial` /
+/// `busnum` / `devnum` attributes out of the same directory at open time. Both
+/// therefore stand on ONE walk with one set of rules, which is why the selector
+/// can never disagree with the group about which physical unit it means.
+#[must_use]
+pub(super) fn usb_device_dir_under_root(root: &Path, device: &DiscoveredDevice) -> Option<PathBuf> {
+    class_link_for(root, device)
+        .and_then(|link| std::fs::canonicalize(link).ok())
+        .and_then(|start| ascend_to_usb_device(&start))
+}
+
 /// The whole walk: class link → canonicalize → ascend to the USB device
 /// directory → key plus diagnostic serial.
 #[must_use]
 pub(super) fn identity_under_root(root: &Path, device: &DiscoveredDevice) -> PhysicalIdentity {
-    let walked = class_link_for(root, device)
-        .and_then(|link| std::fs::canonicalize(link).ok())
-        .and_then(|start| ascend_to_usb_device(&start));
-    let Some(usb_dir) = walked else {
+    let Some(usb_dir) = usb_device_dir_under_root(root, device) else {
         return PhysicalIdentity::default();
     };
     PhysicalIdentity {

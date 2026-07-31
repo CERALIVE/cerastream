@@ -247,7 +247,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Same-codec passthrough graph (no decode/re-encode) | `crates/cerastream-core/src/graph/builder.rs::build_passthrough`; golden fixtures `tests/fixtures/passthrough/` + `crates/cerastream-core/tests/passthrough_fixtures.rs` |
 | Passthrough session mode + eligibility (layers A/B/C) | `crates/cerastream/src/engine.rs` (`SessionMode`, `libuvc_matched_kind`, `static_passthrough_eligibility`, `decide_passthrough`, `probe_gop`, `build_passthrough_session`); see "SAME-CODEC PASSTHROUGH" below |
 | Capture-source builders + hotplug device registry | `crates/cerastream-core/src/sources/` (`spec` builders · `registry` · `monitor` · `alsa_hotplug`) |
-| Which UVC camera `libuvch264src` actually opens (it is NOT `device_path`) | `crates/cerastream-core/src/sources/naming.rs::uvc_device_selector` → `InputKind::UvcH264/UvcH265 { index }` → `SourceSpec::build`'s `index` prop; threaded by `crates/cerastream/src/engine/capture.rs`. See "UVC DEVICE SELECTION" below |
+| Which UVC camera `libuvch264src` actually opens (it is NOT `device_path`) | `crates/cerastream-core/src/sources/uvc_selector.rs::resolve_uvc_selector` (open-time `serial:` → `bus:` → `vid:pid`, over `naming.rs::uvc_device_selector` as the last tier) → `InputKind::UvcH264/UvcH265 { index }` → `SourceSpec::build`'s `index` prop; threaded by `crates/cerastream/src/engine/capture.rs`. See "UVC DEVICE SELECTION" below |
 | Why a UVC camera does NOT go `Lost` while the engine streams from it | `crates/cerastream/src/engine/held_devices.rs` (`releases_v4l2_node` · `held_for` · `merge_held` · `Session::held_devices`); consumed by `engine/capture_rebind.rs::capture_rebind_tick` and `engine.rs::list_devices`. See "LIBUVC-HELD DEVICES" below |
 | ALSA capture-card hotplug (audio only — video hotplug is `v4l2deviceprovider`'s gudev watcher) | `crates/cerastream-core/src/sources/alsa_hotplug.rs`. gst-plugins-base's `alsadeviceprovider` implements ONLY the `probe` vfunc — no `start`/`stop`, so it posts NO bus message ever, and the device image ships no PulseAudio/PipeWire to cover for it. A card appearing after the engine started was invisible for the whole process lifetime. `/proc/asound/cards` + `/proc/asound/pcm` give card PRESENCE; a fresh probe (run only when that set CHANGES) gives DESCRIPTION, normalized through the same `monitor::to_discovered`. Two traps, both regression-tested: **removal is the kernel's call alone** (the provider `snd_pcm_open`s each device, so a card the meter holds is `-EBUSY` and missing from a healthy probe — never evict it), and **the rescan must instantiate the factory's `GType`, not call `factory.get()`** (that returns the cached singleton the monitor already started, whose `devices()` replays the startup list). See ADR-0007 §12. |
 | `GstDevice` property lookup across provider namespaces (driver / bus / path / serial hints) | `crates/cerastream-core/src/sources/props.rs` — every lookup is a CANDIDATE LIST, GStreamer's own provider first (`v4l2.device.*`, `alsa.*`), PipeWire's SPA namespace (`api.v4l2.cap.*`) as fallback. Regression tests drive the REAL `monitor::to_discovered` through a `GstDevice` subclass carrying the exact structure `gstv4l2deviceprovider` emits (`sources::monitor` tests). |
@@ -781,24 +781,60 @@ The two operator-visible faces of the same defect:
   explanation for the ~30 % intermittent `set PLAYING: Element failed to change its
   state` recorded during PR #82's verification.)
 
-`sources::uvc_device_selector(device)` now builds the selector and
+`sources::resolve_uvc_selector(device)` builds the selector and
 `libuvc_matched_kind` / `explicit_input_kind` thread it in; the field is
 `Option<String>`.
 
-**`vid:pid` is the only usable form, and that is measured, not preferred.**
-`DiscoveredDevice::serial` carries GStreamer's udev-style `ID_SERIAL`
-(`DJI_DJIPocket3_123456789ABCDEF`) while libuvc matches the bare USB
+### Three tiers, resolved fresh at every open (2026-07-31)
+
+`vid:pid` alone cannot name ONE unit: two cameras of the same model share it and
+the element takes the first of the pair. `sources::uvc_selector` therefore reads
+the facts the element actually matches on out of the device's own USB directory
+in `/sys` — the same ascent `physical_group` performs — and prefers, in order:
+
+| Tier | Form | Source | Survives a replug? |
+|---|---|---|---|
+| 1 | `serial:<sn>` | USB dir `serial` | yes — any port |
+| 2 | `bus:<busnum>:<devnum>` | USB dir `busnum`/`devnum` | no — valid for THIS open only |
+| 3 | `vid:pid` | `PlatformHints` (`naming::uvc_device_selector`) | yes, but ambiguous |
+
+**Neither sharper tier is derivable from `DiscoveredDevice`, which is why the
+sysfs read exists.** `DiscoveredDevice::serial` carries GStreamer's udev-style
+`ID_SERIAL` (`DJI_DJIPocket3_123456789ABCDEF`) while libuvc matches the bare USB
 `iSerialNumber` (`123456789ABCDEF`) — passing the former is worse than passing
 nothing, because the element answers `No UVC device matching "serial:…"` and the
-leg fails outright (verified on the board). `bus:<bus>:<addr>` needs libusb's
-runtime bus/address, which the probe never sees (`PlatformHints::bus` holds the
-physical port path `usb-fc880000.usb-1`, a different namespace).
+leg fails outright (verified on the board). `PlatformHints::bus` holds the
+physical port path `usb-fc880000.usb-1`, not libusb's runtime bus/address.
 
-**Known bound:** two attached cameras of the SAME model share a `vid:pid`, so the
-element still takes the first of that pair. Strictly narrower than the previous
-"first UVC device of ANY model"; closing it needs libuvc's own serial on the probe.
+**A serial must be BOTH plausible AND provably unique.** Vendors ship placeholder
+and duplicated serials as routine (ADR-0008 §4). Two measured cases from board
+`192.168.78.131`: the Osmo Pocket 3 reports `123456789ABCDEF` (a counting run,
+rejected by shape — no per-vendor table), and root hubs `usb1`/`usb2` BOTH report
+`xhci-hcd.12.auto`, which passes every plausibility heuristic and is still shared.
+So tier 1 additionally requires that exactly ONE device in `/sys/bus/usb/devices`
+reports the string; two devices sharing one plausible serial disqualifies it for
+both. Unprovable uniqueness counts as not unique.
 
-Coverage: `sources::naming` tests (the selector itself, hex normalization, the
+**The walk is verified before it is trusted.** A `/dev/videoN` index is
+reorder-fragile, so the walk can land on hardware that was renumbered onto that
+node since discovery. `idVendor`/`idProduct` are re-read off the directory the
+walk reached and must match the record; a mismatch degrades to tier 3 rather than
+emitting a precise selector for the wrong camera.
+
+**Nothing is cached, and that is the point.** `devnum` is re-assigned on every
+enumeration, so a cached address names a DIFFERENT unit after a replug.
+Resolution runs at open time, off the live `/sys`, and is never written back to
+`DiscoveredDevice`. This is the opposite of `physical_group_id`, which IS cached
+because it is a topology fact that survives re-enumeration.
+
+**Unchanged:** `stable_identity` (the persisted identity) and `physical_group_id`
+(the ADR-0008 group key). This is a transient engine→element handoff only; no
+serial is persisted and none enters the group key.
+
+Coverage: `sources::uvc_selector` tests drive a synthetic `/sys` (dual identical
+cameras on distinct ports, the placeholder-serial fallback, the duplicated-serial
+disqualification, the mismatched-hardware degrade, the replug re-resolution) +
+`sources::naming` tests (the tier-3 selector itself, hex normalization, the
 half-a-pair and no-serial negatives) + `engine::capture_source_tests`
 (`uvc_input_kinds_carry_the_selected_device_selector`,
 `uvc_source_spec_sets_the_libuvch264src_index_property`, and the
@@ -1195,8 +1231,18 @@ was already correct — while the board still negotiated 4K.
   vendor:product** — `libuvch264src` selects by libuvc ordinal, not by
   `device_path`, so an unset selector opens whichever UVC device enumerated first
   and the operator streams (or fails to preview) a camera they did not pick. Build
-  it with `sources::uvc_device_selector`, and never substitute
+  it with `sources::resolve_uvc_selector`, and never substitute
   `DiscoveredDevice::serial` for it (see "UVC DEVICE SELECTION").
+- **Never cache a `bus:<bus>:<addr>` selector across a re-enumeration, and never
+  persist one.** The kernel re-assigns `devnum` on every enumeration, so a stored
+  address silently names whichever unit inherited it after a replug — a precise
+  selector for the wrong camera, which the element opens without complaint.
+  `resolve_uvc_selector` re-reads `/sys` at every open for exactly this reason;
+  do not "optimize" it onto `DiscoveredDevice`.
+- **Never take a USB serial as a selector without proving it unique in the live
+  enumeration.** Plausibility is not enough — board `192.168.78.131` has two root
+  hubs both reporting `xhci-hcd.12.auto`, a string that passes every shape
+  heuristic. Two devices sharing one serial disqualifies it for BOTH.
 - **Never let the preview tap reach an MPP encoder without the format tap** — a `tee`
   strips the encoder's dmabuf pool, and a same-format `videoconvert` stays in
   passthrough and fixes nothing. `MPP_TAP_FORMAT` must stay different from the
