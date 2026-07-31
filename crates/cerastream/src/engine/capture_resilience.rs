@@ -23,6 +23,10 @@ use cerastream_ipc::events::Event;
 use super::capture::{CaptureIntent, CaptureLegBuild};
 use super::capture_rebind::CaptureRebindCtx;
 
+/// Which leg a start makes active once the degrade dropped the signal-less ones,
+/// and whether that choice must be reported as a degraded SELECTION.
+pub(crate) mod capture_start_policy;
+
 /// Whether a capture leg reached PLAYING readiness during pre-flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LegReadiness {
@@ -92,22 +96,6 @@ pub(crate) fn plan_capture_start(outcomes: &[CaptureLegOutcome]) -> CaptureStart
         CaptureStartPlan::Fatal {
             unavailable: signal_less,
         }
-    }
-}
-
-/// Resolve the initial active input after a degrade dropped `degraded` legs. A
-/// requested id that is still available wins; a requested id that degraded (or an
-/// absent request) falls back to the first still-available leg id. `available` is
-/// the ordered id list actually spliced (playable captures then the test legs).
-pub(crate) fn resolve_initial_active(
-    requested: Option<&str>,
-    degraded: &[String],
-    available: &[String],
-) -> Option<String> {
-    match requested {
-        Some(id) if degraded.iter().any(|d| d == id) => available.first().cloned(),
-        Some(id) => Some(id.to_string()),
-        None => available.first().cloned(),
     }
 }
 
@@ -304,6 +292,7 @@ impl CaptureRebindCtx {
             attempts: BTreeMap::new(),
             operator_active,
             identities: ordered.into_iter().collect(),
+            degraded_selected: None,
         }
     }
 
@@ -324,6 +313,18 @@ impl CaptureRebindCtx {
 pub(crate) fn capture_degraded_notice(id: &str, why: &str) -> Event {
     capture_notice(format!(
         "capture input '{id}' unavailable ({why}); streaming continues on remaining inputs"
+    ))
+}
+
+/// The degraded notice for the operator's OWN selection, kept distinct from
+/// [`capture_degraded_notice`] because the two need different operator responses:
+/// a degraded non-selected input is informational, while a degraded SELECTION
+/// means the stream is deliberately NOT going out on that camera and will not
+/// move itself — only the operator can pick another input.
+pub(crate) fn capture_degraded_selected_notice(id: &str, why: &str) -> Event {
+    capture_notice(format!(
+        "selected capture input '{id}' unavailable ({why}); streaming continues \
+         degraded and will NOT switch to another input on its own"
     ))
 }
 
@@ -406,26 +407,6 @@ mod tests {
             CaptureStartPlan::Fatal {
                 unavailable: vec!["hdmi".to_string(), "usb0".to_string()],
             },
-        );
-    }
-
-    #[test]
-    fn requested_active_kept_when_still_available() {
-        let available = vec!["usb0".to_string(), "a".to_string(), "b".to_string()];
-        assert_eq!(
-            resolve_initial_active(Some("usb0"), &["hdmi".to_string()], &available),
-            Some("usb0".to_string()),
-        );
-    }
-
-    #[test]
-    fn degraded_requested_active_repoints_to_first_available() {
-        // Requesting the signal-less HDMI still starts the stream, re-pointed to
-        // the first playable leg (the board-QA "start on the signal-less leg").
-        let available = vec!["usb0".to_string(), "a".to_string(), "b".to_string()];
-        assert_eq!(
-            resolve_initial_active(Some("hdmi"), &["hdmi".to_string()], &available),
-            Some("usb0".to_string()),
         );
     }
 

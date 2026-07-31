@@ -24,7 +24,7 @@ use crate::audio::{resolve_audio_plan, AudioPlan};
 
 use super::audio::audio_actuator_loop;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
-use super::capture_resilience::capture_degraded_notice;
+use super::capture_resilience::{capture_degraded_notice, capture_degraded_selected_notice};
 use super::egress::{egress_loop, EgressWorker};
 use super::encode::{set_encoder_bitrate, streaming_status};
 use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, kbps_to_bps_i32};
@@ -167,6 +167,10 @@ impl Engine {
         // remaining legs, so surface each dropped input as a non-fatal notice
         // (degraded, not dead) once the streaming status is out.
         let degraded = session.degraded_inputs.clone();
+        let degraded_selected = session
+            .rebind
+            .as_ref()
+            .and_then(|c| c.degraded_selected.clone());
         let session_id;
         {
             let mut inner = self.inner.lock();
@@ -188,7 +192,14 @@ impl Engine {
             active_encode,
         ));
         for input in &degraded {
-            self.publish(capture_degraded_notice(input, "no signal at start"));
+            if degraded_selected.as_deref() == Some(input.as_str()) {
+                self.publish(capture_degraded_selected_notice(
+                    input,
+                    "no signal at start",
+                ));
+            } else {
+                self.publish(capture_degraded_notice(input, "no signal at start"));
+            }
         }
 
         Ok(StartResult {

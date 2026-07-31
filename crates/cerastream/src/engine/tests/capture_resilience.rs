@@ -47,6 +47,7 @@ use super::capture_rebind::bus_error::{
     attribute_bus_error, capture_leg_element_name, name_capture_leg_elements,
     named_capture_leg_spec, CaptureErrorRouter,
 };
+use super::capture_rebind::CaptureRebindCtx;
 use super::pipeline::bus_loop;
 use super::{Engine, Session, StreamingLevelTap, OUTPUT_CAPS};
 
@@ -334,6 +335,83 @@ fn signal_less_start_survives_degraded_with_a_playable_leg() {
     assert!(
         !session.legs.iter().any(|l| l.id == "hdmi"),
         "the signal-less leg is not spliced into the graph",
+    );
+    let _ = session.pipeline.set_state(gst::State::Null);
+    session.teardown();
+}
+
+/// Todo 16: the operator EXPLICITLY selected a source and it is signal-less at
+/// start. The stream must not silently continue on a DIFFERENT camera — that is
+/// the "it tries to fall back to HDMI" report: from the operator's seat the
+/// engine quietly streamed something they did not pick. The honest start holds
+/// the neutral placeholder leg, records the selection degraded, and leaves the
+/// other camera spliced so an EXPLICIT switch still works.
+#[test]
+fn selected_source_signal_less_at_start_never_repoints_to_another_camera() {
+    if gst::init().is_err() {
+        eprintln!("SKIP selected_source_signal_less_never_repoints: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&["hdmi"]));
+    *engine.device_registry.lock().unwrap() = registry(vec![
+        DiscoveredDevice::video("USB Capture", "usb"),
+        DiscoveredDevice::video("HDMI", "hdmi"),
+    ]);
+    let mut params = capture_start_params();
+    params.input_id = Some("hdmi".to_string());
+
+    let mut session = engine
+        .build_session(&params)
+        .expect("a degraded SELECTION still builds a live session — degraded, not dead");
+
+    assert_ne!(
+        session.active, "usb",
+        "the selected source degrading must NOT silently repoint the stream onto \
+         another camera the operator never chose",
+    );
+    assert_eq!(
+        session.active, "a",
+        "an honest degraded-selected start holds the neutral placeholder leg",
+    );
+    assert!(
+        session.degraded_inputs.iter().any(|d| d == "hdmi"),
+        "the selected signal-less input is recorded degraded so its return re-promotes it",
+    );
+    assert!(
+        session.legs.iter().any(|l| l.id == "usb" && l.is_capture),
+        "the other camera stays spliced — an EXPLICIT operator switch still reaches it",
+    );
+    let _ = session.pipeline.set_state(gst::State::Null);
+    session.teardown();
+}
+
+/// Todo 16 guard (the branch that MUST NOT change): with NO operator selection
+/// the start is in auto mode, which never promised a specific camera — so a
+/// signal-less first device still fails over to the playable one.
+#[test]
+fn auto_mode_start_still_fails_over_to_the_playable_camera() {
+    if gst::init().is_err() {
+        eprintln!("SKIP auto_mode_start_still_fails_over: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&["hdmi"]));
+    *engine.device_registry.lock().unwrap() = registry(vec![
+        DiscoveredDevice::video("HDMI", "hdmi"),
+        DiscoveredDevice::video("USB Capture", "usb"),
+    ]);
+    let mut params = capture_start_params();
+    params.input_id = None;
+
+    let mut session = engine
+        .build_session(&params)
+        .expect("an auto-mode start builds on the playable camera");
+
+    assert_eq!(
+        session.active, "usb",
+        "auto mode still fails over to the playable camera — only an EXPLICIT \
+         selection is protected from the silent repoint",
     );
     let _ = session.pipeline.set_state(gst::State::Null);
     session.teardown();
@@ -719,6 +797,51 @@ async fn degraded_inputs_publish_a_notice_at_start() {
     assert!(
         saw_notice,
         "start publishes a degraded-input notice for hdmi"
+    );
+}
+
+/// Todo 16 event surface (the control-socket evidence this policy is proven by):
+/// a degraded input that is the operator's OWN selection publishes a notice
+/// DISTINCT from the plain degraded one, stating the stream will not move itself.
+/// A consumer must be able to tell the two apart to render an honest state.
+#[tokio::test]
+async fn a_degraded_selection_publishes_a_distinct_notice_at_start() {
+    let _ = gst::init();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let bus = EventBus::new();
+    engine.set_bus(bus.clone());
+    let mut rx = bus.subscribe();
+    engine.set_test_session_factory(Arc::new(|| {
+        let mut session = Session::fake(Arc::new(ConnectingTransport));
+        session.degraded_inputs = vec!["hdmi".to_string(), "usb1".to_string()];
+        session.rebind = Some(CaptureRebindCtx::fake_degraded_selected("hdmi"));
+        Ok(session)
+    }));
+
+    EngineControl::start(&engine, capture_start_params())
+        .await
+        .expect("a degraded-selection fake session starts");
+
+    let reasons = drain_error_reasons(&mut rx);
+    let selected = reasons
+        .iter()
+        .find(|r| r.contains("hdmi"))
+        .expect("the degraded SELECTION publishes a notice");
+    assert!(
+        selected.contains("selected capture input"),
+        "the selected input's notice names it as the SELECTION, got: {selected}",
+    );
+    assert!(
+        selected.contains("will NOT switch"),
+        "the notice states the stream does not move itself, got: {selected}",
+    );
+    let other = reasons
+        .iter()
+        .find(|r| r.contains("usb1"))
+        .expect("a non-selected degraded input still publishes its plain notice");
+    assert!(
+        !other.contains("selected capture input"),
+        "a degraded NON-selection keeps the plain notice, got: {other}",
     );
 }
 
