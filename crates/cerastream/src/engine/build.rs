@@ -35,7 +35,7 @@ use super::capture::{
     CaptureIntent, CaptureLegBuild,
 };
 use super::capture_rebind::CaptureRebindCtx;
-use super::capture_resilience::resolve_initial_active;
+use super::capture_resilience::capture_start_policy::plan_initial_active;
 use super::devices::capture_video_devices;
 use super::egress::EgressHandles;
 use super::encode::{
@@ -245,11 +245,12 @@ impl Engine {
         let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
         attach_switch_metrics(&switch, &metrics)?;
 
-        // A requested input that degraded re-points to the first still-available
-        // leg (the board-QA "start on the signal-less leg" survives, degraded).
-        let available: Vec<String> = legs.iter().map(|l| l.id.clone()).collect();
-        let initial = resolve_initial_active(params.input_id.as_deref(), &degraded, &available)
-            .unwrap_or_else(|| LEG_A.0.to_string());
+        // Only auto mode fails over; a degraded SELECTION holds the placeholder.
+        let initial_active = plan_initial_active(&legs, params.input_id.as_deref(), &degraded);
+        if let Some(ctx) = rebind.as_mut() {
+            ctx.degraded_selected = initial_active.degraded_selected;
+        }
+        let initial = initial_active.active.unwrap_or_else(|| LEG_A.0.to_string());
         let initial_pad = legs
             .iter()
             .find(|l| l.id == initial)

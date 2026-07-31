@@ -56,6 +56,29 @@ pub(crate) struct CaptureRebindCtx {
     /// Reboot-stable identity per capture leg id, so a degraded id's remembered
     /// identity resolves a renumbered return.
     pub identities: BTreeMap<String, Option<String>>,
+    /// The operator's OWN selection when it degraded at start, so the start
+    /// notice can say the stream is holding rather than silently switching.
+    pub degraded_selected: Option<String>,
+}
+
+#[cfg(test)]
+impl CaptureRebindCtx {
+    /// A minimal context carrying only the start-policy record, for tests that
+    /// drive the start notices on a fake session.
+    pub(crate) fn fake_degraded_selected(id: &str) -> Self {
+        Self {
+            out_caps: String::new(),
+            intent: CaptureIntent::Auto,
+            selected: None,
+            overrides: Overrides::default(),
+            platform: HardwareKind::Generic,
+            video: VideoCodec::H264,
+            attempts: BTreeMap::new(),
+            operator_active: None,
+            identities: BTreeMap::new(),
+            degraded_selected: Some(id.to_string()),
+        }
+    }
 }
 
 impl Session {
