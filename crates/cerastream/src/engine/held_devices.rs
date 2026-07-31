@@ -25,7 +25,7 @@
 //! before — so a genuine unplug of the same camera while it is idle still
 //! surfaces immediately.
 
-use cerastream_core::sources::{DiscoveredDevice, InputKind};
+use cerastream_core::sources::{carry_physical_identity, DiscoveredDevice, InputKind};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::ListDevicesResult;
 
@@ -119,13 +119,20 @@ impl Engine {
 /// The registry entry wins on a collision: while a device is held its node is
 /// normally gone, but a re-enumeration can bring a node back under the same id
 /// mid-session and the fresher record is the registry's.
+///
+/// Fresher is not more complete, though. That re-enumeration ran while libuvc
+/// still had the `uvcvideo` driver detached, so its physical-group walk had no
+/// class entry to start from and answered `None` — and letting that win erases
+/// the group of the very camera the engine is streaming from, unbinding Auto
+/// audio from its ALSA card mid-session.
 pub(crate) fn merge_held(
     mut present: Vec<DiscoveredDevice>,
     held: &[DiscoveredDevice],
 ) -> Vec<DiscoveredDevice> {
     for device in held {
-        if !present.iter().any(|p| p.id == device.id) {
-            present.push(device.clone());
+        match present.iter_mut().find(|p| p.id == device.id) {
+            Some(fresh) => carry_physical_identity(fresh, device),
+            None => present.push(device.clone()),
         }
     }
     present
@@ -196,6 +203,24 @@ mod tests {
             &[DiscoveredDevice::video("DJIPocket3", "/dev/video1")],
         );
         assert_eq!(merged.len(), 2);
+    }
+
+    /// The registry record wins a collision because it is FRESHER — but fresher is
+    /// not more complete. A re-enumeration that lands while libuvc still has the
+    /// camera's `uvcvideo` driver detached carries no physical group at all, and
+    /// letting that win erases the group of the very device the engine is streaming
+    /// from — which unbinds Auto audio from the camera's own ALSA card mid-session.
+    #[test]
+    fn a_group_less_registry_record_never_erases_the_held_devices_group() {
+        let held =
+            DiscoveredDevice::video("DJIPocket3", "/dev/video1").with_physical_group_id("usb:5-1");
+        let merged = merge_held(
+            vec![DiscoveredDevice::video("DJIPocket3", "/dev/video1")],
+            &[held],
+        );
+
+        assert_eq!(merged.len(), 1, "still one row, not a duplicate");
+        assert_eq!(merged[0].physical_group_id.as_deref(), Some("usb:5-1"));
     }
 
     #[test]

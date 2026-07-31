@@ -11,8 +11,11 @@
 //! single-open discipline the video idle preview uses, but with the stricter ack
 //! protocol audio needs.
 
+mod demotion;
+mod reservation;
+
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use cerastream_core::preview::{
     AudioLevel, AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar, MeterSidecarPipeline,
@@ -21,33 +24,10 @@ use cerastream_core::preview::{
 use cerastream_core::sources::DeviceRegistry;
 use cerastream_ipc::events::Event;
 
+use self::demotion::Live;
+use self::reservation::Reservation;
 use super::meter_bridge::{drain_events, observation_to_event};
 use super::meter_select::{alsa_card_key, select_idle_candidates, MeterTarget};
-
-/// How long a candidate may own the ALSA handle without delivering a single sample
-/// before it is demoted. Generous enough for a slow USB card to start (the sidecar's
-/// own open budget is 1500 ms) and short enough that an operator sees the meter
-/// settle on a working card within a couple of seconds of boot or hotplug.
-const SILENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
-
-/// How long the meter stays parked once EVERY candidate has been demoted, before it
-/// re-probes them all. Bounds the open/close churn of a board whose only audio card
-/// is switched off, while still picking that card up on its own once it is switched
-/// on — no operator action, no restart.
-const SILENT_RETRY_WINDOW: Duration = Duration::from_secs(10);
-
-/// Backstop on a launch's device reservation. The engine resolves every start it
-/// begins, so this only exists for the case where it cannot — a caller killed
-/// mid-launch must not strand the meter on a card it would then never reopen.
-/// Comfortably above a real start (the slowest board start measured 5.0 s, and the
-/// builder's own bounds sum to ~7 s) so it never truncates a live launch.
-const LAUNCH_RESERVATION_MAX: Duration = Duration::from_secs(30);
-
-/// A card claimed by an in-flight stream launch.
-struct Reservation {
-    device: String,
-    expires_at: Instant,
-}
 
 /// How the coordinator realizes the idle sidecar for a device. Abstracted behind a
 /// trait so the *selection* policy is exercised against a fake ALSA device — the
@@ -68,35 +48,6 @@ impl SidecarFactory for GstSidecarFactory {
 
     fn open(&mut self, device: &str) -> Option<Self::Sidecar> {
         MeterSidecarPipeline::realize_open(device).ok()
-    }
-}
-
-/// The live meter for one selected device.
-struct Live<S: MeterSidecar> {
-    host: AudioMeterHost<S>,
-    device: String,
-    /// When the sidecar most recently became the confirmed owner. Only time spent
-    /// owning the handle counts toward [`SILENT_PROBE_WINDOW`] — time spent
-    /// streaming or mid-handoff was never this device's chance to deliver a sample.
-    owning_since: Option<Instant>,
-}
-
-impl<S: MeterSidecar> Live<S> {
-    fn note_owner_window(&mut self, now: Instant) {
-        if self.host.is_metering() {
-            self.owning_since.get_or_insert(now);
-        } else {
-            self.owning_since = None;
-        }
-    }
-
-    /// The card opened but was never triggered: it has held the handle for the whole
-    /// probe window without ever delivering a sample.
-    fn is_untriggered(&self, now: Instant) -> bool {
-        !self.host.has_produced_level()
-            && self
-                .owning_since
-                .is_some_and(|since| now.saturating_duration_since(since) >= SILENT_PROBE_WINDOW)
     }
 }
 
@@ -199,32 +150,21 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.resolve_streaming_identity(&candidates);
         self.reconcile(&candidates, now);
         let mut events = Vec::new();
-        let held_for_launch = self
-            .live
-            .as_ref()
-            .is_some_and(|live| self.is_reserved(&live.device) && live.host.is_acquiring());
+        let engine_resolves_handoff = self.engine_resolves_handoff();
         if let Some(live) = self.live.as_mut() {
-            // While the launch holds this card, the LAUNCH resolves the handoff, not
-            // a timer: firing the acquire timeout here reopens the very device the
-            // program pipeline is still opening, which is the race itself. The
-            // reservation's own expiry is the liveness backstop.
-            if !held_for_launch {
+            // While the engine holds a transition open, the ENGINE resolves the
+            // handoff, not a timer: the acquire timeout reopens the device the
+            // program is still opening, and the restore timeout parks the lease so
+            // the next reconcile reopens the device the program is still closing.
+            // Both ARE the race. The reservation's own expiry is the liveness
+            // backstop for a caller that never resolves it.
+            if !engine_resolves_handoff {
                 live.host.tick(now);
             }
             live.note_owner_window(now);
             events = drain_events(&mut live.host, self.streaming_identity.as_deref());
         }
         events
-    }
-
-    fn expire_reservation(&mut self, now: Instant) {
-        if self
-            .reserved
-            .as_ref()
-            .is_some_and(|reserved| now >= reserved.expires_at)
-        {
-            self.reserved = None;
-        }
     }
 
     fn resolve_streaming_identity(&mut self, candidates: &[MeterTarget]) {
@@ -253,13 +193,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         device: Option<&str>,
         now: Instant,
     ) -> Result<Vec<Event>, &'static str> {
-        self.reserved = device
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .map(|device| Reservation {
-                device: device.to_string(),
-                expires_at: now + LAUNCH_RESERVATION_MAX,
-            });
+        self.reserve_launch(device, now);
         let streaming = self.streaming_identity.clone();
         if self.live.is_none() {
             return Ok(Vec::new());
@@ -280,11 +214,11 @@ impl<F: SidecarFactory> AudioMeter<F> {
         }
         let events = drain_events(&mut live.host, streaming.as_deref());
         if let Err(failure) = outcome {
-            self.reserved = None;
+            self.clear_reservation();
             return Err(failure.as_str());
         }
         if unreleased {
-            self.reserved = None;
+            self.clear_reservation();
             return Err(StartFailure::DeviceBusy.as_str());
         }
         Ok(events)
@@ -294,21 +228,20 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// start returns the card to the idle meter; a live one keeps it reserved for the
     /// session, because the program now owns it.
     pub(crate) fn confirm_stream(&mut self, started: bool, now: Instant) -> Vec<Event> {
-        if !started {
-            self.reserved = None;
+        if started {
+            self.promote_reservation_to_session();
+        } else {
+            self.clear_reservation();
         }
         self.with_host(|host| host.confirm_stream_started(started, now))
     }
 
-    /// Whether `device` names the card a launch has reserved.
-    fn is_reserved(&self, device: &str) -> bool {
-        self.reserved
-            .as_ref()
-            .is_some_and(|reserved| alsa_card_key(device) == alsa_card_key(&reserved.device))
-    }
-
-    /// A stream stop began (the program pipeline is tearing down).
+    /// A stream stop began (the program pipeline is tearing down). The card stays
+    /// reserved for the whole teardown, under a fresh backstop: the program holds the
+    /// ALSA handle until it reaches NULL, and the meter reopening it meanwhile is the
+    /// return-leg twin of the launch race.
     pub(crate) fn stream_stopping(&mut self, now: Instant) -> Vec<Event> {
+        self.reserve_teardown(now);
         self.with_host(|host| host.on_stream_stopping(now))
     }
 
@@ -316,7 +249,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// idle sidecar. The reservation is dropped FIRST — the reacquire it triggers is
     /// the very open the reservation exists to forbid, and it is legal now.
     pub(crate) fn stream_released(&mut self, now: Instant) -> Vec<Event> {
-        self.reserved = None;
+        self.clear_reservation();
         self.with_host(|host| host.on_stream_released(now))
     }
 
@@ -386,53 +319,6 @@ impl<F: SidecarFactory> AudioMeter<F> {
         }
     }
 
-    /// Demote a device that has owned the handle for the whole probe window without
-    /// delivering a sample. Gated on `is_idle_stable()` — the same window a device
-    /// swap already requires — so a demotion can never land mid-handoff or while the
-    /// program pipeline owns the device (ADR-0007 §5).
-    fn demote_untriggered_live(&mut self, now: Instant) {
-        let Some(live) = self.live.as_ref() else {
-            return;
-        };
-        if live.host.is_idle_stable() && live.is_untriggered(now) {
-            self.untriggered.insert(live.device.clone());
-        }
-    }
-
-    /// Every candidate has been demoted: there is nothing to meter, so the live host
-    /// parks with a reason (never a frozen level) and the whole set is re-armed after
-    /// a cool-down. Re-arming is safe precisely here — no working device is being
-    /// interrupted — and it is what lets a receiver switched on later be picked up.
-    fn rearm_when_no_candidate_can_deliver(&mut self, candidates: &[MeterTarget], now: Instant) {
-        let all_demoted = !candidates.is_empty()
-            && candidates
-                .iter()
-                .all(|c| self.untriggered.contains(&c.device));
-        if !all_demoted {
-            self.retry_at = None;
-            return;
-        }
-        match self.retry_at {
-            None => self.retry_at = Some(now + SILENT_RETRY_WINDOW),
-            // Dropping the host closes its ALSA handle before `reconcile` opens the
-            // re-probed one, so the re-arm still holds exactly one handle. Deferred
-            // while the lease is mid-handoff or the program owns the device: the
-            // same idle-stable gate every other reselection uses.
-            Some(at)
-                if now >= at
-                    && self
-                        .live
-                        .as_ref()
-                        .is_none_or(|live| live.host.is_idle_stable()) =>
-            {
-                self.untriggered.clear();
-                self.retry_at = None;
-                self.live = None;
-            }
-            Some(_) => {}
-        }
-    }
-
     /// Realize the sidecar for `device` and wrap it in a host, opening it. On a
     /// build failure the meter stays absent (a parked meter would report a phantom
     /// device).
@@ -478,6 +364,7 @@ mod tests {
     use cerastream_core::sources::{DiscoveredDevice, NullSink};
     use cerastream_ipc::events::MeterOwner as WireOwner;
 
+    use super::reservation::LAUNCH_RESERVATION_MAX;
     use super::*;
 
     const TICK: Duration = Duration::from_millis(200);
@@ -850,6 +737,105 @@ mod tests {
         assert!(
             held.borrow().contains(DJI),
             "the backstop returns the card to the meter when no launch ever resolves"
+        );
+    }
+
+    /// The RETURN half of the same handoff, and the residual the launch
+    /// reservation never covered. A real session outlives the launch backstop, so by
+    /// the time the operator stops, nothing is holding the program's card off the
+    /// meter any more — and teardown (thread joins plus a GStreamer NULL transition,
+    /// hundreds of ms on an SBC) is precisely the phase that runs past the lease's
+    /// 1.5 s restore bound. The timer then parks the lease, the very next reconcile
+    /// sees a parked host on a present, unreserved card, and the idle sidecar
+    /// reopens the device the program is still closing.
+    #[test]
+    fn the_meter_never_retakes_the_card_while_the_program_is_still_tearing_down() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-dji", "DJIPocket3")], t0);
+        let (mut meter, _opened, held) =
+            meter_and_held(FakeFactory::default().with(DJI, Card::Producing));
+
+        go_live(&mut meter, &registry, DJI, t0);
+
+        // A session that lasts longer than the launch backstop — which every real
+        // one does.
+        let stop_at = t0 + LAUNCH_RESERVATION_MAX + Duration::from_secs(5);
+        let mut now = t0 + TICK;
+        while now < stop_at {
+            meter.tick(&registry, now);
+            assert!(
+                !held.borrow().contains(DJI),
+                "the meter retook the card while the program was streaming from it"
+            );
+            now += TICK;
+        }
+
+        meter.stream_stopping(stop_at);
+        for i in 1..20 {
+            meter.tick(&registry, stop_at + TICK * i);
+            assert!(
+                !held.borrow().contains(DJI),
+                "the meter reopened the card {} ms into a teardown that has not released it",
+                (TICK * i).as_millis()
+            );
+        }
+
+        meter.stream_released(stop_at + TICK * 20);
+        assert!(
+            held.borrow().contains(DJI),
+            "the idle meter takes the card back once the program has positively released it"
+        );
+    }
+
+    /// The other residual: the meter's live card and the launch's card need not be
+    /// the same one. A candidate that never delivers is demoted and the meter falls
+    /// back to the next card (ADR-0007 §10) — while the program still launches on the
+    /// card the operator's config names. Keying the launch's timer suppression on
+    /// "the live device IS the reserved device" therefore misses the whole demoted
+    /// case: the lease's 3 s acquire bound fires in the middle of a start every real
+    /// board start runs past (4.7 s, 5.0 s measured), reopens the fallback sidecar,
+    /// and the launch's own `confirm_stream` arrives as an out-of-order transition
+    /// the FSM drops. The session then never publishes a single program level — the
+    /// operator watches a live stream with a dead meter.
+    #[test]
+    fn a_launch_from_a_demoted_card_is_still_the_one_that_resolves_the_handoff() {
+        const DEAD: &str = "hw:CARD=dead";
+        const SPARE: &str = "hw:CARD=spare";
+        let t0 = Instant::now();
+        let registry = registry(&[("a-dead", "dead"), ("b-spare", "spare")], t0);
+        let (mut meter, _opened, held) = meter_and_held(
+            FakeFactory::default()
+                .with(DEAD, Card::NeverTriggers)
+                .with(SPARE, Card::Producing),
+        );
+
+        // The first candidate owns the handle without ever delivering, so the meter
+        // demotes it and settles on the spare.
+        run(&mut meter, &registry, t0);
+        assert!(
+            held.borrow().contains(SPARE) && !held.borrow().contains(DEAD),
+            "the meter falls back off the silent card"
+        );
+
+        // The program launches on the card the config names — the demoted one.
+        let t1 = t0 + TICK * 40;
+        meter
+            .begin_stream(Some(DEAD), t1)
+            .expect("sidecar released");
+        for i in 1..25 {
+            meter.tick(&registry, t1 + TICK * i);
+        }
+        let t2 = t1 + TICK * 25;
+        meter.set_streaming_device(Some(DEAD.to_string()));
+        meter.confirm_stream(true, t2);
+
+        let events = meter.note_streaming_level(
+            AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]),
+            t2 + TICK,
+        );
+        assert!(
+            !streaming_levels(&events).is_empty(),
+            "the program's own levels must reach the operator for the whole session"
         );
     }
 

@@ -101,6 +101,32 @@ pub fn same_physical_group(a: Option<&str>, b: Option<&str>) -> bool {
     matches!((a, b), (Some(a), Some(b)) if a == b)
 }
 
+/// Carry the physical facts a RE-observation of the same device lost.
+///
+/// Derivation is supposed to run once, at discovery — but a re-enumeration
+/// re-runs it, and the walk answers `None` whenever the class entry is missing
+/// at that instant. That is not an edge case: it is the whole time libuvc holds
+/// a camera (`uvcvideo` detached, `/sys/class/video4linux/videoN` gone), and a
+/// window in the middle of an otherwise healthy session for a device that
+/// re-registers its node without ever leaving the bus.
+///
+/// So a fresh observation may UPDATE a group id — the unit moved ports and the
+/// new topology is the truth — but it may never ERASE one. Only a real removal,
+/// which drops the record outright, clears it. Without this rule the camera
+/// falls out of its own group mid-session, Auto audio (whose ONLY link from a
+/// camera to its ALSA card is that group) unbinds, and it flaps back one
+/// enumeration later.
+pub fn carry_physical_identity(fresh: &mut DiscoveredDevice, previous: &DiscoveredDevice) {
+    if fresh.physical_group_id.is_none() {
+        fresh
+            .physical_group_id
+            .clone_from(&previous.physical_group_id);
+    }
+    if fresh.hardware_serial.is_none() {
+        fresh.hardware_serial.clone_from(&previous.hardware_serial);
+    }
+}
+
 /// [`physical_group_id`] with an injectable filesystem root — the portability
 /// seam a synthetic sysfs tree drives in unit tests.
 #[must_use]
@@ -313,6 +339,13 @@ mod tests {
         /// `/sys/class/video4linux/<node>/device` → `target`.
         fn video_node(&self, node: &str, target: &Path) {
             self.class_link("sys/class/video4linux", node, target);
+        }
+
+        /// Delete a class entry: the kernel state while `uvcvideo` is detached
+        /// under libuvc, and the window a re-registering device passes through.
+        fn detach_video_node(&self, node: &str) {
+            fs::remove_dir_all(self.root.join("sys/class/video4linux").join(node))
+                .expect("detach video node");
         }
 
         /// `/sys/class/sound/card<number>/{id,device}`.
@@ -598,6 +631,60 @@ mod tests {
         assert!(!same_physical_group(None, Some("usb:5-1")));
         assert!(!same_physical_group(Some("usb:5-1"), Some("usb:5-2")));
         assert!(same_physical_group(Some("usb:5-1"), Some("usb:5-1")));
+    }
+
+    /// The re-derivation hazard at its seam. Same device, same tree; the only
+    /// variable is whether the class entry exists at the instant the walk runs. A
+    /// re-enumeration landing inside that window answers `None`, which is exactly
+    /// why a re-observation may never overwrite a group that was already derived.
+    #[test]
+    fn a_walk_that_lands_while_the_node_is_detached_answers_none() {
+        let tree = SysfsTree::new("detached-node");
+        let interface = tree.usb_interface("5-1", "5-1:1.0", Some(PLACEHOLDER_SERIAL));
+        tree.video_node("video1", &interface);
+        let camera = DiscoveredDevice::video("DJI Osmo Pocket 3", "/dev/video1");
+
+        assert_eq!(tree.group_of(&camera).as_deref(), Some("usb:5-1"));
+        tree.detach_video_node("video1");
+        assert_eq!(
+            tree.group_of(&camera),
+            None,
+            "the walk has no class entry to start from and cannot answer"
+        );
+    }
+
+    /// Replug stability, the ENGINE-side claim behind Auto audio's join: a device
+    /// that leaves the bus and returns on the SAME port derives the IDENTICAL key,
+    /// so a join formed before the replug is the same join after it. The key is
+    /// pure topology, so this holds without any record surviving the gap — which is
+    /// what makes carrying a group forward across a re-observation safe rather than
+    /// merely convenient.
+    #[test]
+    fn a_replug_at_the_same_port_yields_the_identical_group_key() {
+        let tree = SysfsTree::new("replug");
+        let camera = DiscoveredDevice::video("DJI Osmo Pocket 3", "/dev/video1");
+        let audio = alsa_device("Pocket3", "hw:1,0");
+
+        let video_if = tree.usb_interface("5-1", "5-1:1.0", Some(PLACEHOLDER_SERIAL));
+        let audio_if = tree.usb_interface("5-1", "5-1:3.0", Some(PLACEHOLDER_SERIAL));
+        tree.video_node("video1", &video_if);
+        tree.sound_card(1, "Pocket3", &audio_if);
+        let before = (tree.group_of(&camera), tree.group_of(&audio));
+        assert!(same_physical_group(
+            before.0.as_deref(),
+            before.1.as_deref()
+        ));
+
+        tree.detach_video_node("video1");
+        // Back on the same port: the kernel rebuilds the very same topology token.
+        let video_if = tree.usb_interface("5-1", "5-1:1.0", Some(PLACEHOLDER_SERIAL));
+        tree.video_node("video1", &video_if);
+
+        assert_eq!(
+            (tree.group_of(&camera), tree.group_of(&audio)),
+            before,
+            "a replug into the same port must not move either personality's group"
+        );
     }
 
     #[test]
