@@ -6,7 +6,10 @@
 //! selected capture device. The director in [`super::preview_leg`] injects this
 //! builder and consumes its [`IdleBuildOutcome`].
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -152,6 +155,7 @@ pub(crate) fn attach_preview_publisher(
 fn attach_mse_preview_publisher(
     sink: &gst_app::AppSink,
     publisher: broadcast::Sender<PreviewEvent>,
+    init_slot: Option<Arc<Mutex<Option<CodecConfig>>>>,
 ) {
     let segmenter = std::sync::Mutex::new(Fmp4Segmenter::default());
     sink.set_property("emit-signals", false);
@@ -174,10 +178,14 @@ fn attach_mse_preview_publisher(
                             let Some(mime) = mse_mime_from_init(&init_segment) else {
                                 continue;
                             };
-                            let _ = publisher.send(PreviewEvent::Config(CodecConfig::Mse {
-                                mime,
-                                init_segment,
-                            }));
+                            let config = CodecConfig::Mse { mime, init_segment };
+                            // `mp4mux` emits this once per session; a dial arriving
+                            // after it must be handed this copy or it never opens a
+                            // `SourceBuffer` (`PreviewActivation::Resumed`).
+                            if let Some(slot) = &init_slot {
+                                *slot.lock() = Some(config.clone());
+                            }
+                            let _ = publisher.send(PreviewEvent::Config(config));
                         }
                         Fmp4Unit::Segment(bytes) => {
                             let _ = publisher.send(PreviewEvent::MseSegment(bytes));
@@ -197,10 +205,11 @@ fn attach_mse_preview_publisher(
 /// preview fully working (MSE clients just see no video).
 fn start_mse_muxer(
     publisher: &broadcast::Sender<PreviewEvent>,
+    init_slot: Option<Arc<Mutex<Option<CodecConfig>>>>,
 ) -> Option<(IdleMseMuxer, gst_app::AppSrc)> {
     let muxer = IdleMseMuxer::start(&mse_muxer_spec()).ok()?;
     if let Some(mse_sink) = muxer.sink() {
-        attach_mse_preview_publisher(&mse_sink, publisher.clone());
+        attach_mse_preview_publisher(&mse_sink, publisher.clone(), init_slot);
     }
     let src = muxer.src();
     Some((muxer, src))
@@ -214,8 +223,9 @@ fn start_mse_muxer(
 pub(crate) fn attach_session_preview_publisher(
     leg: &mut PreviewLeg,
     publisher: broadcast::Sender<PreviewEvent>,
+    init_slot: Arc<Mutex<Option<CodecConfig>>>,
 ) {
-    let mse_src = start_mse_muxer(&publisher).map(|(muxer, src)| {
+    let mse_src = start_mse_muxer(&publisher, Some(init_slot)).map(|(muxer, src)| {
         leg.set_mse_muxer(muxer);
         src
     });
@@ -270,7 +280,9 @@ pub(crate) fn build_idle_preview_pipeline(
     };
     // Stand up the sidecar MSE muxer so an MSE-tier client is served fMP4; the
     // idle pipeline owns its lifetime (torn down together).
-    let mse_src = start_mse_muxer(publisher).map(|(muxer, src)| {
+    // No slot: the idle pipeline is rebuilt on every activation, so it always
+    // publishes a fresh init and has nothing to replay.
+    let mse_src = start_mse_muxer(publisher, None).map(|(muxer, src)| {
         pipeline.set_mse_muxer(muxer);
         src
     });
@@ -941,7 +953,8 @@ mod tests {
         // the sidecar MSE muxer and wires it to the program-tap leg.
         let mut leg = PreviewLeg::from_pipeline(&pipeline).expect("preview leg present");
         let (publisher, mut rx) = broadcast::channel(256);
-        attach_session_preview_publisher(&mut leg, publisher);
+        let init_slot: Arc<Mutex<Option<CodecConfig>>> = Arc::new(Mutex::new(None));
+        attach_session_preview_publisher(&mut leg, publisher, Arc::clone(&init_slot));
 
         let mut iter = pipeline.iterate_elements();
         while let Ok(Some(e)) = iter.next() {
@@ -981,6 +994,13 @@ mod tests {
         assert!(
             mse_segment,
             "active-session preview must emit MSE media segments mid-stream"
+        );
+        // `mp4mux` emits `ftyp`+`moov` once per session, so this captured copy is
+        // the ONLY init a dial arriving later in the same stream can be given.
+        assert!(
+            matches!(*init_slot.lock(), Some(CodecConfig::Mse { .. })),
+            "the session publisher must capture its init segment for the dials that \
+             arrive after `mp4mux` has already emitted it"
         );
     }
 }

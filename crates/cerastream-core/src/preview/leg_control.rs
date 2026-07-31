@@ -3,6 +3,8 @@
 //! client, the activation outcome, and the [`LegControl`] hook the gst director
 //! implements. Pure — no tokio, no GStreamer.
 
+use super::framing::CodecConfig;
+
 /// A typed reason the on-demand idle preview could not produce frames for a
 /// connecting client. Emitted as a `{"type":"preview-error","reason":...}` text
 /// frame on the same control channel as `codec-config`; CeraUI (Todo 11) switches
@@ -50,10 +52,32 @@ impl PreviewSourceFailure {
 }
 
 /// The outcome of activating the shared preview leg for a connecting consumer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewActivation {
-    /// Frames are (or will shortly be) produced — nothing to tell the client.
+    /// A publisher this activation STARTED is (or will shortly be) producing. It
+    /// publishes its own decoder init, so there is nothing to replay and nothing
+    /// to tell the client.
     Active,
+    /// The publisher was ALREADY running and this activation merely re-opened the
+    /// gate in front of it — a live stream's program tap, whose sidecar `mp4mux`
+    /// emits `ftyp`+`moov` exactly ONCE per session.
+    ///
+    /// Such a publisher never publishes a second init, so a consumer that arrives
+    /// after the first one is on the wire has no way to obtain it: `broadcast`
+    /// does not replay to a late subscriber, and the server's own per-tier cache
+    /// is deliberately cleared on every activation (a REBUILT publisher's cached
+    /// init would describe a pipeline that no longer exists). The activation
+    /// therefore carries the init the live publisher already published — the only
+    /// copy whose lifetime is provably that of the publisher itself.
+    ///
+    /// `None` when the live publisher has not published one yet: a fresh init is
+    /// already on its way to every subscriber, so there is nothing to replay.
+    ///
+    /// Without this, MSE is dead for the whole session after its first dial —
+    /// `sent_config` is settable only by an explicit `Config`, so every fMP4
+    /// segment is dropped and the viewer hangs with no error to descend on.
+    /// WebCodecs hides the defect by rebuilding its config from the next keyframe.
+    Resumed(Option<CodecConfig>),
     /// A typed failure the server emits to the client as a `preview-error` frame.
     Failed(PreviewSourceFailure),
 }

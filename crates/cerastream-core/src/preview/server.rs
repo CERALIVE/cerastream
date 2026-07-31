@@ -17,6 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
+use super::config_cache::ConfigCache;
 use super::framing::{encode_au_frame, AccessUnit, CodecConfig};
 use super::leg_control::{LegControl, NoopLeg, PreviewActivation, PreviewSourceFailure};
 use super::levels::AudioLevel;
@@ -78,47 +79,6 @@ impl CodecConfig {
             (CodecConfig::WebCodecs { .. }, PreviewTier::WebCodecs)
                 | (CodecConfig::Mse { .. }, PreviewTier::Mse)
         )
-    }
-}
-
-/// The decoder-init message the RUNNING leg published, replayed to consumers that
-/// join it warm.
-///
-/// `broadcast` never replays to a receiver that subscribed late, and a leg
-/// publishes its `Config` once, at start. WebCodecs survives that — [`render_au`]
-/// rebuilds a config from the next keyframe — but MSE has no such path: its
-/// `sent_config` can ONLY be set by an explicit `Config`, so a warm joiner drops
-/// every fMP4 segment and hangs on "Connecting…" with no error.
-///
-/// Cleared when the leg is (re)activated and when it is torn down, so a cached
-/// config can never outlive the pipeline that produced it.
-///
-/// [`render_au`]: PreviewServer::render_au
-#[derive(Debug, Default)]
-struct ConfigCache {
-    webcodecs: Option<CodecConfig>,
-    mse: Option<CodecConfig>,
-}
-
-impl ConfigCache {
-    fn record(&mut self, cfg: &CodecConfig) {
-        match cfg {
-            CodecConfig::WebCodecs { .. } => self.webcodecs = Some(cfg.clone()),
-            CodecConfig::Mse { .. } => self.mse = Some(cfg.clone()),
-        }
-    }
-
-    fn take_for(&self, tier: PreviewTier) -> Option<CodecConfig> {
-        match tier {
-            PreviewTier::WebCodecs => self.webcodecs.clone(),
-            PreviewTier::Mse => self.mse.clone(),
-            PreviewTier::Webrtc => None,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.webcodecs = None;
-        self.mse = None;
     }
 }
 
@@ -256,36 +216,12 @@ impl PreviewServer {
         // receiver exists — subscribing after `activate` raced the very config this
         // connection needs, which is why a COLD start failed intermittently.
         let mut rx = self.tx.subscribe();
-        let mut sent_config = false;
         let mut seen_keyframe = false;
         let mut level_seq = 0u64;
 
-        // Activation may build and start a standalone idle-preview pipeline (Todo
-        // 58) — a blocking gst operation — so run it OFF the tokio worker and
-        // outside the registry lock, keeping every other preview connection
-        // answerable while it builds. A typed failure surfaces to this client.
-        if activate {
-            self.config_cache.lock().clear();
-            let leg = Arc::clone(&self.leg);
-            let applied = applied.clone();
-            if let Ok(PreviewActivation::Failed(reason)) =
-                tokio::task::spawn_blocking(move || leg.activate(applied.as_deref())).await
-            {
-                // Un-latch: a same-source re-dial (the ladder's descend, inside the
-                // teardown debounce) would otherwise skip activation and be served
-                // SILENCE instead of this reason — the endless "Connecting…".
-                self.shared.lock().leg_active = false;
-                let _ = write.send(Message::text(reason.to_json())).await;
-            }
-        } else {
-            // Warm rejoin: the running leg already published its config and will
-            // not publish another, so replay it or this consumer is served nothing.
-            let cached = self.config_cache.lock().take_for(tier);
-            if let Some(cfg) = cached {
-                sent_config = true;
-                let _ = write.send(Message::text(cfg.to_json())).await;
-            }
-        }
+        let (mut sent_config, mut reported) = self
+            .open_consumer(&mut write, tier, applied, activate)
+            .await;
 
         // WebRTC runs its own offer/answer + trickle-ICE signaling loop over this
         // same WS (ADR-0006 §2) instead of the media render loop; it shares the leg
@@ -312,6 +248,8 @@ impl PreviewServer {
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_pong = Instant::now();
         let mut ping_seq = 0u64;
+        let init_deadline = tokio::time::sleep(self.timings.init_deadline);
+        tokio::pin!(init_deadline);
 
         loop {
             tokio::select! {
@@ -343,6 +281,14 @@ impl PreviewServer {
                         Some(Ok(_)) => {}
                     }
                 }
+                // A tier still without its decoder init here renders nothing and,
+                // before this, said nothing either. Report it so the ladder can
+                // descend instead of the client waiting on "Connecting…" forever.
+                _ = &mut init_deadline, if !sent_config && !reported => {
+                    reported = true;
+                    let frame = PreviewSourceFailure::PipelineFailed.to_json();
+                    let _ = write.send(Message::text(frame)).await;
+                }
                 _ = ping.tick() => {
                     if last_pong.elapsed() > self.timings.pong_deadline {
                         break;
@@ -361,6 +307,63 @@ impl PreviewServer {
 
         self.finish_session(&session_id).await;
         Ok(())
+    }
+
+    /// Bring the leg up for a connecting consumer and open its tier: replay the
+    /// decoder init when one already exists, or report a typed activation failure.
+    /// Returns `(sent_config, reported)` — whether the tier is open, and whether a
+    /// `preview-error` has already gone out (so the init deadline stays quiet).
+    ///
+    /// Activation may build and start a standalone idle-preview pipeline (Todo 58)
+    /// — a blocking gst operation — so it runs OFF the tokio worker and outside the
+    /// registry lock, keeping every other preview connection answerable.
+    ///
+    /// The caller MUST have subscribed to the bus before calling this: a leg
+    /// publishes its `Config` as soon as it starts producing, and `broadcast` drops
+    /// anything sent before the receiver exists.
+    async fn open_consumer<S>(
+        self: &Arc<Self>,
+        write: &mut S,
+        tier: PreviewTier,
+        applied: Option<String>,
+        activate: bool,
+    ) -> (bool, bool)
+    where
+        S: SinkExt<Message> + Unpin,
+    {
+        if !activate {
+            // Warm rejoin: the running leg already published its config and will
+            // not publish another, so replay it or this consumer is served nothing.
+            let Some(cfg) = self.config_cache.lock().take_for(tier) else {
+                return (false, false);
+            };
+            let _ = write.send(Message::text(cfg.to_json())).await;
+            return (true, false);
+        }
+        self.config_cache.lock().clear();
+        let leg = Arc::clone(&self.leg);
+        match tokio::task::spawn_blocking(move || leg.activate(applied.as_deref())).await {
+            Ok(PreviewActivation::Failed(reason)) => {
+                // Un-latch: a same-source re-dial (the ladder's descend, inside the
+                // teardown debounce) would otherwise skip activation and be served
+                // SILENCE instead of this reason — the endless "Connecting…".
+                self.shared.lock().leg_active = false;
+                let _ = write.send(Message::text(reason.to_json())).await;
+                (false, true)
+            }
+            // An already-running publisher never republishes its init, so the
+            // activation carries it ([`PreviewActivation::Resumed`]). Cache it too,
+            // so consumers joining this same span are opened as well.
+            Ok(PreviewActivation::Resumed(Some(cfg))) => {
+                self.config_cache.lock().record(&cfg);
+                if !cfg.matches_tier(tier) {
+                    return (false, false);
+                }
+                let _ = write.send(Message::text(cfg.to_json())).await;
+                (true, false)
+            }
+            _ => (false, false),
+        }
     }
 
     /// Release a connection's shared-leg session slot and, if it was the last

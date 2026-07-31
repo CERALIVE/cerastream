@@ -21,14 +21,24 @@ const PREVIEW_PONG_DEADLINE: Duration = Duration::from_secs(10);
 /// stacked server-side grace (Todo 10 item 5: single-owner teardown).
 const IDLE_TEARDOWN_DEBOUNCE: Duration = Duration::from_secs(2);
 
+/// How long a consumer may wait for its decoder init before the server reports
+/// that the tier could not be initialised. A healthy leg delivers one in ~300 ms
+/// (measured on a Rock 5B+, both tiers), so this is ~16× headroom: it fires only
+/// when the init is genuinely never coming. Silence past this point is the one
+/// forbidden preview outcome — an operator stuck on "Connecting…" forever with
+/// nothing for the tier ladder to descend on.
+const PREVIEW_INIT_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Per-connection preview timing knobs (server ping cadence, pong deadline, idle
-/// teardown debounce). Production uses [`PreviewTimings::default`]; tests inject
-/// short values to exercise eviction and teardown deterministically.
+/// teardown debounce, decoder-init deadline). Production uses
+/// [`PreviewTimings::default`]; tests inject short values to exercise eviction,
+/// teardown and the init deadline deterministically.
 #[derive(Debug, Clone, Copy)]
 pub struct PreviewTimings {
     pub ping_interval: Duration,
     pub pong_deadline: Duration,
     pub teardown_debounce: Duration,
+    pub init_deadline: Duration,
 }
 
 impl Default for PreviewTimings {
@@ -37,6 +47,7 @@ impl Default for PreviewTimings {
             ping_interval: PREVIEW_PING_INTERVAL,
             pong_deadline: PREVIEW_PONG_DEADLINE,
             teardown_debounce: IDLE_TEARDOWN_DEBOUNCE,
+            init_deadline: PREVIEW_INIT_DEADLINE,
         }
     }
 }
