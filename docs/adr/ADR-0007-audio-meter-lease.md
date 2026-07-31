@@ -230,6 +230,44 @@ pass into `BusDrain { errored, level }`; reopening flushes both classifications 
 dead handle's stale messages cannot make its replacement look healthy. Future sidecar
 consumers must route through that shared drain rather than add another filtered pop.
 
+#### 5.2 A launch RESERVES its card; releasing it is only half a handoff (2026-07-30)
+
+The lease releases the sidecar's handle before the program graph opens it, and it
+does so synchronously and fail-closed. That orders the *release*, not the *window
+after it* — and the selection layer above the lease (§10/§11) reconciles on every
+engine tick with no knowledge that a start is in flight. So the sidecar could
+release the card correctly and the very next reconcile could take it straight back,
+while the program's ALSA pre-flight was still opening it. On hardware this failed
+0/5 and 2/5 launches with `audio-device-unavailable: ALSA capture device
+'hw:CARD=DJIPocket3' is busy or unavailable` — the engine losing a race against its
+own meter.
+
+**Decision: a stream launch RESERVES the ALSA card it will open, for the whole
+launch, and the idle meter treats a reserved card as ineligible.** The reservation
+is taken *before* the release, on every path including the one where the meter holds
+no sidecar at all (a bare release is a no-op there, and the next reconcile was free
+to claim the card). A reserved card is not a §10 candidate, is never opened by the
+coordinator's device build, and is not re-entered by the parked-host recovery.
+
+Two consequences follow that are not obvious:
+
+- **The `Acquiring` timeout must not fire while the reservation stands.** Its action
+  is `ReopenSidecar` — precisely the re-acquisition the reservation forbids — and a
+  real board start (4.7 s, 5.0 s measured) runs past the 3 s bound, so the timer was
+  reopening the sidecar *mid-launch* as a matter of course. While a launch holds the
+  card, the launch resolves the handoff; the timer does not.
+- **The reservation therefore needs its own liveness backstop.** The engine resolves
+  every start it begins (`confirm_stream(false)` on every failure path,
+  `stream_released` after teardown), but a caller killed mid-launch must not strand
+  the meter on a card it would never reopen. The reservation expires after 30 s —
+  comfortably above any real start, and bounded.
+
+The lease FSM is untouched: this is a rule in the selection layer ABOVE it, which is
+where the defect was. `AudioMeterHost` gains only two read-only predicates
+(`holds_device`, `is_acquiring`) so the coordinator can ask the device layer whether
+a lease-acked release actually happened, and fail the start closed if it did not
+rather than handing the program a card the meter still holds.
+
 ### 6. Generation fence — stale acks from superseded attempts are dropped
 
 **Decision: every accepted transition increments a `generation` counter. Each

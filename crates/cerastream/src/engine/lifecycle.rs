@@ -20,6 +20,8 @@ use cerastream_ipc::messages::{
 };
 use cerastream_transport::PAYLOAD_FULL;
 
+use crate::audio::{resolve_audio_plan, AudioPlan};
+
 use super::audio::audio_actuator_loop;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::capture_resilience::capture_degraded_notice;
@@ -87,10 +89,12 @@ impl Engine {
             ));
         }
         // Release the always-on audio meter's idle sidecar BEFORE the program graph
-        // opens the same ALSA device (ADR-0007 acknowledged handoff). A failure here
-        // is typed `audio.device_busy` — the sidecar could not be confirmed released,
-        // so opening the program audio leg would race into an EBUSY.
-        if let Err(code) = self.audio_meter_begin_stream() {
+        // opens the same ALSA device (ADR-0007 acknowledged handoff), naming the card
+        // so the meter holds it reserved for the whole launch instead of being free to
+        // retake it a tick later. A failure here is typed `audio.device_busy` — the
+        // sidecar could not be confirmed released, so opening the program audio leg
+        // would race into an EBUSY.
+        if let Err(code) = self.audio_meter_begin_stream(planned_alsa_device(&params).as_deref()) {
             return Err(fail_idle(self, EngineError::Internal(code.to_string())));
         }
         let mut session = match self.make_session(&params) {
@@ -335,5 +339,24 @@ impl Engine {
             ctx: self.egress_ctx(),
         };
         session.egress_thread = Some(thread::spawn(move || egress_loop(worker)));
+    }
+}
+
+/// The ALSA capture card this start will open, or `None` when it opens none
+/// (silence, disabled, or network-embedded audio).
+///
+/// Resolved from the SAME [`resolve_audio_plan`] the builder uses, so the card the
+/// meter reserves and the card the program later probes cannot diverge. `is_network`
+/// is irrelevant here: it only ever chooses between two non-device plans, and every
+/// one of those reserves nothing.
+fn planned_alsa_device(params: &StartParams) -> Option<String> {
+    let audio = params.audio.as_ref();
+    match resolve_audio_plan(
+        audio.and_then(|a| a.mode),
+        audio.and_then(|a| a.device.as_deref()),
+        false,
+    ) {
+        Ok(AudioPlan::Device { device }) => Some(device),
+        _ => None,
     }
 }
