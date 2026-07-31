@@ -164,6 +164,7 @@ pub(crate) fn reconnect_step(ctx: &EgressCtx) -> Option<ReconnectOutcome> {
                  liveness — deferring to the watchdog restart"
                     .to_string(),
             ),
+            selected: false,
         });
     }
     Some(outcome)

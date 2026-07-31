@@ -290,6 +290,7 @@ fn emit_events(e: &mut Emitter) {
             code: ProcessErrorCode::SrtConnectFailed,
             source: ProcessErrorSource::Engine,
             reason: Some("connection timed out".into()),
+            selected: false,
         }),
     );
     e.event(

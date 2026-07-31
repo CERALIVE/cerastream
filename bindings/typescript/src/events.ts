@@ -122,6 +122,7 @@ export const runtimeErrorEventSchema = z.object({
 	code: processErrorCodeSchema, // Tier 2 (errors.ts)
 	source: processErrorSourceSchema,
 	reason: z.string().optional(), // structured replacement for the stderr <reason>
+	selected: z.boolean().optional(), // additive (0.11.0): the degraded input is the operator's OWN selection, so the stream will not move itself and only they can pick another — a materially different operator response than a degraded non-selected input, and one to branch on rather than string-match. Absent ⇒ false
 });
 /** Payload of a {@link runtimeErrorEventSchema} event. */
 export type RuntimeErrorEvent = z.infer<typeof runtimeErrorEventSchema>;

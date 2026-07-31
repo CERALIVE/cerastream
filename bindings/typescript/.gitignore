@@ -1,3 +1,6 @@
 node_modules/
 dist/
 *.tsbuildinfo
+
+# `npm pack` output — the publish candidate is a build artifact, never a commit
+*.tgz

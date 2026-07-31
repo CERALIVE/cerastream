@@ -30,6 +30,68 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
+## [2026.7.5] — 2026-07-31
+
+The single sanctioned publish for the device-platform wave-4 effort. `SCHEMA_VERSION`
+`0.10.0` → `0.11.0`, carrying one coherent capability — an operator can finally pick
+*which* mode a dual-format camera runs in — plus two honesty fields that stop the UI
+from having to guess at a capture fault. All additive within protocol major
+`cerastream-ipc/1` (ADR-0002 §4): every prior export is frozen, `V1_METHODS` stays at
+eight, `EVENT_TOPICS` stays at nine, and a consumer that sends none of the new fields
+is byte-compatible with 2026.7.4.
+
+### Added — per-device capture modes
+
+- **`captureModeSchema`** / **`captureDeviceSchema.modes`** (optional array) — every
+  startable mode family of one device, each carrying its OWN caps ladder.
+
+  A capture device is not necessarily one format family. The DJI Osmo Pocket 3
+  exposes H.264 **and** MJPEG on the same `/dev/video1` node — selection is a
+  `VIDIOC_S_FMT` pixelformat choice, not a different node. The scalar `kind` can
+  only name one family, so a dual-format camera was classified `uvc_h264` by
+  precedence and its MJPEG ladder was **visible but impossible to start**.
+
+  The ladders stay separate because merging them lies: on the Osmo, H.264 reaches
+  4K at 60/50/48 fps while MJPEG tops out at 30, so a union would advertise 4K60
+  MJPEG — a mode the device cannot deliver. `kind` is unchanged and remains the
+  highest-precedence family, which is always `modes[0]`.
+
+- **`cerastreamConfigSchema.input_mode`** and **`changeConfigParamsSchema.input_mode`**
+  (optional `CaptureDeviceKind`) — the family to capture in, naming a
+  `modes[].pipeline_kind`. Absent ⇒ the engine's precedence pick
+  (`h265` → `h264` → `mjpeg` → `raw`). This is the only way to reach the
+  non-precedence family; a family the device does not expose is a typed
+  `cerastream.params.invalid`, never a silent fallback.
+
+  Mid-stream it is a real transaction, not a rebuild: libuvc detaches `uvcvideo`,
+  so the `/dev/videoN` node the MJPEG leg needs does not exist until the hold is
+  released, and it returns asynchronously and possibly renumbered. The engine runs
+  release → re-enumeration barrier → open, and rolls back honestly with
+  `reason: mode_barrier_timeout` when the barrier expires.
+
+- **`ENGINE_FEATURES`** gains `input-mode`, so a caller negotiates fail-closed
+  rather than having an older engine silently ignore the field.
+
+### Added — capture-fault honesty
+
+- **`runtimeErrorEventSchema.selected`** (`boolean`, optional; absent ⇒ `false`) —
+  the degraded input is the operator's OWN selection, so the stream is deliberately
+  not going out on the camera they picked and will not move itself; only they can
+  choose another input. A degraded *non-selected* input is merely informational.
+  The two notices already read differently, but prose is not a contract — this makes
+  the distinction a field a consumer can branch on.
+
+- **`processErrorCodeSchema`** gains `capture_unrecoverable`, with
+  **`captureUnrecoverableReasonSchema`** naming why
+  (`node_absent_reprobe_disabled`, `reprobe_no_reenumeration`,
+  `reprobe_identity_changed`, `reprobe_node_still_absent`, `reprobe_unavailable`).
+
+  Terminal, unlike `capture_video_error`: the device is still on the bus but the
+  engine has exhausted recovery, so a UI that keeps showing "reconnecting" is
+  lying to the operator. The published client's event union is closed and silently
+  drops codes it does not know, so shipping the schema is what lets the engine's
+  surfacing reach CeraUI at all.
+
 ## [2026.7.4] — 2026-07-28
 
 The single sanctioned publish for the device-quality wave-3 effort, carrying three

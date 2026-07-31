@@ -19,6 +19,7 @@ import {
 	audioLevelEventSchema,
 	configChangeEventSchema,
 	EVENT_TOPICS,
+	runtimeErrorEventSchema,
 	statusEventSchema,
 } from "../src/events.js";
 import {
@@ -731,5 +732,34 @@ describe("0.11.0 per-device capture mode contract (Todo 18)", () => {
 
 	test("the input-mode feature is advertised for fail-closed negotiation", () => {
 		expect([...ENGINE_FEATURES]).toContain("input-mode");
+	});
+});
+
+describe("0.11.0 degraded-SELECTION additive contract (Todo 16)", () => {
+	// The two degraded notices carry different operator meanings — "one of several
+	// inputs is down" versus "the camera you picked is down and the stream will not
+	// move itself" — and prose is not a contract a consumer may branch on.
+	test("selected is machine-readable on the error event", () => {
+		const degradedSelection = runtimeErrorEventSchema.parse({
+			type: "error",
+			seq: 4,
+			code: "capture_video_error",
+			source: "engine",
+			reason:
+				"selected capture input 'hdmi' unavailable (no signal at start); streaming continues degraded and will NOT switch to another input on its own",
+			selected: true,
+		});
+		expect(degradedSelection.selected).toBe(true);
+	});
+
+	test("selected is absent-means-false, so a 0.10.0 producer still parses", () => {
+		const plainDegraded = runtimeErrorEventSchema.parse({
+			type: "error",
+			seq: 5,
+			code: "capture_video_error",
+			source: "engine",
+			reason: "capture input 'usb1' unavailable (device vanished mid-stream)",
+		});
+		expect(plainDegraded.selected).toBeUndefined();
 	});
 });

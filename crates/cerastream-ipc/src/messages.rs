@@ -16,7 +16,7 @@ pub use crate::device_class::{CaptureDeviceKind, DeviceTransport};
 
 /// `skip_serializing_if` predicate for a `bool` that defaults `false`: keeps an
 /// additive flag off the wire (legacy-byte-identical) unless it is `true`.
-fn is_false(b: &bool) -> bool {
+pub(crate) fn is_false(b: &bool) -> bool {
     !*b
 }
 

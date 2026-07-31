@@ -846,6 +846,57 @@ async fn a_degraded_selection_publishes_a_distinct_notice_at_start() {
     );
 }
 
+/// Todo 20's wire half of the same policy: the distinction above must survive as a
+/// FIELD, because a consumer that has to string-match prose has no contract at all.
+#[tokio::test]
+async fn a_degraded_selection_is_flagged_on_the_wire_not_only_in_its_prose() {
+    let _ = gst::init();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let bus = EventBus::new();
+    engine.set_bus(bus.clone());
+    let mut rx = bus.subscribe();
+    engine.set_test_session_factory(Arc::new(|| {
+        let mut session = Session::fake(Arc::new(ConnectingTransport));
+        session.degraded_inputs = vec!["hdmi".to_string(), "usb1".to_string()];
+        session.rebind = Some(CaptureRebindCtx::fake_degraded_selected("hdmi"));
+        Ok(session)
+    }));
+
+    EngineControl::start(&engine, capture_start_params())
+        .await
+        .expect("a degraded-selection fake session starts");
+
+    let mut flagged = Vec::new();
+    while let Ok(env) = rx.try_recv() {
+        if let Event::Error {
+            reason: Some(reason),
+            selected,
+            ..
+        } = &env.params
+        {
+            flagged.push((reason.clone(), *selected));
+        }
+    }
+
+    let (_, hdmi_selected) = flagged
+        .iter()
+        .find(|(reason, _)| reason.contains("hdmi"))
+        .expect("the degraded SELECTION publishes a notice");
+    assert!(
+        *hdmi_selected,
+        "the operator's own degraded selection is flagged selected on the wire",
+    );
+
+    let (_, usb_selected) = flagged
+        .iter()
+        .find(|(reason, _)| reason.contains("usb1"))
+        .expect("a non-selected degraded input still publishes its plain notice");
+    assert!(
+        !*usb_selected,
+        "a degraded NON-selection must not claim to be the operator's selection",
+    );
+}
+
 /// The PRODUCTION realize path stamps attributable names. The leg-realizer the
 /// behavior tests use stands in for a device, so this drives the real
 /// `name_capture_leg_elements` → `realize_capture_leg` chain instead: a change that
