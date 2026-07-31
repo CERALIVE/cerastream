@@ -913,6 +913,71 @@ Two changes, both in `preview/server.rs`:
   which is why a COLD start also failed intermittently. This ordering is
   load-bearing — do not move the subscription back below activation.
 
+### …and the ACTIVE-SESSION publisher needs MORE than that cache (2026-07-31)
+
+`ConfigCache` fixed the WARM rejoin. It could not fix the mid-stream case, and the
+difference is worth understanding before touching either.
+
+A live stream's preview comes from the program tap plus a sidecar `IdleMseMuxer`
+stood up ONCE, when the session's leg is installed. `mp4mux` emits `ftyp`+`moov`
+exactly once per pipeline run, and `PreviewLeg::deactivate` closes a **valve** — it
+does not tear the muxer down. So the session publisher outlives the cache clear and
+has already spent its only init. Result, measured on a Rock 5B+ against one live
+stream (reproduced identically through the `/preview` proxy AND directly against
+`127.0.0.1:9997`, which is what proved it engine-side rather than proxy-side):
+
+| dial | tier | before | after |
+|---|---|---|---|
+| 1st of the session | `mse` | init +307 ms, 39 frags | init +280 ms, 39 frags |
+| re-dial +5 s | `mse` | **0 frames, 0 control, no error, 8 s** | init **+4 ms**, 40 frags |
+| re-dial +4 s | `webcodecs` | 199 AUs | 200 AUs |
+| re-dial +4 s | `mse` | **0 frames, 0 control, no error, 8 s** | init **+3 ms**, 40 frags |
+
+So it was **every MSE dial after the first one of a stream session** — not merely
+every re-dial, and not specifically a second concurrent subscriber: two concurrent
+subscribers both got zero when neither was the session's first dial.
+
+**Do NOT "fix" this by keeping the cache across the clear.** The cache can outlive
+its producer across a session boundary: an idle preview caches init `I1`, teardown
+fires, a stream starts and installs a leg whose muxer has not emitted yet, and a dial
+arrives. Replaying `I1` would set `sent_config` and then DROP the session's real
+`I2`, leaving MSE appending one muxer's fragments against another muxer's `moov` —
+worse than the hang. The clear semantics are correct; the cache is simply the wrong
+carrier.
+
+The init instead rides the activation, whose lifetime is provably the publisher's:
+`PreviewActivation::Resumed(Option<CodecConfig>)` means "the publisher was already
+running and will never republish; here is what it already sent" (`None` ⇒ a fresh
+init is already in flight). `SharedPreviewLeg` keeps `session_mse_init` behind its
+OWN lock — never `state`'s, same self-deadlock reason as `geometry`, and the writer
+is the gst streaming thread — and resets it in `install()` and `leave_session()`,
+i.e. wherever the leg it belongs to is replaced or dropped. A cached init therefore
+**cannot** describe a dead muxer. The IDLE path passes `None` and is unchanged: it
+is rebuilt every activation, so it always republishes.
+
+### A tier that cannot be initialised must SAY SO (2026-07-31)
+
+The same drill found a second, independent defect: a consumer whose init never
+arrived was left on an open, completely silent socket — no media, no control frame,
+no error, indefinitely. That is the one preview outcome this file forbids (see
+"typed preview failures"): the client has no event to descend the tier ladder on.
+
+`PreviewTimings::init_deadline` (5 s; measured init arrival is ~300 ms, so ~16×
+headroom) now emits the typed `preview-error` frame. It reuses the existing
+`pipeline-failed` reason — **no new wire vocabulary, so CeraUI needed no new case**.
+It is suppressed once a config has been sent and once any `preview-error` has already
+gone out, so it can never double-report over a typed activation failure. Negative
+control from the same board run: all 8 post-fix probes ran 8 s (past the deadline)
+and each reported exactly ONE control frame — it does not false-fire on a healthy
+dial.
+
+Coverage: `preview_ws.rs` `a_dial_into_an_active_session_is_replayed_the_init_its_publisher_already_sent`
+and `a_tier_whose_init_never_arrives_is_told_so_instead_of_being_left_silent`. The
+fixture `SessionPublisherLeg` models what `ProduceOnceConfigLeg` structurally cannot
+— a producer started once, INDEPENDENTLY of activation. In the older fixture the
+producer is *restarted by* the activation, so every activation republishes an init,
+which is exactly why this defect survived the warm-rejoin review.
+
 ### The IDLE preview holds a device too
 
 `held_devices` (see below) taught `list-devices` not to read a STREAMING leg's
