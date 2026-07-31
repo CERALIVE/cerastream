@@ -1595,7 +1595,7 @@ fn counting_builder(
 
 #[test]
 fn shared_preview_leg_tracks_desired_active_without_a_leg() {
-    let leg = SharedPreviewLeg::default();
+    let leg = SharedPreviewLeg::new();
     assert!(!leg.desired_active());
     assert!(!leg.has_leg());
 
@@ -1611,7 +1611,7 @@ fn shared_preview_leg_tracks_desired_active_without_a_leg() {
 fn idle_preview_builder_runs_only_while_idle_and_desired() {
     use std::sync::atomic::Ordering;
 
-    let leg = SharedPreviewLeg::default();
+    let leg = SharedPreviewLeg::new();
     let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     leg.set_idle_builder(counting_builder(
@@ -1664,7 +1664,7 @@ fn idle_preview_builder_runs_only_while_idle_and_desired() {
 fn leaving_a_session_without_a_consumer_does_not_build_idle() {
     use std::sync::atomic::Ordering;
 
-    let leg = SharedPreviewLeg::default();
+    let leg = SharedPreviewLeg::new();
     let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     leg.set_idle_builder(counting_builder(
@@ -1686,7 +1686,7 @@ fn leaving_a_session_without_a_consumer_does_not_build_idle() {
 fn director_transition_table_idle_session_suspended() {
     use std::sync::atomic::Ordering;
 
-    let leg = SharedPreviewLeg::default();
+    let leg = SharedPreviewLeg::new();
     let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     leg.set_idle_builder(counting_builder(
@@ -1742,7 +1742,7 @@ fn start_while_preview_active_suspends_before_build() {
     // stream starts. enter_session MUST take session mode + release the device
     // BEFORE build_session opens it, and a WS-thread activate racing in during
     // the session must NOT build a second pipeline onto the leased device.
-    let leg = SharedPreviewLeg::default();
+    let leg = SharedPreviewLeg::new();
     let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     leg.set_idle_builder(counting_builder(
@@ -1773,7 +1773,7 @@ fn start_while_preview_active_suspends_before_build() {
 
 #[test]
 fn activate_without_applied_source_yields_no_source_applied() {
-    let leg = SharedPreviewLeg::default();
+    let leg = SharedPreviewLeg::new();
     let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     leg.set_idle_builder(counting_builder(

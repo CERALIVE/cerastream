@@ -590,7 +590,7 @@ impl Engine {
             stun,
             preview_availability: OnceLock::new(),
             preview_publisher: OnceLock::new(),
-            preview_leg: Arc::new(SharedPreviewLeg::default()),
+            preview_leg: Arc::new(SharedPreviewLeg::new()),
             device_registry: Arc::new(std::sync::Mutex::new(DeviceRegistry::new(Arc::new(
                 NullSink,
             )))),
