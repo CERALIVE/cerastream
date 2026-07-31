@@ -1006,10 +1006,13 @@ fn osmo_advertised_ladder() -> DiscoveredDevice {
 
 /// What the element answers for that camera: the 4K row keeps only 30 fps.
 fn osmo_deliverable_verdict(_device: &DiscoveredDevice) -> DeliverableModes {
-    DeliverableModes::Accepted(vec![
-        fake_v4l2_enumerate("video/x-h264", &[(3840, 2160)], &["30/1"]),
-        fake_v4l2_enumerate("video/x-h264", &[(1920, 1080)], &["30/1", "25/1"]),
-    ])
+    DeliverableModes::accepted(
+        &["video/x-h264", "video/x-h265"],
+        vec![
+            fake_v4l2_enumerate("video/x-h264", &[(3840, 2160)], &["30/1"]),
+            fake_v4l2_enumerate("video/x-h264", &[(1920, 1080)], &["30/1", "25/1"]),
+        ],
+    )
 }
 
 /// THE DEFECT, at the layer that publishes it. Discovery walked the raw v4l2

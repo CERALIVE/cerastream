@@ -18,12 +18,70 @@
 //! advertised ladder ([`DeliverableModes::Unknown`]). Silently reporting NO
 //! modes for a healthy camera would be a worse defect than reporting one too
 //! many, so the filter may only ever REMOVE modes it has a positive answer for.
+//!
+//! # Scoping — why a verdict is not a whole-list replacement
+//!
+//! A dual-format camera carries several INDEPENDENT ladders on one node,
+//! selected by `VIDIOC_S_FMT` pixelformat, and `libuvch264src` judges only the
+//! compressed ones. The Osmo's board-measured ladders differ in exactly the way
+//! that makes this load-bearing: H.264 advertises `3840x2160@60/50/48` and
+//! MJPEG does not, so the two halves are not interchangeable and neither may
+//! answer for the other.
+//!
+//! A verdict therefore carries the media types it was ASKED about
+//! ([`DeliverableVerdict`]) and refinement rewrites only those. Everything else
+//! survives byte-identical. That closes cross-mode bleed in both directions
+//! structurally rather than by review: an H.264 quirk cannot subtract an MJPEG
+//! mode, and an element answering with a media type outside its scope cannot
+//! inject one.
 
 use super::device::CapsEntry;
 
 /// The media types `libuvch264src` negotiates. Anything else a camera advertises
 /// (MJPEG, raw) is reached through a different element and is left alone.
 const UVC_COMPRESSED: [&str; 2] = ["video/x-h264", "video/x-h265"];
+
+/// A capture element's answer, together with the media types it was asked
+/// about. The pairing is the whole point: an answer alone cannot say which
+/// ladders it speaks for, and one that is allowed to speak for all of them
+/// deletes the ladders it never judged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliverableVerdict {
+    scope: Vec<String>,
+    accepted: Vec<CapsEntry>,
+}
+
+impl DeliverableVerdict {
+    /// Pair an answer with its scope, dropping any accepted entry naming a
+    /// media type outside it — so an element that answers about something it
+    /// was never asked cannot reach the projection at all.
+    #[must_use]
+    pub fn new(scope: &[&str], accepted: Vec<CapsEntry>) -> Self {
+        let scope: Vec<String> = scope.iter().map(|m| (*m).to_string()).collect();
+        let accepted = accepted
+            .into_iter()
+            .filter(|entry| scope.contains(&entry.media_type))
+            .collect();
+        Self { scope, accepted }
+    }
+
+    /// Whether this verdict positively answers for `media_type`.
+    ///
+    /// In scope AND non-empty: a media type the element was asked about but
+    /// returned nothing for is NOT a verdict that it has no modes, and applying
+    /// the module's asymmetry per media type keeps its advertised ladder.
+    #[must_use]
+    fn judges(&self, media_type: &str) -> bool {
+        self.scope.iter().any(|m| m == media_type)
+            && self.accepted.iter().any(|e| e.media_type == media_type)
+    }
+
+    fn accepted_for<'a>(&'a self, media_type: &'a str) -> impl Iterator<Item = &'a CapsEntry> {
+        self.accepted
+            .iter()
+            .filter(move |e| e.media_type == media_type)
+    }
+}
 
 /// The capture element's verdict on a device's advertised mode ladder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,20 +90,44 @@ pub enum DeliverableModes {
     /// UVC-compressed camera, or it reports no USB ids. The advertised ladder
     /// stands unchanged.
     Unknown,
-    /// The modes the element will accept, replacing the advertised ones.
-    Accepted(Vec<CapsEntry>),
+    /// The modes the element will accept, replacing the advertised ones OF THE
+    /// MEDIA TYPES IT JUDGED and no others.
+    Accepted(DeliverableVerdict),
 }
 
-/// Narrow an advertised ladder to what the capture element will accept.
+impl DeliverableModes {
+    #[must_use]
+    pub fn accepted(scope: &[&str], accepted: Vec<CapsEntry>) -> Self {
+        Self::Accepted(DeliverableVerdict::new(scope, accepted))
+    }
+}
+
+/// Narrow an advertised ladder to what the capture element will accept,
+/// PER MEDIA TYPE.
 ///
 /// [`DeliverableModes::Unknown`] returns the entries untouched: absence of a
-/// verdict is never evidence that a mode is undeliverable.
+/// verdict is never evidence that a mode is undeliverable. A judged media type
+/// is replaced wholesale at the position of its first advertised entry, so the
+/// advertised ordering — which `modes[0]` precedence depends on — is preserved.
 #[must_use]
 pub fn refine_deliverable(entries: &[CapsEntry], modes: &DeliverableModes) -> Vec<CapsEntry> {
-    match modes {
-        DeliverableModes::Unknown => entries.to_vec(),
-        DeliverableModes::Accepted(accepted) => accepted.clone(),
+    let DeliverableModes::Accepted(verdict) = modes else {
+        return entries.to_vec();
+    };
+    let mut out: Vec<CapsEntry> = Vec::with_capacity(entries.len());
+    let mut spliced: Vec<&str> = Vec::new();
+    for entry in entries {
+        if !verdict.judges(&entry.media_type) {
+            out.push(entry.clone());
+            continue;
+        }
+        if spliced.iter().any(|m| *m == entry.media_type) {
+            continue;
+        }
+        spliced.push(&entry.media_type);
+        out.extend(verdict.accepted_for(&entry.media_type).cloned());
     }
+    out
 }
 
 /// Is this a media type `libuvch264src` negotiates, and therefore one the quirk
@@ -68,7 +150,7 @@ pub use probe::{probe_deliverable_modes, DELIVERABLE_FILTER_SIGNAL, UVC_SOURCE_F
 
 #[cfg(feature = "gst")]
 mod probe {
-    use super::{is_uvc_compressed, parse_usb_id, DeliverableModes};
+    use super::{is_uvc_compressed, parse_usb_id, DeliverableModes, UVC_COMPRESSED};
     use crate::sources::device::{CapsEntry, DeviceKind, DiscoveredDevice};
     use crate::sources::monitor::caps_to_entries;
     use gstreamer as gst;
@@ -113,7 +195,7 @@ mod probe {
             return DeliverableModes::Unknown;
         };
 
-        DeliverableModes::Accepted(merge(&device.caps_entries, &caps_to_entries(&filtered)))
+        DeliverableModes::accepted(&UVC_COMPRESSED, caps_to_entries(&filtered))
     }
 
     /// Instantiate the element and emit its filter. `None` whenever the plugin is
@@ -174,25 +256,6 @@ mod probe {
             denom.trim().parse().ok()?,
         ))
     }
-
-    /// Put the filtered compressed modes back alongside the entries the element
-    /// never judged, preserving the advertised order so the projection stays
-    /// deterministic.
-    fn merge(advertised: &[CapsEntry], filtered: &[CapsEntry]) -> Vec<CapsEntry> {
-        let mut out: Vec<CapsEntry> = Vec::with_capacity(advertised.len());
-        let mut filtered_taken = false;
-        for entry in advertised {
-            if !is_uvc_compressed(&entry.media_type) {
-                out.push(entry.clone());
-                continue;
-            }
-            if !filtered_taken {
-                filtered_taken = true;
-                out.extend(filtered.iter().cloned());
-            }
-        }
-        out
-    }
 }
 
 #[cfg(test)]
@@ -224,7 +287,10 @@ mod tests {
         let advertised = vec![h264(3840, 2160, &["60/1", "30/1"])];
         let accepted = vec![h264(3840, 2160, &["30/1"])];
         assert_eq!(
-            refine_deliverable(&advertised, &DeliverableModes::Accepted(accepted.clone())),
+            refine_deliverable(
+                &advertised,
+                &DeliverableModes::accepted(&["video/x-h264"], accepted.clone())
+            ),
             accepted
         );
     }
@@ -238,6 +304,171 @@ mod tests {
         assert!(is_uvc_compressed("video/x-h265"));
         assert!(!is_uvc_compressed("image/jpeg"));
         assert!(!is_uvc_compressed("video/x-raw"));
+    }
+
+    /// The DJI Osmo Pocket 3's REAL `/dev/video1` ladder, read off the shipping
+    /// board on 2026-07-31 (`v4l2-ctl --list-formats-ext`). Both media types
+    /// carry the same five geometries, and H.264 carries `3840x2160@60/50/48`
+    /// that MJPEG does NOT — the asymmetry every ladder-separation claim below
+    /// is measured against. No invented mode appears here.
+    fn osmo_advertised() -> Vec<CapsEntry> {
+        vec![
+            jpeg(1280, 720, &["30/1", "25/1"]),
+            jpeg(1920, 1080, &["30/1", "25/1", "24/1"]),
+            jpeg(720, 1280, &["30/1", "25/1"]),
+            jpeg(1080, 1920, &["30/1", "25/1", "24/1"]),
+            jpeg(3840, 2160, &["30/1", "25/1", "24/1"]),
+            h264(1280, 720, &["30/1", "25/1"]),
+            h264(1920, 1080, &["30/1", "25/1", "24/1"]),
+            h264(720, 1280, &["30/1", "25/1"]),
+            h264(1080, 1920, &["30/1", "25/1", "24/1"]),
+            h264(
+                3840,
+                2160,
+                &["60/1", "50/1", "48/1", "30/1", "25/1", "24/1"],
+            ),
+        ]
+    }
+
+    /// What `gstlibuvch264src`'s quirk filter really answers for `2ca3:0023`:
+    /// the advertised H.264 ladder minus `3840x2160@60/50/48`. Board-confirmed
+    /// on the LIVE engine — its `list-devices` reports 13 H.264 modes where the
+    /// v4l2 node advertises 16.
+    fn osmo_h264_verdict() -> Vec<CapsEntry> {
+        vec![
+            h264(1280, 720, &["30/1", "25/1"]),
+            h264(1920, 1080, &["30/1", "25/1", "24/1"]),
+            h264(720, 1280, &["30/1", "25/1"]),
+            h264(1080, 1920, &["30/1", "25/1", "24/1"]),
+            h264(3840, 2160, &["30/1", "25/1", "24/1"]),
+        ]
+    }
+
+    fn jpeg(width: u32, height: u32, rates: &[&str]) -> CapsEntry {
+        let mut entry = CapsEntry::new("image/jpeg").dims(width, height);
+        for rate in rates {
+            entry = entry.framerate(rate);
+        }
+        entry
+    }
+
+    fn of_type<'a>(entries: &'a [CapsEntry], media_type: &str) -> Vec<&'a CapsEntry> {
+        entries
+            .iter()
+            .filter(|e| e.media_type == media_type)
+            .collect()
+    }
+
+    /// THE ladder-separation property. `libuvch264src` judges H.264/H.265 and
+    /// nothing else, so its verdict must leave the MJPEG half of a dual-format
+    /// camera byte-identical to what the v4l2 node advertised.
+    ///
+    /// A whole-list replacement cannot express that: it deletes every mode the
+    /// element never judged, which on the Osmo is its ENTIRE 13-mode MJPEG
+    /// ladder — the exact "MJPEG vanishes" failure this scoping exists to
+    /// prevent.
+    #[test]
+    fn an_h264_verdict_never_touches_the_mjpeg_ladder() {
+        let advertised = osmo_advertised();
+        let refined = refine_deliverable(
+            &advertised,
+            &DeliverableModes::accepted(&["video/x-h264"], osmo_h264_verdict()),
+        );
+
+        assert_eq!(
+            of_type(&refined, "image/jpeg"),
+            of_type(&advertised, "image/jpeg"),
+            "the MJPEG ladder must survive an H.264-only verdict verbatim",
+        );
+    }
+
+    /// The other direction: the H.264 half really is narrowed, so the scoping
+    /// above cannot be satisfied by simply refusing to filter anything.
+    #[test]
+    fn the_judged_media_type_really_is_narrowed() {
+        let refined = refine_deliverable(
+            &osmo_advertised(),
+            &DeliverableModes::accepted(&["video/x-h264"], osmo_h264_verdict()),
+        );
+
+        let quirked = of_type(&refined, "video/x-h264");
+        assert_eq!(quirked.len(), 5, "five H.264 geometries, as advertised");
+        assert!(
+            !quirked
+                .iter()
+                .any(|e| e.framerates.iter().any(|f| f == "60/1")),
+            "the vid:pid quirk excludes 3840x2160@60 and it must be gone",
+        );
+    }
+
+    /// No mode may appear under a media type the device never advertised it
+    /// under. Stated as a whole-list property so it also catches a verdict
+    /// spliced into the wrong position.
+    #[test]
+    fn no_mode_crosses_between_media_types() {
+        let advertised = osmo_advertised();
+        let refined = refine_deliverable(
+            &advertised,
+            &DeliverableModes::accepted(&["video/x-h264"], osmo_h264_verdict()),
+        );
+
+        for entry in &refined {
+            assert!(
+                advertised.iter().any(|a| a.media_type == entry.media_type
+                    && a.width == entry.width
+                    && a.height == entry.height),
+                "{entry:?} names a geometry the device never advertised under that media type",
+            );
+        }
+    }
+
+    /// The element is asked ONLY about the media types it negotiates, so an
+    /// answer naming any other one is not a verdict — it is a bug in the
+    /// element, and honouring it would inject phantom MJPEG modes from an
+    /// H.264-path probe. Dropped by construction rather than by review.
+    #[test]
+    fn an_out_of_scope_answer_cannot_inject_a_foreign_media_type() {
+        let advertised = osmo_advertised();
+        let mut answer = osmo_h264_verdict();
+        answer.push(jpeg(4096, 2160, &["120/1"]));
+
+        let refined = refine_deliverable(
+            &advertised,
+            &DeliverableModes::accepted(&["video/x-h264"], answer),
+        );
+
+        assert_eq!(
+            of_type(&refined, "image/jpeg"),
+            of_type(&advertised, "image/jpeg"),
+            "an out-of-scope structure must not reach the MJPEG ladder",
+        );
+    }
+
+    /// The module's asymmetry, per media type: a type the element was asked
+    /// about but answered NOTHING for keeps its advertised ladder. Reporting a
+    /// healthy camera as having no H.265 at all would be a worse defect than
+    /// reporting one mode too many.
+    #[test]
+    fn a_judged_media_type_with_an_empty_answer_keeps_its_advertised_ladder() {
+        let advertised = vec![
+            h264(1920, 1080, &["30/1"]),
+            CapsEntry::new("video/x-h265")
+                .dims(1920, 1080)
+                .framerate("30/1"),
+        ];
+        let refined = refine_deliverable(
+            &advertised,
+            &DeliverableModes::accepted(
+                &["video/x-h264", "video/x-h265"],
+                vec![h264(1920, 1080, &["30/1"])],
+            ),
+        );
+
+        assert_eq!(
+            of_type(&refined, "video/x-h265"),
+            of_type(&advertised, "video/x-h265"),
+            "an unanswered media type is not a verdict that it has no modes",
+        );
     }
 
     /// Providers spell the same id `0x2CA3`, `2CA3` and `2ca3`; the quirk table

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use super::device::DiscoveredDevice;
 use super::event::{DeviceEvent, EventSink};
+use super::mode_ladders::carry_mode_ladders;
 use super::physical_group::carry_physical_identity;
 
 /// The default debounce window. Long enough to swallow PipeWire/provider churn
@@ -145,6 +146,7 @@ impl DeviceRegistry {
                     if let Some(mut device) = pending.device {
                         if let Some(previous) = self.committed.get(&key) {
                             carry_physical_identity(&mut device, previous);
+                            carry_mode_ladders(&mut device, previous);
                         }
                         self.committed.insert(key, device);
                     }

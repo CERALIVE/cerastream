@@ -311,6 +311,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Registry-backed `list_devices()` | `crates/cerastream/src/engine.rs` — `list_devices` wired to `DeviceRegistry` (not hardcoded stubs). The registry is `Arc<std::sync::Mutex<DeviceRegistry>>` (engine `device_registry()` accessor); the daemon STARTS the `GstDeviceMonitor` in `crates/cerastream/src/run.rs` (`DeviceMonitor::start(engine.device_registry(), …)`) so its worker thread commits real hardware into the SAME registry — without that start the list is always empty on-device. The registry snapshot is projected to the wire in ONE batch by `engine::devices::map_devices` so identical product names de-duplicate by stable identity, never enumeration order. |
 | Device naming / transport / stable identity (Todo 20) | `crates/cerastream-core/src/sources/naming.rs` — the PURE UI-identity projection of `DiscoveredDevice` (mirrors `graph::device_selection`): `product_name` (real ALSA card / display name, generic-label filtered, `#N`-deduped by `stable_id`), `transport` (`usb`/`hdmi`/`bluetooth`/`onboard` from driver/bus hints), and `stable_id` (`usb:<vid>:<pid>[:serial|@port]`, NEVER the reorder-fragile node index). Batch entry `resolve_identities(&[DiscoveredDevice])`. Wire enums live in `crates/cerastream-ipc/src/device_class.rs` (`CaptureDeviceKind` + `DeviceTransport`); the three additive `CaptureDevice` fields ride both `list-devices` and the `device` event. Additive/unpublished — the bindings publish + CeraUI consumption is Todo 22. |
 | Physical device identity (`physical_group_id`) — relating a camera to its OWN audio interface | `crates/cerastream-core/src/sources/physical_group.rs` — the sysfs walker + `same_physical_group` comparison helper; sole derivation site is `attach_physical_identity` called from `monitor::to_discovered` (`monitor.rs:296`), and `engine::devices::map_device` COPIES the cached value rather than re-deriving it. Contract: [`docs/adr/ADR-0008-physical-device-identity.md`](docs/adr/ADR-0008-physical-device-identity.md). A sysfs walk (`/sys/class/video4linux/<node>/device`, `/sys/class/sound/card<N>/device` → nearest `idVendor`+`idProduct` ancestor) yields the TOPOLOGY-only key `usb:<sysfs-basename>` (e.g. `usb:5-1`). The serial is NEVER in the key — the board's Osmo ships the placeholder `123456789ABCDEF`, so serial-bearing keys collide across identical units; `hardware_serial` is a separate diagnostic field. `None` for HDMI/onboard/BT/test sources, and a `None` group NEVER auto-matches. SUPPLEMENTS `stable_id` (`naming.rs:190-234` untouched); saved selections stay keyed on `stable_id`. Computed ONCE at discovery in `monitor::to_discovered`, never at projection time (a held libuvc camera has no sysfs node). Characterization fixtures: `crates/cerastream/src/engine/tests/device_projection_snapshots.rs` + `crates/cerastream/tests/fixtures/device-projection/`. Published to consumers in `@ceralive/cerastream` `2026.7.4` (schema `0.10.0`). |
+| Per-`media_type` mode ladders surviving the libuvc hold | `crates/cerastream-core/src/sources/mode_ladders.rs` — `carry_mode_ladders`, the ladder twin of `carry_physical_identity`. A dual-format camera carries one INDEPENDENT ladder per advertised `media_type` (the Osmo: `image/jpeg` + `video/x-h264` on one `/dev/video1`, selected by `VIDIOC_S_FMT` pixelformat), and `list-devices` splits them back apart in `devices::modes_for` — nothing re-walks v4l2 to answer a projection. That caching is mandatory, not an optimization: board-measured 2026-07-31, while the engine holds the camera through libuvc the node, its `/sys/class/video4linux` entry and the `uvcvideo` binding are ALL gone, so a re-enumeration landing in that window enumerates NO format. Applied at the same two seams as the physical-group carry (`registry::flush_collect` metadata-refresh branch + `held_devices::merge_held`): a fresh observation may UPDATE a ladder, never ERASE one, decided PER MEDIA TYPE so a partial re-read cannot delete the half it did not answer for. Rebuilds `caps_summary` so `kind` and `modes[]` cannot disagree. See "LIBUVC-HELD DEVICES" and "DELIVERABLE MODES". |
 | Post-splice capture-leg failure (bus error → degrade, not a raw toast) | `crates/cerastream/src/engine/capture_rebind/bus_error.rs` (`named_capture_leg_spec` · `attribute_bus_error` · `plan_bus_error` · `CaptureErrorRouter`), wired at `engine/pipeline.rs::bus_loop` + `engine/lifecycle.rs::spawn_threads`; shared writer `Session::degrade_capture_leg` in `capture_rebind.rs`. See "CAPTURE-LEG BUS ERRORS" below |
 | Per-device capture intent | `crates/cerastream/src/engine/capture.rs` + `capture_rebind.rs` — an explicit `start.pipeline` family is retained for the effective selected device only. Non-selected initial and hotplug-rebound fallback legs resolve `Auto` from their own probed caps, so heterogeneous raw + MJPEG registries never force the raw leg through `image/jpeg`. The selected device's construction/resolution error remains fatal; unselected incompatible devices remain skippable. Signal-less readiness keeps the separate degrade policy below. |
 | Hardware-platform auto-detect | `crates/cerastream/src/engine.rs` — `detect_hardware_kind` probes `/proc/device-tree/compatible` FIRST (reliable `rockchip,rk3588` marker, present even when `model` omits it — e.g. Radxa ROCK 5B+), then `/proc/device-tree/model`, then DMI. Fail-safe to `Generic`. Mirrors CeraUI `isRealDevice()` compatible-first rule. |
@@ -469,8 +470,29 @@ selected `2160p50` and got twelve `Unable to negotiate common caps` and no strea
 
 | Verdict | Projection |
 |---|---|
-| `Accepted(modes)` | the advertised H.264/H.265 entries are REPLACED by the element's filtered ladder; entries of other media types pass through in advertised order |
+| `Accepted(verdict)` | each media type the verdict JUDGED is replaced by the element's filtered ladder for THAT media type, at the position of its first advertised entry; every other media type passes through untouched |
 | `Unknown` | nothing changes — the advertised ladder stands |
+
+**A verdict is SCOPED, and that is what keeps the modes honest per media type.**
+`DeliverableVerdict` pairs the element's answer with the media types it was ASKED
+about, and `refine_deliverable` rewrites only those. A whole-list replacement
+cannot express that: it deletes every ladder the element never judged, which on
+the Osmo is its ENTIRE 13-mode MJPEG ladder. Three properties follow structurally
+rather than by review:
+
+* an H.264 quirk can never subtract (or add) an MJPEG mode — the media types are
+  independent ladders on one node, selected by `VIDIOC_S_FMT` pixelformat;
+* an answer naming a media type outside its scope is dropped at construction, so
+  a buggy element cannot inject phantom MJPEG modes from an H.264-path probe;
+* a media type that WAS in scope but the element answered nothing for keeps its
+  advertised ladder — the module's "one mode too many beats zero" asymmetry,
+  applied per media type instead of once for the whole device.
+
+Board-measured on the shipping Osmo (`2ca3:0023`, 2026-07-31): the v4l2 node
+advertises 13 MJPEG modes and 16 H.264 modes, differing by exactly
+`3840x2160@60/50/48` — present under H.264, absent under MJPEG. The live engine's
+`list-devices` reports 13 and 13: the quirk removed those three H.264 rates and
+touched the MJPEG ladder not at all.
 
 `probe_deliverable_modes` instantiates `libuvch264src` and emits its
 `filter-deliverable-caps` action signal with the advertised caps plus the device's
@@ -894,6 +916,37 @@ of "is this device present" union that set over the registry snapshot.
 resolved holds nothing, because claiming to hold a device whose leg then fails to
 build would keep a genuinely absent device listed for the whole session — the
 exact failure this exists to prevent.
+
+**Listing the camera is not enough — its MODE LADDERS have to survive too.** The
+registry entry wins a `merge_held` collision because it is FRESHER, and fresher
+is not more complete. That was already true of `physical_group_id`
+(`carry_physical_identity`); it is equally true one level up, of the per-media
+type ladders `modes[]` is projected from. Measured on the board 2026-07-31 while
+the engine held the Osmo for an H.264 preview:
+
+```
+/dev/video1, /dev/video2       -> No such file or directory
+/sys/class/video4linux/        -> video0 only (the HDMI-RX)
+/sys/bus/usb/drivers/uvcvideo/ -> no 9-1 binding (driver fully detached)
+v4l2-ctl --list-formats-ext    -> Cannot open device
+```
+
+So a re-enumeration landing inside the hold window can enumerate NO format at
+all, and letting that capless record win erases BOTH ladders of the camera the
+operator is streaming from — its MJPEG modes vanish from a device that is still
+listed and still working. `sources::mode_ladders::carry_mode_ladders` is the
+rule, applied at the same two seams `carry_physical_identity` is
+(`registry::flush_collect`'s metadata-refresh branch and `merge_held`): a fresh
+observation may UPDATE a ladder but may never ERASE one. It runs PER MEDIA TYPE,
+because a node caught part-way through re-registering answers for some formats
+and not others, and a whole-list rule would let an H.264-only re-read delete the
+MJPEG half. `caps_summary` is rebuilt from the restored entries so the wire
+`kind` and `modes[]` cannot disagree about which families the device has.
+
+Board-proven end to end: with the engine holding the Osmo in an H.264 preview
+(node gone, `uvcvideo` detached), `list-devices` still returned 13 `image/jpeg`
+modes and 13 `video/x-h264` modes — the caps row byte-identical to the idle
+baseline (`sha256[0:16] = 70eecdcc7ec99af2` both times).
 
 **It does not make the node survive, and it is not the whole fix.** The node is
 still gone while the camera is open. Making it come BACK afterwards — rather than
