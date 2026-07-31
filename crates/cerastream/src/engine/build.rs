@@ -30,9 +30,9 @@ use super::audio::{
     attach_device_audio, attach_silence_audio, probe_alsa_open, ProgramAudioBranch,
     AUDIO_SILENCE_LEG_ID,
 };
+use super::capture::resolve::active_capture_kind;
 use super::capture::{
-    capture_input_codec_token, capture_intent_for_device, network_leg, resolve_input_kind,
-    CaptureIntent, CaptureLegBuild,
+    capture_input_codec_token, network_leg, requested_capture_mode, CaptureIntent, CaptureLegBuild,
 };
 use super::capture_rebind::CaptureRebindCtx;
 use super::capture_resilience::capture_start_policy::plan_initial_active;
@@ -126,6 +126,7 @@ impl Engine {
         let out_caps = leg_output_caps(&overrides);
         let caps = gst::Caps::from_str(&out_caps)
             .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
+        let input_mode = requested_capture_mode(params.input_mode)?;
 
         let mut legs = Vec::new();
         // Capture inputs that could not reach PLAYING (signal-less) at start —
@@ -201,27 +202,16 @@ impl Engine {
                 overrides: &overrides,
                 platform: self.platform,
                 video,
+                input_mode,
             };
             // A signal-less leg degrades as long as another capture leg can play;
             // when the ONLY requested source is signal-less the typed failure stays.
             degraded = self
                 .splice_capture_legs(&pipeline, &switch, &build, &devices, selected, &mut legs)?;
             // Seed the incoming codec for a compressed capture (static mapping); a
-            // raw capture leaves it absent. The active device is the caller's
-            // selection when it is playable, else the first PLAYABLE device.
-            let active_device = selected
-                .and_then(|id| devices.iter().find(|d| d.id == id))
-                .filter(|d| !degraded.iter().any(|x| x == &d.id))
-                .or_else(|| {
-                    devices
-                        .iter()
-                        .find(|d| !degraded.iter().any(|x| x == &d.id))
-                });
-            if let Some(device) = active_device {
-                let device_intent = capture_intent_for_device(intent, selected, device);
-                if let Ok(kind) = resolve_input_kind(device_intent, device, &overrides, video) {
-                    *input_codec.lock() = capture_input_codec_token(&kind);
-                }
+            // raw capture leaves it absent.
+            if let Some(kind) = active_capture_kind(&build, &devices, &degraded) {
+                *input_codec.lock() = capture_input_codec_token(&kind);
             }
             // Rebind context: hotplug re-splice (Todo 35) + operator re-promote (Todo 36).
             rebind = Some(CaptureRebindCtx::for_start(
@@ -231,6 +221,7 @@ impl Engine {
                 overrides.clone(),
                 self.platform,
                 video,
+                input_mode,
                 &devices,
                 params.input_id.as_deref(),
                 &degraded,

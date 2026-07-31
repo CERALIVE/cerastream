@@ -59,8 +59,8 @@ describe("cerastream bindings version-skew guard", () => {
 		expect(PREVIEW_SOCKET_PATH).toBe("/run/cerastream/preview.sock");
 	});
 
-	test("schema version is at the additive 0.10.0 contract line", () => {
-		expect(SCHEMA_VERSION).toBe("0.10.0");
+	test("schema version is at the additive 0.11.0 contract line", () => {
+		expect(SCHEMA_VERSION).toBe("0.11.0");
 	});
 
 	test("the 0.4.0 additive fields are on the surface consumers depend on", () => {

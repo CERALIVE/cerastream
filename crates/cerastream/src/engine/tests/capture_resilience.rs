@@ -285,6 +285,7 @@ fn capture_start_params() -> StartParams {
         framerate: None,
         audio: None,
         video_passthrough: Some(VideoPassthrough::Off),
+        input_mode: None,
     }
 }
 
@@ -902,6 +903,7 @@ fn the_probed_leg_spec_seam_always_stamps_the_names() {
         overrides: &overrides,
         platform: HardwareKind::Generic,
         video: VideoCodec::X264,
+        input_mode: None,
     };
     let device = DiscoveredDevice::video("HDMI", "/dev/video0");
 

@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::capture_device::{
+    CaptureCap, CaptureDevice, CaptureMode, ListDevicesParams, ListDevicesResult,
+};
 pub use crate::config_change::{
     ChangeConfigParams, ChangeConfigResult, ConfigChangePhase, REASON_TEARDOWN_TIMEOUT,
 };
@@ -309,6 +312,15 @@ pub struct StartParams {
     /// CeraUI, gated on `get-capabilities.features`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_passthrough: Option<VideoPassthrough>,
+    /// Additive (0.11.0): which MODE family of the selected device to capture in,
+    /// naming a `list-devices.device.modes[].pipeline_kind`. Absent ⇒ the engine's
+    /// own precedence pick (H.265 → H.264 → MJPEG → raw), which is what every
+    /// pre-0.11.0 caller gets. This is the ONLY way to reach the non-precedence
+    /// family of a dual-format camera — an Osmo's MJPEG ladder is unreachable
+    /// without it. A family the device does not expose is a typed
+    /// `cerastream.params.invalid`, never a silent fallback to the default mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_mode: Option<CaptureDeviceKind>,
 }
 
 /// `start` result (`startResultSchema`).
@@ -516,83 +528,7 @@ pub struct SwitchAudioResult {
     pub mode: InputMode,
 }
 
-// ---- 6. list-devices ----
-
-/// A capture-format capability (`captureCapSchema`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CaptureCap {
-    /// Capture width in pixels.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub width: Option<u32>,
-    /// Capture height in pixels.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub height: Option<u32>,
-    /// e.g. `"30/1"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub framerate: Option<String>,
-    /// GStreamer media type the format carries, e.g. `"video/x-h265"`.
-    /// Additive (v1); absent on legacy producers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media_type: Option<String>,
-}
-
-/// A capture device (`captureDeviceSchema`) — `list-devices` + `device` events.
-/// Every `Option` field is ADDITIVE (absent on a legacy producer, and whenever
-/// the engine has nothing true to report); `docs/adr/schema.md` is the contract.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CaptureDevice {
-    /// Stable id used by `switch-input`.
-    pub input_id: String,
-    /// e.g. `/dev/video0` (the de-dup key).
-    pub device_path: String,
-    /// Human-readable device label.
-    pub display_name: String,
-    /// Whether this is a video or audio device.
-    pub media_class: MediaClass,
-    /// Supported capture formats, when probed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caps: Option<Vec<CaptureCap>>,
-    /// The engine's typed device family (CeraUI falls back to a name/bus heuristic).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<CaptureDeviceKind>,
-    /// ALSA card id — `media_class: audio` ONLY; distinct from `display_name`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub alsa_card_id: Option<String>,
-    /// The real product name, de-duplicated with a `#N` suffix when another device
-    /// shares it (`sources::naming`). Absent ⇒ the consumer keeps `display_name`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub product_name: Option<String>,
-    /// How the device is physically attached.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transport: Option<DeviceTransport>,
-    /// A reboot-stable hardware identity (`vendor:product` + serial, or the physical
-    /// USB port), NOT the reorder-fragile path. A saved selection binds to THIS.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stable_id: Option<String>,
-    /// Which single PHYSICAL device this row belongs to (ADR-0008) — a camera and
-    /// its own audio interface share it. Absent ⇒ non-USB, and NEVER a match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub physical_group_id: Option<String>,
-    /// The USB serial, DIAGNOSTIC ONLY (ADR-0008) — vendors ship placeholder
-    /// serials, so no consumer may match, group or select on it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hardware_serial: Option<String>,
-}
-
-/// `list-devices` params (`listDevicesParamsSchema`, optional).
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ListDevicesParams {
-    /// Filter to a single media class; absent ⇒ all devices.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media_class: Option<MediaClass>,
-}
-
-/// `list-devices` result (`listDevicesResultSchema`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ListDevicesResult {
-    /// The discovered capture devices.
-    pub devices: Vec<CaptureDevice>,
-}
+// ---- 6. list-devices ---- (types in `crate::capture_device`, re-exported above)
 
 // ---- 7. subscribe-events ----
 

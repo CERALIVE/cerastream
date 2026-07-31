@@ -12,7 +12,7 @@ import { z } from "zod";
 // contract (video_passthrough, features, active_encode.passthrough + GOP telemetry,
 // and the non-applied set-bitrate/reload-config fields).
 
-import { SCHEMA_VERSION } from "../src/constants.js";
+import { ENGINE_FEATURES, SCHEMA_VERSION } from "../src/constants.js";
 import { CERASTREAM_CONNECT_ERROR_CODES } from "../src/errors.js";
 import {
 	activeEncodeSchema,
@@ -35,6 +35,7 @@ import {
 import {
 	audioConfigSchema,
 	captureDeviceSchema,
+	captureModeSchema,
 	cerastreamConfigSchema,
 	configChangePhaseSchema,
 	deviceTransportSchema,
@@ -43,9 +44,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, "..", "fixtures", "ipc");
 
-describe("schema version is 0.10.0 in lockstep across languages", () => {
-	test("the TS constant is 0.10.0", () => {
-		expect(SCHEMA_VERSION).toBe("0.10.0");
+describe("schema version is 0.11.0 in lockstep across languages", () => {
+	test("the TS constant is 0.11.0", () => {
+		expect(SCHEMA_VERSION).toBe("0.11.0");
 	});
 
 	test("the Rust-emitted conformance manifest agrees", () => {
@@ -641,5 +642,94 @@ describe("0.10.0 transactional config change additive contract (Todo 9)", () => 
 		});
 		expect(event.attempt_id).toBe(result.attempt_id);
 		expect(event.phase).toBe(result.phase);
+	});
+});
+
+// The 0.11.0 per-device mode contract (Todo 18): every startable capture family a
+// device exposes, each with its OWN caps ladder, plus the start/change-config
+// selector that reaches one. Pinned in BOTH languages — the Rust serde field set
+// is `CaptureMode { media_type, pipeline_kind, caps }` and
+// `CaptureDevice.modes` / `StartParams.input_mode` / `ChangeConfigParams.input_mode`.
+describe("0.11.0 per-device capture mode contract (Todo 18)", () => {
+	test("CaptureMode carries exactly the Rust serde field set", () => {
+		expect(Object.keys(captureModeSchema.shape).sort()).toEqual([
+			"caps",
+			"media_type",
+			"pipeline_kind",
+		]);
+	});
+
+	test("modes is additive on CaptureDevice, and a legacy row still parses", () => {
+		expect(Object.keys(captureDeviceSchema.shape)).toContain("modes");
+
+		const legacy = captureDeviceSchema.parse({
+			input_id: "video1",
+			device_path: "/dev/video1",
+			display_name: "DJI Osmo Pocket 3",
+			media_class: "video",
+			kind: "uvc_h264",
+		});
+		expect(legacy.modes).toBeUndefined();
+	});
+
+	// The Osmo shape as the board reports it, and the reason per-mode ladders
+	// exist: H.264 reaches 4K60 while MJPEG tops out at 30. A merged ladder would
+	// advertise 4K60 MJPEG, which the device cannot deliver.
+	test("a dual-format camera keeps each family's ladder separate", () => {
+		const osmo = captureDeviceSchema.parse({
+			input_id: "video1",
+			device_path: "/dev/video1",
+			display_name: "DJI Osmo Pocket 3",
+			media_class: "video",
+			kind: "uvc_h264",
+			modes: [
+				{
+					media_type: "video/x-h264",
+					pipeline_kind: "uvc_h264",
+					caps: [
+						{ width: 3840, height: 2160, framerate: "60/1", media_type: "video/x-h264" },
+					],
+				},
+				{
+					media_type: "image/jpeg",
+					pipeline_kind: "mjpeg",
+					caps: [
+						{ width: 3840, height: 2160, framerate: "30/1", media_type: "image/jpeg" },
+					],
+				},
+			],
+		});
+
+		expect(osmo.modes).toHaveLength(2);
+		// The scalar kind stays the highest-precedence family, and is modes[0].
+		expect(osmo.kind).toBe("uvc_h264");
+		expect(osmo.modes?.[0].pipeline_kind).toBe(osmo.kind);
+		// MJPEG must NOT inherit the 60 fps rung.
+		expect(osmo.modes?.[1].caps.map((c) => c.framerate)).not.toContain("60/1");
+	});
+
+	test("input_mode selects a family on start and on change-config", () => {
+		expect(Object.keys(cerastreamConfigSchema.shape)).toContain("input_mode");
+
+		const started = cerastreamConfigSchema.parse({
+			pipeline: "auto",
+			srt: { host: "ingest.example", port: 5000, latency_ms: 2000 },
+			bitrate: { min_bitrate: 500, max_bitrate: 6000, balancer: "adaptive" },
+			input_id: "/dev/video1",
+			input_mode: "mjpeg",
+		});
+		expect(started.input_mode).toBe("mjpeg");
+
+		const delta = changeConfigParamsSchema.parse({ input_mode: "uvc_h264" });
+		expect(delta.input_mode).toBe("uvc_h264");
+	});
+
+	test("input_mode is optional — a 0.10.0 caller is unaffected", () => {
+		const legacy = changeConfigParamsSchema.parse({ resolution: "1920x1080" });
+		expect(legacy.input_mode).toBeUndefined();
+	});
+
+	test("the input-mode feature is advertised for fail-closed negotiation", () => {
+		expect([...ENGINE_FEATURES]).toContain("input-mode");
 	});
 });

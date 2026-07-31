@@ -41,6 +41,24 @@ pub enum CaptureDeviceKind {
     Network,
 }
 
+impl CaptureDeviceKind {
+    /// The stable wire token (matches the serde rename), for error messages that
+    /// must name the value the CALLER sent rather than a Rust variant name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hdmi => "hdmi",
+            Self::UvcH264 => "uvc_h264",
+            Self::UvcH265 => "uvc_h265",
+            Self::Mjpeg => "mjpeg",
+            Self::Camlink => "camlink",
+            Self::Audio => "audio",
+            Self::Test => "test",
+            Self::Network => "network",
+        }
+    }
+}
+
 /// How a capture device is physically attached (`deviceTransportSchema`). Additive
 /// (Todo 20): the transport tag CeraUI renders beside the product name. Distinct
 /// from [`CaptureDeviceKind`] — a USB HDMI-to-USB dongle is `kind: uvc_h264` but

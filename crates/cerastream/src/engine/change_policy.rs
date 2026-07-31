@@ -212,5 +212,8 @@ pub(crate) fn merge_delta(base: &StartParams, delta: &ChangeConfigParams) -> Sta
     if delta.input_id.is_some() {
         merged.input_id = delta.input_id.clone();
     }
+    if delta.input_mode.is_some() {
+        merged.input_mode = delta.input_mode;
+    }
     merged
 }

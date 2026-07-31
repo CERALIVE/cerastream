@@ -12,7 +12,7 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.10.0";
+pub const SCHEMA_VERSION: &str = "0.11.0";
 
 /// Runtime dir holding both control + preview sockets. systemd provisions it via
 /// `RuntimeDirectory=cerastream`. Mirrors `DEFAULT_IPC_DIR`.
@@ -83,7 +83,7 @@ pub const PROFILE_CATALOG_VERSION: &str = "1.0.0";
 /// out-of-schema field ONLY when its feature is listed here, so an engine that
 /// predates a feature (and would silently ignore the field) never applies a
 /// semantic the caller assumed. Mirrors `ENGINE_FEATURES` in the TS bindings.
-pub const ENGINE_FEATURES: [&str; 1] = ["video-passthrough"];
+pub const ENGINE_FEATURES: [&str; 2] = ["video-passthrough", "input-mode"];
 
 #[cfg(test)]
 mod tests {

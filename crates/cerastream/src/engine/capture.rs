@@ -8,16 +8,23 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
 use cerastream_core::graph::{self, GraphSpec, Overrides, SourceKind, VideoCodec};
-use cerastream_core::sources::resolve_uvc_selector;
 use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT};
 use cerastream_hal::{DecoderCodec, HardwareKind};
 use cerastream_ipc::error::EngineError;
 
 use super::capture_resilience::LegReadiness;
-use super::devices::{capture_family_from_caps, CaptureFamily};
+use super::devices::CaptureFamily;
 use super::encode::{link, make, make_from_spec};
 use super::hardware::{source_kind_from_pipeline, TEST_PATTERN_ALIASES};
 use super::probe::resolve_leg_decoder;
+
+/// Which concrete ingest [`InputKind`] a device resolves to under an intent, an
+/// output codec and an explicit capture-MODE family.
+pub(crate) mod resolve;
+
+#[cfg(test)]
+pub(crate) use resolve::{auto_input_kind, explicit_input_kind, libuvc_matched_kind};
+pub(crate) use resolve::{requested_capture_mode, resolve_input_kind, resolve_input_kind_in_mode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureIntent {
@@ -41,132 +48,6 @@ pub(crate) fn capture_intent_from_pipeline(pipeline: &str) -> Result<CaptureInte
     Ok(CaptureIntent::Explicit(source_kind_from_pipeline(
         pipeline,
     )?))
-}
-
-/// Resolve the concrete ingest [`InputKind`] for one discovered device under a
-/// capture intent (layer A codec-matched): an explicit format-specific intent wins
-/// over the probed caps; an `Auto` intent resolves the family from the caps. For a
-/// dual-codec `libuvch264src` device the resolved codec PREFERS the one matching
-/// the requested output `video` codec so a same-codec path (passthrough or
-/// same-codec transcode) is possible instead of a needless cross-codec transcode.
-pub(crate) fn resolve_input_kind(
-    intent: CaptureIntent,
-    device: &DiscoveredDevice,
-    overrides: &Overrides,
-    video: VideoCodec,
-) -> Result<InputKind, EngineError> {
-    match intent {
-        CaptureIntent::TestPattern => Err(EngineError::ParamsInvalid(
-            "test-pattern intent has no discoverable capture device".to_string(),
-        )),
-        CaptureIntent::Auto => auto_input_kind(device, overrides, video),
-        CaptureIntent::Explicit(source) => explicit_input_kind(source, device, overrides, video),
-    }
-}
-
-/// Codec-matched capture selection for a dual-codec `libuvch264src` device (layer
-/// A): prefer the device format matching the requested OUTPUT `video` codec when
-/// the device advertises it, so a same-codec path is possible — output H.265 +
-/// device offers H.265 ⇒ capture H.265; output H.264 + device offers H.264 ⇒
-/// capture H.264. When the device advertises only ONE compressed codec, that one is
-/// used (a genuine cross-codec transcode when it differs from the output). H.265 is
-/// preferred as the fallback (least USB bandwidth), matching the auto policy.
-pub(crate) fn libuvc_matched_kind(
-    video: VideoCodec,
-    device: &DiscoveredDevice,
-    overrides: &Overrides,
-) -> InputKind {
-    let offers = |mt: &str| device.caps_summary.media_types.iter().any(|m| m == mt);
-    let offers_h265 = offers("video/x-h265");
-    let offers_h264 = offers("video/x-h264");
-    let use_h265 = match video {
-        VideoCodec::H265 => offers_h265,
-        VideoCodec::X264 | VideoCodec::H264 => !offers_h264 && offers_h265,
-    };
-    if use_h265 {
-        InputKind::UvcH265 {
-            index: resolve_uvc_selector(device),
-            resolution: overrides.resolution,
-            framerate: overrides.framerate,
-        }
-    } else {
-        InputKind::UvcH264 {
-            index: resolve_uvc_selector(device),
-            resolution: overrides.resolution,
-            framerate: overrides.framerate,
-            profile_high: false,
-        }
-    }
-}
-
-pub(crate) fn explicit_input_kind(
-    source: SourceKind,
-    device: &DiscoveredDevice,
-    overrides: &Overrides,
-    video: VideoCodec,
-) -> Result<InputKind, EngineError> {
-    let path = device.path.clone();
-    let resolution = overrides.resolution;
-    let framerate = overrides.framerate;
-    let kind = match source {
-        SourceKind::Hdmi => InputKind::HdmiV4l2 {
-            device: path.unwrap_or_else(|| device.id.clone()),
-        },
-        SourceKind::Camlink => InputKind::Camlink { device: path },
-        SourceKind::UsbMjpeg | SourceKind::V4lMjpeg => InputKind::Mjpeg {
-            device: path,
-            resolution,
-            framerate,
-        },
-        // The `libuvch264` source id is the dual-codec UVC camera: pick the capture
-        // codec matching the output (layer A), never a fixed H.264.
-        SourceKind::LibuvcH264 => libuvc_matched_kind(video, device, overrides),
-        SourceKind::UvcH265 => InputKind::UvcH265 {
-            index: resolve_uvc_selector(device),
-            resolution,
-            framerate,
-        },
-        SourceKind::RtmpLocalhost => InputKind::RtmpLocalhost,
-        SourceKind::SrtPort4000 => InputKind::SrtIngest {
-            port: SRT_INGEST_DEFAULT_PORT,
-        },
-        SourceKind::TestPattern | SourceKind::AudioOnly | SourceKind::Decklink => {
-            return Err(EngineError::ParamsInvalid(format!(
-                "pipeline '{}' is not a discoverable video capture family",
-                source.as_str()
-            )))
-        }
-    };
-    Ok(kind)
-}
-
-pub(crate) fn auto_input_kind(
-    device: &DiscoveredDevice,
-    overrides: &Overrides,
-    video: VideoCodec,
-) -> Result<InputKind, EngineError> {
-    let path = device.path.clone();
-    let resolution = overrides.resolution;
-    let framerate = overrides.framerate;
-    let kind = match capture_family_from_caps(&device.caps_summary) {
-        // A compressed UVC family: codec-matched to the output (layer A).
-        Some(CaptureFamily::UvcH265 | CaptureFamily::UvcH264) => {
-            libuvc_matched_kind(video, device, overrides)
-        }
-        Some(CaptureFamily::Mjpeg) => InputKind::Mjpeg {
-            device: path,
-            resolution,
-            framerate,
-        },
-        Some(CaptureFamily::Raw) => InputKind::Camlink { device: path },
-        None => {
-            return Err(EngineError::ParamsInvalid(format!(
-                "device '{}' advertises no usable video capture format",
-                device.id
-            )))
-        }
-    };
-    Ok(kind)
 }
 
 pub(crate) fn input_kind_decoder_codec(kind: &InputKind) -> Option<DecoderCodec> {
@@ -356,6 +237,22 @@ pub(crate) struct CaptureLegBuild<'a> {
     pub(crate) platform: HardwareKind,
     /// The requested output codec, so the capture codec is codec-matched (layer A).
     pub(crate) video: VideoCodec,
+    /// The operator's `start.input_mode` capture-family pick, applied to the
+    /// SELECTED device only — a mode names a format of one camera, so forcing it
+    /// onto every other discovered device would reject unrelated legs whose
+    /// hardware simply does not offer that family.
+    pub(crate) input_mode: Option<CaptureFamily>,
+}
+
+impl CaptureLegBuild<'_> {
+    /// The mode override that applies to `device`: the operator's pick when this
+    /// IS the selected device, else none.
+    pub(crate) fn mode_for(&self, device: &DiscoveredDevice) -> Option<CaptureFamily> {
+        match self.selected {
+            Some(id) if id == device.id => self.input_mode,
+            _ => None,
+        }
+    }
 }
 
 /// Resolve one device's capture-leg [`GraphSpec`] under a build context, ready to

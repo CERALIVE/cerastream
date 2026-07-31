@@ -29,7 +29,7 @@ use cerastream_core::sources::{carry_physical_identity, DiscoveredDevice, InputK
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::ListDevicesResult;
 
-use super::capture::{capture_intent_for_device, resolve_input_kind, CaptureLegBuild};
+use super::capture::{capture_intent_for_device, resolve_input_kind_in_mode, CaptureLegBuild};
 use super::devices::map_devices;
 use super::{Engine, Leg, Session};
 
@@ -52,7 +52,13 @@ pub(crate) fn leg_input_kind(
     device: &DiscoveredDevice,
 ) -> Result<InputKind, EngineError> {
     let intent = capture_intent_for_device(build.intent, build.selected, device);
-    resolve_input_kind(intent, device, build.overrides, build.video)
+    resolve_input_kind_in_mode(
+        intent,
+        device,
+        build.overrides,
+        build.video,
+        build.mode_for(device),
+    )
 }
 
 /// The snapshot a leg for `device` should hold, when realizing it under `build`

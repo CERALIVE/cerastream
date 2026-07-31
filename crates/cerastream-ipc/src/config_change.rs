@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::messages::{StreamState, VideoCodec};
+use crate::messages::{CaptureDeviceKind, StreamState, VideoCodec};
 
 /// Phase of one `change-config` transaction (`configChangePhaseSchema`).
 ///
@@ -108,6 +108,18 @@ pub struct ChangeConfigParams {
     /// it is NOT the live `switch-input` path (which cannot change caps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_id: Option<String>,
+    /// New capture MODE family of the active device (0.11.0), naming a
+    /// `list-devices.device.modes[].pipeline_kind`.
+    ///
+    /// Switching a LIVE device between a libuvc-driven family (`uvc_h264` /
+    /// `uvc_h265`) and the v4l2-driven `mjpeg` cannot be a plain rebuild: libuvc
+    /// detaches `uvcvideo` for the whole leg, so the `/dev/videoN` node the MJPEG
+    /// leg needs DOES NOT EXIST until the hold is released — and once released the
+    /// node returns asynchronously, possibly under a different number. The engine
+    /// therefore runs a release → re-enumeration-barrier → open transaction and
+    /// rolls back honestly if the barrier times out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_mode: Option<CaptureDeviceKind>,
 }
 
 impl ChangeConfigParams {
@@ -119,6 +131,7 @@ impl ChangeConfigParams {
             && self.framerate.is_none()
             && self.codec.is_none()
             && self.input_id.is_none()
+            && self.input_mode.is_none()
     }
 }
 

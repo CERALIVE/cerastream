@@ -25,7 +25,7 @@ use super::capture_resilience::{
     plan_rejoins, reconcile_capture_legs, ActiveIntent, CaptureLegOutcome, CaptureStartPlan,
     LegReadiness,
 };
-use super::devices::capture_video_devices;
+use super::devices::{capture_video_devices, CaptureFamily};
 use super::held_devices::{held_for, merge_held};
 use super::{Engine, Leg, Session};
 
@@ -49,6 +49,10 @@ pub(crate) struct CaptureRebindCtx {
     pub overrides: Overrides,
     pub platform: HardwareKind,
     pub video: VideoCodec,
+    /// The operator's capture-MODE pick, retained so a hotplug re-splice restores
+    /// the SAME family. Dropping it would silently demote a device back to its
+    /// precedence family on the first replug.
+    pub input_mode: Option<CaptureFamily>,
     pub attempts: BTreeMap<String, u32>,
     /// The operator's intended active source (Todo 36), distinct from the CURRENT
     /// active leg (a fallback after a degrade): the re-promotion target.
@@ -73,6 +77,7 @@ impl CaptureRebindCtx {
             overrides: Overrides::default(),
             platform: HardwareKind::Generic,
             video: VideoCodec::H264,
+            input_mode: None,
             attempts: BTreeMap::new(),
             operator_active: None,
             identities: BTreeMap::new(),

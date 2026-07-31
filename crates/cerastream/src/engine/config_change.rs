@@ -58,6 +58,13 @@ use cerastream_ipc::messages::{
     REASON_TEARDOWN_TIMEOUT,
 };
 
+use cerastream_core::sources::{BarrierOutcome, UsbIdentity};
+
+/// Whether a live capture-MODE switch needs the release → re-enumeration-barrier
+/// transaction, and the bounded barrier that proves the node came back.
+pub(crate) mod mode_switch;
+
+use super::capture::requested_capture_mode;
 use super::change_policy::{
     merge_delta, ChangeDeadlines, REASON_GATE_TIMEOUT, REASON_NO_KNOWN_GOOD,
     REASON_SESSION_VANISHED,
@@ -65,6 +72,7 @@ use super::change_policy::{
 use super::session::resolve_session_encode;
 use super::teardown::{teardown_bounded, TeardownTimeout};
 use super::{Engine, Inner, Session};
+use mode_switch::{await_mode_switch_node, plan_mode_switch, usb_identity_of, ModeSwitchPlan};
 
 /// How often the outcome gate re-samples the session.
 const GATE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -142,8 +150,23 @@ impl Engine {
         merged: StartParams,
         deadlines: ChangeDeadlines,
     ) -> ChangeConfigResult {
+        // Resolved BEFORE the teardown, while the outgoing session's device is
+        // still identifiable: after the teardown the leg is gone and with it the
+        // only record of which physical unit was being held.
+        let barrier = self.pending_mode_barrier(&merged);
         if self.teardown_for_change(deadlines).await.is_err() {
             return self.terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT);
+        }
+        // The libuvc hold is released only now that the teardown is complete. The
+        // node returns asynchronously and possibly renumbered, so the incoming
+        // v4l2 leg must not open ANYTHING until the device is proven back.
+        if let Some(identity) = barrier {
+            let outcome = tokio::task::spawn_blocking(move || await_mode_switch_node(&identity))
+                .await
+                .unwrap_or(BarrierOutcome::Timeout);
+            if let Some(reason) = outcome.reason() {
+                return self.rollback(attempt_id, reason, deadlines).await;
+            }
         }
         match self.start_and_gate(&merged, deadlines).await {
             Ok(()) => {
@@ -202,6 +225,31 @@ impl Engine {
                 self.terminal_idle(attempt_id, &format!("{cause}; rollback: {rollback_cause}"))
             }
         }
+    }
+
+    /// The re-enumeration barrier this change needs, resolved against the LIVE
+    /// session, or `None` when the ordinary teardown → rebuild path is safe.
+    ///
+    /// Returns the outgoing device's stable USB identity — never its path, which
+    /// the re-enumeration is allowed to change.
+    fn pending_mode_barrier(&self, merged: &StartParams) -> Option<UsbIdentity> {
+        let from = requested_capture_mode(self.inner.lock().current_params.as_ref()?.input_mode)
+            .ok()
+            .flatten()?;
+        let to = requested_capture_mode(merged.input_mode).ok().flatten()?;
+        if plan_mode_switch(Some(from), Some(to)) != ModeSwitchPlan::ReleaseThenBarrier {
+            return None;
+        }
+        let selected = merged.input_id.clone().or_else(|| {
+            self.inner
+                .lock()
+                .current_params
+                .as_ref()
+                .and_then(|p| p.input_id.clone())
+        })?;
+        let registry = self.device_registry_guard();
+        let device = registry.list().into_iter().find(|d| d.id == selected)?;
+        usb_identity_of(device)
     }
 
     /// Release the live session under the teardown deadline. Mirrors `stop`'s

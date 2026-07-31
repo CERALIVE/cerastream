@@ -13,7 +13,7 @@ export const PROTOCOL_VERSION = "cerastream-ipc/1" as const;
  * additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); this value
  * only moves when the wire schema itself does, in lockstep across both languages.
  */
-export const SCHEMA_VERSION = "0.10.0" as const;
+export const SCHEMA_VERSION = "0.11.0" as const;
 
 /** Runtime dir holding both control + preview sockets. systemd `RuntimeDirectory=cerastream`. */
 export const DEFAULT_IPC_DIR = "/run/cerastream" as const;
@@ -87,7 +87,7 @@ export const PROFILE_CATALOG_VERSION = "1.0.0" as const;
  * ignores the field) never applies a semantic the caller assumed. Mirrors the
  * Rust `ENGINE_FEATURES`.
  */
-export const ENGINE_FEATURES = ["video-passthrough"] as const;
+export const ENGINE_FEATURES = ["video-passthrough", "input-mode"] as const;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */
 export const CERASTREAM_BIN = "cerastream" as const;
