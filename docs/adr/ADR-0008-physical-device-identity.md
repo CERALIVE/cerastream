@@ -134,6 +134,17 @@ SEPARATE, optional field — `hardware_serial` — and it is:
 
 Anything that keys behavior on `hardware_serial` is a bug.
 
+**Scope clarification (2026-07-31).** This rule governs the GROUP KEY and the
+persisted identity, both of which must be derivable per-device and must stay
+stable across enumerations — which is exactly why a possibly-duplicated serial
+cannot enter them. It does not govern the TRANSIENT `libuvch264src` selector
+(`sources::uvc_selector`), which is computed at open time, handed to the element,
+and discarded. That selector may prefer a serial because it can do what a group
+key cannot: it sees the whole live enumeration, so it uses a serial only when
+exactly ONE device reports it, and it falls through to the USB bus/address
+otherwise. `physical_group_id`, `stable_identity`, and `hardware_serial`'s
+diagnostic-only status are all unchanged; nothing in that path persists a serial.
+
 ### 5. Collision, stability, and move semantics — stated honestly
 
 | Situation | Behavior | Verdict |
