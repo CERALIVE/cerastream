@@ -48,6 +48,7 @@ cerastream/
 │       │   ├── preview.rs                    # Engine preview facade methods (WebRTC remote sessions)
 │       │   ├── preview_leg.rs                # SharedPreviewLeg session/idle director (device handoff)
 │       │   ├── preview_publish.rs            # appsink publishers + idle-preview pipeline builder
+│       │   ├── capture_geometry.rs           # the configured capture geometry the idle preview follows (persisted)
 │       │   ├── session.rs                    # session resolution + passthrough-build + build dispatch
 │       │   ├── build.rs                      # transcode session graph assembly + program-audio branch
 │       │   ├── lifecycle.rs                  # start/stop bodies + per-session control-thread spawn
@@ -1024,6 +1025,64 @@ framerate-independent. A source that negotiates no framerate keeps the historica
 publish `framerate` on those caps — without it every source would silently take
 the fallback and nothing would change on the board.
 
+## IDLE PREVIEW GEOMETRY (2026-07-31) [EXISTS]
+
+An operator who configured `720p` watched the camera stay at `3840x2160`. The
+stream leg was never at fault — it passes real overrides and constrains correctly.
+The idle preview built its source leg from `Overrides::default()`, and an empty
+override set produces NO capsfilter at all:
+
+```
+caps of peer:      video/x-h264, width=(int)[1,32767], height=(int)[1,32767], …
+Negotiated caps:   video/x-h264, width=(int)3840, height=(int)2160, framerate=30/1
+```
+
+With an open range `libuvch264src` picks the camera's maximum mode: the
+highest-bandwidth USB alt-setting, a needless MPP decode, and a preview that does
+not represent what the stream would send.
+
+### Where the geometry comes from
+
+`engine/capture_geometry.rs` holds the last capture geometry the engine RESOLVED.
+It is recorded inside `build_session`, immediately after `resolve_session_encode`
+validates the wire params — not after a successful start. Three consequences, all
+deliberate:
+
+- **`start` and `change-config` both feed it** with no extra call site, because
+  both build their session through `build_session`.
+- **A stream that never connects still teaches it.** An operator whose SRT relay
+  is down still gets an idle preview at their configured geometry, and the fix is
+  provable on a board with no reachable ingest.
+- **There is no second fallible resolve to swallow.** An earlier attempt re-ran
+  `resolve_overrides` at the commit site behind `if let Ok(overrides) = …`, a
+  silent-failure path. Recording the ALREADY-resolved value removes the error
+  rather than logging it.
+
+It is persisted to the unit's `StateDirectory` (`/var/lib/cerastream`), so a
+freshly booted device previews at the configured geometry instead of relearning it
+from the first stream. This is the opposite call from `change_policy::KnownGood`,
+and the difference is intentional: a rollback target must have proven itself on
+THIS boot, a preview hint need not. A missing or unwritable state directory is
+never fatal — it degrades to in-memory and says so on stderr.
+
+### The gap this does NOT close
+
+The engine only learns geometry from `start`/`change-config`, and `change-config`
+requires `Streaming`. An operator who changes resolution while IDLE and never
+streams leaves the engine on the previous value (stale, but still far closer to
+intent than camera-maximum). Closing it needs `resolution`/`framerate` on a wire
+message the engine accepts while idle — `reload-config` is the natural home — plus
+the matching CeraUI emit. Additive on both sides; not done here.
+
+### Proving it
+
+Assert the CAPSFILTER, never just the resolved `InputKind`. `plan_idle_preview`
+exists as a pure seam for exactly this: it returns the `GraphSpec` the pipeline is
+realized from, so `idle_preview_constrains_capture_to_the_configured_geometry` can
+read the caps string on the element directly downstream of `libuvch264src`. A
+prior fix attempt shipped a green test that asserted only the `InputKind` — which
+was already correct — while the board still negotiated 4K.
+
 ## ANTI-PATTERNS
 
 - **Never let an error posted after the bounded PLAYING probe go unwatched.**
@@ -1044,6 +1103,17 @@ the fallback and nothing would change on the board.
   opens the same devices through the same libuvc path; a presence decision that
   consults only `Session::held_devices` drops the camera the operator is
   previewing right now.
+- **Never build a capture source from `Overrides::default()` and call it "the
+  device default".** An empty override set emits NO capsfilter
+  (`sources::spec::h264_caps(None, None)` → `None`), so `libuvch264src` negotiates
+  against an unconstrained `width=[1,32767]` peer and selects the camera's MAXIMUM
+  mode. That is how a 720p operator got a 4K idle capture. The geometry the
+  operator configured is kept in `engine/capture_geometry.rs` — recorded inside
+  `build_session` the moment `resolve_session_encode` validates it, persisted to
+  the unit's `StateDirectory` so a reboot does not forget it, and read by the idle
+  builder on every build. Assert the CAPSFILTER, never just the resolved
+  `InputKind`: a correct `InputKind` coexisted with 4K on hardware for a whole
+  fix attempt (see "IDLE PREVIEW GEOMETRY").
 - **Never rename a HAL `VideoSourceDescriptor::id` to match `SourceKind::as_str`.**
   It looks like the tidy fix for a spelling mismatch and it is a breaking wire
   change: those ids are advertised over `get-capabilities`, persisted in live
