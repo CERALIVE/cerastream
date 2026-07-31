@@ -136,6 +136,13 @@ impl Engine {
     /// GOP preflight). A `force`-ineligible request is a typed start failure.
     pub(crate) fn build_session(&self, params: &StartParams) -> Result<Session, EngineError> {
         let resolved = resolve_session_encode(self.platform, params)?;
+        // The operator's geometry is now RESOLVED and realizable. Recording it here
+        // — rather than after a successful start — is what lets the idle preview
+        // follow the configuration even when the stream itself never connects, and
+        // it leaves no second fallible resolve for a later caller to swallow.
+        self.preview_leg
+            .capture_geometry()
+            .record(&resolved.overrides);
         match self.resolve_passthrough_decision(params, &resolved)? {
             PassthroughDecision::Passthrough { kind, gop_probe_ms } => {
                 self.build_passthrough_session(params, &resolved, kind, gop_probe_ms)

@@ -6,6 +6,9 @@
 //! program-encoder tap while streaming, a standalone idle capture pipeline while
 //! idle) — plus the [`IdleBuildOutcome`] contract the publisher module fulfils.
 
+mod capture_geometry;
+
+use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -15,6 +18,7 @@ use cerastream_core::preview::{
 };
 use cerastream_core::sources::DiscoveredDevice;
 
+pub(crate) use self::capture_geometry::{describe_geometry, CaptureGeometryStore};
 use super::devices::capture_video_devices;
 use super::Engine;
 
@@ -65,9 +69,12 @@ const IDLE_SUSPEND_TIMEOUT: Duration = Duration::from_secs(3);
 /// method takes the one state lock, so `set_active` (WS thread) and the session
 /// transitions (engine `lifecycle`) are fully serialized — the device handoff has
 /// no race.
-#[derive(Default)]
 pub(crate) struct SharedPreviewLeg {
     state: Mutex<SharedPreviewLegState>,
+    /// The capture geometry the idle builder constrains its source to. Behind its
+    /// OWN lock, never [`Self::state`]: `reconcile_idle` invokes the builder WITH
+    /// `state` held, so a geometry read sharing that lock would self-deadlock.
+    geometry: Arc<CaptureGeometryStore>,
 }
 
 #[derive(Default)]
@@ -112,6 +119,22 @@ impl SharedPreviewLegState {
 }
 
 impl SharedPreviewLeg {
+    /// Build the director, seeding the capture geometry from the persisted state
+    /// so an idle preview opened before the first stream of this boot still follows
+    /// the operator's configuration.
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::default(),
+            geometry: Arc::new(CaptureGeometryStore::for_process()),
+        }
+    }
+
+    /// The geometry store the idle builder reads on every build, and `build_session`
+    /// writes whenever it resolves an operator configuration.
+    pub(crate) fn capture_geometry(&self) -> Arc<CaptureGeometryStore> {
+        Arc::clone(&self.geometry)
+    }
+
     /// Wire the idle-pipeline builder (called once the preview publisher is known).
     pub(crate) fn set_idle_builder(&self, builder: IdlePreviewBuilder) {
         self.state.lock().builder = Some(builder);

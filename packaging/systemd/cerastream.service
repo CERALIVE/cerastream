@@ -24,6 +24,13 @@ NotifyAccess=main
 RuntimeDirectory=cerastream
 RuntimeDirectoryMode=0750
 
+# StateDirectory gives /var/lib/cerastream, which survives a reboot. It holds the
+# capture geometry the idle preview follows, so a freshly booted device previews at
+# the operator's configured resolution instead of the camera's maximum mode. Nothing
+# in it is required: a missing or unwritable directory degrades to in-memory only.
+StateDirectory=cerastream
+StateDirectoryMode=0750
+
 # The package always creates /etc/cerastream.toml. Running without --config enters
 # the simulation-only supervisor and exposes no control socket or preview service.
 ExecStart=/usr/bin/cerastream run --config /etc/cerastream.toml

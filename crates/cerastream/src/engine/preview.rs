@@ -80,12 +80,23 @@ impl Engine {
     /// 58): wiring it here installs the idle-pipeline builder into the director,
     /// capturing the device registry + platform so a preview client connecting to
     /// an idle engine gets a fresh capture→encode pipeline off the same device.
+    ///
+    /// The builder reads the configured capture geometry on EVERY build, not once
+    /// here, so a preview opened after a `start` or a `change-config` picks up the
+    /// new geometry without the publisher being re-wired.
     pub fn set_preview_publisher(&self, publisher: broadcast::Sender<PreviewEvent>) {
         let registry = Arc::clone(&self.device_registry);
+        let geometry = self.preview_leg.capture_geometry();
         let platform = self.platform;
         let builder_publisher = publisher.clone();
         self.preview_leg.set_idle_builder(Box::new(move |input_id| {
-            build_idle_preview_pipeline(&registry, platform, &builder_publisher, input_id)
+            build_idle_preview_pipeline(
+                &registry,
+                platform,
+                &builder_publisher,
+                input_id,
+                &geometry.current(),
+            )
         }));
         let _ = self.preview_publisher.set(publisher);
     }

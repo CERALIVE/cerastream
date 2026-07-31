@@ -25,7 +25,7 @@ use cerastream_hal::HardwareKind;
 use super::capture::{resolve_input_kind, CaptureIntent};
 use super::devices::capture_video_devices;
 use super::held_devices::releases_v4l2_node;
-use super::preview_leg::IdleBuildOutcome;
+use super::preview_leg::{describe_geometry, IdleBuildOutcome};
 use super::probe::resolve_leg_decoder;
 
 /// The bounded window `build_idle_preview_pipeline` watches for an async capture
@@ -247,6 +247,7 @@ pub(crate) fn build_idle_preview_pipeline(
     platform: HardwareKind,
     publisher: &broadcast::Sender<PreviewEvent>,
     input_id: &str,
+    geometry: &Overrides,
 ) -> IdleBuildOutcome {
     let devices = match registry.lock() {
         Ok(guard) => capture_video_devices(&guard),
@@ -256,24 +257,10 @@ pub(crate) fn build_idle_preview_pipeline(
         Ok(device) => device,
         Err(failure) => return IdleBuildOutcome::Failed(failure),
     };
-    // Idle preview always re-encodes to H.264 for the WS tap, so the output codec
-    // here does not affect the picked capture kind; H.264 keeps the prior behavior.
-    let kind = match resolve_input_kind(
-        CaptureIntent::Auto,
-        device,
-        &Overrides::default(),
-        VideoCodec::H264,
-    ) {
-        Ok(kind) => kind,
-        Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::SourceUnavailable),
+    let (spec, held_kind) = match plan_idle_preview(device, platform, geometry) {
+        Ok(plan) => plan,
+        Err(failure) => return IdleBuildOutcome::Failed(failure),
     };
-    let decoder = match resolve_leg_decoder(&kind, platform) {
-        Ok(decoder) => decoder,
-        Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
-    };
-    let held_kind = kind.clone();
-    let source = SourceSpec::build(kind);
-    let spec = build_idle_preview_spec(&source, decoder.as_deref(), &IdlePreviewSpec::default());
     let mut pipeline = match IdlePreviewPipeline::realize(&spec) {
         Ok(pipeline) => pipeline,
         Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
@@ -293,6 +280,45 @@ pub(crate) fn build_idle_preview_pipeline(
     // absent camera listed (`engine::held_devices`).
     let held = releases_v4l2_node(&held_kind).then(|| Box::new(device.clone()));
     play_and_watch(pipeline, publisher, held)
+}
+
+/// Resolve the idle preview's capture kind and assemble its pipeline spec —
+/// everything up to (but not including) GStreamer realization, so the geometry
+/// the spec actually carries is assertable without hardware.
+///
+/// `geometry` is the operator's configured capture resolution/framerate. It MUST
+/// reach the spec: an empty override set emits no capsfilter at all, `libuvch264src`
+/// then negotiates against an unconstrained downstream, and the camera runs at its
+/// MAXIMUM mode. That is the whole defect this seam exists to keep fixed — the
+/// resolved `InputKind` being right is not sufficient, the capsfilter is what the
+/// element actually negotiates against.
+fn plan_idle_preview(
+    device: &DiscoveredDevice,
+    platform: HardwareKind,
+    geometry: &Overrides,
+) -> Result<
+    (
+        cerastream_core::graph::GraphSpec,
+        cerastream_core::sources::InputKind,
+    ),
+    PreviewSourceFailure,
+> {
+    // Idle preview always re-encodes to H.264 for the WS tap, so the output codec
+    // here does not affect the picked capture kind; H.264 keeps the prior behavior.
+    let kind = resolve_input_kind(CaptureIntent::Auto, device, geometry, VideoCodec::H264)
+        .map_err(|_| PreviewSourceFailure::SourceUnavailable)?;
+    let decoder =
+        resolve_leg_decoder(&kind, platform).map_err(|_| PreviewSourceFailure::PipelineFailed)?;
+    eprintln!(
+        "idle preview on {}: capture geometry {}",
+        device.id,
+        describe_geometry(geometry)
+    );
+    let source = SourceSpec::build(kind.clone());
+    Ok((
+        build_idle_preview_spec(&source, decoder.as_deref(), &IdlePreviewSpec::default()),
+        kind,
+    ))
 }
 
 /// Classify a pipeline bus error into the typed preview failure CeraUI switches
@@ -353,6 +379,159 @@ fn watch_post_probe_errors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use cerastream_core::graph::{Framerate, Resolution};
+    use cerastream_core::sources::{CapsEntry, CapsSummary};
+    use cerastream_ipc::messages::{
+        BalancerAlgorithm, BitrateConfig as IpcBitrate, SrtConfig, StartParams,
+    };
+
+    use crate::engine::preview_leg::CaptureGeometryStore;
+    use crate::engine::session::resolve_overrides;
+
+    /// A dual-rung H.264 camera: the 4K rung is what an unconstrained
+    /// `libuvch264src` picks, the 720p rung is what a 720p operator configured.
+    fn h264_camera() -> DiscoveredDevice {
+        DiscoveredDevice::video("camera", "/dev/video1").with_caps(CapsSummary::from_entries(&[
+            CapsEntry::new("video/x-h264")
+                .dims(3840, 2160)
+                .framerate("30/1"),
+            CapsEntry::new("video/x-h264")
+                .dims(1280, 720)
+                .framerate("30/1"),
+        ]))
+    }
+
+    /// The capsfilter caps string directly downstream of the capture source, or
+    /// `None` when the plan emitted no constraint at all. This — NOT the resolved
+    /// `InputKind` — is what `libuvch264src` negotiates against.
+    fn capture_constraint(spec: &cerastream_core::graph::GraphSpec) -> Option<String> {
+        let source = spec
+            .elements
+            .iter()
+            .position(|e| e.factory == "libuvch264src")?;
+        let next = spec.links.iter().find(|l| l.from == source).map(|l| l.to)?;
+        let element = spec.elements.get(next)?;
+        (element.factory == "capsfilter")
+            .then(|| element.prop_value("caps").map(str::to_string))
+            .flatten()
+    }
+
+    /// The board-observed defect, at the layer that actually failed: an idle
+    /// preview built for a 720p operator emitted NO capsfilter, so the camera ran
+    /// at 3840x2160. Asserting the resolved `InputKind` is not enough — that was
+    /// already correct while the hardware still negotiated 4K.
+    #[test]
+    fn idle_preview_constrains_capture_to_the_configured_geometry() {
+        let _ = gst::init();
+        let configured = Overrides {
+            resolution: Some(Resolution::P720),
+            framerate: Some(Framerate::F30),
+            ..Default::default()
+        };
+
+        let (spec, _) = plan_idle_preview(&h264_camera(), HardwareKind::Generic, &configured)
+            .expect("H.264 camera plans");
+
+        let caps = capture_constraint(&spec)
+            .expect("a configured geometry MUST emit a capsfilter on the capture source");
+        assert!(
+            caps.contains("width=1280") && caps.contains("height=720"),
+            "capture constrained to the configured 720p, got {caps}"
+        );
+        assert!(
+            caps.contains("framerate=30/1"),
+            "capture constrained to the configured 30 fps, got {caps}"
+        );
+    }
+
+    /// The honest fallback: with nothing ever configured the engine still leaves
+    /// mode selection to the device. This pins the boundary so the fix above can
+    /// never be "achieved" by hard-coding a preview resolution.
+    #[test]
+    fn idle_preview_without_configuration_leaves_the_device_to_choose() {
+        let _ = gst::init();
+        let (spec, _) =
+            plan_idle_preview(&h264_camera(), HardwareKind::Generic, &Overrides::default())
+                .expect("H.264 camera plans");
+        assert_eq!(capture_constraint(&spec), None);
+    }
+
+    /// The whole chain the operator's setting travels, minus GStreamer: the wire
+    /// `StartParams` resolve exactly as `build_session` resolves them, the store
+    /// records them exactly as `build_session` records them, and what comes back
+    /// out constrains the idle capture. The prior attempt at this fix passed its
+    /// unit test while the board still negotiated 4K because it asserted only the
+    /// middle of this chain.
+    #[test]
+    fn a_configured_start_leaves_the_idle_preview_following_720p() {
+        let _ = gst::init();
+        let params = StartParams {
+            pipeline: "libuvch264".to_string(),
+            srt: SrtConfig {
+                host: "127.0.0.1".to_string(),
+                port: 5000,
+                streamid: None,
+                latency_ms: 2000,
+                latency_max_ms: None,
+                reduced_packet_size: None,
+                fec: None,
+                receiver_supports_fec: false,
+            },
+            bitrate: IpcBitrate {
+                min_bitrate: 500,
+                max_bitrate: 4500,
+                balancer: BalancerAlgorithm::Adaptive,
+            },
+            input_id: Some("/dev/video1".to_string()),
+            codec: None,
+            resolution: Some("1280x720".to_string()),
+            framerate: Some(30.0),
+            audio: None,
+            video_passthrough: None,
+        };
+        let store = CaptureGeometryStore::in_memory();
+
+        store.record(&resolve_overrides(&params).expect("720p30 is realizable"));
+
+        let (spec, _) = plan_idle_preview(&h264_camera(), HardwareKind::Generic, &store.current())
+            .expect("H.264 camera plans");
+        let caps =
+            capture_constraint(&spec).expect("the configured geometry reaches the capsfilter");
+        assert!(
+            caps.contains("width=1280") && caps.contains("height=720"),
+            "idle capture follows the configured 720p, got {caps}"
+        );
+    }
+
+    /// The geometry outlives the session it came from — that is the point. A stop
+    /// must not drop the operator back to camera-maximum previews.
+    #[test]
+    fn recorded_geometry_survives_the_session_it_was_resolved_for() {
+        let store = CaptureGeometryStore::in_memory();
+        store.record(&Overrides {
+            resolution: Some(Resolution::P720),
+            framerate: Some(Framerate::F30),
+            ..Default::default()
+        });
+        assert_eq!(store.current().resolution, Some(Resolution::P720));
+    }
+
+    #[test]
+    fn geometry_description_separates_unconfigured_from_configured() {
+        assert_eq!(
+            describe_geometry(&Overrides::default()),
+            "device default (none configured yet)"
+        );
+        assert_eq!(
+            describe_geometry(&Overrides {
+                resolution: Some(Resolution::P720),
+                framerate: Some(Framerate::F30),
+                ..Default::default()
+            }),
+            "1280x720@30"
+        );
+    }
 
     #[test]
     fn publish_preview_au_skips_copy_without_subscriber() {
