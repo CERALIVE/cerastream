@@ -622,6 +622,14 @@ impl Engine {
         Arc::clone(&self.device_registry)
     }
 
+    /// Committed registry entries only — unlike `list-devices` this does NOT
+    /// merge libuvc-held devices, so it reports discovery progress, not the
+    /// operator-visible list.
+    #[must_use]
+    pub fn device_count(&self) -> usize {
+        self.device_registry_guard().len()
+    }
+
     fn device_registry_guard(&self) -> std::sync::MutexGuard<'_, DeviceRegistry> {
         self.device_registry
             .lock()

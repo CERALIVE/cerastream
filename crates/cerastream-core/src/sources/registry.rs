@@ -166,6 +166,12 @@ impl DeviceRegistry {
         events
     }
 
+    /// The debounce window this registry commits intents after.
+    #[must_use]
+    pub fn debounce(&self) -> Duration {
+        self.debounce
+    }
+
     /// The committed devices, ordered by `id`.
     #[must_use]
     pub fn list(&self) -> Vec<&DiscoveredDevice> {

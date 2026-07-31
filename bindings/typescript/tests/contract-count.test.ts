@@ -12,6 +12,7 @@ import {
 	eventSchemas,
 } from "../src/events.js";
 import {
+	captureUnrecoverableReasonSchema,
 	processErrorCodeSchema,
 	RPC_ERROR_NUMERIC,
 	rpcErrorCodeSchema,
@@ -34,6 +35,12 @@ const CERAUI_PROCESS_ERROR_CODES = [
 	"srt_connect_failed",
 	"srt_connection_lost",
 ] as const;
+
+// Tier-2 codes the engine emits that CeraUI does not consume YET. The engine
+// schema is allowed to lead CeraUI, but ONLY by codes named here: the assertion
+// below stays an exact set equality, so an unlisted divergence is still drift and
+// still fails. Emptying this list is the signal that CeraUI has caught up.
+const PENDING_CERAUI_ADOPTION = ["capture_unrecoverable"] as const;
 
 describe("ADR-0002 message inventory count", () => {
 	test("exactly the eight v1 control methods are declared", () => {
@@ -106,10 +113,26 @@ describe("error-code inventory", () => {
 		}
 	});
 
-	test("Tier-2 codes map 1:1 onto CeraUI PROCESS_ERROR_CODES", () => {
-		expect(processErrorCodeSchema.options.length).toBe(7);
+	test("Tier-2 codes map 1:1 onto CeraUI PROCESS_ERROR_CODES, plus named pending additions", () => {
+		expect(processErrorCodeSchema.options.length).toBe(
+			CERAUI_PROCESS_ERROR_CODES.length + PENDING_CERAUI_ADOPTION.length,
+		);
 		expect([...processErrorCodeSchema.options].sort()).toEqual(
-			[...CERAUI_PROCESS_ERROR_CODES].sort(),
+			[...CERAUI_PROCESS_ERROR_CODES, ...PENDING_CERAUI_ADOPTION].sort(),
+		);
+	});
+
+	test("every pending-adoption code is a real Tier-2 code, not a stale entry", () => {
+		for (const code of PENDING_CERAUI_ADOPTION) {
+			expect(processErrorCodeSchema.options).toContain(code);
+			expect(CERAUI_PROCESS_ERROR_CODES).not.toContain(code);
+		}
+	});
+
+	test("capture_unrecoverable reasons are a closed set", () => {
+		expect(captureUnrecoverableReasonSchema.options.length).toBe(5);
+		expect(captureUnrecoverableReasonSchema.safeParse("nope").success).toBe(
+			false,
 		);
 	});
 });

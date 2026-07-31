@@ -80,7 +80,10 @@ cerastream runs as `cerastream.service`, a systemd `Type=notify` unit
 ([`packaging/systemd/cerastream.service`](packaging/systemd/cerastream.service),
 `WatchdogSec=90`, `Restart=on-failure`). `cerastream run --config <toml>` brings up the
 JSON-RPC control plane (`control.sock`) and the engine behind it, sends `READY=1` once
-the control plane is up, and pets `WATCHDOG=1` on a fixed cadence **gated on frame
+the control plane is up **and the initial capture-device enumeration has settled** (so a
+restarted engine is not merely bound but immediately usable — `list-devices` is complete
+and a `start` resolves real hardware on the first call; bounded at 2 s, never blocking
+boot), and pets `WATCHDOG=1` on a fixed cadence **gated on frame
 liveness** while streaming (the zombie-encode detector in
 [`crates/cerastream-core/src/liveness.rs`](crates/cerastream-core/src/liveness.rs),
 ported from `ceracoder/src/gst/frame_liveness.c`) — always healthy while idle. On
@@ -236,6 +239,16 @@ differently — GStreamer's v4l2 provider publishes `v4l2.device.driver`, PipeWi
 publishes `api.v4l2.cap.driver` — and the kernel driver name is what distinguishes
 the SoC HDMI-RX port from a USB HDMI-to-USB dongle. No auto-switching lives here (Task 25); selection
 is tracked only so a yanked active device raises `SourceLost`.
+
+`sources/node_loss.rs` covers the inverse failure: a USB device that is still
+enumerated with `uvcvideo` bound but has **lost its `/dev/video*` node**. GStreamer
+reports devices by node, so the registry is structurally blind to it; detection
+therefore walks `/sys/bus/usb/devices` from the bus side, requires the fault to hold
+for a full observation window, and skips libuvc-held devices (whose node absence is
+normal). Recovery is a bounded **one-shot** device-level `authorized` 0→1 toggle
+behind a stable-identity re-enumeration barrier, and ships **disabled by default**
+(`[recovery] usb_reprobe_enabled`) until it is proven against the real state on
+hardware. See `AGENTS.md §CAPTURE NODE LOSS`.
 
 When `start.pipeline` requests an explicit capture family, that family applies
 only to the selected device. Other discovered devices remain fallback legs and

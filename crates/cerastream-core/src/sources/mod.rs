@@ -21,6 +21,7 @@ pub mod device;
 pub mod dv_timings;
 pub mod event;
 pub mod naming;
+pub mod node_loss;
 pub mod physical_group;
 pub mod reconnect;
 pub mod registry;
@@ -44,6 +45,10 @@ pub use naming::{
     device_transport, product_name, resolve_identities, stable_identity, uvc_device_selector,
     DeviceIdentity, Transport,
 };
+pub use node_loss::{
+    classify_reenumeration, recover, scan_usb_video, NodeLossOutcome, NodeLossWatch, UsbIdentity,
+    UsbVideoDevice, DEFAULT_OBSERVATION_WINDOW, DEFAULT_REENUMERATION_BOUND,
+};
 pub use physical_group::{
     carry_physical_identity, physical_group_id, physical_identity, same_physical_group,
     PhysicalIdentity,
@@ -61,4 +66,6 @@ pub use spec::{
 pub use uvc_selector::{is_plausible_serial, resolve_uvc_selector};
 
 #[cfg(feature = "gst")]
-pub use monitor::{summarize_caps, DeviceMonitor, MonitorConfig, AUDIO_CARD_EXCLUDES};
+pub use monitor::{
+    summarize_caps, DeviceMonitor, MonitorConfig, AUDIO_CARD_EXCLUDES, INITIAL_ENUMERATION_BOUND,
+};
