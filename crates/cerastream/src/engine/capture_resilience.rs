@@ -22,6 +22,7 @@ use cerastream_ipc::events::Event;
 
 use super::capture::{CaptureIntent, CaptureLegBuild};
 use super::capture_rebind::CaptureRebindCtx;
+use super::devices::CaptureFamily;
 
 /// Which leg a start makes active once the degrade dropped the signal-less ones,
 /// and whether that choice must be reported as a degraded SELECTION.
@@ -273,6 +274,7 @@ impl CaptureRebindCtx {
         overrides: Overrides,
         platform: HardwareKind,
         video: VideoCodec,
+        input_mode: Option<CaptureFamily>,
         devices: &[DiscoveredDevice],
         requested: Option<&str>,
         degraded: &[String],
@@ -289,6 +291,7 @@ impl CaptureRebindCtx {
             overrides,
             platform,
             video,
+            input_mode,
             attempts: BTreeMap::new(),
             operator_active,
             identities: ordered.into_iter().collect(),
@@ -304,6 +307,7 @@ impl CaptureRebindCtx {
             overrides: &self.overrides,
             platform: self.platform,
             video: self.video,
+            input_mode: self.input_mode,
         }
     }
 }

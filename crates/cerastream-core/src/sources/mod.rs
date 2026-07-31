@@ -20,6 +20,7 @@ pub mod deliverable;
 pub mod device;
 pub mod dv_timings;
 pub mod event;
+pub mod mode_barrier;
 pub mod naming;
 pub mod node_loss;
 pub mod physical_group;
@@ -41,6 +42,10 @@ pub use dv_timings::{
     any_degenerate, mode_from_bt, probe_dv_timings, refine_entries, BtTimings, DvMode, DvProbe,
 };
 pub use event::{DeviceEvent, EventSink, NullSink};
+pub use mode_barrier::{
+    await_v4l2_node, classify_barrier, find_by_identity, BarrierOutcome,
+    DEFAULT_MODE_BARRIER_BOUND, REASON_MODE_BARRIER_IDENTITY, REASON_MODE_BARRIER_TIMEOUT,
+};
 pub use naming::{
     device_transport, product_name, resolve_identities, stable_identity, uvc_device_selector,
     DeviceIdentity, Transport,

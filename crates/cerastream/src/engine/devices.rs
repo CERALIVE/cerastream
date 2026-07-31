@@ -9,8 +9,8 @@ use cerastream_core::sources::{
 };
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
-    BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, DeviceTransport, EncoderCaps,
-    GetCapabilitiesResult, LatencyRangeCaps, MediaClass, PlatformCaps, VideoSourceCap,
+    BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, CaptureMode, DeviceTransport,
+    EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps, MediaClass, PlatformCaps, VideoSourceCap,
 };
 
 /// Per-`list-devices` mode resolution: the DV-timings current-signal probe and
@@ -53,6 +53,7 @@ pub(crate) fn map_device(
     probe: impl Fn(&str) -> DvProbe,
     deliverable: impl Fn(&DiscoveredDevice) -> DeliverableModes,
 ) -> CaptureDevice {
+    let resolved = current_modes(device, probe, deliverable);
     CaptureDevice {
         input_id: device.id.clone(),
         device_path: device.path.clone().unwrap_or_else(|| device.id.clone()),
@@ -61,8 +62,9 @@ pub(crate) fn map_device(
             DeviceKind::Video => MediaClass::Video,
             DeviceKind::Audio => MediaClass::Audio,
         },
-        caps: caps_for(&current_modes(device, probe, deliverable)),
+        caps: caps_for(&resolved),
         kind: Some(device_capture_kind(device)),
+        modes: modes_for(device, &resolved),
         alsa_card_id: device.alsa_card_id.clone(),
         product_name: identity.product_name.clone(),
         transport: identity.transport.map(transport_to_wire),
@@ -145,6 +147,96 @@ pub(crate) fn caps_for(entries: &[CapsEntry]) -> Option<Vec<CaptureCap>> {
 pub(crate) fn push_unique_cap(caps: &mut Vec<CaptureCap>, cap: CaptureCap) {
     if !caps.contains(&cap) {
         caps.push(cap);
+    }
+}
+
+/// Project a device's resolved modes onto the additive per-family `modes` list:
+/// one [`CaptureMode`] per STARTABLE media type, each carrying only its own
+/// `{width × height × framerate}` ladder.
+///
+/// This is the fix for the dual-format camera. The scalar `kind` can name only the
+/// highest-precedence family, so a DJI Osmo — which carries H.264 AND MJPEG on the
+/// same node, selected by `VIDIOC_S_FMT` pixelformat — was classified `uvc_h264`
+/// and its MJPEG ladder was unreachable. Here the split that already exists in the
+/// probed entries is PROJECTED rather than collapsed.
+///
+/// Ordering follows the same precedence [`capture_family_from_caps`] applies, so
+/// `modes[0]` is always the family `kind` names — the invariant a consumer relies
+/// on to render the default selection.
+///
+/// A media type that maps to no startable capture family (raw, or anything
+/// unrecognized) contributes NO mode: the list is what the operator may SELECT,
+/// and offering a family the engine cannot drive would be a promise the start path
+/// breaks. A device with no probed caps reports `modes: None`, never `Some([])`.
+pub(crate) fn modes_for(
+    device: &DiscoveredDevice,
+    entries: &[CapsEntry],
+) -> Option<Vec<CaptureMode>> {
+    if device.kind != DeviceKind::Video {
+        return None;
+    }
+    let mut modes: Vec<CaptureMode> = Vec::new();
+    for family in MODE_PRECEDENCE {
+        let media_type = family_media_type(family);
+        let ladder: Vec<CapsEntry> = entries
+            .iter()
+            .filter(|e| e.media_type == media_type)
+            .cloned()
+            .collect();
+        if ladder.is_empty() {
+            continue;
+        }
+        let Some(caps) = caps_for(&ladder) else {
+            continue;
+        };
+        modes.push(CaptureMode {
+            media_type: media_type.to_string(),
+            pipeline_kind: family_wire_kind(family),
+            caps,
+        });
+    }
+    (!modes.is_empty()).then_some(modes)
+}
+
+/// The startable capture families, in the SAME precedence order
+/// [`capture_family_from_caps`] resolves — least USB bandwidth first. `Raw` is
+/// absent by design: it is not a selectable mode family (it maps to
+/// `Hdmi`/`Camlink`, which the operator picks by choosing the DEVICE, not a mode).
+const MODE_PRECEDENCE: [CaptureFamily; 3] = [
+    CaptureFamily::UvcH265,
+    CaptureFamily::UvcH264,
+    CaptureFamily::Mjpeg,
+];
+
+/// The GStreamer media type a selectable capture family is carried by.
+pub(crate) fn family_media_type(family: CaptureFamily) -> &'static str {
+    match family {
+        CaptureFamily::UvcH265 => "video/x-h265",
+        CaptureFamily::UvcH264 => "video/x-h264",
+        CaptureFamily::Mjpeg => "image/jpeg",
+        CaptureFamily::Raw => "video/x-raw",
+    }
+}
+
+/// The wire `pipeline_kind` a caller echoes back as `start.input_mode` to select
+/// this family.
+pub(crate) fn family_wire_kind(family: CaptureFamily) -> CaptureDeviceKind {
+    match family {
+        CaptureFamily::UvcH265 => CaptureDeviceKind::UvcH265,
+        CaptureFamily::UvcH264 => CaptureDeviceKind::UvcH264,
+        CaptureFamily::Mjpeg => CaptureDeviceKind::Mjpeg,
+        CaptureFamily::Raw => CaptureDeviceKind::Camlink,
+    }
+}
+
+/// The capture family a wire `input_mode` selects, or `None` for a value that
+/// names no selectable family (`hdmi`, `camlink`, `audio`, `test`, `network`).
+pub(crate) fn family_from_wire_kind(kind: CaptureDeviceKind) -> Option<CaptureFamily> {
+    match kind {
+        CaptureDeviceKind::UvcH265 => Some(CaptureFamily::UvcH265),
+        CaptureDeviceKind::UvcH264 => Some(CaptureFamily::UvcH264),
+        CaptureDeviceKind::Mjpeg => Some(CaptureFamily::Mjpeg),
+        _ => None,
     }
 }
 

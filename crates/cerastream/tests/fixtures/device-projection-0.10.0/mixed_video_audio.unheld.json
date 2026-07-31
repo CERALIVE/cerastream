@@ -1,0 +1,76 @@
+{
+  "devices": [
+    {
+      "input_id": "/dev/video0",
+      "device_path": "/dev/video0",
+      "display_name": "rk_hdmirx",
+      "media_class": "video",
+      "caps": [
+        {
+          "width": 1920,
+          "height": 1080,
+          "framerate": "60000/1001",
+          "media_type": "video/x-raw"
+        }
+      ],
+      "kind": "hdmi",
+      "product_name": "rk_hdmirx",
+      "transport": "hdmi",
+      "stable_id": "port:fdee0000.hdmirx-controller"
+    },
+    {
+      "input_id": "/dev/video1",
+      "device_path": "/dev/video1",
+      "display_name": "DJI Osmo Pocket 3",
+      "media_class": "video",
+      "caps": [
+        {
+          "width": 1920,
+          "height": 1080,
+          "framerate": "30/1",
+          "media_type": "video/x-h264"
+        },
+        {
+          "width": 1920,
+          "height": 1080,
+          "framerate": "25/1",
+          "media_type": "video/x-h264"
+        },
+        {
+          "width": 1280,
+          "height": 720,
+          "framerate": "30/1",
+          "media_type": "image/jpeg"
+        }
+      ],
+      "kind": "uvc_h264",
+      "product_name": "DJI Osmo Pocket 3",
+      "transport": "usb",
+      "stable_id": "usb:2ca3:0023:123456789ABCDEF",
+      "physical_group_id": "usb:5-1"
+    },
+    {
+      "input_id": "hw:1,0",
+      "device_path": "hw:1,0",
+      "display_name": "USB Audio",
+      "media_class": "audio",
+      "kind": "audio",
+      "alsa_card_id": "Pocket3",
+      "product_name": "Pocket3",
+      "transport": "usb",
+      "stable_id": "card:Pocket3",
+      "physical_group_id": "usb:5-1"
+    },
+    {
+      "input_id": "hw:0,0",
+      "device_path": "hw:0,0",
+      "display_name": "Analog",
+      "media_class": "audio",
+      "kind": "audio",
+      "alsa_card_id": "rockchipes8388",
+      "product_name": "rockchipes8388",
+      "transport": "onboard",
+      "stable_id": "card:rockchipes8388"
+    }
+  ]
+}

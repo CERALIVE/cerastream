@@ -405,6 +405,7 @@ fn start_params() -> StartParams {
         framerate: None,
         audio: None,
         video_passthrough: None,
+        input_mode: None,
     }
 }
 

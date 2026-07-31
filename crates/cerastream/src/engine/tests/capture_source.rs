@@ -17,6 +17,7 @@ use cerastream_ipc::messages::{AudioConfig, CaptureCap, CaptureDeviceKind, Media
 
 use crate::engine::devices::{map_devices_with, no_deliverable_verdict};
 
+use super::capture::resolve::{requested_capture_mode, resolve_input_kind_in_mode};
 use super::capture::{capture_leg_spec, CaptureLegBuild};
 use super::{
     auto_input_kind, build_encode_tail_spec, capture_family_from_caps, capture_input_codec_token,
@@ -131,6 +132,7 @@ fn explicit_mjpeg_applies_only_to_selected_device_in_mixed_registry() {
         overrides: &overrides,
         platform: HardwareKind::Generic,
         video: VideoCodec::H264,
+        input_mode: None,
     };
 
     for devices in [
@@ -800,4 +802,168 @@ fn no_mode_is_synthesized_for_a_media_type_the_device_never_advertised() {
     assert!(!caps.contains(&cap(1920, 1080, "60/1", "image/jpeg")));
     assert!(!caps.contains(&cap(1280, 720, "60/1", "video/x-h264")));
     assert!(!caps.contains(&cap(1920, 1080, "60/1", "video/x-h264")));
+}
+
+// --- Todo 18: mode-aware start ----------------------------------------------
+
+/// The DJI Osmo Pocket 3 as the board actually reports it: BOTH codecs on ONE
+/// node, plus the 4K60 rung only H.264 offers (descriptor-verified 2026-07-31).
+fn dual_format_osmo() -> DiscoveredDevice {
+    DiscoveredDevice::video("DJI Osmo Pocket 3", "/dev/video1").with_caps_entries(vec![
+        CapsEntry::new("video/x-h264")
+            .dims(3840, 2160)
+            .framerate("60/1"),
+        CapsEntry::new("video/x-h264")
+            .dims(1920, 1080)
+            .framerate("30/1"),
+        CapsEntry::new("image/jpeg")
+            .dims(1920, 1080)
+            .framerate("30/1"),
+    ])
+}
+
+/// Without a mode the precedence rule stands — this is the pre-0.11.0 behaviour
+/// every existing caller gets, and the reason MJPEG was unreachable.
+#[test]
+fn a_dual_format_camera_still_defaults_to_the_precedence_family() {
+    let device = dual_format_osmo();
+    let ovr = Overrides::default();
+
+    let kind = resolve_input_kind(CaptureIntent::Auto, &device, &ovr, VideoCodec::H264)
+        .expect("auto resolves");
+    assert!(
+        matches!(kind, InputKind::UvcH264 { .. }),
+        "unchanged default: {kind:?}"
+    );
+}
+
+/// The contract's whole purpose: naming the MJPEG mode reaches the v4l2 leg of a
+/// camera precedence would otherwise pin to H.264 forever.
+#[test]
+fn naming_the_mjpeg_mode_selects_the_v4l2_leg_on_a_dual_format_camera() {
+    let device = dual_format_osmo();
+    let ovr = Overrides::default();
+
+    let kind = resolve_input_kind_in_mode(
+        CaptureIntent::Auto,
+        &device,
+        &ovr,
+        VideoCodec::H264,
+        Some(CaptureFamily::Mjpeg),
+    )
+    .expect("the device offers image/jpeg");
+
+    match kind {
+        InputKind::Mjpeg { device: path, .. } => {
+            assert_eq!(
+                path.as_deref(),
+                Some("/dev/video1"),
+                "the MJPEG leg opens the device's v4l2 node"
+            );
+        }
+        other => panic!("mjpeg mode must resolve to the v4l2 MJPEG leg, got {other:?}"),
+    }
+}
+
+/// The reverse selection is equally explicit, and still routes through libuvc —
+/// the board proved H.264 is NOT reachable via `v4l2src` on this camera.
+#[test]
+fn naming_the_h264_mode_selects_the_libuvc_leg() {
+    let device = dual_format_osmo();
+    let ovr = Overrides::default();
+
+    let kind = resolve_input_kind_in_mode(
+        CaptureIntent::Auto,
+        &device,
+        &ovr,
+        VideoCodec::H264,
+        Some(CaptureFamily::UvcH264),
+    )
+    .expect("the device offers video/x-h264");
+    assert!(matches!(kind, InputKind::UvcH264 { .. }), "{kind:?}");
+}
+
+/// Fail closed. An operator who asked for a mode the camera does not have must be
+/// told so — silently starting the default family would stream a mode they did
+/// not choose, with nothing on the wire to reveal it.
+#[test]
+fn a_mode_the_device_does_not_offer_is_a_typed_reject_not_a_fallback() {
+    let h264_only = video("Mono-format cam", "/dev/video1", &["video/x-h264"]);
+    let ovr = Overrides::default();
+
+    let err = resolve_input_kind_in_mode(
+        CaptureIntent::Auto,
+        &h264_only,
+        &ovr,
+        VideoCodec::H264,
+        Some(CaptureFamily::Mjpeg),
+    )
+    .expect_err("a device without image/jpeg cannot serve the mjpeg mode");
+
+    assert!(
+        matches!(err, EngineError::ParamsInvalid(ref m) if m.contains("image/jpeg")),
+        "the reject must name the mode that could not be served: {err:?}"
+    );
+}
+
+/// `hdmi`/`camlink`/`audio`/`test`/`network` classify a DEVICE; they are not
+/// capture modes. Accepting them would let a caller believe a selection happened.
+#[test]
+fn a_wire_kind_that_names_no_capture_mode_is_rejected() {
+    for kind in [
+        CaptureDeviceKind::Hdmi,
+        CaptureDeviceKind::Camlink,
+        CaptureDeviceKind::Audio,
+        CaptureDeviceKind::Test,
+        CaptureDeviceKind::Network,
+    ] {
+        assert!(
+            requested_capture_mode(Some(kind)).is_err(),
+            "'{}' is a device classification, not a selectable mode",
+            kind.as_str()
+        );
+    }
+
+    for (kind, family) in [
+        (CaptureDeviceKind::UvcH264, CaptureFamily::UvcH264),
+        (CaptureDeviceKind::UvcH265, CaptureFamily::UvcH265),
+        (CaptureDeviceKind::Mjpeg, CaptureFamily::Mjpeg),
+    ] {
+        assert_eq!(requested_capture_mode(Some(kind)).unwrap(), Some(family));
+    }
+
+    assert_eq!(
+        requested_capture_mode(None).unwrap(),
+        None,
+        "absent stays absent — precedence resolution, unchanged"
+    );
+}
+
+/// A mode names a format of ONE camera. Forcing it onto every other discovered
+/// device would reject unrelated legs whose hardware simply does not offer it,
+/// and a single MJPEG pick would fail the whole multi-camera start.
+#[test]
+fn a_mode_applies_only_to_the_selected_device() {
+    let selected = "/dev/video1";
+    let overrides = Overrides::default();
+    let out_caps = leg_output_caps(&overrides);
+    let build = CaptureLegBuild {
+        out_caps: &out_caps,
+        intent: CaptureIntent::Auto,
+        selected: Some(selected),
+        overrides: &overrides,
+        platform: HardwareKind::Generic,
+        video: VideoCodec::H264,
+        input_mode: Some(CaptureFamily::Mjpeg),
+    };
+
+    let osmo = dual_format_osmo();
+    let other = video("HDMI-RX", "/dev/video0", &["video/x-raw"]);
+
+    assert_eq!(build.mode_for(&osmo), Some(CaptureFamily::Mjpeg));
+    assert_eq!(
+        build.mode_for(&other),
+        None,
+        "an unrelated raw device must not be forced into the MJPEG mode"
+    );
 }

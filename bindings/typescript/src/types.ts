@@ -167,6 +167,7 @@ export const cerastreamConfigSchema = z.object({
 	framerate: z.number().optional(), // additive (0.4.0): fps as a number, e.g. 29.97
 	audio: audioConfigSchema.optional(), // additive (0.4.0): audio device/codec/signed delay
 	video_passthrough: videoPassthroughSchema.optional(), // additive (0.5.0): auto|force|off; absent ⇒ auto
+	input_mode: captureDeviceKindSchema.optional(), // additive (0.11.0): which MODE family of the selected device to capture in, naming a list-devices modes[].pipeline_kind. Absent ⇒ the engine's precedence pick (h265 → h264 → mjpeg → raw). The ONLY way to reach the non-precedence family of a dual-format camera; a family the device does not expose is a typed cerastream.params.invalid, never a silent fallback
 });
 export type CerastreamConfig = z.infer<typeof cerastreamConfigSchema>;
 export type PartialCerastreamConfig = z.input<typeof cerastreamConfigSchema>;
@@ -189,13 +190,35 @@ export const captureCapSchema = z.object({
 });
 export type CaptureCap = z.infer<typeof captureCapSchema>;
 
+// One startable capture MODE family of a device (0.11.0, additive).
+//
+// A capture device is not necessarily one format family: the DJI Osmo Pocket 3
+// exposes H.264 AND MJPEG on the SAME /dev/video1 node (selection is a
+// VIDIOC_S_FMT pixelformat choice, not a different node). The scalar
+// captureDevice.kind can only name ONE family, so before this contract a
+// dual-format camera was classified uvc_h264 by precedence and its MJPEG ladder
+// was unreachable — visible, but impossible to start.
+//
+// pipeline_kind is exactly what a caller echoes back as start.input_mode to drive
+// the device in this family. caps is the ladder for THIS family ALONE, never the
+// device-wide union: on the Osmo, H.264 offers 4K at 60/50/48 fps while MJPEG
+// tops out at 30, so a merged list would advertise 4K60 MJPEG — a mode the device
+// cannot deliver.
+export const captureModeSchema = z.object({
+	media_type: z.string(), // e.g. "image/jpeg"
+	pipeline_kind: captureDeviceKindSchema, // the value start.input_mode takes to select this mode
+	caps: z.array(captureCapSchema), // the {w × h × framerate} ladder for THIS media type only
+});
+export type CaptureMode = z.infer<typeof captureModeSchema>;
+
 export const captureDeviceSchema = z.object({
 	input_id: z.string(), // stable id used by switch-input
 	device_path: z.string(), // e.g. /dev/video0 (dedup key)
 	display_name: z.string(),
 	media_class: mediaClassSchema,
 	caps: z.array(captureCapSchema).optional(),
-	kind: captureDeviceKindSchema.optional(), // additive (0.4.0): engine-typed device family; absent on legacy producers
+	kind: captureDeviceKindSchema.optional(), // additive (0.4.0): engine-typed device family; absent on legacy producers. A dual-format device reports its HIGHEST-PRECEDENCE family here; the full set is `modes`
+	modes: z.array(captureModeSchema).optional(), // additive (0.11.0): every startable mode family, each with its OWN caps ladder; absent on legacy producers, on audio rows, and on a device with no probed caps. When present it ALWAYS contains the family named by `kind`, first
 	alsa_card_id: z.string().optional(), // additive: ALSA card id for media_class:audio devices only; absent on video + legacy producers
 	product_name: z.string().optional(), // additive (Todo 20): real product name, deduped with a #N suffix when shared; absent ⇒ use display_name
 	transport: deviceTransportSchema.optional(), // additive (Todo 20): how the device is attached; absent on legacy producers

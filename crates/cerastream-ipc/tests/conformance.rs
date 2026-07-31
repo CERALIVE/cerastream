@@ -174,6 +174,7 @@ fn sample_start_params() -> StartParams {
             delay_ms: Some(-120),
         }),
         video_passthrough: Some(VideoPassthrough::Auto),
+        input_mode: None,
     }
 }
 
@@ -190,6 +191,7 @@ fn sample_device() -> CaptureDevice {
             media_type: Some("video/x-h265".into()),
         }]),
         kind: None,
+        modes: None,
         alsa_card_id: None,
         product_name: None,
         transport: None,
@@ -207,6 +209,7 @@ fn sample_audio_device() -> CaptureDevice {
         media_class: MediaClass::Audio,
         caps: None,
         kind: Some(CaptureDeviceKind::Audio),
+        modes: None,
         alsa_card_id: Some("Device".into()),
         product_name: None,
         transport: None,

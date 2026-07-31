@@ -14,6 +14,7 @@
 
 pub mod audio_level;
 pub mod bus;
+pub mod capture_device;
 pub mod codec;
 pub mod config_change;
 pub mod constants;

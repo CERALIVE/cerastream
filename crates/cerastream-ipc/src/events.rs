@@ -760,6 +760,7 @@ mod tests {
                 media_class: crate::messages::MediaClass::Video,
                 caps: None,
                 kind: None,
+                modes: None,
                 alsa_card_id: None,
                 product_name: None,
                 transport: None,

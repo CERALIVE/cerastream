@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use cerastream_core::sources::{
     same_physical_group, CapsEntry, DeviceKind, DiscoveredDevice, DvMode, DvProbe, PlatformHints,
 };
-use cerastream_ipc::messages::ListDevicesResult;
+use cerastream_ipc::messages::{CaptureDeviceKind, ListDevicesResult, MediaClass};
 
 use crate::engine::devices::{map_devices_with, no_deliverable_verdict};
 use crate::engine::held_devices::merge_held;
@@ -474,4 +474,147 @@ fn a_held_libuvc_camera_keeps_the_group_id_it_was_discovered_with() {
         hdmirx.physical_group_id.as_deref(),
         camera.physical_group_id.as_deref(),
     ));
+}
+
+// --- Todo 18: the per-device MODE contract ----------------------------------
+
+/// The committed pre-0.11.0 projection, kept as an explicit golden so the
+/// `modes` addition is provably additive against bytes that were REAL, not
+/// against a re-derivation of the current code.
+fn baseline_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/device-projection-0.10.0")
+}
+
+/// Strip the `modes` block from a rendered projection, reproducing what a 0.10.0
+/// engine emitted.
+///
+/// Done on the TEXT, not by round-tripping through `serde_json::Value`, because a
+/// `Value` re-serialization sorts keys alphabetically — which would silently
+/// destroy the field ORDER this test exists to pin.
+fn without_modes(rendered: &str) -> String {
+    let mut out = String::new();
+    let mut skipping_until: Option<String> = None;
+    for line in rendered.lines() {
+        if let Some(close) = &skipping_until {
+            if line == *close {
+                skipping_until = None;
+            }
+            continue;
+        }
+        if let Some(indent) = line.strip_suffix("\"modes\": [") {
+            skipping_until = Some(format!("{indent}],"));
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// The additive proof for `modes`, asserted against COMMITTED 0.10.0 bytes:
+/// deleting the new key from today's projection reproduces the old payload
+/// exactly — same fields, same values, same order.
+///
+/// This is the guarantee every existing CeraUI build depends on. A reordering, a
+/// renamed field, or a changed `kind` would surface here as a diff.
+#[test]
+fn deleting_modes_reproduces_the_pre_0_11_0_payload_byte_for_byte() {
+    for case in cases() {
+        let expected = fs::read_to_string(baseline_dir().join(format!("{}.json", case.name)))
+            .expect("the committed 0.10.0 baseline exists");
+        let actual = without_modes(&render(&case));
+        assert_eq!(
+            expected,
+            actual,
+            "{}: the modes addition is NOT additive\n{}",
+            case.name,
+            first_diff(&expected, &actual)
+        );
+    }
+}
+
+/// The whole point of the contract, on the real device that motivated it.
+///
+/// The Osmo carries H.264 and MJPEG on ONE node. Before this change it was
+/// classified `uvc_h264` by precedence and its MJPEG ladder was unreachable — the
+/// operator could not select it at all. Now both families are listed, each with
+/// its OWN ladder, and the scalar `kind` is unchanged.
+#[test]
+fn a_dual_format_camera_lists_both_families_each_with_its_own_ladder() {
+    let wire = map_devices_with(
+        &mixed_devices(),
+        |_| board_dv_signal(),
+        no_deliverable_verdict,
+    );
+    let camera = wire
+        .iter()
+        .find(|d| d.device_path == "/dev/video1")
+        .expect("the Osmo is listed");
+
+    let modes = camera
+        .modes
+        .as_ref()
+        .expect("a dual-format camera has modes");
+    let families: Vec<&str> = modes.iter().map(|m| m.media_type.as_str()).collect();
+    assert_eq!(
+        families,
+        vec!["video/x-h264", "image/jpeg"],
+        "both families are offered, in precedence order"
+    );
+
+    // Backcompat: the scalar kind is untouched, and is the FIRST mode.
+    assert_eq!(camera.kind, Some(CaptureDeviceKind::UvcH264));
+    assert_eq!(camera.kind, Some(modes[0].pipeline_kind));
+
+    // Each ladder is its own, never the union — the invariant that keeps the
+    // engine from advertising a mode the device cannot deliver.
+    for mode in modes {
+        assert!(
+            !mode.caps.is_empty(),
+            "a listed mode must carry a startable ladder"
+        );
+        assert!(
+            mode.caps
+                .iter()
+                .all(|c| c.media_type.as_deref() == Some(mode.media_type.as_str())),
+            "mode '{}' leaked another media type's caps into its ladder",
+            mode.media_type
+        );
+    }
+}
+
+/// The `/dev/video2` rule, straight from the board: the Osmo's second node is a
+/// METADATA node that advertises zero formats. It must never appear as a
+/// selectable mode — starting it could only ever fail.
+#[test]
+fn a_node_advertising_no_formats_contributes_no_mode() {
+    let metadata_node = DiscoveredDevice::video("DJI Osmo Pocket 3", "/dev/video2");
+    let wire = map_devices_with(
+        &[metadata_node],
+        |_| board_dv_signal(),
+        no_deliverable_verdict,
+    );
+
+    assert_eq!(
+        wire[0].modes, None,
+        "a formatless node offers no mode at all — not even an empty list"
+    );
+}
+
+/// An audio row is not a capture-mode surface. Offering it modes would invite a
+/// caller to send `input_mode` for a device that has none.
+#[test]
+fn an_audio_device_reports_no_modes() {
+    let wire = map_devices_with(
+        &mixed_devices(),
+        |_| board_dv_signal(),
+        no_deliverable_verdict,
+    );
+    for device in wire.iter().filter(|d| d.media_class == MediaClass::Audio) {
+        assert_eq!(
+            device.modes, None,
+            "audio device '{}' must not advertise capture modes",
+            device.display_name
+        );
+    }
 }

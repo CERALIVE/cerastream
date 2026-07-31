@@ -7,6 +7,7 @@ import {
 import {
 	balancerAlgorithmSchema,
 	bitrateControlSchema,
+	captureDeviceKindSchema,
 	captureDeviceSchema,
 	cerastreamConfigSchema,
 	configChangePhaseSchema,
@@ -275,6 +276,13 @@ export const changeConfigParamsSchema = z
 		framerate: z.number().optional(),
 		codec: videoCodecSchema.optional(),
 		input_id: z.string().optional(),
+		// Switching a LIVE device between a libuvc family (uvc_h264/uvc_h265) and
+		// the v4l2 mjpeg family is NOT a plain rebuild: libuvc detaches uvcvideo, so
+		// the /dev/videoN node the mjpeg leg needs does not exist until the hold is
+		// released — and it then returns asynchronously, possibly renumbered. The
+		// engine runs a release → re-enumeration-barrier → open transaction and
+		// rolls back honestly (reason: mode_barrier_timeout) if the barrier expires.
+		input_mode: captureDeviceKindSchema.optional(),
 	})
 	.refine((delta) => Object.keys(delta).length > 0, {
 		message: "change-config delta must carry at least one field",

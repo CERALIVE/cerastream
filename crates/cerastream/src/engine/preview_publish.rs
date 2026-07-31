@@ -501,6 +501,7 @@ mod tests {
             framerate: Some(30.0),
             audio: None,
             video_passthrough: None,
+            input_mode: None,
         };
         let store = CaptureGeometryStore::in_memory();
 
