@@ -156,6 +156,19 @@ source list while its preview was on screen. The idle pipeline now records the
 device it holds and `list-devices` unions it. See `AGENTS.md §PREVIEW LATE
 JOINERS + THE IDLE PREVIEW'S OWN DEVICE`.
 
+**Mid-stream preview: the active-session publisher (2026-07-31):** the warm-rejoin
+config cache above did not reach the case that matters most during a broadcast. A
+live stream's preview comes from the program tap plus a sidecar `mp4mux` stood up
+once per session, and `deactivate` closes a valve rather than tearing it down — so
+the publisher outlives the cache clear and has already spent its only `ftyp`+`moov`.
+Every MSE dial after the **first one of a stream session** therefore received zero
+bytes, forever, with no error to descend on; WebCodecs hid it by rebuilding its
+config from the next keyframe. The init now rides the activation itself
+(`PreviewActivation::Resumed`), whose lifetime is provably the publisher's, so it can
+never describe a muxer that no longer exists. Separately, a tier whose init never
+arrives is now told so with a typed `preview-error` instead of being left silent.
+See `AGENTS.md §PREVIEW LATE JOINERS + THE IDLE PREVIEW'S OWN DEVICE`.
+
 **Capture-leg bus errors (2026-07-27):** a capture leg that fails AFTER passing its
 pre-flight probe now degrades through the same machinery a hotplug vanish uses,
 instead of publishing a raw GStreamer error the operator can do nothing about. The
