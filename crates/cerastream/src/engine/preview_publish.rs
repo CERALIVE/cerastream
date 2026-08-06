@@ -677,6 +677,9 @@ mod tests {
             eprintln!("SKIP preview_sink_caps_framerate: gstreamer init failed");
             return;
         }
+        // The graph always includes textoverlay; it is valve-toggled, never absent.
+        // CI once reported both MissingElement and a caps-negotiation timeout on the
+        // same commit, consistent with unreliable textoverlay registration on that runner.
         for f in [
             "videotestsrc",
             "x264enc",
@@ -684,6 +687,7 @@ mod tests {
             "appsink",
             "tee",
             "valve",
+            "textoverlay",
         ] {
             if gst::ElementFactory::find(f).is_none() {
                 eprintln!("SKIP preview_sink_caps_framerate: '{f}' unavailable");
