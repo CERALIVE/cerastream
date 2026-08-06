@@ -17,9 +17,12 @@ use cerastream_ipc::error::EngineError;
 
 use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 
+mod alsa_retry;
+
 use super::encode::{link, make, set_audio_delay_signed};
 use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
+use alsa_retry::{retry_while_unavailable, ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_WINDOW};
 
 /// Switch-pad id of the silence companion leg (`switch-audio` targets it, and the
 /// actuator names it on failover).
@@ -312,11 +315,20 @@ pub(crate) fn attach_device_audio(
     })
 }
 
-/// Pre-flight whether `device` can be opened for capture, bounded. A busy/absent
-/// device (or a missing `alsasrc`) is an ALSA `ResourceError`, which becomes the
-/// typed `audio-device-unavailable:` start failure — never a silently audio-less
-/// stream. `Ok(())` means the device opened and reached PLAYING.
+/// Pre-flight whether `device` can be opened for capture, bounded, retrying a
+/// busy device across [`ALSA_BUSY_RETRY_WINDOW`] so the engine's own idle-meter
+/// handoff is never mistaken for an invalid configuration.
 pub(crate) fn probe_alsa_open(device: &str, timeout: Duration) -> Result<(), EngineError> {
+    retry_while_unavailable(ALSA_BUSY_RETRY_WINDOW, ALSA_BUSY_RETRY_INTERVAL, || {
+        probe_alsa_open_once(device, timeout)
+    })
+}
+
+/// One bounded open attempt. A busy/absent device (or a missing `alsasrc`) is an
+/// ALSA `ResourceError`, which becomes the typed `audio-device-unavailable:`
+/// start failure — never a silently audio-less stream. `Ok(())` means the device
+/// opened and reached PLAYING.
+fn probe_alsa_open_once(device: &str, timeout: Duration) -> Result<(), EngineError> {
     let pipeline = gst::Pipeline::new();
     let src = make("alsasrc")?;
     src.set_property("device", device);
