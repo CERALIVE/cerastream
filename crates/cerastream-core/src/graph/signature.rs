@@ -12,7 +12,7 @@
 //! identity or boot parity, so the builder is judged on structure rather than on
 //! reproducing hand-tuned constants:
 //!   * encoder rate-control tuning (`qp-range`, `gop`, `preset-level`,
-//!     `control-rate`, `iframeinterval`, …), and
+//!     `control-rate`, `rc-mode`, `iframeinterval`, …), and
 //!   * queue buffering constants and element-internal knobs (`max-size-*`,
 //!     `interpolation-method`, `config-interval`, `signal-handoffs`, …).
 //!
@@ -28,6 +28,7 @@ use super::spec::{GraphSpec, Role};
 const EXCLUDED_PROPS: &[&str] = &[
     "qp-range",
     "qp-max",
+    "rc-mode",
     "preset-level",
     "control-rate",
     "maxperf-enable",

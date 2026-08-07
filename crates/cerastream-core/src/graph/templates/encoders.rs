@@ -57,9 +57,19 @@ fn jetson_qp_range(ctx: &Ctx) -> &'static str {
     }
 }
 
+/// RK3588 hardware H.265 encoder. `rc-mode=cbr` is pinned, not inherited: it is
+/// the `gstreamer1.0-rockchip1` default today, so pinning costs nothing, but that
+/// default belongs to a plugin package the image pipeline bumps independently.
+///
+/// No `bps-max`/`bps-min` is emitted, deliberately — on the shipping stack
+/// (`gstreamer1.0-rockchip1 1.14-4`, `librockchip-mpp1 1.5.0-1`) they are inert as
+/// rate bounds: a `bps-max` 5x BELOW the target leaves the bitstream byte-identical,
+/// while `bps-max=1` breaks encoder init into a 0-byte stream. The only effective
+/// lever is `bps`, written every 20ms by `engine::encode::set_encoder_bitrate`.
 fn mpph265(ctx: &Ctx, with_dims: bool) -> ElementSpec {
     let mut e = ElementSpec::new("mpph265enc")
         .prop("zero-copy-pkt", "0")
+        .prop("rc-mode", "cbr")
         .prop("qp-max", "51")
         .prop("gop", ctx.gop().to_string());
     if with_dims {
@@ -75,10 +85,12 @@ fn mpph265(ctx: &Ctx, with_dims: bool) -> ElementSpec {
 /// (`cerastream-hal/src/profiles/rk3588.rs`). `with_dims` requests hardware
 /// scaling inside the encoder (used by `rk_hdmi` where no separate scaler sits
 /// in the chain); the rest of the RK3588 templates decode-scale and pass
-/// `with_dims=false`, matching the `mpph265` structure.
+/// `with_dims=false`, matching the `mpph265` structure. `rc-mode` is pinned and
+/// `bps-max` omitted for the reasons documented on [`mpph265`].
 fn mpph264(ctx: &Ctx, with_dims: bool) -> ElementSpec {
     let mut e = ElementSpec::new("mpph264enc")
         .prop("zero-copy-pkt", "0")
+        .prop("rc-mode", "cbr")
         .prop("qp-max", "51")
         .prop("gop", ctx.gop().to_string());
     if with_dims {
