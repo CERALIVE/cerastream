@@ -8,7 +8,7 @@
 #4 queue
 #5 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #6 queue
-#7 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 qp-max=51 gop=60
+#7 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=60
 #8 h265parse config-interval=-1
 #9 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #10 audiotestsrc role=audio_source
