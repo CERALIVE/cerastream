@@ -169,7 +169,7 @@ runs the fixture tests, the monotonicity check, and the touched-files gate.
 After the Todo 7-9 `engine.rs` split, every `engine/` concern module is governed by
 the default ≤ 400 gate (none is registered). The single deliberate exception is
 `engine.rs` itself: it stays in the register as the **coordinator/facade** with a
-per-file ceiling of **800** — it holds only the `EngineControl` trait wiring, the
+per-file ceiling of **754** — it holds only the `EngineControl` trait wiring, the
 `Engine`/`Inner` state, run-loop tick delegators, and small IPC methods, and dispatches
 the heavy work to the `engine/*` concern modules. The former `engine/preview.rs`
 (621) and `engine/session.rs` (903) rows left the register when Todo 9 split each into
