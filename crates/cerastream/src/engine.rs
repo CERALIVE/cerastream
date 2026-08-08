@@ -472,9 +472,6 @@ pub(crate) struct Inner {
     change_in_flight: bool,
 }
 
-/// Last-published egress-spool telemetry, so [`Engine::buffering_tick`] only emits
-/// a `Status` on a state edge (engage/drain or a newly-crossed disk-usage warning)
-/// or on the rate-limited heartbeat — never on every run-loop iteration.
 #[derive(Default)]
 struct BufferingState {
     engaged: bool,
@@ -482,8 +479,6 @@ struct BufferingState {
     last_publish_ms: u64,
 }
 
-/// The engine: holds the loaded config, the (at most one) live session, the event
-/// bus, and a monotonic origin clock the watchdog gate reads.
 pub struct Engine {
     cfg: Mutex<Config>,
     platform: HardwareKind,
@@ -538,10 +533,6 @@ pub struct Engine {
     /// (`list-devices`, `set-bitrate`, `switch-*`) do NOT take it, so they stay
     /// answerable while a `start`/`stop` is mid-flight.
     lifecycle: tokio::sync::Mutex<()>,
-    /// The last `StartParams` that PROVED itself (outcome gate satisfied), and the
-    /// candidate awaiting that proof. In-memory, per process — the rollback target
-    /// of a `change-config` transaction (Todo 9). Persisting it across a restart is
-    /// deliberately CeraUI's concern, not the engine's.
     known_good: Mutex<change_policy::KnownGood>,
     /// Per-phase deadlines the config-change transaction runs under. Production
     /// uses [`change_policy::ChangeDeadlines::PRODUCTION`]; tests shrink them so

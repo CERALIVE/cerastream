@@ -18,7 +18,6 @@ pub use error::{ConfigError, ConfigFormat, FieldError, ValidationErrors};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-// Defaults — ceracoder config.c:config_init_defaults (DEF_* macros).
 const DEF_MIN_BITRATE: u32 = 300;
 const DEF_MAX_BITRATE: u32 = 6000;
 const DEF_SRT_LATENCY: u32 = 2000;
@@ -33,23 +32,14 @@ const DEF_AIMD_INCR_INT: u32 = 500;
 const DEF_AIMD_DECR_INT: u32 = 200;
 const DEF_IPC_SOCKET_DIR: &str = "/run/cerastream";
 
-// Egress spool-ring defaults (Task 29). The spool is OFF by default: a fresh
-// install ships zero impact on the live path. The 1 GiB ring + 512 MiB reserve
-// pair provably cannot fill the `/data` partition (2048 MiB floor — see
-// image-building-pipeline `docs/partition-contract.md`).
 const DEF_SPOOL_ENABLED: bool = false;
 const DEF_SPOOL_MAX_BYTES: u64 = 1_073_741_824; // 1 GiB
 const DEF_SPOOL_DATA_RESERVE_BYTES: u64 = 536_870_912; // 512 MiB
-/// Default spool root on the durable `/data` partition (survives A/B OTA).
 pub const DEF_SPOOL_DIR: &str = "/data/ceralive/spool";
 
-/// SRT latency floor/ceiling (ms) — ceracoder.conf.example "Range: 100-10000",
-/// matching the IPC `latency_ms` bound in `docs/adr/schema.md`.
 pub const SRT_LATENCY_MIN: u32 = 100;
 pub const SRT_LATENCY_MAX: u32 = 10_000;
 
-/// Bitrate-control algorithm. Re-used from ceracoder; mirrors the IPC
-/// `balancerAlgorithmSchema` enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Balancer {
@@ -59,8 +49,6 @@ pub enum Balancer {
     Aimd,
 }
 
-/// Local-preview delivery tier (ADR-0002 §5): `webcodecs` for the device/LAN
-/// binary bridge, `webrtc` for the remote attach-on-demand path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PreviewTier {
@@ -69,8 +57,6 @@ pub enum PreviewTier {
     Webrtc,
 }
 
-/// Input-switching mode: `manual` (explicit `switch-input`) or `auto`
-/// (priority-based failover). Mirrors the IPC `inputModeSchema` enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InputMode {
@@ -79,11 +65,6 @@ pub enum InputMode {
     Auto,
 }
 
-/// Egress relay protocol — byte-for-byte CeraUI's `relay.schema.ts`
-/// (`RELAY_PROTOCOLS = ['srtla', 'srt', 'rist']`). Selects which transport the
-/// engine opens (`cerastream-transport::make_transport`). The engine's first-boot
-/// default is `srt` (direct single-link), preserving the pre-routing behaviour; the
-/// `rist` path is live only when the engine is built `--features rist`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RelayProtocol {
@@ -183,13 +164,8 @@ impl Default for IpcConfig {
     }
 }
 
-/// Default cap on concurrent remote (webrtc) preview sessions.
 pub const DEF_MAX_REMOTE_PREVIEWS: usize = 2;
 
-/// Default TCP port the local WebCodecs/MSE preview WebSocket server binds
-/// (`run.rs`, Todo 13). Mirrors CeraUI's `DEFAULT_PREVIEW_PORT` in
-/// `apps/frontend/src/lib/env/index.ts` (the browser dials `ws://<host>:9997`).
-/// `port = None` (or `0`) disables the bind entirely; `enabled = false` does too.
 pub const DEF_PREVIEW_PORT: u16 = 9997;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,7 +204,6 @@ pub struct SwitchingConfig {
     pub mode: InputMode,
 }
 
-/// Disk-backed bounded egress spool ring (Task 29). App-side, NOT a GStreamer
 /// buffer element: it sits beside the appsink→transport path and is engaged only
 /// when every egress link is down (Task 31). `enabled = false` bypasses it
 /// completely — the live path is byte-identical to a build without it.
