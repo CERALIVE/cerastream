@@ -1,35 +1,18 @@
-//! The `GstDeviceMonitor` driver: turns live capture-device hotplug into
-//! [`DeviceRegistry`] observations on a worker thread (no GLib main loop —
-//! `docs/ARCHITECTURE.md` §5).
-//!
-//! Three findings from the Task 2 PoC are load-bearing here:
-//!
-//!   * **`set_show_all_devices(true)` is mandatory.** On a PipeWire host the
-//!     `pipewiredeviceprovider` hides the native `v4l2deviceprovider`, so without
-//!     it a v4l2 node (e.g. v4l2loopback) is invisible.
-//!   * **De-duplicate by device path.** With show-all on, the same camera is
-//!     enumerated by *both* providers — PipeWire keys it on `api.v4l2.path`,
-//!     gudev on `device.path`. The id derives from that path (priority
-//!     `device.path` → `api.v4l2.path` → `object.path`) so one camera is one
-//!     entry. The provider `serial` differs between providers and is **not** the
-//!     key.
-//!   * **`devices()` seed vs bus re-announce.** `start()` returns the current set
-//!     *and* re-announces it on the bus; the registry's de-dup + debounce
-//!     collapse the re-announce to no event.
-//!
-//! The audio exclusion list mirrors CeraUI's
-//! `apps/backend/src/modules/streaming/audio.ts`: onboard HDMI/DP/codec capture
-//! cards that are never usable program inputs.
+//! `GstDeviceMonitor` hotplug driver and device normalization.
 
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+
+#[path = "initial_enumeration.rs"]
+mod initial_enumeration;
+use self::initial_enumeration::InitialEnumeration;
 
 use super::alsa_hotplug::AlsaHotplug;
 use super::device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice};
@@ -85,25 +68,15 @@ impl MonitorConfig {
     }
 }
 
-/// How long a caller should wait for the first settled enumeration before giving
-/// up and proceeding anyway ([`DeviceMonitor::wait_initial_enumeration`]).
-///
-/// Measured need on the RK3588 board is ~640 ms from process start (the v4l2 caps
-/// probe dominates, then the 250 ms registry debounce); 2 s leaves ~3x headroom
-/// while staying far below the unit's `WatchdogSec=90` and systemd's default
-/// start timeout. It is a **bound, not a delay** — the barrier lifts as soon as
-/// the enumeration settles, which is the common case.
-pub const INITIAL_ENUMERATION_BOUND: Duration = Duration::from_secs(2);
-
-/// A one-way latch the worker raises once the initial enumeration has settled.
-type SettledLatch = Arc<(Mutex<bool>, Condvar)>;
+/// Bound for the initial enumeration barrier.
+pub use initial_enumeration::INITIAL_ENUMERATION_BOUND;
 
 /// A running device monitor. Owns the worker thread; stops it on drop.
 pub struct DeviceMonitor {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     registry: Arc<Mutex<DeviceRegistry>>,
-    settled: SettledLatch,
+    initial: InitialEnumeration,
 }
 
 impl DeviceMonitor {
@@ -119,13 +92,11 @@ impl DeviceMonitor {
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
-        let settled: SettledLatch = Arc::new((Mutex::new(false), Condvar::new()));
+        let initial = InitialEnumeration::new();
 
         let worker_reg = Arc::clone(&registry);
         let worker_stop = Arc::clone(&stop);
-        let worker_settled = Arc::clone(&settled);
-        // The sink lives in the registry; the worker holds its own clone so it can
-        // emit committed events outside the registry lock (C5).
+        let worker_initial = initial.clone();
         let sink = lock_recover(&registry).sink_handle();
         let handle = thread::Builder::new()
             .name("cerastream-devmon".to_string())
@@ -138,15 +109,13 @@ impl DeviceMonitor {
                         sink.as_ref(),
                         &config,
                         &worker_stop,
-                        &worker_settled,
+                        &worker_initial,
                     );
-                    // A stopping monitor must never strand a caller still inside
-                    // `wait_initial_enumeration`.
-                    raise_settled(&worker_settled);
+                    worker_initial.raise();
                     monitor.stop();
                 }
                 Err(e) => {
-                    raise_settled(&worker_settled);
+                    worker_initial.raise();
                     let _ = init_tx.send(Err(e));
                 }
             })
@@ -157,7 +126,7 @@ impl DeviceMonitor {
                 stop,
                 handle: Some(handle),
                 registry,
-                settled,
+                initial,
             }),
             Ok(Err(e)) => {
                 let _ = handle.join();
@@ -167,24 +136,10 @@ impl DeviceMonitor {
         }
     }
 
-    /// Block until the initial enumeration has settled, or `bound` elapses.
-    /// Returns `true` if it settled within the bound.
-    ///
-    /// `start()` deliberately returns as soon as the GStreamer providers are
-    /// installed — *before* the seed enumeration and its debounce have committed
-    /// anything. A caller that announces readiness on that signal alone (systemd
-    /// `READY=1`) publishes an engine whose `list-devices` is still empty, which
-    /// is exactly the window an orchestrator restoring state after a restart
-    /// lands in. Waiting here closes it. On timeout the caller proceeds anyway:
-    /// a slow or device-less host must never be blocked from becoming ready.
+    /// Wait for the initial enumeration, bounded so boot cannot hang.
     #[must_use]
     pub fn wait_initial_enumeration(&self, bound: Duration) -> bool {
-        let (lock, cvar) = &*self.settled;
-        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let (guard, _) = cvar
-            .wait_timeout_while(guard, bound, |settled| !*settled)
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard
+        self.initial.wait(bound)
     }
 
     /// The shared registry, for `list()` / `select()` from the caller's thread.
@@ -211,7 +166,6 @@ impl Drop for DeviceMonitor {
 fn build_monitor(config: &MonitorConfig) -> Result<gst::DeviceMonitor, String> {
     gst::init().map_err(|e| format!("gst init: {e}"))?;
     let monitor = gst::DeviceMonitor::new();
-    // MANDATORY: reveal the gudev v4l2 provider PipeWire would otherwise hide.
     monitor.set_show_all_devices(true);
     if config.video {
         monitor.add_filter(Some("Video/Source"), None);
@@ -250,25 +204,14 @@ pub(super) fn convert_guarded<T>(label: &str, convert: impl FnOnce() -> Option<T
     }
 }
 
-fn raise_settled(settled: &SettledLatch) {
-    let (lock, cvar) = &**settled;
-    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    if !*guard {
-        *guard = true;
-        cvar.notify_all();
-    }
-}
-
 fn run_loop(
     monitor: &gst::DeviceMonitor,
     registry: &Mutex<DeviceRegistry>,
     sink: &dyn EventSink,
     config: &MonitorConfig,
     stop: &AtomicBool,
-    settled: &SettledLatch,
+    initial: &InitialEnumeration,
 ) {
-    // Seed the current set; the bus re-announces these, but de-dup + debounce
-    // collapse the duplicate to no event.
     for device in monitor.devices() {
         if let Some(discovered) =
             convert_guarded("to_discovered", || to_discovered(&device, config))
@@ -276,15 +219,10 @@ fn run_loop(
             lock_recover(registry).observe_added(discovered, Instant::now());
         }
     }
-    // `monitor.devices()` is a synchronous probe, so every device present at
-    // start is now a pending intent. One debounce window later they have all
-    // been committed by a flush below — that flush, not `start()`, is the point
-    // at which `list-devices` is complete.
-    let seed_settles_at = Instant::now() + lock_recover(registry).debounce();
+    let seed_settles_at = initial.seed_settles_at(lock_recover(registry).debounce());
 
     let bus = monitor.bus();
     let timeout = gst::ClockTime::from_mseconds(config.poll_interval.as_millis() as u64);
-    // `alsadeviceprovider` posts nothing to that bus — see `alsa_hotplug`.
     let mut alsa = AlsaHotplug::new();
 
     while !stop.load(Ordering::SeqCst) {
@@ -308,16 +246,13 @@ fn run_loop(
             }
         }
         alsa.poll(registry, config, Instant::now());
-        // Commit ready intents under the lock, then emit OUTSIDE it: a slow or
-        // panicking sink can neither stall the caller's `list()` nor poison the
-        // registry mutex (C5).
         let now = Instant::now();
         let events = lock_recover(registry).flush_collect(now);
         for event in events {
             sink.emit(event);
         }
         if now >= seed_settles_at {
-            raise_settled(settled);
+            initial.raise();
         }
     }
 }
@@ -740,30 +675,21 @@ mod tests {
 
     #[test]
     fn settled_latch_blocks_until_raised_then_stays_raised() {
-        let settled: SettledLatch = Arc::new((Mutex::new(false), Condvar::new()));
-        let monitor_view = Arc::clone(&settled);
-        let wait = |bound| {
-            let (lock, cvar) = &*monitor_view;
-            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let (guard, _) = cvar
-                .wait_timeout_while(guard, bound, |s| !*s)
-                .unwrap_or_else(PoisonError::into_inner);
-            *guard
-        };
-
         assert!(
-            !wait(Duration::from_millis(50)),
+            !InitialEnumeration::new().wait(Duration::from_millis(50)),
             "an unsettled enumeration must report the bound as expired, not settle early"
         );
-        raise_settled(&settled);
+        let initial = InitialEnumeration::new();
+        assert!(!initial.wait(Duration::from_millis(1)));
+        initial.raise();
         assert!(
-            wait(Duration::from_millis(50)),
+            initial.wait(Duration::from_millis(50)),
             "raised latch must report settled"
         );
         // Idempotent: a second raise (the monitor's shutdown path) must not wedge.
-        raise_settled(&settled);
+        initial.raise();
         assert!(
-            wait(Duration::ZERO),
+            initial.wait(Duration::ZERO),
             "latch must stay raised across repeat raises"
         );
     }
