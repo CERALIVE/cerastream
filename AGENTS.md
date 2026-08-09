@@ -299,6 +299,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Frame liveness / zombie-encode detector | `crates/cerastream-core/src/liveness.rs` (port of `ceracoder/src/gst/frame_liveness.c`) |
 | On-demand local preview (WebCodecs WS leg + audio levels) | `crates/cerastream-core/src/preview/` (`leg`/`server`/`framing`/`levels`, Task 27, ADR-0002 §5) |
 | Hardware preview encode — LIVE branch only, **off by default** (Todo 8) | `[preview] preview_encode = "software"\|"hardware"` (`crates/cerastream-core/src/config/preview.rs`), mutated by the additive `reload-config` `preview_encode` field (`crates/cerastream-ipc/src/messages/reload_config.rs`) and WRITTEN — not echoed — by `crates/cerastream/src/engine/reload.rs`. The encoder is fixed when the session graph is built, so a change applies to the **next stream session**; that is why it rides the idle-safe `reload-config` and never `change-config`. Selection is the single site `crates/cerastream/src/engine/preview_encode.rs`, which flattens the HAL `PreviewEncoderSpec` (`preview_encoder_for`) into the element's own property writes — static properties, keyframe unit, descriptor-scaled bitrate — because `PreviewEncode::Hardware` otherwise realizes a BARE element that inherits the plugin package's rate-control default. Four-way fallback taxonomy: no capability ⇒ software and **not** a fallback (the toggle is never offered); factory absent ⇒ `{code:"factory-missing"}`; property refused ⇒ `{code:"property-failure",property:<name>}`; post-build state failure ⇒ the existing preview error path. The property check is real: `crates/cerastream-core/src/graph/properties.rs` replaces `realize`'s panicking `set_property_from_str` with `find_property` + `ParamSpec` deserialization, applies properties BEFORE `pipeline.add()`, tears down partial builds, and exposes `preflight_element` for the pre-splice decision. IDLE preview stays software (contention, see the note §6). Note [`docs/notes/hardware-preview-encode.md`](docs/notes/hardware-preview-encode.md); **unvalidated on real hardware** |
+| Preview-encode IPC triple — capability / realized / requested (Todo 9) | Three facts, three homes, all additive-optional (schema version unchanged). **Capability** is idle-safe: `get-capabilities` → `preview.preview_hw_capability` (`crates/cerastream-ipc/src/messages/capabilities.rs`), stamped from the HAL descriptor by `Engine::preview_capability_report`, true whether or not a session exists — a consumer gates its toggle on `=== true` and nothing else. **Realized** is session-scoped: `status` → `preview_encoder_realized` (`crates/cerastream-ipc/src/events/preview_realized.rs`) carrying `{selected_element?, realized_element, mode, fallback_reason?}`, a sibling of `active_encode` (not nested), absent when no preview branch is spliced; live status reads the recorded `session.preview_encode`, never a recomputation (`Engine::preview_encode_resolution()` answers for the NEXT session). **Requested** is an INPUT only — `reload-config.preview_encode` plus CeraUI's own persisted config; there is no requested field on any report. The load-bearing rule: absent ≠ `"software"` ≠ `preview_hw_capability: false` ≠ `preview_hw_capability` absent — four readings, four meanings, never normalized into one boolean. See the dated section "PREVIEW ENCODE: THE HARDWARE OPTION IS LIVE-BRANCH ONLY" |
 | WebRTC remote preview (attach-on-demand: signaling FSM, session cap, host-ICE, `webrtcbin` consumer, WS driver) | `crates/cerastream-core/src/preview/webrtc/` (`signaling` FSM · `session` cap/lifecycle · `ice` host-only STUN + gated `webrtcbin` consumer + signal wiring · `ws` the WS `webrtcbin`↔FSM↔frame driver, feature `webrtc`; `mod.rs` re-exports the surface) (Task 30 + Todo 15, ADR-0006). Active signaling rides the preview WS (`preview/server.rs` dispatch → `webrtc::ws::run_session`); the JSON-RPC `preview_session`/`sweep_preview_timeouts` path in `crates/cerastream/src/engine/preview.rs` is retained frozen but superseded. Leg-activation contract in `preview/leg_control.rs`, connection-timing/teardown in `preview/teardown.rs`. Decision record [`docs/adr/ADR-0006-webrtc-preview.md`](docs/adr/ADR-0006-webrtc-preview.md), note [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md) |
 | Audio-meter lease/ownership FSM — the ADR-0007 reference design | `crates/cerastream-core/src/preview/audio_lease.rs` (pure typed `AudioLeaseMachine`: idle sidecar ↔ streaming coexistence, acknowledged handoffs, generation fence) + table tests `crates/cerastream-core/tests/audio_lease_fsm.rs`. The canonical decision record [`docs/adr/ADR-0007-audio-meter-lease.md`](docs/adr/ADR-0007-audio-meter-lease.md); the *shipped* always-on meter (row below) implements this lease protocol directly in the engine rather than embedding the reference machine |
 | Always-on audio-level meter — SHIPPED, idle + streaming (Todo 21) | `crates/cerastream/src/engine/audio_meter.rs` (engine `AudioMeter`: persistent idle `alsasrc→level→fakesink` sidecar per selected device, lease handoff on stream `begin/confirm/stopping/released`, hotplug reopen, `unavailable` parking) + core `crates/cerastream-core/src/preview/{meter_sidecar,audio_meter}.rs`. Driven by `engine::audio_meter_tick` from `run.rs`. `unavailable` parking now closes the sidecar's ALSA handle, and reopen performs a real NULL→PLAYING cycle rather than re-asserting PLAYING on an already-live pipeline. The sidecar's error and level messages share one unfiltered bus drain; see the dated note below and ADR-0007 §5. Publishes the additive **`audio-level` IPC event topic** (`crates/cerastream-ipc/src/audio_level.rs`: owner, source `stable_id`, per-channel RMS/peak dB, floor, `unavailable`, ≤10 Hz, hydration snapshot) on `Event` (`events.rs`), consumed by CeraUI's always-visible meter (Todo 22). Wiring tests `crates/cerastream-core/tests/audio_meter_wiring.rs`. The in-STREAM half is fed from the program audio tail, NOT the sidecar — see the ADR-0007 §13 row below |
@@ -1300,6 +1301,148 @@ read the caps string on the element directly downstream of `libuvch264src`. A
 prior fix attempt shipped a green test that asserted only the `InputKind` — which
 was already correct — while the board still negotiated 4K.
 
+## PREVIEW ENCODE: THE HARDWARE OPTION IS LIVE-BRANCH ONLY (2026-08-09) [PARTIAL]
+
+The preview branch's downscaled 640×360 encode was always software `x264enc`: cheap,
+portable, correct on every board. A board that publishes a preview-encoder capability
+can now be told to use hardware instead — `[preview] preview_encode = "hardware"`,
+default `"software"`. Full design:
+[`docs/notes/hardware-preview-encode.md`](docs/notes/hardware-preview-encode.md).
+
+Four facts answer almost every question about this feature.
+
+### 1. The capability is a PLATFORM fact, published by the HAL
+
+`cerastream_hal::preview_encoder_for(kind)` returns an `Option<PreviewEncoderSpec>`
+(`crates/cerastream-hal/src/preview_capability.rs`). RK3588 is the only board that
+publishes one (`mpph264enc`); every other board and the `generic` profile return
+`None` through the trait's default, so on them the feature is structurally absent
+rather than conditionally disabled.
+
+The descriptor is COMPLETE on purpose — factory name, codec, the bitrate property
+AND its unit AND its scale divisor, the keyframe property and its unit, who repeats
+SPS/PPS, the input-caps contract, and the static properties that must be pinned
+(`rc-mode=cbr`, `zero-copy-pkt=0`). A bare factory name leaves the consumer guessing
+how the bitrate is spelled, and `mpp*` takes `bps` in **bits per second**, not
+`bitrate` in kbit/s: the wrong name silently no-ops rate control and the wrong scale
+is a 1000× error. `engine/preview_encode.rs` is the single site that flattens the
+descriptor into the property writes the element actually needs — without that
+flattening `PreviewEncode::Hardware` realizes a BARE element that inherits whatever
+rate control `gstreamer1.0-rockchip1` happens to default to, and that package is
+versioned independently of this engine.
+
+`cerastream-core` never sees any of it as platform data; it receives an opaque list
+of `(property, value)` pairs. It cannot do otherwise — `cerastream-core` does not
+depend on `cerastream-hal` at all, and `cerastream-hal/tests/preview_selection_layout.rs`
+fails the build if a generic preview/config/IPC module names a board or a hardware
+factory. That scan strips comments but **keeps string literals**, so a realistic
+factory name in a `#[cfg(test)]` fixture inside those trees is a violation too; use a
+neutral placeholder there.
+
+### 2. LIVE branch only — the idle preview stays software, deliberately
+
+`preview_encode` reaches the session graph (`engine/build.rs` → `splice_preview`) and
+nothing else. `crates/cerastream-core/src/preview/idle.rs` keeps its own `x264enc`.
+
+The reason is contention, not effort. The idle pipeline runs while the engine is NOT
+streaming, and a board with exactly one spare encode session must not have the idle
+path holding it at the moment a stream starts. Wiring idle needs a
+release-on-stream-start handshake with the same lease discipline the audio meter
+already uses (ADR-0007) — that is the follow-up, and it is not a config change.
+**Not implemented this iteration: do not assume a hardware idle preview exists.**
+(Whoever picks it up: `preview/idle.rs` is 408 pure LOC and UNREGISTERED in
+`legacy-loc-debt.txt`, so the LOC gate fails any change that touches it until the
+file is split.)
+
+Because the encoder is fixed when the session graph is built, there is no such thing
+as swapping it mid-session. The setting therefore rides the idle-safe
+**`reload-config`** and never `change-config` — `change-config` transactionally
+REPLACES a live stream, so using it here would restart a broadcast to change a
+preview setting — and it applies to the **next stream session**. Operator-facing
+helper text must say exactly that. The handler WRITES the config
+(`engine/reload.rs`); it does not echo the request, which is why the acceptance test
+asks what the next build resolves instead of reading `result.applied`.
+
+### 3. Four outcomes, deliberately distinguished
+
+| # | Situation | Result | Reported |
+|---|-----------|--------|----------|
+| a | platform publishes no preview capability | software | **nothing** — this is not a fallback |
+| b | capability published, factory not installed | software | `{"code":"factory-missing"}` |
+| c | factory installed, refuses a declared property | software | `{"code":"property-failure","property":"<name>"}` |
+| d | built fine, then failed a state transition | existing preview error path | unchanged |
+
+(a) is not a fallback: the toggle is never offered on a board that publishes nothing,
+so there was no request to fall back FROM, and reporting one would tell an operator
+their board failed at something it never claimed. (c) always names the property —
+that is the entire difference between "hardware preview is broken" and "this image's
+encoder plugin does not take `rc-mode`". (d) is out of scope by construction; a
+post-build state-transition failure surfaces through the preview leg's own error
+path, exactly as a software preview failure always has.
+
+The (c) check is a real check at a real seam.
+`crates/cerastream-core/src/graph/properties.rs` replaces `realize`'s panicking
+`set_property_from_str` with `find_property` + `ParamSpec` deserialization, applies
+properties BEFORE `pipeline.add()` so a rejected element never reaches the pipeline,
+tears down partial builds, and exposes `preflight_element` for the pre-splice
+decision on a throwaway probe. `resolve_preview_encode` takes the descriptor as a
+PARAMETER, which is what makes every branch above testable on a dev host with no
+Rockchip board.
+
+### 4. The IPC triple: capability, realized, requested — three different places
+
+Schema version is UNCHANGED; every field is additive-optional, so legacy bytes still
+decode.
+
+| Fact | Where it lives | Shape |
+|------|----------------|-------|
+| **capability** — can this board do it at all | `get-capabilities` → `preview.preview_hw_capability` (`messages/capabilities.rs`) | `Option<bool>`. Idle-safe, stamped from the HAL descriptor at request time; true whether or not a session exists |
+| **realized** — what the LIVE graph actually built | `status` → `preview_encoder_realized` (`events/preview_realized.rs`) | `{selected_element?, realized_element, mode, fallback_reason?}`. Session-scoped; absent when no preview branch is spliced |
+| **requested** — what the operator asked for | `reload-config.preview_encode` (an INPUT) plus CeraUI's own persisted config | `"software" \| "hardware"`. There is **no** requested field on any report — do not go looking for one |
+
+`preview_encoder_realized` is a sibling of `active_encode`, not nested inside it:
+preview and egress are different graph branches and are independently absent. Read
+`selected_element` and `realized_element` as a PAIR — that pairing IS the
+informational content:
+
+| selected | realized | mode | `fallback_reason` | Means |
+|---|---|---|---|---|
+| absent | `x264enc` | software | absent | board publishes no preview encoder |
+| `<hw>` | `x264enc` | software | absent | operator CHOSE software on a capable board |
+| `<hw>` | `<hw>` | hardware | absent | hardware asked for, hardware delivered |
+| `<hw>` | `x264enc` | software | `factory-missing` | plugin not in this image |
+| `<hw>` | `x264enc` | software | `property-failure` + `property` | plugin rejected a declared property |
+
+**The rule that outranks all of the above:** absent ≠ `"software"` ≠
+`preview_hw_capability: false` ≠ `preview_hw_capability` absent. Four readings, four
+meanings — unknown because no branch is spliced or the emitter is legacy / a branch
+that IS encoding in software / a board that publishes no preview encoder / a legacy
+engine that never stated a capability. Defaulting any one of them into another either
+hides a working toggle or offers one the board cannot honour. Pinned on both sides by
+the same-named test in Rust and in the TS parity suite
+(`absent_is_not_software_and_software_is_not_missing_capability`). A consumer gates
+its toggle on `preview_hw_capability === true` and on nothing else.
+
+The wire and config vocabularies are two enums because `cerastream-ipc` does not
+depend on `cerastream-core`; `config_mode_from_wire` / `wire_mode_from_config` in
+`engine/preview_encode.rs` are the ONLY crossing point, pinned by
+`the_wire_and_config_vocabularies_stay_in_lockstep` (same pattern as
+`PLATFORM_HARDWARE_TOKENS`).
+
+### Unvalidated on hardware — which is why it ships off
+
+Every branch above is proven on a dev host with synthetic descriptors driven against
+real GStreamer factories, which covers the selection logic, the property contract,
+and the whole taxonomy. It does NOT cover whether RK3588's `mpph264enc` sustains a
+concurrent second session alongside the program encode, what that costs, or what it
+does to preview latency. Treat `preview_encode = "hardware"` as unvalidated on a
+board until that drill runs — [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md).
+
+A related but different question — whether the RK3588 encoder should use both VEPU
+cores for ONE session — is answered separately and negatively for now: see the
+`h265:auto_tile` row in "WHERE TO LOOK" and
+[`docs/notes/dual-core-encode.md`](docs/notes/dual-core-encode.md).
+
 ## ANTI-PATTERNS
 
 - **Never let an error posted after the bounded PLAYING probe go unwatched.**
@@ -1450,6 +1593,18 @@ was already correct — while the board still negotiated 4K.
   but is never a default and never shipped on. The `webrtcbin` media path is a runtime
   gst-plugins-bad + libnice dependency: the live path is behind the `webrtc` feature
   and skips when an element is absent (typed `webrtc-failed` → client ladder → MSE).
+- **Never collapse the four preview-encode readings into one boolean.** Absent,
+  `"software"`, `preview_hw_capability: false`, and a missing `preview_hw_capability`
+  are four different facts (see "PREVIEW ENCODE"). Normalizing any pair either hides a
+  working toggle or offers one the board cannot honour.
+- **Never realize a platform-supplied element with `set_property_from_str`.** It PANICS
+  on an unknown property and on an unparseable value. "This element takes this
+  property" is a claim about the running image, not a compile-time fact — use the
+  checked `graph/properties.rs` path so a mismatched plugin package degrades to a typed
+  `property-failure` instead of killing the engine.
+- **Never assume `preview_encode` reaches the idle preview.** It is live-branch only,
+  on purpose (encode-session contention); `preview/idle.rs` stays software until the
+  release-on-stream-start lease follow-up lands.
 - **Don't edit `tests/fixtures/pipelines/`** — they are read-only copies of ceracoder.
   Any refresh re-copies from a named SHA + regenerates `fixtures.sha256`.
 - **Don't symlink fixtures** to `ceracoder/` — copies only (Rule D: the repo builds
