@@ -24,6 +24,7 @@ pub use jetson::Jetson;
 pub use n100::N100;
 pub use rk3588::Rk3588;
 
+use crate::preview_capability::{PreviewBitrateProperty, PreviewEncoderSpec};
 use crate::types::{BitrateProperty, BitrateUnit, HardwareKind, PlatformProfile, UnknownPlatform};
 
 /// Bitrate property for encoder elements that expose runtime rate control through
@@ -46,6 +47,16 @@ pub(crate) const MPP_BPS: BitrateProperty = BitrateProperty {
     element_name: "venc_bps",
     gobject_property: "bps",
     unit: BitrateUnit::BitsPerSecond,
+};
+
+/// RK3588 `mpp*` PREVIEW bitrate property: the same GObject `bps` in
+/// bits/second the program path writes, minus the `venc_bps` instance handle —
+/// the preview branch reaches its encoder by the preview leg's own name. The
+/// `scale_divisor` of 1 records that a bits/second target is written verbatim.
+pub(crate) const MPP_PREVIEW_BPS: PreviewBitrateProperty = PreviewBitrateProperty {
+    property: "bps",
+    unit: BitrateUnit::BitsPerSecond,
+    scale_divisor: 1,
 };
 
 /// Software/QSV-encoder bitrate property: the GObject `bitrate` (in
@@ -80,6 +91,26 @@ pub fn profile(kind: HardwareKind) -> Box<dyn PlatformProfile> {
 /// platforms — no panic, no silent generic fallback.
 pub fn profile_for(identity: &str) -> Result<Box<dyn PlatformProfile>, UnknownPlatform> {
     HardwareKind::from_identity(identity).map(profile)
+}
+
+/// Resolve a profile's hardware preview-encoder capability, or `None` when the
+/// board declares none and the preview branch stays on software `x264enc`.
+///
+/// THE hardware-preview selection site. Generic preview/config/IPC modules never
+/// name a platform; they ask here and take whatever the profile declares, which
+/// is what makes enabling hardware preview on a board a profile-descriptor-only
+/// change. `tests/preview_selection_layout.rs` enforces that boundary against the
+/// source, `tests/preview_encoder_boundary.rs` against the behaviour.
+#[must_use]
+pub fn resolve_preview_encoder(profile: &dyn PlatformProfile) -> Option<PreviewEncoderSpec> {
+    profile.preview_encoder()
+}
+
+/// [`resolve_preview_encoder`] for a [`HardwareKind`] — the form the engine
+/// calls, holding a platform it resolved once at startup.
+#[must_use]
+pub fn preview_encoder_for(kind: HardwareKind) -> Option<PreviewEncoderSpec> {
+    resolve_preview_encoder(profile(kind).as_ref())
 }
 
 #[cfg(test)]

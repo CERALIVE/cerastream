@@ -1,6 +1,10 @@
 //! Rockchip RK3588 profile — `mpp*` encoders, in-encoder scaling, bits/second.
 
-use super::MPP_BPS;
+use super::{MPP_BPS, MPP_PREVIEW_BPS};
+use crate::preview_capability::{
+    HeaderEmission, KeyframeIntervalUnit, PreviewCapsContract, PreviewDimensionSource,
+    PreviewEncoderSpec, PreviewFramerateHandling, PreviewKeyframeContract,
+};
 use crate::source_kinds::RK3588_SOURCE_KINDS;
 use crate::types::{
     BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
@@ -59,5 +63,36 @@ impl PlatformProfile for Rk3588 {
     }
     fn supported_source_kinds(&self) -> &'static [VideoSourceDescriptor] {
         RK3588_SOURCE_KINDS
+    }
+    /// RK3588 is the one board today whose VEPU has a session to spare for the
+    /// preview branch, so it is the one profile that declares a capability.
+    ///
+    /// `rc-mode=cbr` is stated here, never inherited: the production H.264
+    /// template pins it explicitly (#112) because the plugin default belongs to
+    /// `gstreamer1.0-rockchip1`, a package the image pipeline bumps on its own
+    /// schedule. `zero-copy-pkt=0` matches the program descriptors — the preview
+    /// appsink pulls the encoded buffer rather than reading it in place.
+    ///
+    /// Dimensions come off the sink caps, not the `width`/`height` properties the
+    /// program path uses for in-encoder scaling: the preview branch already
+    /// downscales upstream through `videoscale` plus a capsfilter.
+    fn preview_encoder(&self) -> Option<PreviewEncoderSpec> {
+        Some(PreviewEncoderSpec {
+            element: "mpph264enc",
+            codec: Codec::H264,
+            bitrate: MPP_PREVIEW_BPS,
+            keyframe: PreviewKeyframeContract {
+                interval_property: "gop",
+                interval_unit: KeyframeIntervalUnit::Frames,
+                headers: HeaderEmission::ParserRepeatsHeaders,
+            },
+            caps: PreviewCapsContract {
+                input_format: "NV12",
+                dimensions: PreviewDimensionSource::SinkCaps,
+                framerate: PreviewFramerateHandling::InheritUpstream,
+                dimension_alignment: 2,
+            },
+            static_properties: &[("rc-mode", "cbr"), ("zero-copy-pkt", "0")],
+        })
     }
 }

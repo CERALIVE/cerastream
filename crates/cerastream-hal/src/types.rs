@@ -8,6 +8,8 @@
 
 use core::fmt;
 
+use crate::preview_capability::PreviewEncoderSpec;
+
 /// The four hardware platforms cerastream targets.
 ///
 /// This is a closed set on purpose. A setup-identity string is parsed into one
@@ -286,4 +288,13 @@ pub trait PlatformProfile {
     /// space — parity with CeraUI's retired `pipeline-sources.ts` per-board
     /// tables. `decklink` is intentionally excluded (no engine build path).
     fn supported_source_kinds(&self) -> &'static [VideoSourceDescriptor];
+
+    /// The platform's hardware preview encoder plus its complete property
+    /// contract, or `None` when the board has no second encode session to spare
+    /// and the preview branch stays on software `x264enc`. `None` is the default
+    /// so a newly added platform never claims a hardware preview it has not run;
+    /// granting one is a change to THIS descriptor and nothing else.
+    fn preview_encoder(&self) -> Option<PreviewEncoderSpec> {
+        None
+    }
 }
