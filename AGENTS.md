@@ -1350,9 +1350,10 @@ path holding it at the moment a stream starts. Wiring idle needs a
 release-on-stream-start handshake with the same lease discipline the audio meter
 already uses (ADR-0007) — that is the follow-up, and it is not a config change.
 **Not implemented this iteration: do not assume a hardware idle preview exists.**
-(Whoever picks it up: `preview/idle.rs` is 408 pure LOC and UNREGISTERED in
-`legacy-loc-debt.txt`, so the LOC gate fails any change that touches it until the
-file is split.)
+(Whoever picks it up will find room: `preview/idle.rs` had crossed the LOC gate's
+hard 400 bound while unregistered, so its GStreamer-backed halves —
+`IdlePreviewPipeline`, `IdleMseMuxer`, `PlayOutcome` — now live in
+`preview/idle/live.rs`, leaving the pure `GraphSpec` surgery at 181.)
 
 Because the encoder is fixed when the session graph is built, there is no such thing
 as swapping it mid-session. The setting therefore rides the idle-safe
