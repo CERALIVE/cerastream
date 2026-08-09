@@ -30,6 +30,87 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
+## [2026.7.6] — 2026-08-09
+
+The live-preview encoder contract. `SCHEMA_VERSION` stays **`0.11.0`** — every field
+below is additive-optional, so 2026.7.5 bytes still decode and a 2026.7.5 consumer
+field-ignores the new keys. `V1_METHODS` stays at eight, `EVENT_TOPICS` stays at nine,
+and every prior export is frozen.
+
+The engine can now encode the preview branch on hardware instead of software
+`x264enc`, on a board that publishes a preview-encoder capability. That is three
+separate facts for a consumer — *can this board do it*, *what did the running session
+actually build*, and *what did the operator ask for* — and they are carried on three
+different channels chosen by **lifetime**, never conflated into one identity field.
+
+### Added — `previewAvailabilitySchema.preview_hw_capability` (optional `boolean`)
+
+On `get-capabilities`, under `preview`. A **platform** fact with a process lifetime:
+true whether or not a session exists, so a UI can decide whether to offer the toggle
+while the device is idle. A status-only capability would be invisible until a stream
+was already running.
+
+Render the toggle on `=== true` and on nothing else. `false` (a board that publishes
+no preview encoder) and `undefined` (a pre-2026.7.6 engine that stated no capability)
+both hide it, but they are **not the same fact** and must not be normalized into one
+boolean.
+
+### Added — `statusEventSchema.preview_encoder_realized` (optional object)
+
+```ts
+{
+  selected_element?: string;   // what the platform's descriptor publishes
+  realized_element: string;    // what is actually in the graph
+  mode: "software" | "hardware";
+  fallback_reason?: { code: "factory-missing" }
+                  | { code: "property-failure"; property: string };
+}
+```
+
+A **session** fact, read from the resolution recorded when that session's graph was
+built — a mid-stream config write must not make live status claim an encoder the
+running graph does not have. It is a sibling of `active_encode`, not nested inside it:
+preview and egress are different graph branches and are independently absent, and the
+whole field is absent when no preview branch is spliced.
+
+Read the two element names as a pair — that pairing is the informational content:
+
+| `selected_element` | `realized_element` | `mode` | `fallback_reason` | Means |
+|---|---|---|---|---|
+| absent | `x264enc` | software | absent | board publishes no preview encoder |
+| `<hw>` | `x264enc` | software | absent | operator chose software on a capable board |
+| `<hw>` | `<hw>` | hardware | absent | hardware asked for, hardware delivered |
+| `<hw>` | `x264enc` | software | `factory-missing` | the plugin is not in this image |
+| `<hw>` | `x264enc` | software | `property-failure` + `property` | the plugin rejected a declared property |
+
+`fallback_reason` is a tagged union keyed on `code` and is **absent whenever nothing
+fell back** — there is no `{code:"none"}` sentinel. `property-failure` always names
+the property, because that is the entire difference between "hardware preview is
+broken" and "this image's encoder plugin does not take `rc-mode`".
+
+### Added — `reloadConfigParamsSchema.preview_encode` (optional `"software" | "hardware"`)
+
+The request half, and an **input** only — there is no requested-mode field on any
+report. Absent ⇒ unchanged. It rides `reload-config`, never `change-config`: the
+preview encoder is fixed when the session graph is built, so `change-config` would
+restart a live stream to change a preview setting. **It applies to the next stream
+session**, and operator-facing helper text must say exactly that.
+
+### The rule a consumer must not break
+
+`preview_encoder_realized` absent ≠ `mode: "software"` ≠
+`preview_hw_capability: false` ≠ `preview_hw_capability` absent. Four readings, four
+meanings — unknown / a branch encoding in software / a board with no preview encoder /
+a legacy engine that never stated a capability. Defaulting any one into another either
+hides a working toggle or offers one the board cannot honour. Pinned by
+`absent_is_not_software_and_software_is_not_missing_capability` in the parity suite.
+
+### Scope
+
+Live branch only. The idle preview pipeline stays software; wiring it needs a
+release-on-stream-start lease handshake so the idle path cannot hold a board's one
+spare encode session when a stream starts. Not in this release.
+
 ## [2026.7.5] — 2026-07-31
 
 The single sanctioned publish for the device-platform wave-4 effort. `SCHEMA_VERSION`

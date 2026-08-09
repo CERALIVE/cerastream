@@ -138,6 +138,9 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     // A bind failure NEVER blocks READY=1 — it is reported as `bound: false` on
     // get-capabilities and the engine stays up. It is closed LAST at shutdown
     // (IPC stop -> pipeline NULL -> transport close -> preview close).
+    // `preview_hw_capability` is deliberately unset here: this site knows the BIND
+    // outcome, and the engine stamps the PLATFORM capability onto the same block
+    // when it answers get-capabilities.
     let preview_serve = match preview_bind_port(preview_enabled, preview_port) {
         Some(port) => match runtime.block_on(TcpListener::bind(preview_listen_addr(port))) {
             Ok(listener) => {
@@ -154,6 +157,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
                     enabled: preview_enabled,
                     port: Some(port),
                     bound: true,
+                    preview_hw_capability: None,
                 });
                 eprintln!("preview WebSocket listening on 127.0.0.1:{port}");
                 Some(runtime.spawn(server.serve(listener)))
@@ -164,6 +168,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
                     enabled: preview_enabled,
                     port: Some(port),
                     bound: false,
+                    preview_hw_capability: None,
                 });
                 None
             }
@@ -173,6 +178,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
                 enabled: preview_enabled,
                 port: preview_port,
                 bound: false,
+                preview_hw_capability: None,
             });
             eprintln!("preview WebSocket disabled");
             None

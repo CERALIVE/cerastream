@@ -99,6 +99,22 @@ pub struct PreviewAvailability {
     pub port: Option<u16>,
     /// Whether the preview server actually bound its listener.
     pub bound: bool,
+    /// Additive: whether this PLATFORM publishes a hardware preview encoder at
+    /// all — the fact that decides whether a hardware-preview toggle may be
+    /// offered here.
+    ///
+    /// It rides `get-capabilities` rather than stream status because it has a
+    /// PROCESS lifetime and a consumer reads capabilities while IDLE, which is
+    /// exactly when an operator picks the setting; a status-only capability would
+    /// be invisible until a stream was already running.
+    ///
+    /// Three readings, none of them interchangeable: absent ⇒ a legacy producer,
+    /// capability UNKNOWN (never assume `false`); `Some(false)` ⇒ this board
+    /// publishes no preview encoder, so the toggle must not be offered;
+    /// `Some(true)` ⇒ it does. Independent of whether any session is currently
+    /// realizing it (`status.preview_encoder_realized`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_hw_capability: Option<bool>,
 }
 
 /// `get-capabilities` result (`getCapabilitiesResultSchema`) — the single source

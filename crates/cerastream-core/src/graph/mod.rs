@@ -23,6 +23,8 @@ pub mod spec;
 pub(crate) mod templates;
 
 #[cfg(feature = "gst")]
+pub mod properties;
+#[cfg(feature = "gst")]
 pub mod realize;
 
 pub use builder::{build, build_capture_leg, build_passthrough};
@@ -34,6 +36,8 @@ pub use device_selection::{
     DeviceSelectionError, ProbedDevice,
 };
 pub use error::GraphError;
+#[cfg(feature = "gst")]
+pub use error::PropertyRejection;
 pub use registry::RoleRegistry;
 pub use render::render_launch_string;
 pub use signature::{GraphSignature, SigEdge, SigNode};
@@ -42,5 +46,7 @@ pub use spec::{
     Overrides, PlatformProfile, Resolution, Role, SourceKind, VideoCodec,
 };
 
+#[cfg(feature = "gst")]
+pub use properties::{apply_properties, preflight_element};
 #[cfg(feature = "gst")]
 pub use realize::{DelayHandle, EncoderHandle, OverlayHandle, ProgramSinkHandle, RealizedGraph};

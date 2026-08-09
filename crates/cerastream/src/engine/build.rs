@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 
 use cerastream_core::graph::RealizedGraph;
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
-use cerastream_core::preview::{splice_preview, PreviewLeg, PreviewLegSpec};
+use cerastream_core::preview::{splice_preview, PreviewLeg};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::ActiveEncode;
@@ -96,8 +96,12 @@ impl Engine {
         // `video` codec (Gap 12). Splice can only fail without a program encoder,
         // which the tail always has, so a failure is a real internal error.
         let preview_publisher = self.preview_publisher.get().cloned();
-        if preview_publisher.is_some() {
-            splice_preview(&mut tail, &PreviewLegSpec::default())
+        let previewing = preview_publisher.is_some();
+        // Read ONCE, here: the resolved element is baked into the graph below, so
+        // a `reload-config` that arrives mid-stream lands on the NEXT session.
+        let preview_encode = self.preview_encode_resolution().attached(previewing);
+        if previewing {
+            splice_preview(&mut tail, &preview_encode.leg_spec())
                 .map_err(|e| EngineError::Internal(format!("preview leg splice: {e}")))?;
         }
         let bitrate_unit = encoder_bitrate_unit(&base);
@@ -167,6 +171,7 @@ impl Engine {
                     frames_emitted: None,
                     pipeline_playing: None,
                 },
+                preview_encode.realized(),
             ));
             match splice_network_leg(
                 &pipeline,
@@ -292,7 +297,7 @@ impl Engine {
         let (audio, active_audio) =
             self.build_program_audio(&pipeline, &mux, params.audio.as_ref(), is_network)?;
 
-        Ok(Session {
+        let session = Session {
             pipeline,
             mode: SessionMode::Transcode,
             switch: Some(switch),
@@ -335,7 +340,10 @@ impl Engine {
             gop_probe_ms,
             degraded_inputs: degraded,
             rebind,
-        })
+            preview_encode,
+        };
+        session.preview_encode.report();
+        Ok(session)
     }
 
     /// Resolve and attach the program audio branch into `mux` per the wire

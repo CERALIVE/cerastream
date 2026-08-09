@@ -19,6 +19,7 @@ import {
 	audioLevelEventSchema,
 	configChangeEventSchema,
 	EVENT_TOPICS,
+	previewEncoderRealizedSchema,
 	runtimeErrorEventSchema,
 	statusEventSchema,
 } from "../src/events.js";
@@ -118,9 +119,9 @@ describe("TS Zod field set matches the Rust serde field set (0.4.0 additions)", 
 		expect(Object.keys(statusEventSchema.shape)).toContain("active_encode");
 	});
 
-	test("PreviewAvailability carries enabled, port, bound", () => {
+	test("PreviewAvailability carries enabled, port, bound (plus preview_hw_capability)", () => {
 		expect(Object.keys(previewAvailabilitySchema.shape).sort()).toEqual(
-			[...ADDED_0_4_0_FIELDS.preview].sort(),
+			[...ADDED_0_4_0_FIELDS.preview, "preview_hw_capability"].sort(),
 		);
 		expect(Object.keys(getCapabilitiesResultSchema.shape)).toContain("preview");
 	});
@@ -761,5 +762,279 @@ describe("0.11.0 degraded-SELECTION additive contract (Todo 16)", () => {
 			reason: "capture input 'usb1' unavailable (device vanished mid-stream)",
 		});
 		expect(plainDegraded.selected).toBeUndefined();
+	});
+});
+
+// The preview-encoder contract — THREE facts, three channels, three lifetimes.
+// All additive-optional within `cerastream-ipc/1`, so a prior consumer parses a
+// new payload and a prior producer's payload parses under the new schema.
+//
+//   capability (process lifetime) -> get-capabilities `preview.preview_hw_capability`
+//   requested  (persisted)        -> CeraUI's own config, deliberately NOT here
+//   realized   (session lifetime) -> status `preview_encoder_realized`
+describe("preview capability/active contract, per owning schema", () => {
+	test("the capability rides get-capabilities, not stream status", () => {
+		expect(Object.keys(previewAvailabilitySchema.shape)).toContain(
+			"preview_hw_capability",
+		);
+		expect(Object.keys(statusEventSchema.shape)).not.toContain(
+			"preview_hw_capability",
+		);
+	});
+
+	test("the realized encoder rides stream status with both element names", () => {
+		expect(Object.keys(statusEventSchema.shape)).toContain(
+			"preview_encoder_realized",
+		);
+		expect(Object.keys(previewEncoderRealizedSchema.shape).sort()).toEqual(
+			[
+				"selected_element",
+				"realized_element",
+				"mode",
+				"fallback_reason",
+			].sort(),
+		);
+	});
+
+	test("the requested mode is a reload-config input, never a status fact", () => {
+		expect(Object.keys(reloadConfigParamsSchema.shape)).toContain(
+			"preview_encode",
+		);
+		expect(Object.keys(previewEncoderRealizedSchema.shape)).not.toContain(
+			"requested",
+		);
+	});
+
+	test("fallback_reason is a tagged union keyed on code, with its detail", () => {
+		const missing = previewEncoderRealizedSchema.parse({
+			selected_element: "mpph264enc",
+			realized_element: "x264enc",
+			mode: "software",
+			fallback_reason: { code: "factory-missing" },
+		});
+		expect(missing.fallback_reason?.code).toBe("factory-missing");
+
+		const refused = previewEncoderRealizedSchema.parse({
+			selected_element: "mpph264enc",
+			realized_element: "x264enc",
+			mode: "software",
+			fallback_reason: { code: "property-failure", property: "bps" },
+		});
+		expect(refused.fallback_reason).toEqual({
+			code: "property-failure",
+			property: "bps",
+		});
+
+		// An unknown code and a property-failure missing its property are both
+		// rejected — a consumer that renders the property must be able to rely on it.
+		expect(() =>
+			previewEncoderRealizedSchema.parse({
+				realized_element: "x264enc",
+				mode: "software",
+				fallback_reason: { code: "no-such-code" },
+			}),
+		).toThrow();
+		expect(() =>
+			previewEncoderRealizedSchema.parse({
+				realized_element: "x264enc",
+				mode: "software",
+				fallback_reason: { code: "property-failure" },
+			}),
+		).toThrow();
+	});
+
+	// The distinction the whole contract exists to protect. Three states that all
+	// LOOK like "not hardware preview" and mean completely different things.
+	test("ABSENT is not software, and software is not missing capability", () => {
+		// (1) ABSENT — a session with no preview branch, or a legacy engine: UNKNOWN.
+		const unknown = statusEventSchema.parse({
+			type: "status",
+			seq: 1,
+			state: "streaming",
+			streaming: true,
+		});
+		expect(unknown.preview_encoder_realized).toBeUndefined();
+
+		// (2) SOFTWARE — a preview branch exists and encodes in software. It says
+		// NOTHING about capability: this board is capable and named its encoder.
+		const software = statusEventSchema.parse({
+			type: "status",
+			seq: 2,
+			state: "streaming",
+			streaming: true,
+			preview_encoder_realized: {
+				selected_element: "mpph264enc",
+				realized_element: "x264enc",
+				mode: "software",
+			},
+		});
+		expect(software.preview_encoder_realized?.mode).toBe("software");
+		expect(software.preview_encoder_realized?.selected_element).toBe(
+			"mpph264enc",
+		);
+		expect(software.preview_encoder_realized?.fallback_reason).toBeUndefined();
+
+		// (3) NO CAPABILITY — answered on the idle-safe channel, and NOT derivable
+		// from (1) or (2).
+		const incapable = previewAvailabilitySchema.parse({
+			enabled: true,
+			port: 9997,
+			bound: true,
+			preview_hw_capability: false,
+		});
+		expect(incapable.preview_hw_capability).toBe(false);
+
+		// (4) UNKNOWN capability — a legacy engine states neither. It must never
+		// collapse into `false`, which would hide a toggle a capable board supports.
+		const legacyCaps = previewAvailabilitySchema.parse({
+			enabled: true,
+			bound: true,
+		});
+		expect(legacyCaps.preview_hw_capability).toBeUndefined();
+		expect(legacyCaps.preview_hw_capability).not.toBe(false);
+
+		// An incapable board that still runs a preview branch reports the branch it
+		// has, with no element to name and nothing having fallen back.
+		const incapableRealized = previewEncoderRealizedSchema.parse({
+			realized_element: "x264enc",
+			mode: "software",
+		});
+		expect(incapableRealized.selected_element).toBeUndefined();
+		expect(incapableRealized.fallback_reason).toBeUndefined();
+	});
+});
+
+describe("preview contract additive compatibility, both directions", () => {
+	const NEW_STATUS = {
+		type: "status" as const,
+		seq: 3,
+		state: "streaming" as const,
+		streaming: true,
+		active_encode: {
+			codec: "h265",
+			resolution: "1920x1080",
+			framerate: 29.97,
+		},
+		preview_encoder_realized: {
+			selected_element: "mpph264enc",
+			realized_element: "x264enc",
+			mode: "software" as const,
+			fallback_reason: { code: "property-failure" as const, property: "bps" },
+		},
+	};
+
+	test("old-producer → new-consumer: a pre-triple status parses unchanged", () => {
+		const parsed = statusEventSchema.parse({
+			type: "status",
+			seq: 4,
+			state: "streaming",
+			streaming: true,
+			active_input: "video0",
+			active_profile: "balanced",
+			active_encode: {
+				codec: "h264",
+				resolution: "1280x720",
+				framerate: 30,
+			},
+		});
+		expect(parsed.preview_encoder_realized).toBeUndefined();
+		expect(parsed.active_encode?.codec).toBe("h264");
+		// Lossless: re-parse is stable, so the absence is not filled in on a round trip.
+		expect(statusEventSchema.parse(parsed)).toEqual(parsed);
+	});
+
+	test("old-producer → new-consumer: pre-triple capabilities and reload parse", () => {
+		const caps = getCapabilitiesResultSchema.parse({
+			platform: {
+				supports_h265: true,
+				hardware_accelerated: true,
+				max_resolution: "1920x1080",
+			},
+			encoder: {
+				codecs: ["h264"],
+				bitrate_range: { min: 500, max: 6000, unit: "kbps" },
+			},
+			sources: [],
+			preview: { enabled: true, port: 9997, bound: true },
+		});
+		expect(caps.preview?.preview_hw_capability).toBeUndefined();
+
+		const reload = reloadConfigParamsSchema.parse({
+			bitrate: { max_bitrate: 6000 },
+		});
+		expect(reload.preview_encode).toBeUndefined();
+	});
+
+	test("new-producer → old-consumer: a pre-triple status schema strips the new key", () => {
+		// A consumer that only knows the pre-triple status shape. Zod strips unknown
+		// keys, so the addition is dropped, never a parse failure.
+		const status_pre_triple = z.object({
+			type: z.literal("status"),
+			seq: z.number().int().nonnegative(),
+			state: streamStateSchema,
+			streaming: z.boolean(),
+			active_encode: activeEncodeSchema.optional(),
+		});
+		const parsed = status_pre_triple.parse(NEW_STATUS) as Record<
+			string,
+			unknown
+		>;
+		expect(parsed.state).toBe("streaming");
+		expect(parsed.active_encode).toEqual(NEW_STATUS.active_encode);
+		expect(parsed.preview_encoder_realized).toBeUndefined();
+	});
+
+	test("new-producer → old-consumer: pre-triple caps/reload schemas strip theirs", () => {
+		const preview_pre_triple = z.object({
+			enabled: z.boolean(),
+			port: z.number().int().optional(),
+			bound: z.boolean(),
+		});
+		const preview = preview_pre_triple.parse({
+			enabled: true,
+			port: 9997,
+			bound: true,
+			preview_hw_capability: true,
+		}) as Record<string, unknown>;
+		expect(preview.bound).toBe(true);
+		expect(preview.preview_hw_capability).toBeUndefined();
+
+		const reload_pre_triple = z.object({
+			bitrate: z
+				.object({ max_bitrate: z.number().int().optional() })
+				.optional(),
+		});
+		const reload = reload_pre_triple.parse({
+			bitrate: { max_bitrate: 6000 },
+			preview_encode: "hardware",
+		}) as Record<string, unknown>;
+		expect(reload.preview_encode).toBeUndefined();
+	});
+
+	test("the committed conformance fixtures carry the triple end to end", () => {
+		const status = JSON.parse(
+			readFileSync(join(FIXTURES_DIR, "event.status.json"), "utf8"),
+		) as { params: unknown };
+		const parsedStatus = statusEventSchema.parse(status.params);
+		expect(parsedStatus.preview_encoder_realized).toEqual({
+			selected_element: "mpph264enc",
+			realized_element: "x264enc",
+			mode: "software",
+			fallback_reason: { code: "property-failure", property: "rc-mode" },
+		});
+
+		const caps = getCapabilitiesResultSchema.parse(
+			JSON.parse(
+				readFileSync(join(FIXTURES_DIR, "get-capabilities.result.json"), "utf8"),
+			),
+		);
+		expect(caps.preview?.preview_hw_capability).toBe(true);
+
+		const reload = reloadConfigParamsSchema.parse(
+			JSON.parse(
+				readFileSync(join(FIXTURES_DIR, "reload-config.params.json"), "utf8"),
+			),
+		);
+		expect(reload.preview_encode).toBe("hardware");
 	});
 });

@@ -31,6 +31,26 @@ export type MediaClass = z.infer<typeof mediaClassSchema>;
 export const previewTierSchema = z.enum(["webcodecs", "webrtc"]);
 export type PreviewTier = z.infer<typeof previewTierSchema>;
 
+// Which encoder the LIVE preview branch uses. Set through `reload-config`
+// (additive) and reported back as the ACTIVE mode on stream status. Applies to
+// the NEXT stream session: the preview encoder is fixed when a session graph is
+// built, so this never swaps an encoder mid-stream.
+export const previewEncodeModeSchema = z.enum(["software", "hardware"]);
+export type PreviewEncodeMode = z.infer<typeof previewEncodeModeSchema>;
+
+// Why a `hardware` preview request is encoding in software anyway — a tagged
+// union so a consumer branches on `code` and still receives the detail a code
+// carries. `property-failure` names the property the element refused, which is
+// the difference between "hardware preview is broken" and "this image's encoder
+// plugin does not take `rc-mode`". ABSENT is the normal case (software was
+// chosen, hardware was delivered, or the board never offered the toggle) — there
+// is deliberately no `{code:"none"}` sentinel.
+export const previewEncodeFallbackSchema = z.discriminatedUnion("code", [
+	z.object({ code: z.literal("factory-missing") }),
+	z.object({ code: z.literal("property-failure"), property: z.string() }),
+]);
+export type PreviewEncodeFallback = z.infer<typeof previewEncodeFallbackSchema>;
+
 // Requested egress video codec (0.4.0, additive). Absent ⇒ the engine picks its
 // platform default. Wire values are the codec id strings the encoder caps also
 // advertise ("h264"/"h265") — never an encoder element name.

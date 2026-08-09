@@ -12,8 +12,12 @@
 
 mod error;
 mod ini;
+mod preview;
 
 pub use error::{ConfigError, ConfigFormat, FieldError, ValidationErrors};
+pub use preview::{
+    PreviewConfig, PreviewEncodeMode, PreviewTier, DEF_MAX_REMOTE_PREVIEWS, DEF_PREVIEW_PORT,
+};
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -47,14 +51,6 @@ pub enum Balancer {
     Adaptive,
     Fixed,
     Aimd,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PreviewTier {
-    #[default]
-    Webcodecs,
-    Webrtc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -160,40 +156,6 @@ impl Default for IpcConfig {
     fn default() -> Self {
         Self {
             socket_dir: DEF_IPC_SOCKET_DIR.to_string(),
-        }
-    }
-}
-
-pub const DEF_MAX_REMOTE_PREVIEWS: usize = 2;
-
-pub const DEF_PREVIEW_PORT: u16 = 9997;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PreviewConfig {
-    pub enabled: bool,
-    /// TCP port for the local preview WebSocket server. `None`/`0` skips the bind
-    /// (as does `enabled = false`); defaults to [`DEF_PREVIEW_PORT`]. Additive
-    /// (Todo 13) — an old config without the key keeps the default via serde.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
-    pub tier: PreviewTier,
-    /// STUN URI for the remote (webrtc) tier. Defaults to `None` — host-ICE-only,
-    /// no STUN (ADR-0006 §5, the LAN policy). An explicit URI is possible for a
-    /// non-LAN experiment but is never a default and never shipped on.
-    pub stun_server: Option<String>,
-    /// Concurrent remote-preview cap; a request past it is a typed rejection.
-    pub max_remote_sessions: usize,
-}
-
-impl Default for PreviewConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            port: Some(DEF_PREVIEW_PORT),
-            tier: PreviewTier::default(),
-            stun_server: None,
-            max_remote_sessions: DEF_MAX_REMOTE_PREVIEWS,
         }
     }
 }

@@ -38,6 +38,63 @@ the already-encoded preview AUs into RTP. On session end the sub-pipeline goes t
 (asserted by a weak-reference check in `tests/webrtc_live.rs`), and CPU returns to
 baseline.
 
+## The leg's encoder may be hardware — WebRTC still never encodes (Todo 8/9)
+
+"No second preview encode" is a statement about this tier, not about *which* encoder
+the shared leg runs. That encoder was always software `x264enc`; on a board that
+publishes a preview-encoder capability it is now operator-selectable:
+
+```toml
+[preview]
+preview_encode = "software"   # default; "hardware" opts in
+```
+
+The WebRTC consumer is unaffected either way. It subscribes to the same already-encoded
+access units and only re-packetizes them into RTP, and the Annex-B tail
+(`h264parse config-interval=-1` plus the byte-stream capsfilter) is identical on both
+encoders — so a WebRTC peer, a WebCodecs client, and an MSE client see the same wire
+format regardless of who encoded it. Full design:
+[`hardware-preview-encode.md`](hardware-preview-encode.md).
+
+Four scope facts matter to this tier specifically:
+
+* **LIVE branch only.** `preview_encode` reaches the session graph and nothing else;
+  the idle preview pipeline (`preview/idle.rs`) keeps its own `x264enc`. A WebRTC
+  session attached while the engine is NOT streaming is therefore always consuming a
+  software encode, on every board.
+* **Idle is a deliberate follow-up, not an oversight, and it is NOT implemented.**
+  The idle pipeline runs while the engine is idle, and a board with exactly one spare
+  encode session must not be holding it at the moment a stream starts. Wiring idle
+  needs a release-on-stream-start handshake with the same lease discipline the audio
+  meter uses (ADR-0007) — a protocol change, not a config change.
+* **The encoder is fixed when the session graph is built.** There is no mid-session
+  swap, so the setting rides the idle-safe `reload-config` (never `change-config`,
+  which would restart a live stream to change a preview setting) and takes effect on
+  the **next stream session**. Writing it changes nothing about a WebRTC session that
+  is already attached.
+* **Fallback is typed, never silent.** Four outcomes are kept distinct so an operator
+  looking at "software" can tell a board that cannot do this from a board whose plugin
+  package is wrong:
+
+  | # | Situation | Result | Reported |
+  |---|-----------|--------|----------|
+  | a | platform publishes no preview capability | software | **nothing** — not a fallback |
+  | b | capability published, factory not installed | software | `{"code":"factory-missing"}` |
+  | c | factory installed, refuses a declared property | software | `{"code":"property-failure","property":"<name>"}` |
+  | d | built fine, then failed a state transition | the preview error path above | unchanged |
+
+  (d) is the `preview-error` path documented in "A failed leg activation is never
+  latched" — it is not special-cased for hardware, because once the graph is built the
+  encoder is not swapped.
+
+What the graph actually built is reported on `status` as `preview_encoder_realized`
+(`{selected_element?, realized_element, mode, fallback_reason?}`), a sibling of
+`active_encode` and absent when no preview branch is spliced. Whether the *board* can
+do it at all is the separate, idle-safe `get-capabilities` →
+`preview.preview_hw_capability`. **Absence is not `"software"`**, and
+`preview_hw_capability: false` is not the same as the field being missing; a consumer
+gates its toggle on `preview_hw_capability === true` and on nothing else.
+
 ## Signaling (cerastream is the offerer)
 
 The signaling state machine (`SignalingMachine`) runs the offer/answer + trickle-ICE

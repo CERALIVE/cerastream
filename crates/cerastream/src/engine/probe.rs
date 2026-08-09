@@ -15,7 +15,7 @@ use cerastream_core::graph::{ElementSpec, GraphSpec, RealizedGraph, Role};
 use cerastream_core::sources::{InputKind, SourceSpec};
 use cerastream_hal::{select_decoder, DecoderClass, DecoderCodec, DetectedDecoder, HardwareKind};
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::ActiveEncode;
+use cerastream_ipc::events::{ActiveEncode, PreviewEncoderRealized};
 use cerastream_ipc::EventBus;
 
 use super::capture::input_kind_decoder_codec;
@@ -176,6 +176,7 @@ pub(crate) struct NetworkCodecCell {
     active_input: Option<String>,
     active_profile: String,
     encode: ActiveEncode,
+    preview_realized: Option<PreviewEncoderRealized>,
 }
 
 impl NetworkCodecCell {
@@ -185,6 +186,7 @@ impl NetworkCodecCell {
         active_input: Option<String>,
         active_profile: String,
         encode: ActiveEncode,
+        preview_realized: Option<PreviewEncoderRealized>,
     ) -> Self {
         Self {
             input_codec,
@@ -193,6 +195,7 @@ impl NetworkCodecCell {
             active_input,
             active_profile,
             encode,
+            preview_realized,
         }
     }
 
@@ -217,6 +220,7 @@ impl NetworkCodecCell {
                 self.active_input.clone(),
                 self.active_profile.clone(),
                 encode,
+                self.preview_realized.clone(),
             ));
         }
     }

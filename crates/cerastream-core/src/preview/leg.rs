@@ -21,21 +21,52 @@ pub const PREVIEW_WIDTH: u32 = 640;
 /// Preview output height (downscale target).
 pub const PREVIEW_HEIGHT: u32 = 360;
 
+/// Preview-branch bitrate target, in bits/second.
+///
+/// Bits/second is the one unit every encoder's descriptor can be scaled FROM —
+/// encoders disagree on both the property name and the unit, and getting the
+/// unit wrong is a silent 1000x error rather than a failure.
+pub const PREVIEW_BITRATE_BPS: u32 = 1_500_000;
+
 /// How the preview branch encodes. Defaults to a lightweight software x264; a
 /// platform whose HAL reports a free second encode session can pass its hardware
 /// encoder factory instead.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewEncode {
     /// `x264enc` tuned `ultrafast` + `zerolatency` (the generic / fallback path).
     X264 { speed_preset: String },
-    /// A hardware encoder factory the HAL cleared for a concurrent session.
-    Hardware { factory: String },
+    /// A hardware encoder factory the HAL cleared for a concurrent session, plus
+    /// the property writes its capability descriptor declares.
+    ///
+    /// The properties arrive already flattened to `(name, value)` pairs so this
+    /// module never learns which platform published them; the descriptor is read
+    /// at the single HAL lookup site in the engine binary. An EMPTY list builds a
+    /// bare element that inherits whatever rate control the plugin defaults to —
+    /// the silent misconfiguration the descriptor exists to prevent.
+    Hardware {
+        factory: String,
+        properties: Vec<(String, String)>,
+    },
 }
 
 impl Default for PreviewEncode {
     fn default() -> Self {
         PreviewEncode::X264 {
             speed_preset: "ultrafast".to_string(),
+        }
+    }
+}
+
+impl PreviewEncode {
+    /// The GStreamer factory this selection realizes. Named beside the enum so
+    /// the builder below and anything REPORTING which encoder is in the graph
+    /// read the same spelling — a status field that guessed `x264enc` would start
+    /// lying the day the software arm changed.
+    #[must_use]
+    pub fn factory(&self) -> &str {
+        match self {
+            PreviewEncode::X264 { .. } => "x264enc",
+            PreviewEncode::Hardware { factory, .. } => factory,
         }
     }
 }
@@ -102,13 +133,23 @@ fn leaky_queue(name: &str) -> ElementSpec {
 
 fn preview_encoder(opts: &PreviewLegSpec) -> ElementSpec {
     match &opts.encode {
-        PreviewEncode::X264 { speed_preset } => named("x264enc", names::ENCODER)
+        PreviewEncode::X264 { speed_preset } => named(opts.encode.factory(), names::ENCODER)
             .prop("speed-preset", speed_preset.clone())
             .prop("tune", "zerolatency")
             .prop("key-int-max", opts.key_int_max.to_string())
-            .prop("bitrate", "1500"),
-        PreviewEncode::Hardware { factory } => named(factory, names::ENCODER),
+            .prop("bitrate", (PREVIEW_BITRATE_BPS / 1000).to_string()),
+        PreviewEncode::Hardware {
+            factory,
+            properties,
+        } => with_properties(named(factory, names::ENCODER), properties),
     }
+}
+
+/// Fold a hardware encoder's declared property writes onto its element spec.
+pub(super) fn with_properties(spec: ElementSpec, properties: &[(String, String)]) -> ElementSpec {
+    properties
+        .iter()
+        .fold(spec, |e, (key, value)| e.prop(key, value.clone()))
 }
 
 /// Splice the preview tee leg into a built program graph. Every program element
@@ -320,6 +361,118 @@ mod live {
         #[must_use]
         pub fn sink(&self) -> &gst_app::AppSink {
             &self.sink
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::spec::Role;
+
+    /// A minimal program graph with a taggable video encoder — enough for
+    /// [`splice_preview`] to find its tap point.
+    fn program_spec() -> GraphSpec {
+        let mut spec = GraphSpec::new();
+        let src = spec.push(ElementSpec::new("videotestsrc"));
+        let enc = spec.push(ElementSpec::new("x264enc").named("venc", Role::Encoder));
+        spec.link(src, enc);
+        spec
+    }
+
+    fn spliced(encode: PreviewEncode) -> ElementSpec {
+        let mut spec = program_spec();
+        splice_preview(
+            &mut spec,
+            &PreviewLegSpec {
+                encode,
+                ..PreviewLegSpec::default()
+            },
+        )
+        .expect("splice");
+        spec.elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some(names::ENCODER))
+            .cloned()
+            .expect("the spliced leg has a preview encoder")
+    }
+
+    /// Default-off: with nothing configured the preview branch is software, with
+    /// the exact property set it has always carried.
+    #[test]
+    fn the_default_preview_encoder_is_software_x264() {
+        let encoder = spliced(PreviewEncode::default());
+        assert_eq!(encoder.factory, "x264enc");
+        assert_eq!(encoder.prop_value("speed-preset"), Some("ultrafast"));
+        assert_eq!(encoder.prop_value("tune"), Some("zerolatency"));
+        assert_eq!(encoder.prop_value("bitrate"), Some("1500"));
+        assert_eq!(encoder.prop_value("key-int-max"), Some("15"));
+    }
+
+    /// The bitrate constant and the software property write must not drift apart:
+    /// `x264enc bitrate` is kbit/s, so it is the bits/second target over 1000.
+    #[test]
+    fn the_software_bitrate_write_is_the_shared_target_in_kbit() {
+        assert_eq!(PREVIEW_BITRATE_BPS, 1_500_000);
+        let encoder = spliced(PreviewEncode::default());
+        assert_eq!(
+            encoder.prop_value("bitrate"),
+            Some((PREVIEW_BITRATE_BPS / 1000).to_string().as_str())
+        );
+    }
+
+    /// The whole point of carrying properties on the variant: a hardware encoder
+    /// reaches the graph CONFIGURED. A bare element would inherit the plugin's
+    /// own rate-control default.
+    #[test]
+    fn a_hardware_encoder_carries_every_declared_property() {
+        let encoder = spliced(PreviewEncode::Hardware {
+            factory: "fakeh264enc".to_string(),
+            properties: vec![
+                ("rc-mode".to_string(), "cbr".to_string()),
+                ("zero-copy-pkt".to_string(), "0".to_string()),
+                ("gop".to_string(), "15".to_string()),
+                ("bps".to_string(), "1500000".to_string()),
+            ],
+        });
+        assert_eq!(encoder.factory, "fakeh264enc");
+        assert_eq!(encoder.name.as_deref(), Some(names::ENCODER));
+        assert_eq!(encoder.prop_value("rc-mode"), Some("cbr"));
+        assert_eq!(encoder.prop_value("zero-copy-pkt"), Some("0"));
+        assert_eq!(encoder.prop_value("gop"), Some("15"));
+        assert_eq!(encoder.prop_value("bps"), Some("1500000"));
+    }
+
+    /// Whichever encoder the branch got, the rest of the leg is identical — the
+    /// Annex-B contract the WebCodecs/MSE consumers depend on is not negotiable.
+    #[test]
+    fn the_hardware_branch_keeps_the_annexb_parser_tail() {
+        for encode in [
+            PreviewEncode::default(),
+            PreviewEncode::Hardware {
+                factory: "fakeh264enc".to_string(),
+                properties: Vec::new(),
+            },
+        ] {
+            let mut spec = program_spec();
+            splice_preview(
+                &mut spec,
+                &PreviewLegSpec {
+                    encode,
+                    ..PreviewLegSpec::default()
+                },
+            )
+            .expect("splice");
+            let parse = spec
+                .elements
+                .iter()
+                .find(|e| e.name.as_deref() == Some(names::PARSE))
+                .expect("h264parse");
+            assert_eq!(parse.prop_value("config-interval"), Some("-1"));
+            assert!(spec
+                .elements
+                .iter()
+                .any(|e| e.name.as_deref() == Some(names::ANNEXB)));
         }
     }
 }

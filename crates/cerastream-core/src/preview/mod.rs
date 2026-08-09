@@ -47,7 +47,10 @@ pub use audio_meter::{
 };
 pub use framing::{mse_mime_from_init, AccessUnit, CodecConfig, Fmp4Segmenter, Fmp4Unit};
 pub use idle::{build_idle_preview_spec, mse_muxer_spec, IdlePreviewSpec};
-pub use leg::{splice_preview, PreviewEncode, PreviewLegSpec, PREVIEW_HEIGHT, PREVIEW_WIDTH};
+pub use leg::{
+    splice_preview, PreviewEncode, PreviewLegSpec, PREVIEW_BITRATE_BPS, PREVIEW_HEIGHT,
+    PREVIEW_WIDTH,
+};
 pub use leg_control::{LegControl, NoopLeg, PreviewActivation, PreviewSourceFailure};
 pub use levels::{AudioLevel, LevelThrottle};
 pub use meter_sidecar::build_meter_sidecar_spec;

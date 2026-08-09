@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use cerastream_ipc::events::ActiveEncode;
+use cerastream_ipc::events::{ActiveEncode, PreviewEncoderRealized};
 
 use super::change_policy::GateSample;
 use super::{Session, SessionMode};
@@ -43,6 +43,15 @@ impl Session {
             frames_emitted: Some(self.liveness.count()),
             pipeline_playing: Some(self.is_producing()),
         }
+    }
+
+    /// What this session's PREVIEW branch resolved its encoder to, for the
+    /// `preview_encoder_realized` status field. Read from the resolution recorded
+    /// when THIS session's graph was built — never from
+    /// `Engine::preview_encode_resolution()`, which answers for the next session
+    /// and would report a mid-stream `reload-config` as if it were already live.
+    pub(crate) fn preview_encoder_realized(&self) -> Option<PreviewEncoderRealized> {
+        self.preview_encode.realized()
     }
 
     /// `pipeline_playing` means "this pipeline is PRODUCING", not "its elements

@@ -14,6 +14,7 @@
 //! loading, no capability-negotiation protocol (`docs/ARCHITECTURE.md` §8).
 
 mod decoder_selection;
+mod preview_capability;
 mod profiles;
 mod source_kinds;
 mod types;
@@ -22,7 +23,14 @@ pub use decoder_selection::{
     preference_hint, select_decoder, DecoderClass, DecoderCodec, DecoderSelectionError,
     DecoderSpec, DetectedDecoder,
 };
-pub use profiles::{profile, profile_for, Generic, Jetson, Rk3588, N100};
+pub use preview_capability::{
+    HeaderEmission, KeyframeIntervalUnit, PreviewBitrateProperty, PreviewCapsContract,
+    PreviewDimensionSource, PreviewEncoderSpec, PreviewFramerateHandling, PreviewKeyframeContract,
+};
+pub use profiles::{
+    preview_encoder_for, profile, profile_for, resolve_preview_encoder, Generic, Jetson, Rk3588,
+    N100,
+};
 pub use source_kinds::id_to_input_kind;
 pub use types::{
     BitrateProperty, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,

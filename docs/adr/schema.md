@@ -225,7 +225,9 @@ export const reloadConfigParamsSchema = z.object({
   audio: z.object({                       // additive (Phase 1.5)
     delay_ms: z.number().int().min(0).max(AUDIO_DELAY_MAX_MS).optional(),  // legacy unsigned; NOT retyped
     delay_ms_signed: z.number().int().optional(),  // additive (0.4.0): signed sibling; clamped at apply
+    meter_device: z.string().nullable().optional(),  // additive (0.9.0): idle-meter card preference; null restores auto-pick
   }).optional(),
+  preview_encode: z.enum(["software", "hardware"]).optional(),  // additive: LIVE preview branch encoder; applies to the NEXT session
 });
 
 export const reloadConfigResultSchema = z.object({
@@ -245,6 +247,16 @@ sending it unchanged (byte-identical), preserving the 0.3.0 reload path.
 The optional `audio.delay_ms` (Phase 1.5, additive) sets the live A/V-sync delay on
 the `Role::AudioDelay` element, clamped to `AUDIO_DELAY_MAX_MS` (2000 ms; mirrors
 CeraUI's `AUDIO_DELAY_MAX`). Legacy callers that omit `audio` are unaffected.
+
+The additive `preview_encode` selects which encoder the LIVE preview branch uses.
+It rides `reload-config` — the idle-safe surface — and deliberately NOT
+`change-config`: `change-config` transactionally REPLACES a live stream, and the
+preview encoder is fixed when a session graph is built, so routing it there would
+restart a stream to change a preview setting. It therefore applies to the **NEXT**
+stream session; absent leaves the current selection unchanged (every legacy caller).
+Whether the platform can honour `"hardware"` at all is answered by
+`get-capabilities` → `preview.preview_hw_capability`, and what a live session
+actually got is reported on `status.preview_encoder_realized`.
 
 ### 4. `set-bitrate` — client → server (request/response)
 
@@ -535,6 +547,7 @@ export const getCapabilitiesResultSchema = z.object({
     enabled: z.boolean(),
     port: z.number().int().min(1).max(65535).optional(),
     bound: z.boolean(),
+    preview_hw_capability: z.boolean().optional(),      // additive: this PLATFORM publishes a hardware preview encoder
   }).optional(),
   network_embedded_audio: z.boolean().optional(),       // additive: engine routes network-ingest embedded audio to the mux
   features: z.array(z.string()).optional(),             // additive (0.5.0): named engine features for fail-closed negotiation, e.g. "video-passthrough"
@@ -555,6 +568,17 @@ unbound / port-conflicted" (`enabled:true, bound:false`) from "engine down" (no
 capabilities at all) — rendering "preview unavailable" instead of dialing
 forever. `port` is present when a listener is (or would be) bound. Legacy
 producers omit it.
+
+The additive `preview.preview_hw_capability` states whether the PLATFORM publishes
+a hardware preview encoder at all — the fact that decides whether a
+hardware-preview toggle may be offered. It rides `get-capabilities` rather than
+stream status because a consumer fetches capabilities while IDLE, which is exactly
+when the operator picks the setting; a status-only capability would be invisible
+until a stream was already running. THREE readings, none interchangeable: ABSENT ⇒
+a legacy producer, capability UNKNOWN (never assume `false`); `false` ⇒ this board
+publishes none, so the toggle must not be offered; `true` ⇒ it does. It is
+independent of whether any session is currently realizing it — that is
+`status.preview_encoder_realized`, a session-scoped fact on a different channel.
 
 The additive `latency_range` (continuous min/default/max, ms) advertises the
 device-side SRT receive-latency control — CeraUI renders it as a slider wired to
@@ -728,7 +752,7 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 
 | `type` | Trigger | Key fields |
 |--------|---------|-----------|
-| `status` | stream state change + heartbeat; egress-spool buffering transition / disk-usage warning; resolved encode | `state`, `streaming`, `active_input?`, `active_profile?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?`, `active_encode?` |
+| `status` | stream state change + heartbeat; egress-spool buffering transition / disk-usage warning; resolved encode | `state`, `streaming`, `active_input?`, `active_profile?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?`, `active_encode?`, `preview_encoder_realized?` |
 | `switch` | active input changed (manual or failover) | `active_input`, `mode`, `reason`, `media_class?` |
 | `device` | `GstDeviceMonitor` hotplug | `change: "added"\|"removed"`, `device` |
 | `bitrate` | adaptive controller adjusted encode bitrate | `current_bitrate`, `max_bitrate` |
@@ -764,6 +788,17 @@ export const activeEncodeSchema = z.object({
 });
 // ...carried on statusEventSchema as: active_encode: activeEncodeSchema.optional()
 
+export const previewEncoderRealizedSchema = z.object({   // additive: the PREVIEW branch's realized encoder
+  selected_element: z.string().optional(),  // element the platform's HAL descriptor publishes; absent ⇒ this board publishes none
+  realized_element: z.string(),             // element actually built into the preview branch, e.g. "x264enc"/"mpph264enc"
+  mode: z.enum(["software", "hardware"]),   // the encoder family actually realized — never the request
+  fallback_reason: z.discriminatedUnion("code", [        // absent is the normal case; no {code:"none"} sentinel
+    z.object({ code: z.literal("factory-missing") }),
+    z.object({ code: z.literal("property-failure"), property: z.string() }),
+  ]).optional(),
+});
+// ...carried on statusEventSchema as: preview_encoder_realized: previewEncoderRealizedSchema.optional()
+
 export const runtimeErrorEventSchema = z.object({
   type: z.literal("error"),
   seq: z.number().int().nonnegative(),
@@ -772,6 +807,28 @@ export const runtimeErrorEventSchema = z.object({
   reason: z.string().optional(),          // structured replacement for the stderr `<reason>`
 });
 ```
+
+The additive `status.preview_encoder_realized` reports what the session's PREVIEW
+branch is actually encoding with. It is a SEPARATE realized fact from
+`active_encode`, which describes the EGRESS encode — two different graph branches,
+independently absent. It is present only while a session has a preview branch
+spliced into its graph (the branch exists for the life of the session even while
+its valve is closed), so ABSENT means "no preview branch, or a legacy emitter".
+
+Absent is NOT `mode:"software"` and NOT `preview.preview_hw_capability === false`.
+Those are three semantically distinct states — unknown, a branch encoding in
+software, and a board that publishes no preview encoder at all — and a consumer
+that defaults any of them into another either hides a working toggle or offers one
+the board cannot honour. `mode` is the ACTIVE mode; the REQUESTED mode is
+deliberately NOT an engine fact (it is CeraUI's persisted config), which is why
+the two element names are reported instead: `selected_element` is what the
+platform's HAL descriptor publishes and `realized_element` is what is in the
+graph, so they differ exactly when a `hardware` request fell back — and
+`fallback_reason` then says why, in the same `code`-tagged vocabulary
+`reload-config` uses. `property-failure` always names the property, which is the
+difference between "hardware preview is broken" and "this image's encoder plugin
+does not take `rc-mode`". A board with no capability never "fell back" — it never
+offered the toggle — so it reports no `selected_element` and no `fallback_reason`.
 
 `active_encode.input_codec` (additive-in-0.4.0) is the incoming, PRE-DECODE media
 codec token of the source feeding the encode — a clean `"h264"`/`"h265"`/`"mjpeg"`
@@ -964,6 +1021,7 @@ pinned by the bindings impl (Task 31).
 | `0.9.0` | Idle audio-meter device preference, additive: `reload-config.audio.meter_device` (`string\|null`, optional) carries the card the operator selected in CeraUI's audio-source picker so the ALWAYS-ON idle level meter (ADR-0007 §11) tracks it instead of enumeration order. `reload-config` is the carrier because it is the only audio-bearing method that works while IDLE — `switch-audio` answers `cerastream.state.not_streaming` there. THREE distinct wire states: key ABSENT leaves the preference unchanged (a delay-only reload must not clear it), explicit `null` restores the engine's own delivery-based auto-pick ("Auto"), a `"hw:CARD=…"` string prefers that card. A PREFERENCE, never a pin — the ADR-0007 §10 delivery-confirmation demotion is unchanged, so a selected card that clocks no sample still yields to one that does. Echoed on `reload-config.applied`. |
 | `0.10.0` | Stamped at the single wave-3 bindings publish (`@ceralive/cerastream` `2026.7.4`): the Rust constant, `bindings/typescript/src/constants.ts`, the Zod schemas, the parity test and the conformance fixtures all advanced together — stamping Rust alone would have made `hello` advertise a schema version whose TS counterpart did not exist. Carries BOTH remaining staged contracts. Physical device identity (Todo 8, ADR-0008), additive: `list-devices.device.{physical_group_id,hardware_serial}` — `physical_group_id` is `usb:<sysfs-topology-token>`, shared by every row of one physical device, TOPOLOGY ONLY (never the serial, which vendors ship as a shared placeholder); absent on non-USB sources and legacy producers, and an ABSENT group never matches, not even another absent one. `hardware_serial` is DIAGNOSTIC ONLY. Both SUPPLEMENT `stable_id`; saved selections stay keyed on it. Transactional live config change (Todo 9), additive: the `change-config` method (a `startParamsSchema` delta over `{pipeline,resolution,framerate,codec,input_id}` → `{attempt_id,phase,state,reason?}`) plus a new `config-change` event topic (the 9th `EVENT_TOPICS` entry) carrying `{attempt_id,phase,reason?}` with `phase` ∈ `applying\|applied\|reverted\|rollback_failed`. `StreamState` is UNCHANGED — the change is a transaction over the live stream, not a new state. `applied`/`reverted` require the session to reach PLAYING **and** record advancing frames within the gate deadline (plus ≥1 successful egress send when a transport is connected); PLAYING alone is never success. Rollback targets the last gate-satisfying config of this process lifetime and is attempted exactly ONCE — with no such config a failure goes directly to `rollback_failed`. Every phase is bounded, giving a **declared worst-case transaction bound of 65 000 ms** that clients size their own timeouts from; a teardown overrun escalates to `rollback_failed` with `reason:"teardown_timeout"`. `V1_METHODS` count stays at 8; a prior consumer never receives the opt-in topic. |
 | `0.11.0` | Per-device capture MODE contract (Todo 18), additive: `list-devices.device.modes[]` — one entry per STARTABLE capture family the device exposes, each `{media_type, pipeline_kind, caps[]}` — plus `start.input_mode` and `change-config.input_mode` (a `captureDeviceKind` naming one of those `pipeline_kind`s) and the `input-mode` entry in `get-capabilities.features`. WHY: a dual-format camera (the DJI Osmo Pocket 3 carries H.264 AND MJPEG on ONE `/dev/video1`, selected by `VIDIOC_S_FMT` pixelformat) can only be described by the scalar `kind` as its HIGHEST-PRECEDENCE family, so its MJPEG ladder was visible in `caps` but impossible to start. Each mode carries its OWN ladder, never the device-wide union: the Osmo's H.264 offers 4K at 60/50/48 fps and its MJPEG does not, so a merged list would advertise `3840x2160@60 image/jpeg` — a mode the hardware cannot deliver. `modes[0]` is ALWAYS the family `kind` names, so a consumer renders the default from it; `kind` itself is byte-for-byte unchanged. A node advertising zero formats (the Osmo's `/dev/video2`, a metadata node) contributes NO mode, and a device with no probed caps reports `modes` ABSENT rather than an empty list. `input_mode` is fail-closed: a family the device does not advertise, or a `captureDeviceKind` that names no selectable family (`hdmi`/`camlink`/`audio`/`test`/`network`), is a typed `cerastream.params.invalid` — never a silent fallback to the precedence family, which would stream a mode the operator did not choose. Switching a LIVE device across the libuvc/v4l2 boundary is a TRANSACTION, not a parameter change: `libuvch264src` detaches `uvcvideo`, so while an `uvc_h264`/`uvc_h265` leg is up the `/dev/videoN` node an `mjpeg` leg needs DOES NOT EXIST (board-verified: the naive open answers `Cannot identify device '/dev/video1'`). The engine releases the hold, then waits on a bounded RE-ENUMERATION BARRIER (5 000 ms) for a node whose stable USB identity matches the SAME device — matched on vendor/product/serial, never the path or bus address, because the kernel re-probes asynchronously and may republish under a different `videoN` minor — and only then opens the fresh node. A barrier that expires rolls back through the existing known-good path with `reason` `mode_barrier_timeout` or `mode_barrier_identity_changed`. Measured barrier latency on the board: 4–5 ms. `V1_METHODS` count stays at 8; a 0.10.0 consumer field-ignores `modes` and never sends `input_mode`. |
+| `0.11.0` (cont.) | Shipped in the `@ceralive/cerastream` `2026.7.6` publish (engine `2026.7.3`). Live-preview encoder contract, additive-optional under the same `0.11.0` (no bump — legacy bytes still decode and prior consumers field-ignore the new keys): `reload-config.preview_encode` (`software\|hardware`) + `get-capabilities.preview.preview_hw_capability` + `status.preview_encoder_realized{selected_element?,realized_element,mode,fallback_reason?}`. THREE facts on THREE channels chosen by LIFETIME, never conflated into one "identity" field: the platform CAPABILITY has a process lifetime and rides the capability fetch because a consumer reads that while IDLE (a status-only capability would be invisible until a stream was already running); the REQUESTED mode is persisted by CeraUI and is deliberately not an engine-status fact; the REALIZED encoder has a session lifetime and rides live status, read from the resolution recorded when THAT session's graph was built (a mid-stream `reload-config` must not make live status claim an encoder the running graph does not have — the setting applies to the NEXT session). `fallback_reason` is an optional TAGGED UNION keyed on `code` — `{code:"factory-missing"}` or `{code:"property-failure",property}` — shared verbatim between the Rust serde type, the Zod mirror and the reload-config path; it is ABSENT whenever nothing fell back (software chosen, hardware delivered, or no capability), with no `{code:"none"}` sentinel. Absent `preview_encoder_realized` ≠ `mode:"software"` ≠ `preview_hw_capability:false`: unknown, a branch encoding in software, and a board that publishes no preview encoder are three distinct states, and an absent `preview_hw_capability` (legacy engine) is UNKNOWN, never a denial. `V1_METHODS` count stays at 8. |
 
 ---
 

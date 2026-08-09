@@ -13,6 +13,7 @@ import {
 	configChangePhaseSchema,
 	inputModeSchema,
 	mediaClassSchema,
+	previewEncodeModeSchema,
 	previewTierSchema,
 	streamStateSchema,
 	videoCodecSchema,
@@ -70,6 +71,12 @@ export const reloadConfigParamsSchema = z.object({
 			meter_device: z.string().nullable().optional(),
 		})
 		.optional(),
+	// Absent leaves the engine's current preview-encoder selection unchanged. This
+	// belongs on `reload-config` rather than `change-config`: the preview encoder is
+	// fixed when a session graph is built, so it takes effect on the NEXT stream
+	// session, and routing it through the transactional method would restart a live
+	// stream to change a preview setting.
+	preview_encode: previewEncodeModeSchema.optional(),
 });
 export type ReloadConfigParams = z.infer<typeof reloadConfigParamsSchema>;
 
@@ -244,6 +251,15 @@ export const previewAvailabilitySchema = z.object({
 	enabled: z.boolean(),
 	port: z.number().int().min(1).max(65535).optional(), // present when a listener is (or would be) bound
 	bound: z.boolean(),
+	// Whether this PLATFORM publishes a hardware preview encoder at all — the fact
+	// that decides whether a hardware-preview toggle may be offered. It rides the
+	// capability fetch rather than stream status because a consumer reads
+	// capabilities while IDLE, which is exactly when the operator picks the setting.
+	// Three readings, none interchangeable: absent ⇒ legacy engine, capability
+	// UNKNOWN (never assume false); false ⇒ this board publishes none, hide the
+	// toggle; true ⇒ it does. Independent of whether any session is realizing it
+	// (`status.preview_encoder_realized`).
+	preview_hw_capability: z.boolean().optional(),
 });
 export type PreviewAvailability = z.infer<typeof previewAvailabilitySchema>;
 
