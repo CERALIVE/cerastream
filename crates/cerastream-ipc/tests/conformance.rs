@@ -386,6 +386,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             delay_ms_signed: None,
             meter_device: None,
         }),
+        preview_encode: None,
     };
     e.method_params("reload-config", &reload);
     e.method_result(

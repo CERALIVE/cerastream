@@ -81,7 +81,9 @@ mod meter_bridge;
 mod meter_select;
 mod network;
 mod pipeline;
+mod preview_encode;
 mod probe;
+mod reload;
 mod reporting;
 mod state;
 mod teardown;
@@ -139,9 +141,7 @@ pub const CHANGE_CONFIG_WORST_CASE_BOUND_MS: u64 =
 
 // The engine facade's own production use of relocated helpers.
 use self::audio::ProgramAudioBranch;
-use self::encode::{
-    clamp_audio_delay_ms, floor_bitrate_kbps, set_audio_delay, set_encoder_bitrate,
-};
+use self::encode::{floor_bitrate_kbps, set_encoder_bitrate};
 use self::pipeline::{kbps_to_bps_i32, wait_switch_gap};
 
 // The moved #[cfg(test)] test modules reach these relocated items through
@@ -161,8 +161,9 @@ pub(crate) use self::devices::{
 };
 #[cfg(test)]
 pub(crate) use self::encode::{
-    build_encode_tail_spec, encoder_bitrate_property, encoder_bitrate_unit, leg_output_caps, make,
-    resolved_encode_wire, set_audio_delay_signed, streaming_status, video_codec_label,
+    build_encode_tail_spec, clamp_audio_delay_ms, encoder_bitrate_property, encoder_bitrate_unit,
+    leg_output_caps, make, resolved_encode_wire, set_audio_delay, set_audio_delay_signed,
+    streaming_status, video_codec_label,
 };
 #[cfg(test)]
 pub(crate) use self::hardware::{
@@ -348,6 +349,9 @@ pub(crate) struct Session {
     /// `Some` only for a capture-leg transcode session, `None` for test-pattern,
     /// network, and passthrough sessions (which are never hotplug-reconciled).
     rebind: Option<capture_rebind::CaptureRebindCtx>,
+    /// What this session's preview branch resolved its encoder to, and why. Fixed
+    /// at build time — the graph pins the element, so it never changes mid-session.
+    preview_encode: preview_encode::PreviewEncodeResolution,
 }
 
 /// Test-only builder for a plugin-light session: an empty pipeline, two `identity`
@@ -407,6 +411,7 @@ impl Session {
             gop_probe_ms: None,
             degraded_inputs: Vec::new(),
             rebind: None,
+            preview_encode: preview_encode::PreviewEncodeResolution::default(),
         }
     }
 
@@ -692,57 +697,7 @@ impl EngineControl for Engine {
         &self,
         params: ReloadConfigParams,
     ) -> Result<ReloadConfigResult, EngineError> {
-        let mut applied = params.clone();
-        // A bitrate-bearing reload is a NO-OP during passthrough (no encoder to
-        // drive) — report it honestly rather than let the loop think it adapted.
-        let mut bitrate_control = None;
-        let mut reason = None;
-        if let Some(bitrate) = &params.bitrate {
-            let mut inner = self.inner.lock();
-            if let Some(session) = inner.session.as_mut() {
-                if let Some(encoder) = session.encoder.clone() {
-                    if let Some(min) = bitrate.min_bitrate {
-                        session.min_kbps = min;
-                    }
-                    if let Some(max) = bitrate.max_bitrate {
-                        session
-                            .max_bps
-                            .store(kbps_to_bps_i32(max), Ordering::Relaxed);
-                        set_encoder_bitrate(
-                            &encoder,
-                            session.bitrate_property,
-                            session.bitrate_unit,
-                            floor_bitrate_kbps(max, session.min_kbps),
-                        );
-                    }
-                    bitrate_control = Some(BitrateControl::Encoder);
-                } else {
-                    bitrate_control = Some(BitrateControl::SourceFixed);
-                    reason = Some("passthrough".to_string());
-                }
-            }
-        }
-        if let Some(audio) = applied.audio.as_mut() {
-            // Idle-safe by design: the meter's selection policy sits above the lease,
-            // so an operator changing the audio source while not streaming is exactly
-            // when this must take effect (`switch-audio` is stream-only).
-            if let Some(meter_device) = audio.meter_device.clone() {
-                self.audio_meter.lock().set_preferred_device(meter_device);
-            }
-            if let Some(delay_ms) = audio.delay_ms.as_mut() {
-                let clamped = clamp_audio_delay_ms(*delay_ms);
-                let inner = self.inner.lock();
-                if let Some(session) = inner.session.as_ref() {
-                    set_audio_delay(&session.pipeline, clamped);
-                }
-                *delay_ms = clamped;
-            }
-        }
-        Ok(ReloadConfigResult {
-            applied,
-            bitrate_control,
-            reason,
-        })
+        self.reload_config_impl(params)
     }
 
     async fn set_bitrate(&self, params: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
@@ -943,6 +898,12 @@ mod tests;
 #[cfg(test)]
 #[path = "engine/tests/discontinuity.rs"]
 mod discontinuity_tests;
+
+/// Todo 8 — the live preview branch's HAL-routed encoder selection: the four-way
+/// fallback taxonomy, the semantic `reload-config` round trip, and default-off.
+#[cfg(test)]
+#[path = "engine/tests/preview_encode.rs"]
+mod preview_encode_tests;
 
 /// Task 31 — all-links-down detection + spool/drain coordination. These drive the
 /// real production seams (`egress_chunk` producer, `drain_next`/`mark_chunk_

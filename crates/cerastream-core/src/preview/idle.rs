@@ -25,7 +25,9 @@ use crate::graph::build_capture_leg;
 use crate::graph::spec::{ElementSpec, GraphSpec, Role};
 use crate::sources::SourceSpec;
 
-use super::leg::{PreviewEncode, PREVIEW_HEIGHT, PREVIEW_WIDTH};
+use super::leg::{
+    with_properties, PreviewEncode, PREVIEW_BITRATE_BPS, PREVIEW_HEIGHT, PREVIEW_WIDTH,
+};
 
 /// Parameters for the standalone idle-preview pipeline. Mirrors the fields of
 /// [`super::leg::PreviewLegSpec`] that matter for a linear (non-spliced) pipeline;
@@ -152,14 +154,22 @@ pub fn mse_muxer_spec() -> GraphSpec {
 /// while idle), or a HAL-cleared hardware factory. Deliberately software by
 /// default so the idle path never contends for the single hardware encode session
 /// the program path may want.
+///
+/// The `preview_encode` config knob deliberately does NOT reach here: it selects
+/// the LIVE branch's encoder only. Nothing constructs a hardware idle spec today,
+/// but the hardware arm honours its declared properties anyway, so the arm can
+/// never become the bare-element trap the live branch had.
 fn idle_preview_encoder(opts: &IdlePreviewSpec) -> ElementSpec {
     match &opts.encode {
         PreviewEncode::X264 { speed_preset } => ElementSpec::new("x264enc")
             .prop("speed-preset", speed_preset.clone())
             .prop("tune", "zerolatency")
             .prop("key-int-max", opts.key_int_max.to_string())
-            .prop("bitrate", "1500"),
-        PreviewEncode::Hardware { factory } => ElementSpec::new(factory),
+            .prop("bitrate", (PREVIEW_BITRATE_BPS / 1000).to_string()),
+        PreviewEncode::Hardware {
+            factory,
+            properties,
+        } => with_properties(ElementSpec::new(factory), properties),
     }
 }
 

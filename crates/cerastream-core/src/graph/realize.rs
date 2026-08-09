@@ -15,7 +15,6 @@
 //! the corresponding test locks with a `Weak<()>` upgrade check.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use gstreamer as gst;
@@ -23,6 +22,7 @@ use gstreamer::glib;
 use gstreamer::prelude::*;
 
 use super::error::GraphError;
+use super::properties::{apply_properties, teardown_partial};
 use super::signature::infer_role;
 use super::spec::{GraphSpec, Link, Role};
 
@@ -55,17 +55,19 @@ pub struct RealizedGraph {
 }
 
 impl RealizedGraph {
-    /// Build the pipeline. Properties are applied the same way `gst_parse` would
-    /// (`set_property_from_str` / `gst::Caps::from_str`), but construction is
-    /// fully programmatic. Links from dynamic-source elements are deferred:
-    /// the realize call installs `pad-added` handlers, and the caller is
-    /// expected to transition the pipeline to PLAYING before deferred links
-    /// complete.
+    /// Build the pipeline. Properties are applied the way `gst_parse` would
+    /// interpret them, but CHECKED ([`super::properties::apply_properties`]) — an
+    /// unknown property name or an unparseable value is a typed error rather than
+    /// the panic `set_property_from_str` raises. Construction is fully
+    /// programmatic. Links from dynamic-source elements are deferred: the realize
+    /// call installs `pad-added` handlers, and the caller is expected to
+    /// transition the pipeline to PLAYING before deferred links complete.
     ///
     /// # Errors
     /// [`GraphError::MissingElement`] if a factory is not installed,
-    /// [`GraphError::ElementBuild`]/[`GraphError::Caps`]/[`GraphError::Link`] on
-    /// build/caps/link failure.
+    /// [`GraphError::ElementBuild`]/[`GraphError::Property`]/[`GraphError::Caps`]/
+    /// [`GraphError::Link`] on build/property/caps/link failure. Every element
+    /// already added is torn down before a failure returns.
     pub fn realize(spec: &GraphSpec) -> Result<Self, GraphError> {
         let pipeline = gst::Pipeline::new();
         let mut elements: Vec<gst::Element> = Vec::with_capacity(spec.elements.len());
@@ -83,16 +85,12 @@ impl RealizedGraph {
                 source,
             })?;
 
-            for (key, value) in &e.props {
-                if key == "caps" {
-                    let caps = gst::Caps::from_str(value).map_err(|source| GraphError::Caps {
-                        caps: value.clone(),
-                        source,
-                    })?;
-                    element.set_property("caps", &caps);
-                } else {
-                    element.set_property_from_str(key, value);
-                }
+            // Checked before the element joins the pipeline: a rejected property
+            // leaves it half-configured, and a half-configured element must never
+            // be reachable from a graph the caller may still try to run.
+            if let Err(err) = apply_properties(&element, e) {
+                teardown_partial(&pipeline, &elements);
+                return Err(err);
             }
 
             pipeline
@@ -520,5 +518,36 @@ mod tests {
             }
             Err(other) => panic!("expected InvalidLinkIndex, got {other:?}"),
         }
+    }
+
+    /// A property the element does not take must be a typed error, not the panic
+    /// `set_property_from_str` raises — and the failure must leave nothing
+    /// behind, so the caller's fallback rebuild starts clean.
+    #[test]
+    fn realize_rejects_an_unusable_property_and_rebuilds_clean() {
+        gstreamer::init().expect("gst init");
+
+        let mut bad = GraphSpec::new();
+        let head = bad.push(ElementSpec::new("identity"));
+        let tail = bad.push(ElementSpec::new("identity").prop("no-such-property", "1"));
+        bad.link(head, tail);
+
+        match RealizedGraph::realize(&bad) {
+            Ok(_) => panic!("a property the element cannot take must be rejected"),
+            Err(GraphError::Property {
+                factory, property, ..
+            }) => {
+                assert_eq!(factory, "identity");
+                assert_eq!(property, "no-such-property");
+            }
+            Err(other) => panic!("expected a typed property rejection, got {other:?}"),
+        }
+
+        let mut good = GraphSpec::new();
+        let head = good.push(ElementSpec::new("identity"));
+        let tail = good.push(ElementSpec::new("identity").prop("silent", "true"));
+        good.link(head, tail);
+        let realized = RealizedGraph::realize(&good).expect("the rebuild realizes");
+        assert_eq!(realized.pipeline().children().len(), 2);
     }
 }

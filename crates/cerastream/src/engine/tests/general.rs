@@ -1890,6 +1890,7 @@ async fn reload_config_clamps_audio_delay_in_applied() {
                 delay_ms_signed: None,
                 meter_device: None,
             }),
+            preview_encode: None,
         })
         .await
         .expect("reload-config ok");
@@ -1912,6 +1913,7 @@ async fn reload_config_preserves_in_range_audio_delay() {
                 delay_ms_signed: None,
                 meter_device: None,
             }),
+            preview_encode: None,
         })
         .await
         .expect("reload-config ok");
@@ -1935,6 +1937,7 @@ async fn reload_config_accepts_the_idle_meter_device_preference() {
                     delay_ms_signed: None,
                     meter_device: wanted.clone(),
                 }),
+                preview_encode: None,
             })
             .await
             .expect("reload-config is idle-safe");
@@ -2872,6 +2875,7 @@ async fn reload_config_bitrate_during_passthrough_is_typed_no_op() {
         }),
         srt: None,
         audio: None,
+        preview_encode: None,
     };
     let res = engine.reload_config(params).await.expect("typed result");
     assert_eq!(res.bitrate_control, Some(BitrateControl::SourceFixed));
