@@ -82,7 +82,7 @@ pub(crate) enum DrainBatch {
 /// ring lock and a resumed-streaming status is published. The blocking
 /// `transport.send`s run WITHOUT holding `inner`.
 pub(crate) fn drain_step(ctx: &EgressCtx, stop: &AtomicBool, slice: Option<Duration>) -> bool {
-    let (transport, spool, mut first_packet, active_profile, active_encode) = {
+    let (transport, spool, mut first_packet, active_profile, active_encode, preview_realized) = {
         let inner = ctx.inner.lock();
         let Some(session) = inner.session.as_ref() else {
             return false;
@@ -99,6 +99,7 @@ pub(crate) fn drain_step(ctx: &EgressCtx, stop: &AtomicBool, slice: Option<Durat
             session.drain_first_packet,
             session.active_profile.clone(),
             session.active_encode(),
+            session.preview_encoder_realized(),
         )
     };
 
@@ -148,7 +149,12 @@ pub(crate) fn drain_step(ctx: &EgressCtx, stop: &AtomicBool, slice: Option<Durat
     }
 
     if matches!(result, DrainBatch::Done | DrainBatch::ReadFailed) {
-        ctx.publish(streaming_status(None, active_profile, active_encode));
+        ctx.publish(streaming_status(
+            None,
+            active_profile,
+            active_encode,
+            preview_realized,
+        ));
     }
     matches!(result, DrainBatch::More)
 }
@@ -275,6 +281,7 @@ impl Engine {
                 Some(session.active.clone()),
                 session.active_profile.clone(),
                 session.active_encode(),
+                session.preview_encoder_realized(),
             )
         };
         self.liveness_heartbeat_ms.store(now, Ordering::Relaxed);

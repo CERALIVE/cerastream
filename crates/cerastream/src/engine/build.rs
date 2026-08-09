@@ -96,10 +96,11 @@ impl Engine {
         // `video` codec (Gap 12). Splice can only fail without a program encoder,
         // which the tail always has, so a failure is a real internal error.
         let preview_publisher = self.preview_publisher.get().cloned();
+        let previewing = preview_publisher.is_some();
         // Read ONCE, here: the resolved element is baked into the graph below, so
         // a `reload-config` that arrives mid-stream lands on the NEXT session.
-        let preview_encode = self.preview_encode_resolution();
-        if preview_publisher.is_some() {
+        let preview_encode = self.preview_encode_resolution().attached(previewing);
+        if previewing {
             splice_preview(&mut tail, &preview_encode.leg_spec())
                 .map_err(|e| EngineError::Internal(format!("preview leg splice: {e}")))?;
         }
@@ -170,6 +171,7 @@ impl Engine {
                     frames_emitted: None,
                     pipeline_playing: None,
                 },
+                preview_encode.realized(),
             ));
             match splice_network_leg(
                 &pipeline,

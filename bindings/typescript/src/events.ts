@@ -8,6 +8,8 @@ import {
 	configChangePhaseSchema,
 	inputModeSchema,
 	mediaClassSchema,
+	previewEncodeFallbackSchema,
+	previewEncodeModeSchema,
 	streamStateSchema,
 } from "./types.js";
 
@@ -40,6 +42,32 @@ export const activeEncodeSchema = z.object({
 export type ActiveEncode = z.infer<typeof activeEncodeSchema>;
 
 /**
+ * What this session's PREVIEW branch is actually encoding with (additive),
+ * reported on the `status` event as `preview_encoder_realized`. A separate
+ * realized fact from {@link activeEncodeSchema}, which describes the EGRESS
+ * encode — the two are different graph branches and are independently absent.
+ *
+ * Present only while a session has a preview branch spliced into its graph (the
+ * branch exists for the life of the session even while its valve is closed).
+ * ABSENT means "no preview branch, or a legacy emitter" — which is NOT
+ * `mode: "software"` (a branch exists and encodes in software) and NOT
+ * `preview.preview_hw_capability === false` (the board publishes no preview
+ * encoder at all). Those three states must never be defaulted into each other.
+ *
+ * `mode` is the ACTIVE mode. The REQUESTED mode is deliberately not an engine
+ * fact: it lives in CeraUI's persisted config.
+ */
+export const previewEncoderRealizedSchema = z.object({
+	selected_element: z.string().optional(), // the element the platform's HAL descriptor publishes; absent ⇒ this board publishes none
+	realized_element: z.string(), // the element actually built into the preview branch, e.g. "x264enc"/"mpph264enc"
+	mode: previewEncodeModeSchema, // the encoder family actually realized — never the request
+	fallback_reason: previewEncodeFallbackSchema.optional(), // why a hardware request is in software; absent is the normal case
+});
+export type PreviewEncoderRealized = z.infer<
+	typeof previewEncoderRealizedSchema
+>;
+
+/**
  * `status` event — stream state change + heartbeat. The trailing fields are
  * additive: the `buffering*` / `spooled_bytes` / `data_headroom_bytes` /
  * `disk_warning` egress-spool telemetry (Task 32) is absent on a plain heartbeat
@@ -47,7 +75,9 @@ export type ActiveEncode = z.infer<typeof activeEncodeSchema>;
  * `active_profile` (srt-receive-profiles) reports the profile/config the stream is
  * running under and is absent on a legacy emitter or a bare state-only heartbeat;
  * `active_encode` (0.4.0) reports the resolved runtime encode and is absent on a
- * legacy emitter or a bare state-only heartbeat.
+ * legacy emitter or a bare state-only heartbeat; `preview_encoder_realized`
+ * reports the PREVIEW branch's own encoder and is absent when the session has no
+ * preview branch.
  */
 export const statusEventSchema = z.object({
 	type: z.literal("status"),
@@ -61,6 +91,7 @@ export const statusEventSchema = z.object({
 	data_headroom_bytes: z.number().int().nonnegative().optional(),
 	disk_warning: z.boolean().optional(),
 	active_encode: activeEncodeSchema.optional(),
+	preview_encoder_realized: previewEncoderRealizedSchema.optional(),
 });
 /** Payload of a {@link statusEventSchema} event. */
 export type StatusEvent = z.infer<typeof statusEventSchema>;

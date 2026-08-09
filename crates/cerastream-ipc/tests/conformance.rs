@@ -25,17 +25,19 @@ use cerastream_ipc::constants::{PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VE
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
 use cerastream_ipc::events::{
     ActiveEncode, DeviceChange, Event, EventEnvelope, MeterOwner, MeterSourceIdentity,
+    PreviewEncoderRealized,
 };
 use cerastream_ipc::messages::{
     AppliedBitrate, AudioConfig, AudioMode, BalancerAlgorithm, BitrateConfig, BitrateControl,
     BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, ChangeConfigParams,
     ChangeConfigResult, ConfigChangePhase, EncoderCaps, EventTopic, GetCapabilitiesResult,
     HelloParams, HelloResult, InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult,
-    MediaClass, PlatformCaps, PreviewSessionParams, PreviewSessionResult, PreviewTier,
-    PreviewTransport, ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult,
-    SetBitrateParams, SetBitrateResult, SrtConfig, StartParams, StartResult, StopParams,
-    StopResult, StreamState, SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams,
-    SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
+    MediaClass, PlatformCaps, PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode,
+    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadAudioConfig,
+    ReloadBitrate, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
+    SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
+    SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult,
+    SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 
@@ -246,6 +248,14 @@ fn emit_events(e: &mut Emitter) {
                 frames_emitted: Some(1234),
                 pipeline_playing: Some(true),
             }),
+            preview_encoder_realized: Some(PreviewEncoderRealized {
+                selected_element: Some("mpph264enc".into()),
+                realized_element: "x264enc".into(),
+                mode: PreviewEncodeMode::Software,
+                fallback_reason: Some(PreviewEncodeFallback::PropertyFailure {
+                    property: "rc-mode".into(),
+                }),
+            }),
         }),
     );
     e.event(
@@ -386,7 +396,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             delay_ms_signed: None,
             meter_device: None,
         }),
-        preview_encode: None,
+        preview_encode: Some(PreviewEncodeMode::Hardware),
     };
     e.method_params("reload-config", &reload);
     e.method_result(
@@ -529,7 +539,12 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 "low-latency-fec".into(),
             ]),
             profile_catalog_version: Some("1.0.0".into()),
-            preview: None,
+            preview: Some(PreviewAvailability {
+                enabled: true,
+                port: Some(9997),
+                bound: true,
+                preview_hw_capability: Some(true),
+            }),
             network_embedded_audio: None,
             features: Some(vec!["video-passthrough".into()]),
         },

@@ -163,6 +163,7 @@ impl Engine {
         let active = session.active.clone();
         let active_profile = session.active_profile.clone();
         let active_encode = session.active_encode();
+        let preview_realized = session.preview_encoder_realized();
         // A signal-less leg degraded at start: the stream reached PLAYING on the
         // remaining legs, so surface each dropped input as a non-fatal notice
         // (degraded, not dead) once the streaming status is out.
@@ -190,6 +191,7 @@ impl Engine {
             Some(active),
             active_profile,
             active_encode,
+            preview_realized,
         ));
         for input in &degraded {
             if degraded_selected.as_deref() == Some(input.as_str()) {

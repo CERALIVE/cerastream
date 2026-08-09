@@ -39,7 +39,8 @@ use cerastream_hal::{
     preview_encoder_for, HardwareKind, KeyframeIntervalUnit, PreviewDimensionSource,
     PreviewEncoderSpec,
 };
-use cerastream_ipc::messages::{PreviewEncodeFallback, PreviewEncodeMode};
+use cerastream_ipc::events::PreviewEncoderRealized;
+use cerastream_ipc::messages::{PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode};
 
 use super::Engine;
 
@@ -52,15 +53,20 @@ pub(crate) struct PreviewEncodeResolution {
     pub encode: PreviewEncode,
     /// Set only when a `hardware` request could not be honoured.
     pub fallback: Option<PreviewEncodeFallback>,
-    /// Whether this platform publishes a preview capability at all. `false` means
-    /// the toggle should never be offered here.
-    pub capable: bool,
+    /// The element this platform's HAL descriptor publishes for preview, or
+    /// `None` where the platform publishes none — in which case the toggle should
+    /// never be offered here.
+    pub selected: Option<&'static str>,
+    /// Whether a preview branch was actually spliced into this session's graph.
+    /// `false` (no preview server bound) means there is no realized preview
+    /// encoder to report at all, which is a different statement from "software".
+    pub spliced: bool,
 }
 
 impl Default for PreviewEncodeResolution {
     /// The inert resolution: software, nothing requested, no capability claimed.
     fn default() -> Self {
-        Self::software(PreviewEncodeMode::Software, false)
+        Self::software(PreviewEncodeMode::Software, None)
     }
 }
 
@@ -68,6 +74,30 @@ impl PreviewEncodeResolution {
     /// Whether the session is genuinely encoding preview in hardware.
     pub(crate) fn is_hardware(&self) -> bool {
         matches!(self.encode, PreviewEncode::Hardware { .. })
+    }
+
+    /// Record whether the session graph actually got a preview branch. Consumed
+    /// at build time, where the preview publisher (and therefore the splice) is
+    /// known.
+    pub(crate) fn attached(mut self, spliced: bool) -> Self {
+        self.spliced = spliced;
+        self
+    }
+
+    /// The live-status report for this session's preview branch, or `None` when
+    /// no branch was spliced — a session without a preview graph has no realized
+    /// preview encoder, and saying "software" there would be an invention.
+    pub(crate) fn realized(&self) -> Option<PreviewEncoderRealized> {
+        self.spliced.then(|| PreviewEncoderRealized {
+            selected_element: self.selected.map(str::to_string),
+            realized_element: self.encode.factory().to_string(),
+            mode: if self.is_hardware() {
+                PreviewEncodeMode::Hardware
+            } else {
+                PreviewEncodeMode::Software
+            },
+            fallback_reason: self.fallback.clone(),
+        })
     }
 
     /// The encoder is the ONLY preview-leg parameter this resolution decides.
@@ -95,21 +125,27 @@ impl PreviewEncodeResolution {
         }
     }
 
-    fn software(requested: PreviewEncodeMode, capable: bool) -> Self {
+    fn software(requested: PreviewEncodeMode, selected: Option<&'static str>) -> Self {
         Self {
             requested,
             encode: PreviewEncode::default(),
             fallback: None,
-            capable,
+            selected,
+            spliced: false,
         }
     }
 
-    fn fell_back(requested: PreviewEncodeMode, fallback: PreviewEncodeFallback) -> Self {
+    fn fell_back(
+        requested: PreviewEncodeMode,
+        selected: &'static str,
+        fallback: PreviewEncodeFallback,
+    ) -> Self {
         Self {
             requested,
             encode: PreviewEncode::default(),
             fallback: Some(fallback),
-            capable: true,
+            selected: Some(selected),
+            spliced: false,
         }
     }
 }
@@ -127,10 +163,10 @@ pub(crate) fn resolve_preview_encode(
     // (a) No capability: software, and NOT a fallback — there was never an offer
     // to fall back from.
     let Some(spec) = capability else {
-        return PreviewEncodeResolution::software(requested, false);
+        return PreviewEncodeResolution::software(requested, None);
     };
     if requested == PreviewEncodeMode::Software {
-        return PreviewEncodeResolution::software(requested, true);
+        return PreviewEncodeResolution::software(requested, Some(spec.element));
     }
 
     let element = hardware_element_spec(&spec, key_int_max);
@@ -146,13 +182,17 @@ pub(crate) fn resolve_preview_encode(
                 properties: element.props,
             },
             fallback: None,
-            capable: true,
+            selected: Some(spec.element),
+            spliced: false,
         },
-        Err(GraphError::MissingElement(_)) => {
-            PreviewEncodeResolution::fell_back(requested, PreviewEncodeFallback::FactoryMissing)
-        }
+        Err(GraphError::MissingElement(_)) => PreviewEncodeResolution::fell_back(
+            requested,
+            spec.element,
+            PreviewEncodeFallback::FactoryMissing,
+        ),
         Err(GraphError::Property { property, .. }) => PreviewEncodeResolution::fell_back(
             requested,
+            spec.element,
             PreviewEncodeFallback::PropertyFailure { property },
         ),
         // Any other realize-time failure is still a hardware encoder we cannot
@@ -160,6 +200,7 @@ pub(crate) fn resolve_preview_encode(
         // than build an element we know is wrong.
         Err(_) => PreviewEncodeResolution::fell_back(
             requested,
+            spec.element,
             PreviewEncodeFallback::PropertyFailure {
                 property: spec.bitrate.property.to_string(),
             },
@@ -226,6 +267,20 @@ impl Engine {
             requested,
             PreviewLegSpec::default().key_int_max,
         )
+    }
+
+    /// The preview block `get-capabilities` reports: `run.rs`'s bind outcome,
+    /// stamped with this PLATFORM's hardware-preview capability.
+    ///
+    /// The capability rides the capability fetch — which a consumer performs
+    /// while IDLE — rather than stream status, because that is when an operator
+    /// decides whether to ask for hardware preview at all. It is answered from
+    /// the HAL descriptor directly, so it is true of the board regardless of what
+    /// any session resolved.
+    pub(crate) fn preview_capability_report(&self) -> Option<PreviewAvailability> {
+        let mut availability = self.preview_availability.get().cloned()?;
+        availability.preview_hw_capability = Some(preview_capability(self.platform).is_some());
+        Some(availability)
     }
 }
 

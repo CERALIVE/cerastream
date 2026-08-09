@@ -42,6 +42,12 @@
     "low-latency-fec"
   ],
   "profile_catalog_version": "1.0.0",
+  "preview": {
+    "enabled": true,
+    "port": 9997,
+    "bound": true,
+    "preview_hw_capability": true
+  },
   "features": [
     "video-passthrough"
   ]

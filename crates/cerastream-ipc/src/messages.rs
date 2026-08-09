@@ -1427,6 +1427,7 @@ mod tests {
             enabled: true,
             port: Some(9997),
             bound: true,
+            preview_hw_capability: Some(true),
         });
         let v = serde_json::to_value(&caps).unwrap();
         assert_eq!(v["preview"]["enabled"], true);
@@ -1442,6 +1443,7 @@ mod tests {
             enabled: true,
             port: None,
             bound: false,
+            preview_hw_capability: None,
         };
         let v = serde_json::to_value(&unbound).unwrap();
         assert_eq!(v["enabled"], true);
@@ -1449,6 +1451,32 @@ mod tests {
         assert!(v.get("port").is_none(), "absent port must not serialize");
         let back: PreviewAvailability = serde_json::from_value(v).unwrap();
         assert_eq!(back, unbound);
+    }
+
+    /// An UNKNOWN capability (a legacy engine) and a DENIED one (`false`) must
+    /// stay apart on the wire: collapsing them either hides a toggle the board
+    /// supports or offers one it cannot honour.
+    #[test]
+    fn preview_hw_capability_is_additive_and_unknown_is_not_denied() {
+        let legacy: PreviewAvailability =
+            serde_json::from_value(json!({ "enabled": true, "bound": true })).unwrap();
+        assert_eq!(legacy.preview_hw_capability, None);
+        let reencoded = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !reencoded.contains("preview_hw_capability"),
+            "an unknown capability must not serialize as a denied one"
+        );
+
+        for capability in [false, true] {
+            let stated = PreviewAvailability {
+                preview_hw_capability: Some(capability),
+                ..legacy.clone()
+            };
+            let v = serde_json::to_value(&stated).unwrap();
+            assert_eq!(v["preview_hw_capability"], capability);
+            let back: PreviewAvailability = serde_json::from_value(v).unwrap();
+            assert_eq!(back, stated);
+        }
     }
 
     #[test]

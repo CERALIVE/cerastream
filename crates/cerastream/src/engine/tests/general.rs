@@ -340,7 +340,12 @@ fn streaming_status_carries_active_encode_payload() {
         frames_emitted: Some(42),
         pipeline_playing: Some(true),
     };
-    match streaming_status(Some("b".to_string()), "balanced".to_string(), ae.clone()) {
+    match streaming_status(
+        Some("b".to_string()),
+        "balanced".to_string(),
+        ae.clone(),
+        None,
+    ) {
         Event::Status {
             state,
             streaming,
@@ -1835,6 +1840,7 @@ async fn get_capabilities_reports_set_preview_availability() {
         enabled: true,
         port: Some(9997),
         bound: true,
+        preview_hw_capability: None,
     });
     let preview = engine
         .get_capabilities()
@@ -1844,6 +1850,13 @@ async fn get_capabilities_reports_set_preview_availability() {
         .expect("preview availability reported");
     assert!(preview.enabled && preview.bound);
     assert_eq!(preview.port, Some(9997));
+    // The bind site leaves the capability unset; the engine stamps it, so an IDLE
+    // capability fetch always carries a stated answer rather than "unknown".
+    assert_eq!(
+        preview.preview_hw_capability,
+        Some(super::preview_encode::preview_capability(engine.platform).is_some()),
+        "get-capabilities states this platform's hardware-preview capability"
+    );
 }
 
 #[test]

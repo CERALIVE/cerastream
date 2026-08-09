@@ -362,6 +362,7 @@ fn srt_predecode_sniffer_captures_both_codecs_not_raw() {
             None,
             String::new(),
             base_encode.clone(),
+            None,
         ));
         install_predecode_codec_sniffer(&demux, &cell);
         let dummy = make("identity").expect("identity element");

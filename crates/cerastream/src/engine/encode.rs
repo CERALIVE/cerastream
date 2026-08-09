@@ -11,7 +11,7 @@ use cerastream_core::graph::{
 use cerastream_core::switching::DEFAULT_FAILOVER_TIMEOUT_MS;
 use cerastream_hal::{BitrateUnit, Codec, HardwareKind};
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::{ActiveEncode, Event};
+use cerastream_ipc::events::{ActiveEncode, Event, PreviewEncoderRealized};
 use cerastream_ipc::messages::StreamState;
 
 use super::hardware::VIDEO_SWITCH_NAME;
@@ -48,11 +48,13 @@ pub(crate) fn resolved_encode_wire(overrides: &Overrides) -> (String, f64) {
 /// payload (the reporter-of-record contract, Todo 10). Mirrors
 /// [`Event::status_with_profile`] but also reports the realized encode state; a
 /// bare heartbeat with no active session keeps using [`Event::status`]
-/// (`active_encode: None`).
+/// (`active_encode: None`). `preview_encoder_realized` is the preview branch's
+/// own realized encoder and is `None` when the session has no preview branch.
 pub(crate) fn streaming_status(
     active_input: Option<String>,
     active_profile: String,
     active_encode: ActiveEncode,
+    preview_encoder_realized: Option<PreviewEncoderRealized>,
 ) -> Event {
     Event::Status {
         seq: 0,
@@ -65,6 +67,7 @@ pub(crate) fn streaming_status(
         data_headroom_bytes: None,
         disk_warning: None,
         active_encode: Some(active_encode),
+        preview_encoder_realized,
     }
 }
 

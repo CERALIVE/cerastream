@@ -756,6 +756,7 @@ fn network_input_codec_late_resolution_publishes_once_and_self_repairs() {
         Some(session.active.clone()),
         "srt".to_string(),
         initial,
+        session.preview_encoder_realized(),
     ));
     let first = rx.try_recv().expect("initial status published");
     match &first.params {
@@ -772,6 +773,7 @@ fn network_input_codec_late_resolution_publishes_once_and_self_repairs() {
         Some("srt".to_string()),
         "srt".to_string(),
         session.active_encode(),
+        session.preview_encoder_realized(),
     );
     cell.resolve("h264".to_string());
 
@@ -845,6 +847,7 @@ fn raw_capture_reports_no_input_codec_and_no_extra_publish() {
             Some(session.active.clone()),
             session.active_profile.clone(),
             session.active_encode(),
+            session.preview_encoder_realized(),
         )
     };
     engine.publish(status);

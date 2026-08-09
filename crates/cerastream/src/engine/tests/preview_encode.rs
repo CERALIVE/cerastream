@@ -84,8 +84,8 @@ fn a_platform_without_the_capability_is_software_and_not_a_fallback() {
         let resolution = resolve_preview_encode(None, requested, KEY_INT_MAX);
         assert!(matches!(resolution.encode, PreviewEncode::X264 { .. }));
         assert_eq!(resolution.fallback, None);
-        assert!(
-            !resolution.capable,
+        assert_eq!(
+            resolution.selected, None,
             "a platform with no descriptor must not advertise the toggle"
         );
     }
@@ -102,7 +102,11 @@ fn choosing_software_on_a_capable_platform_is_not_a_fallback() {
     );
     assert!(matches!(resolution.encode, PreviewEncode::X264 { .. }));
     assert_eq!(resolution.fallback, None);
-    assert!(resolution.capable);
+    assert_eq!(
+        resolution.selected,
+        Some(satisfiable().element),
+        "a capable board still names the encoder it did not use"
+    );
 }
 
 // ---- (b) factory absent at construction ----
@@ -117,8 +121,9 @@ fn an_uninstalled_factory_falls_back_with_factory_missing() {
         resolution.fallback,
         Some(PreviewEncodeFallback::FactoryMissing)
     );
-    assert!(
-        resolution.capable,
+    assert_eq!(
+        resolution.selected,
+        Some("no-such-preview-encoder"),
         "the platform still declares the capability — only the image lacks the plugin"
     );
 }
@@ -363,5 +368,138 @@ fn the_wire_and_config_vocabularies_stay_in_lockstep() {
     assert_eq!(
         ConfigPreviewEncodeMode::default(),
         config_mode_from_wire(PreviewEncodeMode::default())
+    );
+}
+
+// ---- Todo 9: the live-status report derived from the same resolution ----
+
+/// A session whose graph has no preview branch (no preview server bound) reports
+/// NOTHING. "There is no preview encoder" and "the preview encoder is software"
+/// are different statements, and only the second one is about an encoder.
+#[test]
+fn a_session_without_a_preview_branch_reports_no_realized_encoder() {
+    init();
+    let unspliced = resolve_preview_encode(
+        Some(satisfiable()),
+        PreviewEncodeMode::Hardware,
+        KEY_INT_MAX,
+    );
+    assert_eq!(unspliced.realized(), None);
+    assert!(
+        unspliced.attached(true).realized().is_some(),
+        "the same resolution DOES report once its branch is in the graph"
+    );
+}
+
+/// Each taxonomy branch reaches live status intact — the element the platform
+/// selected, the element actually built, the ACTIVE mode, and the typed reason
+/// they differ.
+#[test]
+fn every_taxonomy_branch_reaches_live_status_intact() {
+    init();
+
+    // (a) no capability: nothing to name, nothing fell back.
+    let incapable = resolve_preview_encode(None, PreviewEncodeMode::Hardware, KEY_INT_MAX)
+        .attached(true)
+        .realized()
+        .expect("a spliced branch always reports");
+    assert_eq!(incapable.selected_element, None);
+    assert_eq!(incapable.realized_element, "x264enc");
+    assert_eq!(incapable.mode, PreviewEncodeMode::Software);
+    assert_eq!(incapable.fallback_reason, None);
+
+    // software CHOSEN on a capable board: the selected element is still named,
+    // which is exactly what lets a consumer keep offering the toggle.
+    let chosen = resolve_preview_encode(
+        Some(satisfiable()),
+        PreviewEncodeMode::Software,
+        KEY_INT_MAX,
+    )
+    .attached(true)
+    .realized()
+    .expect("a spliced branch always reports");
+    assert_eq!(chosen.selected_element.as_deref(), Some("x264enc"));
+    assert_eq!(chosen.mode, PreviewEncodeMode::Software);
+    assert_eq!(chosen.fallback_reason, None);
+
+    // hardware DELIVERED: selected and realized are the same element.
+    let delivered = resolve_preview_encode(
+        Some(satisfiable()),
+        PreviewEncodeMode::Hardware,
+        KEY_INT_MAX,
+    )
+    .attached(true)
+    .realized()
+    .expect("a spliced branch always reports");
+    assert_eq!(delivered.mode, PreviewEncodeMode::Hardware);
+    assert_eq!(delivered.selected_element.as_deref(), Some("x264enc"));
+    assert_eq!(delivered.realized_element, "x264enc");
+    assert_eq!(delivered.fallback_reason, None);
+
+    // (b) factory missing: both names survive, and so does the reason.
+    let missing = resolve_preview_encode(
+        Some(descriptor("no-such-preview-encoder", "bitrate", "gop", &[])),
+        PreviewEncodeMode::Hardware,
+        KEY_INT_MAX,
+    )
+    .attached(true)
+    .realized()
+    .expect("a spliced branch always reports");
+    assert_eq!(
+        missing.selected_element.as_deref(),
+        Some("no-such-preview-encoder")
+    );
+    assert_eq!(missing.realized_element, "x264enc");
+    assert_eq!(missing.mode, PreviewEncodeMode::Software);
+    assert_eq!(
+        missing.fallback_reason,
+        Some(PreviewEncodeFallback::FactoryMissing)
+    );
+
+    // (c) property refused: the property name is what tells an operator their
+    // image's plugin is wrong rather than their board.
+    let refused = resolve_preview_encode(
+        Some(descriptor("x264enc", "bitrate", "no-such-property", &[])),
+        PreviewEncodeMode::Hardware,
+        KEY_INT_MAX,
+    )
+    .attached(true)
+    .realized()
+    .expect("a spliced branch always reports");
+    assert_eq!(refused.mode, PreviewEncodeMode::Software);
+    assert_eq!(
+        refused.fallback_reason,
+        Some(PreviewEncodeFallback::PropertyFailure {
+            property: "no-such-property".to_string()
+        })
+    );
+}
+
+/// The live report must come from the SESSION's own resolution, not from the
+/// engine's next-session answer: a `reload-config` mid-stream must not make live
+/// status claim an encoder the running graph does not have.
+#[tokio::test]
+async fn live_status_reports_the_session_resolution_not_the_next_one() {
+    init();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let session_resolution = engine.preview_encode_resolution().attached(true);
+
+    engine
+        .reload_config(ReloadConfigParams {
+            preview_encode: Some(PreviewEncodeMode::Hardware),
+            ..ReloadConfigParams::default()
+        })
+        .await
+        .expect("reload-config ok");
+
+    assert_eq!(
+        engine.preview_encode_resolution().requested,
+        PreviewEncodeMode::Hardware,
+        "the NEXT session was told hardware"
+    );
+    assert_eq!(
+        session_resolution.realized().expect("spliced").mode,
+        PreviewEncodeMode::Software,
+        "the LIVE session still reports what its own graph was built with"
     );
 }

@@ -57,6 +57,20 @@ impl Default for PreviewEncode {
     }
 }
 
+impl PreviewEncode {
+    /// The GStreamer factory this selection realizes. Named beside the enum so
+    /// the builder below and anything REPORTING which encoder is in the graph
+    /// read the same spelling — a status field that guessed `x264enc` would start
+    /// lying the day the software arm changed.
+    #[must_use]
+    pub fn factory(&self) -> &str {
+        match self {
+            PreviewEncode::X264 { .. } => "x264enc",
+            PreviewEncode::Hardware { factory, .. } => factory,
+        }
+    }
+}
+
 /// Parameters for the spliced preview leg.
 #[derive(Debug, Clone)]
 pub struct PreviewLegSpec {
@@ -119,7 +133,7 @@ fn leaky_queue(name: &str) -> ElementSpec {
 
 fn preview_encoder(opts: &PreviewLegSpec) -> ElementSpec {
     match &opts.encode {
-        PreviewEncode::X264 { speed_preset } => named("x264enc", names::ENCODER)
+        PreviewEncode::X264 { speed_preset } => named(opts.encode.factory(), names::ENCODER)
             .prop("speed-preset", speed_preset.clone())
             .prop("tune", "zerolatency")
             .prop("key-int-max", opts.key_int_max.to_string())
