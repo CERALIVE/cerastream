@@ -33,7 +33,7 @@ this repo; the commands in §2–§3 regenerate it standalone.
 |----------|------------------|---------------|---------------|---------------------|----------------|--------|
 | `generic` | x86/arm64 · `x264enc` (H.264) | ✅ builds | ✅ qemu `--version` | ✅ props verified | ✅ 503 KB H.264 TS | **VALIDATED** (x86) |
 | `jetson` | aarch64 · `nvv4l2h265enc`/`nvv4l2h264enc` | retained historical profile | n/a | n/a | n/a | **DEFERRED — not currently planned** |
-| `rk3588` | aarch64 · `mpph265enc`/`mpph264enc` | ✅ builds | ✅ qemu `--version` | ✅ props verified | ✅ H.264 + H.265 TS | **VALIDATED** (Rock 5B+) |
+| `rk3588` | aarch64 · `mpph265enc`/`mpph264enc` | ✅ builds | ✅ qemu `--version` | ✅ props verified | ✅ H.264 + H.265 TS | **VALIDATED** (Rock 5B+, **vendor 6.1 kernel** — see §3.6) |
 | `n100` | x86_64 · `qsvh265enc`/`qsvh264enc` (VA-API) | n/a (x86) | n/a | ⛔ board-gated | ⛔ board-gated | **HW-GATED** |
 
 `tests/hw-smoke.sh all` → `MATRIX SUMMARY: passed=2 gated=2 failed=0`.
@@ -136,7 +136,9 @@ width, height}; H.264 `mpph264enc` {zero-copy-pkt, qp-max, gop}; convert none
       ffprobe -hide_banner test-results/hw-smoke/rk3588-h265.ts   # -> hevc, non-empty
       ```
 - [x] **H.264 path:** `tests/hw-smoke.sh rk3588 --codec h264`.
-- [ ] **Live capture:** real HDMI source, clean 60 s encode.
+- [x] **Live capture:** real HDMI source, clean 60 s encode — satisfied for **H.264**
+      at one specific mode (4K59.94, mainline/edge kernel, both boards); see §3.6 for
+      the exact evidence and its scope.
 
 **Evidence (2026-07-16):** On the Rock 5B+ at `192.168.78.131`, the updated
 `tests/hw-smoke.sh rk3588` passed both synthetic `videotestsrc` codecs with the exact
@@ -339,7 +341,7 @@ pending a UVC H.265 camera on each board.
 
 ---
 
-### 3.5 RK3588 H.265 encoder preflight — REQUIRED-BUT-UNRUN
+### 3.5 RK3588 H.265 encoder preflight — RUN, PASS (see §3.6 for the board evidence)
 
 Reproduced on a Rock 5B+ (`2026.7.3+dcfc887`, 2026-08-14): a `start` for
 **4K59.94 H.265 — the RK3588 platform DEFAULT codec** — is rejected by the driver
@@ -351,10 +353,8 @@ the unit.
 
 The engine now runs an out-of-process preflight before building a transcode
 session (`AGENTS.md` → "HARDWARE-ENCODER PREFLIGHT"), so the crash becomes
-`EngineError::ParamsInvalid` naming the codec and geometry. **That conversion is
-proven on a dev host only** — a `probe-encoder` child exits `0` for a usable
-encoder and non-zero for an absent one — and has NOT been re-run against the real
-SIGSEGV since it landed.
+`EngineError::ParamsInvalid` naming the codec and geometry. This conversion is
+now proven against the real SIGSEGV on real boards — see §3.6.
 
 On the board, verify:
 
@@ -371,6 +371,126 @@ PASS = the H.265 `start` returns `cerastream.params.invalid` naming H265 and
 `3840x2160`, `NRestarts` is unchanged across the attempt, and an H.264 `start`
 on the same board still succeeds. Fixing the underlying VEPU580 rejection is
 MPP/kernel work outside this repo.
+
+### 3.6 4K59.94 HDMI-RX hardware-validation campaign (2026-08-14)
+
+This campaign ran the §3.2 "Live capture" checklist item and the §3.5 runbook for
+real, on real hardware, against a real HDMI-RX signal, on **both** RK3588 boards in
+hand — a Rock 5B+ and an Orange Pi 5 Plus, both on the mainline/edge `7.1.7-ceralive-rk3588`
+kernel track.
+
+**H.264 — real capture, satisfies §3.2 "Live capture" for this codec.** With the FX3
+HDMI-to-USB-C dongle feeding a genuine 3840×2160@59.94 (60000/1001) signal, cerastream
+captured through the RK3588 HAL's HDMI capture-normalization path (RGA/`v4l2convert`)
+and encoded H.264 for 68 s on the Rock and 62.6 s on the Orange Pi — both well past the
+60 s bar. `ffprobe` confirmed the received MPEG-TS at the requested resolution and
+`60000/1001` framerate on both boards, with a clean decode. Frame-timing precision was
+measured to the millisecond: on the Rock, all **4079 of 4079** inter-frame gaps landed
+within 0.006 ms of the 16.6833 ms nominal 59.94 period (three distinct PTS-grid values,
+zero gaps over 25 ms); on the Orange Pi the same measurement was clean for the first
+60.71 s of the run (one outlier at the very end, inside teardown, not inside the
+measured window). Zero decode errors on the Orange Pi's full 62.6 s file; the Rock's one
+decode error was the truncated trailing frame at teardown, outside the 60 s bar.
+
+**H.265 — the encoder itself now produces genuine decodable HEVC at the same
+geometry, after two fixes, but this is NOT an end-to-end real-camera pass.** At
+the same 4K59.94 geometry, the RK3588 H.265 encoder now produces genuine decodable
+HEVC — but only after two separate fixes landed during this campaign, in two
+different repos, and the two fixes were validated at two different levels that must
+not be conflated:
+
+- **(a) `cerastream` PR #116 (merged).** Before this fix, an H.265 `start` at 4K59.94
+  crashed the whole `cerastream.service` with `status=11/SEGV` — the VEPU580 HAL
+  rejected the configuration and librockchip-mpp then walked an out-of-range buffer
+  index instead of surfacing the rejection. PR #116 added the §3.5 out-of-process
+  preflight, converting that crash into a typed, recoverable `EngineError::ParamsInvalid`
+  (`cerastream.params.invalid` naming the codec and geometry). This is a **crash-survival**
+  fix, not a fix to the underlying rejection: on both boards, before the kernel fix below
+  landed, an H.265 `start` at 4K59.94 answered the typed error in ~105–112 ms, `NRestarts`
+  stayed `0`, and an H.264 `start` on the same running instance kept working. That
+  behavior is confirmed on both the Rock and the Orange Pi.
+- **(b) `rk3588-kernel-patches` PR #9 (merged) — a DIFFERENT, sibling repo, NOT
+  cerastream, and validated at the ENCODER level only, on the Rock ONLY, with a
+  SYNTHETIC source.** The actual root cause of the VEPU580 H.265 rejection was a
+  kernel driver bug in CeraLive's own `rkvenc` patch series: `0022`'s
+  `req_coverage_check()` (the ioctl-request-coverage guard) refused a well-formed
+  multi-class register write MPP issues for every H.265 encode, because the write
+  spans an interior gap between two adjacent register classes (`SQI`→`SCL`) that the
+  original check treated as a disjoint-run attack shape. PR #9 narrowed the check
+  (accept a multi-run request only when every touched class is spanned *whole*,
+  never clipped), and this narrowing was verified with a hot-swapped kernel module
+  on the **Rock 5B+ only** — the Orange Pi was never contacted for this fix. The
+  source feeding `mpph265enc` for that verification was **`videotestsrc`, a
+  synthetic GStreamer test pattern, not cerastream's real capture pipeline and not
+  the FX3 camera** (the Rock had no camera attached during this test; the camera
+  was on the Orange Pi, per the source notepad's own words: "Source is
+  `videotestsrc` (no camera on this board — the camera is on the Orange Pi, which
+  was never contacted)"). Under that setup, `mpph265enc` output at 3840×2160@60000/1001
+  went from 0 bytes to a genuinely decodable HEVC stream (`ffprobe`: `codec_name=hevc`,
+  `3840x2160`, `60000/1001`; a full `ffmpeg` decode exits clean), while H.264 output
+  stayed byte-identical to the pre-fix baseline and the kernel's own malformed-ioctl
+  security-regression suite (`class-overrun` and every other adversarial shape) still
+  rejects exactly as before. **This proves the encoder itself is fixed at this exact
+  geometry — it does not prove cerastream's real capture→encode pipeline produces
+  valid H.265 end to end, and it says nothing about the Orange Pi.** Combined with
+  (a)'s real-camera crash-survival proof on both boards, this gives high confidence
+  that the full pipeline would now work end to end for H.265 on both boards once the
+  kernel fix reaches a live image — but that specific real-camera, end-to-end
+  H.265 re-test has **NOT been done**. It is a genuine open follow-up, not something
+  this note can claim as complete; see the scope list below.
+
+**Fix (b) is NOT a cerastream fix, and cerastream's own H.265 path never had a
+defect beyond the crash-survival gap PR #116 closed.** cerastream never mis-programmed
+the encoder; the VEPU580 kernel driver rejected a request MPP userspace was correct to
+issue. Do not read (b) as work done in this repo — it lives entirely in
+`rk3588-kernel-patches`, a sibling repo, and this note cites it only because it is the
+other half of the story for anyone reading the H.265 row below.
+
+**Correction to the §1 matrix row.** The `rk3588 … H.264 + H.265 TS | VALIDATED` row
+does not name a kernel version. This campaign's investigation determined, by exclusion,
+that the 2026-07-16/2026-07-20 validation predates the `rk3588-kernel-patches`
+mainline/edge series entirely — that series was not re-anchored on `v7.1.7` (the first
+build carrying the `rkvenc` VEPU580 driver this note discusses) until 2026-08-09, three
+weeks after the 2026-07-20 evidence was recorded. The 2026-07-20 record names the same
+`cerastream 2026.7.2` binary that a same-day-adjacent doc (`perf-register.md`,
+2026-07-22) records running on `kernel 6.1.115-vendor-rk35xx` — the **vendor 6.1** BSP
+kernel, not edge 7.1.x. So that row's H.265 pass is almost certainly a vendor-6.1-kernel
+result, not an edge-kernel one; the row now says so (§1). It never validated H.265 on
+the mainline/edge kernel track — that only happened here, in this campaign, on
+2026-08-14.
+
+**Scope — what this campaign DOES and does NOT validate.** Read this narrowly:
+
+- It validates **exactly one mode** — 4K59.94 (3840×2160 @ 60000/1001) — on the
+  mainline/edge `7.1.7-ceralive-rk3588` kernel track, on **two** specific boards
+  (Rock 5B+, Orange Pi 5 Plus) — but the two codecs were validated to **different
+  depths**, and that difference must not be flattened: H.264 got a full real-camera
+  end-to-end pass (real FX3 signal → cerastream capture → encode → ffprobe-confirmed
+  output) on **both** boards; H.265 got a real-camera end-to-end **crash-survival**
+  pass (typed error, no crash) on **both** boards, plus a **separate, narrower,
+  encoder-only** pass (synthetic `videotestsrc` → `mpph265enc` → ffprobe-confirmed
+  HEVC) on the **Rock only**.
+- It does **not** validate every resolution/framerate combination the platform claims
+  to support. Only 4K59.94 was driven through real HDMI-RX capture end to end.
+- It does **not** validate cerastream's real capture→encode pipeline producing valid
+  H.265 output end to end, on either board. The only H.265 encode-level proof
+  (§ "H.265" above, fix (b)) used a synthetic test-pattern source, not the real FX3
+  camera, and ran on the Rock only. Re-running that proof through cerastream's real
+  HDMI-RX capture pipeline, on both boards, once the kernel fix reaches a deployed
+  image, is an explicit open follow-up — not something already covered here.
+- It does **not** validate the **vendor 6.1 kernel** track at all — this campaign never
+  touched that kernel; the vendor-kernel row correction above is an inference from
+  dated evidence, not a re-run.
+- It does **not** touch Jetson, which remains **DEFERRED — not currently planned**
+  (§1, §3.1).
+- The **H.265 kernel fix is merged to `rk3588-kernel-patches` `main` but is NOT yet in
+  a deployed/pinned production image.** cerastream's own H.265 code path is validated
+  end to end (the crash-survival typed error, confirmed on real hardware). A device
+  flashed with today's production image pin (which ships the prebuilt
+  `linux-image-vendor-rk35xx`, per the root `AGENTS.md` D3 decision — the edge/mainline
+  kernel is not on the production path at all) will still see an H.265 `start` at
+  4K59.94 gracefully fail via the PR #116 typed-error path, not encode, until the kernel
+  fix is rolled into a new image build on the `--variant edge` family.
 
 ## 4. Decklink gap (tracked follow-up)
 
