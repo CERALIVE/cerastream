@@ -179,7 +179,7 @@ fn a_refused_descriptor_leaves_nothing_behind_for_the_rebuild() {
     init();
     let spec = descriptor("x264enc", "bitrate", "key-int-max", &[("rc-mode", "cbr")]);
     let resolution = resolve_preview_encode(Some(spec), PreviewEncodeMode::Hardware, KEY_INT_MAX);
-    let encoder = resolution.leg_spec().encode.clone();
+    let encoder = resolution.leg_spec(HardwareKind::Generic).encode.clone();
     match encoder {
         PreviewEncode::X264 { speed_preset } => assert_eq!(speed_preset, "ultrafast"),
         other => panic!("the rebuild must be plain software, got {other:?}"),

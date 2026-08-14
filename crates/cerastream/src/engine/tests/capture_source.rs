@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::config::Config;
 use cerastream_core::graph::{
-    self, AudioCodec, EncodeSpec, Overrides, PlatformProfile, Resolution, Role, SourceKind,
-    VideoCodec,
+    self, AudioCodec, EncodeSpec, LegNormalization, Overrides, PlatformProfile, Resolution, Role,
+    SourceKind, VideoCodec,
 };
 use cerastream_core::sources::{
     CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, DvProbe, InputKind, NullSink,
@@ -124,7 +124,7 @@ fn explicit_mjpeg_applies_only_to_selected_device_in_mixed_registry() {
     let raw = video("Onboard Raw", "/dev/video0", &["video/x-raw"]);
     let mjpeg = video("RØDE Capture", selected, &["image/jpeg"]);
     let overrides = Overrides::default();
-    let out_caps = leg_output_caps(&overrides);
+    let out_caps = leg_output_caps(&overrides, HardwareKind::Generic);
     let build = CaptureLegBuild {
         out_caps: &out_caps,
         intent: CaptureIntent::Explicit(SourceKind::UsbMjpeg),
@@ -575,9 +575,84 @@ fn uvc_input_kind_omits_the_selector_when_the_device_has_no_vendor_product() {
     );
 }
 
+/// The 4K59.94 defect this locks: an RK3588 HDMI leg used to normalize through a
+/// software `videoconvert` to I420, so every frame was colour-converted on the
+/// CPU and then converted AGAIN inside `mpph26xenc` to its native NV12. Measured
+/// on a Rock 5B+ against a 59.9 fps capture ceiling that shape delivered under
+/// 8 fps; RGA on dmabuf straight to NV12 delivered 51.3.
+///
+/// Asserting the built leg, not the resolved `InputKind`: a correct `InputKind`
+/// coexisted with the wrong graph for a whole prior fix attempt on this repo.
+#[test]
+fn an_rk3588_capture_leg_converts_in_hardware_straight_to_the_encoder_format() {
+    let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
+    assert!(
+        out.contains("format=NV12"),
+        "RK3588 legs must present the `mpp*` encoders' native format: {out}"
+    );
+
+    let leg = crate::engine::capture::build_capture_leg_spec(
+        &InputKind::HdmiV4l2 {
+            device: "/dev/video0".to_string(),
+        },
+        &out,
+        HardwareKind::Rk3588,
+    )
+    .expect("rk3588 hdmi leg builds");
+    let factories: Vec<&str> = leg.elements.iter().map(|e| e.factory.as_str()).collect();
+    assert!(
+        !factories.contains(&"videoconvert"),
+        "a software converter cannot keep up with 4K59.94: {factories:?}"
+    );
+    let converter = leg
+        .elements
+        .iter()
+        .find(|e| e.factory == "v4l2convert")
+        .expect("hardware converter");
+    assert_eq!(
+        converter.prop_value("output-io-mode"),
+        Some("dmabuf-import")
+    );
+    assert_eq!(converter.prop_value("capture-io-mode"), Some("dmabuf"));
+    let source = leg
+        .elements
+        .iter()
+        .find(|e| e.factory == "v4l2src")
+        .expect("v4l2 source");
+    assert_eq!(source.prop_value("io-mode"), Some("dmabuf"));
+}
+
+/// The negative control: a software platform keeps the historical leg shape
+/// byte-for-byte, so this fix cannot regress generic/jetson/n100 boards.
+#[test]
+fn a_software_platform_keeps_the_historical_leg_shape() {
+    let out = leg_output_caps(&Overrides::default(), HardwareKind::Generic);
+    assert_eq!(
+        out,
+        "video/x-raw,format=I420,width=640,height=480,framerate=30/1"
+    );
+    let leg = crate::engine::capture::build_capture_leg_spec(
+        &InputKind::HdmiV4l2 {
+            device: "/dev/video0".to_string(),
+        },
+        &out,
+        HardwareKind::Generic,
+    )
+    .expect("generic hdmi leg builds");
+    let factories: Vec<&str> = leg.elements.iter().map(|e| e.factory.as_str()).collect();
+    assert!(factories.contains(&"videoconvert"), "{factories:?}");
+    assert!(!factories.contains(&"v4l2convert"), "{factories:?}");
+    let source = leg
+        .elements
+        .iter()
+        .find(|e| e.factory == "v4l2src")
+        .expect("v4l2 source");
+    assert_eq!(source.prop_value("io-mode"), None);
+}
+
 #[test]
 fn uvc_h264_capture_leg_plus_encode_tail_is_source_decode_ladder_encode() {
-    let out = leg_output_caps(&Overrides::default());
+    let out = leg_output_caps(&Overrides::default(), HardwareKind::Generic);
     let leg = graph::build_capture_leg(
         &SourceSpec::build(InputKind::UvcH264 {
             index: Some("0".to_string()),
@@ -586,7 +661,7 @@ fn uvc_h264_capture_leg_plus_encode_tail_is_source_decode_ladder_encode() {
             profile_high: false,
         }),
         Some("mppvideodec"),
-        &out,
+        &LegNormalization::software(&out),
     );
     let lf: Vec<&str> = leg.elements.iter().map(|e| e.factory.as_str()).collect();
     let src = lf
@@ -621,7 +696,7 @@ fn raw_family_leg_carries_no_decoder() {
     let leg = graph::build_capture_leg(
         &SourceSpec::build(InputKind::Camlink { device: None }),
         None,
-        "video/x-raw,format=I420,width=640,height=480,framerate=30/1",
+        &LegNormalization::software("video/x-raw,format=I420,width=640,height=480,framerate=30/1"),
     );
     let lf: Vec<&str> = leg.elements.iter().map(|e| e.factory.as_str()).collect();
     assert_eq!(lf.first(), Some(&"v4l2src"), "{lf:?}");
@@ -947,7 +1022,7 @@ fn a_wire_kind_that_names_no_capture_mode_is_rejected() {
 fn a_mode_applies_only_to_the_selected_device() {
     let selected = "/dev/video1";
     let overrides = Overrides::default();
-    let out_caps = leg_output_caps(&overrides);
+    let out_caps = leg_output_caps(&overrides, HardwareKind::Generic);
     let build = CaptureLegBuild {
         out_caps: &out_caps,
         intent: CaptureIntent::Auto,

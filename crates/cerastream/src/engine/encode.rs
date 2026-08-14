@@ -15,19 +15,23 @@ use cerastream_ipc::events::{ActiveEncode, Event, PreviewEncoderRealized};
 use cerastream_ipc::messages::StreamState;
 
 use super::hardware::VIDEO_SWITCH_NAME;
-use super::{AUDIO_DELAY_ELEMENT, OUTPUT_CAPS};
+use super::AUDIO_DELAY_ELEMENT;
 
-/// The switch-normalized caps every test-pattern leg is reconciled to. Both legs
-/// share one caps so a switch never renegotiates the encoder (the ≤2-frame switch
-/// contract). Resolution/framerate come from the [`config_mapping`] conversion;
-/// absent fields keep the historical [`OUTPUT_CAPS`] default byte-for-byte.
-pub(crate) fn leg_output_caps(overrides: &Overrides) -> String {
-    if overrides.resolution.is_none() && overrides.framerate.is_none() {
-        return OUTPUT_CAPS.to_string();
-    }
+/// The switch-normalized caps every leg is reconciled to. All legs share one caps
+/// so a switch never renegotiates the encoder (the ≤2-frame switch contract).
+/// Resolution/framerate come from the [`config_mapping`] conversion; absent
+/// fields keep the historical `640x480 @ 30/1` defaults.
+///
+/// The pixel format is the PLATFORM's, not a constant: handing a hardware
+/// encoder anything but its native input makes the encoder convert every frame
+/// internally, which is what held a 4K59.94 RK3588 capture to single-digit fps.
+pub(crate) fn leg_output_caps(overrides: &Overrides, platform: HardwareKind) -> String {
+    let format = cerastream_hal::profile(platform)
+        .capture_normalization()
+        .format;
     let (w, h) = overrides.resolution.map_or((640, 480), Resolution::dims);
     let fraction = overrides.framerate.map_or("30/1", Framerate::fraction);
-    format!("video/x-raw,format=I420,width={w},height={h},framerate={fraction}")
+    format!("video/x-raw,format={format},width={w},height={h},framerate={fraction}")
 }
 
 /// The realized encode resolution/framerate as `active_encode` wire values, using

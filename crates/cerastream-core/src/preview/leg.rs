@@ -12,7 +12,7 @@
 //! encoder out of PLAYING (zero cost); activating brings it up to emit access
 //! units; deactivating returns it to idle.
 
-use super::mpp_tap::splice_program_tap;
+use super::mpp_tap::{splice_program_tap, ProgramTapRequest};
 use crate::graph::spec::{ElementSpec, GraphSpec, Role};
 use crate::graph::GraphError;
 
@@ -83,6 +83,11 @@ pub struct PreviewLegSpec {
     pub encode: PreviewEncode,
     /// Initial valve state: `true` drops everything (idle), the default.
     pub idle: bool,
+    /// Whether the capture leg already hands the program encoder its native
+    /// format from a pool the encoder can import. Decides whether the MPP format
+    /// tap is worth splicing — see [`super::mpp_tap`]. Defaults to `false`, the
+    /// historical behaviour.
+    pub program_input_is_encoder_native: bool,
 }
 
 impl Default for PreviewLegSpec {
@@ -93,6 +98,7 @@ impl Default for PreviewLegSpec {
             key_int_max: 15,
             encode: PreviewEncode::default(),
             idle: true,
+            program_input_is_encoder_native: false,
         }
     }
 }
@@ -172,7 +178,14 @@ pub fn splice_preview(spec: &mut GraphSpec, opts: &PreviewLegSpec) -> Result<(),
     let tee = spec.push(named("tee", names::VIDEO_TEE).prop("allow-not-linked", "true"));
     spec.links[link_pos].to = tee;
     let encoder_factory = spec.elements[enc].factory.clone();
-    let program_tail = splice_program_tap(spec, tee, &encoder_factory);
+    let program_tail = splice_program_tap(
+        spec,
+        &ProgramTapRequest {
+            tee,
+            encoder_factory: &encoder_factory,
+            input_is_encoder_native: opts.program_input_is_encoder_native,
+        },
+    );
     spec.link(program_tail, enc);
 
     let valve = spec.push(named("valve", names::VALVE).prop("drop", bool_str(opts.idle)));

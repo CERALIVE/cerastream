@@ -22,6 +22,7 @@
 //! module only builds and drives the pipeline.
 
 use crate::graph::build_capture_leg;
+use crate::graph::normalization::LegNormalization;
 use crate::graph::spec::{ElementSpec, GraphSpec, Role};
 use crate::sources::SourceSpec;
 
@@ -71,7 +72,7 @@ pub fn build_idle_preview_spec(
     opts: &IdlePreviewSpec,
 ) -> GraphSpec {
     let out_caps = format!("video/x-raw,width={},height={}", opts.width, opts.height);
-    let mut g = build_capture_leg(source, decoder, &out_caps);
+    let mut g = build_capture_leg(source, decoder, &LegNormalization::software(&out_caps));
     // `build_capture_leg` terminates in its tail queue; append the encode chain
     // onto it. (The leg is a static linear chain, so the last element is the tail.)
     let tail = g.elements.len() - 1;

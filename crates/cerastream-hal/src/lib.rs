@@ -13,12 +13,14 @@
 //! GUARDRAIL: trait objects + `match` only. No registry, no dynamic plugin
 //! loading, no capability-negotiation protocol (`docs/ARCHITECTURE.md` §8).
 
+mod capture_normalization;
 mod decoder_selection;
 mod preview_capability;
 mod profiles;
 mod source_kinds;
 mod types;
 
+pub use capture_normalization::CaptureNormalization;
 pub use decoder_selection::{
     preference_hint, select_decoder, DecoderClass, DecoderCodec, DecoderSelectionError,
     DecoderSpec, DetectedDecoder,

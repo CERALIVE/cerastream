@@ -7,7 +7,9 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
-use cerastream_core::graph::{self, GraphSpec, Overrides, SourceKind, VideoCodec};
+use cerastream_core::graph::{
+    self, GraphSpec, LegNormalization, Overrides, SourceKind, VideoCodec,
+};
 use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT};
 use cerastream_hal::{DecoderCodec, HardwareKind};
 use cerastream_ipc::error::EngineError;
@@ -83,8 +85,26 @@ pub(crate) fn build_capture_leg_spec(
     Ok(graph::build_capture_leg(
         &source,
         decoder.as_deref(),
-        out_caps,
+        &leg_normalization(platform, out_caps),
     ))
+}
+
+/// The platform's capture normalization, projected onto `out_caps`.
+///
+/// The HAL owns the converter/memory/format decision; this is the single seam
+/// that carries it into the graph builder, so no board name or vendor element
+/// ever appears in `cerastream-core`.
+pub(crate) fn leg_normalization<'a>(
+    platform: HardwareKind,
+    out_caps: &'a str,
+) -> LegNormalization<'a> {
+    let hal = cerastream_hal::profile(platform).capture_normalization();
+    LegNormalization {
+        converter: hal.converter,
+        converter_properties: hal.converter_properties,
+        source_io_mode: hal.source_io_mode,
+        out_caps,
+    }
 }
 
 /// A realized capture leg: the `fallbackswitch` sink pad it feeds plus the leg's

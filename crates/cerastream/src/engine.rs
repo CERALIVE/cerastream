@@ -186,8 +186,11 @@ pub(crate) use self::probe::{
 #[cfg(test)]
 pub(crate) use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
 
-/// Normalized output caps every input leg is reconciled to, so a switch never
-/// renegotiates the encoder (the ≤2-frame switch contract, ARCHITECTURE §4).
+/// The historical override-less leg caps on a software platform — the byte-freeze
+/// [`engine::encode::leg_output_caps`] is pinned against, and the caps the
+/// hardware-free tests build their legs with. Production reads the caps from
+/// `leg_output_caps`, whose pixel format is the platform's.
+#[cfg(test)]
 const OUTPUT_CAPS: &str = "video/x-raw,format=I420,width=640,height=480,framerate=30/1";
 
 /// The two test-pattern legs the generic first-boot profile exposes.

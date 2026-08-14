@@ -13,6 +13,7 @@
 
 use super::device_selection::{resolve_audio_device, resolve_video_device, ProbedDevice};
 use super::error::GraphError;
+use super::normalization::LegNormalization;
 use super::spec::{
     AudioCodec, ElementSpec, Framerate, GraphSpec, PlatformProfile, Resolution, Role, SourceKind,
     VideoCodec,
@@ -259,9 +260,16 @@ pub fn build_probed(
 /// discovered ingest source (from [`SourceSpec::build`]) followed — for a
 /// compressed family — by the runtime-selected decode ladder (`decoder`, the
 /// element resolved by `cerastream_hal::decoder_selection::select_decoder`), then
-/// a raw normalization tail (`videoconvert → videoscale → videorate`) reconciled
-/// to `out_caps` (the switch-normalized caps every leg shares so a switch never
+/// a raw normalization tail (`convert → videoscale → videorate`) reconciled to
+/// `norm.out_caps` (the switch-normalized caps every leg shares so a switch never
 /// renegotiates the shared encoder).
+///
+/// The converter and the source `io-mode` come from `norm` rather than being
+/// hardcoded, because both are platform facts with a large throughput cost: a
+/// software converter and a non-native output format make the hardware encoder
+/// convert a second time internally, which on a 4K60 capture is the difference
+/// between keeping up and delivering single-digit fps (see
+/// `cerastream_hal::CaptureNormalization`).
 ///
 /// This is the additive per-family dispatch the engine consumes for real capture:
 /// it emits neither an encoder, a mux, nor an audio chain (the engine owns the
@@ -273,9 +281,14 @@ pub fn build_probed(
 /// engine can realize it into the live pipeline and link its tail into a
 /// `fallbackswitch` sink pad.
 #[must_use]
-pub fn build_capture_leg(source: &SourceSpec, decoder: Option<&str>, out_caps: &str) -> GraphSpec {
+pub fn build_capture_leg(
+    source: &SourceSpec,
+    decoder: Option<&str>,
+    norm: &LegNormalization<'_>,
+) -> GraphSpec {
     let mut g = GraphSpec::new();
     let taps = source.push_into(&mut g);
+    norm.stamp_source_io_mode(&mut g);
     {
         let mut s = Seq::new(&mut g);
         match &taps.video {
@@ -298,10 +311,10 @@ pub fn build_capture_leg(source: &SourceSpec, decoder: Option<&str>, out_caps: &
             // Raw (HDMI / Cam Link) and network families carry no decode stage.
             _ => {}
         }
-        s.push(ElementSpec::new("videoconvert"));
+        s.push(norm.converter_element());
         s.push(ElementSpec::new("videoscale"));
         s.push(ElementSpec::new("videorate"));
-        s.caps(out_caps);
+        s.caps(norm.out_caps);
         s.push(pqueue());
     }
     g
@@ -442,7 +455,7 @@ mod tests {
             framerate: Some(Framerate::F30),
             profile_high: false,
         });
-        let g = build_capture_leg(&source, Some("mppvideodec"), OUT_CAPS);
+        let g = build_capture_leg(&source, Some("mppvideodec"), &software());
         let f = leg_factories(&g);
 
         let src = f
@@ -485,7 +498,7 @@ mod tests {
             resolution: Some(Resolution::P1080),
             framerate: Some(Framerate::F30),
         });
-        let g = build_capture_leg(&source, Some("nvv4l2decoder"), OUT_CAPS);
+        let g = build_capture_leg(&source, Some("nvv4l2decoder"), &software());
         let f = leg_factories(&g);
         assert!(
             f.contains(&"libuvch264src"),
@@ -511,7 +524,7 @@ mod tests {
             resolution: None,
             framerate: None,
         });
-        let g = build_capture_leg(&source, Some("jpegdec"), OUT_CAPS);
+        let g = build_capture_leg(&source, Some("jpegdec"), &software());
         let f = leg_factories(&g);
         assert!(f.contains(&"jpegparse") && f.contains(&"jpegdec"), "{f:?}");
     }
@@ -519,7 +532,7 @@ mod tests {
     #[test]
     fn raw_capture_leg_has_no_parser_or_decoder() {
         let source = SourceSpec::build(InputKind::Camlink { device: None });
-        let g = build_capture_leg(&source, None, OUT_CAPS);
+        let g = build_capture_leg(&source, None, &software());
         let f = leg_factories(&g);
         assert_eq!(
             f.first(),
@@ -535,6 +548,81 @@ mod tests {
     }
 
     const OUT_CAPS: &str = "video/x-raw,format=I420,width=640,height=480,framerate=30/1";
+
+    fn software() -> LegNormalization<'static> {
+        LegNormalization::software(OUT_CAPS)
+    }
+
+    const HARDWARE: LegNormalization<'static> = LegNormalization {
+        converter: "v4l2convert",
+        converter_properties: &[("output-io-mode", "dmabuf-import")],
+        source_io_mode: Some("dmabuf"),
+        out_caps: "video/x-raw,format=NV12,width=3840,height=2160,framerate=60000/1001",
+    };
+
+    #[test]
+    fn a_hardware_normalization_replaces_the_software_converter_and_carries_its_properties() {
+        // Given a raw v4l2 capture and a platform declaring a hardware converter,
+        // When the leg is built,
+        // Then the leg normalizes through that converter with its properties and
+        // no software `videoconvert` is left in the chain.
+        let source = SourceSpec::build(InputKind::HdmiV4l2 {
+            device: "/dev/video0".to_string(),
+        });
+        let g = build_capture_leg(&source, None, &HARDWARE);
+        let f = leg_factories(&g);
+        assert!(f.contains(&"v4l2convert"), "{f:?}");
+        assert!(
+            !f.contains(&"videoconvert"),
+            "the software converter is replaced, not supplemented: {f:?}"
+        );
+        let converter = g
+            .elements
+            .iter()
+            .find(|e| e.factory == "v4l2convert")
+            .expect("converter");
+        assert_eq!(
+            converter.prop_value("output-io-mode"),
+            Some("dmabuf-import"),
+            "a converter without its memory contract copies through system memory"
+        );
+    }
+
+    #[test]
+    fn a_hardware_normalization_stamps_the_source_io_mode_that_feeds_it() {
+        // Given a hardware normalization that imports dmabuf,
+        // When the leg is built,
+        // Then the v4l2 capture source is told to export dmabuf — without it the
+        // converter has nothing to import and falls back to a per-frame copy.
+        let source = SourceSpec::build(InputKind::HdmiV4l2 {
+            device: "/dev/video0".to_string(),
+        });
+        let g = build_capture_leg(&source, None, &HARDWARE);
+        let src = g
+            .elements
+            .iter()
+            .find(|e| e.factory == "v4l2src")
+            .expect("v4l2 source");
+        assert_eq!(src.prop_value("io-mode"), Some("dmabuf"));
+    }
+
+    #[test]
+    fn a_software_normalization_leaves_the_source_io_mode_alone() {
+        // Given the portable software normalization,
+        // When the leg is built,
+        // Then no io-mode is stamped — the historical shape is unchanged.
+        let source = SourceSpec::build(InputKind::HdmiV4l2 {
+            device: "/dev/video0".to_string(),
+        });
+        let g = build_capture_leg(&source, None, &software());
+        let src = g
+            .elements
+            .iter()
+            .find(|e| e.factory == "v4l2src")
+            .expect("v4l2 source");
+        assert_eq!(src.prop_value("io-mode"), None);
+        assert!(leg_factories(&g).contains(&"videoconvert"));
+    }
 
     #[test]
     fn h264_passthrough_has_parser_mux_sink_and_no_decode_or_encode() {

@@ -26,7 +26,9 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 
 use cerastream_core::config::Config;
-use cerastream_core::graph::{self, Framerate, Overrides, Resolution, SourceKind, VideoCodec};
+use cerastream_core::graph::{
+    self, Framerate, LegNormalization, Overrides, Resolution, SourceKind, VideoCodec,
+};
 use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
@@ -916,7 +918,8 @@ fn the_production_realize_path_names_elements_for_attribution() {
         resolution: Resolution::P1080,
         framerate: Framerate::F30,
     });
-    let mut spec = graph::build_capture_leg(&source, None, OUTPUT_CAPS);
+    let mut spec =
+        graph::build_capture_leg(&source, None, &LegNormalization::software(OUTPUT_CAPS));
     name_capture_leg_elements(&mut spec, "/dev/video0");
 
     let realized = realize_capture_leg(&pipeline, &switch, &spec, 0)
