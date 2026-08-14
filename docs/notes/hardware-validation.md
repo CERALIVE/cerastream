@@ -339,6 +339,39 @@ pending a UVC H.265 camera on each board.
 
 ---
 
+### 3.5 RK3588 H.265 encoder preflight — REQUIRED-BUT-UNRUN
+
+Reproduced on a Rock 5B+ (`2026.7.3+dcfc887`, 2026-08-14): a `start` for
+**4K59.94 H.265 — the RK3588 platform DEFAULT codec** — is rejected by the driver
+(`mpp_service_cmd_send ioctl MPP_IOC_CFG_V1 failed ret -1 errno 22`,
+`hal_h265e_v580_start send cmd failed 22` ×4), after which librockchip-mpp walks
+an out-of-range buffer index (`hal_bufs_get_buf invalid input … buf_idx 4`) and
+the process dies with `status=11/SEGV`. The RPC never answers; systemd restarts
+the unit.
+
+The engine now runs an out-of-process preflight before building a transcode
+session (`AGENTS.md` → "HARDWARE-ENCODER PREFLIGHT"), so the crash becomes
+`EngineError::ParamsInvalid` naming the codec and geometry. **That conversion is
+proven on a dev host only** — a `probe-encoder` child exits `0` for a usable
+encoder and non-zero for an absent one — and has NOT been re-run against the real
+SIGSEGV since it landed.
+
+On the board, verify:
+
+```bash
+# 1. the child alone: refuses/crashes for H.265 4K59.94, survives for H.264
+cerastream probe-encoder --platform rk3588 --codec h265 --resolution 3840x2160 --framerate 59.94; echo "exit=$?"
+cerastream probe-encoder --platform rk3588 --codec h264 --resolution 3840x2160 --framerate 59.94; echo "exit=$?"
+
+# 2. the engine: a 4K59.94 H.265 `start` answers a TYPED error and the unit stays up
+systemctl show -p NRestarts --value cerastream.service   # must not increment
+```
+
+PASS = the H.265 `start` returns `cerastream.params.invalid` naming H265 and
+`3840x2160`, `NRestarts` is unchanged across the attempt, and an H.264 `start`
+on the same board still succeeds. Fixing the underlying VEPU580 rejection is
+MPP/kernel work outside this repo.
+
 ## 4. Decklink gap (tracked follow-up)
 
 Decklink capture is **not supported** in cerastream. There is no `InputKind::Decklink`

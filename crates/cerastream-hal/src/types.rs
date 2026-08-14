@@ -8,6 +8,7 @@
 
 use core::fmt;
 
+use crate::capture_normalization::CaptureNormalization;
 use crate::preview_capability::PreviewEncoderSpec;
 
 /// The four hardware platforms cerastream targets.
@@ -275,6 +276,17 @@ pub trait PlatformProfile {
 
     /// Preferred source caps (memory space / pixel format) at the encoder input.
     fn source_caps_preference(&self) -> &'static str;
+
+    /// How this platform's capture legs are reconciled to the switch-shared
+    /// caps: which converter, on which memory path, to which pixel format.
+    ///
+    /// Defaults to [`CaptureNormalization::SOFTWARE_I420`] so a newly added
+    /// platform never claims a hardware converter it has not run. Granting one
+    /// is a change to THIS descriptor and nothing else — `cerastream-core`
+    /// consumes it as opaque element/property data and never names a board.
+    fn capture_normalization(&self) -> CaptureNormalization {
+        CaptureNormalization::SOFTWARE_I420
+    }
 
     /// Static capability flags.
     fn capabilities(&self) -> Capabilities;

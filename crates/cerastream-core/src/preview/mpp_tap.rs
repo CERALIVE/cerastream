@@ -21,6 +21,17 @@ pub const MPP_TAP_FORMAT: &str = "NV12";
 pub const CONVERT_NAME: &str = "program_mpp_convert";
 pub const CAPS_NAME: &str = "program_mpp_caps";
 
+/// What the tap decision needs to know about the program path it is splicing into.
+pub(crate) struct ProgramTapRequest<'a> {
+    /// Index of the preview `tee` the program encoder now reads from.
+    pub tee: usize,
+    /// The program encoder's element factory.
+    pub encoder_factory: &'a str,
+    /// Whether the capture leg already delivers this encoder's native format out
+    /// of a converter the encoder can import from.
+    pub input_is_encoder_native: bool,
+}
+
 /// Re-point `tee -> encoder` through `videoconvert ! video/x-raw,format=NV12` when
 /// the program encoder is a Rockchip MPP encoder, and return the element the
 /// encoder should be linked from (the `tee` itself for every other encoder).
@@ -42,10 +53,18 @@ pub const CAPS_NAME: &str = "program_mpp_caps";
 /// A `videoconvert` with a real format change to do leaves passthrough, so it
 /// allocates its output from the encoder's proposed MPP pool and the encoder is
 /// back to a zero-copy import with no librga call at all.
-pub(crate) fn splice_program_tap(spec: &mut GraphSpec, tee: usize, encoder_factory: &str) -> usize {
-    if !MPP_ENCODERS.contains(&encoder_factory) {
-        return tee;
+///
+/// The tap is skipped when the program input is ALREADY the encoder's native
+/// format out of a dmabuf-capable converter (`input_is_encoder_native`): there is
+/// no format change left for `videoconvert` to make, so it would sit in
+/// passthrough and allocate nothing — an inert element that only looks like a
+/// fix. In that state the encoder imports the capture leg's own dmabuf directly,
+/// which is what the tap was trying to restore in the first place.
+pub(crate) fn splice_program_tap(spec: &mut GraphSpec, req: &ProgramTapRequest<'_>) -> usize {
+    if !MPP_ENCODERS.contains(&req.encoder_factory) || req.input_is_encoder_native {
+        return req.tee;
     }
+    let tee = req.tee;
     let mut convert = ElementSpec::new("videoconvert");
     convert.name = Some(CONVERT_NAME.to_string());
     let convert = spec.push(convert);

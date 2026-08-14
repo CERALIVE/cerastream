@@ -1,6 +1,7 @@
 //! Rockchip RK3588 profile — `mpp*` encoders, in-encoder scaling, bits/second.
 
 use super::{MPP_BPS, MPP_PREVIEW_BPS};
+use crate::capture_normalization::CaptureNormalization;
 use crate::preview_capability::{
     HeaderEmission, KeyframeIntervalUnit, PreviewCapsContract, PreviewDimensionSource,
     PreviewEncoderSpec, PreviewFramerateHandling, PreviewKeyframeContract,
@@ -48,6 +49,26 @@ impl PlatformProfile for Rk3588 {
     }
     fn source_caps_preference(&self) -> &'static str {
         "video/x-raw,format=NV12"
+    }
+    /// RGA (the SoC 2D engine, reached through its v4l2 m2m node as
+    /// `v4l2convert`) on dmabuf, normalized to the `mpp*` encoders' native NV12.
+    ///
+    /// The io-mode pair is not tuning. `v4l2convert` defaults to copying through
+    /// system memory, which halves the achievable rate (29.1 vs 51.3 fps at
+    /// 3840x2160@59.94), and NV12 is what stops `mpph26xenc` from running
+    /// `gst_mpp_enc_convert()` on every frame — the librga path that fails
+    /// outright on a board with RAM above the 4 GiB line and degrades to a full
+    /// software frame copy.
+    fn capture_normalization(&self) -> CaptureNormalization {
+        CaptureNormalization {
+            converter: "v4l2convert",
+            converter_properties: &[
+                ("output-io-mode", "dmabuf-import"),
+                ("capture-io-mode", "dmabuf"),
+            ],
+            source_io_mode: Some("dmabuf"),
+            format: "NV12",
+        }
     }
     fn capabilities(&self) -> Capabilities {
         Capabilities {

@@ -16,6 +16,7 @@ pub mod builder;
 pub mod config_mapping;
 pub mod device_selection;
 pub mod error;
+pub mod normalization;
 pub mod registry;
 pub mod render;
 pub mod signature;
@@ -38,6 +39,7 @@ pub use device_selection::{
 pub use error::GraphError;
 #[cfg(feature = "gst")]
 pub use error::PropertyRejection;
+pub use normalization::LegNormalization;
 pub use registry::RoleRegistry;
 pub use render::render_launch_string;
 pub use signature::{GraphSignature, SigEdge, SigNode};

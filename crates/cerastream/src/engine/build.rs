@@ -101,7 +101,7 @@ impl Engine {
         // a `reload-config` that arrives mid-stream lands on the NEXT session.
         let preview_encode = self.preview_encode_resolution().attached(previewing);
         if previewing {
-            splice_preview(&mut tail, &preview_encode.leg_spec())
+            splice_preview(&mut tail, &preview_encode.leg_spec(self.platform))
                 .map_err(|e| EngineError::Internal(format!("preview leg splice: {e}")))?;
         }
         let bitrate_unit = encoder_bitrate_unit(&base);
@@ -127,7 +127,7 @@ impl Engine {
             EngineError::Internal("realized graph has no program mux".to_string())
         })?;
 
-        let out_caps = leg_output_caps(&overrides);
+        let out_caps = leg_output_caps(&overrides, self.platform);
         let caps = gst::Caps::from_str(&out_caps)
             .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
         let input_mode = requested_capture_mode(params.input_mode)?;

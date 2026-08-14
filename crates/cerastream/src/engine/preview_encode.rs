@@ -101,9 +101,12 @@ impl PreviewEncodeResolution {
     }
 
     /// The encoder is the ONLY preview-leg parameter this resolution decides.
-    pub(crate) fn leg_spec(&self) -> PreviewLegSpec {
+    pub(crate) fn leg_spec(&self, platform: HardwareKind) -> PreviewLegSpec {
         PreviewLegSpec {
             encode: self.encode.clone(),
+            program_input_is_encoder_native: cerastream_hal::profile(platform)
+                .capture_normalization()
+                .feeds_encoder_natively(),
             ..PreviewLegSpec::default()
         }
     }

@@ -244,7 +244,7 @@ fn resolution_framerate_overrides_reach_leg_caps_via_config_mapping() {
     params.resolution = Some("1920x1080".to_string());
     params.framerate = Some(29.97);
     let overrides = resolve_overrides(&params).expect("supported res/fps");
-    let caps = leg_output_caps(&overrides);
+    let caps = leg_output_caps(&overrides, HardwareKind::Generic);
     assert!(caps.contains("width=1920"), "{caps}");
     assert!(caps.contains("height=1080"), "{caps}");
     assert!(
@@ -256,7 +256,7 @@ fn resolution_framerate_overrides_reach_leg_caps_via_config_mapping() {
     params.framerate = Some(59.94);
     let overrides = resolve_overrides(&params).expect("supported fps");
     assert!(
-        leg_output_caps(&overrides).contains("framerate=60000/1001"),
+        leg_output_caps(&overrides, HardwareKind::Generic).contains("framerate=60000/1001"),
         "59.94 lands as 60000/1001"
     );
 }
@@ -280,7 +280,10 @@ fn unsupported_resolution_or_framerate_is_typed_params_invalid() {
 
 #[test]
 fn absent_encode_fields_keep_prior_defaults() {
-    assert_eq!(leg_output_caps(&Overrides::default()), OUTPUT_CAPS);
+    assert_eq!(
+        leg_output_caps(&Overrides::default(), HardwareKind::Generic),
+        OUTPUT_CAPS
+    );
     assert_eq!(
         default_video_codec(PlatformProfile::Generic),
         VideoCodec::H264
@@ -1562,29 +1565,61 @@ fn preview_splice_leaves_a_non_mpp_program_encoder_on_the_tee() {
 
 /// The tap only restores the pool because `videoconvert` has a real format change
 /// to do — a same-format `videoconvert` stays in passthrough, allocates nothing,
-/// and the RGA failure returns silently. Every leg is switch-normalized to
-/// [`leg_output_caps`], so that format and [`MPP_TAP_FORMAT`] must never converge.
+/// and the RGA failure returns silently. So a tap must never be spliced in front
+/// of a leg that already carries the tap's own format: either the formats differ
+/// and the tap works, or they agree and the platform must not be asking for one.
 #[test]
-fn mpp_tap_format_differs_from_every_switch_normalized_leg_format() {
-    let mut overrides = Overrides::default();
-    let all_legs = [leg_output_caps(&overrides), {
-        overrides.resolution = Some(Resolution::P1080);
-        overrides.framerate = Some(Framerate::F60);
-        leg_output_caps(&overrides)
-    }];
-    for caps in all_legs {
-        assert!(
-            !caps.contains(&format!("format={MPP_TAP_FORMAT}")),
-            "leg caps `{caps}` already carry the MPP tap format `{MPP_TAP_FORMAT}`, \
-             which puts the program tap's videoconvert into passthrough and silently \
-             reintroduces the RK3588 librga stride-pad failure"
-        );
-        assert!(
-            caps.contains("format="),
-            "leg caps `{caps}` must pin a format for the tap divergence to be checkable"
-        );
+fn an_inert_passthrough_mpp_tap_is_never_spliced() {
+    for platform in [HardwareKind::Generic, HardwareKind::Rk3588] {
+        let mut overrides = Overrides::default();
+        let all_legs = [leg_output_caps(&overrides, platform), {
+            overrides.resolution = Some(Resolution::P1080);
+            overrides.framerate = Some(Framerate::F60);
+            leg_output_caps(&overrides, platform)
+        }];
+        let taps = cerastream_hal::profile(platform)
+            .capture_normalization()
+            .feeds_encoder_natively();
+        for caps in all_legs {
+            assert!(
+                caps.contains("format="),
+                "leg caps `{caps}` must pin a format for the tap decision to be checkable"
+            );
+            let collides = caps.contains(&format!("format={MPP_TAP_FORMAT}"));
+            assert!(
+                !(collides && !taps),
+                "{platform:?} leg caps `{caps}` carry the MPP tap format `{MPP_TAP_FORMAT}` \
+                 while still requesting a tap, which puts the tap's videoconvert into \
+                 passthrough and silently reintroduces the RK3588 librga failure"
+            );
+        }
     }
     assert_eq!(MPP_ENCODERS, ["mpph264enc", "mpph265enc"]);
+}
+
+/// The counterpart the platform half owes: a board whose capture legs already
+/// hand the encoder its native format out of an importable pool must not gain a
+/// tap at all — the encoder imports the leg's buffer directly.
+#[test]
+fn a_natively_fed_program_encoder_keeps_the_bare_tee() {
+    let leg = PreviewLegSpec {
+        program_input_is_encoder_native: true,
+        ..PreviewLegSpec::default()
+    };
+    let base = graph::build(
+        PlatformProfile::Rk3588,
+        SourceKind::TestPattern,
+        EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+        &Overrides::default(),
+    )
+    .expect("rk3588 base builds");
+    let mut tail = build_encode_tail_spec(&base, VideoCodec::H265).expect("encode tail");
+    splice_preview(&mut tail, &leg).expect("splice preview leg");
+    assert_eq!(
+        program_input_chain(&tail),
+        vec!["preview_tee"],
+        "a natively-fed MPP encoder must stay linked straight off the tee"
+    );
 }
 
 /// A builder that counts invocations and yields the given typed failure (no

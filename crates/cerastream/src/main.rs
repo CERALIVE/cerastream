@@ -16,6 +16,7 @@ mod audio;
 mod dump_pipeline;
 mod engine;
 mod notify;
+mod probe_encoder;
 mod run;
 mod spool;
 mod supervise;
@@ -84,6 +85,19 @@ enum Command {
         #[arg(long, value_name = "CODEC", default_value = "h265")]
         codec: String,
     },
+    /// Bring up the real encoder for a `(platform, codec, resolution, framerate)`
+    /// and exit. Not an operator command: the engine spawns it as a CHILD so an
+    /// encoder that takes its process down takes the child, not the engine.
+    ProbeEncoder {
+        #[arg(long, value_name = "PLATFORM")]
+        platform: String,
+        #[arg(long, value_name = "CODEC")]
+        codec: String,
+        #[arg(long, value_name = "WxH")]
+        resolution: String,
+        #[arg(long, value_name = "FPS")]
+        framerate: String,
+    },
 }
 
 fn migrate_config(input: &Path, output: &Path) -> ExitCode {
@@ -150,6 +164,12 @@ fn main() -> ExitCode {
             source,
             codec,
         }) => dump_pipeline::dump(&platform, &source, &codec),
+        Some(Command::ProbeEncoder {
+            platform,
+            codec,
+            resolution,
+            framerate,
+        }) => probe_encoder::probe(&platform, &codec, &resolution, &framerate),
         None => {
             println!("{}", banner());
             ExitCode::SUCCESS
