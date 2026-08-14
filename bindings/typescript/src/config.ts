@@ -1,22 +1,22 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from 'node:fs';
 import {
 	DEFAULT_BALANCER,
 	DEFAULT_MAX_BITRATE,
 	DEFAULT_MIN_BITRATE,
 	DEFAULT_SRT_LATENCY,
-} from "./constants.js";
+} from './constants.js';
 import {
-	cerastreamConfigSchema,
 	type CerastreamConfig,
+	cerastreamConfigSchema,
 	type PartialCerastreamConfig,
-} from "./types.js";
+} from './types.js';
 
 // Persisted-config helpers. The unified engine config IS the `start` params
 // (types.cerastreamConfigSchema), so a config written here is exactly what
 // `client.start()` accepts — wire shape and stored profile cannot drift.
 
 /** Default on-device config path (systemd `StateDirectory=cerastream`). */
-export const DEFAULT_CONFIG_PATH = "/var/lib/cerastream/config.json";
+export const DEFAULT_CONFIG_PATH = '/var/lib/cerastream/config.json';
 
 /** Validate and pretty-print a config to its canonical JSON form. */
 export function serializeCerastreamConfig(config: PartialCerastreamConfig): string {
@@ -34,10 +34,8 @@ export function writeCerastreamConfig(
 }
 
 /** Read + validate a config from disk. Throws on a missing file or bad shape. */
-export function readCerastreamConfig(
-	path: string = DEFAULT_CONFIG_PATH,
-): CerastreamConfig {
-	return cerastreamConfigSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+export function readCerastreamConfig(path: string = DEFAULT_CONFIG_PATH): CerastreamConfig {
+	return cerastreamConfigSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
 }
 
 /**
@@ -47,8 +45,8 @@ export function readCerastreamConfig(
  * required `pipeline` + `srt.host`/`srt.port` cannot be recovered.
  */
 export function migrateCerastreamConfig(input: unknown): CerastreamConfig {
-	if (typeof input !== "object" || input === null) {
-		throw new TypeError("migrateCerastreamConfig: expected a config object");
+	if (typeof input !== 'object' || input === null) {
+		throw new TypeError('migrateCerastreamConfig: expected a config object');
 	}
 	const raw = input as Record<string, unknown>;
 	const srt = asRecord(raw.srt);
@@ -70,7 +68,5 @@ export function migrateCerastreamConfig(input: unknown): CerastreamConfig {
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
-	return typeof value === "object" && value !== null
-		? (value as Record<string, unknown>)
-		: {};
+	return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
 }

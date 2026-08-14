@@ -1,8 +1,8 @@
-import type { Socket } from "bun";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Socket } from 'bun';
 
 // Reconnect/backoff guard. A hand-rolled NDJSON mock server (Bun.listen unix)
 // answers `hello`/`subscribe-events` and can drop the live connection on demand.
@@ -10,7 +10,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 // drop (ADR-0002 §6), and — with no engine to reach — backs off without busy-
 // spinning rather than rejecting forever.
 
-import { connect } from "../src/client.js";
+import { connect } from '../src/client.js';
 
 interface MockServer {
 	path: string;
@@ -32,21 +32,21 @@ function startMock(path: string): MockServer {
 				active = socket;
 			},
 			data(socket, chunk) {
-				for (const line of chunk.toString("utf8").split("\n")) {
+				for (const line of chunk.toString('utf8').split('\n')) {
 					if (line.length === 0) continue;
 					const msg = JSON.parse(line) as {
 						id?: number | string;
 						method?: string;
 					};
-					if (msg.method === "hello") {
+					if (msg.method === 'hello') {
 						reply(socket, msg.id, {
-							protocol: "cerastream-ipc/1",
-							schema_version: "test",
-							engine_version: "test",
+							protocol: 'cerastream-ipc/1',
+							schema_version: 'test',
+							engine_version: 'test',
 						});
-					} else if (msg.method === "subscribe-events") {
+					} else if (msg.method === 'subscribe-events') {
 						state.subscribeCount += 1;
-						reply(socket, msg.id, { subscribed: ["status"] });
+						reply(socket, msg.id, { subscribed: ['status'] });
 					} else {
 						reply(socket, msg.id, {});
 					}
@@ -74,16 +74,16 @@ function startMock(path: string): MockServer {
 }
 
 function reply(socket: Socket<undefined>, id: unknown, result: unknown): void {
-	socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+	socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`);
 	socket.flush();
 }
 
-const tmp = mkdtempSync(join(tmpdir(), "cerastream-reconnect-"));
+const tmp = mkdtempSync(join(tmpdir(), 'cerastream-reconnect-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 1 }));
 
-describe("auto-reconnect re-handshakes and re-subscribes after a drop", () => {
-	test("a dropped socket triggers a fresh connection + re-subscribe", async () => {
-		const path = join(tmp, "drop.sock");
+describe('auto-reconnect re-handshakes and re-subscribes after a drop', () => {
+	test('a dropped socket triggers a fresh connection + re-subscribe', async () => {
+		const path = join(tmp, 'drop.sock');
 		const mock = startMock(path);
 		try {
 			const client = await connect({
@@ -92,7 +92,7 @@ describe("auto-reconnect re-handshakes and re-subscribes after a drop", () => {
 				reconnectInitialDelayMs: 20,
 				reconnectMaxDelayMs: 50,
 			});
-			await client.subscribeEvents({ topics: ["status"] }, () => {});
+			await client.subscribeEvents({ topics: ['status'] }, () => {});
 			expect(mock.connections).toBe(1);
 			expect(mock.subscribeCount).toBe(1);
 
@@ -107,8 +107,8 @@ describe("auto-reconnect re-handshakes and re-subscribes after a drop", () => {
 		}
 	});
 
-	test("backoff is bounded — repeated failures do not busy-spin", async () => {
-		const path = join(tmp, "down.sock");
+	test('backoff is bounded — repeated failures do not busy-spin', async () => {
+		const path = join(tmp, 'down.sock');
 		const mock = startMock(path);
 		const client = await connect({
 			socketPath: path,
@@ -126,14 +126,11 @@ describe("auto-reconnect re-handshakes and re-subscribes after a drop", () => {
 	});
 });
 
-async function waitFor(
-	predicate: () => boolean,
-	timeoutMs: number,
-): Promise<void> {
+async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		if (predicate()) return;
 		await new Promise((r) => setTimeout(r, 20));
 	}
-	throw new Error("waitFor: predicate not satisfied in time");
+	throw new Error('waitFor: predicate not satisfied in time');
 }

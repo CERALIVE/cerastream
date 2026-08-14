@@ -1,7 +1,7 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { describe, expect, test } from "bun:test";
-import { z } from "zod";
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { z } from 'zod';
 
 // Cross-language conformance guard (ADR-0002 / schema.md).
 //
@@ -17,12 +17,8 @@ import { z } from "zod";
 //                produce the same shape) — and the Rust side reads these identical
 //                files back in its own round-trip, closing the TS → Rust direction.
 
-import {
-	rpcErrorSchema,
-	rpcRequestSchema,
-	rpcResponseSchema,
-} from "../src/envelope.js";
-import { cerastreamEventSchema, EVENT_TOPICS } from "../src/events.js";
+import { rpcErrorSchema, rpcRequestSchema, rpcResponseSchema } from '../src/envelope.js';
+import { cerastreamEventSchema, EVENT_TOPICS } from '../src/events.js';
 import {
 	changeConfigParamsSchema,
 	changeConfigResultSchema,
@@ -31,23 +27,20 @@ import {
 	switchAudioParamsSchema,
 	switchAudioResultSchema,
 	V1_METHODS,
-} from "../src/messages.js";
+} from '../src/messages.js';
 
 // Additive methods (post-V1, deliberately outside the frozen requestSchemas
 // count — mirrors get-capabilities). Their conformance fixtures resolve here.
-const additiveMethodSchemas: Record<
-	string,
-	{ params: z.ZodTypeAny; result: z.ZodTypeAny }
-> = {
-	"switch-audio": {
+const additiveMethodSchemas: Record<string, { params: z.ZodTypeAny; result: z.ZodTypeAny }> = {
+	'switch-audio': {
 		params: switchAudioParamsSchema,
 		result: switchAudioResultSchema,
 	},
-	"get-capabilities": {
+	'get-capabilities': {
 		params: z.object({}).optional(),
 		result: getCapabilitiesResultSchema,
 	},
-	"change-config": {
+	'change-config': {
 		params: changeConfigParamsSchema,
 		result: changeConfigResultSchema,
 	},
@@ -56,10 +49,10 @@ const additiveMethodSchemas: Record<
 interface FixtureEntry {
 	name: string;
 	file: string;
-	group: "method-params" | "method-result" | "event" | "envelope";
+	group: 'method-params' | 'method-result' | 'event' | 'envelope';
 	method?: string;
 	topic?: string;
-	schema?: "request" | "response" | "error";
+	schema?: 'request' | 'response' | 'error';
 }
 
 interface Manifest {
@@ -68,40 +61,36 @@ interface Manifest {
 	fixtures: FixtureEntry[];
 }
 
-const FIXTURES_DIR = join(import.meta.dir, "..", "fixtures", "ipc");
+const FIXTURES_DIR = join(import.meta.dir, '..', 'fixtures', 'ipc');
 
 function loadJson(file: string): unknown {
-	return JSON.parse(readFileSync(join(FIXTURES_DIR, file), "utf8"));
+	return JSON.parse(readFileSync(join(FIXTURES_DIR, file), 'utf8'));
 }
 
-const manifest = loadJson("manifest.json") as Manifest;
+const manifest = loadJson('manifest.json') as Manifest;
 
-function schemaForMethod(
-	method: string,
-	kind: "params" | "result",
-): z.ZodTypeAny {
+function schemaForMethod(method: string, kind: 'params' | 'result'): z.ZodTypeAny {
 	const pair =
-		requestSchemas[method as keyof typeof requestSchemas] ??
-		additiveMethodSchemas[method];
+		requestSchemas[method as keyof typeof requestSchemas] ?? additiveMethodSchemas[method];
 	if (!pair) throw new Error(`no schema entry for method "${method}"`);
 	return pair[kind];
 }
 
 function schemaFor(entry: FixtureEntry): z.ZodTypeAny {
 	switch (entry.group) {
-		case "method-params":
-			return schemaForMethod(entry.method ?? "", "params");
-		case "method-result":
-			return schemaForMethod(entry.method ?? "", "result");
-		case "event":
+		case 'method-params':
+			return schemaForMethod(entry.method ?? '', 'params');
+		case 'method-result':
+			return schemaForMethod(entry.method ?? '', 'result');
+		case 'event':
 			return cerastreamEventSchema;
-		case "envelope":
+		case 'envelope':
 			switch (entry.schema) {
-				case "request":
+				case 'request':
 					return rpcRequestSchema;
-				case "response":
+				case 'response':
 					return rpcResponseSchema;
-				case "error":
+				case 'error':
 					return rpcErrorSchema;
 				default:
 					throw new Error(`unknown envelope schema "${entry.schema}"`);
@@ -111,15 +100,15 @@ function schemaFor(entry: FixtureEntry): z.ZodTypeAny {
 	}
 }
 
-describe("Rust IPC fixtures conform to the TS Zod contract", () => {
-	test("manifest is well-formed and protocol-pinned", () => {
-		expect(manifest.protocol).toBe("cerastream-ipc/1");
+describe('Rust IPC fixtures conform to the TS Zod contract', () => {
+	test('manifest is well-formed and protocol-pinned', () => {
+		expect(manifest.protocol).toBe('cerastream-ipc/1');
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
 		// 2 hello + 21 method (10×2 + 1 get-capabilities result, incl. additive switch-audio + change-config) + 9 events (additive audio-level, config-change) + 3 envelopes.
 		expect(manifest.fixtures.length).toBe(35);
 	});
 
-	test("every fixture parses against its schema and re-encodes stably", () => {
+	test('every fixture parses against its schema and re-encodes stably', () => {
 		const verified: string[] = [];
 		for (const entry of manifest.fixtures) {
 			const raw = loadJson(entry.file);
@@ -150,30 +139,28 @@ describe("Rust IPC fixtures conform to the TS Zod contract", () => {
 		}
 	});
 
-	test("every v1 method has both a params and a result fixture", () => {
+	test('every v1 method has both a params and a result fixture', () => {
 		const byMethod = new Map<string, Set<string>>();
 		for (const f of manifest.fixtures) {
-			if (f.group === "method-params" || f.group === "method-result") {
-				const kind = f.group === "method-params" ? "params" : "result";
+			if (f.group === 'method-params' || f.group === 'method-result') {
+				const kind = f.group === 'method-params' ? 'params' : 'result';
 				if (!f.method) continue;
 				const set = byMethod.get(f.method) ?? new Set<string>();
 				set.add(kind);
 				byMethod.set(f.method, set);
 			}
 		}
-		for (const method of ["hello", ...V1_METHODS]) {
+		for (const method of ['hello', ...V1_METHODS]) {
 			const kinds = byMethod.get(method);
 			expect(kinds, `missing fixtures for ${method}`).toBeDefined();
-			expect(kinds?.has("params")).toBe(true);
-			expect(kinds?.has("result")).toBe(true);
+			expect(kinds?.has('params')).toBe(true);
+			expect(kinds?.has('result')).toBe(true);
 		}
 	});
 
-	test("every event topic has an event fixture", () => {
+	test('every event topic has an event fixture', () => {
 		const topics = new Set(
-			manifest.fixtures
-				.filter((f) => f.group === "event")
-				.map((f) => f.topic),
+			manifest.fixtures.filter((f) => f.group === 'event').map((f) => f.topic),
 		);
 		for (const topic of EVENT_TOPICS) {
 			expect(topics.has(topic), `missing event fixture for ${topic}`).toBe(true);

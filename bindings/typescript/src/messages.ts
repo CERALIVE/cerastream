@@ -1,9 +1,6 @@
-import { z } from "zod";
-import { AUDIO_DELAY_MAX_MS } from "./constants.js";
-import {
-	helloParamsSchema,
-	helloResultSchema,
-} from "./envelope.js";
+import { z } from 'zod';
+import { AUDIO_DELAY_MAX_MS } from './constants.js';
+import { helloParamsSchema, helloResultSchema } from './envelope.js';
 import {
 	balancerAlgorithmSchema,
 	bitrateControlSchema,
@@ -17,7 +14,7 @@ import {
 	previewTierSchema,
 	streamStateSchema,
 	videoCodecSchema,
-} from "./types.js";
+} from './types.js';
 
 // The eight v1 control methods (schema.md "v1 messages"). Each is matched
 // byte-for-byte to schema.md: the JSON shape on the wire is the contract.
@@ -107,7 +104,7 @@ export type SetBitrateResult = z.infer<typeof setBitrateResultSchema>;
 // ---- 5. switch-input ----
 export const switchInputParamsSchema = z.object({
 	input_id: z.string(), // device/input identifier from list-devices
-	mode: inputModeSchema.default("manual"),
+	mode: inputModeSchema.default('manual'),
 });
 export type SwitchInputParams = z.infer<typeof switchInputParamsSchema>;
 
@@ -148,15 +145,15 @@ export type ListDevicesResult = z.infer<typeof listDevicesResultSchema>;
 
 // ---- 7. subscribe-events ----
 export const eventTopicSchema = z.enum([
-	"status",
-	"switch",
-	"device",
-	"bitrate",
-	"srt-stats",
-	"error",
-	"preview",
-	"audio-level",
-	"config-change",
+	'status',
+	'switch',
+	'device',
+	'bitrate',
+	'srt-stats',
+	'error',
+	'preview',
+	'audio-level',
+	'config-change',
 ]);
 export type EventTopic = z.infer<typeof eventTopicSchema>;
 
@@ -171,14 +168,14 @@ export const subscribeEventsResultSchema = z.object({
 export type SubscribeEventsResult = z.infer<typeof subscribeEventsResultSchema>;
 
 // ---- 8. preview-session ----
-export const previewSessionParamsSchema = z.discriminatedUnion("action", [
+export const previewSessionParamsSchema = z.discriminatedUnion('action', [
 	z.object({
-		action: z.literal("start"),
+		action: z.literal('start'),
 		tier: previewTierSchema,
 	}),
-	z.object({ action: z.literal("stop"), session_id: z.string() }),
+	z.object({ action: z.literal('stop'), session_id: z.string() }),
 	z.object({
-		action: z.literal("signal"), // webrtc only
+		action: z.literal('signal'), // webrtc only
 		session_id: z.string(),
 		sdp: z.string().optional(),
 		ice: z.unknown().optional(),
@@ -189,12 +186,12 @@ export type PreviewSessionParams = z.infer<typeof previewSessionParamsSchema>;
 export const previewSessionResultSchema = z.object({
 	session_id: z.string(),
 	tier: previewTierSchema,
-	transport: z.discriminatedUnion("kind", [
+	transport: z.discriminatedUnion('kind', [
 		z.object({
-			kind: z.literal("uds-binary"),
-			socket: z.literal("/run/cerastream/preview.sock"),
+			kind: z.literal('uds-binary'),
+			socket: z.literal('/run/cerastream/preview.sock'),
 		}),
-		z.object({ kind: z.literal("webrtc"), sdp: z.string().optional() }),
+		z.object({ kind: z.literal('webrtc'), sdp: z.string().optional() }),
 	]),
 });
 export type PreviewSessionResult = z.infer<typeof previewSessionResultSchema>;
@@ -240,8 +237,8 @@ export const platformCapsSchema = z.object({
 	max_resolution: z.string(),
 	// additive: the engine's resolved hardware kind and how it was resolved.
 	// Optional so a pre-field engine (which omits both) still parses.
-	hardware_kind: z.enum(["rk3588", "jetson", "n100", "generic"]).optional(),
-	source: z.enum(["detected", "override"]).optional(),
+	hardware_kind: z.enum(['rk3588', 'jetson', 'n100', 'generic']).optional(),
+	source: z.enum(['detected', 'override']).optional(),
 });
 export type PlatformCaps = z.infer<typeof platformCapsSchema>;
 
@@ -301,7 +298,7 @@ export const changeConfigParamsSchema = z
 		input_mode: captureDeviceKindSchema.optional(),
 	})
 	.refine((delta) => Object.keys(delta).length > 0, {
-		message: "change-config delta must carry at least one field",
+		message: 'change-config delta must carry at least one field',
 	});
 export type ChangeConfigParams = z.infer<typeof changeConfigParamsSchema>;
 
@@ -324,20 +321,20 @@ export type ChangeConfigResult = z.infer<typeof changeConfigResultSchema>;
  * refuses to build a second session that would race it. Mirrors the Rust
  * `REASON_TEARDOWN_TIMEOUT`; consumers render it distinctly.
  */
-export const REASON_TEARDOWN_TIMEOUT = "teardown_timeout" as const;
+export const REASON_TEARDOWN_TIMEOUT = 'teardown_timeout' as const;
 
 // ---- method registry (count-assertion source of truth) ----
 
 /** The eight v1 control methods (the literal JSON-RPC `method` strings). */
 export const V1_METHODS = [
-	"start",
-	"stop",
-	"reload-config",
-	"set-bitrate",
-	"switch-input",
-	"list-devices",
-	"subscribe-events",
-	"preview-session",
+	'start',
+	'stop',
+	'reload-config',
+	'set-bitrate',
+	'switch-input',
+	'list-devices',
+	'subscribe-events',
+	'preview-session',
 ] as const;
 export type V1Method = (typeof V1_METHODS)[number];
 
@@ -350,27 +347,27 @@ export const requestSchemas = {
 	hello: { params: helloParamsSchema, result: helloResultSchema },
 	start: { params: startParamsSchema, result: startResultSchema },
 	stop: { params: stopParamsSchema, result: stopResultSchema },
-	"reload-config": {
+	'reload-config': {
 		params: reloadConfigParamsSchema,
 		result: reloadConfigResultSchema,
 	},
-	"set-bitrate": {
+	'set-bitrate': {
 		params: setBitrateParamsSchema,
 		result: setBitrateResultSchema,
 	},
-	"switch-input": {
+	'switch-input': {
 		params: switchInputParamsSchema,
 		result: switchInputResultSchema,
 	},
-	"list-devices": {
+	'list-devices': {
 		params: listDevicesParamsSchema,
 		result: listDevicesResultSchema,
 	},
-	"subscribe-events": {
+	'subscribe-events': {
 		params: subscribeEventsParamsSchema,
 		result: subscribeEventsResultSchema,
 	},
-	"preview-session": {
+	'preview-session': {
 		params: previewSessionParamsSchema,
 		result: previewSessionResultSchema,
 	},

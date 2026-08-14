@@ -1,7 +1,7 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { describe, expect, test } from "bun:test";
-import { z } from "zod";
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { z } from 'zod';
 
 // 0.4.0 + 0.5.0 additive-contract guards. These prove the schema version moved in
 // lockstep across both languages, that every additive field survives a full Zod
@@ -12,8 +12,8 @@ import { z } from "zod";
 // contract (video_passthrough, features, active_encode.passthrough + GOP telemetry,
 // and the non-applied set-bitrate/reload-config fields).
 
-import { ENGINE_FEATURES, SCHEMA_VERSION } from "../src/constants.js";
-import { CERASTREAM_CONNECT_ERROR_CODES } from "../src/errors.js";
+import { ENGINE_FEATURES, SCHEMA_VERSION } from '../src/constants.js';
+import { CERASTREAM_CONNECT_ERROR_CODES } from '../src/errors.js';
 import {
 	activeEncodeSchema,
 	audioLevelEventSchema,
@@ -22,7 +22,7 @@ import {
 	previewEncoderRealizedSchema,
 	runtimeErrorEventSchema,
 	statusEventSchema,
-} from "../src/events.js";
+} from '../src/events.js';
 import {
 	changeConfigParamsSchema,
 	changeConfigResultSchema,
@@ -33,7 +33,7 @@ import {
 	reloadConfigResultSchema,
 	setBitrateResultSchema,
 	V1_METHODS,
-} from "../src/messages.js";
+} from '../src/messages.js';
 import {
 	audioConfigSchema,
 	captureDeviceSchema,
@@ -42,19 +42,19 @@ import {
 	configChangePhaseSchema,
 	deviceTransportSchema,
 	streamStateSchema,
-} from "../src/types.js";
+} from '../src/types.js';
 
-const FIXTURES_DIR = join(import.meta.dir, "..", "fixtures", "ipc");
+const FIXTURES_DIR = join(import.meta.dir, '..', 'fixtures', 'ipc');
 
-describe("schema version is 0.11.0 in lockstep across languages", () => {
-	test("the TS constant is 0.11.0", () => {
-		expect(SCHEMA_VERSION).toBe("0.11.0");
+describe('schema version is 0.11.0 in lockstep across languages', () => {
+	test('the TS constant is 0.11.0', () => {
+		expect(SCHEMA_VERSION).toBe('0.11.0');
 	});
 
-	test("the Rust-emitted conformance manifest agrees", () => {
-		const manifest = JSON.parse(
-			readFileSync(join(FIXTURES_DIR, "manifest.json"), "utf8"),
-		) as { schema_version: string };
+	test('the Rust-emitted conformance manifest agrees', () => {
+		const manifest = JSON.parse(readFileSync(join(FIXTURES_DIR, 'manifest.json'), 'utf8')) as {
+			schema_version: string;
+		};
 		expect(manifest.schema_version).toBe(SCHEMA_VERSION);
 	});
 });
@@ -63,24 +63,24 @@ describe("schema version is 0.11.0 in lockstep across languages", () => {
 // (StartParams / CaptureDevice / AudioConfig / ReloadAudioConfig / ActiveEncode /
 // PreviewAvailability). The parity test asserts the TS Zod shapes match it exactly.
 const ADDED_0_4_0_FIELDS = {
-	config: ["codec", "resolution", "framerate", "audio"],
-	captureDevice: ["kind"],
-	audio: ["device", "codec", "delay_ms"],
-	reloadAudio: ["delay_ms_signed"],
+	config: ['codec', 'resolution', 'framerate', 'audio'],
+	captureDevice: ['kind'],
+	audio: ['device', 'codec', 'delay_ms'],
+	reloadAudio: ['delay_ms_signed'],
 	activeEncode: [
-		"codec",
-		"resolution",
-		"framerate",
-		"active_input",
-		"decoder",
-		"input_codec",
-		"passthrough",
-		"gop_probe_outcome",
-		"gop_probe_ms",
-		"frames_emitted",
-		"pipeline_playing",
+		'codec',
+		'resolution',
+		'framerate',
+		'active_input',
+		'decoder',
+		'input_codec',
+		'passthrough',
+		'gop_probe_outcome',
+		'gop_probe_ms',
+		'frames_emitted',
+		'pipeline_playing',
 	],
-	preview: ["enabled", "port", "bound"],
+	preview: ['enabled', 'port', 'bound'],
 } as const;
 
 function reloadAudioShapeKeys(): string[] {
@@ -89,119 +89,111 @@ function reloadAudioShapeKeys(): string[] {
 	return Object.keys(inner.shape);
 }
 
-describe("TS Zod field set matches the Rust serde field set (0.4.0 additions)", () => {
-	test("StartParams / cerastreamConfig carries codec, resolution, framerate, audio", () => {
+describe('TS Zod field set matches the Rust serde field set (0.4.0 additions)', () => {
+	test('StartParams / cerastreamConfig carries codec, resolution, framerate, audio', () => {
 		for (const key of ADDED_0_4_0_FIELDS.config) {
 			expect(Object.keys(cerastreamConfigSchema.shape)).toContain(key);
 		}
 	});
 
-	test("CaptureDevice carries kind", () => {
-		expect(Object.keys(captureDeviceSchema.shape)).toContain("kind");
+	test('CaptureDevice carries kind', () => {
+		expect(Object.keys(captureDeviceSchema.shape)).toContain('kind');
 	});
 
-	test("AudioConfig carries device, codec, delay_ms (plus the 0.6.0 mode)", () => {
+	test('AudioConfig carries device, codec, delay_ms (plus the 0.6.0 mode)', () => {
 		expect(Object.keys(audioConfigSchema.shape).sort()).toEqual(
-			[...ADDED_0_4_0_FIELDS.audio, "mode"].sort(),
+			[...ADDED_0_4_0_FIELDS.audio, 'mode'].sort(),
 		);
 	});
 
-	test("ReloadAudioConfig carries the signed delay sibling (and keeps legacy)", () => {
+	test('ReloadAudioConfig carries the signed delay sibling (and keeps legacy)', () => {
 		const keys = reloadAudioShapeKeys();
-		expect(keys).toContain("delay_ms"); // legacy, NOT retyped
-		expect(keys).toContain("delay_ms_signed"); // 0.4.0 additive sibling
+		expect(keys).toContain('delay_ms'); // legacy, NOT retyped
+		expect(keys).toContain('delay_ms_signed'); // 0.4.0 additive sibling
 	});
 
-	test("ActiveEncode carries codec, resolution, framerate, active_input, decoder, input_codec", () => {
+	test('ActiveEncode carries codec, resolution, framerate, active_input, decoder, input_codec', () => {
 		expect(Object.keys(activeEncodeSchema.shape).sort()).toEqual(
 			[...ADDED_0_4_0_FIELDS.activeEncode].sort(),
 		);
-		expect(Object.keys(statusEventSchema.shape)).toContain("active_encode");
+		expect(Object.keys(statusEventSchema.shape)).toContain('active_encode');
 	});
 
-	test("PreviewAvailability carries enabled, port, bound (plus preview_hw_capability)", () => {
+	test('PreviewAvailability carries enabled, port, bound (plus preview_hw_capability)', () => {
 		expect(Object.keys(previewAvailabilitySchema.shape).sort()).toEqual(
-			[...ADDED_0_4_0_FIELDS.preview, "preview_hw_capability"].sort(),
+			[...ADDED_0_4_0_FIELDS.preview, 'preview_hw_capability'].sort(),
 		);
-		expect(Object.keys(getCapabilitiesResultSchema.shape)).toContain("preview");
+		expect(Object.keys(getCapabilitiesResultSchema.shape)).toContain('preview');
 	});
 });
 
 // The 0.5.0 additive passthrough contract, per owning schema — the field set the
 // Rust serde types added for same-codec passthrough. These are additive-optional,
 // so a 0.4.0 payload still parses (proven below).
-describe("TS Zod field set matches the Rust serde field set (0.5.0 passthrough additions)", () => {
-	test("StartParams / cerastreamConfig carries video_passthrough", () => {
-		expect(Object.keys(cerastreamConfigSchema.shape)).toContain(
-			"video_passthrough",
-		);
+describe('TS Zod field set matches the Rust serde field set (0.5.0 passthrough additions)', () => {
+	test('StartParams / cerastreamConfig carries video_passthrough', () => {
+		expect(Object.keys(cerastreamConfigSchema.shape)).toContain('video_passthrough');
 	});
 
-	test("get-capabilities carries the features negotiation array", () => {
-		expect(Object.keys(getCapabilitiesResultSchema.shape)).toContain(
-			"features",
-		);
+	test('get-capabilities carries the features negotiation array', () => {
+		expect(Object.keys(getCapabilitiesResultSchema.shape)).toContain('features');
 	});
 
-	test("ActiveEncode carries passthrough + GOP-probe telemetry", () => {
+	test('ActiveEncode carries passthrough + GOP-probe telemetry', () => {
 		const keys = Object.keys(activeEncodeSchema.shape);
-		expect(keys).toContain("passthrough");
-		expect(keys).toContain("gop_probe_outcome");
-		expect(keys).toContain("gop_probe_ms");
+		expect(keys).toContain('passthrough');
+		expect(keys).toContain('gop_probe_outcome');
+		expect(keys).toContain('gop_probe_ms');
 	});
 
-	test("set-bitrate / reload-config results carry the non-applied fields", () => {
-		expect(Object.keys(setBitrateResultSchema.shape)).toContain(
-			"bitrate_control",
-		);
-		expect(Object.keys(setBitrateResultSchema.shape)).toContain("reason");
-		expect(Object.keys(reloadConfigResultSchema.shape)).toContain(
-			"bitrate_control",
-		);
+	test('set-bitrate / reload-config results carry the non-applied fields', () => {
+		expect(Object.keys(setBitrateResultSchema.shape)).toContain('bitrate_control');
+		expect(Object.keys(setBitrateResultSchema.shape)).toContain('reason');
+		expect(Object.keys(reloadConfigResultSchema.shape)).toContain('bitrate_control');
 	});
 });
 
-describe("0.6.0 audio-mode additive contract", () => {
-	test("AudioConfig carries the mode discriminator", () => {
-		expect(Object.keys(audioConfigSchema.shape)).toContain("mode");
+describe('0.6.0 audio-mode additive contract', () => {
+	test('AudioConfig carries the mode discriminator', () => {
+		expect(Object.keys(audioConfigSchema.shape)).toContain('mode');
 	});
 
-	test("the three modes parse and round-trip", () => {
-		for (const mode of ["none", "default", "device"] as const) {
-			const parsed = audioConfigSchema.parse({ mode, device: "usbaudio" });
+	test('the three modes parse and round-trip', () => {
+		for (const mode of ['none', 'default', 'device'] as const) {
+			const parsed = audioConfigSchema.parse({ mode, device: 'usbaudio' });
 			expect(parsed.mode).toBe(mode);
 		}
 	});
 
-	test("a pre-0.6.0 audio section (no mode) still parses", () => {
-		const parsed = audioConfigSchema.parse({ device: "hw:1,0", codec: "aac" });
+	test('a pre-0.6.0 audio section (no mode) still parses', () => {
+		const parsed = audioConfigSchema.parse({ device: 'hw:1,0', codec: 'aac' });
 		expect(parsed.mode).toBeUndefined();
-		expect(parsed.device).toBe("hw:1,0");
+		expect(parsed.device).toBe('hw:1,0');
 	});
 
-	test("an invalid mode is rejected", () => {
-		expect(() => audioConfigSchema.parse({ mode: "bogus" })).toThrow();
+	test('an invalid mode is rejected', () => {
+		expect(() => audioConfigSchema.parse({ mode: 'bogus' })).toThrow();
 	});
 });
 
-describe("0.7.0 active_encode liveness additive contract", () => {
-	test("ActiveEncode carries the frames_emitted + pipeline_playing liveness fields", () => {
+describe('0.7.0 active_encode liveness additive contract', () => {
+	test('ActiveEncode carries the frames_emitted + pipeline_playing liveness fields', () => {
 		const keys = Object.keys(activeEncodeSchema.shape);
-		expect(keys).toContain("frames_emitted");
-		expect(keys).toContain("pipeline_playing");
+		expect(keys).toContain('frames_emitted');
+		expect(keys).toContain('pipeline_playing');
 	});
 
-	test("a liveness heartbeat parses and preserves both fields", () => {
+	test('a liveness heartbeat parses and preserves both fields', () => {
 		const status = statusEventSchema.parse({
-			type: "status",
+			type: 'status',
 			seq: 7,
-			state: "streaming",
+			state: 'streaming',
 			streaming: true,
 			active_encode: {
-				codec: "h264",
-				resolution: "1920x1080",
+				codec: 'h264',
+				resolution: '1920x1080',
 				framerate: 30,
-				active_input: "video0",
+				active_input: 'video0',
 				frames_emitted: 1234,
 				pipeline_playing: true,
 			},
@@ -210,17 +202,17 @@ describe("0.7.0 active_encode liveness additive contract", () => {
 		expect(status.active_encode?.pipeline_playing).toBe(true);
 	});
 
-	test("a pre-0.7.0 active_encode (no liveness fields) still parses", () => {
+	test('a pre-0.7.0 active_encode (no liveness fields) still parses', () => {
 		const status = statusEventSchema.parse({
-			type: "status",
+			type: 'status',
 			seq: 1,
-			state: "streaming",
+			state: 'streaming',
 			streaming: true,
 			active_encode: {
-				codec: "h265",
-				resolution: "1920x1080",
+				codec: 'h265',
+				resolution: '1920x1080',
 				framerate: 29.97,
-				active_input: "video0",
+				active_input: 'video0',
 			},
 		});
 		expect(status.active_encode?.frames_emitted).toBeUndefined();
@@ -233,39 +225,39 @@ describe("0.7.0 active_encode liveness additive contract", () => {
 // Todo 21 (the audio-level event topic, ADR-0007), Todo 30 (classified connect-error
 // codes). All additive within protocol major `cerastream-ipc/1` — a prior consumer
 // stays wire-compatible (every field optional; the topic is opt-in via subscribe).
-describe("0.8.0 device-naming additive contract (Todo 20)", () => {
-	test("CaptureDevice carries product_name, transport, stable_id", () => {
-		for (const key of ["product_name", "transport", "stable_id"]) {
+describe('0.8.0 device-naming additive contract (Todo 20)', () => {
+	test('CaptureDevice carries product_name, transport, stable_id', () => {
+		for (const key of ['product_name', 'transport', 'stable_id']) {
 			expect(Object.keys(captureDeviceSchema.shape)).toContain(key);
 		}
 	});
 
-	test("deviceTransportSchema parses every transport tag and rejects a bogus one", () => {
-		for (const t of ["usb", "hdmi", "bluetooth", "onboard"]) {
+	test('deviceTransportSchema parses every transport tag and rejects a bogus one', () => {
+		for (const t of ['usb', 'hdmi', 'bluetooth', 'onboard']) {
 			expect(deviceTransportSchema.parse(t)).toBe(t);
 		}
-		expect(() => deviceTransportSchema.parse("thunderbolt")).toThrow();
+		expect(() => deviceTransportSchema.parse('thunderbolt')).toThrow();
 	});
 
-	test("a device carrying the naming fields round-trips; a legacy one still parses", () => {
+	test('a device carrying the naming fields round-trips; a legacy one still parses', () => {
 		const named = captureDeviceSchema.parse({
-			input_id: "video1",
-			device_path: "/dev/video1",
-			display_name: "USB Audio",
-			media_class: "audio",
-			product_name: "RØDE NT-USB",
-			transport: "usb",
-			stable_id: "usb:19f7:0003:ABC123",
+			input_id: 'video1',
+			device_path: '/dev/video1',
+			display_name: 'USB Audio',
+			media_class: 'audio',
+			product_name: 'RØDE NT-USB',
+			transport: 'usb',
+			stable_id: 'usb:19f7:0003:ABC123',
 		});
-		expect(named.product_name).toBe("RØDE NT-USB");
-		expect(named.transport).toBe("usb");
-		expect(named.stable_id).toBe("usb:19f7:0003:ABC123");
+		expect(named.product_name).toBe('RØDE NT-USB');
+		expect(named.transport).toBe('usb');
+		expect(named.stable_id).toBe('usb:19f7:0003:ABC123');
 
 		const legacy = captureDeviceSchema.parse({
-			input_id: "video0",
-			device_path: "/dev/video0",
-			display_name: "Camera",
-			media_class: "video",
+			input_id: 'video0',
+			device_path: '/dev/video0',
+			display_name: 'Camera',
+			media_class: 'video',
 		});
 		expect(legacy.product_name).toBeUndefined();
 		expect(legacy.transport).toBeUndefined();
@@ -273,85 +265,85 @@ describe("0.8.0 device-naming additive contract (Todo 20)", () => {
 	});
 });
 
-describe("0.8.0 audio-level event topic additive contract (Todo 21, ADR-0007)", () => {
-	test("a real per-channel level event parses and preserves its fields", () => {
+describe('0.8.0 audio-level event topic additive contract (Todo 21, ADR-0007)', () => {
+	test('a real per-channel level event parses and preserves its fields', () => {
 		const ev = audioLevelEventSchema.parse({
-			type: "audio-level",
+			type: 'audio-level',
 			seq: 12,
-			source: { identity: "card:usbaudio", owner: "sidecar" },
+			source: { identity: 'card:usbaudio', owner: 'sidecar' },
 			channels: 2,
 			rms_db: [-18.5, -19.1],
 			peak_db: [-6.0, -6.2],
 			floor_db: -1e6,
 		});
 		expect(ev.channels).toBe(2);
-		expect(ev.source?.owner).toBe("sidecar");
+		expect(ev.source?.owner).toBe('sidecar');
 		expect(ev.rms_db).toEqual([-18.5, -19.1]);
 	});
 
-	test("an `unavailable` marker parses (never a fabricated silence level)", () => {
+	test('an `unavailable` marker parses (never a fabricated silence level)', () => {
 		const ev = audioLevelEventSchema.parse({
-			type: "audio-level",
+			type: 'audio-level',
 			seq: 13,
 			unavailable: true,
-			reason: "mode_none",
+			reason: 'mode_none',
 		});
 		expect(ev.unavailable).toBe(true);
-		expect(ev.reason).toBe("mode_none");
+		expect(ev.reason).toBe('mode_none');
 		expect(ev.rms_db).toBeUndefined();
 	});
 });
 
-describe("0.8.0 classified connect-error codes additive contract (Todo 30)", () => {
-	test("every classified connect-error code is present", () => {
-		for (const code of ["absent", "refused", "unreachable", "lost", "closed"]) {
+describe('0.8.0 classified connect-error codes additive contract (Todo 30)', () => {
+	test('every classified connect-error code is present', () => {
+		for (const code of ['absent', 'refused', 'unreachable', 'lost', 'closed']) {
 			expect(CERASTREAM_CONNECT_ERROR_CODES).toContain(code);
 		}
 	});
 });
 
-describe("0.5.0 passthrough fields parse and round-trip", () => {
-	test("a passthrough active_encode + non-applied set-bitrate parse", () => {
+describe('0.5.0 passthrough fields parse and round-trip', () => {
+	test('a passthrough active_encode + non-applied set-bitrate parse', () => {
 		const status = statusEventSchema.parse({
-			type: "status",
+			type: 'status',
 			seq: 1,
-			state: "streaming",
+			state: 'streaming',
 			streaming: true,
 			active_encode: {
-				codec: "h265",
-				resolution: "1920x1080",
+				codec: 'h265',
+				resolution: '1920x1080',
 				framerate: 30,
-				active_input: "video1",
-				input_codec: "h265",
+				active_input: 'video1',
+				input_codec: 'h265',
 				passthrough: true,
-				gop_probe_outcome: "eligible",
+				gop_probe_outcome: 'eligible',
 				gop_probe_ms: 1200,
 			},
 		});
 		expect(status.active_encode?.passthrough).toBe(true);
-		expect(status.active_encode?.gop_probe_outcome).toBe("eligible");
+		expect(status.active_encode?.gop_probe_outcome).toBe('eligible');
 
 		const bitrate = setBitrateResultSchema.parse({
 			applied: { max_bitrate: 6000 },
-			bitrate_control: "source-fixed",
-			reason: "passthrough",
+			bitrate_control: 'source-fixed',
+			reason: 'passthrough',
 		});
-		expect(bitrate.bitrate_control).toBe("source-fixed");
-		expect(bitrate.reason).toBe("passthrough");
+		expect(bitrate.bitrate_control).toBe('source-fixed');
+		expect(bitrate.reason).toBe('passthrough');
 	});
 
-	test("a 0.4.0 active_encode (no passthrough fields) still parses", () => {
+	test('a 0.4.0 active_encode (no passthrough fields) still parses', () => {
 		const status = statusEventSchema.parse({
-			type: "status",
+			type: 'status',
 			seq: 1,
-			state: "streaming",
+			state: 'streaming',
 			streaming: true,
 			active_encode: {
-				codec: "h265",
-				resolution: "1920x1080",
+				codec: 'h265',
+				resolution: '1920x1080',
 				framerate: 29.97,
-				active_input: "video0",
-				decoder: "mppvideodec",
+				active_input: 'video0',
+				decoder: 'mppvideodec',
 			},
 		});
 		expect(status.active_encode?.passthrough).toBeUndefined();
@@ -361,61 +353,61 @@ describe("0.5.0 passthrough fields parse and round-trip", () => {
 
 // A fully-populated 0.4.0 config + status + capabilities payload.
 const FULL_0_4_0_CONFIG = {
-	pipeline: "hdmi",
-	srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+	pipeline: 'hdmi',
+	srt: { host: 'relay.example.com', port: 8890, latency_ms: 2000 },
 	bitrate: { min_bitrate: 500, max_bitrate: 6000 },
-	input_id: "video0",
-	codec: "h265",
-	resolution: "1920x1080",
+	input_id: 'video0',
+	codec: 'h265',
+	resolution: '1920x1080',
 	framerate: 29.97,
-	audio: { device: "hw:1,0", codec: "aac", delay_ms: -500 },
+	audio: { device: 'hw:1,0', codec: 'aac', delay_ms: -500 },
 } as const;
 
 const OLD_0_3_0_CONFIG = {
-	pipeline: "hdmi",
-	srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+	pipeline: 'hdmi',
+	srt: { host: 'relay.example.com', port: 8890, latency_ms: 2000 },
 	bitrate: { min_bitrate: 500, max_bitrate: 6000 },
-	input_id: "video0",
+	input_id: 'video0',
 } as const;
 
-describe("parse-preservation: every 0.4.0 field survives a full Zod parse", () => {
-	test("config keeps codec, resolution, framerate, and the audio section", () => {
+describe('parse-preservation: every 0.4.0 field survives a full Zod parse', () => {
+	test('config keeps codec, resolution, framerate, and the audio section', () => {
 		const parsed = cerastreamConfigSchema.parse(FULL_0_4_0_CONFIG);
-		expect(parsed.codec).toBe("h265");
-		expect(parsed.resolution).toBe("1920x1080");
+		expect(parsed.codec).toBe('h265');
+		expect(parsed.resolution).toBe('1920x1080');
 		expect(parsed.framerate).toBe(29.97);
 		expect(parsed.audio).toEqual({
-			device: "hw:1,0",
-			codec: "aac",
+			device: 'hw:1,0',
+			codec: 'aac',
 			delay_ms: -500,
 		});
 	});
 
-	test("status keeps active_encode; capabilities keeps preview", () => {
+	test('status keeps active_encode; capabilities keeps preview', () => {
 		const status = statusEventSchema.parse({
-			type: "status",
+			type: 'status',
 			seq: 1,
-			state: "streaming",
+			state: 'streaming',
 			streaming: true,
 			active_encode: {
-				codec: "h265",
-				resolution: "1920x1080",
+				codec: 'h265',
+				resolution: '1920x1080',
 				framerate: 29.97,
-				active_input: "video0",
-				decoder: "mppvideodec",
+				active_input: 'video0',
+				decoder: 'mppvideodec',
 			},
 		});
-		expect(status.active_encode?.decoder).toBe("mppvideodec");
+		expect(status.active_encode?.decoder).toBe('mppvideodec');
 
 		const caps = getCapabilitiesResultSchema.parse({
 			platform: {
 				supports_h265: true,
 				hardware_accelerated: true,
-				max_resolution: "1920x1080",
+				max_resolution: '1920x1080',
 			},
 			encoder: {
-				codecs: ["h264", "h265"],
-				bitrate_range: { min: 500, max: 6000, unit: "kbps" },
+				codecs: ['h264', 'h265'],
+				bitrate_range: { min: 500, max: 6000, unit: 'kbps' },
 			},
 			sources: [],
 			preview: { enabled: true, port: 9997, bound: true },
@@ -424,8 +416,8 @@ describe("parse-preservation: every 0.4.0 field survives a full Zod parse", () =
 	});
 });
 
-describe("0.3.0 ⇆ 0.4.0 additive compatibility, both directions", () => {
-	test("old-producer → new-consumer: a 0.3.0 config parses under the 0.4.0 schema", () => {
+describe('0.3.0 ⇆ 0.4.0 additive compatibility, both directions', () => {
+	test('old-producer → new-consumer: a 0.3.0 config parses under the 0.4.0 schema', () => {
 		const parsed = cerastreamConfigSchema.parse(OLD_0_3_0_CONFIG);
 		expect(parsed.codec).toBeUndefined();
 		expect(parsed.resolution).toBeUndefined();
@@ -435,7 +427,7 @@ describe("0.3.0 ⇆ 0.4.0 additive compatibility, both directions", () => {
 		expect(cerastreamConfigSchema.parse(parsed)).toEqual(parsed);
 	});
 
-	test("new-producer → old-consumer: a 0.3.0-only schema field-ignores the 0.4.0 keys", () => {
+	test('new-producer → old-consumer: a 0.3.0-only schema field-ignores the 0.4.0 keys', () => {
 		// A consumer that only knows the 0.3.0 config shape. Zod strips unknown
 		// keys, so the 0.4.0 additions are safely dropped, never a parse failure.
 		const config_0_3_0 = z.object({
@@ -451,11 +443,8 @@ describe("0.3.0 ⇆ 0.4.0 additive compatibility, both directions", () => {
 			}),
 			input_id: z.string().optional(),
 		});
-		const parsed = config_0_3_0.parse(FULL_0_4_0_CONFIG) as Record<
-			string,
-			unknown
-		>;
-		expect(parsed.pipeline).toBe("hdmi");
+		const parsed = config_0_3_0.parse(FULL_0_4_0_CONFIG) as Record<string, unknown>;
+		expect(parsed.pipeline).toBe('hdmi');
 		expect(parsed.codec).toBeUndefined();
 		expect(parsed.resolution).toBeUndefined();
 		expect(parsed.framerate).toBeUndefined();
@@ -467,19 +456,18 @@ describe("0.3.0 ⇆ 0.4.0 additive compatibility, both directions", () => {
 // carrying the operator's audio-source selection down to the ALWAYS-IDLE level
 // meter. Additive within `cerastream-ipc/1`: a prior consumer never sends it, and
 // an engine that predates it ignores the key (its meter keeps auto-picking).
-describe("0.9.0 idle-meter device preference (reload-config audio.meter_device)", () => {
-	const audioShape = () =>
-		Object.keys(reloadConfigParamsSchema.shape.audio.unwrap().shape);
+describe('0.9.0 idle-meter device preference (reload-config audio.meter_device)', () => {
+	const audioShape = () => Object.keys(reloadConfigParamsSchema.shape.audio.unwrap().shape);
 
 	test("the field is on reload-config's audio section", () => {
-		expect(audioShape()).toContain("meter_device");
+		expect(audioShape()).toContain('meter_device');
 	});
 
-	test("absent, null and a named card are three distinguishable wire states", () => {
+	test('absent, null and a named card are three distinguishable wire states', () => {
 		const unchanged = reloadConfigParamsSchema.parse({
 			audio: { delay_ms: 120 },
 		});
-		expect("meter_device" in (unchanged.audio ?? {})).toBe(false);
+		expect('meter_device' in (unchanged.audio ?? {})).toBe(false);
 
 		const auto = reloadConfigParamsSchema.parse({
 			audio: { meter_device: null },
@@ -487,16 +475,16 @@ describe("0.9.0 idle-meter device preference (reload-config audio.meter_device)"
 		expect(auto.audio?.meter_device).toBeNull();
 
 		const picked = reloadConfigParamsSchema.parse({
-			audio: { meter_device: "hw:CARD=usbaudio" },
+			audio: { meter_device: 'hw:CARD=usbaudio' },
 		});
-		expect(picked.audio?.meter_device).toBe("hw:CARD=usbaudio");
+		expect(picked.audio?.meter_device).toBe('hw:CARD=usbaudio');
 	});
 
-	test("the result echoes the preference, and a legacy reload still parses", () => {
+	test('the result echoes the preference, and a legacy reload still parses', () => {
 		const echoed = reloadConfigResultSchema.parse({
-			applied: { audio: { meter_device: "hw:CARD=usbaudio" } },
+			applied: { audio: { meter_device: 'hw:CARD=usbaudio' } },
 		});
-		expect(echoed.applied.audio?.meter_device).toBe("hw:CARD=usbaudio");
+		expect(echoed.applied.audio?.meter_device).toBe('hw:CARD=usbaudio');
 
 		const legacy = reloadConfigParamsSchema.parse({
 			bitrate: { max_bitrate: 6000 },
@@ -505,10 +493,8 @@ describe("0.9.0 idle-meter device preference (reload-config audio.meter_device)"
 		expect(legacy.audio).toBeUndefined();
 	});
 
-	test("a non-string, non-null preference is rejected", () => {
-		expect(() =>
-			reloadConfigParamsSchema.parse({ audio: { meter_device: 7 } }),
-		).toThrow();
+	test('a non-string, non-null preference is rejected', () => {
+		expect(() => reloadConfigParamsSchema.parse({ audio: { meter_device: 7 } })).toThrow();
 	});
 });
 
@@ -517,77 +503,72 @@ describe("0.9.0 idle-meter device preference (reload-config audio.meter_device)"
 // transactional live config change (Todo 9). Both additive within protocol major
 // `cerastream-ipc/1`: every field is optional, the new topic is opt-in via
 // subscribe, and `V1_METHODS` is unchanged — a prior consumer stays wire-compatible.
-describe("0.10.0 physical device identity additive contract (ADR-0008)", () => {
-	test("CaptureDevice carries physical_group_id + hardware_serial", () => {
-		for (const key of ["physical_group_id", "hardware_serial"]) {
+describe('0.10.0 physical device identity additive contract (ADR-0008)', () => {
+	test('CaptureDevice carries physical_group_id + hardware_serial', () => {
+		for (const key of ['physical_group_id', 'hardware_serial']) {
 			expect(Object.keys(captureDeviceSchema.shape)).toContain(key);
 		}
 	});
 
-	test("a grouped device round-trips; a legacy one still parses with both absent", () => {
+	test('a grouped device round-trips; a legacy one still parses with both absent', () => {
 		const grouped = captureDeviceSchema.parse({
-			input_id: "video1",
-			device_path: "/dev/video1",
-			display_name: "DJI Osmo Pocket 3",
-			media_class: "video",
-			stable_id: "usb:2ca3:0023:123456789ABCDEF",
-			physical_group_id: "usb:5-1",
-			hardware_serial: "123456789ABCDEF",
+			input_id: 'video1',
+			device_path: '/dev/video1',
+			display_name: 'DJI Osmo Pocket 3',
+			media_class: 'video',
+			stable_id: 'usb:2ca3:0023:123456789ABCDEF',
+			physical_group_id: 'usb:5-1',
+			hardware_serial: '123456789ABCDEF',
 		});
-		expect(grouped.physical_group_id).toBe("usb:5-1");
-		expect(grouped.hardware_serial).toBe("123456789ABCDEF");
+		expect(grouped.physical_group_id).toBe('usb:5-1');
+		expect(grouped.hardware_serial).toBe('123456789ABCDEF');
 
 		const legacy = captureDeviceSchema.parse({
-			input_id: "video0",
-			device_path: "/dev/video0",
-			display_name: "HDMI",
-			media_class: "video",
+			input_id: 'video0',
+			device_path: '/dev/video0',
+			display_name: 'HDMI',
+			media_class: 'video',
 		});
 		expect(legacy.physical_group_id).toBeUndefined();
 		expect(legacy.hardware_serial).toBeUndefined();
 	});
 
-	test("a camera and its own audio interface share one group id", () => {
-		const parse = (input_id: string, media_class: "video" | "audio") =>
+	test('a camera and its own audio interface share one group id', () => {
+		const parse = (input_id: string, media_class: 'video' | 'audio') =>
 			captureDeviceSchema.parse({
 				input_id,
 				device_path: `/dev/${input_id}`,
 				display_name: input_id,
 				media_class,
-				physical_group_id: "usb:5-1",
+				physical_group_id: 'usb:5-1',
 			});
-		expect(parse("video1", "video").physical_group_id).toBe(
-			parse("audio1", "audio").physical_group_id,
+		expect(parse('video1', 'video').physical_group_id).toBe(
+			parse('audio1', 'audio').physical_group_id,
 		);
 	});
 });
 
-describe("0.10.0 transactional config change additive contract (Todo 9)", () => {
-	test("V1_METHODS is unchanged — change-config is additive like get-capabilities", () => {
+describe('0.10.0 transactional config change additive contract (Todo 9)', () => {
+	test('V1_METHODS is unchanged — change-config is additive like get-capabilities', () => {
 		expect(V1_METHODS.length).toBe(8);
-		expect([...V1_METHODS]).not.toContain("change-config");
+		expect([...V1_METHODS]).not.toContain('change-config');
 	});
 
-	test("config-change is the 9th event topic, appended last", () => {
-		expect(EVENT_TOPICS[EVENT_TOPICS.length - 1]).toBe("config-change");
+	test('config-change is the 9th event topic, appended last', () => {
+		expect(EVENT_TOPICS[EVENT_TOPICS.length - 1]).toBe('config-change');
 		expect(EVENT_TOPICS.length).toBe(9);
 	});
 
-	test("the four phases parse and a bogus one is rejected", () => {
-		for (const phase of [
-			"applying",
-			"applied",
-			"reverted",
-			"rollback_failed",
-		]) {
+	test('the four phases parse and a bogus one is rejected', () => {
+		for (const phase of ['applying', 'applied', 'reverted', 'rollback_failed']) {
 			expect(configChangePhaseSchema.parse(phase)).toBe(phase);
 		}
-		expect(() => configChangePhaseSchema.parse("rolling_back")).toThrow();
+		expect(() => configChangePhaseSchema.parse('rolling_back')).toThrow();
 	});
 
-	test("a delta carrying one field parses; an EMPTY delta is refused", () => {
-		const one = changeConfigParamsSchema.parse({ resolution: "3840x2160" });
-		expect(one.resolution).toBe("3840x2160");
+	test('a delta carrying one field parses; an EMPTY delta is refused', () => {
+		const one = changeConfigParamsSchema.parse({ resolution: '3840x2160' });
+		expect(one.resolution).toBe('3840x2160');
 		expect(one.framerate).toBeUndefined();
 
 		// A no-op change that restarted the pipeline is the worst possible outcome,
@@ -595,52 +576,47 @@ describe("0.10.0 transactional config change additive contract (Todo 9)", () => 
 		expect(() => changeConfigParamsSchema.parse({})).toThrow();
 	});
 
-	test("input_id rides the delta, so a source change renegotiates caps", () => {
-		const parsed = changeConfigParamsSchema.parse({ input_id: "video1" });
-		expect(parsed.input_id).toBe("video1");
+	test('input_id rides the delta, so a source change renegotiates caps', () => {
+		const parsed = changeConfigParamsSchema.parse({ input_id: 'video1' });
+		expect(parsed.input_id).toBe('video1');
 	});
 
-	test("the result echoes the terminal phase, and rollback_failed lands on idle", () => {
+	test('the result echoes the terminal phase, and rollback_failed lands on idle', () => {
 		const applied = changeConfigResultSchema.parse({
-			attempt_id: "cc-1",
-			phase: "applied",
-			state: "streaming",
+			attempt_id: 'cc-1',
+			phase: 'applied',
+			state: 'streaming',
 		});
-		expect(applied.phase).toBe("applied");
+		expect(applied.phase).toBe('applied');
 		expect(applied.reason).toBeUndefined();
 
 		const failed = changeConfigResultSchema.parse({
-			attempt_id: "cc-2",
-			phase: "rollback_failed",
-			state: "idle",
+			attempt_id: 'cc-2',
+			phase: 'rollback_failed',
+			state: 'idle',
 			reason: REASON_TEARDOWN_TIMEOUT,
 		});
-		expect(failed.state).toBe("idle");
-		expect(failed.reason).toBe("teardown_timeout");
+		expect(failed.state).toBe('idle');
+		expect(failed.reason).toBe('teardown_timeout');
 	});
 
-	test("StreamState is UNCHANGED — a change is a transaction, not a new state", () => {
-		expect([...streamStateSchema.options]).toEqual([
-			"idle",
-			"starting",
-			"streaming",
-			"stopping",
-		]);
+	test('StreamState is UNCHANGED — a change is a transaction, not a new state', () => {
+		expect([...streamStateSchema.options]).toEqual(['idle', 'starting', 'streaming', 'stopping']);
 	});
 
-	test("the event carries attempt_id + phase and correlates with the result", () => {
+	test('the event carries attempt_id + phase and correlates with the result', () => {
 		const event = configChangeEventSchema.parse({
-			type: "config-change",
+			type: 'config-change',
 			seq: 3,
-			attempt_id: "cc-1",
-			phase: "reverted",
-			reason: "capture-source-unavailable",
+			attempt_id: 'cc-1',
+			phase: 'reverted',
+			reason: 'capture-source-unavailable',
 		});
 		const result = changeConfigResultSchema.parse({
-			attempt_id: "cc-1",
-			phase: "reverted",
-			state: "streaming",
-			reason: "capture-source-unavailable",
+			attempt_id: 'cc-1',
+			phase: 'reverted',
+			state: 'streaming',
+			reason: 'capture-source-unavailable',
 		});
 		expect(event.attempt_id).toBe(result.attempt_id);
 		expect(event.phase).toBe(result.phase);
@@ -652,24 +628,24 @@ describe("0.10.0 transactional config change additive contract (Todo 9)", () => 
 // selector that reaches one. Pinned in BOTH languages — the Rust serde field set
 // is `CaptureMode { media_type, pipeline_kind, caps }` and
 // `CaptureDevice.modes` / `StartParams.input_mode` / `ChangeConfigParams.input_mode`.
-describe("0.11.0 per-device capture mode contract (Todo 18)", () => {
-	test("CaptureMode carries exactly the Rust serde field set", () => {
+describe('0.11.0 per-device capture mode contract (Todo 18)', () => {
+	test('CaptureMode carries exactly the Rust serde field set', () => {
 		expect(Object.keys(captureModeSchema.shape).sort()).toEqual([
-			"caps",
-			"media_type",
-			"pipeline_kind",
+			'caps',
+			'media_type',
+			'pipeline_kind',
 		]);
 	});
 
-	test("modes is additive on CaptureDevice, and a legacy row still parses", () => {
-		expect(Object.keys(captureDeviceSchema.shape)).toContain("modes");
+	test('modes is additive on CaptureDevice, and a legacy row still parses', () => {
+		expect(Object.keys(captureDeviceSchema.shape)).toContain('modes');
 
 		const legacy = captureDeviceSchema.parse({
-			input_id: "video1",
-			device_path: "/dev/video1",
-			display_name: "DJI Osmo Pocket 3",
-			media_class: "video",
-			kind: "uvc_h264",
+			input_id: 'video1',
+			device_path: '/dev/video1',
+			display_name: 'DJI Osmo Pocket 3',
+			media_class: 'video',
+			kind: 'uvc_h264',
 		});
 		expect(legacy.modes).toBeUndefined();
 	});
@@ -679,73 +655,69 @@ describe("0.11.0 per-device capture mode contract (Todo 18)", () => {
 	// advertise 4K60 MJPEG, which the device cannot deliver.
 	test("a dual-format camera keeps each family's ladder separate", () => {
 		const osmo = captureDeviceSchema.parse({
-			input_id: "video1",
-			device_path: "/dev/video1",
-			display_name: "DJI Osmo Pocket 3",
-			media_class: "video",
-			kind: "uvc_h264",
+			input_id: 'video1',
+			device_path: '/dev/video1',
+			display_name: 'DJI Osmo Pocket 3',
+			media_class: 'video',
+			kind: 'uvc_h264',
 			modes: [
 				{
-					media_type: "video/x-h264",
-					pipeline_kind: "uvc_h264",
-					caps: [
-						{ width: 3840, height: 2160, framerate: "60/1", media_type: "video/x-h264" },
-					],
+					media_type: 'video/x-h264',
+					pipeline_kind: 'uvc_h264',
+					caps: [{ width: 3840, height: 2160, framerate: '60/1', media_type: 'video/x-h264' }],
 				},
 				{
-					media_type: "image/jpeg",
-					pipeline_kind: "mjpeg",
-					caps: [
-						{ width: 3840, height: 2160, framerate: "30/1", media_type: "image/jpeg" },
-					],
+					media_type: 'image/jpeg',
+					pipeline_kind: 'mjpeg',
+					caps: [{ width: 3840, height: 2160, framerate: '30/1', media_type: 'image/jpeg' }],
 				},
 			],
 		});
 
 		expect(osmo.modes).toHaveLength(2);
 		// The scalar kind stays the highest-precedence family, and is modes[0].
-		expect(osmo.kind).toBe("uvc_h264");
+		expect(osmo.kind).toBe('uvc_h264');
 		expect(osmo.modes?.[0].pipeline_kind).toBe(osmo.kind);
 		// MJPEG must NOT inherit the 60 fps rung.
-		expect(osmo.modes?.[1].caps.map((c) => c.framerate)).not.toContain("60/1");
+		expect(osmo.modes?.[1].caps.map((c) => c.framerate)).not.toContain('60/1');
 	});
 
-	test("input_mode selects a family on start and on change-config", () => {
-		expect(Object.keys(cerastreamConfigSchema.shape)).toContain("input_mode");
+	test('input_mode selects a family on start and on change-config', () => {
+		expect(Object.keys(cerastreamConfigSchema.shape)).toContain('input_mode');
 
 		const started = cerastreamConfigSchema.parse({
-			pipeline: "auto",
-			srt: { host: "ingest.example", port: 5000, latency_ms: 2000 },
-			bitrate: { min_bitrate: 500, max_bitrate: 6000, balancer: "adaptive" },
-			input_id: "/dev/video1",
-			input_mode: "mjpeg",
+			pipeline: 'auto',
+			srt: { host: 'ingest.example', port: 5000, latency_ms: 2000 },
+			bitrate: { min_bitrate: 500, max_bitrate: 6000, balancer: 'adaptive' },
+			input_id: '/dev/video1',
+			input_mode: 'mjpeg',
 		});
-		expect(started.input_mode).toBe("mjpeg");
+		expect(started.input_mode).toBe('mjpeg');
 
-		const delta = changeConfigParamsSchema.parse({ input_mode: "uvc_h264" });
-		expect(delta.input_mode).toBe("uvc_h264");
+		const delta = changeConfigParamsSchema.parse({ input_mode: 'uvc_h264' });
+		expect(delta.input_mode).toBe('uvc_h264');
 	});
 
-	test("input_mode is optional — a 0.10.0 caller is unaffected", () => {
-		const legacy = changeConfigParamsSchema.parse({ resolution: "1920x1080" });
+	test('input_mode is optional — a 0.10.0 caller is unaffected', () => {
+		const legacy = changeConfigParamsSchema.parse({ resolution: '1920x1080' });
 		expect(legacy.input_mode).toBeUndefined();
 	});
 
-	test("the input-mode feature is advertised for fail-closed negotiation", () => {
-		expect([...ENGINE_FEATURES]).toContain("input-mode");
+	test('the input-mode feature is advertised for fail-closed negotiation', () => {
+		expect([...ENGINE_FEATURES]).toContain('input-mode');
 	});
 });
 
-describe("0.11.0 degraded-SELECTION additive contract (Todo 16)", () => {
+describe('0.11.0 degraded-SELECTION additive contract (Todo 16)', () => {
 	// The two degraded notices carry different operator meanings — "one of several
 	// inputs is down" versus "the camera you picked is down and the stream will not
 	// move itself" — and prose is not a contract a consumer may branch on.
-	test("selected is machine-readable on the error event", () => {
+	test('selected is machine-readable on the error event', () => {
 		const degradedSelection = runtimeErrorEventSchema.parse({
-			type: "error",
+			type: 'error',
 			seq: 4,
-			code: "capture_video_error",
-			source: "engine",
+			code: 'capture_video_error',
+			source: 'engine',
 			reason:
 				"selected capture input 'hdmi' unavailable (no signal at start); streaming continues degraded and will NOT switch to another input on its own",
 			selected: true,
@@ -753,12 +725,12 @@ describe("0.11.0 degraded-SELECTION additive contract (Todo 16)", () => {
 		expect(degradedSelection.selected).toBe(true);
 	});
 
-	test("selected is absent-means-false, so a 0.10.0 producer still parses", () => {
+	test('selected is absent-means-false, so a 0.10.0 producer still parses', () => {
 		const plainDegraded = runtimeErrorEventSchema.parse({
-			type: "error",
+			type: 'error',
 			seq: 5,
-			code: "capture_video_error",
-			source: "engine",
+			code: 'capture_video_error',
+			source: 'engine',
 			reason: "capture input 'usb1' unavailable (device vanished mid-stream)",
 		});
 		expect(plainDegraded.selected).toBeUndefined();
@@ -772,85 +744,70 @@ describe("0.11.0 degraded-SELECTION additive contract (Todo 16)", () => {
 //   capability (process lifetime) -> get-capabilities `preview.preview_hw_capability`
 //   requested  (persisted)        -> CeraUI's own config, deliberately NOT here
 //   realized   (session lifetime) -> status `preview_encoder_realized`
-describe("preview capability/active contract, per owning schema", () => {
-	test("the capability rides get-capabilities, not stream status", () => {
-		expect(Object.keys(previewAvailabilitySchema.shape)).toContain(
-			"preview_hw_capability",
-		);
-		expect(Object.keys(statusEventSchema.shape)).not.toContain(
-			"preview_hw_capability",
-		);
+describe('preview capability/active contract, per owning schema', () => {
+	test('the capability rides get-capabilities, not stream status', () => {
+		expect(Object.keys(previewAvailabilitySchema.shape)).toContain('preview_hw_capability');
+		expect(Object.keys(statusEventSchema.shape)).not.toContain('preview_hw_capability');
 	});
 
-	test("the realized encoder rides stream status with both element names", () => {
-		expect(Object.keys(statusEventSchema.shape)).toContain(
-			"preview_encoder_realized",
-		);
+	test('the realized encoder rides stream status with both element names', () => {
+		expect(Object.keys(statusEventSchema.shape)).toContain('preview_encoder_realized');
 		expect(Object.keys(previewEncoderRealizedSchema.shape).sort()).toEqual(
-			[
-				"selected_element",
-				"realized_element",
-				"mode",
-				"fallback_reason",
-			].sort(),
+			['selected_element', 'realized_element', 'mode', 'fallback_reason'].sort(),
 		);
 	});
 
-	test("the requested mode is a reload-config input, never a status fact", () => {
-		expect(Object.keys(reloadConfigParamsSchema.shape)).toContain(
-			"preview_encode",
-		);
-		expect(Object.keys(previewEncoderRealizedSchema.shape)).not.toContain(
-			"requested",
-		);
+	test('the requested mode is a reload-config input, never a status fact', () => {
+		expect(Object.keys(reloadConfigParamsSchema.shape)).toContain('preview_encode');
+		expect(Object.keys(previewEncoderRealizedSchema.shape)).not.toContain('requested');
 	});
 
-	test("fallback_reason is a tagged union keyed on code, with its detail", () => {
+	test('fallback_reason is a tagged union keyed on code, with its detail', () => {
 		const missing = previewEncoderRealizedSchema.parse({
-			selected_element: "mpph264enc",
-			realized_element: "x264enc",
-			mode: "software",
-			fallback_reason: { code: "factory-missing" },
+			selected_element: 'mpph264enc',
+			realized_element: 'x264enc',
+			mode: 'software',
+			fallback_reason: { code: 'factory-missing' },
 		});
-		expect(missing.fallback_reason?.code).toBe("factory-missing");
+		expect(missing.fallback_reason?.code).toBe('factory-missing');
 
 		const refused = previewEncoderRealizedSchema.parse({
-			selected_element: "mpph264enc",
-			realized_element: "x264enc",
-			mode: "software",
-			fallback_reason: { code: "property-failure", property: "bps" },
+			selected_element: 'mpph264enc',
+			realized_element: 'x264enc',
+			mode: 'software',
+			fallback_reason: { code: 'property-failure', property: 'bps' },
 		});
 		expect(refused.fallback_reason).toEqual({
-			code: "property-failure",
-			property: "bps",
+			code: 'property-failure',
+			property: 'bps',
 		});
 
 		// An unknown code and a property-failure missing its property are both
 		// rejected — a consumer that renders the property must be able to rely on it.
 		expect(() =>
 			previewEncoderRealizedSchema.parse({
-				realized_element: "x264enc",
-				mode: "software",
-				fallback_reason: { code: "no-such-code" },
+				realized_element: 'x264enc',
+				mode: 'software',
+				fallback_reason: { code: 'no-such-code' },
 			}),
 		).toThrow();
 		expect(() =>
 			previewEncoderRealizedSchema.parse({
-				realized_element: "x264enc",
-				mode: "software",
-				fallback_reason: { code: "property-failure" },
+				realized_element: 'x264enc',
+				mode: 'software',
+				fallback_reason: { code: 'property-failure' },
 			}),
 		).toThrow();
 	});
 
 	// The distinction the whole contract exists to protect. Three states that all
 	// LOOK like "not hardware preview" and mean completely different things.
-	test("ABSENT is not software, and software is not missing capability", () => {
+	test('ABSENT is not software, and software is not missing capability', () => {
 		// (1) ABSENT — a session with no preview branch, or a legacy engine: UNKNOWN.
 		const unknown = statusEventSchema.parse({
-			type: "status",
+			type: 'status',
 			seq: 1,
-			state: "streaming",
+			state: 'streaming',
 			streaming: true,
 		});
 		expect(unknown.preview_encoder_realized).toBeUndefined();
@@ -858,20 +815,18 @@ describe("preview capability/active contract, per owning schema", () => {
 		// (2) SOFTWARE — a preview branch exists and encodes in software. It says
 		// NOTHING about capability: this board is capable and named its encoder.
 		const software = statusEventSchema.parse({
-			type: "status",
+			type: 'status',
 			seq: 2,
-			state: "streaming",
+			state: 'streaming',
 			streaming: true,
 			preview_encoder_realized: {
-				selected_element: "mpph264enc",
-				realized_element: "x264enc",
-				mode: "software",
+				selected_element: 'mpph264enc',
+				realized_element: 'x264enc',
+				mode: 'software',
 			},
 		});
-		expect(software.preview_encoder_realized?.mode).toBe("software");
-		expect(software.preview_encoder_realized?.selected_element).toBe(
-			"mpph264enc",
-		);
+		expect(software.preview_encoder_realized?.mode).toBe('software');
+		expect(software.preview_encoder_realized?.selected_element).toBe('mpph264enc');
 		expect(software.preview_encoder_realized?.fallback_reason).toBeUndefined();
 
 		// (3) NO CAPABILITY — answered on the idle-safe channel, and NOT derivable
@@ -896,63 +851,63 @@ describe("preview capability/active contract, per owning schema", () => {
 		// An incapable board that still runs a preview branch reports the branch it
 		// has, with no element to name and nothing having fallen back.
 		const incapableRealized = previewEncoderRealizedSchema.parse({
-			realized_element: "x264enc",
-			mode: "software",
+			realized_element: 'x264enc',
+			mode: 'software',
 		});
 		expect(incapableRealized.selected_element).toBeUndefined();
 		expect(incapableRealized.fallback_reason).toBeUndefined();
 	});
 });
 
-describe("preview contract additive compatibility, both directions", () => {
+describe('preview contract additive compatibility, both directions', () => {
 	const NEW_STATUS = {
-		type: "status" as const,
+		type: 'status' as const,
 		seq: 3,
-		state: "streaming" as const,
+		state: 'streaming' as const,
 		streaming: true,
 		active_encode: {
-			codec: "h265",
-			resolution: "1920x1080",
+			codec: 'h265',
+			resolution: '1920x1080',
 			framerate: 29.97,
 		},
 		preview_encoder_realized: {
-			selected_element: "mpph264enc",
-			realized_element: "x264enc",
-			mode: "software" as const,
-			fallback_reason: { code: "property-failure" as const, property: "bps" },
+			selected_element: 'mpph264enc',
+			realized_element: 'x264enc',
+			mode: 'software' as const,
+			fallback_reason: { code: 'property-failure' as const, property: 'bps' },
 		},
 	};
 
-	test("old-producer → new-consumer: a pre-triple status parses unchanged", () => {
+	test('old-producer → new-consumer: a pre-triple status parses unchanged', () => {
 		const parsed = statusEventSchema.parse({
-			type: "status",
+			type: 'status',
 			seq: 4,
-			state: "streaming",
+			state: 'streaming',
 			streaming: true,
-			active_input: "video0",
-			active_profile: "balanced",
+			active_input: 'video0',
+			active_profile: 'balanced',
 			active_encode: {
-				codec: "h264",
-				resolution: "1280x720",
+				codec: 'h264',
+				resolution: '1280x720',
 				framerate: 30,
 			},
 		});
 		expect(parsed.preview_encoder_realized).toBeUndefined();
-		expect(parsed.active_encode?.codec).toBe("h264");
+		expect(parsed.active_encode?.codec).toBe('h264');
 		// Lossless: re-parse is stable, so the absence is not filled in on a round trip.
 		expect(statusEventSchema.parse(parsed)).toEqual(parsed);
 	});
 
-	test("old-producer → new-consumer: pre-triple capabilities and reload parse", () => {
+	test('old-producer → new-consumer: pre-triple capabilities and reload parse', () => {
 		const caps = getCapabilitiesResultSchema.parse({
 			platform: {
 				supports_h265: true,
 				hardware_accelerated: true,
-				max_resolution: "1920x1080",
+				max_resolution: '1920x1080',
 			},
 			encoder: {
-				codecs: ["h264"],
-				bitrate_range: { min: 500, max: 6000, unit: "kbps" },
+				codecs: ['h264'],
+				bitrate_range: { min: 500, max: 6000, unit: 'kbps' },
 			},
 			sources: [],
 			preview: { enabled: true, port: 9997, bound: true },
@@ -965,26 +920,23 @@ describe("preview contract additive compatibility, both directions", () => {
 		expect(reload.preview_encode).toBeUndefined();
 	});
 
-	test("new-producer → old-consumer: a pre-triple status schema strips the new key", () => {
+	test('new-producer → old-consumer: a pre-triple status schema strips the new key', () => {
 		// A consumer that only knows the pre-triple status shape. Zod strips unknown
 		// keys, so the addition is dropped, never a parse failure.
 		const status_pre_triple = z.object({
-			type: z.literal("status"),
+			type: z.literal('status'),
 			seq: z.number().int().nonnegative(),
 			state: streamStateSchema,
 			streaming: z.boolean(),
 			active_encode: activeEncodeSchema.optional(),
 		});
-		const parsed = status_pre_triple.parse(NEW_STATUS) as Record<
-			string,
-			unknown
-		>;
-		expect(parsed.state).toBe("streaming");
+		const parsed = status_pre_triple.parse(NEW_STATUS) as Record<string, unknown>;
+		expect(parsed.state).toBe('streaming');
 		expect(parsed.active_encode).toEqual(NEW_STATUS.active_encode);
 		expect(parsed.preview_encoder_realized).toBeUndefined();
 	});
 
-	test("new-producer → old-consumer: pre-triple caps/reload schemas strip theirs", () => {
+	test('new-producer → old-consumer: pre-triple caps/reload schemas strip theirs', () => {
 		const preview_pre_triple = z.object({
 			enabled: z.boolean(),
 			port: z.number().int().optional(),
@@ -1000,41 +952,35 @@ describe("preview contract additive compatibility, both directions", () => {
 		expect(preview.preview_hw_capability).toBeUndefined();
 
 		const reload_pre_triple = z.object({
-			bitrate: z
-				.object({ max_bitrate: z.number().int().optional() })
-				.optional(),
+			bitrate: z.object({ max_bitrate: z.number().int().optional() }).optional(),
 		});
 		const reload = reload_pre_triple.parse({
 			bitrate: { max_bitrate: 6000 },
-			preview_encode: "hardware",
+			preview_encode: 'hardware',
 		}) as Record<string, unknown>;
 		expect(reload.preview_encode).toBeUndefined();
 	});
 
-	test("the committed conformance fixtures carry the triple end to end", () => {
-		const status = JSON.parse(
-			readFileSync(join(FIXTURES_DIR, "event.status.json"), "utf8"),
-		) as { params: unknown };
+	test('the committed conformance fixtures carry the triple end to end', () => {
+		const status = JSON.parse(readFileSync(join(FIXTURES_DIR, 'event.status.json'), 'utf8')) as {
+			params: unknown;
+		};
 		const parsedStatus = statusEventSchema.parse(status.params);
 		expect(parsedStatus.preview_encoder_realized).toEqual({
-			selected_element: "mpph264enc",
-			realized_element: "x264enc",
-			mode: "software",
-			fallback_reason: { code: "property-failure", property: "rc-mode" },
+			selected_element: 'mpph264enc',
+			realized_element: 'x264enc',
+			mode: 'software',
+			fallback_reason: { code: 'property-failure', property: 'rc-mode' },
 		});
 
 		const caps = getCapabilitiesResultSchema.parse(
-			JSON.parse(
-				readFileSync(join(FIXTURES_DIR, "get-capabilities.result.json"), "utf8"),
-			),
+			JSON.parse(readFileSync(join(FIXTURES_DIR, 'get-capabilities.result.json'), 'utf8')),
 		);
 		expect(caps.preview?.preview_hw_capability).toBe(true);
 
 		const reload = reloadConfigParamsSchema.parse(
-			JSON.parse(
-				readFileSync(join(FIXTURES_DIR, "reload-config.params.json"), "utf8"),
-			),
+			JSON.parse(readFileSync(join(FIXTURES_DIR, 'reload-config.params.json'), 'utf8')),
 		);
-		expect(reload.preview_encode).toBe("hardware");
+		expect(reload.preview_encode).toBe('hardware');
 	});
 });

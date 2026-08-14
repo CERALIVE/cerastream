@@ -1,11 +1,11 @@
-import { z } from "zod";
-import { PROTOCOL_VERSION } from "./constants.js";
+import { z } from 'zod';
+import { PROTOCOL_VERSION } from './constants.js';
 
 // JSON-RPC 2.0 envelope, newline-delimited over the control UDS (ADR-0002 §2,
 // schema.md "Envelope"). The JSON shape on the wire is the contract — not any
 // Rust serde type.
 
-export const jsonrpcVersion = z.literal("2.0");
+export const jsonrpcVersion = z.literal('2.0');
 export const requestId = z.union([z.number().int(), z.string()]);
 export type RequestId = z.infer<typeof requestId>;
 
@@ -42,7 +42,7 @@ export type RpcError = z.infer<typeof rpcErrorSchema>;
 // ---- event: server → client, no id ----
 export const rpcEventSchema = z.object({
 	jsonrpc: jsonrpcVersion,
-	method: z.literal("event"),
+	method: z.literal('event'),
 	params: z
 		.object({
 			type: z.string(), // event type (see events.ts)

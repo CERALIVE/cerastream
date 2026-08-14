@@ -51,7 +51,7 @@ jobs:
       # npm (not bun) performs the publish: it speaks OIDC trusted publishing.
       - uses: actions/setup-node@v7
         with:
-          node-version: 24 # Node 24 baseline; trusted publishing needs Node >= 22.14
+          node-version: 26 # Node 26 baseline; trusted publishing needs Node >= 22.14
           registry-url: https://registry.npmjs.org/
 
       - name: Upgrade npm to a trusted-publishing-capable version
@@ -92,6 +92,9 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Typecheck
+        run: bun run typecheck
+
+      - name: Lint (Biome canon)
         run: bun run lint
 
       - name: Test (incl. live engine + conformance both directions)

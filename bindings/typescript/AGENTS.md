@@ -62,6 +62,7 @@ schema there first, then mirror it here in the same change.
 ```bash
 bun install
 bun run typecheck   # tsc --noEmit
+bun run lint        # biome check . (shared @ceralive/biome-config canon)
 bun test            # 6 guard suites (see TESTS); the live-engine suite self-skips
                     # unless an engine binary is present (see below)
 bun run build       # emit dist/
