@@ -14,8 +14,8 @@ use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
 use cerastream_core::graph::{
-    self, config_mapping, AudioCodec, EncodeSpec, GraphSpec, Overrides, PlatformProfile,
-    RealizedGraph, SourceKind, VideoCodec,
+    self, config_mapping, AudioCodec, EncodeSpec, Framerate, GraphSpec, Overrides, PlatformProfile,
+    RealizedGraph, Resolution, SourceKind, VideoCodec,
 };
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec};
@@ -32,6 +32,7 @@ use super::capture::{
 use super::devices::capture_video_devices;
 use super::egress::EgressHandles;
 use super::encode::{map_graph_error, resolved_encode_wire, video_codec_label};
+use super::encoder_probe::{ensure_encoder_survives, EncoderProbeRequest};
 use super::hardware::{platform_profile, resolve_video_codec};
 use super::pipeline::{attach_appsink, kbps_to_bps_i32};
 use super::probe::probe_gop;
@@ -155,6 +156,14 @@ impl Engine {
                 if log_reason != "passthrough-off" {
                     eprintln!("video passthrough resolved to transcode: {log_reason}");
                 }
+                // Only the transcode path has an encoder to survive; a passthrough
+                // session never initializes one.
+                ensure_encoder_survives(EncoderProbeRequest {
+                    platform: self.platform,
+                    codec: resolved.video,
+                    resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
+                    framerate: resolved.overrides.framerate.unwrap_or(Framerate::F30),
+                })?;
                 self.build_transcode_session(params, resolved, gop_probe_outcome, gop_probe_ms)
             }
         }

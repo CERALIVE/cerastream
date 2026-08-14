@@ -51,6 +51,7 @@ use cerastream_transport::{Transport, TransportConfig, TransportError};
 
 use crate::spool::DiskSpool;
 
+mod encoder_probe;
 mod preview;
 mod preview_leg;
 mod preview_publish;
