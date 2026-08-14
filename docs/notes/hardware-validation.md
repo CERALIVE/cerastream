@@ -392,9 +392,12 @@ zero gaps over 25 ms); on the Orange Pi the same measurement was clean for the f
 measured window). Zero decode errors on the Orange Pi's full 62.6 s file; the Rock's one
 decode error was the truncated trailing frame at teardown, outside the 60 s bar.
 
-**H.265 — real, ffprobe-confirmed, decodable HEVC at the same mode, after two fixes.**
-At the same 4K59.94 mode, H.265 also now produces genuine decodable HEVC — but only
-after two separate fixes landed during this campaign, in two different repos:
+**H.265 — the encoder itself now produces genuine decodable HEVC at the same
+geometry, after two fixes, but this is NOT an end-to-end real-camera pass.** At
+the same 4K59.94 geometry, the RK3588 H.265 encoder now produces genuine decodable
+HEVC — but only after two separate fixes landed during this campaign, in two
+different repos, and the two fixes were validated at two different levels that must
+not be conflated:
 
 - **(a) `cerastream` PR #116 (merged).** Before this fix, an H.265 `start` at 4K59.94
   crashed the whole `cerastream.service` with `status=11/SEGV` — the VEPU580 HAL
@@ -407,20 +410,36 @@ after two separate fixes landed during this campaign, in two different repos:
   stayed `0`, and an H.264 `start` on the same running instance kept working. That
   behavior is confirmed on both the Rock and the Orange Pi.
 - **(b) `rk3588-kernel-patches` PR #9 (merged) — a DIFFERENT, sibling repo, NOT
-  cerastream.** The actual root cause of the VEPU580 H.265 rejection was a kernel driver
-  bug in CeraLive's own `rkvenc` patch series: `0022`'s `req_coverage_check()` (the
-  ioctl-request-coverage guard) refused a well-formed multi-class register write MPP
-  issues for every H.265 encode, because the write spans an interior gap between two
-  adjacent register classes (`SQI`→`SCL`) that the original check treated as a
-  disjoint-run attack shape. PR #9 narrowed the check (accept a multi-run request only
-  when every touched class is spanned *whole*, never clipped) and this narrowing is
-  hardware-verified: H.265 output at 4K59.94 went from 0 bytes to a genuinely decodable
-  HEVC stream (`ffprobe`: `codec_name=hevc`, `3840x2160`, `60000/1001`; a full `ffmpeg`
-  decode exits clean), while H.264 output stayed byte-identical to the pre-fix baseline
-  and the kernel's own malformed-ioctl security-regression suite (`class-overrun` and
-  every other adversarial shape) still rejects exactly as before.
+  cerastream, and validated at the ENCODER level only, on the Rock ONLY, with a
+  SYNTHETIC source.** The actual root cause of the VEPU580 H.265 rejection was a
+  kernel driver bug in CeraLive's own `rkvenc` patch series: `0022`'s
+  `req_coverage_check()` (the ioctl-request-coverage guard) refused a well-formed
+  multi-class register write MPP issues for every H.265 encode, because the write
+  spans an interior gap between two adjacent register classes (`SQI`→`SCL`) that the
+  original check treated as a disjoint-run attack shape. PR #9 narrowed the check
+  (accept a multi-run request only when every touched class is spanned *whole*,
+  never clipped), and this narrowing was verified with a hot-swapped kernel module
+  on the **Rock 5B+ only** — the Orange Pi was never contacted for this fix. The
+  source feeding `mpph265enc` for that verification was **`videotestsrc`, a
+  synthetic GStreamer test pattern, not cerastream's real capture pipeline and not
+  the FX3 camera** (the Rock had no camera attached during this test; the camera
+  was on the Orange Pi, per the source notepad's own words: "Source is
+  `videotestsrc` (no camera on this board — the camera is on the Orange Pi, which
+  was never contacted)"). Under that setup, `mpph265enc` output at 3840×2160@60000/1001
+  went from 0 bytes to a genuinely decodable HEVC stream (`ffprobe`: `codec_name=hevc`,
+  `3840x2160`, `60000/1001`; a full `ffmpeg` decode exits clean), while H.264 output
+  stayed byte-identical to the pre-fix baseline and the kernel's own malformed-ioctl
+  security-regression suite (`class-overrun` and every other adversarial shape) still
+  rejects exactly as before. **This proves the encoder itself is fixed at this exact
+  geometry — it does not prove cerastream's real capture→encode pipeline produces
+  valid H.265 end to end, and it says nothing about the Orange Pi.** Combined with
+  (a)'s real-camera crash-survival proof on both boards, this gives high confidence
+  that the full pipeline would now work end to end for H.265 on both boards once the
+  kernel fix reaches a live image — but that specific real-camera, end-to-end
+  H.265 re-test has **NOT been done**. It is a genuine open follow-up, not something
+  this note can claim as complete; see the scope list below.
 
-**This fix is NOT a cerastream fix, and cerastream's own H.265 path never had a
+**Fix (b) is NOT a cerastream fix, and cerastream's own H.265 path never had a
 defect beyond the crash-survival gap PR #116 closed.** cerastream never mis-programmed
 the encoder; the VEPU580 kernel driver rejected a request MPP userspace was correct to
 issue. Do not read (b) as work done in this repo — it lives entirely in
@@ -443,10 +462,22 @@ the mainline/edge kernel track — that only happened here, in this campaign, on
 **Scope — what this campaign DOES and does NOT validate.** Read this narrowly:
 
 - It validates **exactly one mode** — 4K59.94 (3840×2160 @ 60000/1001) — on the
-  mainline/edge `7.1.7-ceralive-rk3588` kernel track, for **both** codecs, on **two**
-  specific boards (Rock 5B+, Orange Pi 5 Plus).
+  mainline/edge `7.1.7-ceralive-rk3588` kernel track, on **two** specific boards
+  (Rock 5B+, Orange Pi 5 Plus) — but the two codecs were validated to **different
+  depths**, and that difference must not be flattened: H.264 got a full real-camera
+  end-to-end pass (real FX3 signal → cerastream capture → encode → ffprobe-confirmed
+  output) on **both** boards; H.265 got a real-camera end-to-end **crash-survival**
+  pass (typed error, no crash) on **both** boards, plus a **separate, narrower,
+  encoder-only** pass (synthetic `videotestsrc` → `mpph265enc` → ffprobe-confirmed
+  HEVC) on the **Rock only**.
 - It does **not** validate every resolution/framerate combination the platform claims
   to support. Only 4K59.94 was driven through real HDMI-RX capture end to end.
+- It does **not** validate cerastream's real capture→encode pipeline producing valid
+  H.265 output end to end, on either board. The only H.265 encode-level proof
+  (§ "H.265" above, fix (b)) used a synthetic test-pattern source, not the real FX3
+  camera, and ran on the Rock only. Re-running that proof through cerastream's real
+  HDMI-RX capture pipeline, on both boards, once the kernel fix reaches a deployed
+  image, is an explicit open follow-up — not something already covered here.
 - It does **not** validate the **vendor 6.1 kernel** track at all — this campaign never
   touched that kernel; the vendor-kernel row correction above is an inference from
   dated evidence, not a re-run.
