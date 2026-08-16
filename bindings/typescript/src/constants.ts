@@ -3,7 +3,7 @@
 // they are the stable wire/runtime literals every consumer derives from.
 
 /** JSON-RPC handshake protocol major. Bumped only on a breaking schema change. */
-export const PROTOCOL_VERSION = "cerastream-ipc/1" as const;
+export const PROTOCOL_VERSION = 'cerastream-ipc/1' as const;
 
 /**
  * Wire-schema contract version, pinned cross-language with the Rust engine
@@ -13,25 +13,25 @@ export const PROTOCOL_VERSION = "cerastream-ipc/1" as const;
  * additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); this value
  * only moves when the wire schema itself does, in lockstep across both languages.
  */
-export const SCHEMA_VERSION = "0.11.0" as const;
+export const SCHEMA_VERSION = '0.11.0' as const;
 
 /** Runtime dir holding both control + preview sockets. systemd `RuntimeDirectory=cerastream`. */
-export const DEFAULT_IPC_DIR = "/run/cerastream" as const;
+export const DEFAULT_IPC_DIR = '/run/cerastream' as const;
 
 /** Env override for the IPC dir (tests/dev). Defaults to {@link DEFAULT_IPC_DIR}. */
-export const IPC_DIR_ENV = "CERASTREAM_IPC_DIR" as const;
+export const IPC_DIR_ENV = 'CERASTREAM_IPC_DIR' as const;
 
 /** Control-plane socket basename (JSON-RPC 2.0 / NDJSON). */
-export const CONTROL_SOCKET_NAME = "control.sock" as const;
+export const CONTROL_SOCKET_NAME = 'control.sock' as const;
 
 /** Preview socket basename (length-prefixed binary frames). */
-export const PREVIEW_SOCKET_NAME = "preview.sock" as const;
+export const PREVIEW_SOCKET_NAME = 'preview.sock' as const;
 
 /** Default control-plane socket path. */
-export const CONTROL_SOCKET_PATH = "/run/cerastream/control.sock" as const;
+export const CONTROL_SOCKET_PATH = '/run/cerastream/control.sock' as const;
 
 /** Default binary preview socket path. */
-export const PREVIEW_SOCKET_PATH = "/run/cerastream/preview.sock" as const;
+export const PREVIEW_SOCKET_PATH = '/run/cerastream/preview.sock' as const;
 
 /** Per-line framing cap (ADR-0002 §1): an oversized line is a fatal protocol error. */
 export const MAX_LINE_BYTES = 1024 * 1024; // 1 MiB
@@ -57,7 +57,7 @@ export const LATENCY_MAX_MS = 5000;
  * applies it to `SRTO_PACKETFILTER` ONLY against a known FEC-capable receiver.
  * Mirrors the Rust `DEFAULT_FEC_CONFIG`.
  */
-export const DEFAULT_FEC_CONFIG = "fec,layout:staircase,rows:10,cols:10,arq:onreq" as const;
+export const DEFAULT_FEC_CONFIG = 'fec,layout:staircase,rows:10,cols:10,arq:onreq' as const;
 
 /**
  * The v1 SRT receive-profile catalog: the preset ids `get-capabilities`
@@ -66,11 +66,11 @@ export const DEFAULT_FEC_CONFIG = "fec,layout:staircase,rows:10,cols:10,arq:onre
  * to gate which presets the device offers. Mirrors the Rust `SUPPORTED_PROFILES`.
  */
 export const SUPPORTED_PROFILES = [
-	"balanced",
-	"low-latency",
-	"resilient",
-	"classic",
-	"low-latency-fec",
+	'balanced',
+	'low-latency',
+	'resilient',
+	'classic',
+	'low-latency-fec',
 ] as const;
 
 /**
@@ -78,7 +78,7 @@ export const SUPPORTED_PROFILES = [
  * echoed by `get-capabilities` as `profile_catalog_version`. Bumped when the preset
  * set or any preset's meaning changes. Mirrors the Rust `PROFILE_CATALOG_VERSION`.
  */
-export const PROFILE_CATALOG_VERSION = "1.0.0" as const;
+export const PROFILE_CATALOG_VERSION = '1.0.0' as const;
 
 /**
  * Named engine features `get-capabilities` advertises in `features`. This is the
@@ -87,13 +87,13 @@ export const PROFILE_CATALOG_VERSION = "1.0.0" as const;
  * ignores the field) never applies a semantic the caller assumed. Mirrors the
  * Rust `ENGINE_FEATURES`.
  */
-export const ENGINE_FEATURES = ["video-passthrough", "input-mode"] as const;
+export const ENGINE_FEATURES = ['video-passthrough', 'input-mode'] as const;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */
-export const CERASTREAM_BIN = "cerastream" as const;
+export const CERASTREAM_BIN = 'cerastream' as const;
 
 // ---- config defaults (mirror ceracoder, the engine being replaced) ----
 export const DEFAULT_MIN_BITRATE = 300; // kbps
 export const DEFAULT_MAX_BITRATE = 6000; // kbps
 export const DEFAULT_SRT_LATENCY = 2000; // ms
-export const DEFAULT_BALANCER = "adaptive" as const;
+export const DEFAULT_BALANCER = 'adaptive' as const;

@@ -1,8 +1,5 @@
-import { z } from "zod";
-import {
-	processErrorCodeSchema,
-	processErrorSourceSchema,
-} from "./errors.js";
+import { z } from 'zod';
+import { processErrorCodeSchema, processErrorSourceSchema } from './errors.js';
 import {
 	captureDeviceSchema,
 	configChangePhaseSchema,
@@ -11,7 +8,7 @@ import {
 	previewEncodeFallbackSchema,
 	previewEncodeModeSchema,
 	streamStateSchema,
-} from "./types.js";
+} from './types.js';
 
 // Server → client `event` notifications, delivered after `subscribe-events`
 // (schema.md "Events"). Each event is the inner `params` of an rpcEventSchema:
@@ -63,9 +60,7 @@ export const previewEncoderRealizedSchema = z.object({
 	mode: previewEncodeModeSchema, // the encoder family actually realized — never the request
 	fallback_reason: previewEncodeFallbackSchema.optional(), // why a hardware request is in software; absent is the normal case
 });
-export type PreviewEncoderRealized = z.infer<
-	typeof previewEncoderRealizedSchema
->;
+export type PreviewEncoderRealized = z.infer<typeof previewEncoderRealizedSchema>;
 
 /**
  * `status` event — stream state change + heartbeat. The trailing fields are
@@ -80,7 +75,7 @@ export type PreviewEncoderRealized = z.infer<
  * preview branch.
  */
 export const statusEventSchema = z.object({
-	type: z.literal("status"),
+	type: z.literal('status'),
 	seq,
 	state: streamStateSchema,
 	streaming: z.boolean(),
@@ -102,7 +97,7 @@ export type StatusEvent = z.infer<typeof statusEventSchema>;
  * `"audio"`.
  */
 export const switchEventSchema = z.object({
-	type: z.literal("switch"),
+	type: z.literal('switch'),
 	seq,
 	active_input: z.string(),
 	mode: inputModeSchema,
@@ -114,9 +109,9 @@ export type SwitchEvent = z.infer<typeof switchEventSchema>;
 
 /** `device` event — a GstDeviceMonitor hotplug add/remove. */
 export const deviceEventSchema = z.object({
-	type: z.literal("device"),
+	type: z.literal('device'),
 	seq,
-	change: z.enum(["added", "removed"]),
+	change: z.enum(['added', 'removed']),
 	device: captureDeviceSchema,
 });
 /** Payload of a {@link deviceEventSchema} event. */
@@ -124,7 +119,7 @@ export type DeviceEvent = z.infer<typeof deviceEventSchema>;
 
 /** `bitrate` event — the adaptive controller adjusted the encode bitrate. */
 export const bitrateEventSchema = z.object({
-	type: z.literal("bitrate"),
+	type: z.literal('bitrate'),
 	seq,
 	current_bitrate: z.number().int(),
 	max_bitrate: z.number().int(),
@@ -134,7 +129,7 @@ export type BitrateEvent = z.infer<typeof bitrateEventSchema>;
 
 /** `srt-stats` event — periodic SRT transport telemetry. */
 export const srtStatsEventSchema = z.object({
-	type: z.literal("srt-stats"),
+	type: z.literal('srt-stats'),
 	seq,
 	rtt_ms: z.number(),
 	send_buffer: z.number().int(),
@@ -148,7 +143,7 @@ export type SrtStatsEvent = z.infer<typeof srtStatsEventSchema>;
  * code; the engine reports facts and CeraUI decides what to surface.
  */
 export const runtimeErrorEventSchema = z.object({
-	type: z.literal("error"),
+	type: z.literal('error'),
 	seq,
 	code: processErrorCodeSchema, // Tier 2 (errors.ts)
 	source: processErrorSourceSchema,
@@ -160,7 +155,7 @@ export type RuntimeErrorEvent = z.infer<typeof runtimeErrorEventSchema>;
 
 /** `preview` event — a preview-session lifecycle/phase change. */
 export const previewEventSchema = z.object({
-	type: z.literal("preview"),
+	type: z.literal('preview'),
 	seq,
 	session_id: z.string(),
 	phase: z.string(),
@@ -179,12 +174,12 @@ export type PreviewEvent = z.infer<typeof previewEventSchema>;
  * Independent of the preview-scoped `audio-level` WebSocket frame.
  */
 export const audioLevelEventSchema = z.object({
-	type: z.literal("audio-level"),
+	type: z.literal('audio-level'),
 	seq,
 	source: z
 		.object({
 			identity: z.string().optional(), // reboot-stable device id (Todo 20 stable_id)
-			owner: z.enum(["sidecar", "streaming"]),
+			owner: z.enum(['sidecar', 'streaming']),
 		})
 		.optional(),
 	channels: z.number().int().nonnegative().optional(),
@@ -192,7 +187,7 @@ export const audioLevelEventSchema = z.object({
 	peak_db: z.array(z.number()).optional(),
 	floor_db: z.number().optional(),
 	unavailable: z.literal(true).optional(),
-	reason: z.enum(["device_busy", "no_device", "mode_none", "handoff"]).optional(),
+	reason: z.enum(['device_busy', 'no_device', 'mode_none', 'handoff']).optional(),
 });
 /** Payload of a {@link audioLevelEventSchema} event. */
 export type AudioLevelEvent = z.infer<typeof audioLevelEventSchema>;
@@ -206,7 +201,7 @@ export type AudioLevelEvent = z.infer<typeof audioLevelEventSchema>;
  * actually advancing", never merely "PLAYING".
  */
 export const configChangeEventSchema = z.object({
-	type: z.literal("config-change"),
+	type: z.literal('config-change'),
 	seq,
 	attempt_id: z.string(),
 	phase: configChangePhaseSchema,
@@ -216,7 +211,7 @@ export const configChangeEventSchema = z.object({
 export type ConfigChangeEvent = z.infer<typeof configChangeEventSchema>;
 
 /** Discriminated union of every v1 event payload (the inner `params`). */
-export const eventParamsSchema = z.discriminatedUnion("type", [
+export const eventParamsSchema = z.discriminatedUnion('type', [
 	statusEventSchema,
 	switchEventSchema,
 	deviceEventSchema,
@@ -231,8 +226,8 @@ export type EventParams = z.infer<typeof eventParamsSchema>;
 
 /** Full event envelope: { jsonrpc, method:"event", params } with typed params. */
 export const cerastreamEventSchema = z.object({
-	jsonrpc: z.literal("2.0"),
-	method: z.literal("event"),
+	jsonrpc: z.literal('2.0'),
+	method: z.literal('event'),
 	params: eventParamsSchema,
 });
 export type CerastreamEvent = z.infer<typeof cerastreamEventSchema>;
@@ -241,15 +236,15 @@ export type CerastreamEvent = z.infer<typeof cerastreamEventSchema>;
  * `audio-level` (Todo 21) and `config-change` (Todo 9) are additive and appended
  * last, preserving the order of every prior topic. */
 export const EVENT_TOPICS = [
-	"status",
-	"switch",
-	"device",
-	"bitrate",
-	"srt-stats",
-	"error",
-	"preview",
-	"audio-level",
-	"config-change",
+	'status',
+	'switch',
+	'device',
+	'bitrate',
+	'srt-stats',
+	'error',
+	'preview',
+	'audio-level',
+	'config-change',
 ] as const;
 export type EventTopicName = (typeof EVENT_TOPICS)[number];
 
@@ -259,9 +254,9 @@ export const eventSchemas = {
 	switch: switchEventSchema,
 	device: deviceEventSchema,
 	bitrate: bitrateEventSchema,
-	"srt-stats": srtStatsEventSchema,
+	'srt-stats': srtStatsEventSchema,
 	error: runtimeErrorEventSchema,
 	preview: previewEventSchema,
-	"audio-level": audioLevelEventSchema,
-	"config-change": configChangeEventSchema,
+	'audio-level': audioLevelEventSchema,
+	'config-change': configChangeEventSchema,
 } as const;

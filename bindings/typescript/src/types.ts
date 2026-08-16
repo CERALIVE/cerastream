@@ -1,41 +1,36 @@
-import { z } from "zod";
+import { z } from 'zod';
 import {
 	DEFAULT_BALANCER,
 	DEFAULT_MAX_BITRATE,
 	DEFAULT_MIN_BITRATE,
 	DEFAULT_SRT_LATENCY,
-} from "./constants.js";
+} from './constants.js';
 
 // Shared domain enums + the unified engine config. Field names are domain-level
 // (snake_case, matching the ceracoder config convention) — never engine
 // internals (schema.md "Conventions").
 
-export const streamStateSchema = z.enum([
-	"idle",
-	"starting",
-	"streaming",
-	"stopping",
-]);
+export const streamStateSchema = z.enum(['idle', 'starting', 'streaming', 'stopping']);
 export type StreamState = z.infer<typeof streamStateSchema>;
 
-export const inputModeSchema = z.enum(["manual", "auto"]);
+export const inputModeSchema = z.enum(['manual', 'auto']);
 export type InputMode = z.infer<typeof inputModeSchema>;
 
 // re-used from ceracoder (schema.md §"v1 messages" shared fragments)
-export const balancerAlgorithmSchema = z.enum(["adaptive", "fixed", "aimd"]);
+export const balancerAlgorithmSchema = z.enum(['adaptive', 'fixed', 'aimd']);
 export type BalancerAlgorithm = z.infer<typeof balancerAlgorithmSchema>;
 
-export const mediaClassSchema = z.enum(["video", "audio"]);
+export const mediaClassSchema = z.enum(['video', 'audio']);
 export type MediaClass = z.infer<typeof mediaClassSchema>;
 
-export const previewTierSchema = z.enum(["webcodecs", "webrtc"]);
+export const previewTierSchema = z.enum(['webcodecs', 'webrtc']);
 export type PreviewTier = z.infer<typeof previewTierSchema>;
 
 // Which encoder the LIVE preview branch uses. Set through `reload-config`
 // (additive) and reported back as the ACTIVE mode on stream status. Applies to
 // the NEXT stream session: the preview encoder is fixed when a session graph is
 // built, so this never swaps an encoder mid-stream.
-export const previewEncodeModeSchema = z.enum(["software", "hardware"]);
+export const previewEncodeModeSchema = z.enum(['software', 'hardware']);
 export type PreviewEncodeMode = z.infer<typeof previewEncodeModeSchema>;
 
 // Why a `hardware` preview request is encoding in software anyway — a tagged
@@ -45,44 +40,44 @@ export type PreviewEncodeMode = z.infer<typeof previewEncodeModeSchema>;
 // plugin does not take `rc-mode`". ABSENT is the normal case (software was
 // chosen, hardware was delivered, or the board never offered the toggle) — there
 // is deliberately no `{code:"none"}` sentinel.
-export const previewEncodeFallbackSchema = z.discriminatedUnion("code", [
-	z.object({ code: z.literal("factory-missing") }),
-	z.object({ code: z.literal("property-failure"), property: z.string() }),
+export const previewEncodeFallbackSchema = z.discriminatedUnion('code', [
+	z.object({ code: z.literal('factory-missing') }),
+	z.object({ code: z.literal('property-failure'), property: z.string() }),
 ]);
 export type PreviewEncodeFallback = z.infer<typeof previewEncodeFallbackSchema>;
 
 // Requested egress video codec (0.4.0, additive). Absent ⇒ the engine picks its
 // platform default. Wire values are the codec id strings the encoder caps also
 // advertise ("h264"/"h265") — never an encoder element name.
-export const videoCodecSchema = z.enum(["h264", "h265"]);
+export const videoCodecSchema = z.enum(['h264', 'h265']);
 export type VideoCodec = z.infer<typeof videoCodecSchema>;
 
 // Same-codec passthrough policy (0.5.0, additive). Absent ⇒ "auto". "auto" =
 // passthrough only when adaptive bitrate is inactive and eligibility holds;
 // "force" = passthrough whenever eligible (typed start failure otherwise);
 // "off" = always transcode. See schema.md and the engine's layer-C matrix.
-export const videoPassthroughSchema = z.enum(["auto", "force", "off"]);
+export const videoPassthroughSchema = z.enum(['auto', 'force', 'off']);
 export type VideoPassthrough = z.infer<typeof videoPassthroughSchema>;
 
 // Which surface owns the running bitrate, reported additively on a set-bitrate /
 // reload-config response (0.5.0). "encoder" = applied; "source-fixed" = a
 // passthrough graph fixes the bitrate at the source, so the request was NOT
 // applied (paired with reason "passthrough").
-export const bitrateControlSchema = z.enum(["encoder", "source-fixed"]);
+export const bitrateControlSchema = z.enum(['encoder', 'source-fixed']);
 export type BitrateControl = z.infer<typeof bitrateControlSchema>;
 
 // Engine-typed capture-device family (0.4.0, additive). CeraUI groups a device
 // by the engine's resolved kind (a UVC/USB dongle is uvc_h264/mjpeg, never
 // mislabeled HDMI). Absent ⇒ CeraUI falls back to a bus/name heuristic.
 export const captureDeviceKindSchema = z.enum([
-	"hdmi",
-	"uvc_h264",
-	"uvc_h265",
-	"mjpeg",
-	"camlink",
-	"audio",
-	"test",
-	"network",
+	'hdmi',
+	'uvc_h264',
+	'uvc_h265',
+	'mjpeg',
+	'camlink',
+	'audio',
+	'test',
+	'network',
 ]);
 export type CaptureDeviceKind = z.infer<typeof captureDeviceKindSchema>;
 
@@ -91,12 +86,7 @@ export type CaptureDeviceKind = z.infer<typeof captureDeviceKindSchema>;
 // from captureDeviceKind: an HDMI-to-USB dongle is kind:uvc_h264 but transport:usb,
 // while the SoC's dedicated HDMI-RX port is transport:hdmi. Absent on a legacy
 // producer or when no hint identifies a transport.
-export const deviceTransportSchema = z.enum([
-	"usb",
-	"hdmi",
-	"bluetooth",
-	"onboard",
-]);
+export const deviceTransportSchema = z.enum(['usb', 'hdmi', 'bluetooth', 'onboard']);
 export type DeviceTransport = z.infer<typeof deviceTransportSchema>;
 
 // Phase of one `change-config` transaction (0.10.0, additive). `applying` is
@@ -106,10 +96,10 @@ export type DeviceTransport = z.infer<typeof deviceTransportSchema>;
 // `rollback_failed` (no rollback was possible, or the one attempt also failed —
 // the engine is idle, which is the truthful terminal state).
 export const configChangePhaseSchema = z.enum([
-	"applying",
-	"applied",
-	"reverted",
-	"rollback_failed",
+	'applying',
+	'applied',
+	'reverted',
+	'rollback_failed',
 ]);
 export type ConfigChangePhase = z.infer<typeof configChangePhaseSchema>;
 
@@ -142,8 +132,8 @@ export const bitrateConfigSchema = z
 	})
 	// Mirrors the Rust dispatch guard: an inverted range can't drive the balancer.
 	.refine((b) => b.min_bitrate <= b.max_bitrate, {
-		message: "min_bitrate must not exceed max_bitrate",
-		path: ["min_bitrate"],
+		message: 'min_bitrate must not exceed max_bitrate',
+		path: ['min_bitrate'],
 	});
 export type BitrateConfig = z.infer<typeof bitrateConfigSchema>;
 
@@ -160,7 +150,7 @@ export type BitrateConfig = z.infer<typeof bitrateConfigSchema>;
 // leg (requires `device`). Absent ⇒ legacy inference from `device`/source kind,
 // so a pre-0.6.0 caller keeps working. Replaces leaking pseudo-source strings
 // (e.g. "No audio") into `device`.
-export const audioModeSchema = z.enum(["none", "default", "device"]);
+export const audioModeSchema = z.enum(['none', 'default', 'device']);
 export type AudioMode = z.infer<typeof audioModeSchema>;
 
 export const audioConfigSchema = z.object({

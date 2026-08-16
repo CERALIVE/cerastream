@@ -1,8 +1,8 @@
-import type { Subprocess } from "bun";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Subprocess } from 'bun';
 
 // Live-engine integration: the TS client drives a REAL Rust control server over
 // the wire — handshake, subscribe, start → set-bitrate → switch-input → stop —
@@ -11,10 +11,10 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 // behind a demo `EngineControl`), or any binary named by CERASTREAM_TEST_ENGINE.
 // If no engine binary is present (Bun-only CI), the suite self-skips.
 
-import { connect, type CerastreamClient } from "../src/client.js";
-import type { EventParams, StatusEvent } from "../src/events.js";
+import { type CerastreamClient, connect } from '../src/client.js';
+import type { EventParams, StatusEvent } from '../src/events.js';
 
-const REPO_ROOT = join(import.meta.dir, "..", "..", "..");
+const REPO_ROOT = join(import.meta.dir, '..', '..', '..');
 
 function resolveEngine(): string | undefined {
 	// CERASTREAM_TEST_ENGINE names a binary that binds the control socket on launch
@@ -25,8 +25,8 @@ function resolveEngine(): string | undefined {
 	const fromEnv = process.env.CERASTREAM_TEST_ENGINE;
 	if (fromEnv && existsSync(fromEnv)) return fromEnv;
 	const candidates = [
-		join(REPO_ROOT, "target", "release", "examples", "ipc-echo-server"),
-		join(REPO_ROOT, "target", "debug", "examples", "ipc-echo-server"),
+		join(REPO_ROOT, 'target', 'release', 'examples', 'ipc-echo-server'),
+		join(REPO_ROOT, 'target', 'debug', 'examples', 'ipc-echo-server'),
 	];
 	return candidates.find((p) => existsSync(p));
 }
@@ -45,23 +45,23 @@ const run = engine ? describe : describe.skip;
 
 // Engine binary resolution: if not found, the suite self-skips via describe.skip
 
-run("client drives the live engine", () => {
+run('client drives the live engine', () => {
 	let ipcDir: string;
 	let proc: Subprocess;
 	let client: CerastreamClient;
 
 	beforeAll(async () => {
-		ipcDir = mkdtempSync(join(tmpdir(), "cerastream-live-"));
+		ipcDir = mkdtempSync(join(tmpdir(), 'cerastream-live-'));
 		proc = Bun.spawn([engine as string], {
 			env: { ...process.env, CERASTREAM_IPC_DIR: ipcDir },
-			stdout: "ignore",
-			stderr: "ignore",
+			stdout: 'ignore',
+			stderr: 'ignore',
 		});
-		const sock = join(ipcDir, "control.sock");
+		const sock = join(ipcDir, 'control.sock');
 		await waitForSocket(sock, 10_000);
 		client = await connect({
 			socketPath: sock,
-			client: "cerastream-live-test/1",
+			client: 'cerastream-live-test/1',
 			autoReconnect: true,
 		});
 	}, 30_000);
@@ -73,68 +73,68 @@ run("client drives the live engine", () => {
 		rmSync(ipcDir, { recursive: true, force: true });
 	}, 15_000);
 
-	test("hello handshake negotiates the protocol", () => {
-		expect(client.hello.protocol).toBe("cerastream-ipc/1");
-		expect(typeof client.hello.engine_version).toBe("string");
-		expect(typeof client.hello.schema_version).toBe("string");
+	test('hello handshake negotiates the protocol', () => {
+		expect(client.hello.protocol).toBe('cerastream-ipc/1');
+		expect(typeof client.hello.engine_version).toBe('string');
+		expect(typeof client.hello.schema_version).toBe('string');
 	});
 
-	test("get-capabilities round-trips the additive capability response", async () => {
+	test('get-capabilities round-trips the additive capability response', async () => {
 		const capabilities = await client.getCapabilities();
 		expect(capabilities.platform.supports_h265).toBe(true);
 		expect(capabilities.sources).toHaveLength(1);
 	});
 
-	test("change-config round-trips a delta over the real Rust dispatcher", async () => {
+	test('change-config round-trips a delta over the real Rust dispatcher', async () => {
 		const result = await client.changeConfig({
-			resolution: "1280x720",
+			resolution: '1280x720',
 			framerate: 30,
 		});
-		expect(result.phase).toBe("applied");
-		expect(result.state).toBe("streaming");
-		expect(typeof result.attempt_id).toBe("string");
+		expect(result.phase).toBe('applied');
+		expect(result.state).toBe('streaming');
+		expect(typeof result.attempt_id).toBe('string');
 	});
 
-	test("an empty delta is refused before it reaches the socket", async () => {
+	test('an empty delta is refused before it reaches the socket', async () => {
 		await expect(client.changeConfig({})).rejects.toThrow();
 	});
 
-	test("subscribe + start → bitrate → switch → stop round-trips", async () => {
+	test('subscribe + start → bitrate → switch → stop round-trips', async () => {
 		const statuses: StatusEvent[] = [];
 		const sub = await client.subscribeEvents(
-			{ topics: ["status", "bitrate", "switch"] },
+			{ topics: ['status', 'bitrate', 'switch'] },
 			(ev: EventParams) => {
-				if (ev.type === "status") statuses.push(ev);
+				if (ev.type === 'status') statuses.push(ev);
 			},
 		);
-		expect(sub.result.subscribed).toContain("status");
+		expect(sub.result.subscribed).toContain('status');
 
 		const started = await client.start({
-			pipeline: "h264_camlink_1080p",
-			srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
+			pipeline: 'h264_camlink_1080p',
+			srt: { host: 'relay.example.com', port: 8890, latency_ms: 2000 },
 			bitrate: {
 				min_bitrate: 500,
 				max_bitrate: 6000,
-				balancer: "adaptive",
+				balancer: 'adaptive',
 			},
 		});
-		expect(["starting", "streaming"]).toContain(started.state);
-		expect(typeof started.session_id).toBe("string");
+		expect(['starting', 'streaming']).toContain(started.state);
+		expect(typeof started.session_id).toBe('string');
 
 		const bitrate = await client.setBitrate({ max_bitrate: 4500 });
 		expect(bitrate.applied.max_bitrate).toBe(4500);
 
 		const switched = await client.switchInput({
-			input_id: "video0",
-			mode: "manual",
+			input_id: 'video0',
+			mode: 'manual',
 		});
-		expect(switched.active_input).toBe("video0");
+		expect(switched.active_input).toBe('video0');
 
-		const devices = await client.listDevices({ media_class: "video" });
+		const devices = await client.listDevices({ media_class: 'video' });
 		expect(Array.isArray(devices.devices)).toBe(true);
 
-		const stopped = await client.stop({ reason: "test-complete" });
-		expect(stopped.state).toBe("idle");
+		const stopped = await client.stop({ reason: 'test-complete' });
+		expect(stopped.state).toBe('idle');
 
 		// The engine heartbeats `status` every 500 ms — prove the event path flows.
 		await new Promise((r) => setTimeout(r, 700));
@@ -142,11 +142,9 @@ run("client drives the live engine", () => {
 		expect(statuses.length).toBeGreaterThan(0);
 	}, 20_000);
 
-	test("rpc errors surface as CerastreamRpcError", async () => {
+	test('rpc errors surface as CerastreamRpcError', async () => {
 		// A second start while a malformed param is sent proves typed validation
 		// rejects before the wire; unknown params shape is caught client-side.
-		await expect(
-			client.setBitrate({ max_bitrate: -1 }),
-		).rejects.toBeDefined();
+		await expect(client.setBitrate({ max_bitrate: -1 })).rejects.toBeDefined();
 	});
 });

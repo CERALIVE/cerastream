@@ -1,5 +1,5 @@
-import type { Socket } from "bun";
-import { MAX_LINE_BYTES } from "./constants.js";
+import type { Socket } from 'bun';
+import { MAX_LINE_BYTES } from './constants.js';
 
 // Bun-native NDJSON transport over a Unix domain socket (ADR-0002 §1–2).
 //
@@ -26,7 +26,7 @@ export interface LineSocketHandlers {
  */
 export class LineSocket {
 	private socket: Socket<undefined> | undefined;
-	private buffer = "";
+	private buffer = '';
 	private bufferedBytes = 0;
 	private handlers: LineSocketHandlers | undefined;
 	private closed = false;
@@ -59,7 +59,7 @@ export class LineSocket {
 	 */
 	send(line: string): void {
 		if (this.closed || !this.socket) {
-			throw new Error("LineSocket.send: socket is not open");
+			throw new Error('LineSocket.send: socket is not open');
 		}
 		this.socket.write(`${line}\n`);
 		this.socket.flush();
@@ -80,17 +80,15 @@ export class LineSocket {
 
 	private onData(chunk: Buffer): void {
 		if (this.closed) return;
-		this.buffer += chunk.toString("utf8");
+		this.buffer += chunk.toString('utf8');
 		this.bufferedBytes += chunk.byteLength;
 
-		let nl = this.buffer.indexOf("\n");
+		let nl = this.buffer.indexOf('\n');
 		if (nl === -1) {
 			// No complete line yet — guard the unbounded-line case (fatal framing error).
 			if (this.bufferedBytes > MAX_LINE_BYTES) {
 				this.fail(
-					new Error(
-						`line exceeded the ${MAX_LINE_BYTES}-byte framing cap (fatal protocol error)`,
-					),
+					new Error(`line exceeded the ${MAX_LINE_BYTES}-byte framing cap (fatal protocol error)`),
 				);
 			}
 			return;
@@ -101,16 +99,14 @@ export class LineSocket {
 			this.buffer = this.buffer.slice(nl + 1);
 			if (line.length > MAX_LINE_BYTES) {
 				this.fail(
-					new Error(
-						`line exceeded the ${MAX_LINE_BYTES}-byte framing cap (fatal protocol error)`,
-					),
+					new Error(`line exceeded the ${MAX_LINE_BYTES}-byte framing cap (fatal protocol error)`),
 				);
 				return;
 			}
 			if (line.length > 0) this.handlers?.onLine(line);
-			nl = this.buffer.indexOf("\n");
+			nl = this.buffer.indexOf('\n');
 		}
-		this.bufferedBytes = Buffer.byteLength(this.buffer, "utf8");
+		this.bufferedBytes = Buffer.byteLength(this.buffer, 'utf8');
 	}
 
 	private fail(err: Error): void {

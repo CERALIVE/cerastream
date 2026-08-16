@@ -209,6 +209,9 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Typecheck
+        run: bun run typecheck
+
+      - name: Lint (Biome canon)
         run: bun run lint
 
       # Bun-only job: the live-engine test self-skips (no engine binary). The

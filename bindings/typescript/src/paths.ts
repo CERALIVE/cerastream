@@ -1,13 +1,13 @@
-import { execSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { execSync } from 'node:child_process';
+import { existsSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import {
 	CERASTREAM_BIN,
 	CONTROL_SOCKET_NAME,
 	DEFAULT_IPC_DIR,
 	IPC_DIR_ENV,
 	PREVIEW_SOCKET_NAME,
-} from "./constants.js";
+} from './constants.js';
 
 // Socket-path + engine-exec helpers (ADR-0002 §3). They resolve the runtime IPC
 // dir from the CERASTREAM_IPC_DIR override (then the explicit arg), defaulting to
@@ -42,9 +42,7 @@ export function getCerastreamExec(execPath?: string): string {
 		if (isFile(execPath)) return execPath;
 		const inDir = join(execPath, CERASTREAM_BIN);
 		if (isFile(inDir)) return inDir;
-		return execPath.endsWith(CERASTREAM_BIN)
-			? execPath
-			: join(execPath, CERASTREAM_BIN);
+		return execPath.endsWith(CERASTREAM_BIN) ? execPath : join(execPath, CERASTREAM_BIN);
 	}
 	const onPath = findInPath(CERASTREAM_BIN);
 	if (onPath) return onPath;
@@ -64,10 +62,10 @@ function isFile(p: string): boolean {
 function findInPath(name: string): string | undefined {
 	try {
 		const out = execSync(`command -v ${name}`, {
-			encoding: "utf-8",
-			stdio: ["pipe", "pipe", "pipe"],
+			encoding: 'utf-8',
+			stdio: ['pipe', 'pipe', 'pipe'],
 		}).trim();
-		const first = out.split("\n")[0]?.trim();
+		const first = out.split('\n')[0]?.trim();
 		if (first && existsSync(first)) return first;
 	} catch {
 		// not found on PATH
@@ -75,4 +73,4 @@ function findInPath(name: string): string | undefined {
 	return undefined;
 }
 
-export { DEFAULT_IPC_DIR, CONTROL_SOCKET_NAME, PREVIEW_SOCKET_NAME };
+export { CONTROL_SOCKET_NAME, DEFAULT_IPC_DIR, PREVIEW_SOCKET_NAME };
