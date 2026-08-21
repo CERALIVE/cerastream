@@ -59,12 +59,15 @@ aarch64 cross-build uses BuildKit's GHA layer cache. Release cache eviction rema
 dispatch-only and grants Actions write permission only to its two quota jobs.
 
 The TypeScript bindings (`@ceralive/cerastream`, the public IPC contract) build and
-test with Bun:
+test with the exact Bun **1.4.0** runtime declared in their `packageManager` field:
 
 ```bash
 cd bindings/typescript
 bun install
+bun run lint
+bun run typecheck
 bun test
+bun run build
 ```
 
 ## Versioning
