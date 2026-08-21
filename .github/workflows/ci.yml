@@ -195,7 +195,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.4.0"
 
       - name: Cache Bun install
         uses: actions/cache@v6
@@ -246,7 +246,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.4.0"
 
       - name: Cache Bun install
         uses: actions/cache@v6

@@ -84,8 +84,12 @@ cargo nextest run --all          # PRIMARY runner — unit tests + fixture integ
 cargo test --all                 # FALLBACK runner (also runs doctests; nextest does not)
 cargo clippy -- -D warnings
 cargo fmt --check
-cd bindings/typescript && bun install && bun test
+cd bindings/typescript && bun install && bun run lint && bun run typecheck && bun test && bun run build
 ```
+
+The npm-published TypeScript bindings pin Bun **1.4.0** in `packageManager`; use that
+runtime locally and in CI. `@types/bun` deliberately follows the newest published
+typings release rather than the runtime pin because its release cadence can lag Bun.
 
 **Test runner: cargo-nextest (Task 24).** `cargo nextest run --all` is the primary
 test runner; it executes each test in its own process and schedules all test
