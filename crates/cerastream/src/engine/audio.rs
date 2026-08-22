@@ -1,5 +1,10 @@
 //! Program audio branch (device<->silence switch), audio-leg assembly, and the
 //! health actuator loop, extracted from the engine facade (E5, no behavior change).
+//!
+//! The device-open pre-flight — the bounded ALSA probe and the typed
+//! `audio-device-unavailable:` failure it produces — lives in [`preflight`]: it runs
+//! before any program pipeline exists and shares no state with the three concerns
+//! above, so it is re-exported here rather than written here.
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,21 +17,43 @@ use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
 use cerastream_core::graph::AudioCodec;
+use cerastream_core::sources::AlsaPcmSpec;
 use cerastream_core::switching::{DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS};
 use cerastream_ipc::error::EngineError;
 
 use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 
-mod alsa_retry;
+mod preflight;
 
 use super::encode::{link, make, set_audio_delay_signed};
 use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
-use alsa_retry::{retry_while_unavailable, ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_WINDOW};
+
+pub(crate) use preflight::probe_alsa_open;
 
 /// Switch-pad id of the silence companion leg (`switch-audio` targets it, and the
 /// actuator names it on failover).
 pub(crate) const AUDIO_SILENCE_LEG_ID: &str = "silence";
+
+const OPAQUE_REBUILD_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct FailureLogLimiter {
+    last: Option<Instant>,
+}
+
+impl FailureLogLimiter {
+    fn should_emit(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < OPAQUE_REBUILD_LOG_INTERVAL)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
 
 /// A device⇄silence audio `fallbackswitch` branch owned by the PROGRAM pipeline
 /// and feeding an `mpegtsmux` request pad. The health actuator reads the device
@@ -42,6 +69,7 @@ pub(crate) struct ProgramAudioBranch {
     device_head: gst::Element,
     alsasrc: gst::Element,
     active: AudioLeg,
+    rebuild_failure_log: Option<FailureLogLimiter>,
 }
 
 impl ProgramAudioBranch {
@@ -104,6 +132,16 @@ impl ProgramAudioBranch {
             .map_err(|e| EngineError::Internal(format!("sync rebuilt alsasrc: {e}")))?;
         self.alsasrc = src;
         Ok(())
+    }
+
+    fn report_rebuild_failure(&mut self, error: &EngineError, now: Instant) {
+        let emit = self
+            .rebuild_failure_log
+            .as_mut()
+            .is_none_or(|limiter| limiter.should_emit(now));
+        if emit {
+            eprintln!("audio device rebuild failed: {error}");
+        }
     }
 }
 
@@ -312,58 +350,9 @@ pub(crate) fn attach_device_audio(
         device_head,
         alsasrc,
         active: AudioLeg::Device,
+        rebuild_failure_log: matches!(AlsaPcmSpec::classify(device), AlsaPcmSpec::Opaque(_))
+            .then(FailureLogLimiter::default),
     })
-}
-
-/// Pre-flight whether `device` can be opened for capture, bounded, retrying a
-/// busy device across [`ALSA_BUSY_RETRY_WINDOW`] so the engine's own idle-meter
-/// handoff is never mistaken for an invalid configuration.
-pub(crate) fn probe_alsa_open(device: &str, timeout: Duration) -> Result<(), EngineError> {
-    retry_while_unavailable(ALSA_BUSY_RETRY_WINDOW, ALSA_BUSY_RETRY_INTERVAL, || {
-        probe_alsa_open_once(device, timeout)
-    })
-}
-
-/// One bounded open attempt. A busy/absent device (or a missing `alsasrc`) is an
-/// ALSA `ResourceError`, which becomes the typed `audio-device-unavailable:`
-/// start failure — never a silently audio-less stream. `Ok(())` means the device
-/// opened and reached PLAYING.
-fn probe_alsa_open_once(device: &str, timeout: Duration) -> Result<(), EngineError> {
-    let pipeline = gst::Pipeline::new();
-    let src = make("alsasrc")?;
-    src.set_property("device", device);
-    let sink = make("fakesink")?;
-    sink.set_property("sync", false);
-    sink.set_property("async", false);
-    pipeline
-        .add_many([&src, &sink])
-        .map_err(|e| EngineError::Internal(format!("add alsa probe: {e}")))?;
-    link(&src, &sink)?;
-
-    let outcome = (|| {
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|_| audio_device_unavailable(device))?;
-        let (res, cur, _) = pipeline.state(gst::ClockTime::from_mseconds(
-            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-        ));
-        if res.is_ok() && cur == gst::State::Playing {
-            return Ok(());
-        }
-        Err(audio_device_unavailable(device))
-    })();
-    let _ = pipeline.set_state(gst::State::Null);
-    outcome
-}
-
-/// The typed, machine-stable audio-open failure — `cerastream.params.invalid`
-/// with the stable `audio-device-unavailable:` prefix (the frozen `EngineError`
-/// enum cannot gain a variant within the protocol major; the prefix is the wire
-/// contract CeraUI matches on).
-pub(crate) fn audio_device_unavailable(device: &str) -> EngineError {
-    EngineError::ParamsInvalid(format!(
-        "audio-device-unavailable: ALSA capture device '{device}' is busy or unavailable"
-    ))
 }
 
 /// The session-owned actuator loop: poll the device leg's health every 250 ms and
@@ -385,10 +374,27 @@ pub(crate) fn audio_actuator_loop(branch: Arc<Mutex<ProgramAudioBranch>>, stop: 
             AudioAction::SelectSilence => branch.lock().select(AudioLeg::Silence),
             AudioAction::SelectDevice => branch.lock().select(AudioLeg::Device),
             AudioAction::RebuildDevice => {
-                if let Err(e) = branch.lock().rebuild() {
-                    eprintln!("audio device rebuild failed: {e}");
+                let mut branch = branch.lock();
+                if let Err(error) = branch.rebuild() {
+                    branch.report_rebuild_failure(&error, Instant::now());
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod failure_log_tests {
+    use super::*;
+
+    #[test]
+    fn opaque_rebuild_failures_are_rate_limited_beyond_the_retry_cadence() {
+        let start = Instant::now();
+        let mut limiter = FailureLogLimiter::default();
+
+        assert!(limiter.should_emit(start));
+        assert!(!limiter.should_emit(start + Duration::from_secs(3)));
+        assert!(!limiter.should_emit(start + Duration::from_secs(27)));
+        assert!(limiter.should_emit(start + OPAQUE_REBUILD_LOG_INTERVAL));
     }
 }

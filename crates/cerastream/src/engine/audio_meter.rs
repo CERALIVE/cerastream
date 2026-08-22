@@ -27,7 +27,7 @@ use cerastream_ipc::events::Event;
 use self::demotion::Live;
 use self::reservation::Reservation;
 use super::meter_bridge::{drain_events, observation_to_event};
-use super::meter_select::{alsa_card_key, select_idle_candidates, MeterTarget};
+use super::meter_select::{alsa_card_key, select_idle_candidates, MeterTarget, MeterTargetKind};
 
 /// How the coordinator realizes the idle sidecar for a device. Abstracted behind a
 /// trait so the *selection* policy is exercised against a fake ALSA device — the
@@ -118,12 +118,31 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// Move the operator's selected card to the head of the candidate list. Only
     /// the ORDER changes — `reconcile` still walks the list and skips a demoted
     /// entry, so this cannot pin the meter to a card that delivers nothing.
-    fn preferred_first(&self, candidates: &mut [MeterTarget]) {
+    fn preferred_first(&self, candidates: &mut Vec<MeterTarget>) {
         let Some(preferred) = self.preferred.as_deref() else {
             return;
         };
-        let wanted = alsa_card_key(preferred);
-        candidates.sort_by_key(|c| alsa_card_key(&c.device) != wanted);
+        match cerastream_core::sources::AlsaPcmSpec::classify(preferred) {
+            cerastream_core::sources::AlsaPcmSpec::Card { card_id, .. } => {
+                let wanted = alsa_card_key(preferred)
+                    .expect("AlsaPcmSpec classified this preference as a physical card");
+                debug_assert_eq!(wanted, card_id);
+                candidates.sort_by_key(|candidate| match &candidate.kind {
+                    MeterTargetKind::Card {
+                        card_id: candidate_id,
+                    } => candidate_id != &wanted,
+                    MeterTargetKind::Opaque => true,
+                });
+            }
+            cerastream_core::sources::AlsaPcmSpec::Opaque(device) => {
+                if !candidates
+                    .iter()
+                    .any(|candidate| candidate.device == device)
+                {
+                    candidates.insert(0, MeterTarget::opaque(device));
+                }
+            }
+        }
     }
 
     /// The ALSA device the program pipeline opened for the session that is starting,
@@ -172,10 +191,10 @@ impl<F: SidecarFactory> AudioMeter<F> {
             self.streaming_identity = None;
             return;
         };
-        let wanted = alsa_card_key(device);
+        let wanted = cerastream_core::sources::AlsaPcmSpec::classify(device);
         self.streaming_identity = candidates
             .iter()
-            .find(|c| alsa_card_key(&c.device) == wanted)
+            .find(|candidate| candidate.same_endpoint(wanted.device()))
             .and_then(|c| c.identity.clone());
     }
 
@@ -600,6 +619,58 @@ mod tests {
     }
 
     const DJI: &str = "hw:CARD=DJIPocket3";
+    const BLUEALSA: &str = "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco";
+
+    #[test]
+    fn opaque_pcm_survives_hotplug_and_the_full_stream_lease_cycle() {
+        use crate::audio::{AudioAction, AudioActuator};
+
+        let t0 = Instant::now();
+        let empty = registry(&[], t0);
+        let changed_cards = registry(&[("a-mini", "MINI")], t0);
+        let (mut meter, opened, held) = meter_and_held(
+            FakeFactory::default()
+                .with(BLUEALSA, Card::Producing)
+                .with("hw:CARD=MINI", Card::Producing),
+        );
+        meter.set_preferred_device(Some(BLUEALSA.to_string()));
+
+        meter.tick(&empty, t0);
+        assert_eq!(&*held.borrow(), &BTreeSet::from([BLUEALSA.to_string()]));
+        meter.tick(&changed_cards, t0 + TICK);
+        assert_eq!(
+            *opened.borrow(),
+            vec![BLUEALSA.to_string()],
+            "physical-card hotplug must not evict or reopen an opaque target"
+        );
+
+        meter
+            .begin_stream(Some(BLUEALSA), t0 + TICK * 2)
+            .expect("opaque sidecar releases");
+        assert!(held.borrow().is_empty(), "program may now take the PCM");
+        assert!(held.borrow_mut().insert(BLUEALSA.to_string()));
+        meter.set_streaming_device(Some(BLUEALSA.to_string()));
+        meter.confirm_stream(true, t0 + TICK * 2);
+
+        let mut actuator = AudioActuator::new();
+        assert_eq!(actuator.poll(false, 0), AudioAction::None);
+        assert_eq!(actuator.poll(false, 1000), AudioAction::SelectSilence);
+        assert_eq!(actuator.poll(false, 4000), AudioAction::RebuildDevice);
+        assert_eq!(actuator.poll(true, 4500), AudioAction::None);
+        assert_eq!(actuator.poll(true, 6500), AudioAction::SelectDevice);
+
+        meter.stream_stopping(t0 + TICK * 3);
+        assert!(held.borrow_mut().remove(BLUEALSA));
+        meter.set_streaming_device(None);
+        meter.stream_released(t0 + TICK * 4);
+
+        assert_eq!(&*held.borrow(), &BTreeSet::from([BLUEALSA.to_string()]));
+        assert_eq!(
+            *opened.borrow(),
+            vec![BLUEALSA.to_string()],
+            "the same sidecar identity is reacquired without rebuilding the coordinator"
+        );
+    }
 
     /// The board's own failure, as a fixture. The idle meter holds the DJI receiver,
     /// the operator starts a stream that needs the same card, and the meter is ticked

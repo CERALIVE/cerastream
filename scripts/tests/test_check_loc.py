@@ -139,11 +139,22 @@ class PathAndGeneratedExclusion(unittest.TestCase):
 
 class ThresholdBoundaries(unittest.TestCase):
     def test_classify_thresholds(self):
-        # WARN >300, FAIL >400; 400 PASSES (explicit, no off-by-one).
-        self.assertEqual(check_loc.classify_pure(300), "ok")
-        self.assertEqual(check_loc.classify_pure(301), "warn")
-        self.assertEqual(check_loc.classify_pure(400), "warn")
-        self.assertEqual(check_loc.classify_pure(401), "fail")
+        # Derived from the constants, never hardcoded: what this pins is the
+        # STRICTLY-GREATER boundary (a file exactly AT a threshold passes it), so
+        # retuning WARN/FAIL can never silently reintroduce an off-by-one here.
+        warn = check_loc.WARN_THRESHOLD
+        fail = check_loc.FAIL_THRESHOLD
+        self.assertLess(warn, fail, "the warn threshold must sit below the fail threshold")
+        self.assertEqual(check_loc.classify_pure(warn), "ok")
+        self.assertEqual(check_loc.classify_pure(warn + 1), "warn")
+        self.assertEqual(check_loc.classify_pure(fail), "warn")
+        self.assertEqual(check_loc.classify_pure(fail + 1), "fail")
+
+    def test_thresholds_are_the_documented_values(self):
+        # The gate's numbers are a published contract (AGENTS.md, README.md, the
+        # register header); pin them so a retune has to update the docs with it.
+        self.assertEqual(check_loc.WARN_THRESHOLD, 750)
+        self.assertEqual(check_loc.FAIL_THRESHOLD, 1000)
 
 
 if __name__ == "__main__":

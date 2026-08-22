@@ -14,7 +14,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::engine::meter_select::alsa_card_key;
+use cerastream_core::sources::AlsaPcmSpec;
 
 use super::{AudioMeter, SidecarFactory};
 
@@ -111,9 +111,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
 
     /// Whether `device` names the card a reservation holds.
     pub(super) fn is_reserved(&self, device: &str) -> bool {
-        self.reserved
-            .as_ref()
-            .is_some_and(|reserved| alsa_card_key(device) == alsa_card_key(&reserved.device))
+        self.reserved.as_ref().is_some_and(|reserved| {
+            AlsaPcmSpec::classify(device).same_endpoint(&AlsaPcmSpec::classify(&reserved.device))
+        })
     }
 
     /// Whether an engine-driven transition is open on the lease right now, so its

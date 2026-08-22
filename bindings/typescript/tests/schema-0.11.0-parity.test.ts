@@ -706,6 +706,10 @@ describe('0.11.0 per-device capture mode contract (Todo 18)', () => {
 	test('the input-mode feature is advertised for fail-closed negotiation', () => {
 		expect([...ENGINE_FEATURES]).toContain('input-mode');
 	});
+
+	test('the audio-pcm-spec feature is advertised for fail-closed negotiation', () => {
+		expect([...ENGINE_FEATURES]).toContain('audio-pcm-spec');
+	});
 });
 
 describe('0.11.0 degraded-SELECTION additive contract (Todo 16)', () => {

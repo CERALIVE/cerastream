@@ -245,13 +245,13 @@ fn run_loop(
                 _ => {}
             }
         }
-        alsa.poll(registry, config, Instant::now());
+        let alsa_settled = alsa.poll(registry, config, Instant::now());
         let now = Instant::now();
         let events = lock_recover(registry).flush_collect(now);
         for event in events {
             sink.emit(event);
         }
-        if now >= seed_settles_at {
+        if now >= seed_settles_at && alsa_settled {
             initial.raise();
         }
     }

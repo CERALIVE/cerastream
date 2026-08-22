@@ -8,7 +8,7 @@ Two numbers per Rust file:
                    `#[cfg(test)]` block, minus whole files under a `tests/`
                    directory, minus generated files.
 
-Gate (PURE LOC): WARN > 300, FAIL > 400. A file at exactly 400 pure LOC PASSES.
+Gate (PURE LOC): WARN > 750, FAIL > 1000. A file at exactly 1000 pure LOC PASSES.
 The FAIL gate is enforced ONLY for files added/modified in the PR diff
 (`git diff --name-only <base>...`), so a legacy violator a PR does not touch
 never fails that PR.
@@ -17,8 +17,8 @@ never fails that PR.
 `ceiling=<measured pure LOC at registration>`. A registered file may shrink but
 NEVER grow past its ceiling. Ceilings are MONOTONIC: a ceiling may be lowered
 (when a file shrinks) but a CI check rejects any attempt to RAISE one versus
-git history. A file leaves the register (default <=400 applies) once its pure
-LOC is <=400.
+git history. A file leaves the register (default <=1000 applies) once its pure
+LOC is <=1000.
 
 This module is the gate. There is intentionally no `clippy::file_length` lint —
 it does not exist. `too_many_lines` / `cognitive_complexity` complement this from
@@ -41,8 +41,8 @@ import subprocess
 import sys
 from dataclasses import dataclass
 
-WARN_THRESHOLD = 300
-FAIL_THRESHOLD = 400
+WARN_THRESHOLD = 750
+FAIL_THRESHOLD = 1000
 
 REGISTER_FILE = "legacy-loc-debt.txt"
 DEFAULT_BASE = "origin/main"

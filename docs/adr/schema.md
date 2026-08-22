@@ -184,6 +184,14 @@ health actuator drives: a starved device fails over to silence, and recovers on
 replug). Absent ⇒ the legacy inference (a present `device` ⇒ `device`; a network
 source ⇒ `default`/embedded; otherwise `default`).
 
+`audio.device` may also carry an opaque ALSA plugin PCM address. Engines advertising
+the `get-capabilities.features` token `"audio-pcm-spec"` preserve that string
+verbatim, bypass physical-card discovery/presence checks, and apply the same
+program-open, meter-lease, silence-failover, and rebuild semantics as a card-backed
+PCM. Missing plugin PCMs retain the same typed `audio-device-unavailable:` failure.
+This is a semantic capability token only; the existing string field and schema shape
+are unchanged.
+
 The additive (0.4.0) `audio` section carries the operator's audio picks; every
 field is optional, so a legacy caller omits the whole section and a 0.3.0 engine
 ignores it via serde. `audio.delay_ms` is **signed from birth** (positive =
