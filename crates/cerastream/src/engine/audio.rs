@@ -1,5 +1,10 @@
 //! Program audio branch (device<->silence switch), audio-leg assembly, and the
 //! health actuator loop, extracted from the engine facade (E5, no behavior change).
+//!
+//! The device-open pre-flight — the bounded ALSA probe and the typed
+//! `audio-device-unavailable:` failure it produces — lives in [`preflight`]: it runs
+//! before any program pipeline exists and shares no state with the three concerns
+//! above, so it is re-exported here rather than written here.
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,12 +23,13 @@ use cerastream_ipc::error::EngineError;
 
 use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 
-mod alsa_retry;
+mod preflight;
 
 use super::encode::{link, make, set_audio_delay_signed};
 use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
-use alsa_retry::{retry_while_unavailable, ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_WINDOW};
+
+pub(crate) use preflight::probe_alsa_open;
 
 /// Switch-pad id of the silence companion leg (`switch-audio` targets it, and the
 /// actuator names it on failover).
@@ -349,57 +355,6 @@ pub(crate) fn attach_device_audio(
     })
 }
 
-/// Pre-flight whether `device` can be opened for capture, bounded, retrying a
-/// busy device across [`ALSA_BUSY_RETRY_WINDOW`] so the engine's own idle-meter
-/// handoff is never mistaken for an invalid configuration.
-pub(crate) fn probe_alsa_open(device: &str, timeout: Duration) -> Result<(), EngineError> {
-    retry_while_unavailable(ALSA_BUSY_RETRY_WINDOW, ALSA_BUSY_RETRY_INTERVAL, || {
-        probe_alsa_open_once(device, timeout)
-    })
-}
-
-/// One bounded open attempt. A busy/absent device (or a missing `alsasrc`) is an
-/// ALSA `ResourceError`, which becomes the typed `audio-device-unavailable:`
-/// start failure — never a silently audio-less stream. `Ok(())` means the device
-/// opened and reached PLAYING.
-fn probe_alsa_open_once(device: &str, timeout: Duration) -> Result<(), EngineError> {
-    let pipeline = gst::Pipeline::new();
-    let src = make("alsasrc")?;
-    src.set_property("device", device);
-    let sink = make("fakesink")?;
-    sink.set_property("sync", false);
-    sink.set_property("async", false);
-    pipeline
-        .add_many([&src, &sink])
-        .map_err(|e| EngineError::Internal(format!("add alsa probe: {e}")))?;
-    link(&src, &sink)?;
-
-    let outcome = (|| {
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|_| audio_device_unavailable(device))?;
-        let (res, cur, _) = pipeline.state(gst::ClockTime::from_mseconds(
-            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-        ));
-        if res.is_ok() && cur == gst::State::Playing {
-            return Ok(());
-        }
-        Err(audio_device_unavailable(device))
-    })();
-    let _ = pipeline.set_state(gst::State::Null);
-    outcome
-}
-
-/// The typed, machine-stable audio-open failure — `cerastream.params.invalid`
-/// with the stable `audio-device-unavailable:` prefix (the frozen `EngineError`
-/// enum cannot gain a variant within the protocol major; the prefix is the wire
-/// contract CeraUI matches on).
-pub(crate) fn audio_device_unavailable(device: &str) -> EngineError {
-    EngineError::ParamsInvalid(format!(
-        "audio-device-unavailable: ALSA capture device '{device}' is busy or unavailable"
-    ))
-}
-
 /// The session-owned actuator loop: poll the device leg's health every 250 ms and
 /// drive the device⇄silence switch (failover to silence on starve, re-select the
 /// device on recovery, rebuild the ALSA source while failed). Torn down with the
@@ -441,14 +396,5 @@ mod failure_log_tests {
         assert!(!limiter.should_emit(start + Duration::from_secs(3)));
         assert!(!limiter.should_emit(start + Duration::from_secs(27)));
         assert!(limiter.should_emit(start + OPAQUE_REBUILD_LOG_INTERVAL));
-    }
-
-    #[test]
-    fn missing_opaque_pcm_keeps_the_typed_start_failure_prefix() {
-        let pcm = "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco";
-        let error = audio_device_unavailable(pcm);
-
-        assert!(error.to_string().contains("audio-device-unavailable:"));
-        assert!(error.to_string().contains(pcm));
     }
 }
