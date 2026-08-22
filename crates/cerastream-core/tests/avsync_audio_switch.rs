@@ -20,7 +20,9 @@
 //!   2. **Task 17 switch-gap meter.** The actual [`AudioSwitchGraph`] from
 //!      Task 17 is driven through a switch and its `switch_gap_ms` meter
 //!      ([`AudioSwitchGraph::samples`]) is asserted to report a bounded gap
-//!      (≤ `AUDIO_GAP_MAX_MS`).
+//!      (≤ `SWITCH_GAP_MAX_MS`). That budget is deliberately NOT the ffprobe
+//!      one — `switch_gap_ms` is a WALL-CLOCK measurement, not a media-timeline
+//!      one; see the constant.
 //!
 //! A companion [`desync_is_detected_and_names_threshold`] test arms a deliberate
 //! PTS-discontinuity hook (a +150 ms step on the audio buffers, armed mid-stream
@@ -77,6 +79,33 @@ const AV_PTS_DELTA_MAX_MS: f64 = 80.0;
 /// No inter-packet video gap may exceed two frame periods (2 × 33.3 ms @30fps),
 /// the post-switch video-continuity budget.
 const VIDEO_GAP_MAX_MS: f64 = 67.0;
+
+/// Budget for the Task-17 `switch_gap_ms` meter. Five MP3 frame periods
+/// (5 × 24 ms).
+///
+/// This is NOT `AUDIO_GAP_MAX_MS`, and reusing that one here was a real defect —
+/// it made this test fail on CI (measured 42.45 ms against the 40 ms budget) while
+/// the A/V-sync it exists to guard was flawless in the same run
+/// (`av_origin_offset_ms` 1.53 of 80, `violations = none`).
+///
+/// The two quantities are measured on different clocks. The ffprobe budgets above
+/// bound MEDIA-timeline deltas — ffprobe `pts_time` differences on the encoded TS —
+/// which are a property of the bitstream and are load-independent: `max_audio_gap_ms`
+/// reads exactly 24.00 ms (one MP3 frame) run after run. `switch_gap_ms` instead
+/// bounds a WALL-CLOCK delta: `switch_meter_tick` stamps `Instant::now()` when the
+/// next buffer is forwarded past the terminal pad and subtracts the instant captured
+/// just before `set_active`, so it carries the host's thread-scheduling latency on
+/// top of the same one-frame floor. A budget derived from a codec frame period
+/// cannot bound that, and 40 ms left only ~16 ms of scheduling headroom.
+///
+/// Measured on this harness: ~21 ms idle (5 runs, spread 0.9 ms), 25.9 ms with the
+/// test pinned to 2 contended cores, 42.45 ms on a CI runner under full nextest
+/// parallelism — a 2.3× range driven entirely by host load. 120 ms clears the worst
+/// observed value by ~2.8× while staying under the ~150 ms where a gap would become
+/// an audible dropout, so it still fails on a regression that matters. A switch that
+/// genuinely breaks never reaches this assert at all: `switch_settled()` times out
+/// first and the measurement returns `Err`.
+const SWITCH_GAP_MAX_MS: f64 = 120.0;
 
 /// Warmup before the switch (the active leg streams a moment first).
 const WARMUP_S: f64 = 1.0;
@@ -678,7 +707,7 @@ fn avsync_holds_across_audio_switch() {
     body.push_str("\n\nTask 17 AudioSwitchGraph switch-gap meter:\n");
     match &gap_meter {
         Ok(g) => body.push_str(&format!(
-            "  worst switch_gap_ms = {g:.2}  (threshold {AUDIO_GAP_MAX_MS:.0})\n"
+            "  worst switch_gap_ms = {g:.2}  (threshold {SWITCH_GAP_MAX_MS:.0}, wall-clock)\n"
         )),
         Err(e) => body.push_str(&format!("  UNMEASURED: {e}\n")),
     }
@@ -692,8 +721,8 @@ fn avsync_holds_across_audio_switch() {
     );
     match gap_meter {
         Ok(g) => assert!(
-            g <= AUDIO_GAP_MAX_MS,
-            "AudioSwitchGraph switch-gap {g:.2} ms exceeds the {AUDIO_GAP_MAX_MS:.0} ms budget"
+            g <= SWITCH_GAP_MAX_MS,
+            "AudioSwitchGraph switch-gap {g:.2} ms exceeds the {SWITCH_GAP_MAX_MS:.0} ms wall-clock budget"
         ),
         Err(e) => panic!("could not measure the Task-17 switch-gap meter: {e}"),
     }
