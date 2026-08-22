@@ -1224,6 +1224,24 @@ typed missing-device failure, retry-log rate limiting, capability emission, and 
 single-handle lease test covering opaque sidecar → program → loss/failover/rebuild/
 recovery → sidecar.
 
+**Who consumes this seam, and what the engine deliberately does NOT own.** Its first
+real consumer is CeraUI's Bluetooth microphone: the device half enumerates
+`org.bluealsa` capture PCMs, hands the engine
+`bluealsa:DEV=<MAC>,PROFILE=sco` through `AudioConfig.device`, and gates the offering
+on the `audio-pcm-spec` token in this engine's `features` array. The engine sees an
+opaque string and nothing more — **it has no Bluetooth vocabulary, no BlueZ dependency,
+and no re-promote RPC.** Mid-stream loss recovery is entirely the audio actuator's
+(device→silence at 1100 ms, rebuild on the 3 s cadence); CeraUI only *narrates* it to
+the operator. Keep it that way: teaching the engine what a MAC address means would
+duplicate a registry that already lives one layer up, and adding a re-promote call
+would give two components authority over one handle. See `CeraUI/AGENTS.md` →
+THE BT MICROPHONE IS A SOURCE, NOT A SPECIAL CASE for the device half.
+
+Because the token is the whole contract, a consumer pinned to an older binding whose
+`ENGINE_FEATURES` constant predates `audio-pcm-spec` still works — the gate reads the
+wire field, not the constant — and fails **closed** on the minimal-safe fallback rung,
+which carries no `features` at all.
+
 ## IDLE PREVIEW: POST-PROBE ERRORS + FRAMERATE-AWARE fMP4 FRAGMENTS (2026-07-30) [EXISTS]
 
 Two residual preview defects, both in `engine/preview_publish.rs`.
