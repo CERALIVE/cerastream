@@ -43,7 +43,7 @@ cerastream/
 │   ├── cerastream-ipc/              # JSON-RPC/NDJSON control plane (ADR-0002)
 │   └── cerastream/                  # bin: wires crates → cerastream.service
 │       ├── src/engine.rs            # EngineControl impl — the ≤800-LOC coordinator/facade (delegates to engine/*)
-│       ├── src/engine/             # engine concern modules (each ≤400 pure LOC; Todos 7-9 split)
+│       ├── src/engine/             # engine concern modules (one cohesive concern each; Todos 7-9 split)
 │       │   ├── state.rs · types.rs          # passthrough FSM + reconnect/discontinuity pure types (Todo 7)
 │       │   ├── preview.rs                    # Engine preview facade methods (WebRTC remote sessions)
 │       │   ├── preview_leg.rs                # SharedPreviewLeg session/idle director (device handoff)
@@ -157,28 +157,40 @@ python3 scripts/check_loc.py check-register --base origin/main   # monotonicity 
 python3 -m unittest discover -s scripts/tests      # counter fixture tests
 ```
 
-Gate (PURE LOC): **WARN > 300, FAIL > 400** — a file at exactly 400 PASSES. The
+Gate (PURE LOC): **WARN > 750, FAIL > 1000** — a file at exactly 1000 PASSES. The
 FAIL gate is enforced **only for files the PR touches** (`git diff --name-only
 origin/main...`), so a legacy violator a PR does not touch never fails it.
 
+**The bounds were 300/400 until 2026-08-22.** That was well under what idiomatic
+Rust actually looks like — a module holding one cohesive concern routinely runs
+past 400 lines once its doc comments and error paths are counted — and it had
+started to cost more than it bought: it forced splits whose only justification was
+the counter, and it kept nine ordinary files parked in the debt register. 750/1000
+puts the warn line where a file genuinely starts to want a second look and the fail
+line where it has stopped being one unit of anything. The gate's MECHANISM is
+unchanged; only the two constants moved.
+
 [`legacy-loc-debt.txt`](legacy-loc-debt.txt) registers the current violators
-(every file with pure LOC > 400 — measured, cross-checked repo-wide), each with
+(every file with pure LOC > 1000 — measured, cross-checked repo-wide), each with
 `ceiling=<measured pure LOC at registration>`. A registered file may **shrink but
 never grow** past its ceiling (no-regrowth). Ceilings are **monotonic**: a ceiling
 may be lowered when a file shrinks, but `check-register` **rejects any raise**
-versus git history. A file **leaves** the register once its pure LOC is ≤ 400 (the
+versus git history. A file **leaves** the register once its pure LOC is ≤ 1000 (the
 default gate then governs it). The [`loc-gate` CI job](.github/workflows/ci.yml)
 runs the fixture tests, the monotonicity check, and the touched-files gate.
 
-After the Todo 7-9 `engine.rs` split, every `engine/` concern module is governed by
-the default ≤ 400 gate (none is registered). The single deliberate exception is
-`engine.rs` itself: it stays in the register as the **coordinator/facade** with a
-per-file ceiling of **754** — it holds only the `EngineControl` trait wiring, the
-`Engine`/`Inner` state, run-loop tick delegators, and small IPC methods, and dispatches
-the heavy work to the `engine/*` concern modules. The former `engine/preview.rs`
-(621) and `engine/session.rs` (903) rows left the register when Todo 9 split each into
-sub-400 modules (`preview` + `preview_leg` + `preview_publish`; `session` + `build` +
-`lifecycle`).
+**The register is currently EMPTY**, by that rule rather than by forgiveness: its
+nine rows topped out at `engine.rs` (711 pure), so the raise put every one of them
+under the default gate. Each is now held to the default 1000 ceiling — STRICTER
+than the bespoke per-file ceiling it used to carry — and still WARNs above 750. The
+first file to genuinely exceed 1000 earns a row exactly as before.
+
+The engine/builder splits those bounds originally drove (Todos 7-11) all stand:
+`engine.rs` remains the coordinator/facade that dispatches to the `engine/*` concern
+modules, and `engine/preview.rs` / `engine/session.rs` remain split into
+`preview` + `preview_leg` + `preview_publish` and `session` + `build` + `lifecycle`.
+Those cuts follow real seams and are worth keeping on their own merits — a threshold
+that would now permit the un-split file is not a reason to undo one.
 
 The `cerastream-core` graph builder split the same way (Todos 10-11, behavior-frozen):
 `graph/builder.rs` keeps the DSL (`Ctx`/`Seq`) + assembly (`build`/`build_capture_leg`/
@@ -188,8 +200,9 @@ vocabulary and `templates/encoders.rs` codec-encoder factories). The formerly-ha
 device nodes and ALSA card strings now resolve through the pure `graph/device_selection.rs`
 probe seam (override > probe-identity > per-platform default), and `graph/render.rs`
 (`render_launch_string`) is the single production renderer the `dump-pipeline` diagnostic
-and the fixture matrix both go through. All template + selection modules are ≤ 400 pure
-(unregistered); the 64-cell `tests/fixtures/pipeline-matrix/` corpus is the byte-freeze tripwire.
+and the fixture matrix both go through. All template + selection modules sit well inside
+the default gate (unregistered); the 64-cell `tests/fixtures/pipeline-matrix/` corpus is
+the byte-freeze tripwire.
 
 There is intentionally **no `clippy::file_length` lint** (it does not exist) — the
 script IS the per-file gate. Two complementary complexity lints are enabled in the
@@ -1396,7 +1409,7 @@ release-on-stream-start handshake with the same lease discipline the audio meter
 already uses (ADR-0007) — that is the follow-up, and it is not a config change.
 **Not implemented this iteration: do not assume a hardware idle preview exists.**
 (Whoever picks it up will find room: `preview/idle.rs` had crossed the LOC gate's
-hard 400 bound while unregistered, so its GStreamer-backed halves —
+then-400 hard bound while unregistered, so its GStreamer-backed halves —
 `IdlePreviewPipeline`, `IdleMseMuxer`, `PlayOutcome` — now live in
 `preview/idle/live.rs`, leaving the pure `GraphSpec` surgery at 181.)
 

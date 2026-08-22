@@ -179,7 +179,7 @@ jobs:
       - name: Register monotonicity (ceiling never raised)
         run: python3 scripts/check_loc.py check-register --base origin/main
 
-      # WARN >300 / FAIL >400 pure LOC, enforced ONLY on files this PR touches.
+      # WARN >750 / FAIL >1000 pure LOC, enforced ONLY on files this PR touches.
       # Registered legacy files are gated against their per-file ceiling instead.
       - name: Pure-LOC gate (touched files only)
         run: python3 scripts/check_loc.py gate --base origin/main
