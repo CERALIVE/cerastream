@@ -105,10 +105,34 @@ jobs:
 
       - name: Tarball guard — no Rust/core files ship
         run: |
-          npm pack --dry-run --json > /tmp/pack.json
-          FILES="$(bun -e 'const j=require("/tmp/pack.json"); for (const f of j[0].files) console.log(f.path)')"
-          echo "$FILES"
-          if echo "$FILES" | grep -E '\.(rs|c|h|toml)$|(^|/)src/|(^|/)crates/|(^|/)fixtures/'; then
+          echo "npm $(npm --version)" # npm@latest floats — record what actually ran
+          # --ignore-scripts keeps the `prepare` lifecycle (and npm's notices about it)
+          # off both streams. Safe because the preceding "Build dist" step runs the very
+          # same `bun run build`, so the tree npm packs is identical either way; the
+          # dist/ presence check below fails the guard if that ever stops being true.
+          npm pack --dry-run --json --ignore-scripts > /tmp/pack.json
+          # npm's --json shape is NOT stable across majors: <= 11 emits an ARRAY of pack
+          # results, >= 12 an OBJECT keyed by package name. Read either, and fail loudly
+          # on a third shape rather than silently guarding an empty list.
+          bun -e '
+            const doc = JSON.parse(require("node:fs").readFileSync("/tmp/pack.json", "utf8"));
+            const results = Array.isArray(doc) ? doc : Object.values(doc);
+            const files = results
+              .flatMap((r) => (r && Array.isArray(r.files) ? r.files : []))
+              .map((f) => (typeof f === "string" ? f : f?.path))
+              .filter((p) => typeof p === "string" && p.length > 0);
+            if (files.length === 0) {
+              console.error("::error::npm pack --json yielded no file list — its output shape changed; the tarball is unverified");
+              process.exit(1);
+            }
+            for (const p of files) console.log(p);
+          ' > /tmp/pack-files.txt
+          cat /tmp/pack-files.txt
+          if ! grep -qE '(^|/)dist/' /tmp/pack-files.txt; then
+            echo "::error::tarball ships no dist/ files — the build output is missing"
+            exit 1
+          fi
+          if grep -E '\.(rs|c|h|toml)$|(^|/)src/|(^|/)crates/|(^|/)fixtures/' /tmp/pack-files.txt; then
             echo "::error::tarball contains non-dist files"
             exit 1
           fi
