@@ -243,6 +243,21 @@ publishes `api.v4l2.cap.driver` — and the kernel driver name is what distingui
 the SoC HDMI-RX port from a USB HDMI-to-USB dongle. No auto-switching lives here (Task 25); selection
 is tracked only so a yanked active device raises `SourceLost`.
 
+ALSA input strings are classified once as either physical-card addresses or opaque
+plugin PCMs. Card addresses continue to use registry identity and `/proc/asound`
+hotplug reconciliation. Opaque addresses such as
+`bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco` bypass card-presence checks, reach
+`alsasrc device=` unchanged, and retain the same meter lease across card hotplug and
+program-audio failover/recovery. Engines advertise this support with the
+`audio-pcm-spec` feature token.
+
+Physical-card discovery treats `/proc/asound` as authoritative for presence. A fresh
+ALSA provider probe supplies the preferred description, but if opening a busy PCM makes
+the provider omit a kernel-present card, discovery immediately materializes it from the
+procfs card long name and capture PCM address. Restart readiness therefore waits only
+for the normal registry debounce; it never depends on retry timing to keep a busy USB
+microphone in the first post-restart `list-devices` response.
+
 `sources/node_loss.rs` covers the inverse failure: a USB device that is still
 enumerated with `uvcvideo` bound but has **lost its `/dev/video*` node**. GStreamer
 reports devices by node, so the registry is structurally blind to it; detection

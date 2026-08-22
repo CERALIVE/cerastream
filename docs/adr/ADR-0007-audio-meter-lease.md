@@ -268,6 +268,28 @@ where the defect was. `AudioMeterHost` gains only two read-only predicates
 a lease-acked release actually happened, and fail the start closed if it did not
 rather than handing the program a card the meter still holds.
 
+#### 5.3 Opaque plugin PCMs use the same lease without card discovery (2026-08-21)
+
+An ALSA PCM address is not necessarily a physical card. Plugin addresses such as
+`bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco` have no `/proc/asound` card row and no
+`GstDeviceMonitor` identity, but they still expose one exclusive capture handle and
+therefore require this lease.
+
+`AlsaPcmSpec` classifies physical addresses as `Card { device, card_id }` and all
+other addresses as `Opaque(String)`. The original device string is always passed to
+`alsasrc` unchanged. Card targets retain registry-based preference, hotplug, and
+identity matching. An explicitly selected opaque target is injected into the meter's
+candidate set independently of the registry, so unrelated card add/remove events
+cannot park or replace it. Lease and reservation equality for cards uses `card_id`;
+opaque equality uses the complete trimmed PCM string.
+
+Start validation remains fail-closed: an absent opaque PCM returns the existing
+`audio-device-unavailable:` typed failure. A live loss follows the existing
+device-to-silence failover and bounded rebuild loop. Because plugin failures can remain
+persistent while the 3 s rebuild cadence continues, identical opaque rebuild failures
+are logged no more than once per 30 s. Support is negotiated through the
+`audio-pcm-spec` capability feature; this adds no IPC field or schema shape.
+
 ### 6. Generation fence — stale acks from superseded attempts are dropped
 
 **Decision: every accepted transition increments a `generation` counter. Each
@@ -468,21 +490,23 @@ withdrawn. The DJI's USB-Audio personality enumerating 28 s after
 `cerastream.service` came up is exactly that. Video was never affected:
 `v4l2deviceprovider` runs a real `GUdevClient`.
 
-**Decision: the kernel owns card PRESENCE, GStreamer owns card DESCRIPTION**
+**Decision: the kernel owns card PRESENCE; GStreamer supplies the preferred DESCRIPTION**
 (`sources::alsa_hotplug`). `/proc/asound/cards` + `/proc/asound/pcm` yield the set of
-card ids owning a capture PCM; reading two small procfs tables is cheap enough to run
-on a 1 s timer. Only when that set **changes** is a fresh `alsadeviceprovider` probe
-run, and its devices pass through the same `to_discovered()` normalization — exclusion
-list, `alsa_card_id`, naming, caps — as the seed path. No new device semantics, no new
-IPC, no schema change.
+card ids owning a capture PCM, each card's long name, and the first capture PCM address;
+reading two small procfs tables is cheap enough to run on a 1 s timer. A set change
+starts a fresh `alsadeviceprovider` probe, and its devices pass through the same
+`to_discovered()` normalization — exclusion list, `alsa_card_id`, naming, caps — as
+the seed path. If that probe omits a kernel-present card, reconciliation immediately
+adds a minimal audio record using the procfs long name and `hw:<card>,<device>` path.
+No retry controls correctness. No new IPC or schema change.
 
-- **Edge-triggered on the kernel set, never level-triggered on registry gaps.** This
-  bounds probing to one pass per real hotplug, and — load-bearing — it keeps the
-  reconcile safe next to a live meter. The provider builds each device by
-  `snd_pcm_open`ing it, so a card the meter or the program pipeline already holds
-  returns `-EBUSY` and is simply MISSING from a probe while being perfectly healthy.
-  Removal is decided by the kernel set ALONE and never by the probe result, so a card
-  in use can never be evicted for being in use.
+- **Kernel-set edge, completed synchronously from procfs.** The normal path probes once
+  per real hotplug. The provider builds each device by `snd_pcm_open`ing it, so a
+  transiently busy card can be MISSING from one probe while remaining present in
+  procfs. Reconciliation fills that omission immediately from the same kernel snapshot;
+  restart readiness waits only for the resulting registry debounce. Removal is decided
+  by the kernel set ALONE and never by the probe result, so a card in use can never be
+  evicted for being in use.
 - **The rescan owns its own provider instance.** `gst_device_provider_factory_get()`
   returns a cached singleton, and the running `GstDeviceMonitor` has already started
   it; `gst_device_provider_get_devices()` short-circuits on a started provider to the

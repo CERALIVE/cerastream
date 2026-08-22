@@ -27,14 +27,11 @@
 //!     and its devices go through the very same [`to_discovered`] normalization
 //!     (exclusion list, `alsa_card_id`, naming, caps) the seed path uses.
 //!
-//! Being edge-triggered on the kernel set — rather than level-triggered on "the
-//! registry is missing a card" — is load-bearing twice over. It bounds probing to
-//! one pass per real hotplug, and it makes the reconcile safe against the probe's
-//! own failure mode: `alsadeviceprovider` builds each device by `snd_pcm_open`ing
-//! it, which returns `-EBUSY` for a card the meter or the program pipeline
-//! already holds. A busy card is therefore MISSING from a probe while being
-//! perfectly healthy. Removal is decided by the kernel set alone and never by the
-//! probe result, so a card in use can never be evicted for being in use.
+//! The kernel-set edge starts reconciliation. If the provider omits a card because
+//! its inspection open returns `-EBUSY`, the procfs record supplies the same stable
+//! identity and a directly-openable `hw:N,D` path immediately. Removal is still
+//! decided by the kernel set alone and never by the probe result, so a card in use
+//! can never be evicted for being in use.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -58,13 +55,50 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 /// [`DiscoveredDevice::alsa_card_id`], which is what makes the two sets
 /// comparable.
 #[must_use]
-pub(super) fn capture_card_ids(cards: &str, pcm: &str) -> BTreeSet<String> {
-    let capture: BTreeSet<u32> = pcm.lines().filter_map(pcm_capture_card).collect();
-    cards
-        .lines()
-        .filter_map(card_entry)
-        .filter(|(number, _)| capture.contains(number))
-        .map(|(_, id)| id)
+#[cfg(test)]
+fn capture_card_ids(cards: &str, pcm: &str) -> BTreeSet<String> {
+    capture_cards(cards, pcm).into_keys().collect()
+}
+
+#[derive(Debug, Clone)]
+struct KernelCaptureCard {
+    number: u32,
+    device: u32,
+    id: String,
+    display_name: String,
+}
+
+fn capture_cards(cards: &str, pcm: &str) -> BTreeMap<String, KernelCaptureCard> {
+    let capture: BTreeMap<u32, u32> = pcm.lines().filter_map(pcm_capture_device).fold(
+        BTreeMap::new(),
+        |mut devices, (card, device)| {
+            devices.entry(card).or_insert(device);
+            devices
+        },
+    );
+    let lines: Vec<&str> = cards.lines().collect();
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let (number, id) = card_entry(line)?;
+            let device = *capture.get(&number)?;
+            let display_name = lines
+                .get(index + 1)
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty() && card_entry(line).is_none())
+                .unwrap_or(&id)
+                .to_string();
+            Some((
+                id.clone(),
+                KernelCaptureCard {
+                    number,
+                    device,
+                    id,
+                    display_name,
+                },
+            ))
+        })
         .collect()
 }
 
@@ -84,23 +118,26 @@ fn card_entry(line: &str) -> Option<(u32, String)> {
 /// with `capture`" is not enough — a card literally named `capture monitor` would
 /// qualify. The stream-count fields are the only ones whose remainder is an
 /// integer, and that is what is matched.
-fn pcm_capture_card(line: &str) -> Option<u32> {
-    let (number, rest) = line.trim_start().split_once('-')?;
-    let number: u32 = number.parse().ok()?;
-    rest.split(':')
+fn pcm_capture_device(line: &str) -> Option<(u32, u32)> {
+    let (card, rest) = line.trim_start().split_once('-')?;
+    let (device, fields) = rest.split_once(':')?;
+    let card: u32 = card.parse().ok()?;
+    let device: u32 = device.parse().ok()?;
+    fields
+        .split(':')
         .filter_map(|field| field.trim().strip_prefix("capture "))
         .any(|count| count.trim().parse::<u32>().is_ok())
-        .then_some(number)
+        .then_some((card, device))
 }
 
 /// Read the live kernel tables. `None` means "ALSA procfs is unreadable here"
 /// (a non-Linux host, or a container without `/proc/asound`) — the caller must
 /// then leave the registry completely alone rather than infer an empty set,
 /// which would evict every audio device.
-fn read_capture_card_ids() -> Option<BTreeSet<String>> {
+fn read_capture_cards() -> Option<BTreeMap<String, KernelCaptureCard>> {
     let cards = std::fs::read_to_string(ALSA_CARDS_PROC).ok()?;
     let pcm = std::fs::read_to_string(ALSA_PCM_PROC).ok()?;
-    Some(capture_card_ids(&cards, &pcm))
+    Some(capture_cards(&cards, &pcm))
 }
 
 /// Bring the registry's ALSA audio devices in line with `cards`, the kernel's
@@ -109,9 +146,9 @@ fn read_capture_card_ids() -> Option<BTreeSet<String>> {
 /// `probe` is a FRESH `alsadeviceprovider` enumeration and is invoked **only**
 /// when `cards` names a card the registry has not committed — never merely to
 /// refresh one already known.
-pub(super) fn reconcile_alsa_cards(
+fn reconcile_alsa_cards(
     registry: &mut DeviceRegistry,
-    cards: &BTreeSet<String>,
+    cards: &BTreeMap<String, KernelCaptureCard>,
     probe: impl FnOnce() -> Vec<DiscoveredDevice>,
     now: Instant,
 ) {
@@ -125,22 +162,44 @@ pub(super) fn reconcile_alsa_cards(
     // Removal is the kernel's call alone: a card the probe could not open is
     // busy, not gone.
     for (card, id) in &known {
-        if !cards.contains(card) {
+        if !cards.contains_key(card) {
             registry.observe_removed(id, now);
         }
     }
 
-    if cards.iter().all(|card| known.contains_key(card)) {
+    let mut unresolved: BTreeSet<String> = cards
+        .keys()
+        .filter(|card| !known.contains_key(*card))
+        .cloned()
+        .collect();
+    if unresolved.is_empty() {
         return;
     }
     for device in probe() {
-        let is_new = device
+        if device.kind != DeviceKind::Audio {
+            continue;
+        }
+        let new_card = device
             .alsa_card_id
             .as_ref()
-            .is_some_and(|card| cards.contains(card) && !known.contains_key(card));
-        if device.kind == DeviceKind::Audio && is_new {
-            registry.observe_added(device, now);
-        }
+            .filter(|card| unresolved.contains(*card))
+            .cloned();
+        let Some(new_card) = new_card else {
+            continue;
+        };
+        unresolved.remove(&new_card);
+        registry.observe_added(device, now);
+    }
+
+    for card in unresolved {
+        let Some(card) = cards.get(&card) else {
+            continue;
+        };
+        let path = format!("hw:{},{}", card.number, card.device);
+        let device = DiscoveredDevice::audio(&card.display_name, &path)
+            .with_id(&card.display_name)
+            .with_alsa_card_id(&card.id);
+        registry.observe_added(device, now);
     }
 }
 
@@ -148,6 +207,7 @@ pub(super) fn reconcile_alsa_cards(
 pub(super) struct AlsaHotplug {
     last: Option<BTreeSet<String>>,
     next_scan: Option<Instant>,
+    settles_at: Option<Instant>,
 }
 
 impl AlsaHotplug {
@@ -156,6 +216,7 @@ impl AlsaHotplug {
         Self {
             last: None,
             next_scan: None,
+            settles_at: None,
         }
     }
 
@@ -173,10 +234,19 @@ impl AlsaHotplug {
         self.last = Some(cards.clone());
         Some(cards)
     }
+
+    fn record_reconciliation(&mut self, now: Instant, debounce: Duration) {
+        self.settles_at = Some(now + debounce);
+    }
+
+    fn is_settled(&self, now: Instant) -> bool {
+        self.settles_at.is_some_and(|settles_at| now >= settles_at)
+    }
 }
 
 #[cfg(feature = "gst")]
 mod gst_probe {
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -187,7 +257,7 @@ mod gst_probe {
     use super::super::device::{DeviceKind, DiscoveredDevice};
     use super::super::monitor::{convert_guarded, lock_recover, to_discovered, MonitorConfig};
     use super::super::registry::DeviceRegistry;
-    use super::{read_capture_card_ids, reconcile_alsa_cards, AlsaHotplug};
+    use super::{read_capture_cards, reconcile_alsa_cards, AlsaHotplug};
 
     /// GStreamer's ALSA provider factory name.
     const ALSA_PROVIDER: &str = "alsadeviceprovider";
@@ -200,22 +270,26 @@ mod gst_probe {
             registry: &Mutex<DeviceRegistry>,
             config: &MonitorConfig,
             now: Instant,
-        ) {
+        ) -> bool {
             if !config.audio {
-                return;
+                return true;
             }
-            let Some(cards) = read_capture_card_ids() else {
-                return;
+            let Some(cards) = read_capture_cards() else {
+                return true;
             };
-            let cards = cards
+            let cards: BTreeMap<_, _> = cards
                 .into_iter()
-                .filter(|card| !config.is_excluded_audio(std::slice::from_ref(card)))
+                .filter(|(card, _)| !config.is_excluded_audio(std::slice::from_ref(card)))
                 .collect();
-            let Some(cards) = self.changed(cards, now) else {
-                return;
-            };
-            let mut guard = lock_recover(registry);
-            reconcile_alsa_cards(&mut guard, &cards, || probe_alsa_audio(config), now);
+            let card_ids = cards.keys().cloned().collect();
+            if self.changed(card_ids, now).is_some() {
+                let mut guard = lock_recover(registry);
+                let debounce = guard.debounce();
+                reconcile_alsa_cards(&mut guard, &cards, || probe_alsa_audio(config), now);
+                drop(guard);
+                self.record_reconciliation(now, debounce);
+            }
+            self.is_settled(now)
         }
     }
 
@@ -296,6 +370,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::super::event::NullSink;
+    use super::super::monitor::MonitorConfig;
     use super::*;
 
     /// `/proc/asound/cards` exactly as the RK3588 device image prints it, with a
@@ -340,6 +415,23 @@ mod tests {
         ids.iter().map(|id| (*id).to_string()).collect()
     }
 
+    fn kernel_cards(ids: &[&str]) -> BTreeMap<String, KernelCaptureCard> {
+        ids.iter()
+            .enumerate()
+            .map(|(number, id)| {
+                (
+                    (*id).to_string(),
+                    KernelCaptureCard {
+                        number: u32::try_from(number).expect("fixture card number"),
+                        device: 0,
+                        id: (*id).to_string(),
+                        display_name: (*id).to_string(),
+                    },
+                )
+            })
+            .collect()
+    }
+
     fn committed_cards(registry: &DeviceRegistry) -> Vec<String> {
         registry
             .list()
@@ -381,7 +473,7 @@ mod tests {
 
         reconcile_alsa_cards(
             &mut registry,
-            &cards(&["usbaudio", "MINI"]),
+            &kernel_cards(&["usbaudio", "MINI"]),
             || vec![card("usbaudio"), card("MINI")],
             now,
         );
@@ -402,7 +494,7 @@ mod tests {
         let mut registry = registry();
         commit(&mut registry, &[card("usbaudio"), card("MINI")], now);
 
-        reconcile_alsa_cards(&mut registry, &cards(&["usbaudio"]), Vec::new, now);
+        reconcile_alsa_cards(&mut registry, &kernel_cards(&["usbaudio"]), Vec::new, now);
         registry.flush(now);
 
         assert_eq!(committed_cards(&registry), vec!["usbaudio".to_string()]);
@@ -422,7 +514,7 @@ mod tests {
         // only the newcomer.
         reconcile_alsa_cards(
             &mut registry,
-            &cards(&["usbaudio", "MINI"]),
+            &kernel_cards(&["usbaudio", "MINI"]),
             || vec![card("MINI")],
             now,
         );
@@ -435,6 +527,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_kernel_present_card_omitted_by_the_provider_is_materialized_immediately() {
+        let now = Instant::now();
+        let mut registry = registry();
+        let cards = capture_cards(
+            " 3 [Microphone     ]: USB-Audio - Yeti Stereo Microphone\n\
+                              Blue Microphones Yeti Stereo Microphone at usb-0000:00:14.0-10.1, full speed\n",
+            "03-00: USB Audio : USB Audio : playback 1 : capture 1\n",
+        );
+
+        reconcile_alsa_cards(&mut registry, &cards, Vec::new, now);
+        registry.flush(now);
+
+        let devices = registry.list();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(
+            devices[0].id,
+            "Blue Microphones Yeti Stereo Microphone at usb-0000:00:14.0-10.1, full speed"
+        );
+        assert_eq!(devices[0].alsa_card_id.as_deref(), Some("Microphone"));
+        assert_eq!(devices[0].path.as_deref(), Some("hw:3,0"));
+    }
+
     /// A card the kernel lists but the probe declines to normalize — an excluded
     /// onboard codec, say — must not be forced into the registry.
     #[test]
@@ -442,7 +557,12 @@ mod tests {
         let now = Instant::now();
         let mut registry = registry();
 
-        reconcile_alsa_cards(&mut registry, &cards(&["rockchipes8316"]), Vec::new, now);
+        let config = MonitorConfig::default();
+        let accepted: BTreeMap<_, _> = kernel_cards(&["rockchipes8316"])
+            .into_iter()
+            .filter(|(id, _)| !config.is_excluded_audio(std::slice::from_ref(id)))
+            .collect();
+        reconcile_alsa_cards(&mut registry, &accepted, Vec::new, now);
         registry.flush(now);
 
         assert!(committed_cards(&registry).is_empty());
@@ -456,7 +576,7 @@ mod tests {
 
         reconcile_alsa_cards(
             &mut registry,
-            &cards(&["usbaudio"]),
+            &kernel_cards(&["usbaudio"]),
             || panic!("a card set that matches the registry must not trigger a probe"),
             now,
         );
@@ -501,6 +621,29 @@ mod tests {
         assert_eq!(
             watch.changed(cards(&["usbaudio", "MINI"]), now + SCAN_INTERVAL),
             Some(cards(&["usbaudio", "MINI"]))
+        );
+    }
+
+    #[test]
+    fn a_reconciled_kernel_card_set_settles_without_retry() {
+        let mut watch = AlsaHotplug::new();
+        let now = Instant::now();
+        let debounce = Duration::from_millis(100);
+        let kernel_cards = cards(&["Yeti", "usbaudio"]);
+
+        assert_eq!(
+            watch.changed(kernel_cards.clone(), now),
+            Some(kernel_cards.clone())
+        );
+        watch.record_reconciliation(now, debounce);
+        assert!(!watch.is_settled(now + debounce - Duration::from_nanos(1)));
+        assert!(watch.is_settled(now + debounce));
+
+        let next_scan = now + SCAN_INTERVAL;
+        assert_eq!(
+            watch.changed(kernel_cards, next_scan),
+            None,
+            "the kernel fallback resolves the card on the first scan, so no retry is needed"
         );
     }
 }

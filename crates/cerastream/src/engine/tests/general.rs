@@ -1387,6 +1387,12 @@ async fn get_capabilities_emits_profiles_fec_and_latency_range() {
     let range = caps.latency_range.expect("latency range present");
     assert_eq!(range.min, cerastream_ipc::constants::LATENCY_MIN_MS);
     assert_eq!(range.max, cerastream_ipc::constants::LATENCY_MAX_MS);
+    assert!(
+        caps.features
+            .as_deref()
+            .is_some_and(|features| features.iter().any(|feature| feature == "audio-pcm-spec")),
+        "opaque ALSA PCM support must be negotiated explicitly"
+    );
 }
 
 fn preview_encoder_factory(video: VideoCodec, platform: PlatformProfile) -> String {
@@ -2081,6 +2087,65 @@ fn program_audio_device_branch_muxes_device_and_silence_legs() {
     ));
 
     let _ = gstreamer::Caps::from_str(super::DEFAULT_AUDIO_CAPS).expect("caps parse");
+    let _ = pipeline.set_state(gstreamer::State::Null);
+}
+
+#[test]
+fn opaque_pcm_reaches_program_alsasrc_verbatim() {
+    use gstreamer::prelude::*;
+
+    if gstreamer::init().is_err() {
+        eprintln!("SKIP opaque_pcm_program_audio: gstreamer init failed");
+        return;
+    }
+    for factory in [
+        "mpegtsmux",
+        "fallbackswitch",
+        "alsasrc",
+        "audiotestsrc",
+        "audioconvert",
+        "audioresample",
+        "capsfilter",
+        "opusenc",
+        "opusparse",
+        "identity",
+        "queue",
+        "level",
+    ] {
+        if gstreamer::ElementFactory::find(factory).is_none() {
+            eprintln!("SKIP opaque_pcm_program_audio: '{factory}' unavailable");
+            return;
+        }
+    }
+
+    let pcm = "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco";
+    let pipeline = gstreamer::Pipeline::new();
+    let mux = gstreamer::ElementFactory::make("mpegtsmux")
+        .name("mux")
+        .build()
+        .expect("mpegtsmux");
+    pipeline.add(&mux).expect("add mux");
+    let enc = super::NetworkAudioBranch {
+        encoder: "opusenc",
+        parser: "opusparse",
+    };
+
+    let branch = super::attach_device_audio(&pipeline, &mux, pcm, pcm, &enc, 0)
+        .expect("opaque device branch builds");
+    assert_eq!(branch.device(), pcm);
+    let mut elements = pipeline.iterate_elements();
+    let mut alsasrc = None;
+    while let Ok(Some(element)) = elements.next() {
+        if element
+            .factory()
+            .is_some_and(|factory| factory.name() == "alsasrc")
+        {
+            alsasrc = Some(element);
+            break;
+        }
+    }
+    let alsasrc = alsasrc.expect("program alsasrc");
+    assert_eq!(alsasrc.property::<String>("device"), pcm);
     let _ = pipeline.set_state(gstreamer::State::Null);
 }
 

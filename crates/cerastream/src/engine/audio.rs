@@ -12,6 +12,7 @@ use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
 use cerastream_core::graph::AudioCodec;
+use cerastream_core::sources::AlsaPcmSpec;
 use cerastream_core::switching::{DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS};
 use cerastream_ipc::error::EngineError;
 
@@ -28,6 +29,26 @@ use alsa_retry::{retry_while_unavailable, ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RE
 /// actuator names it on failover).
 pub(crate) const AUDIO_SILENCE_LEG_ID: &str = "silence";
 
+const OPAQUE_REBUILD_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct FailureLogLimiter {
+    last: Option<Instant>,
+}
+
+impl FailureLogLimiter {
+    fn should_emit(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < OPAQUE_REBUILD_LOG_INTERVAL)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
 /// A device⇄silence audio `fallbackswitch` branch owned by the PROGRAM pipeline
 /// and feeding an `mpegtsmux` request pad. The health actuator reads the device
 /// leg's `is-healthy`, drives `active-pad`, and rebuilds the ALSA source in place
@@ -42,6 +63,7 @@ pub(crate) struct ProgramAudioBranch {
     device_head: gst::Element,
     alsasrc: gst::Element,
     active: AudioLeg,
+    rebuild_failure_log: Option<FailureLogLimiter>,
 }
 
 impl ProgramAudioBranch {
@@ -104,6 +126,16 @@ impl ProgramAudioBranch {
             .map_err(|e| EngineError::Internal(format!("sync rebuilt alsasrc: {e}")))?;
         self.alsasrc = src;
         Ok(())
+    }
+
+    fn report_rebuild_failure(&mut self, error: &EngineError, now: Instant) {
+        let emit = self
+            .rebuild_failure_log
+            .as_mut()
+            .is_none_or(|limiter| limiter.should_emit(now));
+        if emit {
+            eprintln!("audio device rebuild failed: {error}");
+        }
     }
 }
 
@@ -312,6 +344,8 @@ pub(crate) fn attach_device_audio(
         device_head,
         alsasrc,
         active: AudioLeg::Device,
+        rebuild_failure_log: matches!(AlsaPcmSpec::classify(device), AlsaPcmSpec::Opaque(_))
+            .then(FailureLogLimiter::default),
     })
 }
 
@@ -385,10 +419,36 @@ pub(crate) fn audio_actuator_loop(branch: Arc<Mutex<ProgramAudioBranch>>, stop: 
             AudioAction::SelectSilence => branch.lock().select(AudioLeg::Silence),
             AudioAction::SelectDevice => branch.lock().select(AudioLeg::Device),
             AudioAction::RebuildDevice => {
-                if let Err(e) = branch.lock().rebuild() {
-                    eprintln!("audio device rebuild failed: {e}");
+                let mut branch = branch.lock();
+                if let Err(error) = branch.rebuild() {
+                    branch.report_rebuild_failure(&error, Instant::now());
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod failure_log_tests {
+    use super::*;
+
+    #[test]
+    fn opaque_rebuild_failures_are_rate_limited_beyond_the_retry_cadence() {
+        let start = Instant::now();
+        let mut limiter = FailureLogLimiter::default();
+
+        assert!(limiter.should_emit(start));
+        assert!(!limiter.should_emit(start + Duration::from_secs(3)));
+        assert!(!limiter.should_emit(start + Duration::from_secs(27)));
+        assert!(limiter.should_emit(start + OPAQUE_REBUILD_LOG_INTERVAL));
+    }
+
+    #[test]
+    fn missing_opaque_pcm_keeps_the_typed_start_failure_prefix() {
+        let pcm = "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco";
+        let error = audio_device_unavailable(pcm);
+
+        assert!(error.to_string().contains("audio-device-unavailable:"));
+        assert!(error.to_string().contains(pcm));
     }
 }

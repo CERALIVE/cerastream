@@ -83,7 +83,7 @@ pub const PROFILE_CATALOG_VERSION: &str = "1.0.0";
 /// out-of-schema field ONLY when its feature is listed here, so an engine that
 /// predates a feature (and would silently ignore the field) never applies a
 /// semantic the caller assumed. Mirrors `ENGINE_FEATURES` in the TS bindings.
-pub const ENGINE_FEATURES: [&str; 2] = ["video-passthrough", "input-mode"];
+pub const ENGINE_FEATURES: [&str; 3] = ["video-passthrough", "input-mode", "audio-pcm-spec"];
 
 #[cfg(test)]
 mod tests {
@@ -104,5 +104,10 @@ mod tests {
     #[test]
     fn line_cap_is_one_mib() {
         assert_eq!(MAX_LINE_BYTES, 1_048_576);
+    }
+
+    #[test]
+    fn opaque_audio_pcm_support_is_feature_negotiated() {
+        assert!(ENGINE_FEATURES.contains(&"audio-pcm-spec"));
     }
 }

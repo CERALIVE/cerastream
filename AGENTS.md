@@ -255,7 +255,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Live capture-MODE switch arbitration (release → barrier → open) | `crates/cerastream/src/engine/config_change/mode_switch.rs` (the policy: `plan_mode_switch`, `family_holds_node`, `usb_identity_of`) + `crates/cerastream-core/src/sources/mode_barrier.rs` (the bounded barrier: `await_v4l2_node`, `classify_barrier`); driven from `engine/config_change.rs::pending_mode_barrier`, resolved BEFORE the teardown (after it the device is unidentifiable). ONLY the libuvc-held → v4l2 direction needs it: `libuvch264src` detaches `uvcvideo`, so while a `uvc_h264`/`uvc_h265` leg is up the node an `mjpeg` leg opens DOES NOT EXIST — board-verified, the naive open answers `Cannot identify device '/dev/video1'`. Release alone is insufficient: the kernel re-probes ASYNCHRONOUSLY and may republish under a different `videoN` minor, so the barrier matches vendor/product/serial (NEVER the path or bus address) and returns the FRESH node. Bound `DEFAULT_MODE_BARRIER_BOUND` = 5 000 ms (measured on the board: 4–5 ms). Expiry rolls back honestly via the existing known-good path with `mode_barrier_timeout` / `mode_barrier_identity_changed`. The reverse direction (v4l2 → libuvc) is Direct — libuvc claims through `usbfs` and never waits on a node |
 | Which UVC camera `libuvch264src` actually opens (it is NOT `device_path`) | `crates/cerastream-core/src/sources/uvc_selector.rs::resolve_uvc_selector` (open-time `serial:` → `bus:` → `vid:pid`, over `naming.rs::uvc_device_selector` as the last tier) → `InputKind::UvcH264/UvcH265 { index }` → `SourceSpec::build`'s `index` prop; threaded by `crates/cerastream/src/engine/capture.rs`. See "UVC DEVICE SELECTION" below |
 | Why a UVC camera does NOT go `Lost` while the engine streams from it | `crates/cerastream/src/engine/held_devices.rs` (`releases_v4l2_node` · `held_for` · `merge_held` · `Session::held_devices`); consumed by `engine/capture_rebind.rs::capture_rebind_tick` and `engine.rs::list_devices`. See "LIBUVC-HELD DEVICES" below |
-| ALSA capture-card hotplug (audio only — video hotplug is `v4l2deviceprovider`'s gudev watcher) | `crates/cerastream-core/src/sources/alsa_hotplug.rs`. gst-plugins-base's `alsadeviceprovider` implements ONLY the `probe` vfunc — no `start`/`stop`, so it posts NO bus message ever, and the device image ships no PulseAudio/PipeWire to cover for it. A card appearing after the engine started was invisible for the whole process lifetime. `/proc/asound/cards` + `/proc/asound/pcm` give card PRESENCE; a fresh probe (run only when that set CHANGES) gives DESCRIPTION, normalized through the same `monitor::to_discovered`. Two traps, both regression-tested: **removal is the kernel's call alone** (the provider `snd_pcm_open`s each device, so a card the meter holds is `-EBUSY` and missing from a healthy probe — never evict it), and **the rescan must instantiate the factory's `GType`, not call `factory.get()`** (that returns the cached singleton the monitor already started, whose `devices()` replays the startup list). See ADR-0007 §12. |
+| ALSA capture-card hotplug (audio only — video hotplug is `v4l2deviceprovider`'s gudev watcher) | `crates/cerastream-core/src/sources/alsa_hotplug.rs`. gst-plugins-base's `alsadeviceprovider` implements ONLY the `probe` vfunc — no `start`/`stop`, so it posts NO bus message ever, and the device image ships no PulseAudio/PipeWire to cover for it. A card appearing after the engine started was invisible for the whole process lifetime. `/proc/asound/cards` + `/proc/asound/pcm` give authoritative card PRESENCE, long name, and capture PCM address; a fresh probe on a set change gives the preferred DESCRIPTION, normalized through the same `monitor::to_discovered`. If the provider's own `snd_pcm_open` sees a transient `-EBUSY` and omits a kernel-present card, reconciliation materializes it immediately from procfs instead of waiting for a retry; initial readiness then waits only for the normal registry debounce. Two traps, both regression-tested: **removal is the kernel's call alone** (the provider may omit a card the meter holds — never evict it), and **the rescan must instantiate the factory's `GType`, not call `factory.get()`** (that returns the cached singleton the monitor already started, whose `devices()` replays the startup list). See ADR-0007 §12. |
 | `GstDevice` property lookup across provider namespaces (driver / bus / path / serial hints) | `crates/cerastream-core/src/sources/props.rs` — every lookup is a CANDIDATE LIST, GStreamer's own provider first (`v4l2.device.*`, `alsa.*`), PipeWire's SPA namespace (`api.v4l2.cap.*`) as fallback. Regression tests drive the REAL `monitor::to_discovered` through a `GstDevice` subclass carrying the exact structure `gstv4l2deviceprovider` emits (`sources::monitor` tests). |
 | Current-signal recovery for DV-timings receivers (v4l2 RANGE caps → the real mode) | `crates/cerastream-core/src/sources/dv_timings.rs` — `probe_dv_timings` is the thin `VIDIOC_QUERY_DV_TIMINGS` ioctl (libc, Linux); `any_degenerate` / `mode_from_bt` / `refine_entries` are pure. Wired at wire-projection time in `crates/cerastream/src/engine/devices.rs::current_modes` (per `list-devices`, so a signal change is picked up on the next enumeration). See "DV-TIMINGS RECEIVERS" below. |
 | Input switching + failover state machine | `crates/cerastream-core/src/switching/` (`state` FSM · `engine` policy · `policy` · `graph` live video `fallbackswitch` · `audio_graph` live audio `fallbackswitch`, gated ≥2 audio sources); spec = [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 Diagram 3. Soak/failover evidence: `cargo run --example switch-soak [-- --failover]` |
@@ -1200,6 +1200,29 @@ stands — its action is `ReopenSidecar`, and every real board start runs past 3
 the timer was itself the re-acquirer — and the reservation carries a 30 s expiry as
 the liveness backstop for a caller that dies mid-launch. The FSM is unchanged; this
 is a rule in the layer above it. See ADR-0007 §5.2.
+
+## OPAQUE ALSA PCM SPECS (2026-08-21) [EXISTS]
+
+`sources::AlsaPcmSpec` is the shared seam for physical ALSA cards versus plugin-defined
+PCM addresses. `Card { device, card_id }` retains the existing stable-card identity
+behavior (`hw:CARD=…`, `plughw:CARD=…,DEV=…`, and bare card ids). `Opaque(String)`
+carries addresses such as `bluealsa:DEV=…,PROFILE=sco` byte-for-byte to every
+`alsasrc` open. Opaque PCMs are not in `/proc/asound`, so the idle meter treats an
+explicit opaque preference as its own non-card target rather than waiting for a
+registry row that can never exist; physical-card hotplug cannot evict it.
+
+The existing ADR-0007 lease remains the ownership authority: sidecar release precedes
+program open, the exact opaque string is reserved for launch/session/teardown, and the
+same sidecar identity reacquires after stop. Program open still preflights and returns
+the typed `audio-device-unavailable:` failure when the plugin PCM is absent. Mid-stream
+loss still uses the device→silence actuator and 3 s rebuild cadence; repeated opaque
+rebuild errors are logged at most once per 30 s. Capability negotiation is the exact
+`audio-pcm-spec` token in `ENGINE_FEATURES`; no IPC field or schema shape changed.
+
+Regression coverage spans classifier/card-key rejection, override/source projection,
+typed missing-device failure, retry-log rate limiting, capability emission, and one
+single-handle lease test covering opaque sidecar → program → loss/failover/rebuild/
+recovery → sidecar.
 
 ## IDLE PREVIEW: POST-PROBE ERRORS + FRAMERATE-AWARE fMP4 FRAGMENTS (2026-07-30) [EXISTS]
 

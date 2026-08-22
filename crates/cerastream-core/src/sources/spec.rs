@@ -646,6 +646,16 @@ mod tests {
     }
 
     #[test]
+    fn audio_preserves_an_opaque_pcm_address() {
+        let pcm = "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco";
+        let s = SourceSpec::build(InputKind::Audio {
+            device: pcm.to_string(),
+        });
+
+        assert_eq!(s.head().prop_value("device"), Some(pcm));
+    }
+
+    #[test]
     fn push_into_remaps_links_and_taps_to_global_indices() {
         let mut g = GraphSpec::new();
         // A pre-existing element so the splice base is non-zero.

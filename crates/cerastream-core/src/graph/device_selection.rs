@@ -492,6 +492,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn opaque_audio_override_beats_card_probe_and_stays_verbatim() {
+        let pcm = "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco";
+        let overrides = Overrides {
+            audio_device: Some(pcm.to_string()),
+            ..Default::default()
+        };
+        let probe = [ProbedDevice::audio("audio0", "usbaudio")];
+
+        assert_eq!(
+            resolve_audio_device(
+                PlatformProfile::Rk3588,
+                SourceKind::UsbMjpeg,
+                &overrides,
+                Some(&probe),
+            )
+            .unwrap(),
+            Some(pcm.to_string()),
+            "an operator PCM override is never rewritten through card discovery"
+        );
+    }
+
     // === (2) RED-FIRST: missing hdmirx ⇒ typed error, NOT a silent default ===
 
     #[test]

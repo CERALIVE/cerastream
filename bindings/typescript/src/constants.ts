@@ -87,7 +87,7 @@ export const PROFILE_CATALOG_VERSION = '1.0.0' as const;
  * ignores the field) never applies a semantic the caller assumed. Mirrors the
  * Rust `ENGINE_FEATURES`.
  */
-export const ENGINE_FEATURES = ['video-passthrough', 'input-mode'] as const;
+export const ENGINE_FEATURES = ['video-passthrough', 'input-mode', 'audio-pcm-spec'] as const;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */
 export const CERASTREAM_BIN = 'cerastream' as const;
