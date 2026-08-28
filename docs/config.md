@@ -94,8 +94,9 @@ kind and its source (`detected` vs `override`) are echoed over IPC in the
 cerastream migrate-config --in ceracoder.conf --out cerastream.toml
 ```
 
-The subcommand detects INI by extension (anything not `.toml`), logs a deprecation
-notice, validates, and writes canonical TOML. It is the path the `.deb` postinst
+The subcommand detects TOML from `.toml` and `.toml.example` filenames; other
+extensions are treated as legacy INI. It logs a deprecation notice for INI, validates,
+and writes canonical TOML. It is the path the `.deb` postinst
 uses to migrate an existing `ceracoder.conf` on upgrade. A migrated file re-parses
 to an equal struct (round-trip stable); an out-of-range legacy value is rejected
 with a field-path error rather than silently migrated.
