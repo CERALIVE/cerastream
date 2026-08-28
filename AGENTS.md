@@ -99,9 +99,13 @@ before/after in the local run ledger).
 Config lives in [`.config/nextest.toml`](.config/nextest.toml): the timing-sensitive
 engine-lifecycle soaks (`e2e_stream`, `store_and_forward`, `crash_restart`,
 `concurrent_start`, `notify_integration`) are pinned to a single-threaded
-`serial-integration` test-group and retried under CI load; everything else runs
-parallel. The run set is identical to `cargo test --all` (1081 tests, 1078 run / 3
-ignored). `cargo test --all` is kept as the documented fallback runner — install
+`serial-integration` test-group and retried under CI load. The real-host-audio
+binaries (`restart_completeness`, which starts the real engine monitor, and
+`meter_sidecar_live`, which opens a capture PCM directly) share that group because
+ALSA provider probes omit a PCM while another process owns it; these binaries keep
+the profile default of zero retries. Everything else runs parallel. The run set is
+identical to `cargo test --all` (1081 tests, 1078 run / 3 ignored). `cargo test --all`
+is kept as the documented fallback runner — install
 nextest with `cargo install cargo-nextest --locked` (or `cargo binstall
 cargo-nextest`). nextest does **not** run doctests, so `cargo test --doc --all`
 remains the doctest path (CI runs it as a separate step; cerastream currently has

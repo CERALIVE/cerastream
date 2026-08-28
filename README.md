@@ -44,8 +44,9 @@ rationale, production `unwrap`/`expect` audit, and dead-code/dependency sweep ar
 
 The primary test runner is [cargo-nextest](https://nexte.st) (`cargo install
 cargo-nextest --locked`): it runs test binaries in parallel and is configured in
-[`.config/nextest.toml`](.config/nextest.toml) (timing-sensitive engine soaks are
-pinned to a single-threaded group and retried). `cargo test --all` is the documented
+[`.config/nextest.toml`](.config/nextest.toml). Timing-sensitive engine soaks and
+tests that enumerate or open real host ALSA capture PCMs share a single-threaded
+group; only the timing-sensitive soaks retry. `cargo test --all` is the documented
 fallback and the doctest path. Same run set in both — see `AGENTS.md` "BUILD".
 
 The two long lifecycle soaks (`tests/e2e_stream.rs`, `tests/store_and_forward.rs`)
