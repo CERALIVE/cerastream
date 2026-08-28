@@ -9,12 +9,12 @@
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
-use std::time::Duration;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
+use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::RealizedGraph;
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::preview::{splice_preview, PreviewLeg};
@@ -27,7 +27,7 @@ use cerastream_transport::reconnect::ReconnectEpisode;
 use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
 
 use super::audio::{
-    attach_device_audio, attach_silence_audio, probe_alsa_open, ProgramAudioBranch,
+    attach_device_audio, attach_silence_audio, probe_audio_open, ProgramAudioBranch,
     AUDIO_SILENCE_LEG_ID,
 };
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
@@ -357,7 +357,8 @@ impl Engine {
     }
 
     /// Resolve and attach the program audio branch into `mux` per the wire
-    /// [`AudioPlan`]: `device` pre-flights the ALSA open (a busy device is the
+    /// [`AudioPlan`]: `device` pre-flights the configured backend open (an
+    /// unavailable target is the
     /// typed `audio-device-unavailable` start failure) then attaches a device⇄
     /// silence switch; `default`/silence attaches a silent track; `none` and
     /// network-embedded attach nothing here. Returns the switched-branch handle
@@ -382,6 +383,7 @@ impl Engine {
         })?;
         let delay_ms = clamp_audio_delay_ms_signed(audio.and_then(|a| a.delay_ms).unwrap_or(0));
         let enc = resolve_network_audio_branch(audio);
+        let backend: AudioBackend = self.cfg.lock().audio.backend;
         match plan {
             AudioPlan::Disabled | AudioPlan::NetworkEmbedded => Ok((None, None)),
             AudioPlan::Silence => match attach_silence_audio(pipeline, mux, &enc, delay_ms) {
@@ -392,15 +394,16 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
-                probe_alsa_open(&device, Duration::from_secs(2))?;
+                probe_audio_open(backend, &device)?;
                 let device_id = audio
                     .and_then(|a| a.device.as_deref())
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
                     .unwrap_or(device.as_str())
                     .to_string();
-                let branch =
-                    attach_device_audio(pipeline, mux, &device_id, &device, &enc, delay_ms)?;
+                let branch = attach_device_audio(
+                    pipeline, mux, &device_id, &device, backend, &enc, delay_ms,
+                )?;
                 let active = branch.active_id();
                 Ok((Some(Arc::new(Mutex::new(branch))), Some(active)))
             }

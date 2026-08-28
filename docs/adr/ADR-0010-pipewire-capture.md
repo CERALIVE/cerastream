@@ -4,12 +4,16 @@
 
 Accepted.
 
-The first implementation seam is now present: `[audio] backend = "alsa" |
-"pipewire"` defaults to `alsa`, graph and `SourceSpec` capture sources select
-`alsasrc device=` or `pipewiresrc target-object=`, and a missing `pipewiresrc`
-factory fails graph construction as typed `GraphError::AudioBackendUnavailable`.
-The program-audio, meter-sidecar, device-enumeration, and stable PipeWire-node
-identity work remains in the following todos; this ADR is their target.
+The graph and program-audio implementation seams are now present: `[audio] backend
+= "alsa" | "pipewire"` defaults to `alsa`, graph and `SourceSpec` capture sources
+select `alsasrc device=` or `pipewiresrc target-object=`, and the live program
+branch uses the same constructor for bounded preflight, attach, and rebuild. Both
+backends keep the three-second open budget. PipeWire probes through the daemon's
+node registry; it never raw-opens ALSA, and an explicit selection with no live node
+fails with the existing `audio-device-unavailable:` prefix rather than substituting
+another source. The device↔silence switch and actuator timing are unchanged. The
+meter-sidecar, device-enumeration, and stable PipeWire-node identity work remains
+in the following todos; this ADR is their target.
 
 It does not retract ADR-0007. The lease FSM, its transition table, its generation
 fence and its `audio.mode` matrix all remain the contract for the ALSA backend,

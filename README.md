@@ -276,6 +276,11 @@ PipeWire selection without the `pipewiresrc` factory fails graph construction wi
 the typed `GraphError::AudioBackendUnavailable` and never falls back to ALSA. The
 temporary PipeWire target uses the existing `hw:CARD=...`/opaque selection string;
 stable PipeWire node serial/name mapping belongs to the later device-identity todo.
+The live program-audio branch uses that same backend source for initial attach and
+three-second preflight through the PipeWire daemon. An explicit selection that has
+no live node fails with the existing `audio-device-unavailable:` prefix; it never
+opens another microphone. Device-to-silence failover, the three-second rebuild
+cadence, and sticky recovery behavior are shared unchanged across both backends.
 
 Physical-card discovery treats `/proc/asound` as authoritative for presence. A fresh
 ALSA provider probe supplies the preferred description, but if opening a busy PCM makes

@@ -16,8 +16,9 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
-use cerastream_core::graph::AudioCodec;
-use cerastream_core::sources::AlsaPcmSpec;
+use cerastream_core::config::AudioBackend;
+use cerastream_core::graph::{properties::apply_properties, AudioCodec, ElementSpec};
+use cerastream_core::sources::{spec::audio_capture_source, AlsaPcmSpec};
 use cerastream_core::switching::{DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS};
 use cerastream_ipc::error::EngineError;
 
@@ -25,17 +26,42 @@ use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 
 mod preflight;
 
-use super::encode::{link, make, set_audio_delay_signed};
+use super::encode::{link, make, make_from_spec, set_audio_delay_signed};
 use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 
-pub(crate) use preflight::probe_alsa_open;
+pub(crate) use preflight::probe_audio_open;
 
 /// Switch-pad id of the silence companion leg (`switch-audio` targets it, and the
 /// actuator names it on failover).
 pub(crate) const AUDIO_SILENCE_LEG_ID: &str = "silence";
 
 const OPAQUE_REBUILD_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+type AudioSourceFactory = dyn Fn(&ElementSpec) -> Result<gst::Element, EngineError> + Send + Sync;
+
+struct DeviceAudioAttach<'a> {
+    device_id: &'a str,
+    device: &'a str,
+    backend: AudioBackend,
+    branch: &'a NetworkAudioBranch,
+    delay_ms: i32,
+}
+
+fn realize_audio_source(spec: &ElementSpec) -> Result<gst::Element, EngineError> {
+    let source = make_from_spec(spec)?;
+    apply_properties(&source, spec).map_err(|error| {
+        EngineError::Internal(format!("configure program audio source: {error}"))
+    })?;
+    Ok(source)
+}
+
+fn program_audio_source_spec(backend: AudioBackend, selection: &str) -> ElementSpec {
+    // Todo 25 resolves the stable hw:CARD=<id> vocabulary to a PipeWire node
+    // serial/name. Until then target-object deliberately receives the explicit
+    // selection unchanged; pipewiresrc asks the daemon registry for that target.
+    audio_capture_source(backend, selection)
+}
 
 #[derive(Default)]
 struct FailureLogLimiter {
@@ -57,8 +83,8 @@ impl FailureLogLimiter {
 
 /// A device⇄silence audio `fallbackswitch` branch owned by the PROGRAM pipeline
 /// and feeding an `mpegtsmux` request pad. The health actuator reads the device
-/// leg's `is-healthy`, drives `active-pad`, and rebuilds the ALSA source in place
-/// on a starve (a USB replug does not self-heal an `alsasrc`).
+/// leg's `is-healthy`, drives `active-pad`, and rebuilds the selected backend
+/// source in place on a starve.
 pub(crate) struct ProgramAudioBranch {
     pipeline: gst::Pipeline,
     switch: gst::Element,
@@ -67,7 +93,9 @@ pub(crate) struct ProgramAudioBranch {
     device_pad: gst::Pad,
     silence_pad: gst::Pad,
     device_head: gst::Element,
-    alsasrc: gst::Element,
+    source_spec: ElementSpec,
+    source: gst::Element,
+    source_factory: Arc<AudioSourceFactory>,
     active: AudioLeg,
     rebuild_failure_log: Option<FailureLogLimiter>,
 }
@@ -90,7 +118,7 @@ impl ProgramAudioBranch {
         self.active = leg;
     }
 
-    /// The ALSA device string this branch opened (`hw:CARD=…`).
+    /// The operator device selection this branch opened (`hw:CARD=…`).
     pub(crate) fn device(&self) -> &str {
         &self.device
     }
@@ -117,20 +145,19 @@ impl ProgramAudioBranch {
         Ok(self.active_id())
     }
 
-    /// Recreate the `alsasrc`, re-link it into the leg head, and sync its state —
-    /// the explicit device recovery a starved/errored source cannot do itself.
+    /// Recreate the backend source, re-link it into the leg head, and sync its
+    /// state — the explicit recovery a starved/errored source cannot do itself.
     fn rebuild(&mut self) -> Result<(), EngineError> {
-        let _ = self.alsasrc.set_state(gst::State::Null);
-        let _ = self.pipeline.remove(&self.alsasrc);
-        let src = make("alsasrc")?;
-        src.set_property("device", &self.device);
+        let _ = self.source.set_state(gst::State::Null);
+        let _ = self.pipeline.remove(&self.source);
+        let src = (self.source_factory)(&self.source_spec)?;
         self.pipeline
             .add(&src)
-            .map_err(|e| EngineError::Internal(format!("re-add alsasrc: {e}")))?;
+            .map_err(|e| EngineError::Internal(format!("re-add audio source: {e}")))?;
         link(&src, &self.device_head)?;
         src.sync_state_with_parent()
-            .map_err(|e| EngineError::Internal(format!("sync rebuilt alsasrc: {e}")))?;
-        self.alsasrc = src;
+            .map_err(|e| EngineError::Internal(format!("sync rebuilt audio source: {e}")))?;
+        self.source = src;
         Ok(())
     }
 
@@ -301,19 +328,40 @@ pub(crate) fn attach_silence_audio(
     Ok(())
 }
 
-/// Attach the device⇄silence program audio branch into `mux`: an `alsasrc` device
-/// leg (priority 0) and an `audiotestsrc wave=silence` companion (priority 1) into
-/// a manual `fallbackswitch`, then the shared `a_delay → encoder → parser → mux`
-/// tail. The device leg starts active; the actuator drives the switch thereafter.
+/// Attach the device⇄silence program audio branch into `mux`: a backend-specific
+/// device leg (priority 0) and an `audiotestsrc wave=silence` companion (priority
+/// one) into a manual `fallbackswitch`, then the shared tail. The device leg starts
+/// active; the actuator drives the switch thereafter.
 pub(crate) fn attach_device_audio(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
     device_id: &str,
     device: &str,
+    backend: AudioBackend,
     branch: &NetworkAudioBranch,
     delay_ms: i32,
 ) -> Result<ProgramAudioBranch, EngineError> {
-    let (encoder, parser) = make_audio_encode_pair(branch)?;
+    attach_device_audio_with_factory(
+        pipeline,
+        mux,
+        DeviceAudioAttach {
+            device_id,
+            device,
+            backend,
+            branch,
+            delay_ms,
+        },
+        Arc::new(realize_audio_source),
+    )
+}
+
+fn attach_device_audio_with_factory(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    attach: DeviceAudioAttach<'_>,
+    source_factory: Arc<AudioSourceFactory>,
+) -> Result<ProgramAudioBranch, EngineError> {
+    let (encoder, parser) = make_audio_encode_pair(attach.branch)?;
     let switch = make("fallbackswitch")?;
     switch.set_property("auto-switch", false);
     switch.set_property("timeout", DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000);
@@ -321,13 +369,14 @@ pub(crate) fn attach_device_audio(
         .add(&switch)
         .map_err(|e| EngineError::Internal(format!("add audio fallbackswitch: {e}")))?;
 
-    let alsasrc = make("alsasrc")?;
-    alsasrc.set_property("device", device);
+    let source_spec = program_audio_source_spec(attach.backend, attach.device);
+    let source = source_factory(&source_spec)
+        .map_err(|_| preflight::audio_device_unavailable(attach.backend, attach.device))?;
     pipeline
-        .add(&alsasrc)
-        .map_err(|e| EngineError::Internal(format!("add alsasrc: {e}")))?;
+        .add(&source)
+        .map_err(|e| EngineError::Internal(format!("add audio source: {e}")))?;
     let (device_head, device_pad) = build_audio_leg_chain(pipeline, &switch, 0)?;
-    link(&alsasrc, &device_head)?;
+    link(&source, &device_head)?;
 
     let silence = make_silence_source()?;
     pipeline
@@ -338,26 +387,28 @@ pub(crate) fn attach_device_audio(
 
     switch.set_property("active-pad", &device_pad);
     build_program_audio_tail(pipeline, mux, &switch, &encoder, &parser)?;
-    set_audio_delay_signed(pipeline, delay_ms);
+    set_audio_delay_signed(pipeline, attach.delay_ms);
 
     Ok(ProgramAudioBranch {
         pipeline: pipeline.clone(),
         switch,
-        device_id: device_id.to_string(),
-        device: device.to_string(),
+        device_id: attach.device_id.to_string(),
+        device: attach.device.to_string(),
         device_pad,
         silence_pad,
         device_head,
-        alsasrc,
+        source_spec,
+        source,
+        source_factory,
         active: AudioLeg::Device,
-        rebuild_failure_log: matches!(AlsaPcmSpec::classify(device), AlsaPcmSpec::Opaque(_))
+        rebuild_failure_log: matches!(AlsaPcmSpec::classify(attach.device), AlsaPcmSpec::Opaque(_))
             .then(FailureLogLimiter::default),
     })
 }
 
 /// The session-owned actuator loop: poll the device leg's health every 250 ms and
 /// drive the device⇄silence switch (failover to silence on starve, re-select the
-/// device on recovery, rebuild the ALSA source while failed). Torn down with the
+/// device on recovery, rebuild the selected backend source while failed). Torn down with the
 /// session via `stop`.
 pub(crate) fn audio_actuator_loop(branch: Arc<Mutex<ProgramAudioBranch>>, stop: Arc<AtomicBool>) {
     let started = Instant::now();
@@ -387,6 +438,10 @@ pub(crate) fn audio_actuator_loop(branch: Arc<Mutex<ProgramAudioBranch>>, stop: 
 mod failure_log_tests {
     use super::*;
 
+    use cerastream_core::config::AudioBackend;
+
+    const BACKENDS: [AudioBackend; 2] = [AudioBackend::Alsa, AudioBackend::Pipewire];
+
     #[test]
     fn opaque_rebuild_failures_are_rate_limited_beyond_the_retry_cadence() {
         let start = Instant::now();
@@ -396,5 +451,97 @@ mod failure_log_tests {
         assert!(!limiter.should_emit(start + Duration::from_secs(3)));
         assert!(!limiter.should_emit(start + Duration::from_secs(27)));
         assert!(limiter.should_emit(start + OPAQUE_REBUILD_LOG_INTERVAL));
+    }
+
+    #[test]
+    fn both_backends_share_preflight_attach_failover_and_rebuild_behavior() {
+        if gst::init().is_err()
+            || [
+                "mpegtsmux",
+                "fallbackswitch",
+                "audiotestsrc",
+                "audioconvert",
+                "audioresample",
+                "capsfilter",
+                "opusenc",
+                "opusparse",
+                "identity",
+                "queue",
+                "level",
+                "fakesink",
+            ]
+            .into_iter()
+            .any(|factory| gst::ElementFactory::find(factory).is_none())
+        {
+            eprintln!("SKIP program-audio backend table: GStreamer test factories unavailable");
+            return;
+        }
+
+        for backend in BACKENDS {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_by_factory = Arc::clone(&seen);
+            let factory: Arc<AudioSourceFactory> = Arc::new(move |spec| {
+                seen_by_factory.lock().push(spec.clone());
+                let source = make("audiotestsrc")?;
+                source.set_property("is-live", true);
+                Ok(source)
+            });
+
+            preflight::probe_audio_open_with_factory(
+                backend,
+                "hw:CARD=program",
+                Duration::from_millis(100),
+                Arc::clone(&factory),
+            )
+            .unwrap_or_else(|error| panic!("{backend} preflight must pass: {error}"));
+
+            let pipeline = gst::Pipeline::new();
+            let mux = make("mpegtsmux").expect("mpegtsmux");
+            pipeline.add(&mux).expect("add mux");
+            let encoder = NetworkAudioBranch {
+                encoder: "opusenc",
+                parser: "opusparse",
+            };
+            let mut branch = attach_device_audio_with_factory(
+                &pipeline,
+                &mux,
+                DeviceAudioAttach {
+                    device_id: "program",
+                    device: "hw:CARD=program",
+                    backend,
+                    branch: &encoder,
+                    delay_ms: 0,
+                },
+                factory,
+            )
+            .unwrap_or_else(|error| panic!("{backend} attach must pass: {error}"));
+
+            assert_eq!(branch.active_id(), "program");
+            branch.select(AudioLeg::Silence);
+            assert_eq!(branch.active_id(), AUDIO_SILENCE_LEG_ID);
+            branch
+                .rebuild()
+                .unwrap_or_else(|error| panic!("{backend} rebuild must pass: {error}"));
+            assert_eq!(
+                branch.active_id(),
+                AUDIO_SILENCE_LEG_ID,
+                "rebuild must preserve sticky silence until health recovery"
+            );
+            branch.select(AudioLeg::Device);
+            assert_eq!(branch.active_id(), "program");
+
+            let seen = seen.lock();
+            assert_eq!(
+                seen.len(),
+                3,
+                "preflight, attach, and rebuild use one factory"
+            );
+            let expected_factory = match backend {
+                AudioBackend::Alsa => "alsasrc",
+                AudioBackend::Pipewire => "pipewiresrc",
+            };
+            assert!(seen.iter().all(|spec| spec.factory == expected_factory));
+            let _ = pipeline.set_state(gst::State::Null);
+        }
     }
 }

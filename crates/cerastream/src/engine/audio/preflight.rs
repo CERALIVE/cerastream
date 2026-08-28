@@ -1,4 +1,4 @@
-//! ALSA capture pre-flight: whether the program can open this audio device at all,
+//! Audio capture pre-flight: whether the selected backend can open this device,
 //! and the typed failure the answer becomes on the wire.
 //!
 //! Split out of [`super`] so the program-audio module keeps only what its own doc
@@ -25,47 +25,81 @@ use gstreamer::prelude::*;
 use cerastream_ipc::error::EngineError;
 
 use super::super::encode::{link, make};
+use super::{program_audio_source_spec, AudioSourceFactory};
+use cerastream_core::config::AudioBackend;
 
 mod alsa_retry;
 
 use alsa_retry::{retry_while_unavailable, ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_WINDOW};
 
-/// Pre-flight whether `device` can be opened for capture, bounded, retrying a
-/// busy device across [`ALSA_BUSY_RETRY_WINDOW`] so the engine's own idle-meter
-/// handoff is never mistaken for an invalid configuration.
-pub(crate) fn probe_alsa_open(device: &str, timeout: Duration) -> Result<(), EngineError> {
-    retry_while_unavailable(ALSA_BUSY_RETRY_WINDOW, ALSA_BUSY_RETRY_INTERVAL, || {
-        probe_alsa_open_once(device, timeout)
-    })
+const PROGRAM_AUDIO_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
+
+const fn program_audio_preflight_timeout(_backend: AudioBackend) -> Duration {
+    PROGRAM_AUDIO_PREFLIGHT_TIMEOUT
 }
 
-/// One bounded open attempt. A busy/absent device (or a missing `alsasrc`) is an
-/// ALSA `ResourceError`, which becomes the typed `audio-device-unavailable:`
-/// start failure — never a silently audio-less stream. `Ok(())` means the device
-/// opened and reached PLAYING.
-fn probe_alsa_open_once(device: &str, timeout: Duration) -> Result<(), EngineError> {
+/// Pre-flight whether `device` can be opened through `backend`. Both backends
+/// carry ADR-0007's same three-second open budget. ALSA retains its bounded
+/// handoff retry; PipeWire probes `pipewiresrc`, which resolves `target-object`
+/// through the daemon registry and never raw-opens the kernel PCM.
+pub(crate) fn probe_audio_open(backend: AudioBackend, device: &str) -> Result<(), EngineError> {
+    probe_audio_open_with_factory(
+        backend,
+        device,
+        program_audio_preflight_timeout(backend),
+        std::sync::Arc::new(super::realize_audio_source),
+    )
+}
+
+pub(super) fn probe_audio_open_with_factory(
+    backend: AudioBackend,
+    device: &str,
+    timeout: Duration,
+    source_factory: std::sync::Arc<AudioSourceFactory>,
+) -> Result<(), EngineError> {
+    match backend {
+        AudioBackend::Alsa => {
+            retry_while_unavailable(ALSA_BUSY_RETRY_WINDOW, ALSA_BUSY_RETRY_INTERVAL, || {
+                probe_audio_open_once(backend, device, timeout, source_factory.as_ref())
+            })
+        }
+        AudioBackend::Pipewire => {
+            probe_audio_open_once(backend, device, timeout, source_factory.as_ref())
+        }
+    }
+}
+
+/// One bounded daemon/source open attempt. Any absent target or source factory
+/// maps onto the frozen typed prefix — never a silently substituted microphone.
+fn probe_audio_open_once(
+    backend: AudioBackend,
+    device: &str,
+    timeout: Duration,
+    source_factory: &AudioSourceFactory,
+) -> Result<(), EngineError> {
     let pipeline = gst::Pipeline::new();
-    let src = make("alsasrc")?;
-    src.set_property("device", device);
+    let source_spec = program_audio_source_spec(backend, device);
+    let src =
+        source_factory(&source_spec).map_err(|_| audio_device_unavailable(backend, device))?;
     let sink = make("fakesink")?;
     sink.set_property("sync", false);
     sink.set_property("async", false);
     pipeline
         .add_many([&src, &sink])
-        .map_err(|e| EngineError::Internal(format!("add alsa probe: {e}")))?;
+        .map_err(|e| EngineError::Internal(format!("add audio probe: {e}")))?;
     link(&src, &sink)?;
 
     let outcome = (|| {
         pipeline
             .set_state(gst::State::Playing)
-            .map_err(|_| audio_device_unavailable(device))?;
+            .map_err(|_| audio_device_unavailable(backend, device))?;
         let (res, cur, _) = pipeline.state(gst::ClockTime::from_mseconds(
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         ));
         if res.is_ok() && cur == gst::State::Playing {
             return Ok(());
         }
-        Err(audio_device_unavailable(device))
+        Err(audio_device_unavailable(backend, device))
     })();
     let _ = pipeline.set_state(gst::State::Null);
     outcome
@@ -75,9 +109,13 @@ fn probe_alsa_open_once(device: &str, timeout: Duration) -> Result<(), EngineErr
 /// with the stable `audio-device-unavailable:` prefix (the frozen `EngineError`
 /// enum cannot gain a variant within the protocol major; the prefix is the wire
 /// contract CeraUI matches on).
-pub(super) fn audio_device_unavailable(device: &str) -> EngineError {
+pub(super) fn audio_device_unavailable(backend: AudioBackend, device: &str) -> EngineError {
+    let backend = match backend {
+        AudioBackend::Alsa => "ALSA",
+        AudioBackend::Pipewire => "PipeWire",
+    };
     EngineError::ParamsInvalid(format!(
-        "audio-device-unavailable: ALSA capture device '{device}' is busy or unavailable"
+        "audio-device-unavailable: {backend} capture device '{device}' is busy or unavailable"
     ))
 }
 
@@ -85,10 +123,96 @@ pub(super) fn audio_device_unavailable(device: &str) -> EngineError {
 mod tests {
     use super::*;
 
+    use std::sync::Arc;
+
+    use cerastream_core::config::AudioBackend;
+
+    const BACKENDS: [AudioBackend; 2] = [AudioBackend::Alsa, AudioBackend::Pipewire];
+
+    fn fake_daemon_source(
+        spec: &cerastream_core::graph::ElementSpec,
+    ) -> Result<gst::Element, EngineError> {
+        let target = spec
+            .props
+            .first()
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default();
+        if target == "absent" {
+            return Err(EngineError::Internal("fake source unavailable".to_string()));
+        }
+        let source = gst::ElementFactory::make("audiotestsrc")
+            .build()
+            .map_err(|error| EngineError::Internal(format!("build fake audio source: {error}")))?;
+        source.set_property("is-live", true);
+        Ok(source)
+    }
+
+    #[test]
+    fn both_backends_share_the_three_second_preflight_budget() {
+        for backend in BACKENDS {
+            assert_eq!(
+                program_audio_preflight_timeout(backend),
+                Duration::from_secs(3)
+            );
+        }
+    }
+
+    #[test]
+    fn both_backends_pass_the_same_bounded_source_probe_table() {
+        if gst::init().is_err()
+            || ["audiotestsrc", "fakesink"]
+                .into_iter()
+                .any(|factory| gst::ElementFactory::find(factory).is_none())
+        {
+            eprintln!("SKIP backend preflight table: GStreamer test factories unavailable");
+            return;
+        }
+        let factory: Arc<AudioSourceFactory> = Arc::new(fake_daemon_source);
+
+        for backend in BACKENDS {
+            probe_audio_open_with_factory(
+                backend,
+                "present",
+                Duration::from_millis(100),
+                Arc::clone(&factory),
+            )
+            .unwrap_or_else(|error| panic!("{backend} fake source must pass preflight: {error}"));
+        }
+    }
+
+    #[test]
+    fn an_explicit_absent_pipewire_target_is_rejected_without_substitution() {
+        if gst::init().is_err() {
+            eprintln!("SKIP absent PipeWire target: GStreamer init failed");
+            return;
+        }
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_by_factory = Arc::clone(&seen);
+        let factory: Arc<AudioSourceFactory> = Arc::new(move |spec| {
+            seen_by_factory.lock().push(spec.clone());
+            fake_daemon_source(spec)
+        });
+
+        let error = probe_audio_open_with_factory(
+            AudioBackend::Pipewire,
+            "absent",
+            Duration::from_millis(10),
+            factory,
+        )
+        .expect_err("an explicit target with no live daemon node must fail closed");
+
+        assert!(matches!(error, EngineError::ParamsInvalid(_)));
+        assert!(error.to_string().contains("audio-device-unavailable:"));
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 1, "PipeWire must not try a substitute source");
+        assert_eq!(seen[0].factory, "pipewiresrc");
+        assert_eq!(seen[0].prop_value("target-object"), Some("absent"));
+    }
+
     #[test]
     fn missing_opaque_pcm_keeps_the_typed_start_failure_prefix() {
         let pcm = "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco";
-        let error = audio_device_unavailable(pcm);
+        let error = audio_device_unavailable(AudioBackend::Alsa, pcm);
 
         assert!(error.to_string().contains("audio-device-unavailable:"));
         assert!(error.to_string().contains(pcm));
@@ -96,8 +220,12 @@ mod tests {
 
     #[test]
     fn unavailable_audio_is_a_typed_params_error_not_an_internal_error() {
-        let error = audio_device_unavailable("hw:CARD=missing");
+        let error = audio_device_unavailable(AudioBackend::Alsa, "hw:CARD=missing");
 
-        assert!(matches!(error, EngineError::ParamsInvalid(_)));
+        assert!(matches!(
+            error,
+            EngineError::ParamsInvalid(ref message)
+                if message == "audio-device-unavailable: ALSA capture device 'hw:CARD=missing' is busy or unavailable"
+        ));
     }
 }

@@ -2068,8 +2068,16 @@ fn program_audio_device_branch_muxes_device_and_silence_legs() {
         parser: "opusparse",
     };
 
-    let mut branch = super::attach_device_audio(&pipeline, &mux, "usbaudio", "default", &enc, -120)
-        .expect("device branch builds and links into the program mux");
+    let mut branch = super::attach_device_audio(
+        &pipeline,
+        &mux,
+        "usbaudio",
+        "default",
+        cerastream_core::config::AudioBackend::Alsa,
+        &enc,
+        -120,
+    )
+    .expect("device branch builds and links into the program mux");
 
     // Two switch legs (device + silence) both reach the mux; the a_delay
     // identity carries the initial signed delay for the reload path.
@@ -2132,8 +2140,16 @@ fn opaque_pcm_reaches_program_alsasrc_verbatim() {
         parser: "opusparse",
     };
 
-    let branch = super::attach_device_audio(&pipeline, &mux, pcm, pcm, &enc, 0)
-        .expect("opaque device branch builds");
+    let branch = super::attach_device_audio(
+        &pipeline,
+        &mux,
+        pcm,
+        pcm,
+        cerastream_core::config::AudioBackend::Alsa,
+        &enc,
+        0,
+    )
+    .expect("opaque device branch builds");
     assert_eq!(branch.device(), pcm);
     let mut elements = pipeline.iterate_elements();
     let mut alsasrc = None;
@@ -2199,9 +2215,17 @@ fn every_program_audio_shape_carries_the_meter_level_tap() {
         pipeline.add(&mux).expect("add mux");
         match shape {
             "device" => {
-                super::attach_device_audio(&pipeline, &mux, "usbaudio", "default", &enc, 0)
-                    .map(|_| ())
-                    .expect("device branch builds");
+                super::attach_device_audio(
+                    &pipeline,
+                    &mux,
+                    "usbaudio",
+                    "default",
+                    cerastream_core::config::AudioBackend::Alsa,
+                    &enc,
+                    0,
+                )
+                .map(|_| ())
+                .expect("device branch builds");
             }
             _ => super::attach_silence_audio(&pipeline, &mux, &enc, 0)
                 .expect("silence branch builds"),
