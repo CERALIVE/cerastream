@@ -29,8 +29,8 @@ pub mod properties;
 pub mod realize;
 
 pub use builder::{
-    build, build_capture_leg, build_passthrough, build_probed_with_audio_backend,
-    build_with_audio_backend,
+    audio_backend_available, build, build_capture_leg, build_passthrough,
+    build_probed_with_audio_backend, build_with_audio_backend,
 };
 pub use config_mapping::{
     framerate_from_wire, framerate_to_wire, resolution_from_wire, resolution_to_wire, ParamsInvalid,

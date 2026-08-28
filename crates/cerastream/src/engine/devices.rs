@@ -2,11 +2,14 @@
 //! and the `get-capabilities` report, extracted from the engine facade (E5, no
 //! behavior change).
 
+use cerastream_core::config::AudioBackend;
+use cerastream_core::graph;
 use cerastream_core::sources::{
     probe_deliverable_modes, probe_dv_timings, resolve_identities, CapsEntry, CapsSummary,
     DeliverableModes, DeviceIdentity, DeviceKind, DeviceRegistry, DiscoveredDevice, DvProbe,
     Transport,
 };
+use cerastream_ipc::constants::{ENGINE_FEATURES, PIPEWIRE_CAPTURE_FEATURE};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
     BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, CaptureMode, DeviceTransport,
@@ -365,12 +368,29 @@ impl Engine {
             ),
             preview: self.preview_capability_report(),
             network_embedded_audio: Some(true),
-            features: Some(
-                cerastream_ipc::constants::ENGINE_FEATURES
-                    .iter()
-                    .map(|f| (*f).to_owned())
-                    .collect(),
-            ),
+            features: Some(advertised_features(self.pipewire_capture_available())),
         })
     }
+
+    /// PipeWire capture is advertised only when the engine is BOTH configured for
+    /// it and running on an image that installs `pipewiresrc` — the availability
+    /// half is the graph builder's own check, so the token can never promise a
+    /// capture path the next `start` would reject.
+    fn pipewire_capture_available(&self) -> bool {
+        let backend = self.cfg.lock().audio.backend;
+        backend == AudioBackend::Pipewire && graph::audio_backend_available(backend)
+    }
+}
+
+/// The catalog minus every token this engine cannot honour as configured.
+///
+/// A consumer gates fail-closed on the wire array, so an unconditional catalog
+/// would invite a call the engine refuses — the same failure the token exists to
+/// prevent, inverted.
+pub(crate) fn advertised_features(pipewire_capture: bool) -> Vec<String> {
+    ENGINE_FEATURES
+        .iter()
+        .filter(|feature| pipewire_capture || **feature != PIPEWIRE_CAPTURE_FEATURE)
+        .map(|feature| (*feature).to_owned())
+        .collect()
 }

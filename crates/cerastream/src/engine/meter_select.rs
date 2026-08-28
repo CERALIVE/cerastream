@@ -61,23 +61,139 @@ pub(super) fn select_idle_candidates(
             if device.kind != DeviceKind::Audio {
                 return None;
             }
-            let card = device.alsa_card_id.as_deref()?;
-            let selection = format!("hw:CARD={card}");
-            let capture_target = match backend {
-                AudioBackend::Alsa => selection.clone(),
-                AudioBackend::Pipewire => {
-                    resolve_pipewire_target(&selection, [device.pipewire_node.as_ref()?])?
-                        .to_string()
-                }
-            };
+            let (selection, capture_target) = idle_selection(device, backend)?;
             Some(MeterTarget {
+                kind: target_kind(&selection),
                 device: selection,
                 capture_target,
                 identity: identity.stable_id.clone(),
-                kind: MeterTargetKind::Card {
-                    card_id: card.to_string(),
-                },
             })
         })
         .collect()
+}
+
+/// A candidate's identity is classified from its own selection string, exactly as
+/// `preferred_first` classifies the operator's preference — the two must agree or a
+/// preference can never match the candidate it names.
+fn target_kind(selection: &str) -> MeterTargetKind {
+    match AlsaPcmSpec::classify(selection) {
+        AlsaPcmSpec::Card { card_id, .. } => MeterTargetKind::Card { card_id },
+        AlsaPcmSpec::Opaque(_) => MeterTargetKind::Opaque,
+    }
+}
+
+/// The persisted selection and the live capture target for one idle candidate.
+///
+/// ALSA reaches a physical card and nothing else. PipeWire additionally meters a
+/// card-less node — a Bluetooth microphone is one — under its own address, because
+/// the sidecar opens `target-object` and never a `/proc/asound` card.
+fn idle_selection(device: &DiscoveredDevice, backend: AudioBackend) -> Option<(String, String)> {
+    let card = device
+        .alsa_card_id
+        .as_deref()
+        .map(|card| format!("hw:CARD={card}"));
+    match backend {
+        AudioBackend::Alsa => card.map(|selection| (selection.clone(), selection)),
+        AudioBackend::Pipewire => {
+            let node = device.pipewire_node.as_ref()?;
+            let selection = card.or_else(|| node.node_address().map(str::to_string))?;
+            let target = resolve_pipewire_target(&selection, [node])?.to_string();
+            Some((selection, target))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use cerastream_core::sources::{NullSink, PipeWireNodeIdentity};
+
+    use super::*;
+
+    const BT_NODE: &str = "bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit";
+
+    fn registry_with_a_card_and_a_card_less_node() -> DeviceRegistry {
+        let now = Instant::now();
+        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        registry.observe_added(
+            DiscoveredDevice::audio("USB microphone", "hw:CARD=usbaudio")
+                .with_alsa_card_id("usbaudio")
+                .with_pipewire_node(PipeWireNodeIdentity {
+                    node_name: Some("alsa_input.usb-mic".to_string()),
+                    alsa_card_id: Some("usbaudio".to_string()),
+                    ..PipeWireNodeIdentity::default()
+                }),
+            now,
+        );
+        registry.observe_added(
+            DiscoveredDevice::audio("Studio Headset", BT_NODE).with_pipewire_node(
+                PipeWireNodeIdentity {
+                    node_name: Some(BT_NODE.to_string()),
+                    object_serial: Some("104".to_string()),
+                    ..PipeWireNodeIdentity::default()
+                },
+            ),
+            now,
+        );
+        registry.flush(now);
+        registry
+    }
+
+    #[test]
+    fn pipewire_meters_a_card_less_node_under_its_own_address() {
+        let registry = registry_with_a_card_and_a_card_less_node();
+
+        let candidates = select_idle_candidates(&registry, AudioBackend::Pipewire);
+
+        let addressed: Vec<(&str, &str)> = candidates
+            .iter()
+            .map(|candidate| (candidate.device.as_str(), candidate.capture_target.as_str()))
+            .collect();
+        assert_eq!(
+            addressed,
+            vec![
+                (BT_NODE, BT_NODE),
+                ("hw:CARD=usbaudio", "alsa_input.usb-mic"),
+            ],
+            "both nodes are candidates; each opens through its own resolved target"
+        );
+    }
+
+    /// The ALSA arm opens `/proc/asound` cards and nothing else, so a node with no
+    /// card is not a candidate there — this is the rollback hatch staying narrow.
+    #[test]
+    fn alsa_never_meters_a_node_with_no_card() {
+        let registry = registry_with_a_card_and_a_card_less_node();
+
+        let candidates = select_idle_candidates(&registry, AudioBackend::Alsa);
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].device, "hw:CARD=usbaudio");
+        assert_eq!(candidates[0].capture_target, "hw:CARD=usbaudio");
+    }
+
+    #[test]
+    fn a_candidate_identity_matches_how_a_preference_is_classified() {
+        let registry = registry_with_a_card_and_a_card_less_node();
+
+        let candidates = select_idle_candidates(&registry, AudioBackend::Pipewire);
+
+        assert_eq!(
+            candidates[0].kind,
+            MeterTargetKind::Card {
+                card_id: BT_NODE.to_string()
+            }
+        );
+        assert_eq!(
+            candidates[1].kind,
+            MeterTargetKind::Card {
+                card_id: "usbaudio".to_string()
+            },
+            "a card candidate keeps the bare card id a preference classifies to"
+        );
+        assert!(candidates[0].same_endpoint(BT_NODE));
+        assert!(!candidates[0].same_endpoint("hw:CARD=usbaudio"));
+    }
 }

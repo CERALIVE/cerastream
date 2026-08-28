@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cerastream_core::config::Config;
+use cerastream_core::config::{AudioBackend, Config};
 use cerastream_core::graph::{
     self, AudioCodec, EncodeSpec, Framerate, GraphSpec, Overrides, PlatformProfile, Resolution,
     Role, SourceKind, VideoCodec,
@@ -15,13 +15,14 @@ use cerastream_core::sources::{
     DvProbe, NullSink, PlatformHints,
 };
 use cerastream_hal::{BitrateUnit, HardwareKind, VideoSourceDescriptor};
+use cerastream_ipc::constants::PIPEWIRE_CAPTURE_FEATURE;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
     BalancerAlgorithm, BitrateConfig as IpcBitrate, BitrateControl, CaptureDeviceKind,
-    DeviceTransport, InputMode, PreviewAvailability, ReloadConfigParams, SetBitrateParams,
-    SrtConfig, StartParams, StreamState, SwitchInputParams, VideoCodec as WireVideoCodec,
-    VideoPassthrough,
+    DeviceTransport, GetCapabilitiesResult, InputMode, PreviewAvailability, ReloadConfigParams,
+    SetBitrateParams, SrtConfig, StartParams, StreamState, SwitchInputParams,
+    VideoCodec as WireVideoCodec, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
@@ -35,16 +36,17 @@ use crate::engine::audio::ResolvedAudioDevice;
 use crate::engine::devices::no_deliverable_verdict;
 
 use super::{
-    build_encode_tail_spec, caps_for, capture_intent_from_pipeline, classify_gop, current_modes,
-    decide_passthrough, default_video_codec, detect_hardware_kind, device_capture_kind,
-    driver_is_hdmi_rx, encoder_bitrate_property, encoder_bitrate_unit, hardware_override_warning,
-    leg_output_caps, libuvc_matched_kind, map_devices_with, resolve_hardware_kind,
-    resolve_overrides, resolve_session_encode, resolve_video_codec, resolved_encode_wire,
-    select_idle_device, source_kind_from_pipeline, splice_preview, static_passthrough_eligibility,
-    streaming_status, video_codec_label, ActiveEncode, CaptureIntent, Engine, Event, GopProbe,
-    HardwareProbes, IdleBuildOutcome, IdlePreviewBuilder, LegControl, PassthroughDecision,
-    PassthroughIneligible, PreviewActivation, PreviewLegSpec, PreviewSourceFailure, ResolvedEncode,
-    Session, SessionFactory, SharedPreviewLeg, StreamingLevelTap, GOP_PROBE_MAX, OUTPUT_CAPS,
+    advertised_features, build_encode_tail_spec, caps_for, capture_intent_from_pipeline,
+    classify_gop, current_modes, decide_passthrough, default_video_codec, detect_hardware_kind,
+    device_capture_kind, driver_is_hdmi_rx, encoder_bitrate_property, encoder_bitrate_unit,
+    hardware_override_warning, leg_output_caps, libuvc_matched_kind, map_devices_with,
+    resolve_hardware_kind, resolve_overrides, resolve_session_encode, resolve_video_codec,
+    resolved_encode_wire, select_idle_device, source_kind_from_pipeline, splice_preview,
+    static_passthrough_eligibility, streaming_status, video_codec_label, ActiveEncode,
+    CaptureIntent, Engine, Event, GopProbe, HardwareProbes, IdleBuildOutcome, IdlePreviewBuilder,
+    LegControl, PassthroughDecision, PassthroughIneligible, PreviewActivation, PreviewLegSpec,
+    PreviewSourceFailure, ResolvedEncode, Session, SessionFactory, SharedPreviewLeg,
+    StreamingLevelTap, GOP_PROBE_MAX, OUTPUT_CAPS,
 };
 
 /// Todo 7 (device-quality wave 3) — GREEN-FIRST characterization of the whole
@@ -1395,6 +1397,75 @@ async fn get_capabilities_emits_profiles_fec_and_latency_range() {
             .as_deref()
             .is_some_and(|features| features.iter().any(|feature| feature == "audio-pcm-spec")),
         "opaque ALSA PCM support must be negotiated explicitly"
+    );
+}
+
+fn capabilities_for_audio_backend(backend: AudioBackend) -> GetCapabilitiesResult {
+    let mut cfg = Config::default();
+    cfg.audio.backend = backend;
+    let engine = Engine::new(cfg, HardwareKind::Generic);
+    engine.capabilities_impl().expect("get-capabilities ok")
+}
+
+/// `features` is a claim about the RUNNING configuration, not a build constant.
+/// A consumer gates fail-closed on the wire token, so a token naming a capture
+/// backend this engine is not running must never appear — the ALSA arm's response
+/// is the byte-for-byte evidence of that.
+#[test]
+fn the_features_array_is_gated_by_the_configured_audio_backend() {
+    let mut features = Vec::new();
+    for backend in [AudioBackend::Alsa, AudioBackend::Pipewire] {
+        let caps = capabilities_for_audio_backend(backend);
+        println!(
+            "--- backend={backend} get-capabilities ---\n{}",
+            serde_json::to_string_pretty(&caps).expect("serialize capabilities")
+        );
+        features.push(caps.features.expect("features are advertised"));
+    }
+
+    let (alsa, pipewire) = (&features[0], &features[1]);
+    assert!(
+        !alsa.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()),
+        "the ALSA arm must not advertise PipeWire capture: {alsa:?}"
+    );
+    for legacy in ["video-passthrough", "input-mode", "audio-pcm-spec"] {
+        assert!(alsa.contains(&legacy.to_string()), "{legacy} is unchanged");
+        assert!(
+            pipewire.contains(&legacy.to_string()),
+            "{legacy} is additive"
+        );
+    }
+    if cerastream_core::graph::audio_backend_available(AudioBackend::Pipewire) {
+        assert!(
+            pipewire.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()),
+            "a configured pipewire arm on an image carrying pipewiresrc advertises it"
+        );
+    } else {
+        eprintln!("SKIP pipewire-arm emission: pipewiresrc is not installed");
+        assert!(
+            !pipewire.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()),
+            "without the factory the token is withheld even when configured"
+        );
+    }
+}
+
+/// Host-independent half of the gate: the filter itself, both ways.
+#[test]
+fn the_feature_catalog_is_filtered_not_reordered() {
+    let with = advertised_features(true);
+    let without = advertised_features(false);
+
+    assert_eq!(with.len(), cerastream_ipc::constants::ENGINE_FEATURES.len());
+    assert_eq!(without.len(), with.len() - 1);
+    assert!(with.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()));
+    assert!(!without.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()));
+    assert_eq!(
+        without,
+        with.iter()
+            .filter(|feature| *feature != PIPEWIRE_CAPTURE_FEATURE)
+            .cloned()
+            .collect::<Vec<_>>(),
+        "withholding one token must not disturb the order of the rest"
     );
 }
 

@@ -136,7 +136,7 @@ differs.
 | §5.1 parking closes a failed sidecar and a return performs a real reopen | Signal-truth | Kept for device loss/recovery. Only stream-launch release/reacquire is bypassed; genuine sidecar close/open stays bounded. |
 | §5.1 one unfiltered bus drain for error plus level messages | Signal-truth | Kept unchanged; backend sharing does not make destructive filtered bus reads safe. |
 | §5.2 whole-launch card reservation and acquire-timeout suppression | Exclusivity-only | Retired on PipeWire. No reservation is created, and the sidecar remains open for the whole launch/session/teardown. |
-| §5.3 stable card/opaque target vocabulary and typed absence | Signal-truth | Kept. Physical-card spellings resolve through `pw_identity` to the matching live node; absence still fails typed and never substitutes another node. Opaque ALSA plugin PCMs remain an ALSA-arm contract; PipeWire Bluetooth nodes are the next todo. |
+| §5.3 stable card/opaque target vocabulary and typed absence | Signal-truth | Kept. Physical-card spellings resolve through `pw_identity` to the matching live node; a node with no ALSA card resolves through its own `node.name`/`object.serial` in the same resolver; absence still fails typed and never substitutes another node. Opaque ALSA plugin PCMs remain an ALSA-arm contract. |
 | §5.3 one-handle lease around an opaque ALSA PCM | Exclusivity-only | Retained only on the ALSA arm; PipeWire targets are shared daemon nodes. |
 | §6 generation fence for stale acknowledgements | Exclusivity-only | Retained in the ALSA reference FSM; PipeWire emits no handoff acknowledgement to fence. |
 | §7 `audio.mode` truth (`device`, embedded program audio, none/silence) | Signal-truth | Kept. `none` still publishes no synthetic program level; metered rows still use the program tail while live. Only the device row's exclusivity actions differ. |
@@ -371,10 +371,26 @@ backend that breaks any of them is not a drop-in and does not ship.
    The opaque-PCM contract is unchanged in shape: an address the backend does not
    classify as a card is still carried through byte-for-byte, and an absent one
    still returns the existing typed `audio-device-unavailable:` failure.
-5. **No IPC schema break.** `audio-level` keeps its event shape, its
+5. **A node with no ALSA card is addressed by the SAME resolver.** A Bluetooth
+   microphone publishes a `node.name` and an `object.serial` and no `api.alsa.*`
+   property at all, so it has no card alias to match — which is the only reason it
+   needed anything. `resolve_target` therefore matches card aliases first across
+   the whole node list and a node's OWN address second, and a card-less node is
+   discovered, listed, selected, opened and metered under that address. **No
+   Bluetooth vocabulary, MAC parsing, BlueZ dependency or re-promote RPC enters
+   the engine**, and none is needed: to the engine a Bluetooth microphone is
+   simply a node whose card fields are empty. The ALSA arm's opaque
+   `bluealsa:DEV=…,PROFILE=sco` path is untouched and remains the rollback hatch
+   for the same hardware.
+6. **No IPC schema break.** `audio-level` keeps its event shape, its
    `unavailable` reasons, its hydration snapshot and its `-1e6` silence sentinel.
    Anything the backend needs to advertise is an additive `features` token, the
-   same mechanism `audio-pcm-spec` already uses.
+   same mechanism `audio-pcm-spec` already uses. `pipewire-capture` is that token:
+   it is emitted only when the engine is configured for PipeWire AND
+   `graph::audio_backend_available` confirms the image installs `pipewiresrc`, so
+   the advertised array can never promise a capture path the next `start` refuses.
+   `SCHEMA_VERSION` does not move — the array is an existing field and the token
+   is a new value in it.
 
 ## Rollback hatch
 

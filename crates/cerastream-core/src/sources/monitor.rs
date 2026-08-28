@@ -24,6 +24,7 @@ use super::props::{
     audio_card_ids, device_path, device_serial, is_pipewire_provider, pipewire_node_identity,
     platform_hints, str_prop,
 };
+use super::pw_identity::PipeWireNodeIdentity;
 use super::registry::DeviceRegistry;
 
 /// ALSA card ids that are never valid program inputs (onboard HDMI/DP/codec
@@ -313,6 +314,10 @@ pub(super) fn to_discovered(
         None
     }
     .or_else(|| path.clone())
+    // A card-less PipeWire node has no card key and no filesystem path, so its
+    // own address is the only id that is also a valid capture selection — an
+    // `object.path` id would name the node without being able to open it.
+    .or_else(|| node_address(pipewire_node.as_ref()))
     .or_else(|| object_path.clone())
     .or_else(|| serial.clone())
     .unwrap_or_else(|| display_name.clone());
@@ -352,7 +357,8 @@ fn device_id(device: &gst::Device, config: &MonitorConfig) -> Option<String> {
     let card_id = (kind == DeviceKind::Audio)
         .then(|| audio_card_ids(props.as_ref()))
         .and_then(|ids| ids.into_iter().find(|id| !id.is_empty()));
-    let pipewire_path = pipewire_node_identity(props.as_ref())
+    let pipewire_node = pipewire_node_identity(props.as_ref());
+    let pipewire_path = pipewire_node
         .as_ref()
         .and_then(|node| node.persisted_device());
     Some(
@@ -360,10 +366,18 @@ fn device_id(device: &gst::Device, config: &MonitorConfig) -> Option<String> {
             .map(|card| format!("hw:CARD={card}"))
             .or(pipewire_path)
             .or_else(|| device_path(props.as_ref()))
+            .or_else(|| node_address(pipewire_node.as_ref()))
             .or_else(|| str_prop(props.as_ref(), "object.path"))
             .or_else(|| device_serial(props.as_ref()))
             .unwrap_or(display_name),
     )
+}
+
+/// The removal and add id chains must agree element for element, or a node the
+/// monitor committed can never be evicted.
+fn node_address(node: Option<&PipeWireNodeIdentity>) -> Option<String> {
+    node.and_then(PipeWireNodeIdentity::node_address)
+        .map(str::to_string)
 }
 
 fn device_kind(device: &gst::Device) -> Option<DeviceKind> {
@@ -688,6 +702,90 @@ mod tests {
             &gst::Caps::builder("audio/x-raw").build(),
             &props,
         )
+    }
+
+    /// A Bluetooth microphone reaches the graph as an ordinary PipeWire node: a
+    /// `node.name` and an `object.serial`, no ALSA card properties, no path.
+    fn card_less_pipewire_audio_device() -> gst::Device {
+        gst::init().expect("gst init");
+        let props = gst::Structure::builder("pipewire-proplist")
+            .field("device.api", "bluez5")
+            .field(
+                "node.name",
+                "bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit",
+            )
+            .field("object.serial", "104")
+            .field("object.path", "bluez5:input:AA:BB:CC:DD:EE:FF:1")
+            .build();
+        FakeDevice::build(
+            "Studio Headset",
+            "Audio/Source",
+            &gst::Caps::builder("audio/x-raw").build(),
+            &props,
+        )
+    }
+
+    /// The id must be a string the engine can also OPEN. `object.path` names the
+    /// node without being a `target-object`, so it cannot be the id a persisted
+    /// selection round-trips through.
+    #[test]
+    fn a_card_less_pipewire_node_is_identified_by_its_own_address() {
+        let config = MonitorConfig {
+            video: false,
+            audio_backend: AudioBackend::Pipewire,
+            ..MonitorConfig::default()
+        };
+        let device = card_less_pipewire_audio_device();
+
+        let discovered = to_discovered(&device, &config).expect("the node is accepted");
+
+        assert_eq!(
+            discovered.id, "bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit",
+            "a card-less node is addressed by node.name, never object.path"
+        );
+        assert_eq!(discovered.alsa_card_id, None);
+        assert_eq!(discovered.path, None);
+        assert_eq!(
+            device_id(&device, &config).as_deref(),
+            Some(discovered.id.as_str()),
+            "removal must resolve the id the add committed"
+        );
+    }
+
+    #[test]
+    fn a_card_less_node_resolves_its_own_selection_through_the_registry() {
+        let config = MonitorConfig {
+            video: false,
+            audio_backend: AudioBackend::Pipewire,
+            ..MonitorConfig::default()
+        };
+        let now = Instant::now();
+        let mut registry =
+            DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(CollectingSink::default()));
+        for device in [
+            card_less_pipewire_audio_device(),
+            pipewire_provider_audio_device(),
+        ] {
+            registry.observe_added(to_discovered(&device, &config).expect("accepted"), now);
+        }
+        registry.flush(now);
+
+        assert_eq!(
+            registry
+                .pipewire_target("bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit")
+                .as_deref(),
+            Some("bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit")
+        );
+        assert_eq!(
+            registry.pipewire_target("hw:CARD=DJIPocket3").as_deref(),
+            Some("alsa_input.usb-DJI_Pocket3.analog-stereo"),
+            "the ALSA-backed card still resolves to its own node"
+        );
+        assert_eq!(
+            registry.pipewire_target("hw:CARD=absent"),
+            None,
+            "an unknown card never falls through to the card-less node"
+        );
     }
 
     fn dual_provider_projection(backend: crate::config::AudioBackend) -> (usize, usize) {

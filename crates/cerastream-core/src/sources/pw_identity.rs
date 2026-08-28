@@ -1,9 +1,16 @@
-//! Translation between persisted ALSA-card selections and live PipeWire nodes.
+//! Translation between persisted audio selections and live PipeWire nodes.
 //!
-//! CeraLive persists audio selections as `hw:CARD=<id>` and accepts equivalent
+//! CeraLive persists ALSA-backed selections as `hw:CARD=<id>` and accepts equivalent
 //! `plughw:` / bare-card spellings. PipeWire opens the same hardware through
 //! `pipewiresrc target-object=<node.name|object.serial>`. This pure module bridges
 //! those namespaces without changing config bytes or selecting a fallback mic.
+//!
+//! A node need not be ALSA-backed at all. A Bluetooth microphone publishes a
+//! `node.name` and an `object.serial` and no `api.alsa.*` properties whatsoever, so
+//! it has no card alias to match — which is why a node's OWN address is an alias
+//! here too, resolved by the SAME [`resolve_target`]. That is deliberately all the
+//! engine knows about it: a card-less node is just another node, and no Bluetooth
+//! vocabulary, MAC parsing, or BlueZ dependency enters the engine to address it.
 
 use super::alsa_pcm::AlsaPcmSpec;
 
@@ -31,6 +38,15 @@ impl PipeWireNodeIdentity {
             .map(|card| format!("hw:CARD={card}"))
     }
 
+    /// The address a card-less node is persisted and re-selected under.
+    ///
+    /// `node.name` only: `object.serial` is re-issued per node creation, so
+    /// persisting it names a different node after the next reconnect.
+    #[must_use]
+    pub fn node_address(&self) -> Option<&str> {
+        non_empty(self.node_name.as_deref())
+    }
+
     /// The live value accepted by `pipewiresrc target-object=`.
     #[must_use]
     pub fn target_object(&self) -> Option<&str> {
@@ -39,6 +55,13 @@ impl PipeWireNodeIdentity {
 
     fn matches_card(&self, card_id: &str) -> bool {
         self.card_aliases().any(|candidate| candidate == card_id)
+    }
+
+    fn matches_node_address(&self, selection: &str) -> bool {
+        [self.node_name.as_deref(), self.object_serial.as_deref()]
+            .into_iter()
+            .filter_map(|value| non_empty(value))
+            .any(|candidate| candidate == selection)
     }
 
     fn card_aliases(&self) -> impl Iterator<Item = &str> {
@@ -53,17 +76,38 @@ impl PipeWireNodeIdentity {
     }
 }
 
-/// Resolve a persisted card selection to its matching live PipeWire target.
+/// Resolve a persisted selection to its matching live PipeWire target.
+///
+/// Card aliases are matched FIRST across every node, so an ALSA-backed selection
+/// always lands on the card that owns it even if some other node's address happens
+/// to spell the same string. A node's own address is the second pass, and the only
+/// one a card-less node (Bluetooth, network, virtual) can satisfy.
 #[must_use]
 pub fn resolve_target<'a>(
     selection: &str,
     nodes: impl IntoIterator<Item = &'a PipeWireNodeIdentity>,
 ) -> Option<&'a str> {
-    let selection = AlsaPcmSpec::classify(selection);
-    let card_id = selection.card_id()?;
-    nodes
-        .into_iter()
-        .find(|node| node.matches_card(card_id))
+    let address = selection.trim();
+    if address.is_empty() {
+        return None;
+    }
+    let card_id = AlsaPcmSpec::classify(selection)
+        .card_id()
+        .map(str::to_string);
+    let nodes: Vec<&PipeWireNodeIdentity> = nodes.into_iter().collect();
+    card_id
+        .and_then(|card_id| {
+            nodes
+                .iter()
+                .find(|node| node.matches_card(&card_id))
+                .copied()
+        })
+        .or_else(|| {
+            nodes
+                .iter()
+                .find(|node| node.matches_node_address(address))
+                .copied()
+        })
         .and_then(PipeWireNodeIdentity::target_object)
 }
 
@@ -146,5 +190,73 @@ mod tests {
         };
 
         assert_eq!(resolve_target("hw:CARD=DJIPocket3", [&node]), Some("71"));
+    }
+
+    const BT_NODE_NAME: &str = "bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit";
+
+    /// A Bluetooth microphone's node carries no `api.alsa.*` property at all.
+    fn card_less_node() -> PipeWireNodeIdentity {
+        PipeWireNodeIdentity {
+            node_name: Some(BT_NODE_NAME.to_string()),
+            object_serial: Some("104".to_string()),
+            ..PipeWireNodeIdentity::default()
+        }
+    }
+
+    #[test]
+    fn a_card_less_node_resolves_through_its_own_address() {
+        let nodes = [node(), card_less_node()];
+
+        assert_eq!(
+            resolve_target(BT_NODE_NAME, nodes.iter()),
+            Some(BT_NODE_NAME)
+        );
+    }
+
+    #[test]
+    fn a_card_less_node_is_addressable_by_its_live_serial() {
+        let node = card_less_node();
+
+        assert_eq!(resolve_target("104", [&node]), Some(BT_NODE_NAME));
+    }
+
+    #[test]
+    fn a_card_less_node_persists_under_its_node_name_not_its_serial() {
+        let node = card_less_node();
+
+        assert_eq!(node.persisted_device(), None);
+        assert_eq!(node.node_address(), Some(BT_NODE_NAME));
+        assert_eq!(
+            resolve_target(node.node_address().expect("node address"), [&node]),
+            Some(BT_NODE_NAME)
+        );
+    }
+
+    #[test]
+    fn a_card_selection_never_falls_through_to_a_card_less_node() {
+        let nodes = [card_less_node()];
+
+        assert_eq!(resolve_target("hw:CARD=DJIPocket3", nodes.iter()), None);
+    }
+
+    /// Card aliases win across the WHOLE list, so registry order cannot make a
+    /// card-less node intercept the card that actually owns the selection.
+    #[test]
+    fn a_card_alias_outranks_a_node_address_spelling_the_same_string() {
+        let decoy = PipeWireNodeIdentity {
+            node_name: Some(CARD_ID.to_string()),
+            object_serial: Some("9".to_string()),
+            ..PipeWireNodeIdentity::default()
+        };
+        let nodes = [decoy, node()];
+
+        assert_eq!(resolve_target(CARD_ID, nodes.iter()), Some(NODE_NAME));
+    }
+
+    #[test]
+    fn an_empty_selection_resolves_to_nothing() {
+        let nodes = [node(), card_less_node()];
+
+        assert_eq!(resolve_target("   ", nodes.iter()), None);
     }
 }

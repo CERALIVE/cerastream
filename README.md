@@ -278,6 +278,17 @@ the typed `GraphError::AudioBackendUnavailable` and never falls back to ALSA.
 `plughw:...`, bare card ids, and numeric platform defaults) onto the matching live
 PipeWire node's `node.name`, with `object.serial` as the fallback target. Unknown
 cards fail typed; another microphone is never substituted.
+
+A node need not be ALSA-backed. A Bluetooth microphone publishes a `node.name` and
+an `object.serial` and no `api.alsa.*` property, so it has no card alias to match;
+the same resolver matches card aliases across the whole node list first and a
+node's own address second, and such a node is then discovered, listed, selected,
+opened and metered under that address. The engine gains no Bluetooth vocabulary,
+no BlueZ dependency and no MAC parsing for it — a card-less node is simply a node
+whose card fields are empty — and the ALSA arm's opaque `bluealsa:` path for the
+same hardware is untouched. Engines advertise this addressing with the
+`pipewire-capture` feature token, which is emitted only when the engine is
+configured for PipeWire and the image installs `pipewiresrc`.
 The live program-audio branch uses that same backend source for initial attach and
 three-second preflight through the PipeWire daemon. An explicit selection that has
 no live node fails with the existing `audio-device-unavailable:` prefix; it never

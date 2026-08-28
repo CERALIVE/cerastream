@@ -78,12 +78,30 @@ pub const SUPPORTED_PROFILES: [&str; 5] = [
 /// it does not understand. Mirrors `PROFILE_CATALOG_VERSION` in the TS bindings.
 pub const PROFILE_CATALOG_VERSION: &str = "1.0.0";
 
+/// PipeWire-backed audio capture: the engine addresses capture nodes by
+/// `node.name`/`object.serial`, so a source with no ALSA card — a Bluetooth
+/// microphone is the first one — is selectable as an ordinary node. Unlike the
+/// other tokens this one describes the RUNNING configuration, so an engine
+/// configured for ALSA (or built against an image without `pipewiresrc`) omits it
+/// even though the constant lists it. Mirrors `PIPEWIRE_CAPTURE_FEATURE` in the TS
+/// bindings.
+pub const PIPEWIRE_CAPTURE_FEATURE: &str = "pipewire-capture";
+
 /// The named engine features `get-capabilities` advertises in `features`. This is
 /// the fail-closed negotiation contract (todo 16/17): CeraUI sends a new
 /// out-of-schema field ONLY when its feature is listed here, so an engine that
 /// predates a feature (and would silently ignore the field) never applies a
 /// semantic the caller assumed. Mirrors `ENGINE_FEATURES` in the TS bindings.
-pub const ENGINE_FEATURES: [&str; 3] = ["video-passthrough", "input-mode", "audio-pcm-spec"];
+///
+/// This is the full CATALOG. A token whose capability depends on how the engine is
+/// built and configured is filtered out of the advertised array at request time;
+/// the wire array is the contract, never this constant.
+pub const ENGINE_FEATURES: [&str; 4] = [
+    "video-passthrough",
+    "input-mode",
+    "audio-pcm-spec",
+    PIPEWIRE_CAPTURE_FEATURE,
+];
 
 #[cfg(test)]
 mod tests {
@@ -109,5 +127,19 @@ mod tests {
     #[test]
     fn opaque_audio_pcm_support_is_feature_negotiated() {
         assert!(ENGINE_FEATURES.contains(&"audio-pcm-spec"));
+    }
+
+    #[test]
+    fn pipewire_capture_support_is_feature_negotiated() {
+        assert!(ENGINE_FEATURES.contains(&PIPEWIRE_CAPTURE_FEATURE));
+        assert_eq!(PIPEWIRE_CAPTURE_FEATURE, "pipewire-capture");
+    }
+
+    #[test]
+    fn every_feature_token_is_listed_once() {
+        let mut seen = ENGINE_FEATURES.to_vec();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), ENGINE_FEATURES.len());
     }
 }

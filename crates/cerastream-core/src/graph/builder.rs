@@ -324,6 +324,14 @@ fn build_probed_inner(
     Ok(g)
 }
 
+/// Whether this image can actually capture on `backend` — the SAME check
+/// [`build_with_audio_backend`] refuses on, exposed so a capability report cannot
+/// promise a backend the next graph build would reject.
+#[must_use]
+pub fn audio_backend_available(backend: AudioBackend) -> bool {
+    ensure_audio_backend_available(backend, audio_factory_available).is_ok()
+}
+
 fn ensure_audio_backend_available(
     backend: AudioBackend,
     factory_available: impl Fn(&str) -> bool,

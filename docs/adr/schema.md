@@ -570,6 +570,16 @@ not deny unknown fields) — never applies a semantic the caller assumed. The v1
 feature ids: `"video-passthrough"` (`ENGINE_FEATURES`). Absent on a legacy producer
 ⇒ treat as "no new features" and keep the exact legacy payload behavior.
 
+`ENGINE_FEATURES` is the CATALOG, and the array on the wire is the CONTRACT — they
+are not the same list. A token whose capability depends on how the engine is built
+and configured is filtered out of the response an engine that lacks it sends.
+`"pipewire-capture"` is the first such token: the engine advertises it only when
+`[audio] backend = "pipewire"` AND the image installs the `pipewiresrc` factory,
+and it means capture sources are addressed as PipeWire nodes — so a source with no
+ALSA card (a Bluetooth microphone is the first one) is selectable by its node
+address through the same `AudioConfig.device` field. Gate on the token in the
+engine's own `features` array, never on membership in the constant.
+
 The additive (0.4.0) `preview` reports the preview-server availability
 (`enabled` / `port` / `bound`) so the UI can distinguish "engine up but preview
 unbound / port-conflicted" (`enabled:true, bound:false`) from "engine down" (no
