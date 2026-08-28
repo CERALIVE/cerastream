@@ -6,8 +6,12 @@ reconnect and buffering seams; the ADR-0007 lease FSM and shipped meter
 implementation; and the `cerastream-ipc` dispatch/server boundary.
 
 Method: **verify-first**. Every finding below was confirmed against the cited
-source lines. Claims without concrete `file:line` evidence were excluded. This is
-a read-only architecture register: it changes no runtime behavior.
+source lines. Claims without concrete `file:line` evidence were excluded.
+
+The `Evidence` `file:line` citations describe the code **as reviewed**, and are
+kept verbatim so a reader can see what was actually found rather than a
+retrofitted account of it. Every P0/P1 fix has since moved those lines; read the
+`Fix as landed` row for where the behaviour lives now.
 
 Severity scale:
 
@@ -16,8 +20,11 @@ Severity scale:
   one follow-up implementation todo.
 - **P2** — note: bounded or defensive gap worth recording, but not a blocker.
 
-Every finding remains **open**. Proposed remedies are deliberately scoped to one
-follow-up implementation todo each.
+**Every P0/P1 finding is now FIXED** (there were no P0s). Each was implemented in
+its own commit together with the regression test that locks it; the per-finding
+`Disposition` rows below carry the commit. The two P2 findings remain **open** —
+they are recorded notes, not blockers, and were deliberately out of that todo's
+scope. Proposed remedies were scoped to one follow-up implementation todo each.
 
 ---
 
@@ -26,7 +33,7 @@ follow-up implementation todo each.
 ### F1 — Config-change success conflates pipeline production with successful egress
 
 - **Severity:** P1
-- **Disposition:** open
+- **Disposition:** **fixed** (commit `ebeb6fe`)
 - **Subsystem:** engine reporting / ADR-0009 liveness / config-change gate
 - **Evidence:**
   - `crates/cerastream/src/engine/pipeline.rs:100-134` — the appsink records no
@@ -45,6 +52,13 @@ follow-up implementation todo each.
   reach two successful sends, so it times out and rolls back despite the graph
   itself being healthy. The same counter is also reported as
   `active_encode.frames_emitted`, although it counts successful egress chunks.
+- **Fix as landed:** A session-local production counter is taken at the appsink-to-ring
+  boundary and drives the config-change frame leg and `active_encode.frames_emitted`;
+  `GateSample` now carries `frames` (production) and `egress_frames` (delivery)
+  separately, so the egress leg it waives during a link outage is the only leg the
+  outage affects. `FrameLiveness` is once again exclusively the ADR-0009
+  watchdog/egress signal. Regression: the outage-at-start case at the pure gate and
+  end-to-end through the real transaction, plus its links-up negative control.
 - **Proposed remedy:** Add one session-local producer/output counter at the
   appsink-to-ring boundary. Use that counter for the config-change frame gate and
   production reporting while retaining `FrameLiveness` exclusively for the
@@ -53,7 +67,7 @@ follow-up implementation todo each.
 ### F2 — `reload-config` can install invalid bitrate bounds and cannot apply a min-only update
 
 - **Severity:** P1
-- **Disposition:** open
+- **Disposition:** **fixed** (commit `214e7a5`)
 - **Subsystem:** live bitrate reload / IPC validation
 - **Evidence:**
   - `crates/cerastream-ipc/src/dispatch.rs:122-133` — reload validation checks
@@ -69,6 +83,13 @@ follow-up implementation todo each.
   balancer. A reload can also create `min > max`, including when only one side of
   the existing pair is supplied. If both are supplied inverted, the encoder write
   can be floored back above the newly stored maximum.
+- **Fix as landed:** `engine::bitrate_bounds` resolves the COMPLETE `(min,max)` pair a
+  partial reload would leave in force and rejects zero/inverted/out-of-range pairs
+  BEFORE any session mutation; the live pair is published to the 20 ms balancer loop
+  as one `AtomicU64`, so both bounds are live and a bounds change is observed whole.
+  `cerastream-ipc` gained the structurally-decidable half of the check. Regression:
+  min-only, max-only, inverted, atomic-pair, zero and out-of-range at the resolver,
+  the engine handler and the dispatch boundary.
 - **Proposed remedy:** Resolve the proposed complete `(min,max)` pair before
   mutating the session, reject zero/inverted/out-of-range pairs, and expose both
   live bounds to the bitrate loop through one atomic/versioned update seam. Cover
@@ -77,7 +98,7 @@ follow-up implementation todo each.
 ### F3 — `none` and synthetic-silence audio modes violate ADR-0007’s unavailable-only contract
 
 - **Severity:** P1
-- **Disposition:** open
+- **Disposition:** **fixed** (commit `961e44f`)
 - **Subsystem:** audio lease / program audio / meter routing
 - **Evidence:**
   - `docs/adr/ADR-0007-audio-meter-lease.md:307-325` — `none / silence` is
@@ -97,6 +118,13 @@ follow-up implementation todo each.
   publish the synthetic program floor as a real streaming level, while a disabled
   plan waits for the streaming delivery timeout. Both differ from ADR-0007’s
   explicit “never a real level” row.
+- **Fix as landed:** `engine::audio_meter::mode` derives one meter row from
+  `resolve_audio_plan` and every lease-lifecycle call consults it. Device plans keep
+  the full lease; embedded program audio keeps its live-meter path; `none`/silence
+  performs no handoff, holds no reservation, never becomes the meter owner, and has
+  its program-tail samples suppressed. Regression: the idle sidecar survives a
+  mode-none start, the synthetic floor never reaches the wire, and the embedded row
+  still publishes real streaming levels.
 - **Proposed remedy:** Introduce one meter-mode gate derived from
   `resolve_audio_plan`: device plans use the full lease, embedded program audio
   uses its specified live-meter path, and `none`/silence remain parked
@@ -106,7 +134,7 @@ follow-up implementation todo each.
 ### F4 — The sidecar can claim ownership after a failed open and can overlap detached release attempts
 
 - **Severity:** P1
-- **Disposition:** open
+- **Disposition:** **fixed** (commit `4bf61e1`)
 - **Subsystem:** ADR-0007 sidecar lifecycle
 - **Evidence:**
   - `crates/cerastream-core/src/preview/meter_sidecar.rs:120-128` —
@@ -126,6 +154,15 @@ follow-up implementation todo each.
   owner. Separately, a hung NULL transition loses its join handle; subsequent
   reopen, parking, or drop can spawn another transition against the same pipeline.
   That weakens both the positive-ack and single-effect-owner guarantees.
+- **Fix as landed:** `MeterSidecarPipeline` carries an explicit `SidecarState`
+  (`Closed`/`Open`/`ReleaseInFlight(rx)`). A timed-out release RETAINS its receiver,
+  so the next call resumes the outstanding transition instead of spawning a second
+  one, and a vanished worker lands `Closed` rather than stranding the sidecar. A
+  failed initial open is refused at the factory boundary as
+  `GraphError::NotPlaying`, so no host is built for a device that was never
+  acquired. Regression: refused failed open, retained-and-resumed release, dropped
+  worker, no-second-transition through the public surface, and a healthy
+  close/reopen control.
 - **Proposed remedy:** Give `MeterSidecarPipeline` one explicit lifecycle state
   (`Closed`, `Open`, `ReleaseInFlight`) with a retained completion handle. Reject a
   failed initial open at the factory boundary and prevent a second NULL transition
@@ -134,7 +171,7 @@ follow-up implementation todo each.
 ### F5 — A long RPC blocks event forwarding on that IPC connection
 
 - **Severity:** P1
-- **Disposition:** open
+- **Disposition:** **fixed** (commit `e318f35`)
 - **Subsystem:** IPC server / dispatch
 - **Evidence:**
   - `crates/cerastream-ipc/src/server.rs:155-202` — the connection’s only
@@ -152,6 +189,13 @@ follow-up implementation todo each.
   This defeats the advertised request/event multiplexing precisely during the
   longest and most operationally important calls, and can eventually produce a
   lagged subscriber.
+- **Fix as landed:** The connection's dispatch is started rather than awaited and
+  polled by its own `select!` arm, so events keep flowing during a long RPC. At most
+  one dispatch per connection is kept (the inbound arm is guarded on it), preserving
+  request-order replies and the single writer; `drive_inflight` is cancellation-safe
+  because the boxed future lives in the connection state. Regression: an event
+  published during a blocked engine method arrives BEFORE that method's reply, and
+  two pipelined requests are still answered in order.
 - **Proposed remedy:** Keep at most one in-flight dispatch future per connection,
   but poll its completion as a separate `select!` arm so event forwarding remains
   live. Preserve single-writer response ordering and existing handshake/subscription
@@ -161,7 +205,7 @@ follow-up implementation todo each.
 ### F6 — Capture rebind holds the global engine mutex across bounded GStreamer probing
 
 - **Severity:** P1
-- **Disposition:** open
+- **Disposition:** **fixed** (commit `ead8f74`)
 - **Subsystem:** engine capture reconciliation
 - **Evidence:**
   - `crates/cerastream/src/engine.rs:535-543` — responsive controls and watchdog
@@ -177,6 +221,12 @@ follow-up implementation todo each.
   rejoins are processed serially under the same lock. This contradicts the
   facade’s short-critical-section design and can delay IPC controls and watchdog
   health reads.
+- **Fix as landed:** The rebind tick is split into three phases: the lock covers the
+  decisions and snapshots each rejoin into a `RebindJob`; the probe and realize run
+  unlocked; the commit reacquires and applies only if `session_id` — the generation —
+  still matches, tearing a stale leg back out otherwise. Regression: `list-devices`
+  and the watchdog read taken while a slow probe is provably still running, and a
+  probe whose session is replaced mid-flight is discarded.
 - **Proposed remedy:** Snapshot a session generation plus rebind work under the
   mutex, perform probe/realization outside it, then reacquire and commit only if
   the same session and degraded slot still exist. Add a slow-probe test proving
@@ -185,7 +235,7 @@ follow-up implementation todo each.
 ### F7 — Capture realization bypasses the repository’s checked property application seam
 
 - **Severity:** P1
-- **Disposition:** open
+- **Disposition:** **fixed** (commit `a1caf91`)
 - **Subsystem:** capture graph realization / typed-error discipline
 - **Evidence:**
   - `crates/cerastream/src/engine/capture.rs:127-141` — production capture
@@ -201,6 +251,12 @@ follow-up implementation todo each.
   class, but capture legs use a parallel manual realizer and probe. An image/plugin
   property drift can therefore abort the daemon instead of producing a typed leg
   build failure.
+- **Fix as landed:** Both capture realization and the capture pre-flight probe apply
+  properties through `graph::properties::apply_properties`, with `GraphError` mapped
+  to `EngineError::Internal` so a drifted non-selected device is a skipped leg while
+  the selected one still fails the start. Regression: unknown-property and
+  unparseable-value on both paths, a proof that a refused element never reaches the
+  program pipeline, and an accepted-property control.
 - **Proposed remedy:** Reuse `apply_properties` in both capture realization and
   capture preflight, map `GraphError` to `EngineError`, and add unknown-property
   and unparseable-value tests proving neither path panics.
@@ -253,19 +309,26 @@ follow-up implementation todo each.
 
 | ID | Finding | Severity | Disposition |
 |---|---|---|---|
-| F1 | Config gate conflates production with successful egress | **P1** | open |
-| F2 | Live bitrate reload can install stale/invalid bounds | **P1** | open |
-| F3 | `none`/silence meter mode violates ADR-0007 | **P1** | open |
-| F4 | Sidecar can claim failed opens and overlap release attempts | **P1** | open |
-| F5 | Long IPC request blocks event forwarding | **P1** | open |
-| F6 | Capture rebind probes under the global engine mutex | **P1** | open |
-| F7 | Capture realization bypasses checked property application | **P1** | open |
+| F1 | Config gate conflates production with successful egress | **P1** | **fixed** (`ebeb6fe`) |
+| F2 | Live bitrate reload can install stale/invalid bounds | **P1** | **fixed** (`214e7a5`) |
+| F3 | `none`/silence meter mode violates ADR-0007 | **P1** | **fixed** (`961e44f`) |
+| F4 | Sidecar can claim failed opens and overlap release attempts | **P1** | **fixed** (`4bf61e1`) |
+| F5 | Long IPC request blocks event forwarding | **P1** | **fixed** (`e318f35`) |
+| F6 | Capture rebind probes under the global engine mutex | **P1** | **fixed** (`ead8f74`) |
+| F7 | Capture realization bypasses checked property application | **P1** | **fixed** (`a1caf91`) |
 | F8 | Egress join-timeout breaks exclusive ownership temporarily | P2 | open |
 | F9 | Panicked bounded teardown is treated as success | P2 | open |
 
 There are **no P0 findings**. The normal streaming and reconnect path remains
-substantially hardened; the P1 set consists of bounded, independently implementable
-corrections rather than a request to redesign the engine.
+substantially hardened; the P1 set consisted of bounded, independently implementable
+corrections rather than a request to redesign the engine — and all seven are now
+implemented, one commit each, every one landing with the regression test that locks
+it.
+
+The two P2 rows stay **open** on purpose. Both are defensive rather than observed
+(F8's ordinary path is correct and its Arc/reaper guards likely prevent the unsafe
+outcome; F9 has no currently evident panic site), and neither was in the P0/P1
+remediation scope. They remain recorded notes for a future bounded pass.
 
 ---
 
@@ -312,5 +375,11 @@ corrections rather than a request to redesign the engine.
 ## Review boundary
 
 This was a static architecture review. It does not replace the existing board link
-drill for ADR-0009 or hardware audio-device drills for ADR-0007. No code, tests,
-configuration, or release behavior was changed.
+drill for ADR-0009 or hardware audio-device drills for ADR-0007.
+
+The review itself changed nothing. The P0/P1 remediation that followed it changed
+code and tests, and this register records where — but no finding above was closed
+on hardware. F1's link-outage gate, F3's meter rows, F4's sidecar lifecycle and
+F6's rebind timing are all proven against fakes and injected seams on a dev host,
+which is what the findings themselves were derived from. The standing board drills
+are unaffected and still owed.

@@ -1645,6 +1645,33 @@ see [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md).
 Fixing the underlying VEPU580 H.265 rejection is MPP/kernel work outside this
 repo; this makes it survivable and honest, not absent.
 
+## P0/P1 ARCHITECTURE-REVIEW FIXES (2026-08-28) [EXISTS]
+
+The seven P1 findings in
+[`docs/notes/quality-findings.md`](docs/notes/quality-findings.md) are fixed, one
+commit each. There were no P0s; the two P2 rows stay open as recorded notes. Six
+of the seven change a contract a future change can silently break, so they are
+summarized here rather than only in the register.
+
+| # | What changed | The rule it establishes |
+|---|---|---|
+| F1 | A session-local PRODUCTION counter at the appsink-to-ring boundary now drives the config-change frame leg and `active_encode.frames_emitted`; `GateSample` carries `frames` **and** `egress_frames`. | Production and delivery are two numbers. `FrameLiveness` is the ADR-0009 egress/watchdog signal ONLY — reading it as production made an all-links-down start look like a bad capture configuration. |
+| F2 | `engine::bitrate_bounds` resolves the complete `(min,max)` pair before mutating the session, and publishes it to the 20 ms loop as ONE `AtomicU64`. | A partial bitrate update is judged on the pair it would LEAVE IN FORCE, never on the numbers it happens to carry; both bounds are live, so a min-only reload reaches the running balancer. |
+| F3 | `engine::audio_meter::mode::MeterMode` derives the ADR-0007 §7 row from `resolve_audio_plan`, and every lease-lifecycle call consults it. | `none`/silence takes NO lease, holds no reservation, never owns the meter, and its program-tail samples are suppressed. Only device and embedded rows meter. |
+| F4 | `MeterSidecarPipeline` has an explicit `SidecarState` (`Closed`/`Open`/`ReleaseInFlight(rx)`), and `realize_open` refuses a failed open with `GraphError::NotPlaying`. | A timed-out release RETAINS its receiver and is resumed, never restarted — one effect owner per pipeline. A sidecar whose device never opened is refused at the factory, so it cannot be declared a confirmed owner. |
+| F5 | An IPC connection's dispatch is started (`begin_request`) and polled by its OWN `select!` arm (`drive_inflight`), completed on the loop (`finish_request`). | Events keep flowing during a long RPC. Still exactly ONE dispatch per connection — the inbound arm is guarded on it — so replies stay in request order from the single writer. |
+| F6 | `capture_rebind_tick` is three phases: decide + snapshot under the lock, probe/realize unlocked, commit under a reacquired lock gated on `session_id`. | The engine mutex is never held across a bounded GStreamer probe. A leg realized for a session a `stop`/`change-config` has since replaced is torn back out, not spliced into the live one. |
+
+The seventh (F7) is a strengthening of an existing anti-pattern rather than a new
+contract: capture realization and the capture pre-flight probe now apply
+properties through `graph::properties::apply_properties` like every other
+realizer, so a plugin drift on a capture leg is a typed leg-build failure instead
+of a daemon abort.
+
+None of these was closed on hardware. All seven are proven against fakes and
+injected seams on a dev host — the same basis the findings were derived from —
+and the standing board drills are unaffected and still owed.
+
 ## ANTI-PATTERNS
 
 - **Never let an error posted after the bounded PLAYING probe go unwatched.**
@@ -1814,7 +1841,31 @@ repo; this makes it survivable and honest, not absent.
   on an unknown property and on an unparseable value. "This element takes this
   property" is a claim about the running image, not a compile-time fact — use the
   checked `graph/properties.rs` path so a mismatched plugin package degrades to a typed
-  `property-failure` instead of killing the engine.
+  `property-failure` instead of killing the engine. This covers the CAPTURE paths too:
+  `realize_capture_leg` and `probe_capture_leg_spec` are a parallel manual realizer and
+  probe, and they each carried their own copy of the unchecked loop until F7.
+- **Never read `FrameLiveness` as "what the pipeline produced".** It advances only
+  after a chunk was DELIVERED (ADR-0009), so with the links down it reads zero on a
+  perfectly healthy graph. The session's own production counter — taken at the
+  appsink-to-ring boundary — is the production number; conflating the two rolled back
+  a good config for a link outage the gate explicitly waives (F1).
+- **Never take a bitrate bound in isolation.** `reload-config` carries `min` and `max`
+  independently, so validity is a property of the pair the session would END UP with.
+  Resolve the complete pair before mutating anything, and publish it as ONE atomic —
+  two atomics let the balancer read a floor and a ceiling nobody asked for together (F2).
+- **Never drive the audio-meter handoff for a stream that opens no ALSA card.** The
+  ADR-0007 §7 rows are different protocols: `none`/silence takes no lease at all. Ask
+  `MeterMode` (derived from `resolve_audio_plan`, the same resolver the builder uses),
+  never "is there a device string" — that question cannot tell embedded audio from
+  silence, and answering it wrongly published a synthetic floor as a real level (F3).
+- **Never await an engine method inside the IPC connection's inbound `select!` arm.**
+  That is the whole connection's event stream, and `change-config` declares a 65 s
+  worst case. Start the dispatch, poll it in its own arm, and keep the one-in-flight
+  guard so replies stay in request order (F5).
+- **Never hold the engine mutex across a bounded GStreamer probe.** The facade is built
+  on short `inner` critical sections — `list-devices`, the watchdog read and every IPC
+  control take the same lock. Snapshot under it, probe outside it, and commit only if
+  the session generation still matches (F6).
 - **Never assume `preview_encode` reaches the idle preview.** It is live-branch only,
   on purpose (encode-session contention); `preview/idle.rs` stays software until the
   release-on-stream-start lease follow-up lands.
