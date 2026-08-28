@@ -1,0 +1,250 @@
+//! The live `(min, max)` bitrate pair: resolved and validated as a COMPLETE pair
+//! before it is installed, then published to the 20 ms balancer loop as ONE
+//! atomic word.
+//!
+//! Two properties this module exists to guarantee, both of which the previous
+//! two-field arrangement could not:
+//!
+//! 1. **A partial update is completed before it is judged.** `reload-config`
+//!    carries `min_bitrate` and `max_bitrate` independently, so "is this request
+//!    valid?" is a question about the pair the session would END UP with, never
+//!    about the one or two numbers the request happens to carry. Resolving the
+//!    complete pair first is what makes `min > max` — including the half of it
+//!    that comes from the session already in force — rejectable at all.
+//! 2. **The loop can never read a half-applied pair.** The balancer re-derives
+//!    its bounds from this value on every 20 ms tick, and `min` and `max` are
+//!    only meaningful together: a `min` from one reload against a `max` from
+//!    another is a range no caller ever asked for. One `AtomicU64` holding both
+//!    halves makes a bounds update a single store, so the loop observes either
+//!    the old pair or the new one.
+//!
+//! The pair is also what reaches the loop at all. Before this, `min` was copied
+//! into the bitrate thread once at spawn time and the running balancer only
+//! re-read `max`, so a min-only reload updated the session and nothing else.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cerastream_ipc::error::EngineError;
+
+use super::pipeline::kbps_to_bps_i32;
+
+/// Hard ceiling on either bitrate bound (Kbps); above it a request is an
+/// out-of-range error rather than a silent clamp.
+pub(crate) const MAX_BITRATE_CEILING_KBPS: u32 = 100_000;
+
+/// A complete, already-validated bitrate range in Kbps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BitrateBounds {
+    pub(crate) min_kbps: u32,
+    pub(crate) max_kbps: u32,
+}
+
+impl BitrateBounds {
+    pub(crate) const fn new(min_kbps: u32, max_kbps: u32) -> Self {
+        Self { min_kbps, max_kbps }
+    }
+
+    /// The ceiling as the encoder-facing bits-per-second `i32` the balancer takes.
+    pub(crate) fn max_bps_i32(self) -> i32 {
+        kbps_to_bps_i32(self.max_kbps)
+    }
+
+    /// The floor as the encoder-facing bits-per-second `i32` the balancer takes.
+    pub(crate) fn min_bps_i32(self) -> i32 {
+        kbps_to_bps_i32(self.min_kbps)
+    }
+
+    const fn pack(self) -> u64 {
+        ((self.min_kbps as u64) << 32) | (self.max_kbps as u64)
+    }
+
+    const fn unpack(word: u64) -> Self {
+        Self {
+            min_kbps: (word >> 32) as u32,
+            max_kbps: (word & 0xFFFF_FFFF) as u32,
+        }
+    }
+}
+
+/// The session's live bitrate range, shared with the balancer thread.
+///
+/// ONE atomic, not two: see the module note — the loop reads both halves in a
+/// single load, so a bounds change is observed whole or not at all.
+#[derive(Debug)]
+pub(crate) struct LiveBitrateBounds(AtomicU64);
+
+impl LiveBitrateBounds {
+    pub(crate) fn new(bounds: BitrateBounds) -> Self {
+        Self(AtomicU64::new(bounds.pack()))
+    }
+
+    pub(crate) fn get(&self) -> BitrateBounds {
+        BitrateBounds::unpack(self.0.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set(&self, bounds: BitrateBounds) {
+        self.0.store(bounds.pack(), Ordering::Relaxed);
+    }
+}
+
+/// Validate one supplied bound in isolation: a zero cannot drive the balancer and
+/// a value past the ceiling is an out-of-range request, not something to clamp.
+fn check_bound(label: &str, kbps: u32) -> Result<(), EngineError> {
+    if kbps == 0 {
+        return Err(EngineError::ParamsInvalid(format!(
+            "bitrate.{label} must be >= 1"
+        )));
+    }
+    if kbps > MAX_BITRATE_CEILING_KBPS {
+        return Err(EngineError::ParamsInvalid(format!(
+            "bitrate.{label} ({kbps}) exceeds the {MAX_BITRATE_CEILING_KBPS} Kbps ceiling"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve what a partial `reload-config` bitrate update would leave in force,
+/// rejecting a resulting pair that cannot drive the balancer.
+///
+/// `current` is the pair already installed (`None` when no session is live).
+/// Returns `Ok(None)` when the request proposes no change the engine can act on:
+/// either it carried no bound at all, or it carried only one half and there is no
+/// live pair to complete it against — in which case there is nothing to mutate
+/// either.
+///
+/// # Errors
+/// [`EngineError::ParamsInvalid`] for a zero, out-of-range, or inverted pair.
+/// The check runs BEFORE any session mutation, so a rejected reload leaves the
+/// session exactly as it was.
+pub(crate) fn resolve_reload_bounds(
+    current: Option<BitrateBounds>,
+    requested_min: Option<u32>,
+    requested_max: Option<u32>,
+) -> Result<Option<BitrateBounds>, EngineError> {
+    if let Some(min) = requested_min {
+        check_bound("min_bitrate", min)?;
+    }
+    if let Some(max) = requested_max {
+        check_bound("max_bitrate", max)?;
+    }
+    let (Some(min_kbps), Some(max_kbps)) = (
+        requested_min.or(current.map(|c| c.min_kbps)),
+        requested_max.or(current.map(|c| c.max_kbps)),
+    ) else {
+        return Ok(None);
+    };
+    if requested_min.is_none() && requested_max.is_none() {
+        return Ok(None);
+    }
+    if min_kbps > max_kbps {
+        return Err(EngineError::ParamsInvalid(format!(
+            "bitrate.min_bitrate ({min_kbps}) must not exceed bitrate.max_bitrate ({max_kbps})"
+        )));
+    }
+    Ok(Some(BitrateBounds::new(min_kbps, max_kbps)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIVE: Option<BitrateBounds> = Some(BitrateBounds::new(1_000, 6_000));
+
+    /// `EngineError` carries no `PartialEq`, so an accepted resolution is
+    /// compared on its VALUE and a rejection is matched on its variant.
+    fn accepted(
+        current: Option<BitrateBounds>,
+        min: Option<u32>,
+        max: Option<u32>,
+    ) -> Option<BitrateBounds> {
+        resolve_reload_bounds(current, min, max).expect("the pair must be accepted")
+    }
+
+    fn rejected(current: Option<BitrateBounds>, min: Option<u32>, max: Option<u32>) -> bool {
+        matches!(
+            resolve_reload_bounds(current, min, max),
+            Err(EngineError::ParamsInvalid(_))
+        )
+    }
+
+    #[test]
+    fn an_atomic_pair_round_trips_both_halves() {
+        let live = LiveBitrateBounds::new(BitrateBounds::new(1_000, 6_000));
+        assert_eq!(live.get(), BitrateBounds::new(1_000, 6_000));
+        live.set(BitrateBounds::new(2_500, 9_000));
+        assert_eq!(live.get(), BitrateBounds::new(2_500, 9_000));
+        assert_eq!(live.get().max_bps_i32(), 9_000_000);
+        assert_eq!(live.get().min_bps_i32(), 2_500_000);
+    }
+
+    #[test]
+    fn a_min_only_update_keeps_the_live_ceiling() {
+        assert_eq!(
+            accepted(LIVE, Some(2_000), None),
+            Some(BitrateBounds::new(2_000, 6_000))
+        );
+    }
+
+    #[test]
+    fn a_max_only_update_keeps_the_live_floor() {
+        assert_eq!(
+            accepted(LIVE, None, Some(8_000)),
+            Some(BitrateBounds::new(1_000, 8_000))
+        );
+    }
+
+    #[test]
+    fn an_atomic_pair_update_installs_both_halves() {
+        assert_eq!(
+            accepted(LIVE, Some(3_000), Some(9_000)),
+            Some(BitrateBounds::new(3_000, 9_000))
+        );
+    }
+
+    /// The finding's core case: a min-only update whose floor crosses the ceiling
+    /// ALREADY in force. Neither number is invalid on its own, which is exactly
+    /// why the pair has to be resolved before it is judged.
+    #[test]
+    fn a_min_only_update_that_crosses_the_live_ceiling_is_rejected() {
+        assert!(rejected(LIVE, Some(9_000), None));
+    }
+
+    #[test]
+    fn a_max_only_update_that_falls_under_the_live_floor_is_rejected() {
+        assert!(rejected(LIVE, None, Some(500)));
+    }
+
+    #[test]
+    fn an_inverted_pair_is_rejected_with_no_live_session_to_complete_it() {
+        assert!(rejected(None, Some(6_000), Some(500)));
+    }
+
+    #[test]
+    fn a_zero_or_out_of_range_bound_is_rejected_on_either_side() {
+        for (min, max) in [
+            (Some(0), None),
+            (None, Some(0)),
+            (Some(MAX_BITRATE_CEILING_KBPS + 1), None),
+            (None, Some(MAX_BITRATE_CEILING_KBPS + 1)),
+        ] {
+            assert!(
+                rejected(LIVE, min, max),
+                "min={min:?} max={max:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bitrate_block_carrying_no_bound_proposes_nothing() {
+        assert_eq!(accepted(LIVE, None, None), None);
+        assert_eq!(accepted(None, None, None), None);
+    }
+
+    /// A partial update with no live pair to complete it has nothing to install —
+    /// and nothing to mutate either, so it is a no-op rather than an error.
+    #[test]
+    fn a_partial_update_with_no_live_pair_installs_nothing() {
+        assert_eq!(accepted(None, Some(2_000), None), None);
+        assert_eq!(accepted(None, None, Some(9_000)), None);
+    }
+}

@@ -10,15 +10,14 @@
 //! delay) or records a persistent fact the next session build reads
 //! ([`ReloadConfigParams::preview_encode`]).
 
-use std::sync::atomic::Ordering;
-
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{BitrateControl, ReloadConfigParams, ReloadConfigResult};
 
+use super::bitrate_bounds::resolve_reload_bounds;
 use super::encode::{
-    clamp_audio_delay_ms, floor_bitrate_kbps, set_audio_delay, set_encoder_bitrate,
+    clamp_audio_delay_ms, encoder_bitrate_kbps, floor_bitrate_kbps, set_audio_delay,
+    set_encoder_bitrate,
 };
-use super::pipeline::kbps_to_bps_i32;
 use super::preview_encode::config_mode_from_wire;
 use super::Engine;
 
@@ -33,21 +32,38 @@ impl Engine {
         let mut bitrate_control = None;
         let mut reason = None;
         if let Some(bitrate) = &params.bitrate {
+            // Resolve the COMPLETE pair the session would end up with, and reject
+            // it, BEFORE anything is mutated. `min` and `max` arrive independently,
+            // so a request carrying one valid number can still produce an inverted
+            // range against the half already in force — and mutating the two fields
+            // one at a time is what let that range become live.
+            let proposed = {
+                let inner = self.inner.lock();
+                let current = inner.session.as_ref().map(|s| s.bounds.get());
+                resolve_reload_bounds(current, bitrate.min_bitrate, bitrate.max_bitrate)?
+            };
             let mut inner = self.inner.lock();
             if let Some(session) = inner.session.as_mut() {
                 if let Some(encoder) = session.encoder.clone() {
-                    if let Some(min) = bitrate.min_bitrate {
-                        session.min_kbps = min;
-                    }
-                    if let Some(max) = bitrate.max_bitrate {
-                        session
-                            .max_bps
-                            .store(kbps_to_bps_i32(max), Ordering::Relaxed);
+                    if let Some(bounds) = proposed {
+                        session.bounds.set(bounds);
+                        // An explicit ceiling is applied as the new target, as it
+                        // always was; a min-only update must not jump the encode to
+                        // the ceiling, so it re-floors whatever the loop last wrote.
+                        let target = match bitrate.max_bitrate {
+                            Some(max) => max,
+                            None => encoder_bitrate_kbps(
+                                &encoder,
+                                session.bitrate_property,
+                                session.bitrate_unit,
+                            )
+                            .min(bounds.max_kbps),
+                        };
                         set_encoder_bitrate(
                             &encoder,
                             session.bitrate_property,
                             session.bitrate_unit,
-                            floor_bitrate_kbps(max, session.min_kbps),
+                            floor_bitrate_kbps(target, bounds.min_kbps),
                         );
                     }
                     bitrate_control = Some(BitrateControl::Encoder);
@@ -84,5 +100,126 @@ impl Engine {
             bitrate_control,
             reason,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use cerastream_core::config::Config;
+    use cerastream_hal::HardwareKind;
+    use cerastream_ipc::messages::ReloadBitrate;
+    use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+
+    use super::super::bitrate_bounds::BitrateBounds;
+    use super::super::Session;
+    use super::*;
+
+    struct NoopTransport;
+    impl Transport for NoopTransport {
+        fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+            Ok(payload.len())
+        }
+        fn stats(&self) -> Result<TransportStats, TransportError> {
+            Ok(TransportStats::default())
+        }
+        fn stop(&self) {}
+    }
+
+    fn engine_with_fake_session() -> Engine {
+        let _ = gstreamer::init();
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let transport: Arc<dyn Transport> = Arc::new(NoopTransport);
+        engine.inner.lock().session = Some(Session::fake(transport));
+        engine
+    }
+
+    fn live_bounds(engine: &Engine) -> BitrateBounds {
+        engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .map(|s| s.bounds.get())
+            .expect("a fake session is installed")
+    }
+
+    fn reload_bitrate(min: Option<u32>, max: Option<u32>) -> ReloadConfigParams {
+        ReloadConfigParams {
+            bitrate: Some(ReloadBitrate {
+                min_bitrate: min,
+                max_bitrate: max,
+                balancer: None,
+            }),
+            ..ReloadConfigParams::default()
+        }
+    }
+
+    #[test]
+    fn inverted_partial_bitrate_bounds_are_rejected_before_session_mutation() {
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+
+        assert!(matches!(
+            engine.reload_config_impl(reload_bitrate(Some(6_000), Some(500))),
+            Err(EngineError::ParamsInvalid(_))
+        ));
+    }
+
+    /// The rejection must leave the live pair exactly as it was — a reload that
+    /// mutated `min` and only then discovered `max` was smaller would install the
+    /// inverted range it just refused.
+    #[test]
+    fn a_rejected_reload_leaves_the_live_bounds_untouched() {
+        let engine = engine_with_fake_session();
+        let before = live_bounds(&engine);
+
+        assert!(matches!(
+            engine.reload_config_impl(reload_bitrate(Some(before.max_kbps + 1), None)),
+            Err(EngineError::ParamsInvalid(_))
+        ));
+
+        assert_eq!(live_bounds(&engine), before);
+    }
+
+    /// A min-only reload used to update `Session::min_kbps` and nothing else, so
+    /// the running balancer kept its spawn-time floor forever. The pair the loop
+    /// reads is the assertion, because the loop is the consumer that was wrong.
+    #[test]
+    fn a_min_only_reload_reaches_the_live_pair_the_balancer_reads() {
+        let engine = engine_with_fake_session();
+        let max = live_bounds(&engine).max_kbps;
+
+        engine
+            .reload_config_impl(reload_bitrate(Some(2_500), None))
+            .expect("a min-only update inside the live ceiling is accepted");
+
+        assert_eq!(live_bounds(&engine), BitrateBounds::new(2_500, max));
+    }
+
+    #[test]
+    fn a_max_only_reload_keeps_the_live_floor() {
+        let engine = engine_with_fake_session();
+        let min = live_bounds(&engine).min_kbps;
+
+        engine
+            .reload_config_impl(reload_bitrate(None, Some(9_000)))
+            .expect("a max-only update above the live floor is accepted");
+
+        assert_eq!(live_bounds(&engine), BitrateBounds::new(min, 9_000));
+    }
+
+    #[test]
+    fn an_atomic_pair_reload_installs_both_halves_at_once() {
+        let engine = engine_with_fake_session();
+
+        engine
+            .reload_config_impl(reload_bitrate(Some(3_000), Some(12_000)))
+            .expect("a complete valid pair is accepted");
+
+        assert_eq!(live_bounds(&engine), BitrateBounds::new(3_000, 12_000));
     }
 }

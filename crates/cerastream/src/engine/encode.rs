@@ -232,6 +232,22 @@ pub(crate) fn set_encoder_bitrate(
     encoder.set_property(property, value);
 }
 
+/// Read the encoder's CURRENT target back in Kbps, through the property name and
+/// unit the HAL resolved for it (`bps` in bits/s on RK3588's `mpp*`, else
+/// `bitrate` in Kbps). Every bounds change that must re-clamp the running encode
+/// rather than jump it goes through this.
+pub(crate) fn encoder_bitrate_kbps(
+    encoder: &gst::Element,
+    property: &str,
+    unit: BitrateUnit,
+) -> u32 {
+    let raw = encoder.property::<u32>(property);
+    match unit {
+        BitrateUnit::KilobitsPerSecond => raw,
+        BitrateUnit::BitsPerSecond => raw / 1000,
+    }
+}
+
 /// Floor an encoder bitrate so it is never driven to 0: the balancer rounds down
 /// to 100 Kbps, so a sub-floor target rounds to 0, and `set_property("bitrate", 0)`
 /// stalls x264enc. Honor `min_kbps`, but never below 1 Kbps.

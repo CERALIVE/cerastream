@@ -12,7 +12,7 @@ import { z } from 'zod';
 // contract (video_passthrough, features, active_encode.passthrough + GOP telemetry,
 // and the non-applied set-bitrate/reload-config fields).
 
-import { ENGINE_FEATURES, SCHEMA_VERSION } from '../src/constants.js';
+import { ENGINE_FEATURES, PIPEWIRE_CAPTURE_FEATURE, SCHEMA_VERSION } from '../src/constants.js';
 import { CERASTREAM_CONNECT_ERROR_CODES } from '../src/errors.js';
 import {
 	activeEncodeSchema,
@@ -709,6 +709,32 @@ describe('0.11.0 per-device capture mode contract (Todo 18)', () => {
 
 	test('the audio-pcm-spec feature is advertised for fail-closed negotiation', () => {
 		expect([...ENGINE_FEATURES]).toContain('audio-pcm-spec');
+	});
+
+	test('the pipewire-capture feature is in the catalog under its named constant', () => {
+		expect(PIPEWIRE_CAPTURE_FEATURE).toBe('pipewire-capture');
+		expect([...ENGINE_FEATURES]).toContain(PIPEWIRE_CAPTURE_FEATURE);
+	});
+
+	// The catalog says the token EXISTS; only the response says the engine has it.
+	// An engine on the ALSA arm omits it, so a consumer that gated on the constant
+	// would offer a capture path that engine refuses.
+	test('a capabilities response without pipewire-capture still parses', () => {
+		const alsaArm = getCapabilitiesResultSchema.parse({
+			platform: {
+				supports_h265: true,
+				hardware_accelerated: false,
+				max_resolution: '1920x1080',
+			},
+			encoder: {
+				codecs: ['h264'],
+				bitrate_range: { min: 500, max: 15000, unit: 'kbps' },
+			},
+			sources: [],
+			features: ['video-passthrough', 'input-mode', 'audio-pcm-spec'],
+		});
+
+		expect(alsaArm.features).not.toContain(PIPEWIRE_CAPTURE_FEATURE);
 	});
 });
 

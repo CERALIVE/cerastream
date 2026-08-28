@@ -81,13 +81,32 @@ export const SUPPORTED_PROFILES = [
 export const PROFILE_CATALOG_VERSION = '1.0.0' as const;
 
 /**
+ * PipeWire-backed audio capture: the engine addresses capture nodes by
+ * `node.name`/`object.serial`, so a source with no ALSA card — a Bluetooth
+ * microphone is the first one — is selectable as an ordinary node. Unlike the
+ * other tokens this one describes the engine's RUNNING configuration, so an
+ * engine configured for ALSA omits it even though this catalog lists it. Mirrors
+ * the Rust `PIPEWIRE_CAPTURE_FEATURE`.
+ */
+export const PIPEWIRE_CAPTURE_FEATURE = 'pipewire-capture' as const;
+
+/**
  * Named engine features `get-capabilities` advertises in `features`. This is the
  * fail-closed negotiation contract: CeraUI sends a new out-of-schema field ONLY
  * when its feature is listed, so an engine that predates a feature (and silently
  * ignores the field) never applies a semantic the caller assumed. Mirrors the
  * Rust `ENGINE_FEATURES`.
+ *
+ * This is the full CATALOG. Gate on the token in the engine's own `features`
+ * array, never on membership here — a configuration-dependent token is filtered
+ * out of the response the engine actually sends.
  */
-export const ENGINE_FEATURES = ['video-passthrough', 'input-mode', 'audio-pcm-spec'] as const;
+export const ENGINE_FEATURES = [
+	'video-passthrough',
+	'input-mode',
+	'audio-pcm-spec',
+	PIPEWIRE_CAPTURE_FEATURE,
+] as const;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */
 export const CERASTREAM_BIN = 'cerastream' as const;

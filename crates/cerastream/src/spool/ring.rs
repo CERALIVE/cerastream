@@ -72,14 +72,21 @@ impl Ring {
     /// active one reaches the size cap. The caller (budget layer) guarantees room.
     pub(super) fn append(&mut self, payload: &[u8]) -> io::Result<()> {
         self.ensure_writer()?;
-        let writer = self.writer.as_mut().expect("writer ensured above");
+        let writer = self.writer.as_mut().ok_or_else(|| {
+            io::Error::other("spool writer missing after successful initialization")
+        })?;
         let len = u32::try_from(payload.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "spool chunk too large"))?;
         writer.write_all(&len.to_le_bytes())?;
         writer.write_all(payload)?;
         writer.flush()?;
         let added = Self::record_len(payload);
-        self.segments.back_mut().expect("active segment").bytes += added;
+        self.segments
+            .back_mut()
+            .ok_or_else(|| {
+                io::Error::other("active spool segment missing after writer initialization")
+            })?
+            .bytes += added;
         self.total_bytes += added;
         Ok(())
     }
@@ -133,7 +140,10 @@ impl Ring {
         if self.reader.as_ref().map(|(s, _)| *s) != Some(seq) {
             self.reader = Some((seq, File::open(path)?));
         }
-        let (_, file) = self.reader.as_mut().expect("reader set above");
+        let (_, file) = self
+            .reader
+            .as_mut()
+            .ok_or_else(|| io::Error::other("spool reader missing after successful file open"))?;
         file.seek(SeekFrom::Start(self.read_offset))?;
         let mut len_buf = [0u8; 4];
         file.read_exact(&mut len_buf)?;

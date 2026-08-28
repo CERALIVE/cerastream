@@ -13,7 +13,7 @@ use crate::spool::{DiskSpool, DrainStep, SpoolBudget};
 
 use super::egress::EgressCtx;
 use super::encode::streaming_status;
-use super::{mark_chunk_discontinuous, Engine, Session};
+use super::{mark_chunk_discontinuous, Engine};
 
 /// Cadence for the periodic liveness `Status` heartbeat
 /// ([`Engine::liveness_status_tick`]): 2 s, so a consumer observes the
@@ -38,11 +38,6 @@ pub(crate) fn spool_disk_warning(spooled: u64, budget: u64) -> bool {
     budget > 0 && spooled.saturating_mul(100) >= budget.saturating_mul(SPOOL_WARN_PERCENT)
 }
 
-impl Session {
-    pub(crate) fn max_bps_kbps(&self) -> u32 {
-        (self.max_bps.load(Ordering::Relaxed) / 1000).max(0) as u32
-    }
-}
 /// How a single bounded drain batch ([`Engine::drain_tick`]) ended.
 pub(crate) enum DrainBatch {
     /// The batch limit was hit with chunks still buffered — keep draining next tick.

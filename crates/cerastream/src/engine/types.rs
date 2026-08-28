@@ -93,3 +93,30 @@ pub(crate) fn mark_chunk_discontinuous(chunk: &mut [u8]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_preserves_the_remote_reject_reason() {
+        let error = TransportError::Connect(42);
+
+        assert_eq!(reconnect_reject_reason(&error), 42);
+    }
+
+    #[test]
+    fn every_local_transport_failure_stays_transient() {
+        let failures = [
+            TransportError::Send(7),
+            TransportError::Stats(8),
+            TransportError::Resolve("resolve".to_string()),
+            TransportError::NotConnected,
+            TransportError::NotImplemented("protocol"),
+        ];
+
+        assert!(failures
+            .iter()
+            .all(|error| reconnect_reject_reason(error) == -1));
+    }
+}

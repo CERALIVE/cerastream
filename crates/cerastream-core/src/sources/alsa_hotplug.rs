@@ -271,7 +271,7 @@ mod gst_probe {
             config: &MonitorConfig,
             now: Instant,
         ) -> bool {
-            if !config.audio {
+            if !config.uses_alsa_hotplug() {
                 return true;
             }
             let Some(cards) = read_capture_cards() else {
@@ -636,7 +636,10 @@ mod tests {
             Some(kernel_cards.clone())
         );
         watch.record_reconciliation(now, debounce);
-        assert!(!watch.is_settled(now + debounce - Duration::from_nanos(1)));
+        let before_deadline = (now + debounce)
+            .checked_sub(Duration::from_nanos(1))
+            .expect("a positive debounce exceeds one nanosecond");
+        assert!(!watch.is_settled(before_deadline));
         assert!(watch.is_settled(now + debounce));
 
         let next_scan = now + SCAN_INTERVAL;

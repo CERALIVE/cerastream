@@ -189,7 +189,9 @@ impl CaptureErrorRouter {
             BusErrorDisposition::Surface => Some(raw_capture_error(reason)),
             BusErrorDisposition::AlreadyDegraded => None,
             BusErrorDisposition::Degrade => {
-                let id = leg.expect("Degrade is only reached for an attributed leg");
+                let Some(id) = leg else {
+                    return Some(raw_capture_error(reason));
+                };
                 session.degrade_capture_leg(&id);
                 if session.active == id {
                     session.repoint_active_to_first_leg();

@@ -19,6 +19,7 @@ pub(crate) mod rk3588;
 
 use crate::graph::builder::{audio_encoder_element, Ctx, Seq};
 use crate::graph::spec::{AudioCodec, ElementSpec, Framerate, GraphSpec, Resolution, Role};
+use crate::sources::spec::audio_capture_source;
 
 // --- shared element constructors -------------------------------------------
 
@@ -161,16 +162,13 @@ fn audio_parser(ctx: &Ctx) -> ElementSpec {
     }
 }
 
-pub(crate) fn alsa_src(device: &str) -> ElementSpec {
-    ElementSpec::new("alsasrc")
-        .prop("device", device)
-        .with_role(Role::AudioSource)
-}
-
-/// alsasrc → [audio caps] → a_delay → volume → audioconvert → enc → parse → queue → mux.
+/// backend source → [audio caps] → a_delay → volume → audioconvert → enc → parse → queue → mux.
 pub(crate) fn alsa_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize, audio_caps: Option<&str>) {
     let mut s = Seq::new(g);
-    s.push(alsa_src(ctx.audio_device_str()));
+    s.push(audio_capture_source(
+        ctx.audio_backend,
+        ctx.audio_device_str(),
+    ));
     if let Some(caps) = audio_caps {
         s.caps(caps);
     }
@@ -205,7 +203,10 @@ pub(crate) fn push_overlay(ctx: &Ctx, s: &mut Seq) {
 
 pub(crate) fn audio_only(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
     let mut s = Seq::new(g);
-    s.push(alsa_src(ctx.audio_device_str()));
+    s.push(audio_capture_source(
+        ctx.audio_backend,
+        ctx.audio_device_str(),
+    ));
     s.push(ElementSpec::new("volume").prop("volume", "1.0"));
     s.push(ElementSpec::new("audioconvert"));
     s.push(

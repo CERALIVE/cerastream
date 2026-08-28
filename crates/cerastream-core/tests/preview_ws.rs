@@ -857,14 +857,16 @@ impl LegControl for ProduceOnceConfigLeg {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
-        if let Some(previous) = self.running.lock().expect("running").replace(handle) {
+        let previous = self.running.lock().expect("running").replace(handle);
+        if let Some(previous) = previous {
             previous.abort();
         }
         PreviewActivation::Active
     }
 
     fn deactivate(&self) {
-        if let Some(handle) = self.running.lock().expect("running").take() {
+        let handle = self.running.lock().expect("running").take();
+        if let Some(handle) = handle {
             handle.abort();
         }
     }
@@ -991,7 +993,8 @@ impl SessionPublisherLeg {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
-        if let Some(previous) = self.pump.lock().expect("pump").replace(handle) {
+        let previous = self.pump.lock().expect("pump").replace(handle);
+        if let Some(previous) = previous {
             previous.abort();
         }
     }
@@ -1013,7 +1016,8 @@ impl LegControl for SessionPublisherLeg {
 
     fn deactivate(&self) {
         // A valve close, NOT a teardown: the session's muxer keeps its `moov`.
-        if let Some(handle) = self.pump.lock().expect("pump").take() {
+        let handle = self.pump.lock().expect("pump").take();
+        if let Some(handle) = handle {
             handle.abort();
         }
     }
@@ -1091,14 +1095,16 @@ impl LegControl for NoInitLeg {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
-        if let Some(previous) = self.pump.lock().expect("pump").replace(handle) {
+        let previous = self.pump.lock().expect("pump").replace(handle);
+        if let Some(previous) = previous {
             previous.abort();
         }
         PreviewActivation::Active
     }
 
     fn deactivate(&self) {
-        if let Some(handle) = self.pump.lock().expect("pump").take() {
+        let handle = self.pump.lock().expect("pump").take();
+        if let Some(handle) = handle {
             handle.abort();
         }
     }

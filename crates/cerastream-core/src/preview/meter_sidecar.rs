@@ -1,13 +1,16 @@
-//! The always-on meter's idle **sidecar** pipeline (ADR-0007): `alsasrc → level →
-//! fakesink` on the selected ALSA device. [`build_meter_sidecar_spec`] is pure
+//! The always-on meter's idle **sidecar** pipeline (ADR-0007/ADR-0010): capture
+//! source → `level → fakesink` on the selected audio device.
+//! [`build_meter_sidecar_spec_with_backend`] is pure
 //! `GraphSpec` surgery (unit tested without gst); the feature-gated live
-//! [`MeterSidecarPipeline`] realizes it, opens/closes the single ALSA handle with a
+//! [`MeterSidecarPipeline`] realizes it, opens/closes the capture source with a
 //! bounded NULL join (mirroring [`super::idle`]'s fail-closed release), and drains
 //! the `level` element's bus messages into [`super::levels::AudioLevel`] samples —
 //! the source of the idle-meter levels the [`super::audio_meter::AudioMeterHost`]
 //! throttles to ≤10 Hz.
 
+use crate::config::AudioBackend;
 use crate::graph::spec::{ElementSpec, GraphSpec};
+use crate::sources::spec::audio_capture_source;
 
 /// The `level` element's post interval (100 ms ⇒ ≤10 Hz), matching the streaming
 /// leg's `splice_audio_level` and the throttle's `MIN_EMIT_INTERVAL_US`.
@@ -25,14 +28,22 @@ mod names {
 /// master, and low-latency buffered so a device open is fast to release.
 #[must_use]
 pub fn build_meter_sidecar_spec(device: &str) -> GraphSpec {
+    build_meter_sidecar_spec_with_backend(AudioBackend::Alsa, device)
+}
+
+/// Build the idle meter sidecar through `backend`. Only the capture source differs;
+/// level cadence and sink remain identical.
+#[must_use]
+pub fn build_meter_sidecar_spec_with_backend(backend: AudioBackend, device: &str) -> GraphSpec {
     let mut g = GraphSpec::new();
-    let src = g.push(
-        ElementSpec::new("alsasrc")
-            .with_name(names::SRC)
-            .prop("device", device)
+    let source = audio_capture_source(backend, device).with_name(names::SRC);
+    let source = match backend {
+        AudioBackend::Alsa => source
             .prop("provide-clock", "false")
             .prop("buffer-time", "50000"),
-    );
+        AudioBackend::Pipewire => source,
+    };
+    let src = g.push(source);
     let level = g.push(
         ElementSpec::new("level")
             .with_name(names::LEVEL)
@@ -58,7 +69,10 @@ mod live {
     use gstreamer as gst;
     use gstreamer::prelude::*;
 
+    #[cfg(test)]
     use super::build_meter_sidecar_spec;
+    use super::build_meter_sidecar_spec_with_backend;
+    use crate::config::AudioBackend;
     use crate::graph::{GraphError, RealizedGraph};
     use crate::preview::audio_lease::{REACQUIRE_TIMEOUT, RELEASE_TIMEOUT};
     use crate::preview::audio_meter::MeterSidecar;
@@ -89,6 +103,27 @@ mod live {
         level: Option<AudioLevel>,
     }
 
+    /// Where the sidecar's ONE ALSA handle is, as an explicit state rather than a
+    /// boolean plus an assumption.
+    ///
+    /// [`SidecarState::ReleaseInFlight`] is the variant that earns the type. A
+    /// bounded NULL transition runs on a scratch thread, and when it overran its
+    /// deadline the join handle was simply dropped — so the pipeline was left with
+    /// a state change still in progress and nothing recording it. Every later
+    /// `open`, `close`, or `Drop` then started ANOTHER transition against the same
+    /// pipeline, which is exactly the single-effect-owner guarantee this file
+    /// exists to keep. Retaining the receiver means the next caller RESUMES the
+    /// outstanding release instead of racing it.
+    enum SidecarState {
+        /// The pipeline is at NULL and holds no device.
+        Closed,
+        /// The pipeline confirmed PLAYING and holds the device.
+        Open,
+        /// A release overran [`RELEASE_TIMEOUT`] and its worker is still running;
+        /// the retained receiver is the only way to learn the outcome.
+        ReleaseInFlight(std::sync::mpsc::Receiver<bool>),
+    }
+
     /// A realized `alsasrc → level → fakesink` sidecar. Implements [`MeterSidecar`]:
     /// `open` brings it to PLAYING (acquiring the ALSA handle) with a bounded wait
     /// that distinguishes a real open from an `EBUSY`; `close` returns it to NULL
@@ -98,7 +133,7 @@ mod live {
     pub struct MeterSidecarPipeline {
         realized: RealizedGraph,
         device: String,
-        open: bool,
+        state: SidecarState,
         drain: BusDrain,
     }
 
@@ -108,11 +143,23 @@ mod live {
         /// # Errors
         /// Propagates [`GraphError`] from realization (missing `alsasrc`/`level`).
         pub fn realize(device: &str) -> Result<Self, GraphError> {
-            let realized = RealizedGraph::realize(&build_meter_sidecar_spec(device))?;
+            Self::realize_with_backend(AudioBackend::Alsa, device)
+        }
+
+        /// Realize the sidecar through `backend` WITHOUT starting it.
+        ///
+        /// # Errors
+        /// Propagates [`GraphError`] from realization.
+        pub fn realize_with_backend(
+            backend: AudioBackend,
+            device: &str,
+        ) -> Result<Self, GraphError> {
+            let realized =
+                RealizedGraph::realize(&build_meter_sidecar_spec_with_backend(backend, device))?;
             Ok(Self {
                 realized,
                 device: device.to_string(),
-                open: false,
+                state: SidecarState::Closed,
                 drain: BusDrain::default(),
             })
         }
@@ -120,11 +167,45 @@ mod live {
         /// Realize and open the sidecar in one step (the always-on idle default).
         ///
         /// # Errors
-        /// Propagates [`GraphError`] from realization.
+        /// Propagates [`GraphError`] from realization, and
+        /// [`GraphError::NotPlaying`] when the device could not actually be opened.
         pub fn realize_open(device: &str) -> Result<Self, GraphError> {
-            let mut me = Self::realize(device)?;
-            me.open = me.play_bounded();
-            Ok(me)
+            Self::realize_open_with_backend(AudioBackend::Alsa, device)
+        }
+
+        /// Realize and open the sidecar through `backend` in one step.
+        ///
+        /// # Errors
+        /// Propagates [`GraphError`] from realization, and
+        /// [`GraphError::NotPlaying`] when the target could not be opened.
+        pub fn realize_open_with_backend(
+            backend: AudioBackend,
+            device: &str,
+        ) -> Result<Self, GraphError> {
+            Self::realize_with_backend(backend, device)?.confirm_initial_open()
+        }
+
+        /// Open the freshly-realized sidecar and REFUSE it if the device did not
+        /// actually come up.
+        ///
+        /// This is the factory boundary, and the refusal is the point: the caller
+        /// wraps whatever it gets back in a host that declares `IdleMeter` /
+        /// `MeterOwner::Sidecar` on the strength of having one at all. Handing it a
+        /// sidecar whose ALSA open failed makes a failed open indistinguishable
+        /// from a confirmed owner — the meter reports a device it never acquired,
+        /// and the lease's positive-ack discipline is bypassed before it starts.
+        ///
+        /// # Errors
+        /// [`GraphError::NotPlaying`] naming the device.
+        fn confirm_initial_open(mut self) -> Result<Self, GraphError> {
+            if !self.play_bounded() {
+                return Err(GraphError::NotPlaying(format!(
+                    "meter sidecar on '{}'",
+                    self.device
+                )));
+            }
+            self.state = SidecarState::Open;
+            Ok(self)
         }
 
         /// Bring the pipeline to PLAYING within [`REACQUIRE_TIMEOUT`], returning
@@ -179,15 +260,29 @@ mod live {
             self.drain = BusDrain::default();
         }
 
-        /// Drive `pipeline` to NULL under [`RELEASE_TIMEOUT`], reporting whether it
-        /// positively reached it.
+        /// Drive the pipeline to NULL under [`RELEASE_TIMEOUT`], reporting whether
+        /// it positively reached it, and NEVER starting a second transition while
+        /// one is still outstanding.
         ///
         /// The state change runs on a scratch thread because it is not bounded by
         /// GStreamer: an `alsasrc` whose device was unplugged can sit in its read
         /// retry loop, and the engine drives the meter from the same single
         /// supervision thread as the video capture rebind — so a blocking release
         /// here would stall every other tick-driven recovery.
-        fn release_bounded(pipeline: &gst::Pipeline) -> bool {
+        fn release_bounded(&mut self) -> bool {
+            let rx = match std::mem::replace(&mut self.state, SidecarState::Closed) {
+                // At NULL already: there is nothing to transition, and spawning a
+                // redundant one is the overlap this method exists to avoid.
+                SidecarState::Closed => return true,
+                SidecarState::ReleaseInFlight(rx) => rx,
+                SidecarState::Open => Self::spawn_release(self.realized.pipeline()),
+            };
+            let (reached, state) = resolve_release(rx, RELEASE_TIMEOUT);
+            self.state = state;
+            reached
+        }
+
+        fn spawn_release(pipeline: &gst::Pipeline) -> std::sync::mpsc::Receiver<bool> {
             let pipeline = pipeline.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -195,13 +290,35 @@ mod live {
                     && pipeline.current_state() == gst::State::Null;
                 let _ = tx.send(reached);
             });
-            matches!(rx.recv_timeout(RELEASE_TIMEOUT), Ok(true))
+            rx
         }
 
         /// The device string this sidecar opens (`hw:CARD=…`).
         #[must_use]
         pub fn device(&self) -> &str {
             &self.device
+        }
+    }
+
+    /// Resolve ONE outstanding bounded release against its receiver, returning the
+    /// outcome and the state to adopt.
+    ///
+    /// Split out of [`MeterSidecarPipeline::release_bounded`] so the overlap rule
+    /// is testable without a pipeline that really hangs: a timeout must RETAIN the
+    /// receiver (so the next call resumes this transition rather than starting a
+    /// second one), and every terminal answer — reached, did-not-reach, or a
+    /// worker that vanished — must land on `Closed` so the sidecar is never stuck
+    /// waiting on a release that can no longer complete.
+    fn resolve_release(
+        rx: std::sync::mpsc::Receiver<bool>,
+        budget: std::time::Duration,
+    ) -> (bool, SidecarState) {
+        match rx.recv_timeout(budget) {
+            Ok(reached) => (reached, SidecarState::Closed),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                (false, SidecarState::ReleaseInFlight(rx))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (false, SidecarState::Closed),
         }
     }
 
@@ -213,10 +330,11 @@ mod live {
             // holding a handle to a removed (and since recreated) node would report a
             // healthy reopen while reading the dead handle forever. Cycling through
             // NULL forces `alsasrc` to close and reopen the ALSA device.
-            let released = self.close();
+            //
             // Fail closed: a handle we could not release must not be reported as a
-            // fresh open, or the lease re-enters `IdleMeter` on a dead device.
-            if !released && self.open {
+            // fresh open, or the lease re-enters `IdleMeter` on a dead device — and
+            // an outstanding release still owns this pipeline's transitions.
+            if !self.release_bounded() {
                 return false;
             }
             // Discard the dead device's errors before replaying. GStreamer does not
@@ -224,20 +342,21 @@ mod live {
             // disappeared would otherwise still be queued and `take_device_error`
             // would tear the fresh handle straight back down.
             self.flush_bus();
-            self.open = self.play_bounded();
-            self.open
+            if self.play_bounded() {
+                self.state = SidecarState::Open;
+                true
+            } else {
+                self.state = SidecarState::Closed;
+                false
+            }
         }
 
         fn close(&mut self) -> bool {
-            let released = Self::release_bounded(self.realized.pipeline());
-            if released {
-                self.open = false;
-            }
-            released
+            self.release_bounded()
         }
 
         fn poll_level(&mut self) -> Option<AudioLevel> {
-            if !self.open {
+            if !self.is_open() {
                 return None;
             }
             self.drain_bus();
@@ -245,7 +364,7 @@ mod live {
         }
 
         fn is_open(&self) -> bool {
-            self.open
+            matches!(self.state, SidecarState::Open)
         }
 
         fn take_device_error(&mut self) -> bool {
@@ -255,7 +374,7 @@ mod live {
 
     impl Drop for MeterSidecarPipeline {
         fn drop(&mut self) {
-            let _ = Self::release_bounded(self.realized.pipeline());
+            let _ = self.release_bounded();
         }
     }
 
@@ -281,26 +400,36 @@ mod live {
         /// — once it has run dry, nothing can post to the bus, so what a poll finds
         /// is decided entirely by the drain discipline.
         fn finite_tone_sidecar() -> Option<MeterSidecarPipeline> {
+            sidecar_with(
+                ElementSpec::new("audiotestsrc")
+                    .with_name(super::super::names::SRC)
+                    .prop("is-live", "false")
+                    .prop("num-buffers", TONE_BUFFERS.to_string()),
+                "audiotestsrc",
+            )
+            .and_then(|me| me.confirm_initial_open().ok())
+        }
+
+        /// The production sidecar with element 0 swapped for `src`, realized but
+        /// NOT started — so a test owns the open step and can assert on its
+        /// outcome. Every other element, link and line of the code under test is
+        /// the shipped one.
+        fn sidecar_with(src: ElementSpec, device: &str) -> Option<MeterSidecarPipeline> {
             gst::init().ok()?;
-            for factory in ["audiotestsrc", "level", "fakesink"] {
+            for factory in [src.factory.as_str(), "level", "fakesink"] {
                 if gst::ElementFactory::find(factory).is_none() {
                     eprintln!("skipping: '{factory}' is not installed");
                     return None;
                 }
             }
             let mut spec = build_meter_sidecar_spec("unused");
-            spec.elements[0] = ElementSpec::new("audiotestsrc")
-                .with_name(super::super::names::SRC)
-                .prop("is-live", "false")
-                .prop("num-buffers", TONE_BUFFERS.to_string());
-            let mut me = MeterSidecarPipeline {
+            spec.elements[0] = src;
+            Some(MeterSidecarPipeline {
                 realized: RealizedGraph::realize(&spec).ok()?,
-                device: "audiotestsrc".to_string(),
-                open: false,
+                device: device.to_string(),
+                state: SidecarState::Closed,
                 drain: BusDrain::default(),
-            };
-            me.open = me.play_bounded();
-            me.open.then_some(me)
+            })
         }
 
         /// The regression this file exists for. `AudioMeterHost::tick` asks for the
@@ -363,6 +492,118 @@ mod live {
                 "a reopen must start with no carried-over reading"
             );
         }
+
+        /// A source that cannot reach PLAYING (its file does not exist), standing in
+        /// for the ALSA card that is absent or `EBUSY`.
+        fn unopenable_sidecar() -> Option<MeterSidecarPipeline> {
+            sidecar_with(
+                ElementSpec::new("filesrc")
+                    .with_name(super::super::names::SRC)
+                    .prop("location", "/nonexistent/cerastream-meter-sidecar-probe"),
+                "unopenable",
+            )
+        }
+
+        /// The factory boundary. `realize_open` used to store the open result and
+        /// return `Ok` regardless, so the engine's factory — which only checks that
+        /// it got a sidecar — wrapped a FAILED open in a host that immediately
+        /// declares `IdleMeter`/`MeterOwner::Sidecar`. A device that was never
+        /// acquired became a confirmed owner.
+        #[test]
+        fn a_sidecar_that_cannot_open_is_refused_rather_than_handed_back_closed() {
+            let Some(sidecar) = unopenable_sidecar() else {
+                return;
+            };
+            match sidecar.confirm_initial_open() {
+                Err(GraphError::NotPlaying(detail)) => {
+                    assert!(
+                        detail.contains("unopenable"),
+                        "the refusal names the device, got {detail:?}"
+                    );
+                }
+                Err(other) => panic!("expected a NotPlaying refusal, got {other:?}"),
+                Ok(_) => panic!("a sidecar whose device never opened must not be handed back"),
+            }
+        }
+
+        /// A release that overran its bound used to drop its join handle, leaving
+        /// the pipeline mid-transition with nothing recording it — so the next
+        /// `open`/`close`/`Drop` started a SECOND NULL transition against it. The
+        /// receiver must be retained instead, and the outstanding release resumed.
+        #[test]
+        fn a_timed_out_release_retains_its_handle_and_is_resumed_not_restarted() {
+            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+
+            let (reached, state) = resolve_release(rx, Duration::from_millis(20));
+            assert!(!reached, "an unfinished release is never reported released");
+            let SidecarState::ReleaseInFlight(retained) = state else {
+                panic!("a timed-out release must retain its receiver");
+            };
+
+            // The original worker finally finishes: the RETAINED handle is what
+            // learns it, which is the whole point of keeping it.
+            tx.send(true).expect("the worker reports its outcome");
+            let (reached, state) = resolve_release(retained, Duration::from_millis(500));
+            assert!(reached, "the resumed release reports the real outcome");
+            assert!(matches!(state, SidecarState::Closed));
+        }
+
+        /// A worker that vanished without answering must not strand the sidecar in
+        /// `ReleaseInFlight` forever — there is no longer anything to resume.
+        #[test]
+        fn a_release_worker_that_disappears_lands_closed_rather_than_in_flight() {
+            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            drop(tx);
+            let (reached, state) = resolve_release(rx, Duration::from_secs(5));
+            assert!(!reached);
+            assert!(matches!(state, SidecarState::Closed));
+        }
+
+        /// The rule through the public surface: while a release is outstanding the
+        /// sidecar reports itself neither open nor reopenable, so no caller can
+        /// start a competing transition against the same pipeline.
+        #[test]
+        fn no_second_transition_starts_while_a_release_is_outstanding() {
+            let Some(mut sidecar) = finite_tone_sidecar() else {
+                return;
+            };
+            let (_tx, never_answers) = std::sync::mpsc::channel::<bool>();
+            sidecar.state = SidecarState::ReleaseInFlight(never_answers);
+
+            assert!(!sidecar.is_open(), "an in-flight release holds no device");
+            assert!(
+                sidecar.poll_level().is_none(),
+                "and reports no level from a handle it may not own"
+            );
+            assert!(
+                !sidecar.open(),
+                "a reopen must refuse while the release is outstanding"
+            );
+            assert!(
+                matches!(sidecar.state, SidecarState::ReleaseInFlight(_)),
+                "and the outstanding release is still the one being awaited"
+            );
+
+            sidecar.state = SidecarState::Closed;
+        }
+
+        /// The negative control for the state itself: a healthy sidecar still
+        /// closes, reports it, and reopens.
+        #[test]
+        fn a_healthy_sidecar_still_closes_and_reopens() {
+            let Some(mut sidecar) = finite_tone_sidecar() else {
+                return;
+            };
+            assert!(sidecar.is_open());
+            assert!(sidecar.close(), "a live pipeline reaches NULL in the bound");
+            assert!(!sidecar.is_open());
+            assert!(
+                sidecar.close(),
+                "closing an already-closed sidecar is a no-op"
+            );
+            assert!(sidecar.open(), "and it reopens");
+            assert!(sidecar.is_open());
+        }
     }
 }
 
@@ -398,6 +639,32 @@ mod tests {
             g.elements.iter().any(|e| e.factory == "fakesink"),
             "the sidecar terminates in a fakesink (headless meter)"
         );
+    }
+
+    #[test]
+    fn sidecar_backend_changes_only_the_capture_source() {
+        use crate::config::AudioBackend;
+
+        let alsa = build_meter_sidecar_spec_with_backend(AudioBackend::Alsa, "hw:CARD=usbaudio");
+        let pipewire =
+            build_meter_sidecar_spec_with_backend(AudioBackend::Pipewire, "hw:CARD=usbaudio");
+
+        assert_eq!(alsa.elements[0].factory, "alsasrc");
+        assert_eq!(
+            alsa.elements[0].prop_value("device"),
+            Some("hw:CARD=usbaudio")
+        );
+        assert_eq!(pipewire.elements[0].factory, "pipewiresrc");
+        assert_eq!(
+            pipewire.elements[0].prop_value("target-object"),
+            Some("hw:CARD=usbaudio")
+        );
+        assert_eq!(
+            &alsa.elements[1..],
+            &pipewire.elements[1..],
+            "the level cadence and sink stay backend-independent"
+        );
+        assert_eq!(alsa.links, pipewire.links);
     }
 
     #[test]

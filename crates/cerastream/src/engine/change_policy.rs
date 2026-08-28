@@ -110,17 +110,24 @@ impl ChangeDeadlines {
 
 /// What the outcome gate observes about a session.
 ///
-/// The egress leg deserves a note, because it looks like it is missing: the
-/// appsink records frame liveness ONLY after `transport.send` returned `Ok`, or
-/// after diverting the chunk into an ALREADY-ENGAGED spool. So an advanced frame
-/// counter with the links UP is, by construction, "at least one successful egress
-/// send"; and with the links DOWN there is no connected transport, which is
-/// exactly when the egress requirement does not apply. A link outage is not a
-/// config fault and must never trigger a rollback.
+/// Production and egress are counted SEPARATELY, and conflating them is the
+/// defect this shape exists to prevent. `frames` is what the pipeline produced at
+/// the appsink; `egress_frames` is what the transport actually delivered. A
+/// replacement graph that is producing perfectly well while every link is down
+/// can never reach a second successful send, so a single fused counter judged it
+/// a bad capture configuration and rolled it back — a link outage is not a config
+/// fault and must never trigger a rollback.
+///
+/// With the links UP the egress leg is a real requirement (bytes must be
+/// leaving); with them DOWN there is no connected transport, so it is waived and
+/// the frame leg carries the decision on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GateSample {
     pub(crate) playing: bool,
+    /// Chunks the appsink handed downstream — production, link-independent.
     pub(crate) frames: u64,
+    /// Chunks the transport delivered — the ADR-0009 egress-liveness counter.
+    pub(crate) egress_frames: u64,
     pub(crate) links_down: bool,
 }
 
@@ -132,7 +139,7 @@ impl GateSample {
 
     #[must_use]
     pub(crate) const fn egress_leg(self) -> bool {
-        self.links_down || self.frames_leg()
+        self.links_down || self.egress_frames >= GATE_MIN_FRAMES
     }
 
     #[must_use]

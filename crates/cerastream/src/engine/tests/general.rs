@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cerastream_core::config::Config;
+use cerastream_core::config::{AudioBackend, Config};
 use cerastream_core::graph::{
     self, AudioCodec, EncodeSpec, Framerate, GraphSpec, Overrides, PlatformProfile, Resolution,
     Role, SourceKind, VideoCodec,
@@ -15,13 +15,14 @@ use cerastream_core::sources::{
     DvProbe, NullSink, PlatformHints,
 };
 use cerastream_hal::{BitrateUnit, HardwareKind, VideoSourceDescriptor};
+use cerastream_ipc::constants::PIPEWIRE_CAPTURE_FEATURE;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
     BalancerAlgorithm, BitrateConfig as IpcBitrate, BitrateControl, CaptureDeviceKind,
-    DeviceTransport, InputMode, PreviewAvailability, ReloadConfigParams, SetBitrateParams,
-    SrtConfig, StartParams, StreamState, SwitchInputParams, VideoCodec as WireVideoCodec,
-    VideoPassthrough,
+    DeviceTransport, GetCapabilitiesResult, InputMode, PreviewAvailability, ReloadConfigParams,
+    SetBitrateParams, SrtConfig, StartParams, StreamState, SwitchInputParams,
+    VideoCodec as WireVideoCodec, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
@@ -31,19 +32,21 @@ use tokio::sync::Notify;
 
 use cerastream_core::sources::DeliverableModes;
 
+use crate::engine::audio::ResolvedAudioDevice;
 use crate::engine::devices::no_deliverable_verdict;
 
 use super::{
-    build_encode_tail_spec, caps_for, capture_intent_from_pipeline, classify_gop, current_modes,
-    decide_passthrough, default_video_codec, detect_hardware_kind, device_capture_kind,
-    driver_is_hdmi_rx, encoder_bitrate_property, encoder_bitrate_unit, hardware_override_warning,
-    leg_output_caps, libuvc_matched_kind, map_devices_with, resolve_hardware_kind,
-    resolve_overrides, resolve_session_encode, resolve_video_codec, resolved_encode_wire,
-    select_idle_device, source_kind_from_pipeline, splice_preview, static_passthrough_eligibility,
-    streaming_status, video_codec_label, ActiveEncode, CaptureIntent, Engine, Event, GopProbe,
-    HardwareProbes, IdleBuildOutcome, IdlePreviewBuilder, LegControl, PassthroughDecision,
-    PassthroughIneligible, PreviewActivation, PreviewLegSpec, PreviewSourceFailure, ResolvedEncode,
-    Session, SessionFactory, SharedPreviewLeg, StreamingLevelTap, GOP_PROBE_MAX, OUTPUT_CAPS,
+    advertised_features, build_encode_tail_spec, caps_for, capture_intent_from_pipeline,
+    classify_gop, current_modes, decide_passthrough, default_video_codec, detect_hardware_kind,
+    device_capture_kind, driver_is_hdmi_rx, encoder_bitrate_property, encoder_bitrate_unit,
+    hardware_override_warning, leg_output_caps, libuvc_matched_kind, map_devices_with,
+    resolve_hardware_kind, resolve_overrides, resolve_session_encode, resolve_video_codec,
+    resolved_encode_wire, select_idle_device, source_kind_from_pipeline, splice_preview,
+    static_passthrough_eligibility, streaming_status, video_codec_label, ActiveEncode,
+    CaptureIntent, Engine, Event, GopProbe, HardwareProbes, IdleBuildOutcome, IdlePreviewBuilder,
+    LegControl, PassthroughDecision, PassthroughIneligible, PreviewActivation, PreviewLegSpec,
+    PreviewSourceFailure, ResolvedEncode, Session, SessionFactory, SharedPreviewLeg,
+    StreamingLevelTap, GOP_PROBE_MAX, OUTPUT_CAPS,
 };
 
 /// Todo 7 (device-quality wave 3) — GREEN-FIRST characterization of the whole
@@ -578,8 +581,10 @@ fn encode_tail_spec_uses_codec_parser_and_preserves_terminal_shape() {
     params.codec = Some(WireVideoCodec::H265);
     let rk = resolve_session_encode(HardwareKind::Rk3588, &params).unwrap();
     let tail = build_encode_tail_spec(&rk.base, rk.video).unwrap();
-    let factories: Vec<&str> = tail.elements.iter().map(|e| e.factory.as_str()).collect();
-    assert!(factories.contains(&"h265parse"), "h265 tail uses h265parse");
+    assert!(
+        tail.elements.iter().any(|e| e.factory == "h265parse"),
+        "h265 tail uses h265parse"
+    );
     assert_eq!(
         encoder_bitrate_unit(&rk.base),
         BitrateUnit::BitsPerSecond,
@@ -1395,6 +1400,75 @@ async fn get_capabilities_emits_profiles_fec_and_latency_range() {
     );
 }
 
+fn capabilities_for_audio_backend(backend: AudioBackend) -> GetCapabilitiesResult {
+    let mut cfg = Config::default();
+    cfg.audio.backend = backend;
+    let engine = Engine::new(cfg, HardwareKind::Generic);
+    engine.capabilities_impl().expect("get-capabilities ok")
+}
+
+/// `features` is a claim about the RUNNING configuration, not a build constant.
+/// A consumer gates fail-closed on the wire token, so a token naming a capture
+/// backend this engine is not running must never appear — the ALSA arm's response
+/// is the byte-for-byte evidence of that.
+#[test]
+fn the_features_array_is_gated_by_the_configured_audio_backend() {
+    let mut features = Vec::new();
+    for backend in [AudioBackend::Alsa, AudioBackend::Pipewire] {
+        let caps = capabilities_for_audio_backend(backend);
+        println!(
+            "--- backend={backend} get-capabilities ---\n{}",
+            serde_json::to_string_pretty(&caps).expect("serialize capabilities")
+        );
+        features.push(caps.features.expect("features are advertised"));
+    }
+
+    let (alsa, pipewire) = (&features[0], &features[1]);
+    assert!(
+        !alsa.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()),
+        "the ALSA arm must not advertise PipeWire capture: {alsa:?}"
+    );
+    for legacy in ["video-passthrough", "input-mode", "audio-pcm-spec"] {
+        assert!(alsa.contains(&legacy.to_string()), "{legacy} is unchanged");
+        assert!(
+            pipewire.contains(&legacy.to_string()),
+            "{legacy} is additive"
+        );
+    }
+    if cerastream_core::graph::audio_backend_available(AudioBackend::Pipewire) {
+        assert!(
+            pipewire.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()),
+            "a configured pipewire arm on an image carrying pipewiresrc advertises it"
+        );
+    } else {
+        eprintln!("SKIP pipewire-arm emission: pipewiresrc is not installed");
+        assert!(
+            !pipewire.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()),
+            "without the factory the token is withheld even when configured"
+        );
+    }
+}
+
+/// Host-independent half of the gate: the filter itself, both ways.
+#[test]
+fn the_feature_catalog_is_filtered_not_reordered() {
+    let with = advertised_features(true);
+    let without = advertised_features(false);
+
+    assert_eq!(with.len(), cerastream_ipc::constants::ENGINE_FEATURES.len());
+    assert_eq!(without.len(), with.len() - 1);
+    assert!(with.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()));
+    assert!(!without.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()));
+    assert_eq!(
+        without,
+        with.iter()
+            .filter(|feature| *feature != PIPEWIRE_CAPTURE_FEATURE)
+            .cloned()
+            .collect::<Vec<_>>(),
+        "withholding one token must not disturb the order of the rest"
+    );
+}
+
 fn preview_encoder_factory(video: VideoCodec, platform: PlatformProfile) -> String {
     let base = graph::build(
         platform,
@@ -1593,7 +1667,7 @@ fn an_inert_passthrough_mpp_tap_is_never_spliced() {
             );
             let collides = caps.contains(&format!("format={MPP_TAP_FORMAT}"));
             assert!(
-                !(collides && !taps),
+                !collides || taps,
                 "{platform:?} leg caps `{caps}` carry the MPP tap format `{MPP_TAP_FORMAT}` \
                  while still requesting a tap, which puts the tap's videoconvert into \
                  passthrough and silently reintroduces the RK3588 librga failure"
@@ -2066,7 +2140,12 @@ fn program_audio_device_branch_muxes_device_and_silence_legs() {
         parser: "opusparse",
     };
 
-    let mut branch = super::attach_device_audio(&pipeline, &mux, "usbaudio", "default", &enc, -120)
+    let device = ResolvedAudioDevice::new(
+        cerastream_core::config::AudioBackend::Alsa,
+        "default",
+        "default",
+    );
+    let mut branch = super::attach_device_audio(&pipeline, &mux, "usbaudio", &device, &enc, -120)
         .expect("device branch builds and links into the program mux");
 
     // Two switch legs (device + silence) both reach the mux; the a_delay
@@ -2130,7 +2209,8 @@ fn opaque_pcm_reaches_program_alsasrc_verbatim() {
         parser: "opusparse",
     };
 
-    let branch = super::attach_device_audio(&pipeline, &mux, pcm, pcm, &enc, 0)
+    let device = ResolvedAudioDevice::new(cerastream_core::config::AudioBackend::Alsa, pcm, pcm);
+    let branch = super::attach_device_audio(&pipeline, &mux, pcm, &device, &enc, 0)
         .expect("opaque device branch builds");
     assert_eq!(branch.device(), pcm);
     let mut elements = pipeline.iterate_elements();
@@ -2195,9 +2275,14 @@ fn every_program_audio_shape_carries_the_meter_level_tap() {
             .build()
             .expect("mpegtsmux");
         pipeline.add(&mux).expect("add mux");
+        let device = ResolvedAudioDevice::new(
+            cerastream_core::config::AudioBackend::Alsa,
+            "default",
+            "default",
+        );
         match shape {
             "device" => {
-                super::attach_device_audio(&pipeline, &mux, "usbaudio", "default", &enc, 0)
+                super::attach_device_audio(&pipeline, &mux, "usbaudio", &device, &enc, 0)
                     .map(|_| ())
                     .expect("device branch builds");
             }
@@ -2506,7 +2591,9 @@ fn floor_bitrate_kbps_covers_zero_one_min_max() {
 // is 0. Pre-fix this recorded `bitrate=0`; the floor guarantees `>= 1`.
 #[test]
 fn bitrate_loop_never_sets_encoder_below_floor() {
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::engine::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -2550,23 +2637,13 @@ fn bitrate_loop_never_sets_encoder_below_floor() {
     };
 
     let transport: Arc<dyn Transport> = Arc::new(StubTransport);
-    let max_bps = Arc::new(AtomicI32::new(50_000));
-    let min_bps = 0;
+    let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(0, 50)));
     let stop = Arc::new(AtomicBool::new(false));
 
     let handle = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
-            super::bitrate_loop(
-                transport,
-                spy,
-                runner,
-                max_bps,
-                min_bps,
-                None,
-                Instant::now(),
-                stop,
-            );
+            super::bitrate_loop(transport, spy, runner, bounds, None, Instant::now(), stop);
         })
     };
 

@@ -432,3 +432,148 @@ async fn late_audio_level_subscriber_is_hydrated_with_a_snapshot() {
     );
     assert_eq!(hydration["params"]["rms_db"][0], -20.0);
 }
+
+/// A minimal valid `start` payload (the dispatch guard rejects a zero port or an
+/// inverted bitrate pair before the engine is reached).
+fn start_params() -> Value {
+    json!({
+        "pipeline": "h264_camlink_1080p",
+        "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+        "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 }
+    })
+}
+
+/// An engine whose `start` parks until the test releases it, so a long RPC can be
+/// held open deterministically — no sleeps, no timing assumptions.
+struct BlockingEngine {
+    inner: NoopEngine,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl EngineControl for BlockingEngine {
+    async fn start(&self, p: StartParams) -> Result<StartResult, EngineError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.inner.start(p).await
+    }
+    async fn stop(&self, p: Option<StopParams>) -> Result<StopResult, EngineError> {
+        self.inner.stop(p).await
+    }
+    async fn reload_config(
+        &self,
+        p: ReloadConfigParams,
+    ) -> Result<ReloadConfigResult, EngineError> {
+        self.inner.reload_config(p).await
+    }
+    async fn set_bitrate(&self, p: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
+        self.inner.set_bitrate(p).await
+    }
+    async fn switch_input(&self, p: SwitchInputParams) -> Result<SwitchInputResult, EngineError> {
+        self.inner.switch_input(p).await
+    }
+    async fn switch_audio(&self, p: SwitchAudioParams) -> Result<SwitchAudioResult, EngineError> {
+        self.inner.switch_audio(p).await
+    }
+    async fn list_devices(
+        &self,
+        p: Option<ListDevicesParams>,
+    ) -> Result<ListDevicesResult, EngineError> {
+        self.inner.list_devices(p).await
+    }
+    async fn preview_session(
+        &self,
+        p: PreviewSessionParams,
+    ) -> Result<PreviewSessionResult, EngineError> {
+        self.inner.preview_session(p).await
+    }
+    async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError> {
+        self.inner.get_capabilities().await
+    }
+}
+
+/// A connection used to await one `start` inline in its inbound arm, so for the
+/// whole call it forwarded no status, config-phase, audio-level or error event —
+/// defeating the advertised request/event multiplexing during precisely the
+/// longest and most operationally important RPCs (`change-config` declares a
+/// 65 s worst case) and eventually lagging the subscriber.
+#[tokio::test]
+async fn a_blocked_rpc_does_not_stop_events_reaching_that_same_connection() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let path = unique_socket_path();
+    let server = IpcServer::with_default_handshake(Arc::new(BlockingEngine {
+        inner: NoopEngine,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    }));
+    let bus = server.event_bus();
+    let listener = bind_at(&path).expect("bind control socket");
+    tokio::spawn(server.serve(listener));
+
+    let mut c = Client::connect(&path).await;
+    c.hello().await;
+    c.subscribe().await;
+
+    c.send(&json!({
+        "jsonrpc": "2.0", "id": 7, "method": "start",
+        "params": start_params()
+    }))
+    .await;
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the engine call is in flight");
+
+    bus.publish(status_event(true));
+    let event = c
+        .recv()
+        .await
+        .expect("an event published during a blocked RPC must still be forwarded");
+    assert_eq!(
+        event["method"], "event",
+        "the event must arrive BEFORE the RPC reply, got {event}"
+    );
+    assert_eq!(event["params"]["type"], "status");
+
+    release.notify_one();
+    let reply = c.recv().await.expect("the RPC still answers");
+    assert_eq!(reply["id"], 7, "and the reply is the one that was blocked");
+    assert_eq!(reply["result"]["session_id"], "sess-1");
+}
+
+/// The ordering half of the same change: only ONE dispatch may be in flight per
+/// connection, so a client that pipelines two requests still gets its replies in
+/// request order from the single writer.
+#[tokio::test]
+async fn pipelined_requests_are_answered_one_at_a_time_in_order() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let path = unique_socket_path();
+    let server = IpcServer::with_default_handshake(Arc::new(BlockingEngine {
+        inner: NoopEngine,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    }));
+    let listener = bind_at(&path).expect("bind control socket");
+    tokio::spawn(server.serve(listener));
+
+    let mut c = Client::connect(&path).await;
+    c.hello().await;
+
+    c.send(&json!({
+        "jsonrpc": "2.0", "id": 10, "method": "start", "params": start_params()
+    }))
+    .await;
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the first call is in flight");
+    c.send(&json!({
+        "jsonrpc": "2.0", "id": 11, "method": "stop", "params": {}
+    }))
+    .await;
+
+    release.notify_one();
+    assert_eq!(c.recv().await.expect("first reply")["id"], 10);
+    assert_eq!(c.recv().await.expect("second reply")["id"], 11);
+}

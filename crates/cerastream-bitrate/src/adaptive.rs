@@ -92,6 +92,10 @@ impl Balancer for Adaptive {
     // Parity port of `bitrate_update`. `f64 == 0.0` sentinels and the int/double
     // truncations below are intentional: they reproduce the C controller exactly.
     #[allow(clippy::float_cmp)]
+    #[allow(
+        clippy::suspicious_operation_groupings,
+        reason = "each timestamp is intentionally compared with its independent increase/decrease deadline"
+    )]
     fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
         let bs = input.buffer_size;
         let rtt = input.rtt;

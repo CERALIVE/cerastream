@@ -1,7 +1,8 @@
 //! Engine configuration: native TOML with transparent legacy-INI migration.
 //!
 //! The schema mirrors ceracoder's `config.c` (`[general] [srt] [adaptive] [aimd]`)
-//! and extends it with cerastream-only sections (`[ipc] [preview] [switching]`).
+//! and extends it with cerastream-only sections (`[ipc] [preview] [switching]
+//! [audio]`).
 //! Defaults match `config.c:config_init_defaults`; field names align with the
 //! `@ceralive/cerastream` IPC contract (ADR-0002 / `docs/adr/schema.md`).
 //!
@@ -10,10 +11,12 @@
 //! YAML/JSON format. Missing keys fall back to defaults (ceracoder semantics); a
 //! present-but-invalid value is a typed [`ConfigError`], never a silent default.
 
+mod audio;
 mod error;
 mod ini;
 mod preview;
 
+pub use audio::{AudioBackend, AudioConfig};
 pub use error::{ConfigError, ConfigFormat, FieldError, ValidationErrors};
 pub use preview::{
     PreviewConfig, PreviewEncodeMode, PreviewTier, DEF_MAX_REMOTE_PREVIEWS, DEF_PREVIEW_PORT,
@@ -267,6 +270,10 @@ pub struct Config {
     pub ipc: IpcConfig,
     pub preview: PreviewConfig,
     pub switching: SwitchingConfig,
+    /// Audio capture backend. Skipped while it is the default ALSA rollback path
+    /// so pre-field config serialization remains byte-stable.
+    #[serde(skip_serializing_if = "AudioConfig::is_default")]
+    pub audio: AudioConfig,
     pub spool: SpoolConfig,
     /// Privileged recovery escalations (Task 41). Skipped when default so an
     /// untouched config emits no `[recovery]` table.

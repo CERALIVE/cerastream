@@ -24,6 +24,10 @@ fn try_start(client: &mut IpcClient, port: u16) -> Value {
 }
 
 #[test]
+#[allow(
+    clippy::needless_collect,
+    reason = "both worker threads must be spawned before either is joined to preserve the start race"
+)]
 fn concurrent_starts_yield_exactly_one_session() {
     let dir = TestDir::new("race");
     let config = dir.write_config(
@@ -60,13 +64,13 @@ fn concurrent_starts_yield_exactly_one_session() {
         .collect();
     let outcomes: Vec<Value> = handles.into_iter().map(|h| h.join().unwrap()).collect();
 
-    let winners: Vec<&Value> = outcomes
+    let winners = outcomes
         .iter()
         .filter(|o| o["result"]["state"] == "streaming")
-        .collect();
-    let losers: Vec<&Value> = outcomes.iter().filter(|o| !o["error"].is_null()).collect();
+        .count();
+    let losers = outcomes.iter().filter(|o| !o["error"].is_null()).count();
     assert_eq!(
-        (winners.len(), losers.len()),
+        (winners, losers),
         (1, 1),
         "expected exactly one streaming + one rejected, got: {outcomes:?}\n{}",
         read_log(&dir)

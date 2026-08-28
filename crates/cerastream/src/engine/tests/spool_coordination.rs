@@ -769,7 +769,7 @@ fn network_input_codec_late_resolution_publishes_once_and_self_repairs() {
 
     let cell = NetworkCodecCell::new(
         Arc::clone(&slot),
-        Some(bus.clone()),
+        Some(bus),
         Some("srt".to_string()),
         "srt".to_string(),
         session.active_encode(),

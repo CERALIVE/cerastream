@@ -120,7 +120,13 @@ fn validate_start_params(p: &StartParams) -> Result<(), DispatchError> {
 }
 
 /// Reject a `reload-config` audio delay that exceeds the engine clamp bound
-/// [`crate::constants::AUDIO_DELAY_MAX_MS`], rather than silently clamping it.
+/// [`crate::constants::AUDIO_DELAY_MAX_MS`], rather than silently clamping it,
+/// and a bitrate update that is structurally unusable on the wire.
+///
+/// Only what is decidable HERE is decided here: a zero bound, and an inverted
+/// pair when the request carries both halves. A partial update is completable
+/// only against the bounds the live session is under, which this layer cannot
+/// see — the engine resolves and rejects that pair before it mutates anything.
 fn validate_reload_config(p: &ReloadConfigParams) -> Result<(), DispatchError> {
     if let Some(delay) = p.audio.as_ref().and_then(|a| a.delay_ms) {
         let max = crate::constants::AUDIO_DELAY_MAX_MS;
@@ -128,6 +134,23 @@ fn validate_reload_config(p: &ReloadConfigParams) -> Result<(), DispatchError> {
             return Err(invalid_params(format!(
                 "audio.delay_ms ({delay}) must not exceed {max}"
             )));
+        }
+    }
+    if let Some(bitrate) = p.bitrate.as_ref() {
+        for (field, value) in [
+            ("min_bitrate", bitrate.min_bitrate),
+            ("max_bitrate", bitrate.max_bitrate),
+        ] {
+            if value == Some(0) {
+                return Err(invalid_params(format!("bitrate.{field} must be >= 1")));
+            }
+        }
+        if let (Some(min), Some(max)) = (bitrate.min_bitrate, bitrate.max_bitrate) {
+            if min > max {
+                return Err(invalid_params(format!(
+                    "bitrate.min_bitrate ({min}) must not exceed bitrate.max_bitrate ({max})"
+                )));
+            }
         }
     }
     Ok(())
@@ -721,6 +744,44 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(ok, Dispatch::Reply(_)));
+    }
+
+    /// A `reload-config` bitrate block reached the engine unvalidated: `start`
+    /// guarded its bounds but the live-reload path guarded only the audio delay.
+    /// Only the structurally-decidable half belongs here — the pair a PARTIAL
+    /// update would complete to is the engine's to resolve.
+    #[tokio::test]
+    async fn reload_config_rejects_a_structurally_unusable_bitrate_update() {
+        let eng = MockEngine::default();
+        for bad in [
+            json!({ "bitrate": { "min_bitrate": 0 } }),
+            json!({ "bitrate": { "max_bitrate": 0 } }),
+            json!({ "bitrate": { "min_bitrate": 6000, "max_bitrate": 500 } }),
+        ] {
+            let err = handle_method(&eng, &cfg(), true, "reload-config", Some(bad.clone()))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DispatchError::Application {
+                        code: RpcErrorCode::ParamsInvalid,
+                        ..
+                    }
+                ),
+                "{bad} must be rejected"
+            );
+        }
+        for good in [
+            json!({ "bitrate": { "min_bitrate": 500 } }),
+            json!({ "bitrate": { "max_bitrate": 9000 } }),
+            json!({ "bitrate": { "min_bitrate": 500, "max_bitrate": 500 } }),
+        ] {
+            let ok = handle_method(&eng, &cfg(), true, "reload-config", Some(good.clone()))
+                .await
+                .unwrap();
+            assert!(matches!(ok, Dispatch::Reply(_)), "{good} must be accepted");
+        }
     }
 
     #[tokio::test]

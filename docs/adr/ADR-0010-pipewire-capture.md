@@ -1,0 +1,474 @@
+# ADR-0010: PipeWire Audio Capture on trixie
+
+## Status
+
+Accepted.
+
+The graph and program-audio implementation seams are now present: `[audio] backend
+= "alsa" | "pipewire"` defaults to `alsa`, graph and `SourceSpec` capture sources
+select `alsasrc device=` or `pipewiresrc target-object=`, and the live program
+branch uses the same constructor for bounded preflight, attach, and rebuild. Both
+backends keep the three-second open budget. PipeWire probes through the daemon's
+node registry; it never raw-opens ALSA, and an explicit selection with no live node
+fails with the existing `audio-device-unavailable:` prefix rather than substituting
+another source. The device↔silence switch and actuator timing are unchanged. The
+meter sidecar now uses the same source seam. On PipeWire it stays open concurrently
+with the program leg; stream launch and stop perform no reservation, release,
+handoff, or reacquire. Stable PipeWire-node identity and provider-driven hotplug are
+implemented: the unchanged persisted card vocabulary resolves to the live node for
+both program and sidecar opens, and the PipeWire arm consumes only PipeWire-provider
+audio devices. Bluetooth-node policy and the hardware drill remain later work.
+
+It does not retract ADR-0007. The lease FSM, its transition table, its generation
+fence and its `audio.mode` matrix all remain the contract for the ALSA backend,
+which stays supported (see "Rollback hatch"). What this ADR changes is which
+backend is the DEFAULT on a trixie image, and therefore how often that FSM has to
+do anything at all.
+
+## Context
+
+### ALSA hands out one capture handle per device, and that is the whole problem
+
+The Linux kernel's ALSA layer is a single-application interface: "each sound card
+can only be used by one application at a time", which is the stated reason a
+higher layer such as PipeWire exists at all
+([PipeWire Overview](https://docs.pipewire.org/devel/page_overview.html)). Sharing
+a card between processes is not something ALSA does on its own; it requires
+explicit plugin configuration, and even then only for the cases the plugins cover
+([ALSA project, "Sharing a sound card"](https://github.com/opensrc/alsa/blob/master/lib/md/AlsaSharing.md)).
+
+Everything in ADR-0007 follows from that one sentence. The always-on audio meter
+wants a persistent idle sidecar (`alsasrc -> level -> fakesink`) on the selected
+card. A stream session wants the same card for the program audio leg. Because the
+capture handle opens once, the two can never hold it together, so the engine has
+to arbitrate. That arbitration is what ADR-0007 specifies, and it is not small:
+
+- **Seven states, two of them owner-stable, four transient, one parked**
+  (ADR-0007 §1), with a full transition table that must case every edge so no
+  terminal ever leaves ownership undefined (§4).
+- **Acknowledged handoffs in both directions** (§2). Ownership may never be
+  inferred from a timer, because a wrongly timed open either double-opens the
+  device (`EBUSY`) or drops the meter silently.
+- **A generation fence** (§6) so a late acknowledgement from an abandoned attempt
+  can never be mistaken for a fresh one.
+- **Four bounded timers** (§5): `RELEASE`/`RESTORE`/`REACQUIRE` at 1500 ms,
+  `ACQUIRE` at 3000 ms.
+
+That is the design cost. The operational cost is the part worth reading, because
+it was paid repeatedly on real hardware, after the FSM itself was correct:
+
+| Amendment | What broke in the field |
+|---|---|
+| §5.2 (2026-07-30) | Releasing the card orders the release but not the window after it. The selection layer reconciled on the next engine tick and took the card straight back while the program's ALSA pre-flight was still opening it. Board result: `audio-device-unavailable: ALSA capture device 'hw:CARD=DJIPocket3' is busy or unavailable` on 0/5 and 2/5 launches. The fix was a whole-launch card RESERVATION plus a 30 s liveness expiry, and it required suppressing the `Acquiring` timeout because real board starts (4.7 s, 5.0 s measured) run past its 3 s bound and the timer was itself re-acquiring the card mid-launch. |
+| §5.1 (2026-07-29) | `ParkUnavailable` did not close the sidecar handle, so `alsasrc` stayed PLAYING on a deleted ALSA node and pinned the capture fd for the life of the process. Re-asserting PLAYING on an already-PLAYING pipeline is a successful no-op, so reopen had to be a full NULL->PLAYING cycle. |
+| §12 (2026-07-25) | ALSA has no hotplug story of its own here. gst-plugins-base's `alsadeviceprovider` implements only the `probe` vfunc: no `start`, no `stop`, no watcher, so it posts no `DeviceAdded`/`DeviceRemoved` message under any circumstance. On an image shipping neither PulseAudio nor PipeWire, ALSA was the only `Audio/Source` provider, so a capture card that appeared after the engine started was invisible for that whole process lifetime. The workaround in place today is a 1 s poll of `/proc/asound/cards` + `/proc/asound/pcm`, treating the kernel as authoritative for presence and re-probing GStreamer only for the description. |
+| §10, §11 (2026-07-25) | Because opening a card proves nothing, selection needs delivery confirmation: demote any candidate that owns the handle for 2 s without clocking a sample, re-arm the whole set after 10 s. |
+| §13 (2026-07-26) | The `Active` half of the lease was routed but never fed. A 30-minute soak recorded 0 `audio-level` frames across 9 min 38 s of live streaming while 298 `status` frames flowed on the same socket. |
+
+Recent quality work (findings F3 and F4, 2026-08-28) added two more contracts on
+top of the same machinery: a `MeterMode` derived from `resolve_audio_plan` so a
+`none`/silence stream takes no lease at all, and an explicit
+`Closed`/`Open`/`ReleaseInFlight(rx)` sidecar state so a timed-out release is
+resumed rather than restarted. Both are correct. Both exist only because two
+consumers are fighting over one handle.
+
+The engine is also about to want a THIRD simultaneous consumer. Bluetooth
+microphone capture already reaches the engine as an opaque `bluealsa:DEV=...,PROFILE=sco`
+PCM string, and the device-local preview, the meter and the program leg all
+ultimately want audio from whatever the operator picked. Under ALSA every new
+consumer is another arm on the lease.
+
+### The base OS is moving anyway
+
+This effort moves the device image from bookworm to trixie. That is decided
+elsewhere and is not re-litigated here; it is the fact that makes the timing
+right, because trixie ships PipeWire in the base archive.
+
+## Decision
+
+**Adopt PipeWire as the default audio capture backend on trixie images, using
+trixie's own native `pipewire` 1.4.2-1 package line, run in SYSTEM MODE as a
+systemd system service rather than the usual per-user-session deployment.**
+
+Three parts, each load-bearing.
+
+### 1. PipeWire, because it shares one device across consumers
+
+PipeWire's documented role is exactly the multiplexing ALSA lacks: it "mixes
+multiple audio streams together and sends that to ALSA directly", and the session
+manager wraps each card so multiple clients can hold nodes against one device
+([PipeWire Overview](https://docs.pipewire.org/devel/page_overview.html)). Exclusive
+access still exists but is an opt-in mode for the compressed-format case, not the
+default ([PipeWire Audio](https://pipewire.pages.freedesktop.org/pipewire/page_audio.html)).
+
+That is the entire argument. With the idle meter sidecar and the program audio leg
+both able to hold the same source at the same time, the ownership question the
+ADR-0007 lease answers stops being asked on the PipeWire path. The lease does not
+have to be deleted (see "Rollback hatch"), but on the default backend it stops
+being the thing standing between an operator and their audio.
+
+The shipped coordinator implements that distinction in
+`crates/cerastream/src/engine/audio_meter.rs`. `backend = "alsa"` retains the full
+reservation and acknowledged-handoff path byte-for-byte. `backend = "pipewire"`
+keeps the sidecar pipeline in `Open` while the program opens another `pipewiresrc`
+for the same target: no stream-launch action can move the sidecar to
+`ReleaseInFlight`, and stop cannot reopen something that never closed. Once the
+program reaches PLAYING, the unchanged program-tail `level` remains the live meter
+source while the still-running sidecar continues to prove delivery for candidate
+demotion. There is no synthetic handoff gap on this arm.
+
+### 1.1 ADR-0007 classification on the PipeWire arm
+
+ADR-0007 remains accepted in full for ALSA. The table below classifies every rule
+the PipeWire arm either retires or retains. Rows are deliberately binary:
+**exclusivity-only** means bypassed on PipeWire and still enforced on ALSA;
+**signal-truth** means enforced on both backends even when its transport mechanism
+differs.
+
+| ADR-0007 section / rule | Class | PipeWire treatment |
+|---|---|---|
+| §1 seven-state ownership lease | Exclusivity-only | Bypassed. PipeWire never transfers sole ownership between sidecar and program. |
+| §2 positive release/acquire acknowledgements | Exclusivity-only | Retired for stream launch/stop; there is no device handoff to acknowledge. |
+| §3 `Releasing` timeout and `audio.device_busy` | Exclusivity-only | Retired for meter contention. Program preflight remains bounded and keeps the existing typed unavailable error for a genuinely missing target. |
+| §4 lease transition table | Exclusivity-only | Retained as the ALSA execution table and test oracle; PipeWire's reserve/release/handoff/reacquire arms are no-ops. |
+| §5 transient lease timers and no-double-open invariant | Exclusivity-only | Retained on ALSA. PipeWire sharing removes these stream-lifecycle transitions rather than weakening their bounds. |
+| §5 hotplug terminal must be honest (`Unavailable`, never a fake level) | Signal-truth | Kept. A missing or failed sidecar parks honestly even though a healthy program may continue producing its own attributed levels. |
+| §5.1 parking closes a failed sidecar and a return performs a real reopen | Signal-truth | Kept for device loss/recovery. Only stream-launch release/reacquire is bypassed; genuine sidecar close/open stays bounded. |
+| §5.1 one unfiltered bus drain for error plus level messages | Signal-truth | Kept unchanged; backend sharing does not make destructive filtered bus reads safe. |
+| §5.2 whole-launch card reservation and acquire-timeout suppression | Exclusivity-only | Retired on PipeWire. No reservation is created, and the sidecar remains open for the whole launch/session/teardown. |
+| §5.3 stable card/opaque target vocabulary and typed absence | Signal-truth | Kept. Physical-card spellings resolve through `pw_identity` to the matching live node; a node with no ALSA card resolves through its own `node.name`/`object.serial` in the same resolver; absence still fails typed and never substitutes another node. Opaque ALSA plugin PCMs remain an ALSA-arm contract. |
+| §5.3 one-handle lease around an opaque ALSA PCM | Exclusivity-only | Retained only on the ALSA arm; PipeWire targets are shared daemon nodes. |
+| §6 generation fence for stale acknowledgements | Exclusivity-only | Retained in the ALSA reference FSM; PipeWire emits no handoff acknowledgement to fence. |
+| §7 `audio.mode` truth (`device`, embedded program audio, none/silence) | Signal-truth | Kept. `none` still publishes no synthetic program level; metered rows still use the program tail while live. Only the device row's exclusivity actions differ. |
+| §8 `audio-level` event shape, hydration, reasons, floor, and ≤10 Hz cadence | Signal-truth | Kept byte-identically; no IPC schema change. |
+| §9 lease/FSM table tests | Exclusivity-only | Stay green as the ALSA regression lock; they are not rewritten into a PipeWire machine. |
+| §10 two-second delivery-confirmed demotion and ten-second re-arm | Signal-truth | Kept. The concurrently running sidecar still has to deliver samples; sharing does not make an untriggered node truthful. |
+| §11 operator preference orders candidates but never pins a dead one | Signal-truth | Kept unchanged on both arms. |
+| §12 candidate presence and honest unavailable parking | Signal-truth | Kept. ALSA uses the procfs reconciler; PipeWire uses its GStreamer provider's add/remove bus messages through the existing registry. |
+| §13 program-tail `level`, streaming delivery timeout, and program-device attribution | Signal-truth | Kept unchanged. The in-stream meter still reads the program tail; concurrent sidecar samples never overwrite the streaming source on the wire. |
+
+The hotplug half comes free from the same place. PipeWire enumerates ALSA devices
+through its udev enumeration plugin and its session manager creates and removes
+nodes as devices appear and vanish
+([PipeWire Audio](https://pipewire.pages.freedesktop.org/pipewire/page_audio.html)),
+which is the watcher `alsadeviceprovider` structurally does not have (ADR-0007 §12).
+The implementation leaves `GstDeviceMonitor`'s all-provider discovery enabled but
+scopes PipeWire-arm AUDIO projection to `pipewire-proplist` devices. Otherwise an
+installed `alsadeviceprovider` and `pipewiredeviceprovider` can project the same mic
+twice. The ALSA arm keeps all providers and de-duplicates on `hw:CARD=<id>`; its
+procfs reconciliation is gated off only when PipeWire is selected.
+
+### 2. trixie's native 1.4.2, not a backport and not a local build
+
+trixie ships `pipewire` 1.4.2-1 in `main`
+([Debian package: pipewire, trixie](https://packages.debian.org/stable/net/pipewire)),
+with the matching source package at the same version
+([source package](https://packages.debian.org/stable/source/pipewire)). Taking the
+suite's own version means the audio stack is covered by the same suite pin,
+the same security stream and the same `apt` upgrade path as the rest of the
+rootfs, and needs no entry anywhere in this project's own pin registry.
+
+### 3. System mode, because the device has no user session
+
+The device is a headless appliance. `cerastream.service` and CeraUI's backend are
+systemd SYSTEM services; there is no logged-in desktop user, no
+`XDG_RUNTIME_DIR` from a login session, and nothing to socket-activate PipeWire on
+first use.
+
+PipeWire's normal deployment is a per-user daemon on
+`$XDG_RUNTIME_DIR/pipewire-0`
+([PipeWire Daemon](https://docs.pipewire.org/page_daemon.html)), which does not fit
+that shape. Running it as a system-wide service is a supported and documented
+alternative: distributions expose it as a first-class option (NixOS'
+`services.pipewire.systemWide`, which enables the system `pipewire.socket` and
+`pipewire.service` and drops the user units, with access granted through a
+`pipewire` group)
+([NixOS Wiki: PipeWire](https://wiki.nixos.org/wiki/PipeWire),
+[nixpkgs pipewire module](https://github.com/NixOS/nixpkgs/blob/10a29bad238f6afabeaad31b1cc66adc1eb26cde/nixos/modules/services/desktops/pipewire/pipewire.nix)),
+and the headless recipe on Debian bookworm-derived Raspberry Pi OS follows the
+same pattern: a system `pipewire` user, system `pipewire.socket`/`pipewire.service`/
+`wireplumber.service` units, the corresponding user units masked, and clients
+pointed at the system socket
+([headless PipeWire systemd system service](https://gist.github.com/atetzner/2417005bf80b890113ec105c1270bab6)).
+
+Two things this decision explicitly carries with it:
+
+- **The session manager runs as its own unit, not from `context.exec`.** Upstream
+  is unambiguous that starting the session manager from the daemon config "has
+  been demoted to development aid" and should be avoided in production
+  ([pipewire.conf(5)](https://pipewire.pages.freedesktop.org/pipewire/page_man_pipewire_conf_5.html)).
+- **System mode is not upstream's recommended default, and we are taking it
+  deliberately.** nixpkgs says so in as many words in its own option
+  documentation. The justification is the appliance shape above, not a belief that
+  it is generally better. The consequence is that access control moves from "one
+  user's runtime dir" to group membership on the system socket, which the image
+  half of this migration must get right.
+
+The image-side packaging, unit wiring, group membership and socket path are a
+`image-building-pipeline` concern and are not specified here.
+
+## Evidence
+
+Internal, measured on real hardware, already recorded in this repo:
+
+| Fact | Where |
+|---|---|
+| Two consumers racing one ALSA card failed 3/5 and 5/5 stream launches with `audio-device-unavailable` until a whole-launch reservation was added | ADR-0007 §5.2 |
+| A real board start takes 4.7 s and 5.0 s, past the lease's 3000 ms `ACQUIRE` bound, so the timer had to be suppressed while a reservation stands | ADR-0007 §5.2 |
+| The meter published 0 `audio-level` frames across 9 min 38 s of live streaming while 298 `status` frames flowed on the same connection | ADR-0007 §13 |
+| `alsadeviceprovider` posts no add/remove message ever, so a card enumerating 28 s after service start was invisible for the whole process lifetime | ADR-0007 §12, `sources/alsa_hotplug.rs` |
+| Parking the meter left `alsasrc` PLAYING on a deleted ALSA node, pinning the capture fd for the process lifetime | ADR-0007 §5.1 |
+| A `GstBus` filtered pop destructively unrefs non-matching messages, so two filtered drains on the sidecar bus cannibalised each other | ADR-0007 §5.1 |
+
+External, all current documentation:
+
+| Claim | Source |
+|---|---|
+| An ALSA sound card can be used by one application at a time; that is why a layer like PipeWire exists | [PipeWire Overview](https://docs.pipewire.org/devel/page_overview.html) |
+| Sharing an ALSA card between processes needs explicit `dmix`/`dsnoop`/`asym` plugin configuration | [ALSA: Sharing a sound card](https://github.com/opensrc/alsa/blob/master/lib/md/AlsaSharing.md) |
+| PipeWire mixes multiple streams onto one device; exclusive access is an opt-in mode, not the default | [PipeWire Audio](https://pipewire.pages.freedesktop.org/pipewire/page_audio.html) |
+| The session manager enumerates ALSA devices over udev and creates/removes nodes as devices come and go | [PipeWire Audio](https://pipewire.pages.freedesktop.org/pipewire/page_audio.html) |
+| The daemon's default socket is `$XDG_RUNTIME_DIR/pipewire-0`; config resolution order and `context.*` sections | [PipeWire Daemon](https://docs.pipewire.org/page_daemon.html) |
+| Starting the session manager from `context.exec` is a development aid, not for production | [pipewire.conf(5)](https://pipewire.pages.freedesktop.org/pipewire/page_man_pipewire_conf_5.html) |
+| System-wide PipeWire is a supported deployment with a `pipewire` group for access | [NixOS Wiki](https://wiki.nixos.org/wiki/PipeWire), [nixpkgs module](https://github.com/NixOS/nixpkgs/blob/10a29bad238f6afabeaad31b1cc66adc1eb26cde/nixos/modules/services/desktops/pipewire/pipewire.nix) |
+| A working headless system-service recipe: system `pipewire` user, system units, user units masked | [atetzner gist](https://gist.github.com/atetzner/2417005bf80b890113ec105c1270bab6) |
+| trixie ships `pipewire` 1.4.2-1 in `main` | [Debian trixie](https://packages.debian.org/stable/net/pipewire) |
+| BlueZ permits only one service to provide a Bluetooth audio profile; running BlueALSA alongside PipeWire's Bluetooth modules is not advisable | [bluez-alsa TROUBLESHOOTING §6](https://github.com/arkq/bluez-alsa/blob/master/TROUBLESHOOTING.md), [bluez-alsa PipeWire/PulseAudio integration wiki](https://github-wiki-see.page/m/arkq/bluez-alsa/wiki/PulseAudio-integration) |
+
+`[UNVERIFIED]` on this board: **no PipeWire capture drill has been run on CeraLive
+hardware yet.** Every measurement above is of the CURRENT ALSA stack. The claims
+about PipeWire's behaviour are documentation-backed, not board-measured here. The
+drill that closes this (concurrent meter + program capture on one card, hotplug,
+Bluetooth SCO, latency under a live stream) is a later todo in this effort, and
+until it reports, the numeric side of this decision is upstream's, not ours.
+
+## Rejected alternatives
+
+Each was a live option. None is a strawman.
+
+### (a) Stay on ALSA
+
+**Rejected: it keeps the entire ADR-0007 machinery, and the machinery is where the
+field defects were.** Not the FSM: the FSM is correct and exhaustively table-tested.
+The defects were all in the layers the single-handle constraint forces around it,
+and the amendment history in "Context" is the record. §5.2 alone is a card
+reservation with a 30 s liveness expiry, a suppressed timer, and two new read-only
+predicates on the meter host, added after board launches failed 3/5 and 5/5. §12 is
+a 1 s procfs poll standing in for a hotplug watcher that does not exist. Staying
+means paying that again for every additional consumer, and Bluetooth capture plus
+the device-local preview are already queued behind it.
+
+It also does not stop working, which is why it stays available as the rollback
+hatch rather than being deleted.
+
+### (b) ALSA `dsnoop` / `dmix`
+
+**Rejected: it multiplexes the stream, not the device, and it solves none of the
+non-mixing problems.** `dsnoop` (capture) and `dmix` (playback), tied together by
+`asym`, do let several ALSA-library clients share one card, and this is the
+documented ALSA way to do it
+([ALSA: Sharing a sound card](https://github.com/opensrc/alsa/blob/master/lib/md/AlsaSharing.md)).
+Three reasons it does not retire the lease:
+
+1. **It is per-card static configuration.** Each shared card needs an
+   `.asoundrc`/`asound.conf` stanza naming it, with an `ipc_key`. The device's
+   card set is whatever the operator plugged in five seconds ago. Generating and
+   reloading that configuration on hotplug is a new mechanism of our own, on top
+   of the procfs poll we already maintain.
+2. **It does nothing for hotplug or enumeration**, which is half of ADR-0007's
+   amendment history (§10, §11, §12). `alsadeviceprovider` still posts no
+   add/remove event, and a `dsnoop` PCM is still not a device the provider
+   enumerates.
+3. **It cannot cover the plugin PCMs we already accept.** The engine already takes
+   opaque addresses such as `bluealsa:DEV=<MAC>,PROFILE=sco`, which are not
+   physical cards, have no `/proc/asound` row, and are not what `dsnoop` slaves
+   over. Bluetooth is precisely where BlueALSA and PipeWire cannot coexist anyway
+   (see "BT manager exclusivity"), so this path leaves the hardest consumer
+   unaddressed.
+
+The narrow version of this option, "put `plug`/`dsnoop` in front of the meter
+sidecar only", was considered and would reduce one symptom without touching
+enumeration, hotplug, or the program-leg handoff. It is a patch on the backend we
+are replacing.
+
+### (c) PipeWire from bookworm-backports
+
+**Rejected: it is the same upstream version reached through a weaker archive, for
+an image that is moving to trixie anyway.** bookworm-backports does carry the same
+1.4.2 upstream (`1.4.2-1~bpo12+1`, listed as `old-bpo` on the
+[Debian package tracker](https://tracker.debian.org/pkg/pipewire)), so this is not
+a version argument. It is an archive argument, and it has two halves:
+
+1. **A backport is not stable.** Backports do not receive the same security
+   handling as `stable`; they are rebuilt when someone rebuilds them. Pinning the
+   device's audio stack to that stream while the rest of the rootfs sits in a
+   suite with a real security archive splits the trust model for no gain.
+2. **bookworm is on its way out for us.** The tracker already labels that entry
+   `old-bpo`, because bookworm is oldstable. Choosing a backport into the suite we
+   are leaving means doing this migration twice: once onto bpo, then again onto
+   trixie's native package. trixie's own 1.4.2-1 is the same code with none of
+   that.
+
+### (d) Build PipeWire from source
+
+**Rejected: it makes this repo the maintainer of an audio stack, permanently, and
+buys nothing we need.** PipeWire's own install instructions cover running from a
+build tree and note it is for development
+([INSTALL.md](https://github.com/PipeWire/pipewire/blob/master/INSTALL.md)); a
+production self-build means owning the meson feature matrix (the Bluetooth backend
+alone is roughly a dozen `-Dbluez5-*` options), tracking the dependency set across
+suite upgrades, tracking upstream security fixes ourselves, and shipping a
+first-party `.deb` with the version, closure and index obligations that implies.
+The concrete trigger for a self-build would be needing a feature or patch trixie's
+1.4.2 does not have. We do not have one. If a self-build ever becomes necessary
+the decision is reopened on that specific need, not on general preference.
+
+### (e) Ubuntu userspace
+
+**Rejected on an existing project-level constraint, not on merit.** The device
+userspace is Debian, and "no Ubuntu userspace anywhere" is a standing constraint of
+this workspace, independent of anything audio-related. A newer PipeWire in an
+Ubuntu archive is not a reason to import an entirely different userspace, and the
+version argument does not even apply: trixie's 1.4.2 is current. There is also a
+concrete precedent for why the base userspace matters here at all: the release
+`.deb` moved into a `debian:${TARGET_SUITE}-slim` container specifically because
+building on the runner's Ubuntu produced an engine importing glibc symbols the
+board could not resolve (`AGENTS.md`, "THE RELEASE `.deb` IS BUILT IN THE TARGET
+SUITE").
+
+## Compatibility contract
+
+These are the invariants the implementation todos must preserve. A PipeWire
+backend that breaks any of them is not a drop-in and does not ship.
+
+1. **Capture format stays S16LE / 48000 Hz / stereo.** This is what the current
+   ALSA path negotiates, what the program audio tail and the `level` element are
+   fed, and what the `audio-level` dB math is computed over. The backend swap must
+   not become a format change; a format change is a separate decision with its own
+   evidence.
+2. **Level reporting cadence stays 100 ms.** The `level` element is configured with
+   `interval=100000000` ns on both the idle sidecar and the shared program audio
+   tail (ADR-0007 §13), and `LevelThrottle::MIN_EMIT_INTERVAL_US = 100_000` caps
+   the `audio-level` topic at 10 Hz (ADR-0007 §8). Both halves keep those exact
+   values. CeraUI's meter is tuned to that cadence.
+3. **Open and close stay bounded, at the bounds ADR-0007 already declares.** Every
+   transient operation keeps a deadline and fails closed on expiry:
+   `RELEASE_TIMEOUT` / `RESTORE_TIMEOUT` / `REACQUIRE_TIMEOUT` = 1500 ms,
+   `ACQUIRE_TIMEOUT` = 3000 ms (ADR-0007 §5). PipeWire is expected to make
+   contention rare; it is not permitted to make a hang unbounded. Where the
+   PipeWire path has no equivalent of a lease transition, the equivalent open and
+   close calls carry the same budget.
+4. **`hw:CARD=<id>` remains valid config vocabulary.** Persisted operator
+   selections, `AudioConfig.device`, the `reload-config` `audio.meter_device`
+   preference and CeraUI's saved device identity are all written in the ALSA
+   address space today, and `AlsaPcmSpec::classify` already reduces
+   `hw:CARD=usbaudio`, `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` to one
+   card identity (ADR-0007 §11). A device configured before the upgrade must
+   resolve to the same physical card after it, with no operator action and no
+   migration step. `sources/pw_identity.rs` maps that card identity (including
+   numeric `hw:<N>` platform defaults) to the current node's `node.name`, falling
+   back to `object.serial`; the program and meter use the same resolver.
+   The opaque-PCM contract is unchanged in shape: an address the backend does not
+   classify as a card is still carried through byte-for-byte, and an absent one
+   still returns the existing typed `audio-device-unavailable:` failure.
+5. **A node with no ALSA card is addressed by the SAME resolver.** A Bluetooth
+   microphone publishes a `node.name` and an `object.serial` and no `api.alsa.*`
+   property at all, so it has no card alias to match — which is the only reason it
+   needed anything. `resolve_target` therefore matches card aliases first across
+   the whole node list and a node's OWN address second, and a card-less node is
+   discovered, listed, selected, opened and metered under that address. **No
+   Bluetooth vocabulary, MAC parsing, BlueZ dependency or re-promote RPC enters
+   the engine**, and none is needed: to the engine a Bluetooth microphone is
+   simply a node whose card fields are empty. The ALSA arm's opaque
+   `bluealsa:DEV=…,PROFILE=sco` path is untouched and remains the rollback hatch
+   for the same hardware.
+6. **No IPC schema break.** `audio-level` keeps its event shape, its
+   `unavailable` reasons, its hydration snapshot and its `-1e6` silence sentinel.
+   Anything the backend needs to advertise is an additive `features` token, the
+   same mechanism `audio-pcm-spec` already uses. `pipewire-capture` is that token:
+   it is emitted only when the engine is configured for PipeWire AND
+   `graph::audio_backend_available` confirms the image installs `pipewiresrc`, so
+   the advertised array can never promise a capture path the next `start` refuses.
+   `SCHEMA_VERSION` does not move — the array is an existing field and the token
+   is a new value in it.
+
+## Rollback hatch
+
+**A new `[audio] backend` config key selects the backend, `"pipewire"` or
+`"alsa"`, and the ALSA path stays fully functional.** This ADR does not delete,
+deprecate or stub the ALSA code path, and it does not retire ADR-0007.
+
+Concretely, and non-negotiably:
+
+- `backend = "alsa"` restores today's behaviour end to end: the `alsasrc` idle
+  sidecar, the ADR-0007 lease with its full transition table and generation fence,
+  the `/proc/asound` hotplug reconcile, delivery-confirmed candidate selection, the
+  launch reservation, and the program audio tail's `level` tap.
+- The switch is a config change plus a service restart. It requires no re-flash, no
+  package change and no operator-visible migration.
+- ADR-0007 remains ACCEPTED and remains the canonical contract for that path. Its
+  tests stay green and stay in the gate. "The default moved" is not "the design was
+  wrong".
+
+The reason this is written as a hard rule rather than a nice-to-have: the PipeWire
+path is documentation-backed but not yet board-proven on this hardware, and the
+first drill is still ahead. A migration whose failure mode is "the board has no
+audio and no way back" is not a migration anyone should accept.
+
+## BT manager exclusivity
+
+**PipeWire's BlueZ backend REPLACES `bluealsad`. The two must never run at the
+same time on a device image.**
+
+This is not a preference. BlueZ permits only one service to register as the
+provider of a given Bluetooth audio profile, so a second one simply loses, and the
+bluez-alsa project's own documentation says running BlueALSA alongside PipeWire
+with its Bluetooth modules enabled "is not advisable" and requires disabling
+Bluetooth in the other stack first
+([TROUBLESHOOTING §6](https://github.com/arkq/bluez-alsa/blob/master/TROUBLESHOOTING.md),
+[PipeWire/PulseAudio integration wiki](https://github-wiki-see.page/m/arkq/bluez-alsa/wiki/PulseAudio-integration)).
+The failure is also observable rather than theoretical: WirePlumber logs
+`Properties changed in unknown transport ...` and states outright that multiple
+sound servers are trying to use Bluetooth audio at once and the configuration
+should be fixed to have only one
+([reported instance](https://forum.manjaro.org/t/bluetooth-speaker-conflicts-with-pulseaudio-and-pipewire/169873)).
+
+The rule for this project:
+
+- On a PipeWire image, `bluealsad` is not installed and not enabled. Bluetooth
+  capture comes from PipeWire's own BlueZ backend.
+- On an ALSA-backend image, `bluealsad` is the Bluetooth provider and PipeWire's
+  Bluetooth modules are not present.
+- Never both. There is no supported "both installed, one disabled" configuration in
+  this project, because a masked-unit arrangement is one `apt` upgrade away from
+  unmasking itself.
+
+**This is an image-level packaging constraint, and the engine cannot enforce it.**
+The engine has, deliberately, no Bluetooth vocabulary at all: it receives an opaque
+PCM or node address and nothing more (`AGENTS.md`, "OPAQUE ALSA PCM SPECS"). Adding
+a BlueZ dependency to the engine to police this would duplicate a registry that
+already lives a layer up. Enforcement belongs to `image-building-pipeline`, in a
+later todo of this effort, as a package-set exclusivity check.
+
+## Consequences
+
+- The implementation todos have a decision-complete target: which backend, from
+  which archive, in which deployment mode, under which compatibility invariants,
+  with which escape hatch.
+- The ADR-0007 lease stops being on the hot path for the default backend, but is
+  neither deleted nor weakened. Two backends means the meter, selection and program
+  audio paths share one source seam; the PipeWire sidecar stays concurrent, and the
+  ALSA branch behind it keeps every test it has.
+- The device image gains a system-mode PipeWire service, a session manager unit, a
+  group-based access model on the system socket, and a package-set rule that
+  `bluealsad` and PipeWire's BlueZ backend are mutually exclusive. All of that is
+  `image-building-pipeline` work.
+- No IPC schema version moves for this decision. Backend capability, if it needs to
+  be advertised at all, is an additive `features` token.
+- One thing is deliberately still open: **PipeWire capture has not been exercised
+  on CeraLive hardware.** Concurrent meter plus program capture on one card,
+  hotplug through PipeWire's own enumeration, Bluetooth SCO capture through the
+  BlueZ backend, and added latency under a live stream are all owed by the board
+  drill later in this effort. Until that reports, treat the PipeWire path as
+  documented-and-implemented, not validated, and treat `backend = "alsa"` as the
+  reason that is an acceptable position to ship from.

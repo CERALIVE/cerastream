@@ -1,6 +1,8 @@
-//! The host that wires the pure [`AudioLeaseMachine`] (ADR-0007) to a real ALSA
-//! device effect — turning the FSM's [`LeaseAction`]s into device open/close calls
-//! and per-owner level observations, throttled to ≤10 Hz.
+//! The host that wires the pure [`AudioLeaseMachine`] (ADR-0007) to a real sidecar
+//! effect — turning the FSM's [`LeaseAction`]s into device open/close calls and
+//! per-owner level observations, throttled to ≤10 Hz. ADR-0010's concurrent mode
+//! leaves that machine idle and overlays program-tail source routing without a
+//! device handoff.
 //!
 //! The device effect is abstracted behind [`MeterSidecar`] so the wiring is
 //! exercised end-to-end with a fake (counting opens, asserting single-open) and
@@ -54,6 +56,10 @@ pub struct AudioMeterHost<S: MeterSidecar> {
     /// When the streaming leg's [`STREAMING_LEVEL_TIMEOUT`] expires. Armed while the
     /// streaming leg owns the meter, re-armed by every delivered sample.
     pub(super) streaming_deadline: Option<Instant>,
+    /// PipeWire keeps the idle sidecar open while the program also captures. During
+    /// that overlap the sidecar still proves device delivery, but program-tail
+    /// levels are the operator-facing source.
+    pub(super) concurrent_streaming: bool,
 }
 
 impl<S: MeterSidecar> AudioMeterHost<S> {
@@ -75,6 +81,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             produced_level: false,
             fail_reason: None,
             streaming_deadline: None,
+            concurrent_streaming: false,
         }
     }
 
@@ -102,6 +109,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             produced_level: false,
             fail_reason: None,
             streaming_deadline: None,
+            concurrent_streaming: false,
         }
     }
 

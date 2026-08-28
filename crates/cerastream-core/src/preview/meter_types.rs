@@ -1,5 +1,5 @@
-//! The always-on meter's device seam and value types (ADR-0007): the single-open
-//! [`MeterSidecar`] handle the lease arbitrates, the confirmed-owner /
+//! The always-on meter's device seam and value types (ADR-0007/ADR-0010): the
+//! [`MeterSidecar`] capture effect, the confirmed-owner /
 //! unavailable-reason mirrors of the wire enums, and the [`MeterObservation`] the
 //! host hands to the IPC layer.
 //!
@@ -9,9 +9,9 @@
 use super::audio_lease::{MeterSource, StartFailure};
 use super::levels::AudioLevel;
 
-/// The single ALSA capture handle the meter arbitrates — opened by exactly one
-/// party at a time (ADR-0007 §5, no-double-open). Production is the gst sidecar;
-/// tests inject a fake that counts opens and rejects a double-open.
+/// The meter's capture sidecar. ALSA arbitrates it as a single-open handle
+/// (ADR-0007 §5); PipeWire permits it to stay open beside the program consumer.
+/// Tests inject a fake that records lifecycle calls.
 pub trait MeterSidecar {
     /// Open the device and start sampling. `true` iff the handle is now held.
     fn open(&mut self) -> bool;

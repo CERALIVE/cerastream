@@ -497,7 +497,13 @@ mod tests {
         assert!(watch.observe(&scanned, &held, t0).is_empty(), "first sight");
         assert!(
             watch
-                .observe(&scanned, &held, t0 + window - Duration::from_millis(1))
+                .observe(
+                    &scanned,
+                    &held,
+                    (t0 + window)
+                        .checked_sub(Duration::from_millis(1))
+                        .expect("the observation window exceeds one millisecond"),
+                )
                 .is_empty(),
             "must not fire one millisecond early"
         );

@@ -7,14 +7,14 @@
 //! helpers directly; the session facade's `build_session` dispatches here.
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI32};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
-use std::time::Duration;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
+use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::RealizedGraph;
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::preview::{splice_preview, PreviewLeg};
@@ -27,9 +27,10 @@ use cerastream_transport::reconnect::ReconnectEpisode;
 use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
 
 use super::audio::{
-    attach_device_audio, attach_silence_audio, probe_alsa_open, ProgramAudioBranch,
-    AUDIO_SILENCE_LEG_ID,
+    attach_device_audio, attach_silence_audio, audio_device_unavailable, probe_audio_open,
+    resolve_audio_device, ProgramAudioBranch, AUDIO_SILENCE_LEG_ID,
 };
+use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::resolve::active_capture_kind;
 use super::capture::{
     capture_input_codec_token, network_leg, requested_capture_mode, CaptureIntent, CaptureLegBuild,
@@ -46,7 +47,7 @@ use super::hardware::VIDEO_SWITCH_NAME;
 use super::network::{
     network_embedded_audio_enabled, resolve_network_audio_branch, splice_network_leg,
 };
-use super::pipeline::{attach_appsink, attach_switch_metrics, build_leg, kbps_to_bps_i32};
+use super::pipeline::{attach_appsink, attach_switch_metrics, build_leg};
 use super::preview_publish::attach_session_preview_publisher;
 use super::probe::NetworkCodecCell;
 use super::session::ResolvedEncode;
@@ -278,7 +279,13 @@ impl Engine {
         let spool = self.build_spool()?;
         // ADR-0009 §6.1: sized once here, on the start path, never on the hot path.
         let egress = EgressHandles::for_start(params);
-        attach_appsink(&appsink, Arc::clone(&egress.ring), self.origin)?;
+        let produced = Arc::new(AtomicU64::new(0));
+        attach_appsink(
+            &appsink,
+            Arc::clone(&egress.ring),
+            Arc::clone(&produced),
+            self.origin,
+        )?;
 
         // Recover the spliced preview leg (if the tee splice ran), pump its appsink
         // onto the preview bus (and its sidecar MSE muxer, so an MSE-tier client is
@@ -314,14 +321,17 @@ impl Engine {
             switch_engine,
             metrics,
             liveness,
+            produced,
             origin: self.origin,
             audio,
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
             active_audio,
             input_codec,
-            min_kbps: params.bitrate.min_bitrate,
-            max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(params.bitrate.max_bitrate))),
+            bounds: Arc::new(LiveBitrateBounds::new(BitrateBounds::new(
+                params.bitrate.min_bitrate,
+                params.bitrate.max_bitrate,
+            ))),
             bitrate_stop: Arc::new(AtomicBool::new(false)),
             bitrate_thread: None,
             bus_stop: Arc::new(AtomicBool::new(false)),
@@ -347,7 +357,8 @@ impl Engine {
     }
 
     /// Resolve and attach the program audio branch into `mux` per the wire
-    /// [`AudioPlan`]: `device` pre-flights the ALSA open (a busy device is the
+    /// [`AudioPlan`]: `device` pre-flights the configured backend open (an
+    /// unavailable target is the
     /// typed `audio-device-unavailable` start failure) then attaches a device⇄
     /// silence switch; `default`/silence attaches a silent track; `none` and
     /// network-embedded attach nothing here. Returns the switched-branch handle
@@ -372,6 +383,7 @@ impl Engine {
         })?;
         let delay_ms = clamp_audio_delay_ms_signed(audio.and_then(|a| a.delay_ms).unwrap_or(0));
         let enc = resolve_network_audio_branch(audio);
+        let backend: AudioBackend = self.cfg.lock().audio.backend;
         match plan {
             AudioPlan::Disabled | AudioPlan::NetworkEmbedded => Ok((None, None)),
             AudioPlan::Silence => match attach_silence_audio(pipeline, mux, &enc, delay_ms) {
@@ -382,7 +394,12 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
-                probe_alsa_open(&device, Duration::from_secs(2))?;
+                let resolved = {
+                    let registry = self.device_registry_guard();
+                    resolve_audio_device(backend, &device, &registry)?
+                };
+                probe_audio_open(backend, resolved.target())
+                    .map_err(|_| audio_device_unavailable(backend, resolved.selection()))?;
                 let device_id = audio
                     .and_then(|a| a.device.as_deref())
                     .map(str::trim)
@@ -390,7 +407,7 @@ impl Engine {
                     .unwrap_or(device.as_str())
                     .to_string();
                 let branch =
-                    attach_device_audio(pipeline, mux, &device_id, &device, &enc, delay_ms)?;
+                    attach_device_audio(pipeline, mux, &device_id, &resolved, &enc, delay_ms)?;
                 let active = branch.active_id();
                 Ok((Some(Arc::new(Mutex::new(branch))), Some(active)))
             }

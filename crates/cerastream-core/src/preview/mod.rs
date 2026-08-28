@@ -10,13 +10,13 @@
 //! Layout:
 //!   * [`framing`] — Annex-B/avcC codec config + the AU binary wire format (pure).
 //!   * [`levels`] — RMS/peak dBFS + a ≤10 Hz throttle (pure; gst adapter gated).
-//!   * [`audio_lease`] — the always-on meter's ALSA lease/ownership FSM (pure;
-//!     ADR-0007).
+//!   * [`audio_lease`] — the always-on meter's unwired ALSA lease design oracle
+//!     (pure; ADR-0007).
 //!   * [`meter_types`] — the meter's device seam + value types (pure).
-//!   * [`audio_meter`] — the host wiring that FSM to a real ALSA sidecar effect,
-//!     the ≤10 Hz throttle, and the meter events.
-//!   * [`meter_sidecar`] — the idle `alsasrc → level → fakesink` sidecar pipeline
-//!     (pure spec + gst-gated live open/close/poll).
+//!   * [`audio_meter`] — the host wiring lease/source routing to a real sidecar
+//!     effect, the ≤10 Hz throttle, and meter events.
+//!   * [`meter_sidecar`] — the backend-specific idle capture→`level→fakesink`
+//!     sidecar pipeline (pure spec + gst-gated live open/close/poll).
 //!   * [`session`] — on-demand session registry + shared-leg state (pure).
 //!   * [`server`] — the WebSocket media server (tokio).
 //!   * [`leg`] — the `GraphSpec` splice (pure) + live activation control (gst).
@@ -53,7 +53,7 @@ pub use leg::{
 };
 pub use leg_control::{LegControl, NoopLeg, PreviewActivation, PreviewSourceFailure};
 pub use levels::{AudioLevel, LevelThrottle};
-pub use meter_sidecar::build_meter_sidecar_spec;
+pub use meter_sidecar::{build_meter_sidecar_spec, build_meter_sidecar_spec_with_backend};
 pub use mpp_tap::{MPP_ENCODERS, MPP_TAP_FORMAT};
 pub use server::{preview_bind_port, PreviewEvent, PreviewServer};
 pub use session::{LegState, PreviewTier, SessionId, SessionRegistry};

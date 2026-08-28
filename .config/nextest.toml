@@ -24,9 +24,9 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 
 # The engine-lifecycle integration tests each spin up a real `cerastream` binary
 # plus an `srt-live-transmit` receiver and assert on watchdog/liveness *timing*.
-# Running several at once oversubscribes the CPU and makes those windows flaky, so
-# they are pinned to a single-threaded group. nextest keeps running the rest of
-# the suite in parallel around them, so serialization costs nothing elsewhere.
+# Real-host-audio tests also share exclusive ALSA PCMs: provider enumeration omits
+# a PCM while another process has it open. Both classes are pinned to one group;
+# nextest keeps running the rest of the suite in parallel around them.
 [test-groups]
 serial-integration = { max-threads = 1 }
 
@@ -46,6 +46,17 @@ retries = { backoff = "fixed", count = 2, delay = "2s" }
 # store-and-forward adds settle windows; widen the slow ceiling for this group so a
 # legitimate soak is never killed, while a truly hung test still dies (4 × 180s).
 slow-timeout = { period = "180s", terminate-after = 4 }
+
+# These binaries enumerate or open real host capture PCMs. They share the group
+# with every integration binary that starts the real engine, but deliberately
+# keep the profile default of zero retries: serialization fixes the race rather
+# than hiding it behind another attempt.
+[[profile.default.overrides]]
+filter = '''
+    binary_id(=cerastream::restart_completeness)
+  | binary_id(=cerastream-core::meter_sidecar_live)
+'''
+test-group = "serial-integration"
 
 # CI profile: report every failure in one run instead of stopping at the first, and
 # emit a JUnit report for the Actions summary. Selected in ci.yml with `-P ci`.
@@ -68,6 +79,13 @@ filter = '''
 test-group = "serial-integration"
 retries = { backoff = "fixed", count = 2, delay = "2s" }
 slow-timeout = { period = "180s", terminate-after = 4 }
+
+[[profile.ci.overrides]]
+filter = '''
+    binary_id(=cerastream::restart_completeness)
+  | binary_id(=cerastream-core::meter_sidecar_live)
+'''
+test-group = "serial-integration"
 
 [profile.ci.junit]
 path = "junit.xml"

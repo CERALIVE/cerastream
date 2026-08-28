@@ -242,7 +242,8 @@ impl Reaper {
     /// completed before this returns.
     fn shutdown(&self) {
         drop(self.tx.lock().take());
-        if let Some(join) = self.join.lock().take() {
+        let join = self.join.lock().take();
+        if let Some(join) = join {
             let _ = join.join();
         }
     }

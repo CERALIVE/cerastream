@@ -51,6 +51,9 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
         // Sidecar-only: §10's demotion judges whether THIS host's own device can be
         // opened and clocked, and the program leg may well be on a different card.
         self.produced_level |= owner == MeterOwner::Sidecar;
+        if owner == MeterOwner::Sidecar && self.concurrent_streaming {
+            return;
+        }
         if !self.throttle.should_emit(self.now_us(now)) {
             return;
         }

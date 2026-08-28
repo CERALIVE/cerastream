@@ -42,6 +42,24 @@ max_remote_sessions = 2
 [switching]
 mode = "manual"           # manual | auto
 
+# Audio capture backend. Two values, and the difference is device SHARING:
+#   "alsa"     — one capture handle per card, so the always-on meter sidecar and the
+#                program audio leg cannot hold the same device at once. The engine
+#                arbitrates that with the ADR-0007 ownership lease (whole-launch card
+#                reservation, acknowledged release/reacquire).
+#   "pipewire" — the daemon multiplexes the device, so the sidecar and the program
+#                open the same target concurrently and every exclusivity arm of
+#                ADR-0007 is bypassed. Needs `pipewiresrc` (gstreamer1.0-pipewire) in
+#                the image; a PipeWire selection without it fails graph construction
+#                typed and NEVER silently falls back to ALSA.
+# The persisted device vocabulary is identical on both arms — `hw:CARD=<id>`,
+# `plughw:CARD=<id>,DEV=0` and bare card ids keep working, resolved to a live
+# PipeWire node on the pipewire arm — so flipping this key needs no reconfiguration.
+# The default is "alsa" and it is the ROLLBACK HATCH: it is the shipped, board-proven
+# path, and leaving the section out keeps today's behaviour end to end.
+[audio]
+backend = "alsa"          # alsa | pipewire
+
 # Privileged device-recovery escalation. A USB capture device that still has
 # `uvcvideo` bound but has lost its /dev/video* node can be recovered by a
 # device-level `authorized` 0->1 toggle (a logical disconnect + re-enumerate).

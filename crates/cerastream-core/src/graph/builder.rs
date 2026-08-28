@@ -19,6 +19,7 @@ use super::spec::{
     VideoCodec,
 };
 use super::templates::{audio_only, generic, h264parse, h265parse, jetson, n100, pqueue, rk3588};
+use crate::config::AudioBackend;
 use crate::sources::spec::{InputKind, SourceSpec};
 
 /// Resolved per-build parameters shared by the templates.
@@ -32,6 +33,7 @@ pub(crate) struct Ctx {
     pub(crate) source: SourceKind,
     pub(crate) video: VideoCodec,
     pub(crate) audio: AudioCodec,
+    pub(crate) audio_backend: AudioBackend,
     pub(crate) res: Option<Resolution>,
     pub(crate) fps: Option<Framerate>,
     pub(crate) audio_device: Option<String>,
@@ -154,7 +156,29 @@ pub fn build(
     encode: super::spec::EncodeSpec,
     overrides: &super::spec::Overrides,
 ) -> Result<GraphSpec, GraphError> {
-    build_probed(platform, source, encode, overrides, None)
+    build_with_audio_backend(platform, source, encode, overrides, AudioBackend::default())
+}
+
+/// Build with an explicit audio capture backend.
+///
+/// # Errors
+/// Returns [`GraphError::AudioBackendUnavailable`] when `pipewire` is selected
+/// but the `pipewiresrc` factory is not installed. No ALSA fallback is attempted.
+pub fn build_with_audio_backend(
+    platform: PlatformProfile,
+    source: SourceKind,
+    encode: super::spec::EncodeSpec,
+    overrides: &super::spec::Overrides,
+    audio_backend: AudioBackend,
+) -> Result<GraphSpec, GraphError> {
+    build_with_audio_backend_probe(
+        platform,
+        source,
+        encode,
+        overrides,
+        audio_backend,
+        audio_factory_available,
+    )
 }
 
 /// Build a [`GraphSpec`], resolving capture devices through a probe slice.
@@ -174,6 +198,49 @@ pub fn build_probed(
     overrides: &super::spec::Overrides,
     probe: Option<&[ProbedDevice]>,
 ) -> Result<GraphSpec, GraphError> {
+    build_probed_with_audio_backend(
+        platform,
+        source,
+        encode,
+        overrides,
+        probe,
+        AudioBackend::default(),
+    )
+}
+
+/// Probe-aware graph build with an explicit audio backend.
+pub fn build_probed_with_audio_backend(
+    platform: PlatformProfile,
+    source: SourceKind,
+    encode: super::spec::EncodeSpec,
+    overrides: &super::spec::Overrides,
+    probe: Option<&[ProbedDevice]>,
+    audio_backend: AudioBackend,
+) -> Result<GraphSpec, GraphError> {
+    ensure_audio_backend_available(audio_backend, audio_factory_available)?;
+    build_probed_inner(platform, source, encode, overrides, probe, audio_backend)
+}
+
+fn build_with_audio_backend_probe(
+    platform: PlatformProfile,
+    source: SourceKind,
+    encode: super::spec::EncodeSpec,
+    overrides: &super::spec::Overrides,
+    audio_backend: AudioBackend,
+    factory_available: impl Fn(&str) -> bool,
+) -> Result<GraphSpec, GraphError> {
+    ensure_audio_backend_available(audio_backend, factory_available)?;
+    build_probed_inner(platform, source, encode, overrides, None, audio_backend)
+}
+
+fn build_probed_inner(
+    platform: PlatformProfile,
+    source: SourceKind,
+    encode: super::spec::EncodeSpec,
+    overrides: &super::spec::Overrides,
+    probe: Option<&[ProbedDevice]>,
+    audio_backend: AudioBackend,
+) -> Result<GraphSpec, GraphError> {
     if super::spec::video_encoder_factory(platform, encode.video).is_none() {
         return Err(GraphError::UnsupportedSource {
             platform,
@@ -189,6 +256,7 @@ pub fn build_probed(
         source,
         video: encode.video,
         audio: encode.audio,
+        audio_backend,
         res: overrides.resolution,
         fps: overrides.framerate,
         audio_device,
@@ -254,6 +322,40 @@ pub fn build_probed(
     }
 
     Ok(g)
+}
+
+/// Whether this image can actually capture on `backend` — the SAME check
+/// [`build_with_audio_backend`] refuses on, exposed so a capability report cannot
+/// promise a backend the next graph build would reject.
+#[must_use]
+pub fn audio_backend_available(backend: AudioBackend) -> bool {
+    ensure_audio_backend_available(backend, audio_factory_available).is_ok()
+}
+
+fn ensure_audio_backend_available(
+    backend: AudioBackend,
+    factory_available: impl Fn(&str) -> bool,
+) -> Result<(), GraphError> {
+    match backend {
+        AudioBackend::Alsa => Ok(()),
+        AudioBackend::Pipewire if factory_available("pipewiresrc") => Ok(()),
+        AudioBackend::Pipewire => Err(GraphError::AudioBackendUnavailable {
+            backend,
+            factory: "pipewiresrc",
+        }),
+    }
+}
+
+fn audio_factory_available(factory: &str) -> bool {
+    #[cfg(feature = "gst")]
+    {
+        gstreamer::init().is_ok() && gstreamer::ElementFactory::find(factory).is_some()
+    }
+    #[cfg(not(feature = "gst"))]
+    {
+        let _ = factory;
+        false
+    }
 }
 
 /// Build a capture-source leg spec for the engine's input `fallbackswitch`: the
@@ -372,7 +474,76 @@ pub fn build_passthrough(source: &SourceSpec) -> Option<GraphSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AudioBackend;
     use crate::graph::spec::{EncodeSpec, Overrides};
+
+    fn audio_backend_graph(backend: AudioBackend) -> GraphSpec {
+        build_with_audio_backend_probe(
+            PlatformProfile::Rk3588,
+            SourceKind::Hdmi,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &Overrides::default(),
+            backend,
+            |_| true,
+        )
+        .expect("audio backend graph builds")
+    }
+
+    #[test]
+    fn alsa_and_pipewire_change_only_the_capture_source() {
+        let alsa = audio_backend_graph(AudioBackend::Alsa);
+        let pipewire = audio_backend_graph(AudioBackend::Pipewire);
+        let alsa_source = alsa
+            .elements
+            .iter()
+            .position(|element| element.role == Some(Role::AudioSource))
+            .expect("ALSA audio source");
+        let pipewire_source = pipewire
+            .elements
+            .iter()
+            .position(|element| element.role == Some(Role::AudioSource))
+            .expect("PipeWire audio source");
+
+        assert_eq!(alsa_source, pipewire_source);
+        assert_eq!(alsa.elements[alsa_source].factory, "alsasrc");
+        assert_eq!(
+            alsa.elements[alsa_source].prop_value("device"),
+            Some("hw:CARD=rockchiphdmiin")
+        );
+        assert_eq!(pipewire.elements[pipewire_source].factory, "pipewiresrc");
+        assert_eq!(
+            pipewire.elements[pipewire_source].prop_value("target-object"),
+            Some("hw:CARD=rockchiphdmiin")
+        );
+        assert_eq!(
+            &alsa.elements[alsa_source + 1..],
+            &pipewire.elements[pipewire_source + 1..],
+            "the downstream audio chain must stay byte-identical"
+        );
+        println!("{}", crate::graph::render_launch_string(&pipewire));
+    }
+
+    #[test]
+    fn missing_pipewiresrc_is_a_typed_audio_backend_error() {
+        let error = build_with_audio_backend_probe(
+            PlatformProfile::Rk3588,
+            SourceKind::Hdmi,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &Overrides::default(),
+            AudioBackend::Pipewire,
+            |_| false,
+        )
+        .expect_err("a configured PipeWire backend must fail closed");
+
+        assert!(matches!(
+            error,
+            GraphError::AudioBackendUnavailable {
+                backend: AudioBackend::Pipewire,
+                factory: "pipewiresrc",
+            }
+        ));
+        println!("{error}");
+    }
 
     fn build_uvc_h265(platform: PlatformProfile) -> GraphSpec {
         build(

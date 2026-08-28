@@ -18,10 +18,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::alsa_pcm::AlsaPcmSpec;
 use super::device::DiscoveredDevice;
 use super::event::{DeviceEvent, EventSink};
 use super::mode_ladders::carry_mode_ladders;
 use super::physical_group::carry_physical_identity;
+use super::pw_identity;
 
 /// The default debounce window. Long enough to swallow PipeWire/provider churn
 /// and the initial-enumeration vs `device-added` overlap, short enough that a
@@ -120,6 +122,10 @@ impl DeviceRegistry {
     /// for emitting the returned events. The monitor calls this under its
     /// registry lock, releases the lock, then emits — a slow or panicking sink
     /// can then neither stall device discovery nor poison the registry mutex.
+    #[allow(
+        clippy::expect_used,
+        reason = "ready keys and was_present are snapshots of these maps in this exclusive mutable borrow"
+    )]
     pub fn flush_collect(&mut self, now: Instant) -> Vec<DeviceEvent> {
         let ready: Vec<String> = self
             .pending
@@ -198,6 +204,22 @@ impl DeviceRegistry {
     #[must_use]
     pub fn contains(&self, id: &str) -> bool {
         self.committed.contains_key(id)
+    }
+
+    /// Resolve an existing persisted ALSA-card selection to the current
+    /// PipeWire node target. Unknown cards remain unknown; no other node is used.
+    #[must_use]
+    pub fn pipewire_target(&self, selection: &str) -> Option<String> {
+        match AlsaPcmSpec::classify(selection) {
+            AlsaPcmSpec::Opaque(target) => Some(target),
+            AlsaPcmSpec::Card { .. } => pw_identity::resolve_target(
+                selection,
+                self.committed
+                    .values()
+                    .filter_map(|device| device.pipewire_node.as_ref()),
+            )
+            .map(str::to_string),
+        }
     }
 
     /// Mark a committed device as the selected/active source. Returns `false` if
@@ -343,7 +365,7 @@ mod tests {
         // A rapid flap entirely inside the debounce window.
         r.observe_added(dev.clone(), t0);
         r.observe_removed("/dev/video0", t0 + Duration::from_millis(5));
-        r.observe_added(dev.clone(), t0 + Duration::from_millis(10));
+        r.observe_added(dev, t0 + Duration::from_millis(10));
         // A flush mid-burst must not commit anything (intent keeps moving).
         assert_eq!(r.flush(t0 + Duration::from_millis(12)), 0);
 

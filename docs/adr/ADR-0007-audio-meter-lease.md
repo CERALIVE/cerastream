@@ -13,6 +13,35 @@ tests). Wiring the sidecar pipeline (`alsasrc → level → fakesink`), the leas
 handoff, and publishing the IPC topic is **Todo 21**; the bindings publish is
 **Todo 22**. Nothing here modifies `cerastream-ipc` message schemas.
 
+### Backend scope (2026-08-28)
+
+This ADR is the **ALSA arm's** contract. It is accepted in full and unamended for
+`[audio] backend = "alsa"`, which is the shipped default and the rollback hatch.
+On `backend = "pipewire"` the daemon multiplexes the capture device, so the rules
+here split in two: the ones that exist ONLY to arbitrate a single exclusive handle
+are bypassed, and the ones that keep the meter's signal honest are enforced
+identically on both arms.
+
+**The per-section classification lives in
+[`ADR-0010`](ADR-0010-pipewire-capture.md) §1.1 and is not restated here** — one
+table, one place to edit. Read it before changing anything below; a rule this ADR
+states unconditionally may be an ALSA-only rule there. In summary: §1-§4, §5's
+transient lease timers, §5.2's whole-launch card reservation, §5.3's one-handle
+lease around an opaque PCM, §6's generation fence and §9's FSM table tests are
+**exclusivity-only** (bypassed on PipeWire, still enforced on ALSA); §5's honest
+hotplug terminal, §5.1's parking close/reopen and single unfiltered bus drain,
+§5.3's device vocabulary and typed absence, §7's `audio.mode` truth, §8's event
+shape, §10's delivery-confirmed demotion, §11's operator preference, §12's
+candidate presence and §13's program-tail meter are **signal-truth** (both arms).
+
+Two consequences worth stating plainly, because they are the ones easiest to get
+wrong from either side. The FSM in `preview/audio_lease.rs` is the ALSA reference
+design and **must not be rewritten into a backend-agnostic machine** — the shipped
+coordinator is `engine/audio_meter.rs`, which implements this protocol directly on
+ALSA and bypasses its exclusivity arms on PipeWire. And "bypassed" never means
+"no-op on failure": a genuine device loss still performs the real bounded close,
+parks honestly, and reopens on return, on both arms.
+
 It builds on the WebCodecs/preview level plumbing (ADR-0002 addendum) — the
 `level` element, the RMS/peak dBFS math, and the ≤10 Hz throttle already exist in
 `crates/cerastream-core/src/preview/levels.rs`; this ADR reuses them and adds only
@@ -59,7 +88,7 @@ table-tested, with side effects returned as `Action`s the host performs.
 
 ## Decisions
 
-### 1. States — a 7-state lease, two owners, one parked terminal
+### 1. States — a 7-state lease, two owners, one parked terminal [ALSA arm only]
 
 **Decision: the lease is the typed FSM below. Two *stable* states each name a
 single confirmed device owner; four *transient* states await an acknowledgement
@@ -107,7 +136,7 @@ and `Reacquiring` make the two acknowledgements after the primary release explic
 (the streaming *start* confirmation, and the sidecar *ownership* confirmation) so
 every failure and cancellation has a defined, safe resolution.
 
-### 2. Acknowledged handoffs — ownership only ever moves on a POSITIVE ack
+### 2. Acknowledged handoffs — ownership only ever moves on a POSITIVE ack [ALSA arm only]
 
 **Decision: no ownership transition is ever inferred from a timer. Each direction
 requires a positive acknowledgement from the party that must give up or take the
@@ -125,7 +154,7 @@ handle.**
   or has reacquired, the handle). There is **no bare revert** to `IdleMeter` from
   any timeout, cancellation, or failure.
 
-### 3. The `Releasing` timeout — `audio.device_busy`, then re-confirm (never assume)
+### 3. The `Releasing` timeout — `audio.device_busy`, then re-confirm (never assume) [ALSA arm only]
 
 **Decision: a `Releasing` timeout without a release ack fails the start typed
 `audio.device_busy` AND routes to `Reacquiring` (not back to `IdleMeter`).**
@@ -144,7 +173,7 @@ time-based inference) is exactly what this ADR forbids. So:
 `audio.device_busy` and `audio.start_failed` (the post-ack acquisition failure of
 §4) are the two stable wire codes (`StartFailure::as_str`).
 
-### 4. The full event lifecycle — every edge cased, no undefined-ownership terminal
+### 4. The full event lifecycle — every edge cased, no undefined-ownership terminal [ALSA arm only]
 
 **Decision: the transition table below is exhaustive. Every terminal of a handoff
 either restores a single confirmed owner (`IdleMeter`/`Active`) or explicitly parks
@@ -230,7 +259,7 @@ pass into `BusDrain { errored, level }`; reopening flushes both classifications 
 dead handle's stale messages cannot make its replacement look healthy. Future sidecar
 consumers must route through that shared drain rather than add another filtered pop.
 
-#### 5.2 A launch RESERVES its card; releasing it is only half a handoff (2026-07-30)
+#### 5.2 A launch RESERVES its card; releasing it is only half a handoff (2026-07-30) [ALSA arm only]
 
 The lease releases the sidecar's handle before the program graph opens it, and it
 does so synchronously and fail-closed. That orders the *release*, not the *window
@@ -290,7 +319,7 @@ persistent while the 3 s rebuild cadence continues, identical opaque rebuild fai
 are logged no more than once per 30 s. Support is negotiated through the
 `audio-pcm-spec` capability feature; this adds no IPC field or schema shape.
 
-### 6. Generation fence — stale acks from superseded attempts are dropped
+### 6. Generation fence — stale acks from superseded attempts are dropped [ALSA arm only]
 
 **Decision: every accepted transition increments a `generation` counter. Each
 device command (`ReleaseSidecar`/`StartStreaming`/`ReopenSidecar`) carries the
@@ -345,7 +374,7 @@ publishes). Recorded now so Todo 21 has a decision-complete target:
   connects mid-gap renders the correct state immediately.
 - **Throttle**: ≤10 Hz, reusing `LevelThrottle` (`MIN_EMIT_INTERVAL_US = 100_000`).
 
-### 9. Red-first table tests (this change)
+### 9. Red-first table tests (this change) [ALSA arm only]
 
 The pure FSM lands with a red→green table. Three **named blocking** tests plus
 three QA scenarios, each asserting the full transition trace
@@ -450,7 +479,8 @@ operator's card; `preferred_first()` stable-sorts it to the head of the list
   window. Bounded — a card that still cannot deliver re-demotes within 2 s.
 - **Matching is on ALSA card IDENTITY, not the literal string.** `hw:CARD=usbaudio`,
   `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all name one card
-  (`alsa_card_key`), so CeraUI's resolved selector value and the registry's own
+  (`AlsaPcmSpec::classify` reduces all three to one `card_id`), so CeraUI's resolved
+  selector value and the registry's own
   `hw:CARD=<id>` form always agree.
 - **A preference naming an absent card is inert** — it simply matches nothing, and
   the engine's own ordering stands. Unplugging the selected card can never silence

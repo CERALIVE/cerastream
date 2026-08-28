@@ -34,12 +34,19 @@ cargo nextest run --all  # primary runner — unit tests + golden-fixture integr
 cargo test --all         # fallback runner (also covers doctests; nextest does not)
 cargo clippy -- -D warnings
 cargo fmt --check
+scripts/check_unwrap_audit.sh  # cfg(test)-aware production unwrap gate
 ```
+
+The workspace Clippy table carries a bounded six-lint pedantic/nursery subset; it
+does not enable either group wholesale. The complete discovery list, selection
+rationale, production `unwrap`/`expect` audit, and dead-code/dependency sweep are in
+[`docs/notes/static-quality-audit.md`](docs/notes/static-quality-audit.md).
 
 The primary test runner is [cargo-nextest](https://nexte.st) (`cargo install
 cargo-nextest --locked`): it runs test binaries in parallel and is configured in
-[`.config/nextest.toml`](.config/nextest.toml) (timing-sensitive engine soaks are
-pinned to a single-threaded group and retried). `cargo test --all` is the documented
+[`.config/nextest.toml`](.config/nextest.toml). Timing-sensitive engine soaks and
+tests that enumerate or open real host ALSA capture PCMs share a single-threaded
+group; only the timing-sensitive soaks retry. `cargo test --all` is the documented
 fallback and the doctest path. Same run set in both — see `AGENTS.md` "BUILD".
 
 The two long lifecycle soaks (`tests/e2e_stream.rs`, `tests/store_and_forward.rs`)
@@ -241,7 +248,7 @@ PASSTHROUGH`.
 
 `cerastream-core::sources` pairs the ingest source builders with hotplug device
 discovery. `SourceSpec::build(InputKind)` produces a source leg — v4l2 HDMI/camlink/
-MJPEG, UVC-H.264, RTMP/SRT ingest, test pattern, or ALSA audio — in the same
+MJPEG, UVC-H.264, RTMP/SRT ingest, test pattern, or backend-selected audio — in the same
 `graph::spec` types, spliceable into a `GraphSpec`. `DeviceRegistry`, driven by a
 `GstDeviceMonitor` (`set_show_all_devices(true)`, `Video/Source` + `Audio/Source`
 filters), normalizes each `GstDevice` to a typed `DiscoveredDevice` (id, kind, path,
@@ -262,7 +269,69 @@ hotplug reconciliation. Opaque addresses such as
 program-audio failover/recovery. Engines advertise this support with the
 `audio-pcm-spec` feature token.
 
-Physical-card discovery treats `/proc/asound` as authoritative for presence. A fresh
+Audio capture now has an explicit backend seam, configured in `/etc/cerastream.toml`
+(commented reference: [`packaging/cerastream.toml.example`](packaging/cerastream.toml.example)):
+
+```toml
+[audio]
+backend = "alsa"   # alsa | pipewire
+```
+
+Two values, one difference: device **sharing**. `alsa` hands out one capture handle
+per card, so the always-on meter sidecar and the program audio leg cannot hold the
+same device at once and the engine arbitrates them with the ADR-0007 ownership
+lease. `pipewire` lets the daemon multiplex the device, so both open the same target
+concurrently and every exclusivity arm of that lease is bypassed —
+[`docs/adr/ADR-0010-pipewire-capture.md`](docs/adr/ADR-0010-pipewire-capture.md)
+§1.1 classifies each ADR-0007 rule as exclusivity-only or signal-truth. The section
+is optional and the default is `alsa`, the shipped board-proven path, so the key is
+a rollback hatch rather than a migration toggle. Validate a candidate file with
+`cerastream check-config <path.toml>`; the loader dispatches on the file extension,
+so check a `.toml` copy rather than the `.example` template itself.
+
+Shared graph
+templates and `SourceSpec` emit `alsasrc device=` for ALSA or `pipewiresrc
+target-object=` for PipeWire; the remainder of each audio chain is unchanged. A
+PipeWire selection without the `pipewiresrc` factory fails graph construction with
+the typed `GraphError::AudioBackendUnavailable` and never falls back to ALSA.
+`sources/pw_identity.rs` maps the unchanged persisted vocabulary (`hw:CARD=...`,
+`plughw:...`, bare card ids, and numeric platform defaults) onto the matching live
+PipeWire node's `node.name`, with `object.serial` as the fallback target. Unknown
+cards fail typed; another microphone is never substituted.
+
+A node need not be ALSA-backed. A Bluetooth microphone publishes a `node.name` and
+an `object.serial` and no `api.alsa.*` property, so it has no card alias to match;
+the same resolver matches card aliases across the whole node list first and a
+node's own address second, and such a node is then discovered, listed, selected,
+opened and metered under that address. The engine gains no Bluetooth vocabulary,
+no BlueZ dependency and no MAC parsing for it — a card-less node is simply a node
+whose card fields are empty — and the ALSA arm's opaque `bluealsa:` path for the
+same hardware is untouched. Engines advertise this addressing with the
+`pipewire-capture` feature token, which is emitted only when the engine is
+configured for PipeWire and the image installs `pipewiresrc`.
+The live program-audio branch uses that same backend source for initial attach and
+three-second preflight through the PipeWire daemon. An explicit selection that has
+no live node fails with the existing `audio-device-unavailable:` prefix; it never
+opens another microphone. Device-to-silence failover, the three-second rebuild
+cadence, and sticky recovery behavior are shared unchanged across both backends.
+The always-on meter sidecar uses the same source seam. ALSA retains ADR-0007's
+exclusive reservation and acknowledged release/reacquire; PipeWire keeps the
+sidecar open concurrently with the program leg and performs no stream-lifecycle
+handoff. Delivery-confirmed demotion, operator preference, unavailable parking,
+and program-tail level attribution remain identical signal-truth rules on both
+arms. The in-stream meter still reads the shared program tail's `level` element;
+concurrent sidecar readings prove the idle source but do not overwrite the live
+program source on the wire.
+
+The monitor still enables every installed GStreamer provider. On the PipeWire arm,
+audio projection accepts only `GstPipeWireDevice` records (the
+`pipewire-proplist` namespace), so an installed ALSA provider cannot double-project
+the same microphone; PipeWire's real `DeviceAdded`/`DeviceRemoved` bus messages feed
+the existing registry path. On the ALSA arm all providers remain accepted and the
+stable `hw:CARD=<id>` registry key de-duplicates them. The `/proc/asound` reconciler
+is now ALSA-only and remains intact as the rollback hatch.
+
+On the ALSA backend, physical-card discovery treats `/proc/asound` as authoritative for presence. A fresh
 ALSA provider probe supplies the preferred description, but if opening a busy PCM makes
 the provider omit a kernel-present card, discovery immediately materializes it from the
 procfs card long name and capture PCM address. Restart readiness therefore waits only

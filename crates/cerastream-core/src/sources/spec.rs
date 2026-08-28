@@ -11,6 +11,7 @@
 //! a single ingest source. The graph builder and HAL decide which one a given
 //! platform/device uses.
 
+use crate::config::AudioBackend;
 use crate::graph::spec::{ElementSpec, Framerate, GraphSpec, Link, Resolution, Role};
 
 /// Default SRT loopback ingest port — the SRT listener the on-device MediaMTX
@@ -83,8 +84,12 @@ pub enum InputKind {
         resolution: Resolution,
         framerate: Framerate,
     },
-    /// `alsasrc` audio capture on a mapped ALSA device (`hw:N`, `hw:CARD=…`).
-    Audio { device: String },
+    /// Audio capture through the selected backend. Callers translate the existing
+    /// ALSA-card vocabulary to a live PipeWire node target before construction.
+    Audio {
+        device: String,
+        backend: AudioBackend,
+    },
 }
 
 impl InputKind {
@@ -273,10 +278,8 @@ impl SourceSpec {
                     audio: Some(Tap::at(4)),
                 }
             }
-            InputKind::Audio { device } => {
-                let src = ElementSpec::new("alsasrc")
-                    .prop("device", device.clone())
-                    .with_role(Role::AudioSource);
+            InputKind::Audio { device, backend } => {
+                let src = audio_capture_source(*backend, device);
                 Self {
                     kind: kind.clone(),
                     elements: vec![src],
@@ -332,6 +335,17 @@ impl SourceSpec {
             audio: self.audio.as_ref().map(|t| global_tap(t, base)),
         }
     }
+}
+
+/// Build the backend-specific capture source from an already-resolved target.
+/// Persisted-selection translation lives in [`super::pw_identity`].
+#[must_use]
+pub fn audio_capture_source(backend: AudioBackend, target: &str) -> ElementSpec {
+    match backend {
+        AudioBackend::Alsa => ElementSpec::new("alsasrc").prop("device", target),
+        AudioBackend::Pipewire => ElementSpec::new("pipewiresrc").prop("target-object", target),
+    }
+    .with_role(Role::AudioSource)
 }
 
 /// Taps remapped to a [`GraphSpec`]'s global element indices.
@@ -637,6 +651,7 @@ mod tests {
     fn audio_maps_alsa_device_and_taps_audio() {
         let s = SourceSpec::build(InputKind::Audio {
             device: "hw:2".into(),
+            backend: crate::config::AudioBackend::Alsa,
         });
         assert_eq!(s.factories(), vec!["alsasrc"]);
         assert_eq!(s.head().prop_value("device"), Some("hw:2"));
@@ -650,9 +665,24 @@ mod tests {
         let pcm = "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco";
         let s = SourceSpec::build(InputKind::Audio {
             device: pcm.to_string(),
+            backend: crate::config::AudioBackend::Alsa,
         });
 
         assert_eq!(s.head().prop_value("device"), Some(pcm));
+    }
+
+    #[test]
+    fn audio_maps_pipewire_target_object_and_taps_audio() {
+        let target = "hw:CARD=DJIPocket3";
+        let s = SourceSpec::build(InputKind::Audio {
+            device: target.to_string(),
+            backend: crate::config::AudioBackend::Pipewire,
+        });
+
+        assert_eq!(s.factories(), vec!["pipewiresrc"]);
+        assert_eq!(s.head().prop_value("target-object"), Some(target));
+        assert_eq!(s.head().prop_value("device"), None);
+        assert_eq!(s.audio, Some(Tap::at(0)));
     }
 
     #[test]

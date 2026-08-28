@@ -1,3 +1,8 @@
+#![allow(
+    clippy::expect_used,
+    reason = "Cargo build scripts must fail immediately when required native libraries, generated bindings, or OUT_DIR are unavailable"
+)]
+
 //! Generate the libsrt FFI from the SYSTEM `srt.h` (ADR-0001 §a, PoC B).
 //!
 //! We bind the exact header the device ships (`pkg-config srt`, SONAME

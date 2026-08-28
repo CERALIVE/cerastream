@@ -5,7 +5,6 @@
 //! the per-session control-thread spawn. As a child module it reaches the
 //! engine's private session state and the sibling concern helpers directly.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 
@@ -20,14 +19,13 @@ use cerastream_ipc::messages::{
 };
 use cerastream_transport::PAYLOAD_FULL;
 
-use crate::audio::{resolve_audio_plan, AudioPlan};
-
 use super::audio::audio_actuator_loop;
+use super::audio_meter::mode::meter_mode_for;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::capture_resilience::{capture_degraded_notice, capture_degraded_selected_notice};
 use super::egress::{egress_loop, EgressWorker};
 use super::encode::{set_encoder_bitrate, streaming_status};
-use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, kbps_to_bps_i32};
+use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
 use super::preview_leg::CaptureLeaseError;
 use super::{teardown_off_worker, Engine, Session};
 
@@ -88,13 +86,10 @@ impl Engine {
                 ),
             ));
         }
-        // Release the always-on audio meter's idle sidecar BEFORE the program graph
-        // opens the same ALSA device (ADR-0007 acknowledged handoff), naming the card
-        // so the meter holds it reserved for the whole launch instead of being free to
-        // retake it a tick later. A failure here is typed `audio.device_busy` — the
-        // sidecar could not be confirmed released, so opening the program audio leg
-        // would race into an EBUSY.
-        if let Err(code) = self.audio_meter_begin_stream(planned_alsa_device(&params).as_deref()) {
+        // ALSA releases and reserves the meter sidecar before program open
+        // (ADR-0007); PipeWire deliberately leaves it running as a concurrent
+        // consumer (ADR-0010). The coordinator owns that backend distinction.
+        if let Err(code) = self.audio_meter_begin_stream(&meter_mode_for(&params)) {
             return Err(fail_idle(self, EngineError::Internal(code.to_string())));
         }
         let mut session = match self.make_session(&params) {
@@ -147,9 +142,9 @@ impl Engine {
             return Err(fail_idle(self, e));
         }
 
-        // The program pipeline reached PLAYING and holds the ALSA device: confirm
-        // the audio-meter handoff so the lease moves to Active (streaming leg owner),
-        // naming the card it opened so the meter attributes its levels correctly.
+        // The program reached PLAYING. ALSA confirms its ownership handoff;
+        // PipeWire selects program-tail reporting while its sidecar stays open.
+        // Both name the program target so streaming levels are attributed correctly.
         self.audio_meter_set_streaming_device(
             session
                 .audio
@@ -250,10 +245,9 @@ impl Engine {
             inner.session.take()
         };
         self.known_good.lock().forget_candidate();
-        // Signal the audio meter that the program is tearing down (→ Restoring)
-        // BEFORE the device is released, then confirm the release AFTER teardown so
-        // the idle sidecar only reacquires the ALSA handle once the program has let
-        // it go (ADR-0007 acknowledged return handoff).
+        // ALSA enters Restoring before teardown and reacquires only after release;
+        // PipeWire only clears concurrent program-tail reporting. The coordinator
+        // owns that distinction on both calls.
         if was_streaming {
             self.audio_meter_stream_stopping();
         }
@@ -281,10 +275,15 @@ impl Engine {
     /// EOS handling) always starts; the adaptive-bitrate thread starts ONLY for a
     /// transcode session — a passthrough graph has no encoder to drive, so the loop
     /// would have nothing to adapt and the plan splits the two startups apart.
+    #[allow(
+        clippy::expect_used,
+        reason = "the wire BalancerAlgorithm enum maps exhaustively to supported runner algorithms"
+    )]
     pub(crate) fn spawn_threads(&self, session: &mut Session, algo: BalancerAlgorithm) {
         if let Some(encoder) = session.encoder.clone() {
             let cfg = self.cfg.lock().clone();
-            let bitrate_cfg = bitrate_config(&cfg, session.min_kbps, session.max_bps_kbps(), algo);
+            let live = session.bounds.get();
+            let bitrate_cfg = bitrate_config(&cfg, live.min_kbps, live.max_kbps, algo);
             let runner = BalancerRunner::new(
                 &bitrate_cfg,
                 None,
@@ -296,8 +295,7 @@ impl Engine {
             let transport = Arc::clone(&session.transport);
             let unit = session.bitrate_unit;
             let property = session.bitrate_property;
-            let max_bps = Arc::clone(&session.max_bps);
-            let min_bps = kbps_to_bps_i32(session.min_kbps);
+            let bounds = Arc::clone(&session.bounds);
             let bus = self.bus.get().cloned();
             let origin = self.origin;
             let stop = Arc::clone(&session.bitrate_stop);
@@ -306,8 +304,7 @@ impl Engine {
                     transport,
                     move |kbps| set_encoder_bitrate(&encoder, property, unit, kbps),
                     runner,
-                    max_bps,
-                    min_bps,
+                    bounds,
                     bus,
                     origin,
                     stop,
@@ -347,29 +344,10 @@ impl Engine {
             reconnect_request: Arc::clone(&session.reconnect_request),
             handles: session.egress.clone(),
             latency_ms: u32::try_from(session.transport_cfg.latency_ms).unwrap_or_default(),
-            max_bitrate_bps: u64::try_from(session.max_bps.load(Ordering::Relaxed)).unwrap_or(0),
+            max_bitrate_bps: u64::try_from(session.bounds.get().max_bps_i32()).unwrap_or(0),
             payload_size: session.transport_cfg.effective_payload_size(),
             ctx: self.egress_ctx(),
         };
         session.egress_thread = Some(thread::spawn(move || egress_loop(worker)));
-    }
-}
-
-/// The ALSA capture card this start will open, or `None` when it opens none
-/// (silence, disabled, or network-embedded audio).
-///
-/// Resolved from the SAME [`resolve_audio_plan`] the builder uses, so the card the
-/// meter reserves and the card the program later probes cannot diverge. `is_network`
-/// is irrelevant here: it only ever chooses between two non-device plans, and every
-/// one of those reserves nothing.
-fn planned_alsa_device(params: &StartParams) -> Option<String> {
-    let audio = params.audio.as_ref();
-    match resolve_audio_plan(
-        audio.and_then(|a| a.mode),
-        audio.and_then(|a| a.device.as_deref()),
-        false,
-    ) {
-        Ok(AudioPlan::Device { device }) => Some(device),
-        _ => None,
     }
 }

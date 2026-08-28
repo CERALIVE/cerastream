@@ -3,7 +3,8 @@
 //! and range/field-path validation.
 
 use cerastream_core::config::{
-    config_bitrate_bps, Balancer, Config, ConfigError, InputMode, PreviewTier, SRT_LATENCY_MIN,
+    config_bitrate_bps, AudioBackend, Balancer, Config, ConfigError, InputMode, PreviewTier,
+    SRT_LATENCY_MIN,
 };
 
 const INI_EXAMPLE: &str = include_str!(concat!(
@@ -53,6 +54,24 @@ fn cerastream_default_sections_present() {
     assert!(cfg.preview.enabled);
     assert_eq!(cfg.preview.tier, PreviewTier::Webcodecs);
     assert_eq!(cfg.switching.mode, InputMode::Manual);
+    assert_eq!(cfg.audio.backend, AudioBackend::Alsa);
+}
+
+#[test]
+fn audio_backend_pipewire_round_trips_through_toml() {
+    let cfg = Config::from_toml_str("[audio]\nbackend = \"pipewire\"\n").expect("parse");
+    assert_eq!(cfg.audio.backend, AudioBackend::Pipewire);
+
+    let serialized = cfg.to_toml_string().expect("serialize");
+    assert!(serialized.contains("[audio]\nbackend = \"pipewire\""));
+}
+
+#[test]
+fn an_unknown_audio_backend_is_a_typed_parse_error() {
+    assert!(matches!(
+        Config::from_toml_str("[audio]\nbackend = \"pulseaudio\"\n"),
+        Err(ConfigError::Parse { .. })
+    ));
 }
 
 #[test]

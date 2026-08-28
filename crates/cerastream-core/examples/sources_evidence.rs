@@ -70,7 +70,9 @@ mod imp {
         match DeviceMonitor::start(Arc::clone(&registry), MonitorConfig::default()) {
             Ok(monitor) => {
                 std::thread::sleep(Duration::from_millis(900));
-                let reg = registry.lock().unwrap();
+                let reg = registry
+                    .lock()
+                    .expect("device registry mutex is not poisoned during evidence collection");
                 println!("discovered {} device(s):", reg.len());
                 for d in reg.list() {
                     println!(

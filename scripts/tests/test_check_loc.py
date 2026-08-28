@@ -111,6 +111,17 @@ class LookalikeText(unittest.TestCase):
             self.assertNotIn(_line_no(self.text, needle), self.test_lines)
 
 
+class UnwrapAudit(unittest.TestCase):
+    def test_rejects_production_and_excludes_test_or_lookalike_calls(self):
+        text = """fn production() { value.unwrap(); }
+// ignored.unwrap()
+const TEXT: &str = ".unwrap()";
+#[cfg(test)]
+mod tests { fn assertion() { value.unwrap(); } }
+"""
+        self.assertEqual(check_loc.unaudited_unwrap_lines(text), [1])
+
+
 class PathAndGeneratedExclusion(unittest.TestCase):
     def test_tests_dir_path_is_excluded(self):
         p = os.path.join(FIXTURES, "tests", "integration_like.rs")

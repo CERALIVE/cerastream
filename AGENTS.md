@@ -48,7 +48,7 @@ cerastream/
 │       │   ├── preview.rs                    # Engine preview facade methods (WebRTC remote sessions)
 │       │   ├── preview_leg.rs                # SharedPreviewLeg session/idle director (device handoff)
 │       │   ├── preview_publish.rs            # appsink publishers + idle-preview pipeline builder
-│       │   ├── capture_geometry.rs           # the configured capture geometry the idle preview follows (persisted)
+│       │   ├── preview_leg/capture_geometry.rs  # the configured capture geometry the idle preview follows (persisted)
 │       │   ├── session.rs                    # session resolution + passthrough-build + build dispatch
 │       │   ├── build.rs                      # transcode session graph assembly + program-audio branch
 │       │   ├── lifecycle.rs                  # start/stop bodies + per-session control-thread spawn
@@ -84,6 +84,7 @@ cargo nextest run --all          # PRIMARY runner — unit tests + fixture integ
 cargo test --all                 # FALLBACK runner (also runs doctests; nextest does not)
 cargo clippy -- -D warnings
 cargo fmt --check
+scripts/check_unwrap_audit.sh  # no production `.unwrap()`; cfg(test)-aware
 cd bindings/typescript && bun install && bun run lint && bun run typecheck && bun test && bun run build
 ```
 
@@ -98,9 +99,13 @@ before/after in the local run ledger).
 Config lives in [`.config/nextest.toml`](.config/nextest.toml): the timing-sensitive
 engine-lifecycle soaks (`e2e_stream`, `store_and_forward`, `crash_restart`,
 `concurrent_start`, `notify_integration`) are pinned to a single-threaded
-`serial-integration` test-group and retried under CI load; everything else runs
-parallel. The run set is identical to `cargo test --all` (357 tests, 354 run / 3
-ignored). `cargo test --all` is kept as the documented fallback runner — install
+`serial-integration` test-group and retried under CI load. The real-host-audio
+binaries (`restart_completeness`, which starts the real engine monitor, and
+`meter_sidecar_live`, which opens a capture PCM directly) share that group because
+ALSA provider probes omit a PCM while another process owns it; these binaries keep
+the profile default of zero retries. Everything else runs parallel. The run set is
+identical to `cargo test --all` (1081 tests, 1078 run / 3 ignored). `cargo test --all`
+is kept as the documented fallback runner — install
 nextest with `cargo install cargo-nextest --locked` (or `cargo binstall
 cargo-nextest`). nextest does **not** run doctests, so `cargo test --doc --all`
 remains the doctest path (CI runs it as a separate step; cerastream currently has
@@ -209,6 +214,16 @@ script IS the per-file gate. Two complementary complexity lints are enabled in t
 workspace lint table (`Cargo.toml [workspace.lints.clippy]`, thresholds in
 [`clippy.toml`](clippy.toml)): `too_many_lines` (300) and `cognitive_complexity`
 (30), set just above today's worst case and ratcheted down by the refactor todos.
+
+The workspace also enables one bounded six-lint pedantic/nursery subset:
+`suspicious_operation_groupings`, `unchecked_time_subtraction`,
+`significant_drop_in_scrutinee`, `redundant_clone`, `needless_collect`, and
+`nonminimal_bool`. The complete warn-only discovery inventory, accepted/rejected
+rationale, panic-shortcut audit, and dead-code/dependency results are recorded in
+[`docs/notes/static-quality-audit.md`](docs/notes/static-quality-audit.md). Do not
+turn on the whole `pedantic` or `nursery` group as a follow-on cleanup; widen the
+set only through a separately bounded review. `scripts/check_unwrap_audit.sh` is
+the production `.unwrap()` gate and reuses `check_loc.py`'s cfg-aware Rust lexer.
 
 ## CI CACHE CONTRACT
 
@@ -329,8 +344,9 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Live capture-MODE switch arbitration (release → barrier → open) | `crates/cerastream/src/engine/config_change/mode_switch.rs` (the policy: `plan_mode_switch`, `family_holds_node`, `usb_identity_of`) + `crates/cerastream-core/src/sources/mode_barrier.rs` (the bounded barrier: `await_v4l2_node`, `classify_barrier`); driven from `engine/config_change.rs::pending_mode_barrier`, resolved BEFORE the teardown (after it the device is unidentifiable). ONLY the libuvc-held → v4l2 direction needs it: `libuvch264src` detaches `uvcvideo`, so while a `uvc_h264`/`uvc_h265` leg is up the node an `mjpeg` leg opens DOES NOT EXIST — board-verified, the naive open answers `Cannot identify device '/dev/video1'`. Release alone is insufficient: the kernel re-probes ASYNCHRONOUSLY and may republish under a different `videoN` minor, so the barrier matches vendor/product/serial (NEVER the path or bus address) and returns the FRESH node. Bound `DEFAULT_MODE_BARRIER_BOUND` = 5 000 ms (measured on the board: 4–5 ms). Expiry rolls back honestly via the existing known-good path with `mode_barrier_timeout` / `mode_barrier_identity_changed`. The reverse direction (v4l2 → libuvc) is Direct — libuvc claims through `usbfs` and never waits on a node |
 | Which UVC camera `libuvch264src` actually opens (it is NOT `device_path`) | `crates/cerastream-core/src/sources/uvc_selector.rs::resolve_uvc_selector` (open-time `serial:` → `bus:` → `vid:pid`, over `naming.rs::uvc_device_selector` as the last tier) → `InputKind::UvcH264/UvcH265 { index }` → `SourceSpec::build`'s `index` prop; threaded by `crates/cerastream/src/engine/capture.rs`. See "UVC DEVICE SELECTION" below |
 | Why a UVC camera does NOT go `Lost` while the engine streams from it | `crates/cerastream/src/engine/held_devices.rs` (`releases_v4l2_node` · `held_for` · `merge_held` · `Session::held_devices`); consumed by `engine/capture_rebind.rs::capture_rebind_tick` and `engine.rs::list_devices`. See "LIBUVC-HELD DEVICES" below |
-| ALSA capture-card hotplug (audio only — video hotplug is `v4l2deviceprovider`'s gudev watcher) | `crates/cerastream-core/src/sources/alsa_hotplug.rs`. gst-plugins-base's `alsadeviceprovider` implements ONLY the `probe` vfunc — no `start`/`stop`, so it posts NO bus message ever, and the device image ships no PulseAudio/PipeWire to cover for it. A card appearing after the engine started was invisible for the whole process lifetime. `/proc/asound/cards` + `/proc/asound/pcm` give authoritative card PRESENCE, long name, and capture PCM address; a fresh probe on a set change gives the preferred DESCRIPTION, normalized through the same `monitor::to_discovered`. If the provider's own `snd_pcm_open` sees a transient `-EBUSY` and omits a kernel-present card, reconciliation materializes it immediately from procfs instead of waiting for a retry; initial readiness then waits only for the normal registry debounce. Two traps, both regression-tested: **removal is the kernel's call alone** (the provider may omit a card the meter holds — never evict it), and **the rescan must instantiate the factory's `GType`, not call `factory.get()`** (that returns the cached singleton the monitor already started, whose `devices()` replays the startup list). See ADR-0007 §12. |
-| `GstDevice` property lookup across provider namespaces (driver / bus / path / serial hints) | `crates/cerastream-core/src/sources/props.rs` — every lookup is a CANDIDATE LIST, GStreamer's own provider first (`v4l2.device.*`, `alsa.*`), PipeWire's SPA namespace (`api.v4l2.cap.*`) as fallback. Regression tests drive the REAL `monitor::to_discovered` through a `GstDevice` subclass carrying the exact structure `gstv4l2deviceprovider` emits (`sources::monitor` tests). |
+| The `[audio] backend` config key itself (the one switch every row below reads) | `crates/cerastream-core/src/config/audio.rs` (`AudioConfig { backend: AudioBackend }`, `#[serde(rename_all = "lowercase")]` ⇒ `alsa` \| `pipewire`, absent ⇒ `Alsa` via `#[default]`; `AudioConfig::is_default` keeps the section OFF the serialized output so pre-field config bytes stay byte-stable, and the later release flip moves only `AudioBackend::default`) + the legacy-INI parity arm in `config/ini.rs`. Operator-facing reference: `packaging/cerastream.toml.example`. Backend-aware graph entry points are `graph::build_with_audio_backend` / `build_probed_with_audio_backend`; `graph::build`/`build_probed` keep the historical ALSA default for callers that have loaded no config. Availability is answered ONCE by `graph::audio_backend_available` — never re-probe `pipewiresrc` at a call site. **Do not flip the enum's default before the release todo:** `alsa` is the board-proven path and the whole rollback hatch. Validate a candidate config with `cerastream check-config <path.toml>` — note the loader dispatches on the FILE EXTENSION (`config/error.rs::ConfigFormat::detect`), so the `.example` file must be checked through a `.toml` copy or it is parsed as legacy INI. |
+| Audio capture-card hotplug by backend | `crates/cerastream-core/src/sources/{monitor,alsa_hotplug}.rs`. PipeWire uses `pipewiredeviceprovider`'s real `DeviceAdded`/`DeviceRemoved` bus messages through the existing monitor→registry path; audio projection accepts only `pipewire-proplist` devices on that arm, preventing ALSA+PipeWire double projection. ALSA keeps the existing `/proc/asound/cards` + `/proc/asound/pcm` reconciler because `alsadeviceprovider` implements only `probe` and posts no bus messages; that poll is gated to `backend=alsa` and remains the rollback hatch. Removal is the kernel's call alone, and a fresh ALSA rescan must instantiate the factory `GType`, never reuse `factory.get()`'s started singleton. See ADR-0007 §12 and ADR-0010 §1.1. |
+| `GstDevice` property lookup + PipeWire node identity | `crates/cerastream-core/src/sources/{props,pw_identity}.rs` — every lookup is a candidate list across GStreamer and SPA namespaces. `pw_identity` is pure: `api.alsa.card.id`/`alsa.id`/card-name/index aliases map the persisted `hw:CARD=<id>` vocabulary to `node.name` (preferred) or live `object.serial`. `resolve_target` matches card aliases across the WHOLE node list FIRST and a node's own address second, so a node with no ALSA card resolves under its own `node.name`/`object.serial` and a card selection can never be intercepted by one; unknown selections still map to nothing. Regression tests drive the real `monitor::to_discovered` through provider-shaped `GstDevice` fixtures. |
 | Current-signal recovery for DV-timings receivers (v4l2 RANGE caps → the real mode) | `crates/cerastream-core/src/sources/dv_timings.rs` — `probe_dv_timings` is the thin `VIDIOC_QUERY_DV_TIMINGS` ioctl (libc, Linux); `any_degenerate` / `mode_from_bt` / `refine_entries` are pure. Wired at wire-projection time in `crates/cerastream/src/engine/devices.rs::current_modes` (per `list-devices`, so a signal change is picked up on the next enumeration). See "DV-TIMINGS RECEIVERS" below. |
 | Input switching + failover state machine | `crates/cerastream-core/src/switching/` (`state` FSM · `engine` policy · `policy` · `graph` live video `fallbackswitch` · `audio_graph` live audio `fallbackswitch`, gated ≥2 audio sources); spec = [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 Diagram 3. Soak/failover evidence: `cargo run --example switch-soak [-- --failover]` |
 | Graph equivalence vs the 126 golden fixtures | `crates/cerastream-core/tests/golden_fixtures.rs` + [`tests/fixtures/WAIVERS.md`](tests/fixtures/WAIVERS.md) |
@@ -379,10 +395,11 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Hardware preview encode — LIVE branch only, **off by default** (Todo 8) | `[preview] preview_encode = "software"\|"hardware"` (`crates/cerastream-core/src/config/preview.rs`), mutated by the additive `reload-config` `preview_encode` field (`crates/cerastream-ipc/src/messages/reload_config.rs`) and WRITTEN — not echoed — by `crates/cerastream/src/engine/reload.rs`. The encoder is fixed when the session graph is built, so a change applies to the **next stream session**; that is why it rides the idle-safe `reload-config` and never `change-config`. Selection is the single site `crates/cerastream/src/engine/preview_encode.rs`, which flattens the HAL `PreviewEncoderSpec` (`preview_encoder_for`) into the element's own property writes — static properties, keyframe unit, descriptor-scaled bitrate — because `PreviewEncode::Hardware` otherwise realizes a BARE element that inherits the plugin package's rate-control default. Four-way fallback taxonomy: no capability ⇒ software and **not** a fallback (the toggle is never offered); factory absent ⇒ `{code:"factory-missing"}`; property refused ⇒ `{code:"property-failure",property:<name>}`; post-build state failure ⇒ the existing preview error path. The property check is real: `crates/cerastream-core/src/graph/properties.rs` replaces `realize`'s panicking `set_property_from_str` with `find_property` + `ParamSpec` deserialization, applies properties BEFORE `pipeline.add()`, tears down partial builds, and exposes `preflight_element` for the pre-splice decision. IDLE preview stays software (contention, see the note §6). Note [`docs/notes/hardware-preview-encode.md`](docs/notes/hardware-preview-encode.md); **unvalidated on real hardware** |
 | Preview-encode IPC triple — capability / realized / requested (Todo 9) | Three facts, three homes, all additive-optional (schema version unchanged). **Capability** is idle-safe: `get-capabilities` → `preview.preview_hw_capability` (`crates/cerastream-ipc/src/messages/capabilities.rs`), stamped from the HAL descriptor by `Engine::preview_capability_report`, true whether or not a session exists — a consumer gates its toggle on `=== true` and nothing else. **Realized** is session-scoped: `status` → `preview_encoder_realized` (`crates/cerastream-ipc/src/events/preview_realized.rs`) carrying `{selected_element?, realized_element, mode, fallback_reason?}`, a sibling of `active_encode` (not nested), absent when no preview branch is spliced; live status reads the recorded `session.preview_encode`, never a recomputation (`Engine::preview_encode_resolution()` answers for the NEXT session). **Requested** is an INPUT only — `reload-config.preview_encode` plus CeraUI's own persisted config; there is no requested field on any report. The load-bearing rule: absent ≠ `"software"` ≠ `preview_hw_capability: false` ≠ `preview_hw_capability` absent — four readings, four meanings, never normalized into one boolean. See the dated section "PREVIEW ENCODE: THE HARDWARE OPTION IS LIVE-BRANCH ONLY" |
 | WebRTC remote preview (attach-on-demand: signaling FSM, session cap, host-ICE, `webrtcbin` consumer, WS driver) | `crates/cerastream-core/src/preview/webrtc/` (`signaling` FSM · `session` cap/lifecycle · `ice` host-only STUN + gated `webrtcbin` consumer + signal wiring · `ws` the WS `webrtcbin`↔FSM↔frame driver, feature `webrtc`; `mod.rs` re-exports the surface) (Task 30 + Todo 15, ADR-0006). Active signaling rides the preview WS (`preview/server.rs` dispatch → `webrtc::ws::run_session`); the JSON-RPC `preview_session`/`sweep_preview_timeouts` path in `crates/cerastream/src/engine/preview.rs` is retained frozen but superseded. Leg-activation contract in `preview/leg_control.rs`, connection-timing/teardown in `preview/teardown.rs`. Decision record [`docs/adr/ADR-0006-webrtc-preview.md`](docs/adr/ADR-0006-webrtc-preview.md), note [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md) |
-| Audio-meter lease/ownership FSM — the ADR-0007 reference design | `crates/cerastream-core/src/preview/audio_lease.rs` (pure typed `AudioLeaseMachine`: idle sidecar ↔ streaming coexistence, acknowledged handoffs, generation fence) + table tests `crates/cerastream-core/tests/audio_lease_fsm.rs`. The canonical decision record [`docs/adr/ADR-0007-audio-meter-lease.md`](docs/adr/ADR-0007-audio-meter-lease.md); the *shipped* always-on meter (row below) implements this lease protocol directly in the engine rather than embedding the reference machine |
-| Always-on audio-level meter — SHIPPED, idle + streaming (Todo 21) | `crates/cerastream/src/engine/audio_meter.rs` (engine `AudioMeter`: persistent idle `alsasrc→level→fakesink` sidecar per selected device, lease handoff on stream `begin/confirm/stopping/released`, hotplug reopen, `unavailable` parking) + core `crates/cerastream-core/src/preview/{meter_sidecar,audio_meter}.rs`. Driven by `engine::audio_meter_tick` from `run.rs`. `unavailable` parking now closes the sidecar's ALSA handle, and reopen performs a real NULL→PLAYING cycle rather than re-asserting PLAYING on an already-live pipeline. The sidecar's error and level messages share one unfiltered bus drain; see the dated note below and ADR-0007 §5. Publishes the additive **`audio-level` IPC event topic** (`crates/cerastream-ipc/src/audio_level.rs`: owner, source `stable_id`, per-channel RMS/peak dB, floor, `unavailable`, ≤10 Hz, hydration snapshot) on `Event` (`events.rs`), consumed by CeraUI's always-visible meter (Todo 22). Wiring tests `crates/cerastream-core/tests/audio_meter_wiring.rs`. The in-STREAM half is fed from the program audio tail, NOT the sidecar — see the ADR-0007 §13 row below |
-| Idle-meter device selection — delivery-confirmed, not positional (ADR-0007 §10) | `select_idle_candidates` returns EVERY ALSA candidate in enumeration order; `AudioMeter::reconcile` demotes any candidate that owns the handle for `SILENT_PROBE_WINDOW` (2 s) without delivering a sample and advances to the next, so a powered-off receiver enumerated first no longer shadows a working mic. The discriminator is sample DELIVERY, not loudness (`AudioMeterHost::has_produced_level`) — a quiet mic still posts `level` messages at the floor, an untriggered card posts nothing. Demotions and swaps run through the SAME `is_idle_stable()` gate (never mid-handoff, never while the program owns the device); a parked host is recovered with the ADR's `DeviceReturned` re-entry, which is what makes the meter follow a mic through unplug/replug. All candidates demoted ⇒ park + re-arm after `SILENT_RETRY_WINDOW` (10 s), so a receiver switched on later is picked up unattended. A zero-channel `Level` is never published (`emit_level`). A card a stream launch has RESERVED is excluded from this walk for the whole launch — dated note below, ADR-0007 §5.2. Selection tests inline in `engine/audio_meter.rs` against a fake `SidecarFactory` |
-| Idle-meter device PREFERENCE — the operator's audio-source pick (ADR-0007 §11) | `AudioMeter::set_preferred_device(Option<String>)` + `preferred_first()` stable-sort the operator's card to the HEAD of the §10 candidate list; `alsa_card_key` matches on ALSA card IDENTITY so `hw:CARD=usbaudio`, `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all name one card. It is a PREFERENCE **layered on top of** §10's delivery confirmation, never a replacement: `reconcile` still demotes a preferred card that owns the handle for `SILENT_PROBE_WINDOW` without clocking a sample, so picking a powered-off receiver still ends on a working card rather than a dead meter. Changing the selection clears every demotion (an explicit operator action re-opens the question for all cards; bounded — a card that still cannot deliver re-demotes in 2 s). A preference naming an absent card is inert. Carried by `reload-config` `audio.meter_device` (schema 0.9.0) because that is the only audio-bearing method that works while IDLE — `switch-audio` answers `cerastream.state.not_streaming` there. THREE wire states: absent = unchanged, `null` = Auto (engine's own pick), string = prefer. Tests inline in `engine/audio_meter.rs` |
+| PipeWire audio-capture migration — identity/hotplug/BT-node implemented, board drill pending [PARTIAL] | [`docs/adr/ADR-0010-pipewire-capture.md`](docs/adr/ADR-0010-pipewire-capture.md). `[audio] backend = "alsa" | "pipewire"` defaults to `alsa`; graph, program preflight/attach/rebuild, and the meter sidecar share `audio_capture_source`. `pw_identity` translates the unchanged persisted card vocabulary to a live PipeWire `node.name`/`object.serial` for both program and sidecar opens, and a card-less node (a Bluetooth microphone is the first) resolves under its own address through the same function. The PipeWire monitor arm accepts only PipeWire-provider audio devices and consumes that provider's bus hotplug messages; the procfs reconciler runs only on ALSA. Explicit missing/unmappable selections keep `audio-device-unavailable:` with no substitution. PipeWire keeps concurrent sidecar+program capture; ALSA keeps ADR-0007. The CeraLive board drill remains later work. |
+| Audio-meter lease/ownership FSM — the ADR-0007 reference design | `crates/cerastream-core/src/preview/audio_lease.rs` is the pure, unwired design oracle (`AudioLeaseMachine`, acknowledged handoffs, generation fence) with table tests in `crates/cerastream-core/tests/audio_lease_fsm.rs`. The canonical decision record is [`docs/adr/ADR-0007-audio-meter-lease.md`](docs/adr/ADR-0007-audio-meter-lease.md); the *shipped* always-on meter (row below) implements the ALSA protocol directly in the engine and bypasses its exclusivity arms for PipeWire. Do not rewrite the reference FSM for PipeWire. |
+| Always-on audio-level meter — SHIPPED, idle + streaming (Todo 21) | `crates/cerastream/src/engine/audio_meter.rs` owns the persistent backend-specific capture-source→`level`→`fakesink` sidecar, hotplug reopen, `unavailable` parking, and stream lifecycle; core plumbing is `crates/cerastream-core/src/preview/{meter_sidecar,audio_meter}.rs`. ALSA keeps ADR-0007's full reservation + acknowledged release/reacquire. PipeWire keeps the same sidecar `Open` while the program opens the same target concurrently, and switches only logical reporting to the unchanged program-tail `level` once PLAYING. Genuine device loss still closes/parks/reopens the sidecar on both arms. The sidecar's error and level messages share one unfiltered bus drain. Publishes the additive **`audio-level` IPC event topic** (`crates/cerastream-ipc/src/audio_level.rs`: owner, source `stable_id`, per-channel RMS/peak dB, floor, `unavailable`, ≤10 Hz, hydration snapshot) on `Event` (`events.rs`), consumed by CeraUI's always-visible meter. PipeWire tests inline in `engine/audio_meter.rs` prove concurrent sidecar+program production, zero handoff calls, and retained demotion. |
+| Idle-meter device selection — delivery-confirmed, not positional (ADR-0007 §10) | `select_idle_candidates` returns every candidate in enumeration order; `AudioMeter::reconcile` demotes one that owns its sidecar for `SILENT_PROBE_WINDOW` (2 s) without delivering a sample and advances to the next. The discriminator is sample DELIVERY, not loudness (`AudioMeterHost::has_produced_level`) — a quiet mic still posts floor levels, an untriggered target posts nothing. ALSA defers swaps while its exclusive lease is mid-handoff or program-owned; PipeWire's sidecar remains independently `IdleMeter`, so delivery confirmation continues while program capture is concurrent. All candidates demoted ⇒ park + re-arm after `SILENT_RETRY_WINDOW` (10 s). A zero-channel `Level` is never published. Only ALSA excludes a whole-launch RESERVED card (§5.2); PipeWire creates no reservation. Selection tests are inline in `engine/audio_meter.rs` against a fake `SidecarFactory`. |
+| Idle-meter device PREFERENCE — the operator's audio-source pick (ADR-0007 §11) | `AudioMeter::set_preferred_device(Option<String>)` + `preferred_first()` stable-sort the operator's card to the HEAD of the §10 candidate list; `AlsaPcmSpec::classify` reduces the preference to a card IDENTITY so `hw:CARD=usbaudio`, `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all name one card. It is a PREFERENCE **layered on top of** §10's delivery confirmation, never a replacement: `reconcile` still demotes a preferred card that owns the handle for `SILENT_PROBE_WINDOW` without clocking a sample, so picking a powered-off receiver still ends on a working card rather than a dead meter. Changing the selection clears every demotion (an explicit operator action re-opens the question for all cards; bounded — a card that still cannot deliver re-demotes in 2 s). A preference naming an absent card is inert. Carried by `reload-config` `audio.meter_device` (schema 0.9.0) because that is the only audio-bearing method that works while IDLE — `switch-audio` answers `cerastream.state.not_streaming` there. THREE wire states: absent = unchanged, `null` = Auto (engine's own pick), string = prefer. Tests inline in `engine/audio_meter.rs` |
 | In-STREAM meter source — the program audio tail (ADR-0007 §13) | The `Active` half of the lease was routed but never fed: the meter went dark for a WHOLE live session (board soak 2026-07-26 — 0 `audio-level` frames across 9m38s while 298 `status` frames flowed on the same socket). `preview/leg.rs::splice_audio_level` keys on a `Role::AudioEncoder` in the encode-tail SPEC, but program audio is built imperatively against the REALIZED pipeline (`engine/audio.rs::build_program_audio`), so it was a permanent no-op — and `note_streaming_level`'s only caller was a test. Now `build_program_audio_tail` splices ONE `level` (`PROGRAM_LEVEL_ELEMENT`, 100 ms) into the SHARED tail, so device/silence/passthrough are all metered and a `fallbackswitch` failover to silence truthfully reads as the floor. The session `bus_loop` — the only party allowed to pop that bus — parses the messages into `StreamingLevelTap` (latest-wins, non-blocking) and `audio_meter_tick` drains it. Streaming levels are attributed to the PROGRAM's card, not the sidecar's (they can differ after a §10 demotion, and CeraUI drops a level whose identity is not the operator's pick). A streaming leg that owns the meter for `STREAMING_LEVEL_TIMEOUT` (2 s) without delivering reports `unavailable` — the mirror of §10, so a genuinely audio-less program is STATED, never silently dark. FSM untouched. Tests: `every_program_audio_shape_carries_the_meter_level_tap` (engine/tests), `the_meter_keeps_delivering_streaming_levels_for_the_whole_session` + `a_streaming_leg_that_delivers_nothing_reports_unavailable_never_silence` (audio_meter_wiring), plus attribution tests inline in `engine/audio_meter.rs` |
 | Capture-source decisions (Cam Link 4K, UVC/DJI H.264) | [`docs/notes/camlink.md`](docs/notes/camlink.md), [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) |
 | VideoSource-id vocabulary (advertise ⇒ accept, alias table) | [`docs/notes/source-id-vocabulary.md`](docs/notes/source-id-vocabulary.md) |
@@ -391,7 +408,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | HAL `supported_source_kinds()` + `bitrate_range` | `crates/cerastream-hal/src/types.rs` — `Capabilities` struct exposes `supported_source_kinds: Vec<SourceKind>` and `bitrate_range: RangeInclusive<u32>`; `PlatformProfile` is the per-board static source of truth |
 | Registry-backed `list_devices()` | `crates/cerastream/src/engine.rs` — `list_devices` wired to `DeviceRegistry` (not hardcoded stubs). The registry is `Arc<std::sync::Mutex<DeviceRegistry>>` (engine `device_registry()` accessor); the daemon STARTS the `GstDeviceMonitor` in `crates/cerastream/src/run.rs` (`DeviceMonitor::start(engine.device_registry(), …)`) so its worker thread commits real hardware into the SAME registry — without that start the list is always empty on-device. The registry snapshot is projected to the wire in ONE batch by `engine::devices::map_devices` so identical product names de-duplicate by stable identity, never enumeration order. |
 | Device naming / transport / stable identity (Todo 20) | `crates/cerastream-core/src/sources/naming.rs` — the PURE UI-identity projection of `DiscoveredDevice` (mirrors `graph::device_selection`): `product_name` (real ALSA card / display name, generic-label filtered, `#N`-deduped by `stable_id`), `transport` (`usb`/`hdmi`/`bluetooth`/`onboard` from driver/bus hints), and `stable_id` (`usb:<vid>:<pid>[:serial|@port]`, NEVER the reorder-fragile node index). Batch entry `resolve_identities(&[DiscoveredDevice])`. Wire enums live in `crates/cerastream-ipc/src/device_class.rs` (`CaptureDeviceKind` + `DeviceTransport`); the three additive `CaptureDevice` fields ride both `list-devices` and the `device` event. Additive/unpublished — the bindings publish + CeraUI consumption is Todo 22. |
-| Physical device identity (`physical_group_id`) — relating a camera to its OWN audio interface | `crates/cerastream-core/src/sources/physical_group.rs` — the sysfs walker + `same_physical_group` comparison helper; sole derivation site is `attach_physical_identity` called from `monitor::to_discovered` (`monitor.rs:296`), and `engine::devices::map_device` COPIES the cached value rather than re-deriving it. Contract: [`docs/adr/ADR-0008-physical-device-identity.md`](docs/adr/ADR-0008-physical-device-identity.md). A sysfs walk (`/sys/class/video4linux/<node>/device`, `/sys/class/sound/card<N>/device` → nearest `idVendor`+`idProduct` ancestor) yields the TOPOLOGY-only key `usb:<sysfs-basename>` (e.g. `usb:5-1`). The serial is NEVER in the key — the board's Osmo ships the placeholder `123456789ABCDEF`, so serial-bearing keys collide across identical units; `hardware_serial` is a separate diagnostic field. `None` for HDMI/onboard/BT/test sources, and a `None` group NEVER auto-matches. SUPPLEMENTS `stable_id` (`naming.rs:190-234` untouched); saved selections stay keyed on `stable_id`. Computed ONCE at discovery in `monitor::to_discovered`, never at projection time (a held libuvc camera has no sysfs node). Characterization fixtures: `crates/cerastream/src/engine/tests/device_projection_snapshots.rs` + `crates/cerastream/tests/fixtures/device-projection/`. Published to consumers in `@ceralive/cerastream` `2026.7.4` (schema `0.10.0`). |
+| Physical device identity (`physical_group_id`) — relating a camera to its OWN audio interface | `crates/cerastream-core/src/sources/physical_group.rs` — the sysfs walker + `same_physical_group` comparison helper; sole derivation site is `attach_physical_identity` called from `monitor::to_discovered` (`monitor.rs:298`), and `engine::devices::map_device` COPIES the cached value rather than re-deriving it. Contract: [`docs/adr/ADR-0008-physical-device-identity.md`](docs/adr/ADR-0008-physical-device-identity.md). A sysfs walk (`/sys/class/video4linux/<node>/device`, `/sys/class/sound/card<N>/device` → nearest `idVendor`+`idProduct` ancestor) yields the TOPOLOGY-only key `usb:<sysfs-basename>` (e.g. `usb:5-1`). The serial is NEVER in the key — the board's Osmo ships the placeholder `123456789ABCDEF`, so serial-bearing keys collide across identical units; `hardware_serial` is a separate diagnostic field. `None` for HDMI/onboard/BT/test sources, and a `None` group NEVER auto-matches. SUPPLEMENTS `stable_id` (`naming.rs:190-234` untouched); saved selections stay keyed on `stable_id`. Computed ONCE at discovery in `monitor::to_discovered`, never at projection time (a held libuvc camera has no sysfs node). Characterization fixtures: `crates/cerastream/src/engine/tests/device_projection_snapshots.rs` + `crates/cerastream/tests/fixtures/device-projection/`. Published to consumers in `@ceralive/cerastream` `2026.7.4` (schema `0.10.0`). |
 | Per-`media_type` mode ladders surviving the libuvc hold | `crates/cerastream-core/src/sources/mode_ladders.rs` — `carry_mode_ladders`, the ladder twin of `carry_physical_identity`. A dual-format camera carries one INDEPENDENT ladder per advertised `media_type` (the Osmo: `image/jpeg` + `video/x-h264` on one `/dev/video1`, selected by `VIDIOC_S_FMT` pixelformat), and `list-devices` splits them back apart in `devices::modes_for` — nothing re-walks v4l2 to answer a projection. That caching is mandatory, not an optimization: board-measured 2026-07-31, while the engine holds the camera through libuvc the node, its `/sys/class/video4linux` entry and the `uvcvideo` binding are ALL gone, so a re-enumeration landing in that window enumerates NO format. Applied at the same two seams as the physical-group carry (`registry::flush_collect` metadata-refresh branch + `held_devices::merge_held`): a fresh observation may UPDATE a ladder, never ERASE one, decided PER MEDIA TYPE so a partial re-read cannot delete the half it did not answer for. Rebuilds `caps_summary` so `kind` and `modes[]` cannot disagree. See "LIBUVC-HELD DEVICES" and "DELIVERABLE MODES". |
 | Post-splice capture-leg failure (bus error → degrade, not a raw toast) | `crates/cerastream/src/engine/capture_rebind/bus_error.rs` (`named_capture_leg_spec` · `attribute_bus_error` · `plan_bus_error` · `CaptureErrorRouter`), wired at `engine/pipeline.rs::bus_loop` + `engine/lifecycle.rs::spawn_threads`; shared writer `Session::degrade_capture_leg` in `capture_rebind.rs`. See "CAPTURE-LEG BUS ERRORS" below |
 | Per-device capture intent | `crates/cerastream/src/engine/capture.rs` + `capture_rebind.rs` — an explicit `start.pipeline` family is retained for the effective selected device only. Non-selected initial and hotplug-rebound fallback legs resolve `Auto` from their own probed caps, so heterogeneous raw + MJPEG registries never force the raw leg through `image/jpeg`. The selected device's construction/resolution error remains fatal; unselected incompatible devices remain skippable. Signal-less readiness keeps the separate degrade policy below. |
@@ -682,8 +699,13 @@ Two coordinated layers plus a schema contract:
   `off` ⇒ probe not run. Probe duration + outcome are reported in `active_encode`.
 - **Schema (additive, 0.5.0)** — `start.video_passthrough`; `active_encode.passthrough`
   + `gop_probe_outcome` + `gop_probe_ms`; `set-bitrate`/`reload-config` result
-  `bitrate_control` + `reason`; `get-capabilities.features` (fail-closed negotiation,
-  `ENGINE_FEATURES = ["video-passthrough"]`). MJPEG/raw/network graphs are UNCHANGED
+  `bitrate_control` + `reason`; `get-capabilities.features` (fail-closed negotiation —
+  `video-passthrough` was the SOLE token at 0.5.0; the set has since grown additively
+  to `ENGINE_FEATURES = ["video-passthrough", "input-mode", "audio-pcm-spec",
+  "pipewire-capture"]`, and the last of those is emitted only when the running
+  configuration supports it — see "PIPEWIRE CAPTURE IS A CONFIGURATION, SO ITS TOKEN
+  IS TOO").
+  MJPEG/raw/network graphs are UNCHANGED
   (decode+encode mandatory). The npm binding is committed but **NOT published**.
 
 Anti-patterns: never passthrough with overlay on or a forced scale/rate change; never
@@ -1234,7 +1256,7 @@ preview (pre-fix: dropped for 12 s). A ~0.8 s transient remains at teardown,
 between the held record being dropped and the registry debounce committing the
 returning node — bounded and self-correcting, deliberately not papered over.
 
-## IDLE AUDIO METER CAPTURE RELEASE AND BUS DRAIN (2026-07-29) [EXISTS]
+## IDLE AUDIO METER CAPTURE RELEASE AND BUS DRAIN (2026-07-29) [EXISTS — BOTH ARMS]
 
 The idle meter had two independent GStreamer failure modes. On `DeviceRemoved`,
 `LeaseAction::ParkUnavailable` emitted `unavailable` but did not close the sidecar,
@@ -1255,7 +1277,14 @@ stale messages from the dead handle cannot revive it. Any future sidecar bus con
 must use that shared drain rather than adding a second filtered pop. This is the
 `419c9d4` handle-release fix plus the `cb60027` bus-drain correction.
 
-## A STREAM LAUNCH RESERVES ITS ALSA CARD (2026-07-30) [EXISTS]
+**Backend scoping: both of these survive on the PipeWire arm.** They are
+signal-truth rules, not exclusivity ones (ADR-0010 §1.1 classifies §5.1 that way).
+PipeWire retires the stream-lifecycle handoff, NOT the honest close/park/reopen on
+a genuine device loss, and a destructive filtered bus read is no safer just because
+the daemon shares the device. Only the reservation/handoff arms below are no-ops on
+PipeWire.
+
+## A STREAM LAUNCH RESERVES ITS ALSA CARD (2026-07-30) [EXISTS — ALSA ONLY]
 
 The ADR-0007 handoff released the idle sidecar before the program graph opened the
 device, synchronously and fail-closed — and starts still failed
@@ -1275,7 +1304,23 @@ the timer was itself the re-acquirer — and the reservation carries a 30 s expi
 the liveness backstop for a caller that dies mid-launch. The FSM is unchanged; this
 is a rule in the layer above it. See ADR-0007 §5.2.
 
-## OPAQUE ALSA PCM SPECS (2026-08-21) [EXISTS]
+`backend = "pipewire"` deliberately does none of this. PipeWire multiplexes the
+selected device, so `AudioMeter::begin_stream` creates no reservation and invokes no
+release handoff; `confirm_stream` selects the program-tail meter logically while the
+sidecar continues polling; stop clears that selection without a reacquire. A genuine
+device removal still closes and parks the sidecar — only stream-lifecycle exclusivity
+is retired. ADR-0010 §1.1 classifies every ADR-0007 rule on the two arms.
+
+## OPAQUE ALSA PCM SPECS (2026-08-21) [EXISTS — ALSA ARM ONLY]
+
+**Backend scoping.** Everything in this section describes `[audio] backend = "alsa"`,
+and it stays the rollback hatch for a Bluetooth microphone: the whole `bluealsa:`
+route, its one-handle lease and its `audio-pcm-spec` gate are untouched and fully
+functional. On the PipeWire arm the same hardware is reached as an ordinary node
+instead (see "PIPEWIRE CAPTURE IS A CONFIGURATION" below), and the one-handle lease
+around an opaque PCM is retired — ADR-0010 §1.1 classifies it exclusivity-only. What
+carries over unchanged is the vocabulary rule: an explicitly named target that does
+not resolve fails typed and never substitutes another device.
 
 `sources::AlsaPcmSpec` is the shared seam for physical ALSA cards versus plugin-defined
 PCM addresses. `Card { device, card_id }` retains the existing stable-card identity
@@ -1315,6 +1360,54 @@ Because the token is the whole contract, a consumer pinned to an older binding w
 `ENGINE_FEATURES` constant predates `audio-pcm-spec` still works — the gate reads the
 wire field, not the constant — and fails **closed** on the minimal-safe fallback rung,
 which carries no `features` at all.
+
+## PIPEWIRE CAPTURE IS A CONFIGURATION, SO ITS TOKEN IS TOO (2026-08-28) [EXISTS]
+
+The section above is the ALSA arm's answer to a Bluetooth microphone: CeraUI hands the
+engine an opaque `bluealsa:` string and the engine never learns what it means. That path
+is **untouched and stays the rollback hatch**. This is the PipeWire arm's answer, and the
+point is that it needed almost nothing.
+
+**A Bluetooth microphone is an ordinary PipeWire node.** It publishes a `node.name` and
+an `object.serial` and no `api.alsa.*` property at all. Todo 25's `pw_identity` matched a
+selection ONLY through ALSA card aliases, so such a node was openable by the graph
+(`target_object()` answered) and yet unreachable from a persisted selection — nothing to
+match on. `resolve_target` now runs two passes over the node list: **card aliases across
+the whole list first**, then a node's **own address** (`node.name`, or `object.serial`).
+That ordering is load-bearing, not cosmetic — a single pass would let registry order
+decide whether a card selection landed on the card that owns it. Everything downstream
+follows from that one function: `monitor::to_discovered` gives a card-less node its
+`node.name` as its `id` (an `object.path` id would NAME the node without being able to
+OPEN it, and the removal chain in `device_id` mirrors it element for element or the node
+could never be evicted), `registry::pipewire_target` resolves it for the program leg, and
+`meter_select` makes it an idle-meter candidate. Persistence is `node.name` ONLY —
+`object.serial` is re-issued per node creation, so persisting it names a different node
+after the next reconnect, while still being accepted as a live address.
+
+**Still no Bluetooth vocabulary anywhere in the engine.** No MAC parsing, no BlueZ or
+D-Bus dependency, no `api.bluez5.*` property key, no re-promote RPC — the rule the
+section above states is intact, and this arm honours it by having nothing to say about
+Bluetooth at all. A card-less node is just a node whose card fields are empty; a network
+or virtual source resolves identically with no further work. (Transport classification is
+deliberately NOT extended either: reading a `bluez5` hint to badge the row `bluetooth`
+would be exactly the vocabulary this forbids. That is CeraUI's call from its own
+registry.)
+
+**The `pipewire-capture` feature token describes the RUNNING configuration.** It is the
+first token that does. `ENGINE_FEATURES` is the CATALOG; `capabilities_impl` filters it
+through `advertised_features(…)`, emitting `pipewire-capture` only when `[audio] backend
+= "pipewire"` AND `graph::audio_backend_available` — the graph builder's OWN factory
+check, deliberately reused rather than re-probed — confirms the image installs
+`pipewiresrc`. A consumer gates fail-closed on the wire array exactly as it does for
+`audio-pcm-spec`, so advertising the catalog unconditionally would invite a call the
+engine refuses: the same failure the token exists to prevent, inverted. `SCHEMA_VERSION`
+does not move — the array is an existing field and the token is a new value in it.
+
+Regression coverage: two-pass resolution and its negative controls
+(`sources::pw_identity`), the id/removal chains and the registry round-trip
+(`sources::monitor`), per-arm candidate selection (`engine::meter_select`), the filter
+both ways plus a real per-arm `get-capabilities` (`engine/tests/general.rs`), and the
+catalog itself (`cerastream-ipc::constants`, mirrored by the TS parity suite).
 
 ## IDLE PREVIEW: POST-PROBE ERRORS + FRAMERATE-AWARE fMP4 FRAGMENTS (2026-07-30) [EXISTS]
 
@@ -1380,7 +1473,7 @@ not represent what the stream would send.
 
 ### Where the geometry comes from
 
-`engine/capture_geometry.rs` holds the last capture geometry the engine RESOLVED.
+`engine/preview_leg/capture_geometry.rs` holds the last capture geometry the engine RESOLVED.
 It is recorded inside `build_session`, immediately after `resolve_session_encode`
 validates the wire params — not after a successful start. Three consequences, all
 deliberate:
@@ -1632,6 +1725,33 @@ see [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md).
 Fixing the underlying VEPU580 H.265 rejection is MPP/kernel work outside this
 repo; this makes it survivable and honest, not absent.
 
+## P0/P1 ARCHITECTURE-REVIEW FIXES (2026-08-28) [EXISTS]
+
+The seven P1 findings in
+[`docs/notes/quality-findings.md`](docs/notes/quality-findings.md) are fixed, one
+commit each. There were no P0s; the two P2 rows stay open as recorded notes. Six
+of the seven change a contract a future change can silently break, so they are
+summarized here rather than only in the register.
+
+| # | What changed | The rule it establishes |
+|---|---|---|
+| F1 | A session-local PRODUCTION counter at the appsink-to-ring boundary now drives the config-change frame leg and `active_encode.frames_emitted`; `GateSample` carries `frames` **and** `egress_frames`. | Production and delivery are two numbers. `FrameLiveness` is the ADR-0009 egress/watchdog signal ONLY — reading it as production made an all-links-down start look like a bad capture configuration. |
+| F2 | `engine::bitrate_bounds` resolves the complete `(min,max)` pair before mutating the session, and publishes it to the 20 ms loop as ONE `AtomicU64`. | A partial bitrate update is judged on the pair it would LEAVE IN FORCE, never on the numbers it happens to carry; both bounds are live, so a min-only reload reaches the running balancer. |
+| F3 | `engine::audio_meter::mode::MeterMode` derives the ADR-0007 §7 row from `resolve_audio_plan`, and every lease-lifecycle call consults it. | `none`/silence takes NO lease, holds no reservation, never owns the meter, and its program-tail samples are suppressed. Only device and embedded rows meter. |
+| F4 | `MeterSidecarPipeline` has an explicit `SidecarState` (`Closed`/`Open`/`ReleaseInFlight(rx)`), and `realize_open` refuses a failed open with `GraphError::NotPlaying`. | A timed-out release RETAINS its receiver and is resumed, never restarted — one effect owner per pipeline. A sidecar whose device never opened is refused at the factory, so it cannot be declared a confirmed owner. |
+| F5 | An IPC connection's dispatch is started (`begin_request`) and polled by its OWN `select!` arm (`drive_inflight`), completed on the loop (`finish_request`). | Events keep flowing during a long RPC. Still exactly ONE dispatch per connection — the inbound arm is guarded on it — so replies stay in request order from the single writer. |
+| F6 | `capture_rebind_tick` is three phases: decide + snapshot under the lock, probe/realize unlocked, commit under a reacquired lock gated on `session_id`. | The engine mutex is never held across a bounded GStreamer probe. A leg realized for a session a `stop`/`change-config` has since replaced is torn back out, not spliced into the live one. |
+
+The seventh (F7) is a strengthening of an existing anti-pattern rather than a new
+contract: capture realization and the capture pre-flight probe now apply
+properties through `graph::properties::apply_properties` like every other
+realizer, so a plugin drift on a capture leg is a typed leg-build failure instead
+of a daemon abort.
+
+None of these was closed on hardware. All seven are proven against fakes and
+injected seams on a dev host — the same basis the findings were derived from —
+and the standing board drills are unaffected and still owed.
+
 ## ANTI-PATTERNS
 
 - **Never let an error posted after the bounded PLAYING probe go unwatched.**
@@ -1657,7 +1777,7 @@ repo; this makes it survivable and honest, not absent.
   (`sources::spec::h264_caps(None, None)` → `None`), so `libuvch264src` negotiates
   against an unconstrained `width=[1,32767]` peer and selects the camera's MAXIMUM
   mode. That is how a 720p operator got a 4K idle capture. The geometry the
-  operator configured is kept in `engine/capture_geometry.rs` — recorded inside
+  operator configured is kept in `engine/preview_leg/capture_geometry.rs` — recorded inside
   `build_session` the moment `resolve_session_encode` validates it, persisted to
   the unit's `StateDirectory` so a reboot does not forget it, and read by the idle
   builder on every build. Assert the CAPSFILTER, never just the resolved
@@ -1754,6 +1874,29 @@ repo; this makes it survivable and honest, not absent.
   drives the real `to_discovered` conversion — a hand-built `PlatformHints` fixture
   cannot catch a key mismatch, which is exactly why the classifier's own unit test
   stayed green while the product was broken.
+- **Never give a card-less PipeWire node its own resolution branch.** A Bluetooth
+  microphone is reachable because `resolve_target` treats a node's own address as an
+  alias — one more pass in one function. A `bluez`-shaped branch (or a `api.bluez5.*`
+  property key, or a MAC parser) would put a device registry that already lives in
+  CeraUI into the engine too, and the engine's whole Bluetooth position is that it has
+  none (see "PIPEWIRE CAPTURE IS A CONFIGURATION").
+- **Never persist a PipeWire `object.serial`.** It is re-issued on every node creation,
+  so a stored serial names whichever node inherited it after the next reconnect — the
+  same trap as a cached `bus:<bus>:<addr>` UVC selector. `node_address()` is `node.name`
+  only; `target_object()` may still FALL BACK to the serial for a live open.
+- **Never advertise the whole `ENGINE_FEATURES` catalog unconditionally, and never gate
+  a consumer on the constant.** A token whose capability depends on how the engine is
+  built and configured is filtered out at request time by `advertised_features(…)`; the
+  wire array is the contract. Emitting `pipewire-capture` on the ALSA arm invites a call
+  the engine refuses, which is the exact failure fail-closed negotiation exists to
+  prevent. Derive the availability half from `graph::audio_backend_available` rather
+  than re-probing the factory, or the token and the graph builder can disagree.
+- **Never accept every audio provider on the PipeWire arm.** `DeviceMonitor` enables
+  all installed providers, so one physical mic can arrive as both `GstAlsaDevice`
+  and `GstPipeWireDevice`. PipeWire audio projection must accept only the
+  `pipewire-proplist` record; ALSA keeps its all-provider behavior and stable-card
+  de-duplication. Apply the same scope to removals or an ALSA-provider event can
+  evict the live PipeWire node.
 - **Never report a v4l2 RANGE bound as a device mode**, and never let a client
   guess the mode of a DV-timings receiver from one. `32768x32768 @ 0/1` is the
   driver saying "ask me later", not a capability. Query the current signal
@@ -1801,7 +1944,31 @@ repo; this makes it survivable and honest, not absent.
   on an unknown property and on an unparseable value. "This element takes this
   property" is a claim about the running image, not a compile-time fact — use the
   checked `graph/properties.rs` path so a mismatched plugin package degrades to a typed
-  `property-failure` instead of killing the engine.
+  `property-failure` instead of killing the engine. This covers the CAPTURE paths too:
+  `realize_capture_leg` and `probe_capture_leg_spec` are a parallel manual realizer and
+  probe, and they each carried their own copy of the unchecked loop until F7.
+- **Never read `FrameLiveness` as "what the pipeline produced".** It advances only
+  after a chunk was DELIVERED (ADR-0009), so with the links down it reads zero on a
+  perfectly healthy graph. The session's own production counter — taken at the
+  appsink-to-ring boundary — is the production number; conflating the two rolled back
+  a good config for a link outage the gate explicitly waives (F1).
+- **Never take a bitrate bound in isolation.** `reload-config` carries `min` and `max`
+  independently, so validity is a property of the pair the session would END UP with.
+  Resolve the complete pair before mutating anything, and publish it as ONE atomic —
+  two atomics let the balancer read a floor and a ceiling nobody asked for together (F2).
+- **Never drive the audio-meter handoff for a stream that opens no ALSA card.** The
+  ADR-0007 §7 rows are different protocols: `none`/silence takes no lease at all. Ask
+  `MeterMode` (derived from `resolve_audio_plan`, the same resolver the builder uses),
+  never "is there a device string" — that question cannot tell embedded audio from
+  silence, and answering it wrongly published a synthetic floor as a real level (F3).
+- **Never await an engine method inside the IPC connection's inbound `select!` arm.**
+  That is the whole connection's event stream, and `change-config` declares a 65 s
+  worst case. Start the dispatch, poll it in its own arm, and keep the one-in-flight
+  guard so replies stay in request order (F5).
+- **Never hold the engine mutex across a bounded GStreamer probe.** The facade is built
+  on short `inner` critical sections — `list-devices`, the watchdog read and every IPC
+  control take the same lock. Snapshot under it, probe outside it, and commit only if
+  the session generation still matches (F6).
 - **Never assume `preview_encode` reaches the idle preview.** It is live-branch only,
   on purpose (encode-session contention); `preview/idle.rs` stays software until the
   release-on-stream-start lease follow-up lands.

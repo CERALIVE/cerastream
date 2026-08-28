@@ -1625,3 +1625,165 @@ fn trivial_idle_pipeline() -> Option<cerastream_core::preview::IdlePreviewPipeli
     });
     cerastream_core::preview::IdlePreviewPipeline::realize(&spec).ok()
 }
+
+/// The rebind tick used to hold the engine mutex across every rejoin's probe —
+/// bounded at `REBIND_PROBE_TIMEOUT` (500 ms) each, processed serially. The facade
+/// is built on short `inner` critical sections, so one returning device blocked
+/// `list-devices`, the watchdog health read, and every IPC control for the whole
+/// window.
+///
+/// The probe is stood in for by a slow test realizer, which is the same seam the
+/// production probe reaches through — so what is timed here is exactly the lock,
+/// not GStreamer.
+#[test]
+fn a_slow_rebind_probe_does_not_block_list_devices_or_the_watchdog() {
+    if gst::init().is_err() {
+        eprintln!("SKIP a_slow_rebind_probe_does_not_block: gstreamer init failed");
+        return;
+    }
+    const PROBE: Duration = Duration::from_millis(400);
+    /// Generous next to `PROBE`: this fails on a HELD lock, never on scheduling.
+    const RESPONSIVE: Duration = Duration::from_millis(200);
+
+    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("USB Capture", "usb")]);
+    let session = engine
+        .build_session(&capture_start_params())
+        .expect("a playable capture start builds");
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.state = StreamState::Streaming;
+    }
+
+    // Degrade the leg so the next tick has a rejoin to probe.
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    engine.capture_rebind_tick();
+    assert!(engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .is_some_and(|s| s.degraded_inputs.iter().any(|d| d == "usb")));
+
+    // The device returns, and its probe is slow.
+    let probing = Arc::new(AtomicBool::new(false));
+    {
+        let probing = Arc::clone(&probing);
+        engine.set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+            probing.store(true, Ordering::SeqCst);
+            std::thread::sleep(PROBE);
+            realize_fake_playable(pipeline, switch, id, index).map(Some)
+        }));
+    }
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("USB Capture", "usb")]);
+
+    let ticker = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || engine.capture_rebind_tick())
+    };
+    let entered = Instant::now();
+    while !probing.load(Ordering::SeqCst) {
+        assert!(
+            entered.elapsed() < Duration::from_secs(5),
+            "the rebind probe never started"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let asked = Instant::now();
+    let devices = engine.list_devices_result();
+    let healthy = engine.watchdog_healthy();
+    let waited = asked.elapsed();
+    assert!(
+        probing.load(Ordering::SeqCst) && !ticker.is_finished(),
+        "the probe finished before the reads were taken; the timing proves nothing"
+    );
+    assert!(
+        waited < RESPONSIVE,
+        "list-devices + the watchdog read waited {waited:?} on a rebind probe holding the engine mutex"
+    );
+    assert!(healthy, "an idle-liveness session reads healthy");
+    assert!(!devices.devices.is_empty(), "the read returned real data");
+
+    ticker.join().expect("the rebind tick finishes");
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("session");
+    assert!(
+        session.legs.iter().any(|l| l.id == "usb"),
+        "and the slow probe's leg still rejoined once it finished"
+    );
+    assert!(
+        !session.degraded_inputs.iter().any(|d| d == "usb"),
+        "the rejoined device is no longer degraded"
+    );
+}
+
+/// The other half of moving the probe out of the lock: an answer that arrives for
+/// a session which has since been replaced must be DISCARDED, not spliced into
+/// whatever is live now.
+#[test]
+fn a_probe_that_outlives_its_session_is_discarded_rather_than_committed() {
+    if gst::init().is_err() {
+        eprintln!("SKIP a_probe_that_outlives_its_session: gstreamer init failed");
+        return;
+    }
+    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("USB Capture", "usb")]);
+    let session = engine
+        .build_session(&capture_start_params())
+        .expect("a playable capture start builds");
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.state = StreamState::Streaming;
+    }
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    engine.capture_rebind_tick();
+
+    // While the probe runs, the session is replaced by a DIFFERENT one — exactly
+    // what a `stop` or a `change-config` does mid-tick.
+    let probing = Arc::new(AtomicBool::new(false));
+    {
+        let probing = Arc::clone(&probing);
+        engine.set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+            probing.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            realize_fake_playable(pipeline, switch, id, index).map(Some)
+        }));
+    }
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("USB Capture", "usb")]);
+    let ticker = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || engine.capture_rebind_tick())
+    };
+    let entered = Instant::now();
+    while !probing.load(Ordering::SeqCst) {
+        assert!(
+            entered.elapsed() < Duration::from_secs(5),
+            "the rebind probe never started"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    {
+        let mut inner = engine.inner.lock();
+        if let Some(session) = inner.session.as_mut() {
+            session.session_id = "cs-replaced".to_string();
+            session.degraded_inputs.clear();
+        }
+    }
+
+    ticker.join().expect("the rebind tick finishes");
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("session");
+    assert!(
+        !session.legs.iter().any(|l| l.id == "usb"),
+        "a leg probed for a superseded session must not be spliced into the live one"
+    );
+}

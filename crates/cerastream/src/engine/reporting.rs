@@ -40,7 +40,7 @@ impl Session {
             passthrough: Some(self.is_passthrough()),
             gop_probe_outcome: Some(self.gop_probe_outcome.to_string()),
             gop_probe_ms: self.gop_probe_ms,
-            frames_emitted: Some(self.liveness.count()),
+            frames_emitted: Some(self.produced.load(Ordering::Relaxed)),
             pipeline_playing: Some(self.is_producing()),
         }
     }
@@ -76,7 +76,8 @@ impl Session {
     pub(crate) fn gate_sample(&self) -> GateSample {
         GateSample {
             playing: self.pipeline.current_state() == gst::State::Playing,
-            frames: self.liveness.count(),
+            frames: self.produced.load(Ordering::Relaxed),
+            egress_frames: self.liveness.count(),
             links_down: self.spool.as_ref().is_some_and(|s| s.is_engaged())
                 || self.reconnect_request.load(Ordering::Relaxed),
         }

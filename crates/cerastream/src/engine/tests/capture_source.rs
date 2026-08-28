@@ -135,10 +135,7 @@ fn explicit_mjpeg_applies_only_to_selected_device_in_mixed_registry() {
         input_mode: None,
     };
 
-    for devices in [
-        vec![raw.clone(), mjpeg.clone()],
-        vec![mjpeg.clone(), raw.clone()],
-    ] {
+    for devices in [vec![raw.clone(), mjpeg.clone()], vec![mjpeg, raw]] {
         let registry = registry_with_all(devices);
         let registered = capture_video_devices(&registry);
         let raw_spec = capture_leg_spec(

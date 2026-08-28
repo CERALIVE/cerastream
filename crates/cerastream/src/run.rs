@@ -82,6 +82,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         Some(uri) => StunConfig::new(uri),
         None => StunConfig::disabled(),
     };
+    let audio_backend = cfg.audio.backend;
     let engine = Arc::new(Engine::new(cfg, platform));
 
     // Feed the engine's device registry from a live GstDeviceMonitor so
@@ -90,14 +91,19 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     // A start failure (no device provider in this environment) degrades to an empty
     // list and never blocks READY=1; the handle is held for the process lifetime and
     // its worker thread is stopped when it drops at shutdown.
-    let device_monitor =
-        match DeviceMonitor::start(engine.device_registry(), MonitorConfig::default()) {
-            Ok(monitor) => Some(monitor),
-            Err(e) => {
-                eprintln!("device monitor unavailable: {e}; list-devices will be empty");
-                None
-            }
-        };
+    let device_monitor = match DeviceMonitor::start(
+        engine.device_registry(),
+        MonitorConfig {
+            audio_backend,
+            ..MonitorConfig::default()
+        },
+    ) {
+        Ok(monitor) => Some(monitor),
+        Err(e) => {
+            eprintln!("device monitor unavailable: {e}; list-devices will be empty");
+            None
+        }
+    };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

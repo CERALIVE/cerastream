@@ -6,7 +6,7 @@
 //! (§9.2, §9.4), and the concurrency stress cases the design has to survive.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -115,7 +115,8 @@ impl Transport for LinkTransport {
         }
     }
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
-        if let Some(block) = *self.send_block.lock() {
+        let block = *self.send_block.lock();
+        if let Some(block) = block {
             thread::sleep(block);
         }
         if self.up.load(Ordering::Acquire) {
@@ -797,7 +798,14 @@ fn the_appsink_only_pushes_and_never_fails_the_pipeline() {
     src.link(&sink).expect("link");
 
     let ring = Arc::new(CatchUpRing::new(4_000, 1 << 20));
-    attach_appsink(&sink, Arc::clone(&ring), Instant::now()).expect("attach");
+    let produced = Arc::new(AtomicU64::new(0));
+    attach_appsink(
+        &sink,
+        Arc::clone(&ring),
+        Arc::clone(&produced),
+        Instant::now(),
+    )
+    .expect("attach");
     pipeline.set_state(gst::State::Playing).expect("playing");
 
     let appsrc = src.dynamic_cast::<gst_app::AppSrc>().expect("appsrc casts");
@@ -811,6 +819,11 @@ fn the_appsink_only_pushes_and_never_fails_the_pipeline() {
         wait_until(Duration::from_secs(2), || ring.stats().retained_chunks == 5),
         "every pushed buffer reached the ring, got {:?}",
         ring.stats()
+    );
+    assert_eq!(
+        produced.load(Ordering::Acquire),
+        5,
+        "the production counter is taken at the appsink, before any link is consulted"
     );
     let _ = pipeline.set_state(gst::State::Null);
 }

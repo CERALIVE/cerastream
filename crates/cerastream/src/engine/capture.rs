@@ -1,14 +1,13 @@
 //! Capture-source resolution (intent -> `InputKind`) and capture-leg assembly,
 //! extracted from the engine facade (E5, no behavior change).
 
-use std::str::FromStr;
-
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
+use cerastream_core::graph::properties::apply_properties;
 use cerastream_core::graph::{
-    self, GraphSpec, LegNormalization, Overrides, SourceKind, VideoCodec,
+    self, GraphError, GraphSpec, LegNormalization, Overrides, SourceKind, VideoCodec,
 };
 use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT};
 use cerastream_hal::{DecoderCodec, HardwareKind};
@@ -107,6 +106,19 @@ pub(crate) fn leg_normalization<'a>(
     }
 }
 
+/// Map a [`GraphError`] raised while applying a capture-leg element's declared
+/// properties onto the engine's typed error.
+///
+/// `Internal`, deliberately, on every variant: a property the running image's
+/// plugin does not expose (or cannot parse) is a claim about the installed
+/// packages, never about the operator's request. That routing matters — it makes
+/// a drifted NON-selected device a skippable leg while the explicitly selected
+/// one still fails the start, which is exactly what the surrounding degrade
+/// policy already does with every other leg-build failure.
+fn capture_property_error(err: GraphError) -> EngineError {
+    EngineError::Internal(format!("capture leg element: {err}"))
+}
+
 /// A realized capture leg: the `fallbackswitch` sink pad it feeds plus the leg's
 /// own source-subtree elements, retained so a mid-stream teardown can bring them
 /// to NULL and drop them from the pipeline on a device vanish.
@@ -127,15 +139,7 @@ pub(crate) fn realize_capture_leg(
     let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len());
     for spec in &leg.elements {
         let element = make_from_spec(spec)?;
-        for (key, value) in &spec.props {
-            if key == "caps" {
-                let parsed = gst::Caps::from_str(value)
-                    .map_err(|e| EngineError::Internal(format!("leg caps '{value}': {e}")))?;
-                element.set_property("caps", &parsed);
-            } else {
-                element.set_property_from_str(key, value);
-            }
-        }
+        apply_properties(&element, spec).map_err(capture_property_error)?;
         pipeline
             .add(&element)
             .map_err(|e| EngineError::Internal(format!("add capture leg element: {e}")))?;
@@ -187,15 +191,7 @@ pub(crate) fn probe_capture_leg_spec(
     let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len() + 1);
     for spec in &leg.elements {
         let element = make(&spec.factory)?;
-        for (key, value) in &spec.props {
-            if key == "caps" {
-                let parsed = gst::Caps::from_str(value)
-                    .map_err(|e| EngineError::Internal(format!("probe caps '{value}': {e}")))?;
-                element.set_property("caps", &parsed);
-            } else {
-                element.set_property_from_str(key, value);
-            }
-        }
+        apply_properties(&element, spec).map_err(capture_property_error)?;
         pipeline
             .add(&element)
             .map_err(|e| EngineError::Internal(format!("add probe element: {e}")))?;
@@ -312,5 +308,87 @@ pub(crate) fn network_leg(intent: CaptureIntent) -> Option<(SourceKind, InputKin
             },
         )),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use cerastream_core::graph::spec::ElementSpec;
+
+    use super::*;
+
+    /// A one-element leg carrying a property `videotestsrc` will refuse. Both
+    /// production paths under test resolve the SAME spec, which is why one fixture
+    /// answers for both.
+    fn leg_with(property: &str, value: &str) -> GraphSpec {
+        let mut leg = GraphSpec::new();
+        leg.push(ElementSpec::new("videotestsrc").prop(property, value));
+        leg
+    }
+
+    fn init() {
+        gst::init().expect("gst init");
+    }
+
+    /// `set_property_from_str` PANICS on a name the element class does not expose,
+    /// and the capture paths reached it directly. A plugin package versioned
+    /// independently of this engine is exactly where that name goes missing, so the
+    /// panic took the whole daemon down instead of failing one leg.
+    #[test]
+    fn an_unknown_property_fails_the_capture_probe_instead_of_aborting_the_daemon() {
+        init();
+        let leg = leg_with("rc-mode", "cbr");
+        assert!(matches!(
+            probe_capture_leg_spec(&leg, Duration::from_millis(50)),
+            Err(EngineError::Internal(_))
+        ));
+    }
+
+    #[test]
+    fn an_unparseable_value_fails_the_capture_probe_instead_of_aborting_the_daemon() {
+        init();
+        let leg = leg_with("pattern", "not-a-pattern");
+        assert!(matches!(
+            probe_capture_leg_spec(&leg, Duration::from_millis(50)),
+            Err(EngineError::Internal(_))
+        ));
+    }
+
+    /// The realize path is the second, independent copy of the same unchecked loop.
+    /// It rejects before it ever asks the switch for a pad, so an `identity` stands
+    /// in for the `fallbackswitch` here.
+    #[test]
+    fn the_realize_path_rejects_a_refused_property_before_touching_the_switch() {
+        init();
+        let pipeline = gst::Pipeline::new();
+        let switch = gst::ElementFactory::make("identity")
+            .build()
+            .expect("identity is a core GStreamer element");
+
+        for leg in [leg_with("rc-mode", "cbr"), leg_with("pattern", "nope")] {
+            assert!(matches!(
+                realize_capture_leg(&pipeline, &switch, &leg, 0),
+                Err(EngineError::Internal(_))
+            ));
+        }
+        assert!(
+            pipeline.children().is_empty()
+                || pipeline
+                    .children()
+                    .iter()
+                    .all(|c| c.factory().is_some_and(|f| f.name() != "videotestsrc")),
+            "a refused element must never reach the program pipeline"
+        );
+    }
+
+    /// The negative control: a property the element really does accept still
+    /// realizes, so the checked seam narrowed nothing.
+    #[test]
+    fn an_accepted_property_still_realizes_and_probes() {
+        init();
+        let leg = leg_with("pattern", "ball");
+        assert!(probe_capture_leg_spec(&leg, Duration::from_millis(500)).is_ok());
     }
 }
