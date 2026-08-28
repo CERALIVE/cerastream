@@ -12,9 +12,10 @@ assert_mutation_fails() {
   local expected=""
   local output
 
-  mkdir -p "$case_dir/.github/workflows" "$case_dir/tests/ci" "$case_dir/ci"
+  mkdir -p "$case_dir/.github/workflows" "$case_dir/tests/ci" "$case_dir/ci/cross"
   cp "$root"/.github/workflows/*.yml "$case_dir/.github/workflows/"
   cp "$root/tests/ci/workflow-cache-contract.sh" "$case_dir/tests/ci/"
+  cp "$root/tests/ci/release-container-contract.py" "$case_dir/tests/ci/"
   cp "$root/tests/ci/gst-plugins-rs-checkout-contract.sh" "$case_dir/tests/ci/"
   cp "$root/tests/ci/release-cache-budget-contract.sh" "$case_dir/tests/ci/"
   cp "$root/tests/ci/actions-cache-quota-contract.sh" "$case_dir/tests/ci/"
@@ -22,6 +23,7 @@ assert_mutation_fails() {
   cp "$root/ci/prepare-gst-plugins-rs-checkout.sh" "$case_dir/ci/" 2>/dev/null || true
   cp "$root/ci/enforce-release-cache-budget.sh" "$case_dir/ci/" 2>/dev/null || true
   cp "$root/ci/enforce-actions-cache-quota.sh" "$case_dir/ci/" 2>/dev/null || true
+  cp "$root"/ci/cross/target-suite* "$case_dir/ci/cross/" 2>/dev/null || true
 
   case "$name" in
     action-v1)
@@ -65,12 +67,47 @@ assert_mutation_fails() {
         "$case_dir/.github/workflows/publish-release.yml"
       expected="triggers must be workflow_dispatch only"
       ;;
+    uncontainerized-build)
+      sed -i '/^    container:$/,+1d' "$case_dir/.github/workflows/publish-release.yml"
+      expected="\`build\` must run in a container"
+      ;;
+    literal-container-suite)
+      sed -i 's|^      image: debian:.*-slim$|      image: debian:bookworm-slim|' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="container image must be"
+      ;;
+    build-without-resolve-suite)
+      sed -i 's|^    needs: \[resolve-suite, calculate-version, cache-maintenance\]$|    needs: [calculate-version, cache-maintenance]|' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="must wait for pre-build cache maintenance"
+      ;;
+    fpm-without-libc-floor)
+      sed -i '/^            --depends "libc6 (>= \${GLIBC_FLOOR})" \\$/d' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="fpm invocation must carry"
+      ;;
+    glibc-gate-skips-the-plugin)
+      sed -i '/libgstfallbackswitch\.so"$/d' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="GLIBC gate must inspect"
+      ;;
+    ungated-publish)
+      sed -i '/^    if: \${{ inputs.publish }}$/d' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="must be gated on the \`publish\` input"
+      ;;
     *)
       echo "unknown mutation: $name" >&2
       exit 1
       ;;
   esac
-  if output="$(bash "$case_dir/tests/ci/workflow-cache-contract.sh" 2>&1)"; then
+  # A mutation may break either contract: the shell one owns cache/permission/
+  # trigger text, the structural one owns containerization and packaging shape.
+  # Rejection by EITHER is a pass; surviving both is the failure.
+  cache_output="$(bash "$case_dir/tests/ci/workflow-cache-contract.sh" 2>&1)" && cache_ok=1 || cache_ok=0
+  structure_output="$(python3 "$case_dir/tests/ci/release-container-contract.py" 2>&1)" && structure_ok=1 || structure_ok=0
+  output="${cache_output}"$'\n'"${structure_output}"
+  if ((cache_ok == 1 && structure_ok == 1)); then
     failures+=("$name")
   elif [[ -n "$expected" && "$output" != *"$expected"* ]]; then
     failures+=("$name (wrong failure)")
@@ -87,6 +124,12 @@ assert_mutation_fails unbudgeted-release-path
 assert_mutation_fails top-level-actions-write
 assert_mutation_fails build-actions-write
 assert_mutation_fails pull-request-trigger
+assert_mutation_fails uncontainerized-build
+assert_mutation_fails literal-container-suite
+assert_mutation_fails build-without-resolve-suite
+assert_mutation_fails fpm-without-libc-floor
+assert_mutation_fails glibc-gate-skips-the-plugin
+assert_mutation_fails ungated-publish
 
 if ((${#failures[@]} > 0)); then
   printf 'mutations unexpectedly passed:\n' >&2

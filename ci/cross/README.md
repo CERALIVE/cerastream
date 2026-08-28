@@ -37,8 +37,44 @@ verifies the tag target and package digest before installation. The release work
 uses the same installer, so native release and cross builds share one provenance source.
 
 [`target-suite.env`](target-suite.env) is the single source for the device Debian suite,
-GLIBC floor, and GStreamer runtime minor. [`../check-glibc-floor.sh`](../check-glibc-floor.sh)
-checks one or more release ELFs and fails if any versioned GLIBC import exceeds that floor.
+its GLIBC floor, its GStreamer runtime minor, and the suite-coupled `gst-plugins-rs` pin.
+[`../check-glibc-floor.sh`](../check-glibc-floor.sh) checks one or more release ELFs and
+fails if any versioned GLIBC import exceeds that floor;
+[`../check-gst-rev.sh`](../check-gst-rev.sh) fails if the plugin tag's minor and
+`GST_RUNTIME_MINOR` disagree, or if any workflow or `ci/` script re-spells the pin as a
+literal. Read the file from shell through
+[`target-suite-lib.sh`](target-suite-lib.sh): `target_suite_declared KEY` for the
+FILE's value (an audit/lockstep read, taken under `env -i` so an exported override
+cannot mask drift) and `target_suite_default KEY` where an already-set environment
+variable should win (how a contract test drives a script with a deliberately wrong pin).
+
+## The RELEASE build runs in the target suite too
+
+The bookworm-parity argument above is not specific to cross-compiling — it applies to
+any host whose userland differs from the device's, and the **native** release lanes were
+the one place that ignored it. `ubuntu-latest` is 24.04 (glibc 2.39) and the device is
+bookworm (2.36), so a natively-linked engine imported symbols the device could not
+resolve.
+
+[`../../.github/workflows/publish-release.yml`](../../.github/workflows/publish-release.yml)
+therefore runs its `build` matrix inside `debian:${TARGET_SUITE}-slim`. The suite reaches
+`container:` through a small `resolve-suite` prepare job that reads `target-suite.env`
+and publishes it as a **job output** — GitHub selects a job's container before the first
+step runs, so a same-job `$GITHUB_ENV` export is structurally too late. Runners stay
+`ubuntu-latest` / `ubuntu-24.04-arm`, so each lane still builds on its native
+architecture; only the userland the compiler links against moves. After the build, the
+GLIBC gate runs over `/usr/bin/cerastream` and the bundled `libgstfallbackswitch.so`, and
+the `.deb` declares `libc6 (>= ${GLIBC_FLOOR})`.
+
+The `cross-aarch64` CI job is unchanged and stays the **cross-compile** check: it proves
+the workspace still builds against an arm64 sysroot and boot-smokes the ELF under QEMU.
+It is not the release path and never was.
+
+A `workflow_dispatch` run with `publish: false` performs the whole of that — version
+calculation, the containerized build, the GLIBC gate, packaging and the artifact smoke —
+and stops before the tag, the GitHub release, and the apt reindex, so pre-release
+validation cannot publish by accident. The `.deb` is still uploaded as a workflow
+artifact, which is what an install smoke consumes.
 
 ## Build it
 

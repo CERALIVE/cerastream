@@ -11,7 +11,14 @@ can make a restored artifact unsafe or stale.
 | `ci.yml` Rust jobs | Cargo and compiled targets | runner OS + job role + `Cargo.lock` | `~/.cargo/registry`, `~/.cargo/git`, `target/` |
 | `ci.yml` aarch64 cross-build | Docker layers | BuildKit GHA backend | `--cache-from type=gha`, `--cache-to type=gha,mode=max` |
 | `publish-bindings.yml` | Bun and Cargo | runner OS + lockfiles | Bun store, Cargo registry/git, `target/` |
-| `publish-release.yml` build matrix | Compressed Cargo dependency stores and reusable release targets | runner OS + arch + Rust compiler fingerprint + `Cargo.lock` + CeraLive SRT pin/installer inputs + gst-plugins-rs tag and immutable commit | `~/.cargo/registry/cache`, `~/.cargo/git/db`; selected workspace/plugin release dependency subdirectories |
+| `ci.yml` fallbackswitch plugin | Plugin build target | runner OS + hash of `ci/cross/target-suite.env` | `/tmp/gst-plugins-rs-target` |
+| `publish-release.yml` build matrix | Compressed Cargo dependency stores and reusable release targets | runner OS + **target suite** + arch + Rust compiler fingerprint + `Cargo.lock` + CeraLive SRT pin/installer inputs + gst-plugins-rs tag and immutable commit | `~/.cargo/registry/cache`, `~/.cargo/git/db`; selected workspace/plugin release dependency subdirectories |
+
+The release matrix runs inside `debian:${TARGET_SUITE}-slim`, so the cache paths
+resolve under the container's `$HOME` (`/github/home`) rather than the runner's. The
+paths are unchanged — `~` expands to whichever `$HOME` the job has — but the suite is
+part of the key, because a suite flip changes the ABI every cached artifact was built
+against.
 
 The release workflow never caches expanded Cargo sources/checkouts, the plugin source
 checkout, or the complete `target/` tree. After artifact upload it measures the complete
@@ -77,12 +84,24 @@ Run the focused contract locally with:
 bash tests/ci/workflow-cache-contract.sh
 bash tests/ci/workflow-cache-mutation-contract.sh
 bash tests/ci/actions-cache-quota-contract.sh
+bash tests/ci/check-glibc-floor-test.sh
+bash ci/check-gst-rev.sh
+python3 tests/ci/release-container-contract.py --self-test
 ```
 
-Both commands run after checkout in the `rust` job of `ci.yml`. The structural contract
-ties exact cache action versions, paths, keys, and executable safeguards to their YAML
-steps; mutation coverage proves that action downgrades, missing release paths, and
-comment-only safeguards fail. It also locks exact release triggers and permission
-ownership. Behavioral shell contracts cover clean authoritative checkout
-reuse/replacement, complete archive budgeting, and least-recently-used repository
-inventory/eviction.
+All of them run after checkout in the `rust` job of `ci.yml` (`check-gst-rev.sh` runs
+in `supply-chain`). The structural contract ties exact cache action versions, paths,
+keys, and executable safeguards to their YAML steps; mutation coverage proves that
+action downgrades, missing release paths, and comment-only safeguards fail. It also
+locks exact release triggers and permission ownership. Behavioral shell contracts cover
+clean authoritative checkout reuse/replacement, complete archive budgeting, and
+least-recently-used repository inventory/eviction.
+
+`release-container-contract.py` is the one gate that parses the workflow as YAML rather
+than as text, because its properties are structural: `container:` has to be attached to
+the build job, its image has to be resolved from `resolve-suite`'s output rather than
+written as a literal suite, both matrix arms have to stay on their native runners, the
+GLIBC gate has to name both shipped ELFs, the fpm call has to carry the libc6 floor, and
+`sign-and-publish` has to stay gated on the `publish` input. `--self-test` mutates the
+parsed document eleven ways and fails if any mutation survives. The mutation harness
+runs both gates and treats rejection by either as a pass.

@@ -5,10 +5,21 @@ name: Publish Release
 # consumes for the device image. CalVer (YYYY.M.PATCH) matches the workspace package
 # version in Cargo.toml and the ceracoder/CeraUI Debian convention.
 #
+# The build runs INSIDE `debian:${TARGET_SUITE}-slim`, not on the runner's own Ubuntu.
+# The device rootfs is Debian bookworm (glibc 2.36); ubuntu-latest is 24.04 (glibc
+# 2.39), so a binary linked on the runner imports symbols the device cannot resolve
+# and `.deb` install/first-boot fails. Same reasoning as ci/cross/Dockerfile.aarch64,
+# which has always cross-built against bookworm for exactly this ABI-drift reason —
+# the native release path was the one place that did not. The runner OS is unchanged
+# (ubuntu-latest / ubuntu-24.04-arm) so each lane still builds on its native arch;
+# only the userland the compiler links against moves.
+#
 # The .deb bundles the cross-built `libgstfallbackswitch.so` from gst-plugins-rs
-# (no distro gstreamer1.0-plugins-rs on bookworm — docs/notes/gst-plugins-packaging.md);
-# the gst-plugins-rs revision is pinned in versions.yaml (gst-plugins-rs.pin) and
-# mirrored by GST_PLUGINS_RS_REV below.
+# (no distro gstreamer1.0-plugins-rs on bookworm — docs/notes/gst-plugins-packaging.md).
+# The suite, its GLIBC floor, and the ABI-matched gst-plugins-rs pin all come from
+# ci/cross/target-suite.env via the `resolve-suite` job below — a workflow `env:`
+# block cannot read a file, and `container:` is selected before any step runs, so a
+# same-job $GITHUB_ENV export is structurally too late.
 
 on:
   workflow_dispatch:
@@ -21,12 +32,11 @@ on:
           - stable
           - beta
         default: stable
-
-env:
-  # ABI-matched to the device GStreamer (1.22 on Debian bookworm). Keep in lockstep
-  # with versions.yaml gst-plugins-rs.pin.
-  GST_PLUGINS_RS_REV: "gstreamer-1.22.12"
-  GST_PLUGINS_RS_COMMIT: "a84bbc66f30573b62871db163c48afef75adf6ec"
+      publish:
+        description: "Publish. Set false to validate only: version + build + glibc gate + package + smoke, no tag, no R2 reindex."
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: ${{ github.workflow }}-release-cache-serialized
@@ -36,6 +46,46 @@ permissions:
   contents: read
 
 jobs:
+  # GitHub picks a job's `container:` BEFORE the first step runs, so the suite cannot
+  # come from a same-job $GITHUB_ENV export — it has to arrive as a job OUTPUT from a
+  # prior job. This is that job, and it is also the only place the pin values are read.
+  resolve-suite:
+    name: Resolve target suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      suite: ${{ steps.suite.outputs.suite }}
+      glibc_floor: ${{ steps.suite.outputs.glibc_floor }}
+      gst_runtime_minor: ${{ steps.suite.outputs.gst_runtime_minor }}
+      gst_plugins_rs_rev: ${{ steps.suite.outputs.gst_plugins_rs_rev }}
+      gst_plugins_rs_commit: ${{ steps.suite.outputs.gst_plugins_rs_commit }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Assert the gst-plugins-rs pin matches the suite
+        run: bash ci/check-gst-rev.sh
+
+      - name: Read ci/cross/target-suite.env
+        id: suite
+        run: |
+          set -euo pipefail
+          source ci/cross/target-suite-lib.sh
+          emit() {
+            value="$(target_suite_declared "$2")"
+            if [ -z "${value}" ]; then
+              echo "::error::ci/cross/target-suite.env does not declare $2"
+              exit 1
+            fi
+            printf '%s=%s\n' "$1" "${value}" >> "$GITHUB_OUTPUT"
+            printf '%s = %s\n' "$2" "${value}"
+          }
+          emit suite                 TARGET_SUITE
+          emit glibc_floor           GLIBC_FLOOR
+          emit gst_runtime_minor     GST_RUNTIME_MINOR
+          emit gst_plugins_rs_rev    GST_PLUGINS_RS_REV
+          emit gst_plugins_rs_commit GST_PLUGINS_RS_COMMIT
+
   calculate-version:
     name: Calculate Version
     runs-on: ubuntu-latest
@@ -103,8 +153,15 @@ jobs:
 
   build:
     name: Build (${{ matrix.arch }})
-    needs: [calculate-version, cache-maintenance]
+    needs: [resolve-suite, calculate-version, cache-maintenance]
     runs-on: ${{ matrix.runner }}
+    # The runner stays native-arch Ubuntu; only the userland the compiler links
+    # against is the device suite. `-slim` because every build dependency below is
+    # installed explicitly — an implicit one is a device dependency nobody declared.
+    container:
+      image: debian:${{ needs.resolve-suite.outputs.suite }}-slim
+    env:
+      DEBIAN_FRONTEND: noninteractive
     strategy:
       matrix:
         include:
@@ -117,22 +174,37 @@ jobs:
             triple: aarch64-linux-gnu
             rust_target: aarch64-unknown-linux-gnu
     steps:
+      # BEFORE checkout: the slim image has no git, and actions/checkout silently
+      # degrades to a REST tarball without it — which would leave no history for
+      # build.rs to stamp the short SHA from, and no `git tag` for anything else.
+      - name: Install container base tooling
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git
+
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           fetch-depth: 0 # build.rs stamps the short git SHA into --version
 
+      # Containerized root: no sudo (the slim image has none, and does not need one).
+      # System GStreamer dev stack for the engine and bundled fallbackswitch. The SRT
+      # headers, pkg-config metadata, and runtime are installed from the
+      # checksum-pinned CERALIVE/srt release in the next step.
+      #
+      # binutils supplies the objdump the GLIBC floor gate reads; libssl-dev is what
+      # `cargo install cargo-c` links its cargo dependency against (the ubuntu-latest
+      # image had it preinstalled, the slim image does not).
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          # System GStreamer dev stack for the engine and bundled fallbackswitch.
-          # The SRT headers, pkg-config metadata, and runtime are installed from
-          # the checksum-pinned CERALIVE/srt release in the next step.
-          sudo apt-get install -y --no-install-recommends \
+          apt-get update
+          apt-get install -y --no-install-recommends \
             build-essential \
             curl \
             git \
             pkg-config \
+            binutils \
+            libssl-dev \
             libgnutls28-dev \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
@@ -143,10 +215,15 @@ jobs:
       - name: Install pinned CeraLive SRT build/runtime contract
         run: ci/cross/install-ceralive-srt.sh "${{ matrix.arch }}"
 
+      # The slim image ships no rustup (ubuntu-latest did, which is why this step
+      # used to be two bare `rustup` calls). $HOME is the container's /github/home,
+      # so the `~/.cargo` cache paths below resolve to the same tree.
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.cargo/bin/rustc" --version
 
       - name: Record Rust toolchain
         id: rust_toolchain
@@ -164,7 +241,7 @@ jobs:
             target/gst-plugins-rs-release/release/.fingerprint
             target/gst-plugins-rs-release/release/build
             target/gst-plugins-rs-release/release/deps
-          key: ${{ runner.os }}-${{ matrix.arch }}-${{ matrix.rust_target }}-cargo-${{ steps.rust_toolchain.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'ci/cross/ceralive-srt.env', 'ci/cross/install-ceralive-srt.sh') }}-${{ env.GST_PLUGINS_RS_REV }}-${{ env.GST_PLUGINS_RS_COMMIT }}
+          key: ${{ runner.os }}-${{ needs.resolve-suite.outputs.suite }}-${{ matrix.arch }}-${{ matrix.rust_target }}-cargo-${{ steps.rust_toolchain.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'ci/cross/ceralive-srt.env', 'ci/cross/install-ceralive-srt.sh') }}-${{ needs.resolve-suite.outputs.gst_plugins_rs_rev }}-${{ needs.resolve-suite.outputs.gst_plugins_rs_commit }}
 
       - name: Build cerastream (release, native ${{ matrix.arch }})
         run: |
@@ -177,6 +254,9 @@ jobs:
         run: ci/cross/verify-srt-provenance.sh
 
       - name: Prepare authoritative gst-plugins-rs checkout
+        env:
+          GST_PLUGINS_RS_REV: ${{ needs.resolve-suite.outputs.gst_plugins_rs_rev }}
+          GST_PLUGINS_RS_COMMIT: ${{ needs.resolve-suite.outputs.gst_plugins_rs_commit }}
         run: bash ci/prepare-gst-plugins-rs-checkout.sh
 
       - name: Cross-build the fallbackswitch plugin (.so) via cargo-c
@@ -195,16 +275,28 @@ jobs:
             "${GPRS_DIR}/stage/usr/lib/${{ matrix.triple }}/gstreamer-1.0/libgstfallbackswitch.so" \
             "${PLUGIN_DIR}/libgstfallbackswitch.so"
 
+      # Both shipped ELFs, not just the engine: the bundled plugin is dlopen'd by the
+      # device's GStreamer, so an over-ceiling import there fails at element load with
+      # no package-manager warning at all. Building in the suite container SHOULD make
+      # this unreachable — the gate exists so that a regression is a red build here
+      # rather than a dead board.
+      - name: Enforce the device GLIBC floor on every shipped ELF
+        run: |
+          ci/check-glibc-floor.sh \
+            build-output/usr/bin/cerastream \
+            "build-output/usr/lib/${{ matrix.triple }}/gstreamer-1.0/libgstfallbackswitch.so"
+
       - name: Install FPM
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ruby-dev gcc g++
-          sudo gem install fpm
+          apt-get update
+          apt-get install -y --no-install-recommends ruby ruby-dev
+          gem install --no-document fpm
 
       - name: Create packages
         env:
           VERSION: ${{ needs.calculate-version.outputs.version }}
           ARCH: ${{ matrix.arch }}
+          GLIBC_FLOOR: ${{ needs.resolve-suite.outputs.glibc_floor }}
         run: |
           mkdir -p dist
 
@@ -231,15 +323,20 @@ jobs:
 
           # The fallbackswitch .so lands on the default GST_PLUGIN_SYSTEM_PATH, so the
           # engine finds it with no GST_PLUGIN_PATH override in cerastream.service.
-          # Depends: srtla + the UVC/DJI source element by its published Debian package
-          # name `gstreamer1.0-libuvch264src` (the GStreamer-plugin convention emitted by
-          # gstlibuvch264src's publish-release.yml — NOT the repo name, which no package
-          # provides) + the GStreamer runtime the live graph needs: -bad (rtmp2sink,
-          # mpegtsmux), -ugly (x264enc generic path). NOT gstreamer1.0-plugins-rs (absent
-          # on bookworm; the fallbackswitch .so is bundled above). The engine dynamically
-          # links libsrt.so.1.5 (ADR-0001), so it depends on the first-party
-          # libsrt1.5-ceralive runtime. That package supplies the GnuTLS-compatible
-          # SONAME alias GStreamer needs and keeps both consumers on one forked ABI.
+          # Depends: the libc floor of the suite this was built in — fpm emits no
+          # libc6 dependency of its own, so without it apt would happily install an
+          # engine whose symbols the device cannot resolve, and the failure would
+          # surface as a service crash-loop instead of a refused install. Plus srtla +
+          # the UVC/DJI source element by its published Debian package name
+          # `gstreamer1.0-libuvch264src` (the GStreamer-plugin convention emitted by
+          # gstlibuvch264src's publish-release.yml — NOT the repo name, which no
+          # package provides) + the GStreamer runtime the live graph needs: -bad
+          # (rtmp2sink, mpegtsmux), -ugly (x264enc generic path). NOT
+          # gstreamer1.0-plugins-rs (absent on bookworm; the fallbackswitch .so is
+          # bundled above). The engine dynamically links libsrt.so.1.5 (ADR-0001), so
+          # it depends on the first-party libsrt1.5-ceralive runtime. That package
+          # supplies the GnuTLS-compatible SONAME alias GStreamer needs and keeps both
+          # consumers on one forked ABI.
           fpm -s dir -t deb \
             -n cerastream \
             -v "${VERSION}" \
@@ -248,6 +345,7 @@ jobs:
             --maintainer "CERALIVE <contact@ceralive.com>" \
             --url "https://github.com/CERALIVE/cerastream" \
             --license "LicenseRef-Proprietary" \
+            --depends "libc6 (>= ${GLIBC_FLOOR})" \
             --depends "gstreamer1.0-libuvch264src" \
             --depends "libsrt1.5-ceralive" \
             --depends "libgstreamer1.0-0" \
@@ -273,6 +371,26 @@ jobs:
           cd dist
           sha256sum "cerastream_${VERSION}_${ARCH}.deb" > "cerastream_${VERSION}_${ARCH}.deb.sha256"
           sha256sum "cerastream_${VERSION}_${ARCH}.tar.gz" > "cerastream_${VERSION}_${ARCH}.tar.gz.sha256"
+
+      # Package-level smoke: read the floor back off the built artifact rather than
+      # trusting that the fpm flag above survived an edit.
+      - name: Smoke the packaged artifact
+        env:
+          VERSION: ${{ needs.calculate-version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          GLIBC_FLOOR: ${{ needs.resolve-suite.outputs.glibc_floor }}
+        run: |
+          deb="dist/cerastream_${VERSION}_${ARCH}.deb"
+          dpkg-deb -I "${deb}"
+          depends="$(dpkg-deb -f "${deb}" Depends)"
+          case "${depends}" in
+            *"libc6 (>= ${GLIBC_FLOOR})"*) ;;
+            *) echo "::error::${deb} does not declare libc6 (>= ${GLIBC_FLOOR})"; exit 1 ;;
+          esac
+          [ "$(dpkg-deb -f "${deb}" Architecture)" = "${ARCH}" ]
+          dpkg-deb -c "${deb}" | grep -q '/usr/bin/cerastream$'
+          dpkg-deb -c "${deb}" | grep -q 'libgstfallbackswitch\.so$'
+          echo "packaged ${deb}: Depends carries libc6 (>= ${GLIBC_FLOOR})"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -308,9 +426,16 @@ jobs:
           CERASTREAM_CACHE_QUOTA_BYTES: "10000000000"
         run: bash ci/enforce-actions-cache-quota.sh
 
+  # VALIDATION MODE STOPS HERE. With `publish: false` everything above still runs —
+  # version calculation, the suite-container build, the GLIBC gate, packaging and the
+  # artifact smoke — and the .deb is still uploaded as a workflow ARTIFACT (which is
+  # what a pre-release install smoke consumes), but no tag is created, nothing reaches
+  # the GitHub release, and no apt reindex is dispatched. Pre-release validation can
+  # therefore never accidentally publish.
   sign-and-publish:
     name: Sign and Publish to R2
-    needs: [calculate-version, build, cache-finalize]
+    if: ${{ inputs.publish }}
+    needs: [resolve-suite, calculate-version, build, cache-finalize]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -348,9 +473,15 @@ jobs:
             streaming engine (the legacy ceracoder was fully retired 2026-06-11 after
             the generic boot-parity profile passed).
 
+            ### Build target
+            Built inside `debian:${{ needs.resolve-suite.outputs.suite }}-slim` on a
+            native-arch runner, so every shipped ELF links the device suite's glibc.
+            The `.deb` declares `libc6 (>= ${{ needs.resolve-suite.outputs.glibc_floor }})`.
+
             ### Bundled plugin
             The `.deb` ships the cross-built `libgstfallbackswitch.so` from
-            `gst-plugins-rs` (`${{ env.GST_PLUGINS_RS_REV }}`) — Debian bookworm has no
+            `gst-plugins-rs` (`${{ needs.resolve-suite.outputs.gst_plugins_rs_rev }}`) —
+            Debian ${{ needs.resolve-suite.outputs.suite }} has no
             `gstreamer1.0-plugins-rs`. See `docs/notes/gst-plugins-packaging.md`.
 
             ### Config migration

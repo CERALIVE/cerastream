@@ -13,12 +13,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  # gst-plugins-rs rev for the `fallbackswitch` element the live graph requires
-  # (no distro package on Ubuntu). Keep in lockstep with versions.yaml
-  # gst-plugins-rs.pin and publish-release.yml.
-  GST_PLUGINS_RS_REV: "gstreamer-1.22.12"
-  GST_PLUGINS_RS_COMMIT: "a84bbc66f30573b62871db163c48afef75adf6ec"
+# There is deliberately no `env:` pin block here. The gst-plugins-rs revision is
+# ABI-matched to the DEVICE suite's GStreamer, so it lives with the suite in
+# ci/cross/target-suite.env and is read by the scripts that use it. A workflow
+# `env:` block cannot read a file, so it could only ever be a second spelling —
+# and a second spelling of an ABI pin is the drift ci/check-gst-rev.sh exists to
+# reject. The plugin caches below key off the file's hash instead.
 
 jobs:
   rust:
@@ -30,10 +30,20 @@ jobs:
       - name: Debian package contract
         run: bash packaging/package-contract.sh
 
-      - name: Workflow cache contract
+      # python3-yaml backs the structural release-workflow lint: `container:` being
+      # attached to the build job (rather than merely present in the file) is a
+      # property only a real YAML parse can assert.
+      - name: Install contract-gate tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
+
+      - name: Workflow, cache, and target-suite contracts
         run: |
           bash tests/ci/workflow-cache-contract.sh
           bash tests/ci/workflow-cache-mutation-contract.sh
+          bash tests/ci/check-glibc-floor-test.sh
+          python3 tests/ci/release-container-contract.py --self-test
 
       # The crates link the SYSTEM GStreamer (pkg-config gstreamer-1.0) and SYSTEM
       # libsrt (pkg-config srt + bindgen FFI, ADR-0001). Dev headers are required
@@ -80,7 +90,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /tmp/gst-plugins-rs-target
-          key: gst-plugins-rs-${{ runner.os }}-${{ env.GST_PLUGINS_RS_REV }}-${{ env.GST_PLUGINS_RS_COMMIT }}
+          key: gst-plugins-rs-${{ runner.os }}-${{ hashFiles('ci/cross/target-suite.env') }}
 
       # The e2e/crash tests drive the REAL live graph, which requires the
       # `fallbackswitch` element. Plain `cargo build` yields a loadable .so
@@ -334,7 +344,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /tmp/gst-plugins-rs-target
-          key: gst-plugins-rs-${{ runner.os }}-${{ env.GST_PLUGINS_RS_REV }}
+          key: gst-plugins-rs-${{ runner.os }}-${{ hashFiles('ci/cross/target-suite.env') }}
 
       - name: Build fallbackswitch plugin (gst-plugins-rs — no Ubuntu package)
         run: ci/build-fallbackswitch.sh
@@ -396,11 +406,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # In-repo guard (Rule D safe — both files live under this checkout): the
-      # fallbackswitch .so is built from GST_PLUGINS_RS_REV in BOTH ci.yml and
-      # publish-release.yml, so a silent drift between them would ship an
-      # ABI-mismatched plugin. Fail closed before the audit if the two disagree.
-      - name: Assert GST_PLUGINS_RS_REV is consistent across workflows
+      # In-repo guard (Rule D safe — every file it reads lives under this checkout):
+      # the bundled fallbackswitch .so links the DEVICE suite's GStreamer, so the
+      # plugin tag and the suite have to move together or the .deb ships an
+      # ABI-mismatched plugin. Fails closed on a tag/suite mismatch and on any
+      # second spelling of the pin outside ci/cross/target-suite.env.
+      - name: Assert the gst-plugins-rs pin has one suite-coupled source
         run: bash ci/check-gst-rev.sh
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1

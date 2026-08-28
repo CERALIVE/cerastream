@@ -222,7 +222,7 @@ assert_no_path "publish-release.yml:build must not cache expanded Cargo git chec
 assert_no_path "publish-release.yml:build must not cache unbounded target/" "$release_cache" target
 assert_no_path "publish-release.yml:build must not cache plugin source checkout" "$release_cache" 'target/gst-plugins-rs'
 assert_key_regex "publish-release.yml:build complete release cache key" "$release_cache" \
-  'runner\.os.*matrix\.arch.*matrix\.rust_target.*rust_toolchain.*fingerprint.*hashFiles.*Cargo\.lock.*ceralive-srt\.env.*install-ceralive-srt\.sh.*GST_PLUGINS_RS_REV.*GST_PLUGINS_RS_COMMIT'
+  'runner\.os.*resolve-suite\.outputs\.suite.*matrix\.arch.*matrix\.rust_target.*rust_toolchain.*fingerprint.*hashFiles.*Cargo\.lock.*ceralive-srt\.env.*install-ceralive-srt\.sh.*resolve-suite\.outputs\.gst_plugins_rs_rev.*resolve-suite\.outputs\.gst_plugins_rs_commit'
 
 checkout_step="$(step_block "$release_workflow" build "Prepare authoritative gst-plugins-rs checkout")"
 assert_executable_command "publish-release.yml:build executable checkout verifier" "$checkout_step" \
@@ -247,7 +247,7 @@ actions_write_jobs="$(awk '/^  [A-Za-z0-9_-]+:/ { job=$1; sub(/:$/, "", job) } $
 [[ "$actions_write_jobs" == $'cache-maintenance\ncache-finalize' ]] || fail "publish-release.yml actions: write must belong only to quota jobs"
 build_block="$(job_block "$release_workflow" build)"
 assert_exact_line "publish-release.yml:build must wait for pre-build cache maintenance" "$build_block" \
-  "    needs: [calculate-version, cache-maintenance]"
+  "    needs: [resolve-suite, calculate-version, cache-maintenance]"
 if [[ "$(grep -c '^          - arch:' <<<"$build_block")" -ne 2 ]]; then
   fail "publish-release.yml:build incoming cache budget requires exactly two matrix lanes"
 fi
@@ -258,7 +258,12 @@ assert_exact_line "publish-release.yml:cache-finalize must run after build failu
   "    if: ${expression_marker}{{ always() }}"
 publish_block="$(job_block "$release_workflow" sign-and-publish)"
 assert_exact_line "publish-release.yml:publish must wait for final cache reconciliation" "$publish_block" \
-  "    needs: [calculate-version, build, cache-finalize]"
+  "    needs: [resolve-suite, calculate-version, build, cache-finalize]"
+resolve_block="$(job_block "$release_workflow" resolve-suite)"
+assert_exact_line "publish-release.yml:resolve-suite must publish the suite as a job output" "$resolve_block" \
+  "      suite: ${expression_marker}{{ steps.suite.outputs.suite }}"
+assert_exact_line "publish-release.yml:build container must resolve the suite from that output" "$build_block" \
+  "      image: debian:${expression_marker}{{ needs.resolve-suite.outputs.suite }}-slim"
 
 if ((${#failures[@]} > 0)); then
   printf 'workflow cache contract failed:\n' >&2
