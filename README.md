@@ -286,8 +286,9 @@ concurrently and every exclusivity arm of that lease is bypassed —
 §1.1 classifies each ADR-0007 rule as exclusivity-only or signal-truth. The section
 is optional and the default is `alsa`, the shipped board-proven path, so the key is
 a rollback hatch rather than a migration toggle. Validate a candidate file with
-`cerastream check-config <path.toml>`; the loader dispatches on the file extension,
-so check a `.toml` copy rather than the `.example` template itself.
+`cerastream check-config <path>`; the loader detects both `.toml` and `.toml.example`
+filenames as TOML, so the `.example` template can be checked directly without copying
+or renaming it.
 
 Shared graph
 templates and `SourceSpec` emit `alsasrc device=` for ALSA or `pipewiresrc
