@@ -26,6 +26,7 @@ pub mod mode_ladders;
 pub mod naming;
 pub mod node_loss;
 pub mod physical_group;
+pub mod pw_identity;
 pub mod reconnect;
 pub mod registry;
 pub mod spec;
@@ -62,6 +63,7 @@ pub use physical_group::{
     carry_physical_identity, physical_group_id, physical_identity, same_physical_group,
     PhysicalIdentity,
 };
+pub use pw_identity::{resolve_target as resolve_pipewire_target, PipeWireNodeIdentity};
 pub use reconnect::{
     drive_source_reconnect, Clock, RealClock, SourceReconnectOutcome, SourceStartAttempt,
     SrtIngestReconnect, SRT_INGEST_RECONNECT_BASE_MS, SRT_INGEST_RECONNECT_MAX_ATTEMPTS,

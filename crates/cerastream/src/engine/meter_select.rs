@@ -6,8 +6,10 @@
 //! these candidates stays there — this module answers "which cards, in what order",
 //! never "which one works".
 
+use cerastream_core::config::AudioBackend;
 use cerastream_core::sources::{
-    resolve_identities, AlsaPcmSpec, DeviceKind, DeviceRegistry, DiscoveredDevice,
+    resolve_identities, resolve_pipewire_target, AlsaPcmSpec, DeviceKind, DeviceRegistry,
+    DiscoveredDevice,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +21,7 @@ pub(super) enum MeterTargetKind {
 /// The idle ALSA device the meter should sample, plus its stable identity.
 pub(super) struct MeterTarget {
     pub(super) device: String,
+    pub(super) capture_target: String,
     pub(super) identity: Option<String>,
     pub(super) kind: MeterTargetKind,
 }
@@ -26,6 +29,7 @@ pub(super) struct MeterTarget {
 impl MeterTarget {
     pub(super) fn opaque(device: String) -> Self {
         Self {
+            capture_target: device.clone(),
             device,
             identity: None,
             kind: MeterTargetKind::Opaque,
@@ -44,7 +48,10 @@ impl MeterTarget {
 /// card can actually deliver samples — a powered-off wireless receiver enumerates and
 /// opens exactly like a live mic — so [`super::audio_meter::AudioMeter::reconcile`] walks this list and
 /// demotes any candidate that owns the handle without producing audio.
-pub(super) fn select_idle_candidates(registry: &DeviceRegistry) -> Vec<MeterTarget> {
+pub(super) fn select_idle_candidates(
+    registry: &DeviceRegistry,
+    backend: AudioBackend,
+) -> Vec<MeterTarget> {
     let devices: Vec<DiscoveredDevice> = registry.list().into_iter().cloned().collect();
     let identities = resolve_identities(&devices);
     devices
@@ -55,8 +62,17 @@ pub(super) fn select_idle_candidates(registry: &DeviceRegistry) -> Vec<MeterTarg
                 return None;
             }
             let card = device.alsa_card_id.as_deref()?;
+            let selection = format!("hw:CARD={card}");
+            let capture_target = match backend {
+                AudioBackend::Alsa => selection.clone(),
+                AudioBackend::Pipewire => {
+                    resolve_pipewire_target(&selection, [device.pipewire_node.as_ref()?])?
+                        .to_string()
+                }
+            };
             Some(MeterTarget {
-                device: format!("hw:CARD={card}"),
+                device: selection,
+                capture_target,
                 identity: identity.stable_id.clone(),
                 kind: MeterTargetKind::Card {
                     card_id: card.to_string(),

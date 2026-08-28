@@ -271,7 +271,7 @@ mod gst_probe {
             config: &MonitorConfig,
             now: Instant,
         ) -> bool {
-            if !config.audio {
+            if !config.uses_alsa_hotplug() {
                 return true;
             }
             let Some(cards) = read_capture_cards() else {

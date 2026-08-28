@@ -109,7 +109,7 @@ fn probe_audio_open_once(
 /// with the stable `audio-device-unavailable:` prefix (the frozen `EngineError`
 /// enum cannot gain a variant within the protocol major; the prefix is the wire
 /// contract CeraUI matches on).
-pub(super) fn audio_device_unavailable(backend: AudioBackend, device: &str) -> EngineError {
+pub(crate) fn audio_device_unavailable(backend: AudioBackend, device: &str) -> EngineError {
     let backend = match backend {
         AudioBackend::Alsa => "ALSA",
         AudioBackend::Pipewire => "PipeWire",

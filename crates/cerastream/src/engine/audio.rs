@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::{properties::apply_properties, AudioCodec, ElementSpec};
-use cerastream_core::sources::{spec::audio_capture_source, AlsaPcmSpec};
+use cerastream_core::sources::{spec::audio_capture_source, AlsaPcmSpec, DeviceRegistry};
 use cerastream_core::switching::{DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS};
 use cerastream_ipc::error::EngineError;
 
@@ -30,7 +30,7 @@ use super::encode::{link, make, make_from_spec, set_audio_delay_signed};
 use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 
-pub(crate) use preflight::probe_audio_open;
+pub(crate) use preflight::{audio_device_unavailable, probe_audio_open};
 
 /// Switch-pad id of the silence companion leg (`switch-audio` targets it, and the
 /// actuator names it on failover).
@@ -42,10 +42,57 @@ type AudioSourceFactory = dyn Fn(&ElementSpec) -> Result<gst::Element, EngineErr
 
 struct DeviceAudioAttach<'a> {
     device_id: &'a str,
-    device: &'a str,
-    backend: AudioBackend,
+    device: &'a ResolvedAudioDevice,
     branch: &'a NetworkAudioBranch,
     delay_ms: i32,
+}
+
+/// One persisted selection resolved onto the backend target used for this open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedAudioDevice {
+    backend: AudioBackend,
+    selection: String,
+    target: String,
+}
+
+impl ResolvedAudioDevice {
+    pub(crate) fn new(backend: AudioBackend, selection: &str, target: &str) -> Self {
+        Self {
+            backend,
+            selection: selection.to_string(),
+            target: target.to_string(),
+        }
+    }
+
+    fn backend(&self) -> AudioBackend {
+        self.backend
+    }
+
+    pub(crate) fn selection(&self) -> &str {
+        &self.selection
+    }
+
+    pub(crate) fn target(&self) -> &str {
+        &self.target
+    }
+}
+
+/// Resolve the unchanged config selection to the backend's live capture target.
+///
+/// PipeWire must find the named card in the registry; an unknown explicit card is
+/// a typed failure and never falls through to another enumerated microphone.
+pub(crate) fn resolve_audio_device(
+    backend: AudioBackend,
+    selection: &str,
+    registry: &DeviceRegistry,
+) -> Result<ResolvedAudioDevice, EngineError> {
+    let target = match backend {
+        AudioBackend::Alsa => selection.to_string(),
+        AudioBackend::Pipewire => registry
+            .pipewire_target(selection)
+            .ok_or_else(|| audio_device_unavailable(backend, selection))?,
+    };
+    Ok(ResolvedAudioDevice::new(backend, selection, &target))
 }
 
 fn realize_audio_source(spec: &ElementSpec) -> Result<gst::Element, EngineError> {
@@ -57,9 +104,6 @@ fn realize_audio_source(spec: &ElementSpec) -> Result<gst::Element, EngineError>
 }
 
 fn program_audio_source_spec(backend: AudioBackend, selection: &str) -> ElementSpec {
-    // Todo 25 resolves the stable hw:CARD=<id> vocabulary to a PipeWire node
-    // serial/name. Until then target-object deliberately receives the explicit
-    // selection unchanged; pipewiresrc asks the daemon registry for that target.
     audio_capture_source(backend, selection)
 }
 
@@ -336,8 +380,7 @@ pub(crate) fn attach_device_audio(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
     device_id: &str,
-    device: &str,
-    backend: AudioBackend,
+    device: &ResolvedAudioDevice,
     branch: &NetworkAudioBranch,
     delay_ms: i32,
 ) -> Result<ProgramAudioBranch, EngineError> {
@@ -347,7 +390,6 @@ pub(crate) fn attach_device_audio(
         DeviceAudioAttach {
             device_id,
             device,
-            backend,
             branch,
             delay_ms,
         },
@@ -369,9 +411,10 @@ fn attach_device_audio_with_factory(
         .add(&switch)
         .map_err(|e| EngineError::Internal(format!("add audio fallbackswitch: {e}")))?;
 
-    let source_spec = program_audio_source_spec(attach.backend, attach.device);
-    let source = source_factory(&source_spec)
-        .map_err(|_| preflight::audio_device_unavailable(attach.backend, attach.device))?;
+    let source_spec = program_audio_source_spec(attach.device.backend(), attach.device.target());
+    let source = source_factory(&source_spec).map_err(|_| {
+        audio_device_unavailable(attach.device.backend(), attach.device.selection())
+    })?;
     pipeline
         .add(&source)
         .map_err(|e| EngineError::Internal(format!("add audio source: {e}")))?;
@@ -393,7 +436,7 @@ fn attach_device_audio_with_factory(
         pipeline: pipeline.clone(),
         switch,
         device_id: attach.device_id.to_string(),
-        device: attach.device.to_string(),
+        device: attach.device.selection().to_string(),
         device_pad,
         silence_pad,
         device_head,
@@ -401,8 +444,11 @@ fn attach_device_audio_with_factory(
         source,
         source_factory,
         active: AudioLeg::Device,
-        rebuild_failure_log: matches!(AlsaPcmSpec::classify(attach.device), AlsaPcmSpec::Opaque(_))
-            .then(FailureLogLimiter::default),
+        rebuild_failure_log: matches!(
+            AlsaPcmSpec::classify(attach.device.selection()),
+            AlsaPcmSpec::Opaque(_)
+        )
+        .then(FailureLogLimiter::default),
     })
 }
 
@@ -439,6 +485,7 @@ mod failure_log_tests {
     use super::*;
 
     use cerastream_core::config::AudioBackend;
+    use cerastream_core::sources::{DiscoveredDevice, NullSink, PipeWireNodeIdentity};
 
     const BACKENDS: [AudioBackend; 2] = [AudioBackend::Alsa, AudioBackend::Pipewire];
 
@@ -502,13 +549,13 @@ mod failure_log_tests {
                 encoder: "opusenc",
                 parser: "opusparse",
             };
+            let resolved = ResolvedAudioDevice::new(backend, "hw:CARD=program", "hw:CARD=program");
             let mut branch = attach_device_audio_with_factory(
                 &pipeline,
                 &mux,
                 DeviceAudioAttach {
                     device_id: "program",
-                    device: "hw:CARD=program",
-                    backend,
+                    device: &resolved,
                     branch: &encoder,
                     delay_ms: 0,
                 },
@@ -543,5 +590,48 @@ mod failure_log_tests {
             assert!(seen.iter().all(|spec| spec.factory == expected_factory));
             let _ = pipeline.set_state(gst::State::Null);
         }
+    }
+
+    #[test]
+    fn unmappable_explicit_pipewire_selection_is_typed_and_never_substituted() {
+        let now = Instant::now();
+        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        registry.observe_added(
+            DiscoveredDevice::audio("Other microphone", "hw:CARD=other")
+                .with_alsa_card_id("other")
+                .with_pipewire_node(PipeWireNodeIdentity {
+                    node_name: Some("alsa_input.other".to_string()),
+                    alsa_card_id: Some("other".to_string()),
+                    ..PipeWireNodeIdentity::default()
+                }),
+            now,
+        );
+        registry.flush(now);
+
+        let error = resolve_audio_device(AudioBackend::Pipewire, "hw:CARD=missing", &registry)
+            .expect_err("an explicit unknown card must fail before preflight");
+
+        assert!(matches!(
+            error,
+            EngineError::ParamsInvalid(ref message)
+                if message == "audio-device-unavailable: PipeWire capture device 'hw:CARD=missing' is busy or unavailable"
+        ));
+        assert_eq!(
+            registry.pipewire_target("hw:CARD=other").as_deref(),
+            Some("alsa_input.other"),
+            "the alternate live node proves substitution was possible but forbidden"
+        );
+    }
+
+    #[test]
+    fn pipewire_program_preserves_an_explicit_opaque_target_verbatim() {
+        let registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        let target = "custom-source:studio-mic";
+
+        let resolved = resolve_audio_device(AudioBackend::Pipewire, target, &registry)
+            .expect("opaque targets do not require a card-registry row");
+
+        assert_eq!(resolved.selection(), target);
+        assert_eq!(resolved.target(), target);
     }
 }

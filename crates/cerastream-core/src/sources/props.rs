@@ -17,6 +17,7 @@
 use gstreamer as gst;
 
 use super::device::{DeviceKind, PlatformHints};
+use super::pw_identity::PipeWireNodeIdentity;
 
 const VIDEO_DRIVER_KEYS: &[&str] = &["v4l2.device.driver", "api.v4l2.cap.driver"];
 const VIDEO_BUS_KEYS: &[&str] = &["v4l2.device.bus_info", "api.v4l2.cap.bus_info"];
@@ -28,7 +29,16 @@ const AUDIO_BUS_KEYS: &[&str] = &["alsa.long_card_name"];
 
 const PATH_KEYS: &[&str] = &["device.path", "api.v4l2.path", "api.alsa.path"];
 const SERIAL_KEYS: &[&str] = &["device.serial", "serial", "api.v4l2.cap.bus_info"];
-const AUDIO_CARD_KEYS: &[&str] = &["alsa.id", "alsa.card_name", "api.alsa.card.name"];
+const AUDIO_CARD_KEYS: &[&str] = &[
+    "api.alsa.card.id",
+    "alsa.id",
+    "alsa.card_name",
+    "api.alsa.card.name",
+];
+
+const PIPEWIRE_CARD_ID_KEYS: &[&str] = &["api.alsa.card.id", "alsa.id"];
+const PIPEWIRE_CARD_NAME_KEYS: &[&str] = &["alsa.card_name", "api.alsa.card.name"];
+const PIPEWIRE_CARD_INDEX_KEYS: &[&str] = &["api.alsa.pcm.card", "alsa.card"];
 
 /// The cross-provider-stable device path — the registry's de-duplication key.
 pub(super) fn device_path(props: Option<&gst::Structure>) -> Option<String> {
@@ -45,6 +55,28 @@ pub(super) fn audio_card_ids(props: Option<&gst::Structure>) -> Vec<String> {
         .iter()
         .filter_map(|key| str_prop(props, key))
         .collect()
+}
+
+pub(super) fn is_pipewire_provider(props: Option<&gst::Structure>) -> bool {
+    props.is_some_and(|props| props.name().as_str() == "pipewire-proplist")
+}
+
+pub(super) fn pipewire_node_identity(
+    props: Option<&gst::Structure>,
+) -> Option<PipeWireNodeIdentity> {
+    let props = props.filter(|_| is_pipewire_provider(props))?;
+    let identity = PipeWireNodeIdentity {
+        node_name: str_prop(Some(props), "node.name"),
+        alsa_card_id: first_str(Some(props), PIPEWIRE_CARD_ID_KEYS),
+        alsa_card_name: first_str(Some(props), PIPEWIRE_CARD_NAME_KEYS),
+        alsa_card_index: first_str(Some(props), PIPEWIRE_CARD_INDEX_KEYS),
+        object_serial: str_prop(Some(props), "object.serial"),
+    };
+    if identity.target_object().is_some() {
+        Some(identity)
+    } else {
+        None
+    }
 }
 
 pub(super) fn platform_hints(

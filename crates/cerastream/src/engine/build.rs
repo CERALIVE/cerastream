@@ -27,8 +27,8 @@ use cerastream_transport::reconnect::ReconnectEpisode;
 use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
 
 use super::audio::{
-    attach_device_audio, attach_silence_audio, probe_audio_open, ProgramAudioBranch,
-    AUDIO_SILENCE_LEG_ID,
+    attach_device_audio, attach_silence_audio, audio_device_unavailable, probe_audio_open,
+    resolve_audio_device, ProgramAudioBranch, AUDIO_SILENCE_LEG_ID,
 };
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::resolve::active_capture_kind;
@@ -394,16 +394,20 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
-                probe_audio_open(backend, &device)?;
+                let resolved = {
+                    let registry = self.device_registry_guard();
+                    resolve_audio_device(backend, &device, &registry)?
+                };
+                probe_audio_open(backend, resolved.target())
+                    .map_err(|_| audio_device_unavailable(backend, resolved.selection()))?;
                 let device_id = audio
                     .and_then(|a| a.device.as_deref())
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
                     .unwrap_or(device.as_str())
                     .to_string();
-                let branch = attach_device_audio(
-                    pipeline, mux, &device_id, &device, backend, &enc, delay_ms,
-                )?;
+                let branch =
+                    attach_device_audio(pipeline, mux, &device_id, &resolved, &enc, delay_ms)?;
                 let active = branch.active_id();
                 Ok((Some(Arc::new(Mutex::new(branch))), Some(active)))
             }

@@ -273,9 +273,11 @@ Audio capture now has an explicit backend seam: `[audio] backend = "alsa" |
 templates and `SourceSpec` emit `alsasrc device=` for ALSA or `pipewiresrc
 target-object=` for PipeWire; the remainder of each audio chain is unchanged. A
 PipeWire selection without the `pipewiresrc` factory fails graph construction with
-the typed `GraphError::AudioBackendUnavailable` and never falls back to ALSA. The
-temporary PipeWire target uses the existing `hw:CARD=...`/opaque selection string;
-stable PipeWire node serial/name mapping belongs to the later device-identity todo.
+the typed `GraphError::AudioBackendUnavailable` and never falls back to ALSA.
+`sources/pw_identity.rs` maps the unchanged persisted vocabulary (`hw:CARD=...`,
+`plughw:...`, bare card ids, and numeric platform defaults) onto the matching live
+PipeWire node's `node.name`, with `object.serial` as the fallback target. Unknown
+cards fail typed; another microphone is never substituted.
 The live program-audio branch uses that same backend source for initial attach and
 three-second preflight through the PipeWire daemon. An explicit selection that has
 no live node fails with the existing `audio-device-unavailable:` prefix; it never
@@ -290,7 +292,15 @@ arms. The in-stream meter still reads the shared program tail's `level` element;
 concurrent sidecar readings prove the idle source but do not overwrite the live
 program source on the wire.
 
-Physical-card discovery treats `/proc/asound` as authoritative for presence. A fresh
+The monitor still enables every installed GStreamer provider. On the PipeWire arm,
+audio projection accepts only `GstPipeWireDevice` records (the
+`pipewire-proplist` namespace), so an installed ALSA provider cannot double-project
+the same microphone; PipeWire's real `DeviceAdded`/`DeviceRemoved` bus messages feed
+the existing registry path. On the ALSA arm all providers remain accepted and the
+stable `hw:CARD=<id>` registry key de-duplicates them. The `/proc/asound` reconciler
+is now ALSA-only and remains intact as the rollback hatch.
+
+On the ALSA backend, physical-card discovery treats `/proc/asound` as authoritative for presence. A fresh
 ALSA provider probe supplies the preferred description, but if opening a busy PCM makes
 the provider omit a kernel-present card, discovery immediately materializes it from the
 procfs card long name and capture PCM address. Restart readiness therefore waits only

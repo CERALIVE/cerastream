@@ -211,6 +211,10 @@ pub struct DiscoveredDevice {
     /// DIAGNOSTIC ONLY — never matched or selected on. Distinct from
     /// [`serial`](Self::serial), GStreamer's udev-style `ID_SERIAL`.
     pub hardware_serial: Option<String>,
+    /// Live PipeWire-node identity for translating the persisted ALSA-card
+    /// vocabulary at open time. Internal discovery metadata only; never projected
+    /// onto the `list-devices` wire shape.
+    pub pipewire_node: Option<super::pw_identity::PipeWireNodeIdentity>,
 }
 
 impl DiscoveredDevice {
@@ -239,6 +243,7 @@ impl DiscoveredDevice {
             alsa_card_id: None,
             physical_group_id: None,
             hardware_serial: None,
+            pipewire_node: None,
         }
     }
 
@@ -303,6 +308,15 @@ impl DiscoveredDevice {
     #[must_use]
     pub fn with_physical_group_id(mut self, physical_group_id: &str) -> Self {
         self.physical_group_id = Some(physical_group_id.to_string());
+        self
+    }
+
+    #[must_use]
+    pub fn with_pipewire_node(
+        mut self,
+        pipewire_node: super::pw_identity::PipeWireNodeIdentity,
+    ) -> Self {
+        self.pipewire_node = Some(pipewire_node);
         self
     }
 }

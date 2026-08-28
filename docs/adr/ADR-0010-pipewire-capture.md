@@ -14,8 +14,10 @@ fails with the existing `audio-device-unavailable:` prefix rather than substitut
 another source. The device↔silence switch and actuator timing are unchanged. The
 meter sidecar now uses the same source seam. On PipeWire it stays open concurrently
 with the program leg; stream launch and stop perform no reservation, release,
-handoff, or reacquire. Device enumeration and stable PipeWire-node identity remain
-in the following todos; this ADR is their target.
+handoff, or reacquire. Stable PipeWire-node identity and provider-driven hotplug are
+implemented: the unchanged persisted card vocabulary resolves to the live node for
+both program and sidecar opens, and the PipeWire arm consumes only PipeWire-provider
+audio devices. Bluetooth-node policy and the hardware drill remain later work.
 
 It does not retract ADR-0007. The lease FSM, its transition table, its generation
 fence and its `audio.mode` matrix all remain the contract for the ALSA backend,
@@ -134,7 +136,7 @@ differs.
 | §5.1 parking closes a failed sidecar and a return performs a real reopen | Signal-truth | Kept for device loss/recovery. Only stream-launch release/reacquire is bypassed; genuine sidecar close/open stays bounded. |
 | §5.1 one unfiltered bus drain for error plus level messages | Signal-truth | Kept unchanged; backend sharing does not make destructive filtered bus reads safe. |
 | §5.2 whole-launch card reservation and acquire-timeout suppression | Exclusivity-only | Retired on PipeWire. No reservation is created, and the sidecar remains open for the whole launch/session/teardown. |
-| §5.3 stable card/opaque target vocabulary and typed absence | Signal-truth | Kept. The selected target still passes through unchanged until stable PipeWire-node resolution lands, and absence still fails typed. |
+| §5.3 stable card/opaque target vocabulary and typed absence | Signal-truth | Kept. Physical-card spellings resolve through `pw_identity` to the matching live node; absence still fails typed and never substitutes another node. Opaque ALSA plugin PCMs remain an ALSA-arm contract; PipeWire Bluetooth nodes are the next todo. |
 | §5.3 one-handle lease around an opaque ALSA PCM | Exclusivity-only | Retained only on the ALSA arm; PipeWire targets are shared daemon nodes. |
 | §6 generation fence for stale acknowledgements | Exclusivity-only | Retained in the ALSA reference FSM; PipeWire emits no handoff acknowledgement to fence. |
 | §7 `audio.mode` truth (`device`, embedded program audio, none/silence) | Signal-truth | Kept. `none` still publishes no synthetic program level; metered rows still use the program tail while live. Only the device row's exclusivity actions differ. |
@@ -142,7 +144,7 @@ differs.
 | §9 lease/FSM table tests | Exclusivity-only | Stay green as the ALSA regression lock; they are not rewritten into a PipeWire machine. |
 | §10 two-second delivery-confirmed demotion and ten-second re-arm | Signal-truth | Kept. The concurrently running sidecar still has to deliver samples; sharing does not make an untriggered node truthful. |
 | §11 operator preference orders candidates but never pins a dead one | Signal-truth | Kept unchanged on both arms. |
-| §12 candidate presence and honest unavailable parking | Signal-truth | Kept. ALSA uses the procfs reconciler; PipeWire-native enumeration replaces that transport in the later identity/hotplug todo. |
+| §12 candidate presence and honest unavailable parking | Signal-truth | Kept. ALSA uses the procfs reconciler; PipeWire uses its GStreamer provider's add/remove bus messages through the existing registry. |
 | §13 program-tail `level`, streaming delivery timeout, and program-device attribution | Signal-truth | Kept unchanged. The in-stream meter still reads the program tail; concurrent sidecar samples never overwrite the streaming source on the wire. |
 
 The hotplug half comes free from the same place. PipeWire enumerates ALSA devices
@@ -150,6 +152,11 @@ through its udev enumeration plugin and its session manager creates and removes
 nodes as devices appear and vanish
 ([PipeWire Audio](https://pipewire.pages.freedesktop.org/pipewire/page_audio.html)),
 which is the watcher `alsadeviceprovider` structurally does not have (ADR-0007 §12).
+The implementation leaves `GstDeviceMonitor`'s all-provider discovery enabled but
+scopes PipeWire-arm AUDIO projection to `pipewire-proplist` devices. Otherwise an
+installed `alsadeviceprovider` and `pipewiredeviceprovider` can project the same mic
+twice. The ALSA arm keeps all providers and de-duplicates on `hw:CARD=<id>`; its
+procfs reconciliation is gated off only when PipeWire is selected.
 
 ### 2. trixie's native 1.4.2, not a backport and not a local build
 
@@ -358,8 +365,9 @@ backend that breaks any of them is not a drop-in and does not ship.
    `hw:CARD=usbaudio`, `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` to one
    card identity (ADR-0007 §11). A device configured before the upgrade must
    resolve to the same physical card after it, with no operator action and no
-   migration step. The PipeWire backend therefore accepts the existing vocabulary
-   and maps it; it does not require the operator to relearn a new one.
+   migration step. `sources/pw_identity.rs` maps that card identity (including
+   numeric `hw:<N>` platform defaults) to the current node's `node.name`, falling
+   back to `object.serial`; the program and meter use the same resolver.
    The opaque-PCM contract is unchanged in shape: an address the backend does not
    classify as a card is still carried through byte-for-byte, and an absent one
    still returns the existing typed `audio-device-unavailable:` failure.

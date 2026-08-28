@@ -84,9 +84,8 @@ pub enum InputKind {
         resolution: Resolution,
         framerate: Framerate,
     },
-    /// Audio capture through the selected backend. The target remains in the
-    /// existing ALSA-address vocabulary until Todo 25 resolves stable PipeWire
-    /// node serials/names.
+    /// Audio capture through the selected backend. Callers translate the existing
+    /// ALSA-card vocabulary to a live PipeWire node target before construction.
     Audio {
         device: String,
         backend: AudioBackend,
@@ -338,10 +337,8 @@ impl SourceSpec {
     }
 }
 
-/// Build the backend-specific capture source while preserving the existing
-/// `hw:CARD=...`/opaque target vocabulary. Todo 25 replaces the PipeWire target
-/// projection with stable node serial/name resolution; until then the configured
-/// value is passed through as `target-object`.
+/// Build the backend-specific capture source from an already-resolved target.
+/// Persisted-selection translation lives in [`super::pw_identity`].
 #[must_use]
 pub fn audio_capture_source(backend: AudioBackend, target: &str) -> ElementSpec {
     match backend {

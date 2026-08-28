@@ -31,6 +31,7 @@ use tokio::sync::Notify;
 
 use cerastream_core::sources::DeliverableModes;
 
+use crate::engine::audio::ResolvedAudioDevice;
 use crate::engine::devices::no_deliverable_verdict;
 
 use super::{
@@ -2068,16 +2069,13 @@ fn program_audio_device_branch_muxes_device_and_silence_legs() {
         parser: "opusparse",
     };
 
-    let mut branch = super::attach_device_audio(
-        &pipeline,
-        &mux,
-        "usbaudio",
-        "default",
+    let device = ResolvedAudioDevice::new(
         cerastream_core::config::AudioBackend::Alsa,
-        &enc,
-        -120,
-    )
-    .expect("device branch builds and links into the program mux");
+        "default",
+        "default",
+    );
+    let mut branch = super::attach_device_audio(&pipeline, &mux, "usbaudio", &device, &enc, -120)
+        .expect("device branch builds and links into the program mux");
 
     // Two switch legs (device + silence) both reach the mux; the a_delay
     // identity carries the initial signed delay for the reload path.
@@ -2140,16 +2138,9 @@ fn opaque_pcm_reaches_program_alsasrc_verbatim() {
         parser: "opusparse",
     };
 
-    let branch = super::attach_device_audio(
-        &pipeline,
-        &mux,
-        pcm,
-        pcm,
-        cerastream_core::config::AudioBackend::Alsa,
-        &enc,
-        0,
-    )
-    .expect("opaque device branch builds");
+    let device = ResolvedAudioDevice::new(cerastream_core::config::AudioBackend::Alsa, pcm, pcm);
+    let branch = super::attach_device_audio(&pipeline, &mux, pcm, &device, &enc, 0)
+        .expect("opaque device branch builds");
     assert_eq!(branch.device(), pcm);
     let mut elements = pipeline.iterate_elements();
     let mut alsasrc = None;
@@ -2213,19 +2204,16 @@ fn every_program_audio_shape_carries_the_meter_level_tap() {
             .build()
             .expect("mpegtsmux");
         pipeline.add(&mux).expect("add mux");
+        let device = ResolvedAudioDevice::new(
+            cerastream_core::config::AudioBackend::Alsa,
+            "default",
+            "default",
+        );
         match shape {
             "device" => {
-                super::attach_device_audio(
-                    &pipeline,
-                    &mux,
-                    "usbaudio",
-                    "default",
-                    cerastream_core::config::AudioBackend::Alsa,
-                    &enc,
-                    0,
-                )
-                .map(|_| ())
-                .expect("device branch builds");
+                super::attach_device_audio(&pipeline, &mux, "usbaudio", &device, &enc, 0)
+                    .map(|_| ())
+                    .expect("device branch builds");
             }
             _ => super::attach_silence_audio(&pipeline, &mux, &enc, 0)
                 .expect("silence branch builds"),

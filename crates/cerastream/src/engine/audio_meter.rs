@@ -212,7 +212,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
 
     pub(crate) fn tick(&mut self, registry: &DeviceRegistry, now: Instant) -> Vec<Event> {
         self.expire_reservation(now);
-        let mut candidates = select_idle_candidates(registry);
+        let mut candidates = select_idle_candidates(registry, self.backend);
         self.preferred_first(&mut candidates);
         self.resolve_streaming_identity(&candidates);
         self.reconcile(&candidates, now);
@@ -414,11 +414,11 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 }
             }
             (Some(t), Some(live)) if live.host.is_idle_stable() => {
-                self.live = self.build_live(&t.device, t.identity.clone(), now);
+                self.live = self.build_live(t, now);
             }
             (Some(_), Some(_)) => {}
             (Some(t), None) => {
-                self.live = self.build_live(&t.device, t.identity.clone(), now);
+                self.live = self.build_live(t, now);
             }
             (None, Some(live)) if live.host.is_idle_stable() => {
                 live.host.on_device_removed(now);
@@ -434,23 +434,18 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// Every meter-side capture open funnels through here, which is why the reservation
     /// is enforced here too rather than only at the call sites: one future selection
     /// path that forgets the check would silently restore the launch race.
-    fn build_live(
-        &mut self,
-        device: &str,
-        identity: Option<String>,
-        now: Instant,
-    ) -> Option<Live<F::Sidecar>> {
-        if self.is_reserved(device) {
+    fn build_live(&mut self, target: &MeterTarget, now: Instant) -> Option<Live<F::Sidecar>> {
+        if self.is_reserved(&target.device) {
             return None;
         }
-        let sidecar = self.factory.open(self.backend, device)?;
-        let mut host = AudioMeterHost::new(sidecar, identity);
+        let sidecar = self.factory.open(self.backend, &target.capture_target)?;
+        let mut host = AudioMeterHost::new(sidecar, target.identity.clone());
         if self.concurrent_stream_active {
             host.set_concurrent_streaming(true, now);
         }
         Some(Live {
             host,
-            device: device.to_string(),
+            device: target.device.clone(),
             owning_since: None,
         })
     }
@@ -477,7 +472,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use cerastream_core::sources::{DiscoveredDevice, NullSink};
+    use cerastream_core::sources::{DiscoveredDevice, NullSink, PipeWireNodeIdentity};
     use cerastream_core::{config::AudioBackend, preview::AudioLevel};
     use cerastream_ipc::events::MeterOwner as WireOwner;
 
@@ -725,8 +720,15 @@ mod tests {
     fn registry(cards: &[(&str, &str)], now: Instant) -> DeviceRegistry {
         let mut r = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
         for (id, card) in cards {
+            let selection = format!("hw:CARD={card}");
             r.observe_added(
-                DiscoveredDevice::audio(card, id).with_alsa_card_id(card),
+                DiscoveredDevice::audio(card, id)
+                    .with_alsa_card_id(card)
+                    .with_pipewire_node(PipeWireNodeIdentity {
+                        node_name: Some(selection),
+                        alsa_card_id: Some((*card).to_string()),
+                        ..PipeWireNodeIdentity::default()
+                    }),
                 now,
             );
         }
@@ -950,6 +952,50 @@ mod tests {
             vec![DEAD.to_string(), LIVE.to_string()],
             "the silent candidate is still demoted before the delivering one wins"
         );
+    }
+
+    #[test]
+    fn pipewire_sidecar_opens_the_resolved_node_while_retaining_card_identity() {
+        const SELECTION: &str = "hw:CARD=DJIPocket3";
+        const TARGET: &str = "alsa_input.usb-DJI_Pocket3.analog-stereo";
+        let now = Instant::now();
+        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        registry.observe_added(
+            DiscoveredDevice::audio("DJI Pocket 3", SELECTION)
+                .with_alsa_card_id("DJIPocket3")
+                .with_pipewire_node(PipeWireNodeIdentity {
+                    node_name: Some(TARGET.to_string()),
+                    alsa_card_id: Some("DJIPocket3".to_string()),
+                    ..PipeWireNodeIdentity::default()
+                }),
+            now,
+        );
+        registry.flush(now);
+        let factory = FakeFactory::default().with(TARGET, Card::Producing);
+        let (mut meter, opened) = meter_with_backend(factory, AudioBackend::Pipewire);
+
+        meter.tick(&registry, now);
+
+        assert_eq!(&*opened.borrow(), &[TARGET.to_string()]);
+        assert_eq!(
+            meter.live.as_ref().map(|live| live.device.as_str()),
+            Some(SELECTION),
+            "reporting and preferences retain the persisted card vocabulary"
+        );
+    }
+
+    #[test]
+    fn pipewire_preserves_an_explicit_opaque_target_verbatim() {
+        const TARGET: &str = "custom-source:studio-mic";
+        let now = Instant::now();
+        let registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        let factory = FakeFactory::default().with(TARGET, Card::Producing);
+        let (mut meter, opened) = meter_with_backend(factory, AudioBackend::Pipewire);
+        meter.set_preferred_device(Some(TARGET.to_string()));
+
+        meter.tick(&registry, now);
+
+        assert_eq!(&*opened.borrow(), &[TARGET.to_string()]);
     }
 
     #[test]

@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+use crate::config::AudioBackend;
+
 #[path = "initial_enumeration.rs"]
 mod initial_enumeration;
 use self::initial_enumeration::InitialEnumeration;
@@ -18,7 +20,10 @@ use super::alsa_hotplug::AlsaHotplug;
 use super::device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice};
 use super::event::EventSink;
 use super::physical_group;
-use super::props::{audio_card_ids, device_path, device_serial, platform_hints, str_prop};
+use super::props::{
+    audio_card_ids, device_path, device_serial, is_pipewire_provider, pipewire_node_identity,
+    platform_hints, str_prop,
+};
 use super::registry::DeviceRegistry;
 
 /// ALSA card ids that are never valid program inputs (onboard HDMI/DP/codec
@@ -40,6 +45,8 @@ pub const AUDIO_CARD_EXCLUDES: &[&str] = &[
 pub struct MonitorConfig {
     pub video: bool,
     pub audio: bool,
+    /// Capture backend whose provider semantics govern audio projection/hotplug.
+    pub audio_backend: AudioBackend,
     /// Lowercased ALSA card ids to drop (defaults to [`AUDIO_CARD_EXCLUDES`]).
     pub audio_excludes: Vec<String>,
     /// Bus poll / registry flush cadence.
@@ -51,6 +58,7 @@ impl Default for MonitorConfig {
         Self {
             video: true,
             audio: true,
+            audio_backend: AudioBackend::Alsa,
             audio_excludes: AUDIO_CARD_EXCLUDES
                 .iter()
                 .map(|s| s.to_ascii_lowercase())
@@ -65,6 +73,17 @@ impl MonitorConfig {
         card_ids
             .iter()
             .any(|id| self.audio_excludes.contains(&id.to_ascii_lowercase()))
+    }
+
+    fn accepts_audio_provider(&self, props: Option<&gst::Structure>) -> bool {
+        match self.audio_backend {
+            AudioBackend::Alsa => true,
+            AudioBackend::Pipewire => is_pipewire_provider(props),
+        }
+    }
+
+    pub(super) fn uses_alsa_hotplug(&self) -> bool {
+        self.audio && matches!(self.audio_backend, AudioBackend::Alsa)
     }
 }
 
@@ -265,6 +284,9 @@ pub(super) fn to_discovered(
 ) -> Option<DiscoveredDevice> {
     let kind = device_kind(device)?;
     let props = device.properties();
+    if kind == DeviceKind::Audio && !config.accepts_audio_provider(props.as_ref()) {
+        return None;
+    }
 
     let card_ids = audio_card_ids(props.as_ref());
     if kind == DeviceKind::Audio && config.is_excluded_audio(&card_ids) {
@@ -276,16 +298,24 @@ pub(super) fn to_discovered(
         None
     };
 
-    let path = device_path(props.as_ref());
+    let pipewire_node = pipewire_node_identity(props.as_ref());
+    let path = pipewire_node
+        .as_ref()
+        .and_then(|node| node.persisted_device())
+        .or_else(|| device_path(props.as_ref()));
     let object_path = str_prop(props.as_ref(), "object.path");
     let serial = device_serial(props.as_ref());
     let display_name = device.display_name().to_string();
 
-    let id = path
-        .clone()
-        .or_else(|| object_path.clone())
-        .or_else(|| serial.clone())
-        .unwrap_or_else(|| display_name.clone());
+    let id = if kind == DeviceKind::Audio {
+        alsa_card_id.as_ref().map(|card| format!("hw:CARD={card}"))
+    } else {
+        None
+    }
+    .or_else(|| path.clone())
+    .or_else(|| object_path.clone())
+    .or_else(|| serial.clone())
+    .unwrap_or_else(|| display_name.clone());
 
     let caps_entries = device
         .caps()
@@ -307,15 +337,29 @@ pub(super) fn to_discovered(
         alsa_card_id,
         physical_group_id: None,
         hardware_serial: None,
+        pipewire_node,
     }))
 }
 
 /// The de-dup id only, for removal (avoids re-summarizing caps).
-fn device_id(device: &gst::Device, _config: &MonitorConfig) -> Option<String> {
+fn device_id(device: &gst::Device, config: &MonitorConfig) -> Option<String> {
     let props = device.properties();
     let display_name = device.display_name().to_string();
+    let kind = device_kind(device)?;
+    if kind == DeviceKind::Audio && !config.accepts_audio_provider(props.as_ref()) {
+        return None;
+    }
+    let card_id = (kind == DeviceKind::Audio)
+        .then(|| audio_card_ids(props.as_ref()))
+        .and_then(|ids| ids.into_iter().find(|id| !id.is_empty()));
+    let pipewire_path = pipewire_node_identity(props.as_ref())
+        .as_ref()
+        .and_then(|node| node.persisted_device());
     Some(
-        device_path(props.as_ref())
+        card_id
+            .map(|card| format!("hw:CARD={card}"))
+            .or(pipewire_path)
+            .or_else(|| device_path(props.as_ref()))
             .or_else(|| str_prop(props.as_ref(), "object.path"))
             .or_else(|| device_serial(props.as_ref()))
             .unwrap_or(display_name),
@@ -610,6 +654,112 @@ mod tests {
             Some("rk_hdmirx")
         );
         assert_eq!(device_transport(&discovered), Some(Transport::Hdmi));
+    }
+
+    fn alsa_provider_audio_device() -> gst::Device {
+        gst::init().expect("gst init");
+        let props = gst::Structure::builder("alsa-proplist")
+            .field("device.api", "alsa")
+            .field("alsa.id", "DJIPocket3")
+            .field("alsa.card_name", "DJI Pocket 3")
+            .field("alsa.driver_name", "snd_usb_audio")
+            .build();
+        FakeDevice::build(
+            "DJI Pocket 3",
+            "Audio/Source",
+            &gst::Caps::builder("audio/x-raw").build(),
+            &props,
+        )
+    }
+
+    fn pipewire_provider_audio_device() -> gst::Device {
+        gst::init().expect("gst init");
+        let props = gst::Structure::builder("pipewire-proplist")
+            .field("device.api", "alsa")
+            .field("api.alsa.card.id", "DJIPocket3")
+            .field("alsa.card_name", "DJI Pocket 3")
+            .field("api.alsa.pcm.card", "5")
+            .field("node.name", "alsa_input.usb-DJI_Pocket3.analog-stereo")
+            .field("object.serial", "71")
+            .build();
+        FakeDevice::build(
+            "DJI Pocket 3 Analog Stereo",
+            "Audio/Source",
+            &gst::Caps::builder("audio/x-raw").build(),
+            &props,
+        )
+    }
+
+    fn dual_provider_projection(backend: crate::config::AudioBackend) -> (usize, usize) {
+        let config = MonitorConfig {
+            video: false,
+            audio_backend: backend,
+            ..MonitorConfig::default()
+        };
+        let devices = [
+            alsa_provider_audio_device(),
+            pipewire_provider_audio_device(),
+        ];
+        let discovered: Vec<_> = devices
+            .iter()
+            .filter_map(|device| to_discovered(device, &config))
+            .collect();
+        let accepted = discovered.len();
+        let sink = Arc::new(CollectingSink::default());
+        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, sink);
+        let now = Instant::now();
+        for device in discovered {
+            registry.observe_added(device, now);
+        }
+        registry.flush(now);
+        (accepted, registry.len())
+    }
+
+    #[test]
+    fn one_physical_audio_device_projects_once_per_backend_with_dual_providers() {
+        let alsa = dual_provider_projection(crate::config::AudioBackend::Alsa);
+        let pipewire = dual_provider_projection(crate::config::AudioBackend::Pipewire);
+
+        assert_eq!(alsa, (2, 1), "ALSA keeps all providers, then de-duplicates");
+        assert_eq!(
+            pipewire,
+            (1, 1),
+            "PipeWire accepts only its provider's node and projects it once"
+        );
+    }
+
+    #[test]
+    fn pipewire_provider_add_remove_drives_the_existing_registry_path() {
+        let config = MonitorConfig {
+            video: false,
+            audio_backend: AudioBackend::Pipewire,
+            ..MonitorConfig::default()
+        };
+        let device = pipewire_provider_audio_device();
+        let now = Instant::now();
+        let mut registry =
+            DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(CollectingSink::default()));
+
+        let added = to_discovered(&device, &config).expect("PipeWire node is accepted");
+        let id = device_id(&device, &config).expect("removal resolves the same id");
+        assert_eq!(added.id, id);
+        registry.observe_added(added, now);
+        registry.flush(now);
+        assert_eq!(registry.len(), 1);
+
+        registry.observe_removed(&id, now);
+        registry.flush(now);
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn procfs_reconciliation_is_an_alsa_only_rollback_hatch() {
+        assert!(MonitorConfig::default().uses_alsa_hotplug());
+        assert!(!MonitorConfig {
+            audio_backend: AudioBackend::Pipewire,
+            ..MonitorConfig::default()
+        }
+        .uses_alsa_hotplug());
     }
 
     /// The caps the SoC HDMI-RX actually advertises are v4l2 RANGES, which
