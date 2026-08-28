@@ -89,10 +89,52 @@ impl ConfigFormat {
     /// ceracoder INI (the native format owns the only reserved extension).
     #[must_use]
     pub fn detect(path: &Path) -> Self {
-        match path.extension().and_then(|e| e.to_str()) {
-            Some(ext) if ext.eq_ignore_ascii_case("toml") => ConfigFormat::Toml,
-            _ => ConfigFormat::Ini,
+        let has_toml_extension = |candidate: &Path| {
+            candidate
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        };
+
+        if has_toml_extension(path)
+            || path
+                .file_stem()
+                .map(Path::new)
+                .is_some_and(has_toml_extension)
+        {
+            ConfigFormat::Toml
+        } else {
+            ConfigFormat::Ini
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConfigFormat, Path};
+
+    #[test]
+    fn detects_toml_and_toml_suffixes_without_changing_legacy_defaults() {
+        // Given representative config filenames,
+        // When their format is detected,
+        // Then TOML names use the native parser and all other names remain INI.
+        assert_eq!(
+            ConfigFormat::detect(Path::new("foo.toml")),
+            ConfigFormat::Toml
+        );
+        assert_eq!(
+            ConfigFormat::detect(Path::new("foo.toml.example")),
+            ConfigFormat::Toml
+        );
+        assert_eq!(
+            ConfigFormat::detect(Path::new("foo.ini")),
+            ConfigFormat::Ini
+        );
+        assert_eq!(ConfigFormat::detect(Path::new("foo")), ConfigFormat::Ini);
+        assert_eq!(
+            ConfigFormat::detect(Path::new("foo.conf")),
+            ConfigFormat::Ini
+        );
     }
 }
 
