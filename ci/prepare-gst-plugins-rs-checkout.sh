@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${GST_PLUGINS_RS_REV:-}" || -z "${GST_PLUGINS_RS_COMMIT:-}" ]]; then
+  # shellcheck source=ci/cross/target-suite-lib.sh
+  source "${here}/cross/target-suite-lib.sh"
+  GST_PLUGINS_RS_REV="$(target_suite_default GST_PLUGINS_RS_REV)"
+  GST_PLUGINS_RS_COMMIT="$(target_suite_default GST_PLUGINS_RS_COMMIT)"
+fi
+
 : "${GST_PLUGINS_RS_REV:?GST_PLUGINS_RS_REV must be set}"
 : "${GST_PLUGINS_RS_COMMIT:?GST_PLUGINS_RS_COMMIT must be set}"
 

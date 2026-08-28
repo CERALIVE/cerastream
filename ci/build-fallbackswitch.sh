@@ -7,11 +7,21 @@ set -euo pipefail
 # and the `boot-parity-generic` job — keep the single source of truth here so the
 # pinned revision and build flags can never drift between the two callers.
 #
-# Reads GST_PLUGINS_RS_REV from the environment (set once in ci.yml `env:`, kept in
-# lockstep with versions.yaml gst-plugins-rs.pin and publish-release.yml). Appends
-# GST_PLUGIN_PATH to $GITHUB_ENV so later steps in the same job load the freshly
-# built element. The target dir matches the `actions/cache` path in ci.yml so a warm
-# cache makes the rebuild incremental.
+# The pinned revision is READ, not repeated: it defaults from ci/cross/target-suite.env
+# (the one suite-coupled pin — the fallbackswitch .so links the target suite's
+# GStreamer, so tag and suite move together). An already-set environment variable
+# still wins, which is what lets a contract test drive a deliberately wrong pin.
+# Appends GST_PLUGIN_PATH to $GITHUB_ENV so later steps in the same job load the
+# freshly built element. The target dir matches the `actions/cache` path in ci.yml
+# so a warm cache makes the rebuild incremental.
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${GST_PLUGINS_RS_REV:-}" || -z "${GST_PLUGINS_RS_COMMIT:-}" ]]; then
+  # shellcheck source=ci/cross/target-suite-lib.sh
+  source "${here}/cross/target-suite-lib.sh"
+  GST_PLUGINS_RS_REV="$(target_suite_default GST_PLUGINS_RS_REV)"
+  GST_PLUGINS_RS_COMMIT="$(target_suite_default GST_PLUGINS_RS_COMMIT)"
+fi
 
 : "${GST_PLUGINS_RS_REV:?GST_PLUGINS_RS_REV must be set}"
 : "${GST_PLUGINS_RS_COMMIT:?GST_PLUGINS_RS_COMMIT must be set}"

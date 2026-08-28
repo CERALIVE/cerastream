@@ -216,9 +216,9 @@ workspace lint table (`Cargo.toml [workspace.lints.clippy]`, thresholds in
 the workflow is accepted. Every job that installs Bun caches `~/.bun/install/cache`
 with a key containing the runner OS and `bindings/typescript/bun.lock`. Rust build jobs
 cache `~/.cargo/registry`, `~/.cargo/git`, and `target/` with a Cargo.lock-derived key.
-The release matrix additionally includes architecture, the active Rust compiler
-fingerprint, the CeraLive SRT pin/installer inputs, and the gst-plugins-rs tag plus
-immutable commit. It caches only Cargo's compressed registry archives/git databases and
+The release matrix additionally includes the **target suite**, architecture, the active
+Rust compiler fingerprint, the CeraLive SRT pin/installer inputs, and the gst-plugins-rs
+tag plus immutable commit. It caches only Cargo's compressed registry archives/git databases and
 reusable release dependency subdirectories. The complete Cargo-plus-target archive is
 capped at 1 GB per lane. Release runs are repository-serialized and enforce a 7 GB
 least-recently-used inventory ceiling before and after the two-lane matrix, reserving at
@@ -235,6 +235,67 @@ permission broadening, including any `pull_request` release trigger.
 
 See [`docs/notes/ci-cache-contract.md`](docs/notes/ci-cache-contract.md) for the
 workflow inventory and verification commands.
+
+## THE RELEASE `.deb` IS BUILT IN THE TARGET SUITE [EXISTS]
+
+`ci/cross/target-suite.env` is the ONE place the device target is spelled:
+`TARGET_SUITE`, `GLIBC_FLOOR`, `GST_RUNTIME_MINOR`, and the suite-coupled
+`GST_PLUGINS_RS_REV`/`GST_PLUGINS_RS_COMMIT`. A trixie flip edits that file and
+nothing else. Read it from shell through `ci/cross/target-suite-lib.sh` —
+`target_suite_declared` for an audit read (taken under `env -i`, so an exported
+override cannot mask drift) and `target_suite_default` where an already-set
+environment variable should win.
+
+**Why the release build moved into a container.** `ci/cross/Dockerfile.aarch64` has
+always cross-built against `debian:bookworm-slim` because the device rootfs is
+bookworm and header/runtime ABI drift is real. That argument was never specific to
+cross-compiling — it applies to any host whose userland differs from the device's —
+and the **native** release lanes were the one place that ignored it. `ubuntu-latest`
+is 24.04 (glibc 2.39) against a 2.36 device, so the shipped engine imported symbols
+the board could not resolve. `publish-release.yml`'s `build` matrix now runs inside
+`debian:${TARGET_SUITE}-slim`.
+
+Four consequences worth knowing before editing that workflow:
+
+- **The suite arrives as a JOB OUTPUT, not `$GITHUB_ENV`.** GitHub selects a job's
+  `container:` before the first step runs, so a same-job export is structurally too
+  late. The `resolve-suite` prepare job reads the env file and publishes `suite`,
+  `glibc_floor`, `gst_runtime_minor`, `gst_plugins_rs_rev`, `gst_plugins_rs_commit`.
+- **The RUNNER is unchanged** (`ubuntu-latest` / `ubuntu-24.04-arm`). Each lane still
+  builds on its native architecture; only the userland the compiler links against
+  moves. Do not "simplify" this into a QEMU cross-build.
+- **Containerized root: no `sudo`,** the slim image has none. It also has no `git`
+  (so base tooling installs BEFORE `actions/checkout`, which otherwise degrades to a
+  history-less REST tarball and strips the SHA `build.rs` stamps), no `rustup`, and
+  no `libssl-dev` (which `cargo install cargo-c` needs and the runner image happened
+  to preinstall). `$HOME` is the container's `/github/home`, so the `~/.cargo` cache
+  paths are unchanged.
+- **`cross-aarch64` is still the cross-compile check,** not the release path.
+
+**Two fail-closed gates back it up.** `ci/check-glibc-floor.sh` runs over
+`/usr/bin/cerastream` AND the bundled `libgstfallbackswitch.so` — both, because a
+plugin is `dlopen`'d by the device's GStreamer and an over-ceiling import there
+produces no package-manager warning at all — and the `.deb` declares
+`libc6 (>= ${GLIBC_FLOOR})`, which fpm emits nothing of its own for. Building in the
+suite container should make the gate unreachable; it exists so a regression is a red
+build rather than a dead board, and so a broken install is a *refused* install
+instead of a crash-loop.
+
+**Validation mode.** A `workflow_dispatch` run with `publish: false` performs version
+calculation, the containerized build, the GLIBC gate, packaging and a clean-container
+install smoke, then stops: no tag, no GitHub release, no apt reindex. The build job
+uploads the `.deb` as a workflow **artifact**, and a separate native-architecture job
+installs it in a fresh `debian:bookworm-slim` container: the SRT runtime comes from its
+checksum-pinned release asset, while the UVC source package is the only unavailable
+first-party dependency intentionally ignored for the load-only checks. An artifact
+upload is not a publication, so pre-release validation cannot release by accident.
+
+Gates: `python3 tests/ci/release-container-contract.py --self-test` (parses the YAML —
+`container:` attached to the build job, image resolved from the output rather than a
+suite literal, both arms on their native runners, the gate naming both ELFs, the libc6
+floor in the fpm call, `sign-and-publish` gated on the input; eleven mutations must all
+be rejected) and `bash ci/check-gst-rev.sh` (the plugin tag's minor must equal
+`GST_RUNTIME_MINOR`, and no workflow or `ci/` script may re-spell the pin).
 
 ## SOAK GATING (PR-fast vs release-full)
 
@@ -1767,6 +1828,26 @@ repo; this makes it survivable and honest, not absent.
 - **Don't revert the aarch64 cross job to a bare `cargo check --target`** — the
   GStreamer/libsrt FFI means it now needs the `ci/cross/` arm64 sysroot (pkg-config
   cross + bindgen target). A plain `--target` build fails at pkg-config cross-probe.
+- **Never build the release `.deb` on the runner's own Ubuntu.** The runner is 24.04
+  (glibc 2.39) and the device is bookworm (2.36); a natively-linked engine imports
+  symbols the board cannot resolve, and the failure lands on the operator as a
+  service crash-loop, not a build error. Keep the `build` matrix in
+  `debian:${TARGET_SUITE}-slim` (see "THE RELEASE `.deb` IS BUILT IN THE TARGET
+  SUITE"). Equally: never swap the native runners for one QEMU cross-build — the
+  container carries the userland, the runner still carries the architecture.
+- **Never move the target suite into a workflow `env:` block or a same-job
+  `$GITHUB_ENV` export.** GitHub resolves `container:` before the first step runs, so
+  an export cannot reach it, and an `env:` block cannot read a file — it can only be a
+  second spelling. It comes from the `resolve-suite` job's OUTPUTS.
+- **Never spell the gst-plugins-rs pin a second time, and never bump it without the
+  suite.** It is ABI-matched to the suite's GStreamer, so it lives in
+  `ci/cross/target-suite.env` with `GST_RUNTIME_MINOR` and moves with it;
+  `ci/check-gst-rev.sh` fails closed on either a minor mismatch or a literal
+  re-spelling anywhere in `.github/workflows/` or `ci/`.
+- **Never run the GLIBC floor gate on the engine binary alone.** The bundled
+  `libgstfallbackswitch.so` is `dlopen`'d by the device's GStreamer, so an
+  over-ceiling import there is invisible to apt and to `dpkg` — it surfaces as an
+  element that will not load. Both ELFs, every time.
 - **Don't pass QEMU off as hardware validation** — the emulated boot smoke proves
   the aarch64 ELF *starts*, nothing more. Hardware encoders (`nvv4l2*`/`mpp*`/`qsv*`)
   are validated ONLY on the real board (`tests/hw-smoke.sh`,

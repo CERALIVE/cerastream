@@ -47,6 +47,17 @@ honor `CERASTREAM_E2E_SECS`: PR CI sets a short value (`5`) for a fast gate, rel
 CI leaves it unset for the full 60 s soak. The env var only shortens deliberate soak
 sleeps — every assertion runs in both modes (see `AGENTS.md` "Soak gating").
 
+The release `.deb` is built **inside `debian:${TARGET_SUITE}-slim`** on a native-arch
+runner, not on the runner's own Ubuntu: the device rootfs is bookworm (glibc 2.36) and
+`ubuntu-latest` is 24.04 (glibc 2.39), so a natively-linked engine imports symbols the
+board cannot resolve. The suite, its GLIBC floor and the ABI-matched `gst-plugins-rs`
+pin all live in [`ci/cross/target-suite.env`](ci/cross/target-suite.env) and reach the
+job's `container:` through a `resolve-suite` prepare job's outputs. After the build,
+[`ci/check-glibc-floor.sh`](ci/check-glibc-floor.sh) inspects both shipped ELFs and the
+`.deb` declares `libc6 (>= <floor>)`. A `workflow_dispatch` run with `publish: false`
+validates the whole path — build, gate, package, smoke — without tagging or releasing.
+See [`ci/cross/README.md`](ci/cross/README.md).
+
 The workflow cache contract is checked by `bash tests/ci/workflow-cache-contract.sh`
 in the Rust CI gate. Bun-installing jobs cache `~/.bun/install/cache` by the Bun lockfile;
 Rust jobs cache the Cargo registry, Cargo git checkout, and build targets. The release
