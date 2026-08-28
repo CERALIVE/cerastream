@@ -269,8 +269,27 @@ hotplug reconciliation. Opaque addresses such as
 program-audio failover/recovery. Engines advertise this support with the
 `audio-pcm-spec` feature token.
 
-Audio capture now has an explicit backend seam: `[audio] backend = "alsa" |
-"pipewire"`, defaulting to `alsa` until the release-time default flip. Shared graph
+Audio capture now has an explicit backend seam, configured in `/etc/cerastream.toml`
+(commented reference: [`packaging/cerastream.toml.example`](packaging/cerastream.toml.example)):
+
+```toml
+[audio]
+backend = "alsa"   # alsa | pipewire
+```
+
+Two values, one difference: device **sharing**. `alsa` hands out one capture handle
+per card, so the always-on meter sidecar and the program audio leg cannot hold the
+same device at once and the engine arbitrates them with the ADR-0007 ownership
+lease. `pipewire` lets the daemon multiplex the device, so both open the same target
+concurrently and every exclusivity arm of that lease is bypassed —
+[`docs/adr/ADR-0010-pipewire-capture.md`](docs/adr/ADR-0010-pipewire-capture.md)
+§1.1 classifies each ADR-0007 rule as exclusivity-only or signal-truth. The section
+is optional and the default is `alsa`, the shipped board-proven path, so the key is
+a rollback hatch rather than a migration toggle. Validate a candidate file with
+`cerastream check-config <path.toml>`; the loader dispatches on the file extension,
+so check a `.toml` copy rather than the `.example` template itself.
+
+Shared graph
 templates and `SourceSpec` emit `alsasrc device=` for ALSA or `pipewiresrc
 target-object=` for PipeWire; the remainder of each audio chain is unchanged. A
 PipeWire selection without the `pipewiresrc` factory fails graph construction with

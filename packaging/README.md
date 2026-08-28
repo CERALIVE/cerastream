@@ -9,7 +9,7 @@ consumed by `image-building-pipeline` (`v2/lib/fetch-debs.sh` `REPOS`).
 |------|------|
 | `systemd/cerastream.service` | `Type=notify` unit (`WatchdogSec=90`, `KillMode=process`), installed to `/usr/lib/systemd/system/`. |
 | `postinst` | fpm `--after-install`: legacy migration or native config seed + `daemon-reload`. |
-| `cerastream.toml.example` | Commented reference config (the `/etc/cerastream.toml` schema, every key optional). Documents the additive `[platform] hardware` selector. |
+| `cerastream.toml.example` | Commented reference config (the `/etc/cerastream.toml` schema, every key optional). Documents the additive `[platform] hardware` selector and the `[audio] backend` capture-backend switch. |
 | `tests/killmode-helper-survival/` | Hardware-free systemd probe proving the unit's `KillMode` lets libuvc's reattach helper finish its repair. Manual — CI containers have no systemd. |
 | `../.github/workflows/publish-release.yml` | CalVer build (per arch) → fpm `.deb` → clean-container install smoke → signed apt repo → R2 + GitHub release. |
 
@@ -162,6 +162,37 @@ and fails safe to the `generic` (software) profile on an unknown/unreadable host
 unknown value fails `check-config` and, when an override is set, the engine logs a
 startup warning naming both the forced and the auto-detected kind. The accepted
 vocabulary mirrors CeraUI's `setup.hw` string space.
+
+## Audio capture backend
+
+The template also documents the `[audio]` section:
+
+```toml
+[audio]
+backend = "alsa"   # alsa | pipewire
+```
+
+Two values, and the difference is device **sharing**. `alsa` hands out one capture
+handle per card, so the always-on meter sidecar and the program audio leg cannot
+hold the same device at once and the engine arbitrates them with the ADR-0007
+ownership lease. `pipewire` lets the daemon multiplex the device, so both open the
+same target concurrently and every exclusivity arm of that lease is bypassed —
+`docs/adr/ADR-0010-pipewire-capture.md` §1.1 classifies each rule.
+
+The section is optional and the default is `alsa`, which is deliberate: it is the
+shipped, board-proven path, so leaving the section out keeps today's behaviour end
+to end and the key is the rollback hatch rather than a migration toggle. The
+persisted device vocabulary is identical on both arms (`hw:CARD=<id>`,
+`plughw:CARD=<id>,DEV=0`, bare card ids), resolved to a live PipeWire node on the
+pipewire arm, so flipping it needs no operator reconfiguration.
+
+`backend = "pipewire"` needs `pipewiresrc` in the image (`gstreamer1.0-pipewire`),
+which this `.deb` does **not** `Depends` on — the default arm does not use it and a
+dependency would pull the daemon onto every device regardless of configuration.
+Absent the factory, a PipeWire-configured graph fails construction typed
+(`GraphError::AudioBackendUnavailable`) and never silently falls back to ALSA, and
+the engine withholds the `pipewire-capture` feature token so a consumer gates
+closed. Wiring the image half is an `image-building-pipeline` change.
 
 ## Version
 
