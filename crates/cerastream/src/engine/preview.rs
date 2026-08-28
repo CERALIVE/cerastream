@@ -201,3 +201,52 @@ impl Engine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cerastream_core::preview::RemoteSessionError;
+
+    use super::*;
+
+    #[test]
+    fn malformed_or_empty_ice_candidates_are_ignored() {
+        let fixtures = [
+            serde_json::json!({}),
+            serde_json::json!({ "candidate": 7 }),
+            serde_json::json!({ "candidate": "" }),
+        ];
+
+        assert!(fixtures
+            .iter()
+            .all(|ice| parse_ice_candidate(ice).is_none()));
+    }
+
+    #[test]
+    fn an_ice_candidate_without_a_media_line_defaults_to_zero() {
+        let ice = serde_json::json!({ "candidate": "candidate:1" });
+
+        let candidate = parse_ice_candidate(&ice).expect("valid candidate");
+        assert_eq!(candidate.sdp_m_line_index, 0);
+        assert_eq!(candidate.candidate, "candidate:1");
+    }
+
+    #[test]
+    fn an_explicit_ice_media_line_is_preserved() {
+        let ice = serde_json::json!({
+            "candidate": "candidate:2",
+            "sdpMLineIndex": 3
+        });
+
+        let candidate = parse_ice_candidate(&ice).expect("valid candidate");
+        assert_eq!(candidate.sdp_m_line_index, 3);
+    }
+
+    #[test]
+    fn remote_session_lookup_failures_keep_their_machine_prefixes() {
+        let limit = map_remote_error(RemoteSessionError::RejectedLimit { max: 2 });
+        let unknown = map_remote_error(RemoteSessionError::UnknownSession("missing".to_string()));
+
+        assert!(limit.to_string().contains("preview.rejected_limit:"));
+        assert!(unknown.to_string().contains("preview.unknown_session:"));
+    }
+}

@@ -621,6 +621,25 @@ mod tests {
     const BLUEALSA: &str = "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco";
 
     #[test]
+    #[ignore = "todo 8: F3 must keep none/silence in unavailable mode"]
+    fn mode_none_does_not_release_an_idle_sidecar_to_a_synthetic_program() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-dji", "DJIPocket3")], t0);
+        let (mut meter, _opened, held) =
+            meter_and_held(FakeFactory::default().with(DJI, Card::Producing));
+        meter.tick(&registry, t0);
+
+        meter
+            .begin_stream(None, t0 + TICK)
+            .expect("mode-none needs no device handoff");
+
+        assert!(
+            held.borrow().contains(DJI),
+            "none/silence must not hand the idle sidecar to synthetic program audio"
+        );
+    }
+
+    #[test]
     fn opaque_pcm_survives_hotplug_and_the_full_stream_lease_cycle() {
         use crate::audio::{AudioAction, AudioActuator};
 

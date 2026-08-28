@@ -86,3 +86,31 @@ impl Engine {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cerastream_core::config::Config;
+    use cerastream_hal::HardwareKind;
+    use cerastream_ipc::messages::ReloadBitrate;
+
+    use super::*;
+
+    #[test]
+    #[ignore = "todo 8: F2 must reject the proposed complete bitrate pair"]
+    fn inverted_partial_bitrate_bounds_are_rejected_before_session_mutation() {
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let params = ReloadConfigParams {
+            bitrate: Some(ReloadBitrate {
+                min_bitrate: Some(6_000),
+                max_bitrate: Some(500),
+                balancer: None,
+            }),
+            ..ReloadConfigParams::default()
+        };
+
+        assert!(matches!(
+            engine.reload_config_impl(params),
+            Err(EngineError::ParamsInvalid(_))
+        ));
+    }
+}

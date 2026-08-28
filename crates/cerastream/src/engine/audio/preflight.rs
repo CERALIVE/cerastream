@@ -93,4 +93,11 @@ mod tests {
         assert!(error.to_string().contains("audio-device-unavailable:"));
         assert!(error.to_string().contains(pcm));
     }
+
+    #[test]
+    fn unavailable_audio_is_a_typed_params_error_not_an_internal_error() {
+        let error = audio_device_unavailable("hw:CARD=missing");
+
+        assert!(matches!(error, EngineError::ParamsInvalid(_)));
+    }
 }

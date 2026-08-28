@@ -259,6 +259,12 @@ mod tests {
     }
 
     #[test]
+    fn every_conclusive_probe_failure_refuses_the_encode() {
+        assert!(!EncoderProbeVerdict::Crashed.permits_encode());
+        assert!(!EncoderProbeVerdict::Refused.permits_encode());
+    }
+
+    #[test]
     fn a_usable_verdict_is_answered_from_cache_on_the_second_ask() {
         // Given a hardware encoder that probed clean,
         // When it is asked about again,
