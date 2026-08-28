@@ -346,7 +346,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Why a UVC camera does NOT go `Lost` while the engine streams from it | `crates/cerastream/src/engine/held_devices.rs` (`releases_v4l2_node` · `held_for` · `merge_held` · `Session::held_devices`); consumed by `engine/capture_rebind.rs::capture_rebind_tick` and `engine.rs::list_devices`. See "LIBUVC-HELD DEVICES" below |
 | The `[audio] backend` config key itself (the one switch every row below reads) | `crates/cerastream-core/src/config/audio.rs` (`AudioConfig { backend: AudioBackend }`, `#[serde(rename_all = "lowercase")]` ⇒ `alsa` \| `pipewire`, absent ⇒ `Alsa` via `#[default]`; `AudioConfig::is_default` keeps the section OFF the serialized output so pre-field config bytes stay byte-stable, and the later release flip moves only `AudioBackend::default`) + the legacy-INI parity arm in `config/ini.rs`. Operator-facing reference: `packaging/cerastream.toml.example`. Backend-aware graph entry points are `graph::build_with_audio_backend` / `build_probed_with_audio_backend`; `graph::build`/`build_probed` keep the historical ALSA default for callers that have loaded no config. Availability is answered ONCE by `graph::audio_backend_available` — never re-probe `pipewiresrc` at a call site. **Do not flip the enum's default before the release todo:** `alsa` is the board-proven path and the whole rollback hatch. Validate a candidate config with `cerastream check-config <path.toml>` — note the loader dispatches on the FILE EXTENSION (`config/error.rs::ConfigFormat::detect`), so the `.example` file must be checked through a `.toml` copy or it is parsed as legacy INI. |
 | Audio capture-card hotplug by backend | `crates/cerastream-core/src/sources/{monitor,alsa_hotplug}.rs`. PipeWire uses `pipewiredeviceprovider`'s real `DeviceAdded`/`DeviceRemoved` bus messages through the existing monitor→registry path; audio projection accepts only `pipewire-proplist` devices on that arm, preventing ALSA+PipeWire double projection. ALSA keeps the existing `/proc/asound/cards` + `/proc/asound/pcm` reconciler because `alsadeviceprovider` implements only `probe` and posts no bus messages; that poll is gated to `backend=alsa` and remains the rollback hatch. Removal is the kernel's call alone, and a fresh ALSA rescan must instantiate the factory `GType`, never reuse `factory.get()`'s started singleton. See ADR-0007 §12 and ADR-0010 §1.1. |
-| `GstDevice` property lookup + PipeWire node identity | `crates/cerastream-core/src/sources/{props,pw_identity}.rs` — every lookup is a candidate list across GStreamer and SPA namespaces. `pw_identity` is pure: `api.alsa.card.id`/`alsa.id`/card-name/index aliases map the persisted `hw:CARD=<id>` vocabulary to `node.name` (preferred) or live `object.serial`. `resolve_target` matches card aliases across the WHOLE node list FIRST and a node's own address second, so a node with no ALSA card resolves under its own `node.name`/`object.serial` and a card selection can never be intercepted by one; unknown selections still map to nothing. Regression tests drive the real `monitor::to_discovered` through provider-shaped `GstDevice` fixtures. |
+| `GstDevice` property lookup + PipeWire node identity | `crates/cerastream-core/src/sources/{props,pw_identity}.rs` — every lookup is a candidate list across GStreamer and SPA namespaces. `device_address` is the third sibling of `device_path`/`device_serial`: an opaque provider-advertised address (sole candidate today `api.bluez5.address`) carried verbatim onto `list-devices.device.device_address` for a consumer that owns the address space. `pw_identity` is pure: `api.alsa.card.id`/`alsa.id`/card-name/index aliases map the persisted `hw:CARD=<id>` vocabulary to `node.name` (preferred) or live `object.serial`. `resolve_target` matches card aliases across the WHOLE node list FIRST and a node's own address second, so a node with no ALSA card resolves under its own `node.name`/`object.serial` and a card selection can never be intercepted by one; unknown selections still map to nothing. Regression tests drive the real `monitor::to_discovered` through provider-shaped `GstDevice` fixtures. |
 | Current-signal recovery for DV-timings receivers (v4l2 RANGE caps → the real mode) | `crates/cerastream-core/src/sources/dv_timings.rs` — `probe_dv_timings` is the thin `VIDIOC_QUERY_DV_TIMINGS` ioctl (libc, Linux); `any_degenerate` / `mode_from_bt` / `refine_entries` are pure. Wired at wire-projection time in `crates/cerastream/src/engine/devices.rs::current_modes` (per `list-devices`, so a signal change is picked up on the next enumeration). See "DV-TIMINGS RECEIVERS" below. |
 | Input switching + failover state machine | `crates/cerastream-core/src/switching/` (`state` FSM · `engine` policy · `policy` · `graph` live video `fallbackswitch` · `audio_graph` live audio `fallbackswitch`, gated ≥2 audio sources); spec = [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 Diagram 3. Soak/failover evidence: `cargo run --example switch-soak [-- --failover]` |
 | Graph equivalence vs the 126 golden fixtures | `crates/cerastream-core/tests/golden_fixtures.rs` + [`tests/fixtures/WAIVERS.md`](tests/fixtures/WAIVERS.md) |
@@ -1385,13 +1385,24 @@ could never be evicted), `registry::pipewire_target` resolves it for the program
 after the next reconnect, while still being accepted as a live address.
 
 **Still no Bluetooth vocabulary anywhere in the engine.** No MAC parsing, no BlueZ or
-D-Bus dependency, no `api.bluez5.*` property key, no re-promote RPC — the rule the
-section above states is intact, and this arm honours it by having nothing to say about
-Bluetooth at all. A card-less node is just a node whose card fields are empty; a network
-or virtual source resolves identically with no further work. (Transport classification is
-deliberately NOT extended either: reading a `bluez5` hint to badge the row `bluetooth`
-would be exactly the vocabulary this forbids. That is CeraUI's call from its own
-registry.)
+D-Bus dependency, no re-promote RPC — the rule the section above states is intact, and
+this arm honours it by having nothing to say about Bluetooth at all. A card-less node is
+just a node whose card fields are empty; a network or virtual source resolves identically
+with no further work. (Transport classification is deliberately NOT extended either:
+reading a `bluez5` hint to badge the row `bluetooth` would be exactly the vocabulary this
+forbids. That is CeraUI's call from its own registry.)
+
+**One property key is READ, and reading it is not vocabulary.** `sources/props.rs` carries
+`api.bluez5.address` as a candidate for `device_address`, projected onto the additive
+optional `list-devices.device.device_address`. That is a candidate-list lookup exactly like
+`device.path` or `device.serial` — the engine does not parse the value, does not classify a
+device by its presence, and does not branch on it anywhere, so carrying an address changes
+NO other field on the record (asserted, not reviewed:
+`a_node_that_advertises_a_device_address_carries_it_verbatim`). It exists because CeraUI
+owns the Bluetooth registry — pairing, MAC vocabulary, `bt:<underscored-MAC>` persisted ids
+— and had nothing on the wire relating a row it already owned to the node the engine lists.
+The line to hold is the one that has always been there: reading a named key opaquely is
+allowed, DERIVING anything from it is not.
 
 **The `pipewire-capture` feature token describes the RUNNING configuration.** It is the
 first token that does. `ENGINE_FEATURES` is the CATALOG; `capabilities_impl` filters it
@@ -1876,10 +1887,13 @@ and the standing board drills are unaffected and still owed.
   stayed green while the product was broken.
 - **Never give a card-less PipeWire node its own resolution branch.** A Bluetooth
   microphone is reachable because `resolve_target` treats a node's own address as an
-  alias — one more pass in one function. A `bluez`-shaped branch (or a `api.bluez5.*`
-  property key, or a MAC parser) would put a device registry that already lives in
-  CeraUI into the engine too, and the engine's whole Bluetooth position is that it has
-  none (see "PIPEWIRE CAPTURE IS A CONFIGURATION").
+  alias — one more pass in one function. A `bluez`-shaped branch (or a MAC parser, or a
+  transport classification that reads a `bluez5` hint) would put a device registry that
+  already lives in CeraUI into the engine too, and the engine's whole Bluetooth position
+  is that it has none. Reading `api.bluez5.address` as ONE MORE OPAQUE CANDIDATE in
+  `props.rs` is the sanctioned exception and the whole of it: a value carried verbatim
+  to the wire, never parsed and never decided on (see "PIPEWIRE CAPTURE IS A
+  CONFIGURATION").
 - **Never persist a PipeWire `object.serial`.** It is re-issued on every node creation,
   so a stored serial names whichever node inherited it after the next reconnect — the
   same trap as a cached `bus:<bus>:<addr>` UVC selector. `node_address()` is `node.name`

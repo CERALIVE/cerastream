@@ -76,6 +76,7 @@ pub(crate) fn map_device(
         // at discovery, and a held camera has no v4l2 node left to walk here.
         physical_group_id: device.physical_group_id.clone(),
         hardware_serial: device.hardware_serial.clone(),
+        device_address: device.device_address.clone(),
     }
 }
 

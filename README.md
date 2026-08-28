@@ -306,7 +306,15 @@ node's own address second, and such a node is then discovered, listed, selected,
 opened and metered under that address. The engine gains no Bluetooth vocabulary,
 no BlueZ dependency and no MAC parsing for it — a card-less node is simply a node
 whose card fields are empty — and the ALSA arm's opaque `bluealsa:` path for the
-same hardware is untouched. Engines advertise this addressing with the
+same hardware is untouched.
+
+Such a node's provider may also advertise a device address, and `list-devices`
+carries it verbatim as the additive optional `device_address`. It is read through
+the same candidate list as the device path and serial and with exactly as little
+interpretation: the engine does not parse the value, does not classify a device by
+its presence, and does not branch on it — carrying an address changes no other
+field on the record. It is there for the consumer that owns the address space, so
+CeraUI can relate a device it already knows to the node the engine lists. Engines advertise this addressing with the
 `pipewire-capture` feature token, which is emitted only when the engine is
 configured for PipeWire and the image installs `pipewiresrc`.
 The live program-audio branch uses that same backend source for initial attach and

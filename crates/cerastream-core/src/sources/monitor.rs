@@ -21,8 +21,8 @@ use super::device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice};
 use super::event::EventSink;
 use super::physical_group;
 use super::props::{
-    audio_card_ids, device_path, device_serial, is_pipewire_provider, pipewire_node_identity,
-    platform_hints, str_prop,
+    audio_card_ids, device_address, device_path, device_serial, is_pipewire_provider,
+    pipewire_node_identity, platform_hints, str_prop,
 };
 use super::pw_identity::PipeWireNodeIdentity;
 use super::registry::DeviceRegistry;
@@ -342,6 +342,7 @@ pub(super) fn to_discovered(
         alsa_card_id,
         physical_group_id: None,
         hardware_serial: None,
+        device_address: device_address(props.as_ref()),
         pipewire_node,
     }))
 }
@@ -716,6 +717,7 @@ mod tests {
             )
             .field("object.serial", "104")
             .field("object.path", "bluez5:input:AA:BB:CC:DD:EE:FF:1")
+            .field("api.bluez5.address", "AA:BB:CC:DD:EE:FF")
             .build();
         FakeDevice::build(
             "Studio Headset",
@@ -749,6 +751,37 @@ mod tests {
             device_id(&device, &config).as_deref(),
             Some(discovered.id.as_str()),
             "removal must resolve the id the add committed"
+        );
+    }
+
+    /// The address is READ, never interpreted. A node that publishes one carries
+    /// it, a node that does not reports nothing, and NO other field moves either
+    /// way — the engine draws no conclusion from an address being present.
+    #[test]
+    fn a_node_that_advertises_a_device_address_carries_it_verbatim() {
+        let config = MonitorConfig {
+            video: false,
+            audio_backend: AudioBackend::Pipewire,
+            ..MonitorConfig::default()
+        };
+
+        let addressed = to_discovered(&card_less_pipewire_audio_device(), &config)
+            .expect("the node is accepted");
+        assert_eq!(
+            addressed.device_address.as_deref(),
+            Some("AA:BB:CC:DD:EE:FF"),
+            "the advertised address reaches the record unparsed"
+        );
+        assert_eq!(
+            addressed.id, "bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit",
+            "carrying an address changes no identity decision"
+        );
+
+        let unaddressed = to_discovered(&pipewire_provider_audio_device(), &config)
+            .expect("the card-backed node is accepted");
+        assert_eq!(
+            unaddressed.device_address, None,
+            "a node whose provider publishes no address reports none"
         );
     }
 
