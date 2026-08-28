@@ -86,12 +86,9 @@ impl Engine {
                 ),
             ));
         }
-        // Release the always-on audio meter's idle sidecar BEFORE the program graph
-        // opens the same ALSA device (ADR-0007 acknowledged handoff), naming the card
-        // so the meter holds it reserved for the whole launch instead of being free to
-        // retake it a tick later. A failure here is typed `audio.device_busy` — the
-        // sidecar could not be confirmed released, so opening the program audio leg
-        // would race into an EBUSY.
+        // ALSA releases and reserves the meter sidecar before program open
+        // (ADR-0007); PipeWire deliberately leaves it running as a concurrent
+        // consumer (ADR-0010). The coordinator owns that backend distinction.
         if let Err(code) = self.audio_meter_begin_stream(&meter_mode_for(&params)) {
             return Err(fail_idle(self, EngineError::Internal(code.to_string())));
         }
@@ -145,9 +142,9 @@ impl Engine {
             return Err(fail_idle(self, e));
         }
 
-        // The program pipeline reached PLAYING and holds the ALSA device: confirm
-        // the audio-meter handoff so the lease moves to Active (streaming leg owner),
-        // naming the card it opened so the meter attributes its levels correctly.
+        // The program reached PLAYING. ALSA confirms its ownership handoff;
+        // PipeWire selects program-tail reporting while its sidecar stays open.
+        // Both name the program target so streaming levels are attributed correctly.
         self.audio_meter_set_streaming_device(
             session
                 .audio
@@ -248,10 +245,9 @@ impl Engine {
             inner.session.take()
         };
         self.known_good.lock().forget_candidate();
-        // Signal the audio meter that the program is tearing down (→ Restoring)
-        // BEFORE the device is released, then confirm the release AFTER teardown so
-        // the idle sidecar only reacquires the ALSA handle once the program has let
-        // it go (ADR-0007 acknowledged return handoff).
+        // ALSA enters Restoring before teardown and reacquires only after release;
+        // PipeWire only clears concurrent program-tail reporting. The coordinator
+        // owns that distinction on both calls.
         if was_streaming {
             self.audio_meter_stream_stopping();
         }

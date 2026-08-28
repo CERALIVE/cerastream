@@ -593,6 +593,7 @@ impl Engine {
     /// the software first-boot test-pattern path.
     #[must_use]
     pub fn new(cfg: Config, platform: HardwareKind) -> Self {
+        let audio_backend = cfg.audio.backend;
         let stun = match cfg.preview.stun_server.clone() {
             Some(uri) => StunConfig::new(uri),
             None => StunConfig::disabled(),
@@ -620,7 +621,7 @@ impl Engine {
                 NullSink,
             )))),
             buffering: Mutex::new(BufferingState::default()),
-            audio_meter: Mutex::new(audio_meter::AudioMeter::default()),
+            audio_meter: Mutex::new(audio_meter::AudioMeter::with_backend(audio_backend)),
             streaming_levels: meter_bridge::StreamingLevelTap::default(),
             liveness_heartbeat_ms: AtomicU64::new(0),
             lifecycle: tokio::sync::Mutex::new(()),

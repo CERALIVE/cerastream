@@ -1,13 +1,16 @@
-//! The always-on meter's idle **sidecar** pipeline (ADR-0007): `alsasrc → level →
-//! fakesink` on the selected ALSA device. [`build_meter_sidecar_spec`] is pure
+//! The always-on meter's idle **sidecar** pipeline (ADR-0007/ADR-0010): capture
+//! source → `level → fakesink` on the selected audio device.
+//! [`build_meter_sidecar_spec_with_backend`] is pure
 //! `GraphSpec` surgery (unit tested without gst); the feature-gated live
-//! [`MeterSidecarPipeline`] realizes it, opens/closes the single ALSA handle with a
+//! [`MeterSidecarPipeline`] realizes it, opens/closes the capture source with a
 //! bounded NULL join (mirroring [`super::idle`]'s fail-closed release), and drains
 //! the `level` element's bus messages into [`super::levels::AudioLevel`] samples —
 //! the source of the idle-meter levels the [`super::audio_meter::AudioMeterHost`]
 //! throttles to ≤10 Hz.
 
+use crate::config::AudioBackend;
 use crate::graph::spec::{ElementSpec, GraphSpec};
+use crate::sources::spec::audio_capture_source;
 
 /// The `level` element's post interval (100 ms ⇒ ≤10 Hz), matching the streaming
 /// leg's `splice_audio_level` and the throttle's `MIN_EMIT_INTERVAL_US`.
@@ -25,14 +28,22 @@ mod names {
 /// master, and low-latency buffered so a device open is fast to release.
 #[must_use]
 pub fn build_meter_sidecar_spec(device: &str) -> GraphSpec {
+    build_meter_sidecar_spec_with_backend(AudioBackend::Alsa, device)
+}
+
+/// Build the idle meter sidecar through `backend`. Only the capture source differs;
+/// level cadence and sink remain identical.
+#[must_use]
+pub fn build_meter_sidecar_spec_with_backend(backend: AudioBackend, device: &str) -> GraphSpec {
     let mut g = GraphSpec::new();
-    let src = g.push(
-        ElementSpec::new("alsasrc")
-            .with_name(names::SRC)
-            .prop("device", device)
+    let source = audio_capture_source(backend, device).with_name(names::SRC);
+    let source = match backend {
+        AudioBackend::Alsa => source
             .prop("provide-clock", "false")
             .prop("buffer-time", "50000"),
-    );
+        AudioBackend::Pipewire => source,
+    };
+    let src = g.push(source);
     let level = g.push(
         ElementSpec::new("level")
             .with_name(names::LEVEL)
@@ -58,7 +69,10 @@ mod live {
     use gstreamer as gst;
     use gstreamer::prelude::*;
 
+    #[cfg(test)]
     use super::build_meter_sidecar_spec;
+    use super::build_meter_sidecar_spec_with_backend;
+    use crate::config::AudioBackend;
     use crate::graph::{GraphError, RealizedGraph};
     use crate::preview::audio_lease::{REACQUIRE_TIMEOUT, RELEASE_TIMEOUT};
     use crate::preview::audio_meter::MeterSidecar;
@@ -129,7 +143,19 @@ mod live {
         /// # Errors
         /// Propagates [`GraphError`] from realization (missing `alsasrc`/`level`).
         pub fn realize(device: &str) -> Result<Self, GraphError> {
-            let realized = RealizedGraph::realize(&build_meter_sidecar_spec(device))?;
+            Self::realize_with_backend(AudioBackend::Alsa, device)
+        }
+
+        /// Realize the sidecar through `backend` WITHOUT starting it.
+        ///
+        /// # Errors
+        /// Propagates [`GraphError`] from realization.
+        pub fn realize_with_backend(
+            backend: AudioBackend,
+            device: &str,
+        ) -> Result<Self, GraphError> {
+            let realized =
+                RealizedGraph::realize(&build_meter_sidecar_spec_with_backend(backend, device))?;
             Ok(Self {
                 realized,
                 device: device.to_string(),
@@ -144,7 +170,19 @@ mod live {
         /// Propagates [`GraphError`] from realization, and
         /// [`GraphError::NotPlaying`] when the device could not actually be opened.
         pub fn realize_open(device: &str) -> Result<Self, GraphError> {
-            Self::realize(device)?.confirm_initial_open()
+            Self::realize_open_with_backend(AudioBackend::Alsa, device)
+        }
+
+        /// Realize and open the sidecar through `backend` in one step.
+        ///
+        /// # Errors
+        /// Propagates [`GraphError`] from realization, and
+        /// [`GraphError::NotPlaying`] when the target could not be opened.
+        pub fn realize_open_with_backend(
+            backend: AudioBackend,
+            device: &str,
+        ) -> Result<Self, GraphError> {
+            Self::realize_with_backend(backend, device)?.confirm_initial_open()
         }
 
         /// Open the freshly-realized sidecar and REFUSE it if the device did not
@@ -601,6 +639,32 @@ mod tests {
             g.elements.iter().any(|e| e.factory == "fakesink"),
             "the sidecar terminates in a fakesink (headless meter)"
         );
+    }
+
+    #[test]
+    fn sidecar_backend_changes_only_the_capture_source() {
+        use crate::config::AudioBackend;
+
+        let alsa = build_meter_sidecar_spec_with_backend(AudioBackend::Alsa, "hw:CARD=usbaudio");
+        let pipewire =
+            build_meter_sidecar_spec_with_backend(AudioBackend::Pipewire, "hw:CARD=usbaudio");
+
+        assert_eq!(alsa.elements[0].factory, "alsasrc");
+        assert_eq!(
+            alsa.elements[0].prop_value("device"),
+            Some("hw:CARD=usbaudio")
+        );
+        assert_eq!(pipewire.elements[0].factory, "pipewiresrc");
+        assert_eq!(
+            pipewire.elements[0].prop_value("target-object"),
+            Some("hw:CARD=usbaudio")
+        );
+        assert_eq!(
+            &alsa.elements[1..],
+            &pipewire.elements[1..],
+            "the level cadence and sink stay backend-independent"
+        );
+        assert_eq!(alsa.links, pipewire.links);
     }
 
     #[test]

@@ -12,7 +12,9 @@ backends keep the three-second open budget. PipeWire probes through the daemon's
 node registry; it never raw-opens ALSA, and an explicit selection with no live node
 fails with the existing `audio-device-unavailable:` prefix rather than substituting
 another source. The device↔silence switch and actuator timing are unchanged. The
-meter-sidecar, device-enumeration, and stable PipeWire-node identity work remains
+meter sidecar now uses the same source seam. On PipeWire it stays open concurrently
+with the program leg; stream launch and stop perform no reservation, release,
+handoff, or reacquire. Device enumeration and stable PipeWire-node identity remain
 in the following todos; this ADR is their target.
 
 It does not retract ADR-0007. The lease FSM, its transition table, its generation
@@ -102,6 +104,46 @@ both able to hold the same source at the same time, the ownership question the
 ADR-0007 lease answers stops being asked on the PipeWire path. The lease does not
 have to be deleted (see "Rollback hatch"), but on the default backend it stops
 being the thing standing between an operator and their audio.
+
+The shipped coordinator implements that distinction in
+`crates/cerastream/src/engine/audio_meter.rs`. `backend = "alsa"` retains the full
+reservation and acknowledged-handoff path byte-for-byte. `backend = "pipewire"`
+keeps the sidecar pipeline in `Open` while the program opens another `pipewiresrc`
+for the same target: no stream-launch action can move the sidecar to
+`ReleaseInFlight`, and stop cannot reopen something that never closed. Once the
+program reaches PLAYING, the unchanged program-tail `level` remains the live meter
+source while the still-running sidecar continues to prove delivery for candidate
+demotion. There is no synthetic handoff gap on this arm.
+
+### 1.1 ADR-0007 classification on the PipeWire arm
+
+ADR-0007 remains accepted in full for ALSA. The table below classifies every rule
+the PipeWire arm either retires or retains. Rows are deliberately binary:
+**exclusivity-only** means bypassed on PipeWire and still enforced on ALSA;
+**signal-truth** means enforced on both backends even when its transport mechanism
+differs.
+
+| ADR-0007 section / rule | Class | PipeWire treatment |
+|---|---|---|
+| §1 seven-state ownership lease | Exclusivity-only | Bypassed. PipeWire never transfers sole ownership between sidecar and program. |
+| §2 positive release/acquire acknowledgements | Exclusivity-only | Retired for stream launch/stop; there is no device handoff to acknowledge. |
+| §3 `Releasing` timeout and `audio.device_busy` | Exclusivity-only | Retired for meter contention. Program preflight remains bounded and keeps the existing typed unavailable error for a genuinely missing target. |
+| §4 lease transition table | Exclusivity-only | Retained as the ALSA execution table and test oracle; PipeWire's reserve/release/handoff/reacquire arms are no-ops. |
+| §5 transient lease timers and no-double-open invariant | Exclusivity-only | Retained on ALSA. PipeWire sharing removes these stream-lifecycle transitions rather than weakening their bounds. |
+| §5 hotplug terminal must be honest (`Unavailable`, never a fake level) | Signal-truth | Kept. A missing or failed sidecar parks honestly even though a healthy program may continue producing its own attributed levels. |
+| §5.1 parking closes a failed sidecar and a return performs a real reopen | Signal-truth | Kept for device loss/recovery. Only stream-launch release/reacquire is bypassed; genuine sidecar close/open stays bounded. |
+| §5.1 one unfiltered bus drain for error plus level messages | Signal-truth | Kept unchanged; backend sharing does not make destructive filtered bus reads safe. |
+| §5.2 whole-launch card reservation and acquire-timeout suppression | Exclusivity-only | Retired on PipeWire. No reservation is created, and the sidecar remains open for the whole launch/session/teardown. |
+| §5.3 stable card/opaque target vocabulary and typed absence | Signal-truth | Kept. The selected target still passes through unchanged until stable PipeWire-node resolution lands, and absence still fails typed. |
+| §5.3 one-handle lease around an opaque ALSA PCM | Exclusivity-only | Retained only on the ALSA arm; PipeWire targets are shared daemon nodes. |
+| §6 generation fence for stale acknowledgements | Exclusivity-only | Retained in the ALSA reference FSM; PipeWire emits no handoff acknowledgement to fence. |
+| §7 `audio.mode` truth (`device`, embedded program audio, none/silence) | Signal-truth | Kept. `none` still publishes no synthetic program level; metered rows still use the program tail while live. Only the device row's exclusivity actions differ. |
+| §8 `audio-level` event shape, hydration, reasons, floor, and ≤10 Hz cadence | Signal-truth | Kept byte-identically; no IPC schema change. |
+| §9 lease/FSM table tests | Exclusivity-only | Stay green as the ALSA regression lock; they are not rewritten into a PipeWire machine. |
+| §10 two-second delivery-confirmed demotion and ten-second re-arm | Signal-truth | Kept. The concurrently running sidecar still has to deliver samples; sharing does not make an untriggered node truthful. |
+| §11 operator preference orders candidates but never pins a dead one | Signal-truth | Kept unchanged on both arms. |
+| §12 candidate presence and honest unavailable parking | Signal-truth | Kept. ALSA uses the procfs reconciler; PipeWire-native enumeration replaces that transport in the later identity/hotplug todo. |
+| §13 program-tail `level`, streaming delivery timeout, and program-device attribution | Signal-truth | Kept unchanged. The in-stream meter still reads the program tail; concurrent sidecar samples never overwrite the streaming source on the wire. |
 
 The hotplug half comes free from the same place. PipeWire enumerates ALSA devices
 through its udev enumeration plugin and its session manager creates and removes
@@ -391,7 +433,8 @@ later todo of this effort, as a package-set exclusivity check.
   with which escape hatch.
 - The ADR-0007 lease stops being on the hot path for the default backend, but is
   neither deleted nor weakened. Two backends means the meter, selection and program
-  audio paths gain one seam, and the ALSA branch behind it keeps every test it has.
+  audio paths share one source seam; the PipeWire sidecar stays concurrent, and the
+  ALSA branch behind it keeps every test it has.
 - The device image gains a system-mode PipeWire service, a session manager unit, a
   group-based access model on the system socket, and a package-set rule that
   `bluealsad` and PipeWire's BlueZ backend are mutually exclusive. All of that is

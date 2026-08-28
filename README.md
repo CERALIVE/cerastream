@@ -247,7 +247,7 @@ PASSTHROUGH`.
 
 `cerastream-core::sources` pairs the ingest source builders with hotplug device
 discovery. `SourceSpec::build(InputKind)` produces a source leg — v4l2 HDMI/camlink/
-MJPEG, UVC-H.264, RTMP/SRT ingest, test pattern, or ALSA audio — in the same
+MJPEG, UVC-H.264, RTMP/SRT ingest, test pattern, or backend-selected audio — in the same
 `graph::spec` types, spliceable into a `GraphSpec`. `DeviceRegistry`, driven by a
 `GstDeviceMonitor` (`set_show_all_devices(true)`, `Video/Source` + `Audio/Source`
 filters), normalizes each `GstDevice` to a typed `DiscoveredDevice` (id, kind, path,
@@ -281,6 +281,14 @@ three-second preflight through the PipeWire daemon. An explicit selection that h
 no live node fails with the existing `audio-device-unavailable:` prefix; it never
 opens another microphone. Device-to-silence failover, the three-second rebuild
 cadence, and sticky recovery behavior are shared unchanged across both backends.
+The always-on meter sidecar uses the same source seam. ALSA retains ADR-0007's
+exclusive reservation and acknowledged release/reacquire; PipeWire keeps the
+sidecar open concurrently with the program leg and performs no stream-lifecycle
+handoff. Delivery-confirmed demotion, operator preference, unavailable parking,
+and program-tail level attribution remain identical signal-truth rules on both
+arms. The in-stream meter still reads the shared program tail's `level` element;
+concurrent sidecar readings prove the idle source but do not overwrite the live
+program source on the wire.
 
 Physical-card discovery treats `/proc/asound` as authoritative for presence. A fresh
 ALSA provider probe supplies the preferred description, but if opening a busy PCM makes

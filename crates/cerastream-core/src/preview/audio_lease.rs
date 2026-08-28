@@ -1,4 +1,10 @@
-//! Pure ALSA meter-lease ownership FSM (ADR-0007) — **unwired**.
+//! Pure ALSA meter-lease ownership FSM (ADR-0007) — **design reference, unwired**.
+//!
+//! This module is the executable reference table for the exclusivity protocol, not
+//! the shipped coordinator. The running engine implements the protocol directly in
+//! `crates/cerastream/src/engine/audio_meter.rs`; its PipeWire arm bypasses these
+//! exclusivity transitions while retaining the signal-truth rules classified by
+//! ADR-0010. Keep this machine intact as the ALSA design oracle.
 //!
 //! The always-on audio meter runs an idle *sidecar* pipeline
 //! (`alsasrc → level → fakesink`) so a level meter moves even while the engine is
@@ -8,7 +14,7 @@
 //! handle with **acknowledged** handoffs — it decides *when* ownership moves,
 //! never inferring a release from a timer. It mirrors the
 //! [`super::webrtc::signaling`] `SignalingMachine` shape and is **not** wired to
-//! any pipeline here (a later todo). The state diagram, the per-transition
+//! any pipeline here. The state diagram, the per-transition
 //! rationale, and the audio.mode matrix live in
 //! `docs/adr/ADR-0007-audio-meter-lease.md`.
 

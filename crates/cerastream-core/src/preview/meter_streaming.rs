@@ -26,10 +26,23 @@ use super::meter_types::{MeterOwner, MeterSidecar, UnavailableReason};
 const STREAMING_LEVEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl<S: MeterSidecar> AudioMeterHost<S> {
+    /// Select program-tail reporting while a shared-capture backend keeps the
+    /// sidecar running concurrently. This changes no lease state and performs no
+    /// device open or close.
+    pub fn set_concurrent_streaming(&mut self, active: bool, now: Instant) {
+        self.concurrent_streaming = active;
+        if active {
+            self.arm_streaming_deadline(now);
+        } else {
+            self.streaming_deadline = None;
+        }
+    }
+
     /// Feed a streaming-leg level (the program audio `level` tap) during `Active`.
-    /// Ignored when the streaming leg is not the confirmed owner.
+    /// Ignored when neither the exclusive lease nor shared-capture routing selects
+    /// the streaming leg.
     pub fn note_streaming_level(&mut self, level: AudioLevel, now: Instant) {
-        if self.owner != Some(MeterOwner::Streaming) {
+        if self.owner != Some(MeterOwner::Streaming) && !self.concurrent_streaming {
             return;
         }
         // Delivery, not emission: a sample the ≤10 Hz throttle drops still proves the
@@ -41,7 +54,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     /// The streaming leg has owned the meter for a whole [`STREAMING_LEVEL_TIMEOUT`]
     /// without delivering a sample: report the gap rather than going silently dark.
     pub(super) fn check_streaming_delivery(&mut self, now: Instant) {
-        if self.owner != Some(MeterOwner::Streaming) {
+        if self.owner != Some(MeterOwner::Streaming) && !self.concurrent_streaming {
             self.streaming_deadline = None;
             return;
         }

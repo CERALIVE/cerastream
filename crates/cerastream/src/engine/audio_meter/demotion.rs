@@ -1,6 +1,6 @@
 //! Delivery-confirmation demotion (ADR-0007 §10): the judgement that a candidate
-//! which owns the ALSA handle without ever producing a sample is not metering, and
-//! the bounded re-arm that lets such a card back in.
+//! whose sidecar owns its capture source without ever producing a sample is not
+//! metering, and the bounded re-arm that lets such a card back in.
 //!
 //! Split out of [`super`] alongside [`super::reservation`] so the coordinator keeps
 //! only the lease/lifecycle behaviour. [`crate::engine::meter_select`] answers
@@ -14,10 +14,10 @@ use crate::engine::meter_select::MeterTarget;
 
 use super::{AudioMeter, SidecarFactory};
 
-/// How long a candidate may own the ALSA handle without delivering a single sample
-/// before it is demoted. Generous enough for a slow USB card to start (the sidecar's
-/// own open budget is 1500 ms) and short enough that an operator sees the meter
-/// settle on a working card within a couple of seconds of boot or hotplug.
+/// How long a candidate may own the sidecar source without delivering a single
+/// sample before it is demoted. Generous enough for a slow USB card to start (the
+/// sidecar's own open budget is 1500 ms) and short enough that an operator sees the
+/// meter settle on a working card within a couple of seconds of boot or hotplug.
 const SILENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
 
 /// How long the meter stays parked once EVERY candidate has been demoted, before it

@@ -4,10 +4,10 @@
 //! §7 gives each mode a defined row, and the three rows are genuinely different
 //! protocols, not shades of one:
 //!
-//! | row | idle | live | lease |
+//! | row | idle | live | exclusivity |
 //! |---|---|---|---|
-//! | `alsa-device` | sidecar | streaming leg | the full lease around a named card |
-//! | `embedded-HDMI` | none of its own | streaming leg | parked → `Acquiring` → `Active` |
+//! | `alsa-device` | sidecar | streaming leg | full ALSA lease; no PipeWire handoff |
+//! | `embedded-HDMI` | none of its own | streaming leg | ALSA lease states; PipeWire source overlay |
 //! | `none` / silence | — | **never a real level** | **no lease attempt at all** |
 //!
 //! The engine used to drive the handoff on EVERY start, deciding only whether it
@@ -30,7 +30,7 @@ use crate::engine::capture::{capture_intent_from_pipeline, network_leg};
 /// The ADR-0007 §7 row a stream's audio plan resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MeterMode {
-    /// `alsa-device`: the program opens this card, so the full lease runs around it.
+    /// `alsa-device`: the program opens this target; ALSA leases it, PipeWire shares it.
     Device(String),
     /// `embedded-HDMI`: no ALSA card of its own; the streaming leg is the meter.
     ProgramAudio,
@@ -39,8 +39,8 @@ pub(crate) enum MeterMode {
 }
 
 impl MeterMode {
-    /// The ALSA card the launch will open, which the meter must hold reserved for
-    /// the whole launch window. `None` for both non-device rows.
+    /// The ALSA-address-space target the launch will open. The ALSA backend reserves
+    /// it for the launch; PipeWire accepts the same vocabulary without a reservation.
     pub(crate) fn alsa_device(&self) -> Option<&str> {
         match self {
             Self::Device(device) => Some(device),

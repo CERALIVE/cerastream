@@ -59,6 +59,10 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// handoff means the launch's card is off-limits for the whole launch window,
     /// not merely closed once at the top of it.
     pub(super) fn reserve_launch(&mut self, device: Option<&str>, now: Instant) {
+        if !self.uses_exclusive_lease() {
+            self.reserved = None;
+            return;
+        }
         self.reserved = device
             .map(str::trim)
             .filter(|device| !device.is_empty())
@@ -83,6 +87,10 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// the streaming card when no reservation stands, so a stop is protected even if
     /// the launch's claim was already retired.
     pub(super) fn reserve_teardown(&mut self, now: Instant) {
+        if !self.uses_exclusive_lease() {
+            self.reserved = None;
+            return;
+        }
         let device = self
             .reserved
             .as_ref()
@@ -127,6 +135,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// launch's own `confirm_stream` arrived as an out-of-order transition the FSM
     /// dropped and the session published no program levels at all.
     pub(super) fn engine_resolves_handoff(&self) -> bool {
+        if !self.uses_exclusive_lease() {
+            return false;
+        }
         let Some(reserved) = self.reserved.as_ref() else {
             return false;
         };
