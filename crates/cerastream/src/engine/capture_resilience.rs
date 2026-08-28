@@ -299,6 +299,34 @@ impl CaptureRebindCtx {
         }
     }
 
+    /// The build context a rebind probes against, OWNED — so it can be carried
+    /// out of the engine mutex and the probe can run while `Inner` is free (see
+    /// `Engine::capture_rebind_tick`).
+    pub(crate) fn snapshot_build(&self) -> OwnedCaptureLegBuild {
+        OwnedCaptureLegBuild {
+            out_caps: self.out_caps.clone(),
+            intent: self.intent,
+            selected: self.selected.clone(),
+            overrides: self.overrides.clone(),
+            platform: self.platform,
+            video: self.video,
+            input_mode: self.input_mode,
+        }
+    }
+}
+
+/// A detached copy of a session's capture-leg build context.
+pub(crate) struct OwnedCaptureLegBuild {
+    out_caps: String,
+    intent: CaptureIntent,
+    selected: Option<String>,
+    overrides: Overrides,
+    platform: HardwareKind,
+    video: VideoCodec,
+    input_mode: Option<CaptureFamily>,
+}
+
+impl OwnedCaptureLegBuild {
     pub(crate) fn leg_build(&self) -> CaptureLegBuild<'_> {
         CaptureLegBuild {
             out_caps: &self.out_caps,

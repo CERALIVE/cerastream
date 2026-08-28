@@ -23,7 +23,7 @@ use super::capture::{
 use super::capture_resilience::{
     capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice, plan_capture_start,
     plan_rejoins, reconcile_capture_legs, ActiveIntent, CaptureLegOutcome, CaptureStartPlan,
-    LegReadiness,
+    LegReadiness, OwnedCaptureLegBuild,
 };
 use super::devices::{capture_video_devices, CaptureFamily};
 use super::held_devices::{held_for, merge_held};
@@ -210,17 +210,39 @@ impl Engine {
     /// legs / pattern fill) and re-splice a degraded device that returned and
     /// probes playable, bounded by the per-device attempt budget. Idle/passthrough/
     /// test-pattern sessions (no rebind context) are a no-op. Driven from `run.rs`.
+    ///
+    /// The lock is held for the DECISIONS only. Each rejoin's probe waits up to
+    /// [`REBIND_PROBE_TIMEOUT`] on real GStreamer negotiation, and the facade is
+    /// built on short `inner` critical sections — `list-devices`, the watchdog
+    /// health read and every IPC control take the same mutex — so probing under it
+    /// let one returning device stall all of them, serially, once per rejoin. The
+    /// probe and realize now run OUTSIDE it against a snapshot, and the result is
+    /// committed only if the session that asked is still the live one.
     pub fn capture_rebind_tick(&self) {
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
 
+        let (mut notices, work) = self.plan_rebind_tick(registry);
+        for job in work {
+            let outcome = self.realize_rebind_job(&job);
+            notices.extend(self.commit_rebind_job(&job, outcome));
+        }
+        for notice in notices {
+            self.publish(notice);
+        }
+    }
+
+    /// The locked half of the tick: teardowns, the rejoin plan, and a SNAPSHOT of
+    /// everything each rejoin's probe will need. Returns with the lock released.
+    fn plan_rebind_tick(&self, registry: Vec<DiscoveredDevice>) -> (Vec<Event>, Vec<RebindJob>) {
         let mut notices: Vec<Event> = Vec::new();
+        let mut work: Vec<RebindJob> = Vec::new();
         {
             let mut inner = self.inner.lock();
             let Some(session) = inner.session.as_mut() else {
-                return;
+                return (notices, work);
             };
             if session.rebind.is_none() {
-                return;
+                return (notices, work);
             }
 
             // A libuvc-driven leg detaches the kernel driver, so its device is
@@ -274,85 +296,138 @@ impl Engine {
                 if let Some(stale) = &rj.cleared_degraded_id {
                     session.degraded_inputs.retain(|d| d != stale);
                 }
-                self.rejoin_and_notify(session, device, &mut notices);
-            }
-        }
-        for notice in notices {
-            self.publish(notice);
-        }
-    }
-
-    /// Re-splice a returned device and publish its rejoin notice, re-promoting it
-    /// to active (with a promote notice) when it is the operator's source.
-    fn rejoin_and_notify(
-        &self,
-        session: &mut Session,
-        device: &DiscoveredDevice,
-        notices: &mut Vec<Event>,
-    ) {
-        if self.rebind_one(session, device) {
-            notices.push(capture_rejoined_notice(&device.id));
-            if session.maybe_promote_operator_active(device) {
-                notices.push(capture_promoted_notice(&device.id));
-            }
-        }
-    }
-
-    /// Probe-and-re-splice one returned device onto the live switch. Returns
-    /// `true` when it rejoined. On failure the per-device attempt counter is bumped
-    /// so a device stuck below readiness eventually stops being retried.
-    fn rebind_one(&self, session: &mut Session, device: &DiscoveredDevice) -> bool {
-        let Some(switch) = session.switch.clone() else {
-            return false;
-        };
-        let pipeline = session.pipeline.clone();
-        let index = session.legs.len();
-        let Some(build) = session.rebind.as_ref().map(CaptureRebindCtx::leg_build) else {
-            return false;
-        };
-        let realized = self.realize_capture_leg_probed(
-            &pipeline,
-            &switch,
-            &build,
-            device,
-            index,
-            REBIND_PROBE_TIMEOUT,
-        );
-        match realized {
-            Ok(Some(leg)) => {
-                for element in &leg.elements {
-                    let _ = element.sync_state_with_parent();
-                }
-                session.legs.push(Leg {
-                    id: device.id.clone(),
-                    sink_pad: leg.sink_pad,
-                    elements: leg.elements,
-                    is_capture: true,
-                    held_device: held_for(&build, device),
+                let (Some(switch), Some(build)) = (
+                    session.switch.clone(),
+                    session
+                        .rebind
+                        .as_ref()
+                        .map(CaptureRebindCtx::snapshot_build),
+                ) else {
+                    continue;
+                };
+                work.push(RebindJob {
+                    session_id: session.session_id.clone(),
+                    device: device.clone(),
+                    pipeline: session.pipeline.clone(),
+                    switch,
+                    build,
+                    index: session.legs.len() + work.len(),
                 });
-                if session.switch_engine.state(&device.id).is_some() {
-                    let _ = session.switch_engine.source_reattached(&device.id);
-                } else {
-                    let _ = session
-                        .switch_engine
-                        .add_source(&device.id)
-                        .and_then(|_| session.switch_engine.pre_rolled(&device.id));
-                }
-                session.degraded_inputs.retain(|d| d != &device.id);
-                if let Some(ctx) = session.rebind.as_mut() {
-                    ctx.attempts.remove(&device.id);
-                    ctx.identities
-                        .insert(device.id.clone(), stable_identity(device));
-                }
-                true
-            }
-            _ => {
-                if let Some(ctx) = session.rebind.as_mut() {
-                    *ctx.attempts.entry(device.id.clone()).or_insert(0) += 1;
-                }
-                false
             }
         }
+        (notices, work)
+    }
+
+    /// The UNLOCKED half: probe the returned device and, when it is playable,
+    /// realize its leg. This is the part that waits on GStreamer.
+    fn realize_rebind_job(&self, job: &RebindJob) -> Option<RealizedCaptureLeg> {
+        let leg = self
+            .realize_capture_leg_probed(
+                &job.pipeline,
+                &job.switch,
+                &job.build.leg_build(),
+                &job.device,
+                job.index,
+                REBIND_PROBE_TIMEOUT,
+            )
+            .ok()
+            .flatten()?;
+        for element in &leg.elements {
+            let _ = element.sync_state_with_parent();
+        }
+        Some(leg)
+    }
+
+    /// Reacquire the lock and commit — but only if the answer is still ABOUT the
+    /// session that asked, and that session still wants this device back.
+    ///
+    /// Both conditions are real: a `stop` or a `change-config` can replace the
+    /// session while the probe runs, and the bus-error degrade path can move the
+    /// device meanwhile. A leg realized for a session that no longer exists is torn
+    /// back out rather than spliced into whatever is live now.
+    fn commit_rebind_job(&self, job: &RebindJob, leg: Option<RealizedCaptureLeg>) -> Vec<Event> {
+        let mut notices = Vec::new();
+        let mut inner = self.inner.lock();
+        let stale = inner
+            .session
+            .as_ref()
+            .is_none_or(|session| session.session_id != job.session_id);
+        if stale {
+            drop(inner);
+            discard_realized_leg(&job.pipeline, &job.switch, leg);
+            return notices;
+        }
+        let Some(session) = inner.session.as_mut() else {
+            return notices;
+        };
+        let Some(leg) = leg else {
+            if let Some(ctx) = session.rebind.as_mut() {
+                *ctx.attempts.entry(job.device.id.clone()).or_insert(0) += 1;
+            }
+            return notices;
+        };
+        session.legs.push(Leg {
+            id: job.device.id.clone(),
+            sink_pad: leg.sink_pad,
+            elements: leg.elements,
+            is_capture: true,
+            held_device: held_for(&job.build.leg_build(), &job.device),
+        });
+        if session.switch_engine.state(&job.device.id).is_some() {
+            let _ = session.switch_engine.source_reattached(&job.device.id);
+        } else {
+            let _ = session
+                .switch_engine
+                .add_source(&job.device.id)
+                .and_then(|_| session.switch_engine.pre_rolled(&job.device.id));
+        }
+        session.degraded_inputs.retain(|d| d != &job.device.id);
+        if let Some(ctx) = session.rebind.as_mut() {
+            ctx.attempts.remove(&job.device.id);
+            ctx.identities
+                .insert(job.device.id.clone(), stable_identity(&job.device));
+        }
+        notices.push(capture_rejoined_notice(&job.device.id));
+        if session.maybe_promote_operator_active(&job.device) {
+            notices.push(capture_promoted_notice(&job.device.id));
+        }
+        notices
+    }
+}
+
+/// One returned device's rebind, hoisted out of the engine mutex.
+///
+/// Everything the probe and the realize need is copied in, so the slow work
+/// borrows nothing from `Inner`. `session_id` is the generation that makes the
+/// commit checkable: it changes on every `start`, so an answer produced for a
+/// session that has since been stopped or replaced is recognisably stale.
+struct RebindJob {
+    session_id: String,
+    device: DiscoveredDevice,
+    pipeline: gst::Pipeline,
+    switch: gst::Element,
+    build: OwnedCaptureLegBuild,
+    index: usize,
+}
+
+/// Undo a leg realized for a session that is no longer live: back to NULL, its
+/// switch pad released, out of the pipeline. Without this a stale probe would
+/// leave orphaned elements running inside a graph nobody is reading.
+fn discard_realized_leg(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    leg: Option<RealizedCaptureLeg>,
+) {
+    let Some(leg) = leg else {
+        return;
+    };
+    if let Some(peer) = leg.sink_pad.peer() {
+        let _ = peer.unlink(&leg.sink_pad);
+    }
+    switch.release_request_pad(&leg.sink_pad);
+    for element in &leg.elements {
+        let _ = element.set_state(gst::State::Null);
+        let _ = pipeline.remove(element);
     }
 }
 
