@@ -12,6 +12,7 @@
 //! protocol audio needs.
 
 mod demotion;
+pub(super) mod mode;
 mod reservation;
 
 use std::collections::BTreeSet;
@@ -25,6 +26,7 @@ use cerastream_core::sources::DeviceRegistry;
 use cerastream_ipc::events::Event;
 
 use self::demotion::Live;
+use self::mode::MeterMode;
 use self::reservation::Reservation;
 use super::meter_bridge::{drain_events, observation_to_event};
 use super::meter_select::{select_idle_candidates, MeterTarget, MeterTargetKind};
@@ -77,6 +79,10 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     /// the very next reconcile is free to take the card straight back, and a launch
     /// racing its own meter is exactly the `audio-device-unavailable` the board saw.
     reserved: Option<Reservation>,
+    /// The ADR-0007 §7 row the CURRENT stream sits on; `None` while none is in
+    /// flight. Every lease-lifecycle call consults it, so the `none`/silence row
+    /// performs no handoff and publishes no program-tail level (see [`mode`]).
+    program_mode: Option<MeterMode>,
 }
 
 impl<F: SidecarFactory + Default> Default for AudioMeter<F> {
@@ -90,6 +96,7 @@ impl<F: SidecarFactory + Default> Default for AudioMeter<F> {
             streaming_device: None,
             streaming_identity: None,
             reserved: None,
+            program_mode: None,
         }
     }
 }
@@ -155,8 +162,25 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// Feed one program-audio `level` sample. Ignored unless the streaming leg is the
     /// lease's confirmed owner, so a sample still in flight when a stream stops can
     /// never be published against the idle sidecar.
+    ///
+    /// A `none`/silence stream is refused here as well as at the lease: its tail
+    /// carries a `level` tap like every other program shape, and the sample it posts
+    /// is the SYNTHETIC floor of an `audiotestsrc wave=silence`. Publishing that as a
+    /// streaming level is precisely the "never a real level" row of ADR-0007 §7
+    /// reporting one.
     pub(crate) fn note_streaming_level(&mut self, level: AudioLevel, now: Instant) -> Vec<Event> {
+        if !self.program_takes_the_lease() {
+            return Vec::new();
+        }
         self.with_host(|host| host.note_streaming_level(level, now))
+    }
+
+    /// Whether the stream in flight (if any) hands the meter to its streaming leg.
+    /// `true` with no stream at all, so the idle path is untouched by this gate.
+    fn program_takes_the_lease(&self) -> bool {
+        self.program_mode
+            .as_ref()
+            .is_none_or(MeterMode::takes_the_lease)
     }
 
     pub(crate) fn tick(&mut self, registry: &DeviceRegistry, now: Instant) -> Vec<Event> {
@@ -204,12 +228,21 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// meter holds no sidecar at all: ordering the handoff means the launch's card is
     /// off-limits to the meter for the whole launch window, not merely closed once at
     /// the top of it.
+    ///
+    /// The `none`/silence row returns here immediately, having done nothing: it
+    /// opens no ALSA card, so there is no card to reserve and no reason to give up
+    /// a healthy idle sidecar. Driving the handoff anyway put a stream with no real
+    /// audio into the streaming-owner state — the defect this gate closes.
     pub(crate) fn begin_stream(
         &mut self,
-        device: Option<&str>,
+        mode: &MeterMode,
         now: Instant,
     ) -> Result<Vec<Event>, &'static str> {
-        self.reserve_launch(device, now);
+        self.program_mode = Some(mode.clone());
+        if !mode.takes_the_lease() {
+            return Ok(Vec::new());
+        }
+        self.reserve_launch(mode.alsa_device(), now);
         let streaming = self.streaming_identity.clone();
         if self.live.is_none() {
             return Ok(Vec::new());
@@ -246,6 +279,12 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// start returns the card to the idle meter; a live one keeps it reserved for the
     /// session, because the program now owns it.
     pub(crate) fn confirm_stream(&mut self, started: bool, now: Instant) -> Vec<Event> {
+        if !self.program_takes_the_lease() {
+            if !started {
+                self.program_mode = None;
+            }
+            return Vec::new();
+        }
         if started {
             self.promote_reservation_to_session();
         } else {
@@ -259,6 +298,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// ALSA handle until it reaches NULL, and the meter reopening it meanwhile is the
     /// return-leg twin of the launch race.
     pub(crate) fn stream_stopping(&mut self, now: Instant) -> Vec<Event> {
+        if !self.program_takes_the_lease() {
+            return Vec::new();
+        }
         self.reserve_teardown(now);
         self.with_host(|host| host.on_stream_stopping(now))
     }
@@ -267,6 +309,11 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// idle sidecar. The reservation is dropped FIRST — the reacquire it triggers is
     /// the very open the reservation exists to forbid, and it is legal now.
     pub(crate) fn stream_released(&mut self, now: Instant) -> Vec<Event> {
+        let metered = self.program_takes_the_lease();
+        self.program_mode = None;
+        if !metered {
+            return Vec::new();
+        }
         self.clear_reservation();
         self.with_host(|host| host.on_stream_released(now))
     }
@@ -555,6 +602,7 @@ mod tests {
             streaming_device: None,
             streaming_identity: None,
             reserved: None,
+            program_mode: None,
         };
         (meter, node, dir)
     }
@@ -571,6 +619,7 @@ mod tests {
                 streaming_device: None,
                 streaming_identity: None,
                 reserved: None,
+                program_mode: None,
             },
             opened,
         )
@@ -620,8 +669,11 @@ mod tests {
     const DJI: &str = "hw:CARD=DJIPocket3";
     const BLUEALSA: &str = "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco";
 
+    fn device_row(device: &str) -> MeterMode {
+        MeterMode::Device(device.to_string())
+    }
+
     #[test]
-    #[ignore = "todo 8: F3 must keep none/silence in unavailable mode"]
     fn mode_none_does_not_release_an_idle_sidecar_to_a_synthetic_program() {
         let t0 = Instant::now();
         let registry = registry(&[("a-dji", "DJIPocket3")], t0);
@@ -630,12 +682,83 @@ mod tests {
         meter.tick(&registry, t0);
 
         meter
-            .begin_stream(None, t0 + TICK)
+            .begin_stream(&MeterMode::ModeNone, t0 + TICK)
             .expect("mode-none needs no device handoff");
 
         assert!(
             held.borrow().contains(DJI),
             "none/silence must not hand the idle sidecar to synthetic program audio"
+        );
+    }
+
+    /// The other half of ADR-0007 §7's `none`/silence row. A silence branch carries
+    /// the SAME program-tail `level` tap every other audio shape does, so the bus
+    /// loop keeps feeding the coordinator the synthetic floor of an `audiotestsrc
+    /// wave=silence`. Publishing it would be the "never a real level" row reporting
+    /// a level.
+    #[test]
+    fn mode_none_publishes_no_program_tail_level_and_never_owns_the_meter() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-dji", "DJIPocket3")], t0);
+        let (mut meter, _opened, held) =
+            meter_and_held(FakeFactory::default().with(DJI, Card::Producing));
+        meter.tick(&registry, t0);
+
+        meter
+            .begin_stream(&MeterMode::ModeNone, t0 + TICK)
+            .expect("mode-none needs no device handoff");
+        meter.confirm_stream(true, t0 + TICK * 2);
+
+        let published = meter.note_streaming_level(
+            AudioLevel::new(0, vec![-60.0, -60.0], vec![-60.0, -60.0]),
+            t0 + TICK * 3,
+        );
+        assert!(
+            published.is_empty(),
+            "the synthetic silence floor must not reach the wire as a level: {published:?}"
+        );
+        assert!(
+            meter
+                .live
+                .as_ref()
+                .is_some_and(|live| live.host.is_metering()),
+            "the idle sidecar stays the confirmed owner throughout a mode-none stream"
+        );
+
+        meter.stream_stopping(t0 + TICK * 4);
+        meter.stream_released(t0 + TICK * 5);
+        assert!(
+            held.borrow().contains(DJI),
+            "a mode-none stream returns nothing because it took nothing"
+        );
+    }
+
+    /// The embedded row is NOT the parked one: a network source with no card of its
+    /// own still hands the meter to its streaming leg, so its levels are real.
+    #[test]
+    fn embedded_program_audio_keeps_its_live_meter_path() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-dji", "DJIPocket3")], t0);
+        let (mut meter, _opened, _held) =
+            meter_and_held(FakeFactory::default().with(DJI, Card::Producing));
+        meter.tick(&registry, t0);
+
+        meter
+            .begin_stream(&MeterMode::ProgramAudio, t0 + TICK)
+            .expect("the embedded row still performs the handoff");
+        meter.confirm_stream(true, t0 + TICK * 2);
+
+        let published = meter.note_streaming_level(
+            AudioLevel::new(0, vec![-12.0, -12.0], vec![-6.0, -6.0]),
+            t0 + TICK * 3,
+        );
+        assert_eq!(
+            streaming_levels(&published)
+                .iter()
+                .map(|(owner, _)| *owner)
+                .collect::<Vec<_>>(),
+            vec![WireOwner::Streaming],
+            "an embedded program's own level must reach the wire: {published:?}"
         );
     }
 
@@ -663,7 +786,7 @@ mod tests {
         );
 
         meter
-            .begin_stream(Some(BLUEALSA), t0 + TICK * 2)
+            .begin_stream(&device_row(BLUEALSA), t0 + TICK * 2)
             .expect("opaque sidecar releases");
         assert!(held.borrow().is_empty(), "program may now take the PCM");
         assert!(held.borrow_mut().insert(BLUEALSA.to_string()));
@@ -712,7 +835,7 @@ mod tests {
         );
 
         meter
-            .begin_stream(Some(DJI), t0)
+            .begin_stream(&device_row(DJI), t0)
             .expect("the handoff releases the card");
         assert!(
             !held.borrow().contains(DJI),
@@ -746,7 +869,7 @@ mod tests {
             meter_and_held(FakeFactory::default().with(DJI, Card::Producing));
 
         meter
-            .begin_stream(Some(DJI), t0)
+            .begin_stream(&device_row(DJI), t0)
             .expect("no sidecar, nothing to release");
 
         for i in 1..20 {
@@ -771,7 +894,7 @@ mod tests {
             meter_and_held(FakeFactory::default().with(DJI, Card::Producing));
 
         meter.tick(&registry, t0);
-        meter.begin_stream(Some(DJI), t0).expect("released");
+        meter.begin_stream(&device_row(DJI), t0).expect("released");
         meter.confirm_stream(false, t0);
 
         assert!(
@@ -788,7 +911,7 @@ mod tests {
             meter_and_held(FakeFactory::default().with(DJI, Card::Producing));
 
         meter.tick(&registry, t0);
-        meter.begin_stream(Some(DJI), t0).expect("released");
+        meter.begin_stream(&device_row(DJI), t0).expect("released");
         meter.set_streaming_device(Some(DJI.to_string()));
         meter.confirm_stream(true, t0);
         assert!(
@@ -814,7 +937,7 @@ mod tests {
             meter_and_held(FakeFactory::default().with(DJI, Card::Producing));
 
         meter
-            .begin_stream(Some(DJI), t0)
+            .begin_stream(&device_row(DJI), t0)
             .expect("no sidecar, nothing to release");
         let before_expiry = (t0 + LAUNCH_RESERVATION_MAX)
             .checked_sub(TICK)
@@ -912,7 +1035,7 @@ mod tests {
         // The program launches on the card the config names — the demoted one.
         let t1 = t0 + TICK * 40;
         meter
-            .begin_stream(Some(DEAD), t1)
+            .begin_stream(&device_row(DEAD), t1)
             .expect("sidecar released");
         for i in 1..25 {
             meter.tick(&registry, t1 + TICK * i);
@@ -968,7 +1091,7 @@ mod tests {
     ) {
         meter.tick(registry, t0);
         meter
-            .begin_stream(Some(device), t0)
+            .begin_stream(&device_row(device), t0)
             .expect("sidecar released");
         meter.set_streaming_device(Some(device.to_string()));
         meter.confirm_stream(true, t0);
@@ -1061,7 +1184,7 @@ mod tests {
 
         meter.tick(&registry, t0);
         meter
-            .begin_stream(Some("hw:CARD=MINI"), t0)
+            .begin_stream(&device_row("hw:CARD=MINI"), t0)
             .expect("sidecar released");
         meter.confirm_stream(true, t0);
 
@@ -1311,7 +1434,7 @@ mod tests {
 
         meter.tick(&registry, t0);
         meter
-            .begin_stream(Some("hw:CARD=MINI"), t0)
+            .begin_stream(&device_row("hw:CARD=MINI"), t0)
             .expect("sidecar released");
         meter.confirm_stream(true, t0);
         meter.set_preferred_device(Some("hw:CARD=usbaudio".to_string()));

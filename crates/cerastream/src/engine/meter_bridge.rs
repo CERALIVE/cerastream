@@ -18,6 +18,7 @@ use cerastream_ipc::events::{
     Event, MeterOwner as WireOwner, MeterUnavailableReason as WireReason,
 };
 
+use super::audio_meter::mode::MeterMode;
 use super::Engine;
 
 /// The latest program-audio `level` sample, handed from the session's GStreamer bus
@@ -116,18 +117,13 @@ impl Engine {
         }
     }
 
-    /// Reserve `device` for the launch and release the idle audio sidecar (ADR-0007).
+    /// Enter the launch's ADR-0007 §7 meter row: for a device row, reserve the card
+    /// and release the idle audio sidecar; for the `none`/silence row, do neither.
     /// `Ok` after the device is positively released and off-limits to the meter (the
     /// program graph may now open it); `Err` is the typed
     /// `audio.device_busy`/`audio.start_failed` code the start fails with.
-    pub(super) fn audio_meter_begin_stream(
-        &self,
-        device: Option<&str>,
-    ) -> Result<(), &'static str> {
-        let events = self
-            .audio_meter
-            .lock()
-            .begin_stream(device, Instant::now())?;
+    pub(super) fn audio_meter_begin_stream(&self, mode: &MeterMode) -> Result<(), &'static str> {
+        let events = self.audio_meter.lock().begin_stream(mode, Instant::now())?;
         for event in events {
             self.publish(event);
         }
