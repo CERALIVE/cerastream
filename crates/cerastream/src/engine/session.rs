@@ -7,7 +7,7 @@
 //! per-session control-thread spawn. As a child module it reaches the engine's
 //! private session state and the graph-wiring helpers that stay in `engine.rs`.
 
-use std::sync::atomic::{AtomicBool, AtomicI32};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use gstreamer::prelude::*;
@@ -25,6 +25,7 @@ use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{BalancerAlgorithm, StartParams, VideoPassthrough};
 use cerastream_transport::reconnect::ReconnectEpisode;
 
+use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::{
     capture_input_codec_token, capture_intent_from_pipeline, network_leg, resolve_input_kind,
     CaptureIntent,
@@ -34,7 +35,7 @@ use super::egress::EgressHandles;
 use super::encode::{map_graph_error, resolved_encode_wire, video_codec_label};
 use super::encoder_probe::{ensure_encoder_survives, EncoderProbeRequest};
 use super::hardware::{platform_profile, resolve_video_codec};
-use super::pipeline::{attach_appsink, kbps_to_bps_i32};
+use super::pipeline::attach_appsink;
 use super::probe::probe_gop;
 #[cfg(test)]
 use super::SessionFactory;
@@ -328,8 +329,10 @@ impl Engine {
             audio_thread: None,
             active_audio,
             input_codec: Arc::new(Mutex::new(input_token)),
-            min_kbps: params.bitrate.min_bitrate,
-            max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(params.bitrate.max_bitrate))),
+            bounds: Arc::new(LiveBitrateBounds::new(BitrateBounds::new(
+                params.bitrate.min_bitrate,
+                params.bitrate.max_bitrate,
+            ))),
             bitrate_stop: Arc::new(AtomicBool::new(false)),
             bitrate_thread: None,
             bus_stop: Arc::new(AtomicBool::new(false)),

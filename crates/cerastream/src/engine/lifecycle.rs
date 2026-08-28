@@ -5,7 +5,6 @@
 //! the per-session control-thread spawn. As a child module it reaches the
 //! engine's private session state and the sibling concern helpers directly.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 
@@ -27,7 +26,7 @@ use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::capture_resilience::{capture_degraded_notice, capture_degraded_selected_notice};
 use super::egress::{egress_loop, EgressWorker};
 use super::encode::{set_encoder_bitrate, streaming_status};
-use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, kbps_to_bps_i32};
+use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
 use super::preview_leg::CaptureLeaseError;
 use super::{teardown_off_worker, Engine, Session};
 
@@ -288,7 +287,8 @@ impl Engine {
     pub(crate) fn spawn_threads(&self, session: &mut Session, algo: BalancerAlgorithm) {
         if let Some(encoder) = session.encoder.clone() {
             let cfg = self.cfg.lock().clone();
-            let bitrate_cfg = bitrate_config(&cfg, session.min_kbps, session.max_bps_kbps(), algo);
+            let live = session.bounds.get();
+            let bitrate_cfg = bitrate_config(&cfg, live.min_kbps, live.max_kbps, algo);
             let runner = BalancerRunner::new(
                 &bitrate_cfg,
                 None,
@@ -300,8 +300,7 @@ impl Engine {
             let transport = Arc::clone(&session.transport);
             let unit = session.bitrate_unit;
             let property = session.bitrate_property;
-            let max_bps = Arc::clone(&session.max_bps);
-            let min_bps = kbps_to_bps_i32(session.min_kbps);
+            let bounds = Arc::clone(&session.bounds);
             let bus = self.bus.get().cloned();
             let origin = self.origin;
             let stop = Arc::clone(&session.bitrate_stop);
@@ -310,8 +309,7 @@ impl Engine {
                     transport,
                     move |kbps| set_encoder_bitrate(&encoder, property, unit, kbps),
                     runner,
-                    max_bps,
-                    min_bps,
+                    bounds,
                     bus,
                     origin,
                     stop,
@@ -351,7 +349,7 @@ impl Engine {
             reconnect_request: Arc::clone(&session.reconnect_request),
             handles: session.egress.clone(),
             latency_ms: u32::try_from(session.transport_cfg.latency_ms).unwrap_or_default(),
-            max_bitrate_bps: u64::try_from(session.max_bps.load(Ordering::Relaxed)).unwrap_or(0),
+            max_bitrate_bps: u64::try_from(session.bounds.get().max_bps_i32()).unwrap_or(0),
             payload_size: session.transport_cfg.effective_payload_size(),
             ctx: self.egress_ctx(),
         };

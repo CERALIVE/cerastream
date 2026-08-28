@@ -7,7 +7,7 @@
 //! helpers directly; the session facade's `build_session` dispatches here.
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI32};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +30,7 @@ use super::audio::{
     attach_device_audio, attach_silence_audio, probe_alsa_open, ProgramAudioBranch,
     AUDIO_SILENCE_LEG_ID,
 };
+use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::resolve::active_capture_kind;
 use super::capture::{
     capture_input_codec_token, network_leg, requested_capture_mode, CaptureIntent, CaptureLegBuild,
@@ -46,7 +47,7 @@ use super::hardware::VIDEO_SWITCH_NAME;
 use super::network::{
     network_embedded_audio_enabled, resolve_network_audio_branch, splice_network_leg,
 };
-use super::pipeline::{attach_appsink, attach_switch_metrics, build_leg, kbps_to_bps_i32};
+use super::pipeline::{attach_appsink, attach_switch_metrics, build_leg};
 use super::preview_publish::attach_session_preview_publisher;
 use super::probe::NetworkCodecCell;
 use super::session::ResolvedEncode;
@@ -320,8 +321,10 @@ impl Engine {
             audio_thread: None,
             active_audio,
             input_codec,
-            min_kbps: params.bitrate.min_bitrate,
-            max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(params.bitrate.max_bitrate))),
+            bounds: Arc::new(LiveBitrateBounds::new(BitrateBounds::new(
+                params.bitrate.min_bitrate,
+                params.bitrate.max_bitrate,
+            ))),
             bitrate_stop: Arc::new(AtomicBool::new(false)),
             bitrate_thread: None,
             bus_stop: Arc::new(AtomicBool::new(false)),

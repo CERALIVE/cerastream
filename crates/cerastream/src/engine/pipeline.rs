@@ -2,7 +2,7 @@
 //! bitrate/bus control loops, extracted from the engine facade (E5, no behavior
 //! change).
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ use cerastream_transport::Transport;
 
 use crate::spool::DiskSpool;
 
+use super::bitrate_bounds::LiveBitrateBounds;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::catchup::CatchUpRing;
 use super::encode::{floor_bitrate_kbps, link, make};
@@ -234,17 +235,18 @@ pub(crate) fn bitrate_loop(
     transport: Arc<dyn Transport>,
     mut apply_bitrate: impl FnMut(u32),
     mut runner: BalancerRunner,
-    max_bps: Arc<AtomicI32>,
-    min_bps: i32,
+    bounds: Arc<LiveBitrateBounds>,
     bus: Option<EventBus>,
     origin: Instant,
     stop: Arc<AtomicBool>,
 ) {
-    let min_kbps = (min_bps / 1000).max(0) as u32;
     let interval = Duration::from_millis(20);
     let mut next = Instant::now() + interval;
     let mut last_pub = Instant::now();
-    let mut last_max = max_bps.load(Ordering::Relaxed);
+    // BOTH halves are re-read every tick from the one shared word: a min-only
+    // reload used to update the session and never reach the running balancer,
+    // because the floor was copied in once at spawn time (see `bitrate_bounds`).
+    let mut live = bounds.get();
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if next > now {
@@ -252,11 +254,13 @@ pub(crate) fn bitrate_loop(
         }
         next += interval;
 
-        let cur_max = max_bps.load(Ordering::Relaxed);
-        if cur_max != last_max {
-            runner.update_bounds(min_bps, cur_max);
-            last_max = cur_max;
+        let current = bounds.get();
+        if current != live {
+            runner.update_bounds(current.min_bps_i32(), current.max_bps_i32());
+            live = current;
         }
+        let min_kbps = live.min_kbps;
+        let cur_max = live.max_bps_i32();
 
         let Ok(ts) = transport.stats() else {
             continue;

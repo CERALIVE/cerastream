@@ -2508,7 +2508,9 @@ fn floor_bitrate_kbps_covers_zero_one_min_max() {
 // is 0. Pre-fix this recorded `bitrate=0`; the floor guarantees `>= 1`.
 #[test]
 fn bitrate_loop_never_sets_encoder_below_floor() {
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::engine::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -2552,23 +2554,13 @@ fn bitrate_loop_never_sets_encoder_below_floor() {
     };
 
     let transport: Arc<dyn Transport> = Arc::new(StubTransport);
-    let max_bps = Arc::new(AtomicI32::new(50_000));
-    let min_bps = 0;
+    let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(0, 50)));
     let stop = Arc::new(AtomicBool::new(false));
 
     let handle = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
-            super::bitrate_loop(
-                transport,
-                spy,
-                runner,
-                max_bps,
-                min_bps,
-                None,
-                Instant::now(),
-                stop,
-            );
+            super::bitrate_loop(transport, spy, runner, bounds, None, Instant::now(), stop);
         })
     };
 

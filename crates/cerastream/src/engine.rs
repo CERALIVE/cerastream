@@ -17,7 +17,7 @@
 //! state/ordering. Generic profile only (x264enc) — real capture sources plug in
 //! behind the same `SwitchEngine`/`fallbackswitch` seam on hardware.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -63,6 +63,7 @@ pub(crate) use self::session::{resolve_overrides, resolve_session_encode, Resolv
 pub(crate) use self::transport::{map_protocol, ReconnectArm};
 mod audio;
 mod audio_meter;
+mod bitrate_bounds;
 mod buffering;
 mod build;
 mod capture;
@@ -142,8 +143,9 @@ pub const CHANGE_CONFIG_WORST_CASE_BOUND_MS: u64 =
 
 // The engine facade's own production use of relocated helpers.
 use self::audio::ProgramAudioBranch;
-use self::encode::{floor_bitrate_kbps, set_encoder_bitrate};
-use self::pipeline::{kbps_to_bps_i32, wait_switch_gap};
+use self::bitrate_bounds::{BitrateBounds, LiveBitrateBounds, MAX_BITRATE_CEILING_KBPS};
+use self::encode::{encoder_bitrate_kbps, floor_bitrate_kbps, set_encoder_bitrate};
+use self::pipeline::wait_switch_gap;
 
 // The moved #[cfg(test)] test modules reach these relocated items through
 // `super::`; they have no non-test caller left in engine.rs, so gate the
@@ -197,10 +199,6 @@ const OUTPUT_CAPS: &str = "video/x-raw,format=I420,width=640,height=480,framerat
 /// The two test-pattern legs the generic first-boot profile exposes.
 const LEG_A: (&str, &str) = ("a", "ball");
 const LEG_B: (&str, &str) = ("b", "smpte");
-
-/// Hard ceiling on a `set-bitrate` request (Kbps); above it the request is an
-/// out-of-range error rather than a silent clamp.
-const MAX_BITRATE_CEILING_KBPS: u32 = 100_000;
 
 /// GStreamer name of the `Role::AudioDelay` identity element (set by the graph
 /// builder via `identity_named("a_delay", Role::AudioDelay)`).
@@ -293,8 +291,11 @@ pub(crate) struct Session {
     /// after the initial status publish; a compressed capture seeds it statically
     /// at build, a raw capture leaves it `None`.
     input_codec: Arc<Mutex<Option<String>>>,
-    min_kbps: u32,
-    max_bps: Arc<AtomicI32>,
+    /// The live `(min, max)` bitrate range, shared with the balancer thread as ONE
+    /// atomic word so a bounds change reaches the loop whole (see
+    /// [`bitrate_bounds`]). Both halves are live: the loop re-reads the pair every
+    /// tick, so a min-only `reload-config` takes effect without a restart.
+    bounds: Arc<LiveBitrateBounds>,
     bitrate_stop: Arc<AtomicBool>,
     bitrate_thread: Option<JoinHandle<()>>,
     bus_stop: Arc<AtomicBool>,
@@ -378,7 +379,11 @@ impl Session {
             switch: Some(switch),
             encoder: Some(encoder),
             bitrate_unit: BitrateUnit::KilobitsPerSecond,
-            bitrate_property: "bitrate",
+            // `identity` stands in for the encoder, and it has no `bitrate`: naming
+            // the one `guint` property it DOES carry lets the bitrate write and
+            // read-back path run for real here instead of panicking on a missing
+            // (or wrongly-typed) GObject property.
+            bitrate_property: "sleep-time",
             legs: Vec::new(),
             transport,
             transport_cfg: TransportConfig::loopback(9000),
@@ -395,8 +400,7 @@ impl Session {
             audio_thread: None,
             active_audio: None,
             input_codec: Arc::new(Mutex::new(None)),
-            min_kbps: 500,
-            max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(6000))),
+            bounds: Arc::new(LiveBitrateBounds::new(BitrateBounds::new(500, 6000))),
             bitrate_stop: Arc::new(AtomicBool::new(false)),
             bitrate_thread: None,
             bus_stop: Arc::new(AtomicBool::new(false)),
@@ -720,9 +724,10 @@ impl EngineControl for Engine {
                 reason: Some("passthrough".to_string()),
             });
         }
-        if params.max_bitrate < session.min_kbps || params.max_bitrate > MAX_BITRATE_CEILING_KBPS {
+        let live = session.bounds.get();
+        if params.max_bitrate < live.min_kbps || params.max_bitrate > MAX_BITRATE_CEILING_KBPS {
             return Err(EngineError::BitrateOutOfRange {
-                min: session.min_kbps,
+                min: live.min_kbps,
                 max: MAX_BITRATE_CEILING_KBPS,
                 got: params.max_bitrate,
             });
@@ -732,17 +737,14 @@ impl EngineControl for Engine {
             .clone()
             .expect("transcode session has an encoder");
         session
-            .max_bps
-            .store(kbps_to_bps_i32(params.max_bitrate), Ordering::Relaxed);
+            .bounds
+            .set(BitrateBounds::new(live.min_kbps, params.max_bitrate));
         // Cap the running encode down to the new ceiling, then floor it so a stale
         // 0/sub-floor encoder value is never written back as a 0 bitrate. Read back
         // through the encoder's real property name (`bps` on RK3588, else `bitrate`).
-        let current_kbps = match session.bitrate_unit {
-            BitrateUnit::KilobitsPerSecond => encoder.property::<u32>(session.bitrate_property),
-            BitrateUnit::BitsPerSecond => encoder.property::<u32>(session.bitrate_property) / 1000,
-        };
-        let target_kbps =
-            floor_bitrate_kbps(current_kbps.min(params.max_bitrate), session.min_kbps);
+        let current_kbps =
+            encoder_bitrate_kbps(&encoder, session.bitrate_property, session.bitrate_unit);
+        let target_kbps = floor_bitrate_kbps(current_kbps.min(params.max_bitrate), live.min_kbps);
         set_encoder_bitrate(
             &encoder,
             session.bitrate_property,
