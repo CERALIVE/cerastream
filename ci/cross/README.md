@@ -36,6 +36,10 @@ and per-architecture package checksums. [`install-ceralive-srt.sh`](install-cera
 verifies the tag target and package digest before installation. The release workflow
 uses the same installer, so native release and cross builds share one provenance source.
 
+[`target-suite.env`](target-suite.env) is the single source for the device Debian suite,
+GLIBC floor, and GStreamer runtime minor. [`../check-glibc-floor.sh`](../check-glibc-floor.sh)
+checks one or more release ELFs and fails if any versioned GLIBC import exceeds that floor.
+
 ## Build it
 
 ```bash
