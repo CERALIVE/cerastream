@@ -26,6 +26,17 @@ impl Engine {
         &self,
         params: ReloadConfigParams,
     ) -> Result<ReloadConfigResult, EngineError> {
+        self.reload_config_with_bitrate_commit_hook(params, || {})
+    }
+
+    fn reload_config_with_bitrate_commit_hook<F>(
+        &self,
+        params: ReloadConfigParams,
+        before_bitrate_commit: F,
+    ) -> Result<ReloadConfigResult, EngineError>
+    where
+        F: FnOnce(),
+    {
         let mut applied = params.clone();
         // A bitrate-bearing reload is a NO-OP during passthrough (no encoder to
         // drive) — report it honestly rather than let the loop think it adapted.
@@ -41,6 +52,7 @@ impl Engine {
             let current = inner.session.as_ref().map(|s| s.bounds.get());
             let proposed =
                 resolve_reload_bounds(current, bitrate.min_bitrate, bitrate.max_bitrate)?;
+            before_bitrate_commit();
             if let Some(session) = inner.session.as_mut() {
                 if let Some(encoder) = session.encoder.clone() {
                     if let Some(bounds) = proposed {
@@ -103,7 +115,8 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
 
     use cerastream_core::config::Config;
     use cerastream_hal::HardwareKind;
@@ -221,72 +234,57 @@ mod tests {
         assert_eq!(live_bounds(&engine), BitrateBounds::new(3_000, 12_000));
     }
 
-    /// Two IPC connections may dispatch at the same time. A min-only and a
-    /// max-only reload must therefore compose against one linearized live pair;
-    /// neither call may restore the omitted half from a stale snapshot.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_partial_reloads_compose_without_losing_an_omitted_bound() {
-        const ROUNDS: usize = 4_096;
-
+    /// Pause one reload after resolution: the non-vacuity check proves it still
+    /// owns `inner` there, while a concurrent partial reload proves the final pair
+    /// composes instead of restoring an omitted half from a stale snapshot.
+    #[test]
+    fn concurrent_partial_reloads_compose_without_losing_an_omitted_bound() {
         let engine = Arc::new(engine_with_fake_session());
-        let initial = live_bounds(&engine);
         let expected = BitrateBounds::new(2_500, 9_000);
-        let start = Arc::new(tokio::sync::Barrier::new(3));
-        let done = Arc::new(tokio::sync::Barrier::new(3));
+        let (paused_tx, paused_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
 
-        let min_task = {
-            let engine = Arc::clone(&engine);
-            let start = Arc::clone(&start);
-            let done = Arc::clone(&done);
-            tokio::spawn(async move {
-                for _ in 0..ROUNDS {
-                    start.wait().await;
-                    engine
-                        .reload_config_impl(reload_bitrate(Some(2_500), None))
-                        .expect("the min-only reload is valid");
-                    done.wait().await;
-                }
-            })
-        };
-        let max_task = {
-            let engine = Arc::clone(&engine);
-            let start = Arc::clone(&start);
-            let done = Arc::clone(&done);
-            tokio::spawn(async move {
-                for _ in 0..ROUNDS {
-                    start.wait().await;
-                    engine
-                        .reload_config_impl(reload_bitrate(None, Some(9_000)))
-                        .expect("the max-only reload is valid");
-                    done.wait().await;
-                }
-            })
-        };
+        let min_engine = Arc::clone(&engine);
+        let min_task = std::thread::spawn(move || {
+            min_engine.reload_config_with_bitrate_commit_hook(
+                reload_bitrate(Some(2_500), None),
+                move || {
+                    paused_tx.send(()).expect("signal the paused reload");
+                    release_rx.recv().expect("release the paused reload");
+                },
+            )
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the min-only reload reaches its commit boundary");
 
-        let mut first_lost_update = None;
-        for round in 0..ROUNDS {
-            engine
-                .inner
-                .lock()
-                .session
-                .as_ref()
-                .expect("a fake session is installed")
-                .bounds
-                .set(initial);
-            start.wait().await;
-            done.wait().await;
+        let guard_held_at_commit = engine.inner.try_lock().is_none();
+        let (max_started_tx, max_started_rx) = mpsc::sync_channel(0);
+        let max_engine = Arc::clone(&engine);
+        let max_task = std::thread::spawn(move || {
+            max_started_tx
+                .send(())
+                .expect("signal the concurrent reload");
+            max_engine.reload_config_impl(reload_bitrate(None, Some(9_000)))
+        });
+        max_started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the max-only reload starts while the min-only reload is paused");
 
-            let observed = live_bounds(&engine);
-            if first_lost_update.is_none() && observed != expected {
-                first_lost_update = Some((round, observed));
-            }
-        }
+        release_tx.send(()).expect("resume the min-only reload");
+        min_task
+            .join()
+            .expect("the min reload task does not panic")
+            .expect("the min-only reload is valid");
+        max_task
+            .join()
+            .expect("the max reload task does not panic")
+            .expect("the max-only reload is valid");
 
-        min_task.await.expect("the min reload task completes");
-        max_task.await.expect("the max reload task completes");
-        assert_eq!(
-            first_lost_update, None,
-            "concurrent partial reloads must leave {expected:?}"
+        assert!(
+            guard_held_at_commit,
+            "bounds resolution and commit must share one inner guard"
         );
+        assert_eq!(live_bounds(&engine), expected);
     }
 }
