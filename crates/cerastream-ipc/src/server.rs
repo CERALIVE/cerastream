@@ -8,7 +8,9 @@
 //! interleave and a vanished or wedged client tears down only its own task, never
 //! stalling another (ADR-0002 §6).
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -22,12 +24,12 @@ use tracing::{debug, error, info, warn};
 use crate::bus::EventBus;
 use crate::codec::{line_reader, parse_request, ParsedLine};
 use crate::constants::{CONTROL_SOCKET_NAME, DEFAULT_IPC_DIR, IPC_DIR_ENV};
-use crate::dispatch::{handle_method, Dispatch, HandshakeConfig};
+use crate::dispatch::{handle_method, Dispatch, DispatchError, HandshakeConfig};
 use crate::engine::EngineControl;
 use crate::error::{PARSE_ERROR_NUMERIC, PROTOCOL_PARSE_ERROR};
 use crate::events::EventEnvelope;
 use crate::messages::EventTopic;
-use crate::protocol::{ErrorResponse, Response};
+use crate::protocol::{ErrorResponse, RequestId, Response};
 
 /// Resolve the control-plane socket path, honoring the `CERASTREAM_IPC_DIR`
 /// override (defaults to `/run/cerastream/control.sock` — ADR-0002 §3).
@@ -149,12 +151,20 @@ impl IpcServer {
         let mut handshaked = false;
         let mut sub: Option<broadcast::Receiver<Arc<EventEnvelope>>> = None;
         let mut topics: Vec<EventTopic> = Vec::new();
+        let mut inflight: Option<InFlight<'_>> = None;
 
         debug!("connection opened");
 
         loop {
             tokio::select! {
-                line = framed.next() => {
+                // At most ONE dispatch per connection, which is what the guard
+                // buys: a client cannot pipeline a second request past a running
+                // one, so responses stay in request order and this task remains the
+                // only writer. What changed is that the in-flight call is no longer
+                // awaited INSIDE this arm — it gets its own, so `change-config`
+                // (declared worst case 65 s) no longer takes the event stream down
+                // with it for the duration.
+                line = framed.next(), if inflight.is_none() => {
                     match line {
                         None => {
                             info!("connection closed by peer");
@@ -169,15 +179,24 @@ impl IpcServer {
                             break;
                         }
                         Some(Ok(raw)) => {
-                            if self
-                                .process_request(&raw, &mut write, &mut handshaked, &mut sub, &mut topics)
-                                .await
-                                .is_err()
-                            {
-                                info!("write failed (peer gone); closing connection");
-                                break;
+                            match self.begin_request(&raw, &mut write, handshaked).await {
+                                Err(()) => {
+                                    info!("write failed (peer gone); closing connection");
+                                    break;
+                                }
+                                Ok(started) => inflight = started,
                             }
                         }
+                    }
+                }
+                (id, outcome) = drive_inflight(&mut inflight) => {
+                    if self
+                        .finish_request(id, outcome, &mut write, &mut handshaked, &mut sub, &mut topics)
+                        .await
+                        .is_err()
+                    {
+                        info!("write failed (peer gone); closing connection");
+                        break;
                     }
                 }
                 event = next_event(&mut sub) => {
@@ -205,14 +224,17 @@ impl IpcServer {
         debug!("connection task finished");
     }
 
-    async fn process_request(
+    /// Parse one inbound line and START its dispatch, without awaiting it.
+    ///
+    /// A malformed line is answered here and completes nothing (`Ok(None)`); a
+    /// real request yields the pending call for the loop's own `select!` arm.
+    /// `Err(())` means the write failed and the connection is finished.
+    async fn begin_request(
         &self,
         raw: &str,
         write: &mut OwnedWriteHalf,
-        handshaked: &mut bool,
-        sub: &mut Option<broadcast::Receiver<Arc<EventEnvelope>>>,
-        topics: &mut Vec<EventTopic>,
-    ) -> std::io::Result<()> {
+        handshaked: bool,
+    ) -> Result<Option<InFlight<'_>>, ()> {
         match parse_request(raw) {
             ParsedLine::Malformed(detail) => {
                 debug!(%detail, "malformed line; replying with a recoverable parse error");
@@ -222,54 +244,93 @@ impl IpcServer {
                     PROTOCOL_PARSE_ERROR,
                     "Parse error",
                 );
-                write_line(write, &resp).await
+                write_line(write, &resp).await.map_err(|_| ())?;
+                Ok(None)
             }
             ParsedLine::Request(req) => {
+                let engine = self.engine.as_ref();
+                let handshake = &self.handshake;
                 let id = req.id.clone();
-                match handle_method(
-                    self.engine.as_ref(),
-                    &self.handshake,
-                    *handshaked,
-                    &req.method,
-                    req.params,
-                )
-                .await
-                {
-                    Ok(Dispatch::Reply(value)) => {
-                        write_line(write, &Response::new(id, value)).await
-                    }
-                    Ok(Dispatch::Handshake(value)) => {
-                        *handshaked = true;
-                        debug!("handshake complete");
-                        write_line(write, &Response::new(id, value)).await
-                    }
-                    Ok(Dispatch::Subscribe {
-                        result,
-                        topics: subscribed,
-                    }) => {
-                        *sub = Some(self.bus.subscribe());
-                        *topics = subscribed;
-                        debug!(count = topics.len(), "client subscribed to event topics");
-                        write_line(write, &Response::new(id, result)).await?;
-                        // Hydrate a late audio-level subscriber with one snapshot so
-                        // it renders the correct meter state immediately, even if it
-                        // connected mid-handoff (ADR-0007 §8). Sent to THIS client
-                        // only (not the shared bus), after the subscribe reply.
-                        if topics.contains(&EventTopic::AudioLevel) {
-                            if let Some(snapshot) = self.engine.audio_meter_snapshot().await {
-                                let env = EventEnvelope::new(snapshot);
-                                write_line(write, &env).await?;
-                            }
-                        }
-                        Ok(())
-                    }
-                    Err(dispatch_err) => {
-                        write_line(write, &dispatch_err.into_response(Some(id))).await
-                    }
-                }
+                // `req` is MOVED into the future: it has to outlive this frame to
+                // be polled by the loop, and only the connection's own `self`
+                // borrows may cross that boundary.
+                let fut = Box::pin(async move {
+                    handle_method(engine, handshake, handshaked, &req.method, req.params).await
+                });
+                Ok(Some(InFlight { id, fut }))
             }
         }
     }
+
+    /// Apply a completed dispatch: mutate the connection's handshake/subscription
+    /// state and write the response. Runs on the loop, so writes stay serialized.
+    async fn finish_request(
+        &self,
+        id: RequestId,
+        outcome: Result<Dispatch, DispatchError>,
+        write: &mut OwnedWriteHalf,
+        handshaked: &mut bool,
+        sub: &mut Option<broadcast::Receiver<Arc<EventEnvelope>>>,
+        topics: &mut Vec<EventTopic>,
+    ) -> std::io::Result<()> {
+        match outcome {
+            Ok(Dispatch::Reply(value)) => write_line(write, &Response::new(id, value)).await,
+            Ok(Dispatch::Handshake(value)) => {
+                *handshaked = true;
+                debug!("handshake complete");
+                write_line(write, &Response::new(id, value)).await
+            }
+            Ok(Dispatch::Subscribe {
+                result,
+                topics: subscribed,
+            }) => {
+                *sub = Some(self.bus.subscribe());
+                *topics = subscribed;
+                debug!(count = topics.len(), "client subscribed to event topics");
+                write_line(write, &Response::new(id, result)).await?;
+                // Hydrate a late audio-level subscriber with one snapshot so
+                // it renders the correct meter state immediately, even if it
+                // connected mid-handoff (ADR-0007 §8). Sent to THIS client
+                // only (not the shared bus), after the subscribe reply.
+                if topics.contains(&EventTopic::AudioLevel) {
+                    if let Some(snapshot) = self.engine.audio_meter_snapshot().await {
+                        let env = EventEnvelope::new(snapshot);
+                        write_line(write, &env).await?;
+                    }
+                }
+                Ok(())
+            }
+            Err(dispatch_err) => write_line(write, &dispatch_err.into_response(Some(id))).await,
+        }
+    }
+}
+
+/// The one dispatch a connection may have running, held so the connection's
+/// `select!` can poll it as a peer of the event arm rather than awaiting it inside
+/// the inbound arm.
+struct InFlight<'a> {
+    id: RequestId,
+    fut: Pin<Box<dyn Future<Output = Result<Dispatch, DispatchError>> + Send + 'a>>,
+}
+
+/// Drive the in-flight dispatch to completion; pends forever when there is none.
+///
+/// Cancellation-safe by construction, which is what makes it usable in a
+/// `select!` beside the event arm: the boxed future lives in `inflight`, not in
+/// this future, so losing a race merely stops polling it — no progress is lost
+/// and no dispatch is ever started twice.
+async fn drive_inflight<'a>(
+    inflight: &mut Option<InFlight<'a>>,
+) -> (RequestId, Result<Dispatch, DispatchError>) {
+    let outcome = match inflight.as_mut() {
+        Some(entry) => entry.fut.as_mut().await,
+        None => std::future::pending().await,
+    };
+    let id = inflight
+        .take()
+        .expect("an outcome implies the dispatch was present")
+        .id;
+    (id, outcome)
 }
 
 /// Await the next event while subscribed; pends forever when not subscribed so the
