@@ -6,10 +6,11 @@
 
 use crate::graph::builder::{Ctx, Seq};
 use crate::graph::spec::{ElementSpec, Framerate, GraphSpec, Resolution, Role};
+use crate::sources::spec::audio_capture_source;
 
 use super::encoders::x264enc;
 use super::{
-    alsa_src, aqueue, audio_encoder, audio_parser, h264parse, identity_named, jpeg_caps, pqueue,
+    aqueue, audio_encoder, audio_parser, h264parse, identity_named, jpeg_caps, pqueue,
     push_overlay, test_audio, vqueue,
 };
 
@@ -67,7 +68,10 @@ pub(crate) fn generic_test(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
 /// Generic software audio: avenc_aac (the libav AAC ceracoder's generic path uses).
 fn generic_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
     let mut s = Seq::new(g);
-    s.push(alsa_src(ctx.audio_device_str()));
+    s.push(audio_capture_source(
+        ctx.audio_backend,
+        ctx.audio_device_str(),
+    ));
     s.push(identity_named("a_delay", Role::AudioDelay));
     s.push(ElementSpec::new("volume").prop("volume", "1.0"));
     s.push(ElementSpec::new("audioconvert"));

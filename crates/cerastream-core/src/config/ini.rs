@@ -7,7 +7,7 @@
 //! `atoi`'s silent `0`, honouring the "no silent fallback on invalid values" rule.
 
 use super::error::{ConfigError, ValidationErrors};
-use super::{Balancer, Config, InputMode, PreviewTier};
+use super::{AudioBackend, Balancer, Config, InputMode, PreviewTier};
 
 pub(super) fn parse_ini(input: &str) -> Result<Config, ConfigError> {
     let mut cfg = Config::default();
@@ -120,6 +120,7 @@ fn apply(cfg: &mut Config, section: &str, key: &str, value: &str, errs: &mut Val
         }
         ("preview", "tier") => set_tier(&mut cfg.preview.tier, value, errs),
         ("switching", "mode") => set_mode(&mut cfg.switching.mode, value, errs),
+        ("audio", "backend") => set_audio_backend(&mut cfg.audio.backend, value, errs),
 
         ("spool", "enabled") => set_bool(&mut cfg.spool.enabled, "spool.enabled", value, errs),
         ("spool", "max_bytes") => set_u64(&mut cfg.spool.max_bytes, "spool.max_bytes", value, errs),
@@ -200,6 +201,17 @@ fn set_mode(slot: &mut InputMode, value: &str, errs: &mut ValidationErrors) {
         _ => errs.push(
             "switching.mode",
             format!("expected manual|auto, got '{value}'"),
+        ),
+    }
+}
+
+fn set_audio_backend(slot: &mut AudioBackend, value: &str, errs: &mut ValidationErrors) {
+    match value {
+        "alsa" => *slot = AudioBackend::Alsa,
+        "pipewire" => *slot = AudioBackend::Pipewire,
+        _ => errs.push(
+            "audio.backend",
+            format!("expected alsa|pipewire, got '{value}'"),
         ),
     }
 }

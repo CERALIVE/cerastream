@@ -4,10 +4,12 @@
 
 Accepted.
 
-This is a decision record only. No code changes ride with it. The implementation
-lands in the todos that follow (engine backend seam, device enumeration, meter
-sidecar, program leg, config surface, tests); this ADR is the target they build
-against.
+The first implementation seam is now present: `[audio] backend = "alsa" |
+"pipewire"` defaults to `alsa`, graph and `SourceSpec` capture sources select
+`alsasrc device=` or `pipewiresrc target-object=`, and a missing `pipewiresrc`
+factory fails graph construction as typed `GraphError::AudioBackendUnavailable`.
+The program-audio, meter-sidecar, device-enumeration, and stable PipeWire-node
+identity work remains in the following todos; this ADR is their target.
 
 It does not retract ADR-0007. The lease FSM, its transition table, its generation
 fence and its `audio.mode` matrix all remain the contract for the ALSA backend,

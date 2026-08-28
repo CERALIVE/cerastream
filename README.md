@@ -268,6 +268,15 @@ hotplug reconciliation. Opaque addresses such as
 program-audio failover/recovery. Engines advertise this support with the
 `audio-pcm-spec` feature token.
 
+Audio capture now has an explicit backend seam: `[audio] backend = "alsa" |
+"pipewire"`, defaulting to `alsa` until the release-time default flip. Shared graph
+templates and `SourceSpec` emit `alsasrc device=` for ALSA or `pipewiresrc
+target-object=` for PipeWire; the remainder of each audio chain is unchanged. A
+PipeWire selection without the `pipewiresrc` factory fails graph construction with
+the typed `GraphError::AudioBackendUnavailable` and never falls back to ALSA. The
+temporary PipeWire target uses the existing `hw:CARD=...`/opaque selection string;
+stable PipeWire node serial/name mapping belongs to the later device-identity todo.
+
 Physical-card discovery treats `/proc/asound` as authoritative for presence. A fresh
 ALSA provider probe supplies the preferred description, but if opening a busy PCM makes
 the provider omit a kernel-present card, discovery immediately materializes it from the

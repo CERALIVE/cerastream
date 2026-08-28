@@ -1,4 +1,5 @@
 use super::spec::{PlatformProfile, SourceKind};
+use crate::config::AudioBackend;
 
 /// Why a graph could not be built or realized.
 #[derive(Debug, thiserror::Error)]
@@ -11,6 +12,14 @@ pub enum GraphError {
 
     #[error("unsupported combination: {0}")]
     Unsupported(String),
+
+    #[error(
+        "audio.backend='{backend}' requires GStreamer element factory '{factory}', but it is not installed"
+    )]
+    AudioBackendUnavailable {
+        backend: AudioBackend,
+        factory: &'static str,
+    },
 
     #[error(transparent)]
     DeviceSelection(#[from] super::device_selection::DeviceSelectionError),
