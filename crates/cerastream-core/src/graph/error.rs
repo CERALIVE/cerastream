@@ -55,6 +55,13 @@ pub enum GraphError {
     #[cfg(feature = "gst")]
     #[error("link references element index {index} but the graph has only {len} element(s)")]
     InvalidLinkIndex { index: usize, len: usize },
+
+    /// A realized pipeline was built but could not be brought to PLAYING inside
+    /// its bound — the device it needs is busy, absent, or refused it. Distinct
+    /// from every variant above, all of which fail before the pipeline runs.
+    #[cfg(feature = "gst")]
+    #[error("pipeline did not reach PLAYING within its bound: {0}")]
+    NotPlaying(String),
 }
 
 /// Why a GStreamer element factory refused a property an [`super::spec::ElementSpec`]

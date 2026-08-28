@@ -42,6 +42,12 @@ pub(crate) trait SidecarFactory {
 }
 
 /// The production factory: the live gst meter sidecar.
+///
+/// `realize_open` refuses a sidecar whose device never actually opened, so a
+/// failed ALSA open arrives here as `None` and no host is built. That matters
+/// because [`AudioMeterHost::new`] declares `IdleMeter`/`MeterOwner::Sidecar` on
+/// the strength of HAVING a sidecar: a closed one handed through would report a
+/// device the meter never acquired as its confirmed owner.
 #[derive(Default)]
 pub(crate) struct GstSidecarFactory;
 
