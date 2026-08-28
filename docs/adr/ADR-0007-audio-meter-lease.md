@@ -450,7 +450,8 @@ operator's card; `preferred_first()` stable-sorts it to the head of the list
   window. Bounded — a card that still cannot deliver re-demotes within 2 s.
 - **Matching is on ALSA card IDENTITY, not the literal string.** `hw:CARD=usbaudio`,
   `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all name one card
-  (`alsa_card_key`), so CeraUI's resolved selector value and the registry's own
+  (`AlsaPcmSpec::classify` reduces all three to one `card_id`), so CeraUI's resolved
+  selector value and the registry's own
   `hw:CARD=<id>` form always agree.
 - **A preference naming an absent card is inert** — it simply matches nothing, and
   the engine's own ordering stands. Unplugging the selected card can never silence

@@ -28,7 +28,10 @@ if the directive ever changes back.
 
 ## What the `.deb` ships
 
-- `/usr/bin/cerastream` — the engine binary (`cargo build --release -p cerastream`).
+- `/usr/bin/cerastream` — the engine binary, built
+  `cargo build --release --locked -p cerastream --features webrtc`. The `webrtc`
+  feature is the ONLY non-default feature the release build turns on; `rist` is
+  **not** enabled in the shipped `.deb`.
 - `/usr/lib/<triple>/gstreamer-1.0/libgstfallbackswitch.so` — the cross-built
   `fallbackswitch` plugin from `gst-plugins-rs`. Debian bookworm has no
   `gstreamer1.0-plugins-rs`, so the plugin is **bundled** rather than depended on
@@ -37,6 +40,22 @@ if the directive ever changes back.
 - `/usr/lib/systemd/system/cerastream.service` — the unit above.
 - `/usr/share/cerastream/cerastream.toml.example` — package-owned default used to seed
   `/etc/cerastream.toml` on a fresh install.
+
+## Where the `.deb` is built
+
+The whole `build` matrix runs **inside `debian:${TARGET_SUITE}-slim`** on a
+native-architecture runner, not on the runner's own Ubuntu. The device rootfs is
+bookworm (glibc 2.36) and `ubuntu-latest` is 24.04 (glibc 2.39), so a natively-linked
+engine imported symbols the board could not resolve. The suite reaches the job's
+`container:` through a `resolve-suite` prepare job that reads
+[`../ci/cross/target-suite.env`](../ci/cross/target-suite.env) and publishes it as a
+job **output** — GitHub selects `container:` before the first step runs, so a same-job
+`$GITHUB_ENV` export is structurally too late, and a workflow `env:` block cannot read
+a file at all. The same file carries the ABI-matched `gst-plugins-rs` pin, because the
+bundled `fallbackswitch` links the suite's own GStreamer: `ci/check-gst-rev.sh` fails
+the build if the plugin tag's minor and `GST_RUNTIME_MINOR` disagree, or if any
+workflow re-spells the pin as a literal. The runners stay `ubuntu-latest` /
+`ubuntu-24.04-arm` — only the userland moves, never the architecture.
 
 ## `Depends`
 
@@ -57,7 +76,8 @@ checks both `cerastream --version` and `gst-inspect-1.0 fallbackswitch`. The UVC
 source package is absent from Debian and irrelevant to these load-only checks, so it
 is the intentionally ignored first-party dependency.
 
-Then: `srtla`, `gstreamer1.0-libuvch264src`, `libgstreamer1.0-0`,
+Then, in the order the fpm call declares them: `gstreamer1.0-libuvch264src`,
+`libsrt1.5-ceralive`, `libgstreamer1.0-0`,
 `libgstreamer-plugins-base1.0-0`, `gstreamer1.0-plugins-base`, `-good`, `-bad`
 (`rtmp2sink`, `mpegtsmux`, plus `webrtcbin`/`dtls`/`srtp` for the WebRTC preview
 tier), `-ugly` (`x264enc` generic path), and **`gstreamer1.0-nice`** (libnice's
@@ -94,7 +114,9 @@ publishes GnuTLS and Nettle as private requirements. The SRT headers and library
 still come exclusively from `libsrt1.5-ceralive`.
 
 It does **not** `Depends: gstreamer1.0-plugins-rs` (absent on bookworm; the
-`fallbackswitch` `.so` is bundled). The engine dynamically links `libsrt.so.1.5`
+`fallbackswitch` `.so` is bundled), and it does **not** `Depends: srtla` — the bonding
+sender is a separate unit the engine reaches over a loopback SRT socket (ADR-0001 §b),
+so it is an image-composition concern, not a package relation of this `.deb`. The engine dynamically links `libsrt.so.1.5`
 (ADR-0001), so the `.deb` `Depends: libsrt1.5-ceralive`. This first-party package
 is built from the CeraLive SRT fork and provides the GnuTLS-compatible SONAME alias
 that GStreamer needs, ensuring the plugin and direct FFI resolve one shared object.
