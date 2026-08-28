@@ -1014,3 +1014,58 @@ describe('preview contract additive compatibility, both directions', () => {
 		expect(reload.preview_encode).toBe('hardware');
 	});
 });
+
+// The node-advertised device address, additive-optional under the same 0.11.0. It is
+// whatever address a node's own provider published, carried verbatim from the engine's
+// property bag — the engine attaches no meaning to it, so this suite only pins that the
+// key exists, round-trips as an opaque string, and is ABSENT (never null) otherwise.
+describe('device_address additive contract', () => {
+	const base = {
+		input_id: 'bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit',
+		device_path: 'bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit',
+		display_name: 'Studio Headset',
+		media_class: 'audio' as const,
+	};
+
+	test('CaptureDevice carries device_address', () => {
+		expect(Object.keys(captureDeviceSchema.shape)).toContain('device_address');
+	});
+
+	test('an addressed device round-trips; a legacy one parses with it absent', () => {
+		const addressed = captureDeviceSchema.parse({
+			...base,
+			device_address: 'AA:BB:CC:DD:EE:FF',
+		});
+		expect(addressed.device_address).toBe('AA:BB:CC:DD:EE:FF');
+
+		const legacy = captureDeviceSchema.parse({
+			input_id: 'video0',
+			device_path: '/dev/video0',
+			display_name: 'HDMI',
+			media_class: 'video',
+		});
+		expect(legacy.device_address).toBeUndefined();
+	});
+
+	// The value is opaque: the bindings must not constrain its shape either, or a
+	// provider whose address space is not a MAC becomes unparseable on the consumer side.
+	test('the address is an opaque string, not a validated MAC', () => {
+		expect(captureDeviceSchema.parse({ ...base, device_address: 'not-a-mac' }).device_address).toBe(
+			'not-a-mac',
+		);
+	});
+
+	test('an old consumer strips the key rather than failing', () => {
+		const pre_address = z.object({
+			input_id: z.string(),
+			device_path: z.string(),
+			display_name: z.string(),
+			media_class: z.enum(['video', 'audio']),
+		});
+		const parsed = pre_address.parse({
+			...base,
+			device_address: 'AA:BB:CC:DD:EE:FF',
+		}) as Record<string, unknown>;
+		expect(parsed.device_address).toBeUndefined();
+	});
+});

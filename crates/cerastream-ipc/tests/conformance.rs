@@ -200,6 +200,7 @@ fn sample_device() -> CaptureDevice {
         stable_id: None,
         physical_group_id: None,
         hardware_serial: None,
+        device_address: None,
     }
 }
 
@@ -218,6 +219,7 @@ fn sample_audio_device() -> CaptureDevice {
         stable_id: None,
         physical_group_id: None,
         hardware_serial: None,
+        device_address: None,
     }
 }
 

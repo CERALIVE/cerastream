@@ -29,6 +29,10 @@ const AUDIO_BUS_KEYS: &[&str] = &["alsa.long_card_name"];
 
 const PATH_KEYS: &[&str] = &["device.path", "api.v4l2.path", "api.alsa.path"];
 const SERIAL_KEYS: &[&str] = &["device.serial", "serial", "api.v4l2.cap.bus_info"];
+/// The address a provider advertises for the node's own device. One candidate
+/// today — PipeWire's BlueZ device profile publishes `api.bluez5.address` — but
+/// it is a key like every other key in this file, read without interpretation.
+const DEVICE_ADDRESS_KEYS: &[&str] = &["api.bluez5.address"];
 const AUDIO_CARD_KEYS: &[&str] = &[
     "api.alsa.card.id",
     "alsa.id",
@@ -47,6 +51,15 @@ pub(super) fn device_path(props: Option<&gst::Structure>) -> Option<String> {
 
 pub(super) fn device_serial(props: Option<&gst::Structure>) -> Option<String> {
     first_str(props, SERIAL_KEYS)
+}
+
+/// The device address the node advertises, when its provider publishes one.
+///
+/// Opaque, exactly like [`device_serial`]: the engine neither parses this value
+/// nor learns anything about the device from its presence. A consumer that owns
+/// the address space is the one that matches on it.
+pub(super) fn device_address(props: Option<&gst::Structure>) -> Option<String> {
+    first_str(props, DEVICE_ADDRESS_KEYS)
 }
 
 /// Candidate ALSA card identifiers for exclusion matching.

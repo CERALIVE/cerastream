@@ -125,6 +125,7 @@ impl EngineControl for DemoEngine {
                 stable_id: None,
                 physical_group_id: None,
                 hardware_serial: None,
+                device_address: None,
             }],
         })
     }

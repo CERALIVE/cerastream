@@ -601,6 +601,63 @@ fn a_node_advertising_no_formats_contributes_no_mode() {
     );
 }
 
+/// A PipeWire node whose provider advertises a device address, as
+/// `monitor::to_discovered` records it: an address, and no card, path or serial.
+fn addressed_audio_node() -> DiscoveredDevice {
+    DiscoveredDevice::new(DeviceKind::Audio, "Studio Headset", None, None)
+        .with_id("bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit")
+        .with_device_address("AA:BB:CC:DD:EE:FF")
+}
+
+/// The address reaches the wire verbatim, and reaches ONLY the row that
+/// published one. Every other row in the same projection stays byte-identical to
+/// the snapshot fixtures, which is what makes the field additive rather than a
+/// new key on every device.
+#[test]
+fn an_advertised_device_address_reaches_the_wire_and_only_its_own_row() {
+    let mut devices = mixed_devices();
+    devices.push(addressed_audio_node());
+    let wire = map_devices_with(&devices, |_| board_dv_signal(), no_deliverable_verdict);
+
+    let addressed = wire
+        .iter()
+        .find(|d| d.input_id == "bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit")
+        .expect("the addressed node is listed");
+    assert_eq!(
+        addressed.device_address.as_deref(),
+        Some("AA:BB:CC:DD:EE:FF"),
+        "the address is projected verbatim, not parsed or re-derived"
+    );
+
+    for device in wire.iter().filter(|d| d.input_id != addressed.input_id) {
+        assert_eq!(
+            device.device_address, None,
+            "'{}' published no address and must report none",
+            device.display_name
+        );
+    }
+}
+
+/// An absent address must not serialize at all — an explicit `null` is a new key
+/// every existing consumer has no schema for, which is exactly what the
+/// committed projection fixtures would catch one release too late.
+#[test]
+fn an_absent_device_address_stays_off_the_wire() {
+    let json = serde_json::to_string(&ListDevicesResult {
+        devices: map_devices_with(
+            &mixed_devices(),
+            |_| board_dv_signal(),
+            no_deliverable_verdict,
+        ),
+    })
+    .unwrap();
+
+    assert!(
+        !json.contains("device_address"),
+        "no device here advertises an address: {json}"
+    );
+}
+
 /// An audio row is not a capture-mode surface. Offering it modes would invite a
 /// caller to send `input_mode` for a device that has none.
 #[test]

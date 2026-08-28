@@ -751,6 +751,7 @@ mod tests {
                 stable_id: None,
                 physical_group_id: None,
                 hardware_serial: None,
+                device_address: None,
             },
         };
         ev.set_seq(42);

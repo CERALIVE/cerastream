@@ -121,6 +121,12 @@ pub struct CaptureDevice {
     /// serials, so no consumer may match, group or select on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware_serial: Option<String>,
+    /// Additive: the device address the node's provider advertises, carried
+    /// verbatim. The engine attaches no meaning to it — the consumer that owns
+    /// the address space is the one that matches on it. Absent unless a provider
+    /// published one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_address: Option<String>,
 }
 
 /// `list-devices` params (`listDevicesParamsSchema`, optional).
@@ -166,6 +172,7 @@ mod tests {
             stable_id: None,
             physical_group_id: None,
             hardware_serial: None,
+            device_address: None,
         }
     }
 
