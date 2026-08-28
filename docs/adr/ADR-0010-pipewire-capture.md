@@ -17,7 +17,8 @@ with the program leg; stream launch and stop perform no reservation, release,
 handoff, or reacquire. Stable PipeWire-node identity and provider-driven hotplug are
 implemented: the unchanged persisted card vocabulary resolves to the live node for
 both program and sidecar opens, and the PipeWire arm consumes only PipeWire-provider
-audio devices. Bluetooth-node policy and the hardware drill remain later work.
+audio devices. Bluetooth-node policy is implemented. The target-image hardware
+drill remains release-gating; a partial Bookworm/mainline run is recorded below.
 
 It does not retract ADR-0007. The lease FSM, its transition table, its generation
 fence and its `audio.mode` matrix all remain the contract for the ALSA backend,
@@ -235,12 +236,34 @@ External, all current documentation:
 | trixie ships `pipewire` 1.4.2-1 in `main` | [Debian trixie](https://packages.debian.org/stable/net/pipewire) |
 | BlueZ permits only one service to provide a Bluetooth audio profile; running BlueALSA alongside PipeWire's Bluetooth modules is not advisable | [bluez-alsa TROUBLESHOOTING §6](https://github.com/arkq/bluez-alsa/blob/master/TROUBLESHOOTING.md), [bluez-alsa PipeWire/PulseAudio integration wiki](https://github-wiki-see.page/m/arkq/bluez-alsa/wiki/PulseAudio-integration) |
 
-`[UNVERIFIED]` on this board: **no PipeWire capture drill has been run on CeraLive
-hardware yet.** Every measurement above is of the CURRENT ALSA stack. The claims
-about PipeWire's behaviour are documentation-backed, not board-measured here. The
-drill that closes this (concurrent meter + program capture on one card, hotplug,
-Bluetooth SCO, latency under a live stream) is a later todo in this effort, and
-until it reports, the numeric side of this decision is upstream's, not ours.
+### Partial CeraLive board evidence (2026-08-28)
+
+This is **not** validation of the decided deployment. No Trixie image had been
+built, so the reachable Rock 5B+ remained on Debian 12 Bookworm with the mainline
+`7.2.0-ceralive-rk3588` kernel, PipeWire 0.3.65, WirePlumber 0.4.13, and the
+distribution's per-user services. The target is Trixie PipeWire 1.4.2 in system
+mode. Results from the fallback run therefore narrow the unknowns but cannot close
+the release gate:
+
+| Leg | Observed result |
+|---|---|
+| Current engine on hardware | A Bookworm-sysroot aarch64 build from `20e1762` ran on the board (`GLIBC_2.34` maximum), reached READY with three devices, advertised `pipewire-capture`, and published continuing sidecar-owned `audio-level` events from the onboard card. |
+| Daemon-level sharing | While that engine sidecar held the onboard PipeWire node, a second real `pipewiresrc` pipeline captured 100 buffers from the same node at S16LE/48 kHz/stereo and exited 0. This proves the board's current PipeWire daemon multiplexes the physical source. |
+| Engine program leg | **FAIL on the Bookworm fallback.** Engine starts either returned the frozen typed `audio-device-unavailable:` error or remained stuck in start after target resolution. The cause was reproduced outside the engine: the exact preflight shape, bare `pipewiresrc target-object=… ! fakesink async=false sync=false`, remained PAUSED until timeout, while adding the negotiated audio chain reached PLAYING and captured. It reproduced against both onboard and HDMI-RX nodes, so it is not device-specific. This is a plugin/preflight compatibility failure against 0.3.65; it is not evidence that Trixie 1.4.2 behaves the same. |
+| A/V timing | A standalone test-video/real-PipeWire mux first measured 14.167 ms. After an HDMI audio/video source was attached, the closer HDMI-RX + MPP H.264/AAC supporting path completed cleanly but measured a 105.644 ms first audio/video PTS delta, above `AV_PTS_DELTA_MAX_MS=80`. It did not traverse the blocked engine program leg and does not establish engine-added latency; the release criterion remains unmet. |
+| HDMI-RX | **Standalone PASS, product FAIL.** The mainline `hdmirx` sound card captured through `pipewiresrc` at S16LE/48 kHz/stereo, exited 0 after 200 buffers, and emitted 43 varying non-floor level messages (RMS roughly -34..-28 dB, peaks to -8.59 dB). The engine sidecar also published real HDMI levels, but product `start` then stuck in the shared preflight defect and delivered zero receiver bytes. |
+| ALSA rollback, partial | Stopping the user PipeWire services and restarting the same current engine with `backend = "alsa"` restored idle sidecar capture, a 19 s product stream with program-owned levels and HEVC/AAC receiver media, then the idle sidecar. The candidate-image reboot half remains unrun. |
+
+A separate fix is active on `fix/pipewire-preflight-negotiation`; it was not
+merged and was not present in the `20e1762` binary measured here. Positive results
+from that branch must be recorded as a new run, never retroactively attributed to
+this evidence.
+
+USB hotplug, Bluetooth capture, the full 24-hour soak, system-mode permissions,
+and ALSA reboot rollback remain unvalidated by that run. The fallback finding is
+release-blocking rather than waived: the backend default cannot move until the
+exact Trixie/system-mode image completes every drill leg, including a successful
+engine program stream from the same source the sidecar is metering.
 
 ## Rejected alternatives
 
@@ -465,10 +488,11 @@ later todo of this effort, as a package-set exclusivity check.
   `image-building-pipeline` work.
 - No IPC schema version moves for this decision. Backend capability, if it needs to
   be advertised at all, is an additive `features` token.
-- One thing is deliberately still open: **PipeWire capture has not been exercised
-  on CeraLive hardware.** Concurrent meter plus program capture on one card,
-  hotplug through PipeWire's own enumeration, Bluetooth SCO capture through the
-  BlueZ backend, and added latency under a live stream are all owed by the board
-  drill later in this effort. Until that reports, treat the PipeWire path as
-  documented-and-implemented, not validated, and treat `backend = "alsa"` as the
-  reason that is an acceptable position to ship from.
+- One thing is deliberately still open: **PipeWire capture has not passed the
+  target-image board drill.** A Bookworm/mainline fallback run proved the current
+  daemon can share the onboard card and that the engine sidecar publishes from it,
+  but the engine program preflight failed against PipeWire 0.3.65 and no Trixie
+  system-mode image, hotplug mic, Bluetooth mic, or HDMI audio stimulus was
+  available. Until the exact-image rerun passes, treat the PipeWire path as
+  documented-and-implemented with partial hardware evidence, not validated, and
+  keep `backend = "alsa"` as the default and rollback hatch.
