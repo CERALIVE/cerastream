@@ -84,6 +84,7 @@ cargo nextest run --all          # PRIMARY runner — unit tests + fixture integ
 cargo test --all                 # FALLBACK runner (also runs doctests; nextest does not)
 cargo clippy -- -D warnings
 cargo fmt --check
+scripts/check_unwrap_audit.sh  # no production `.unwrap()`; cfg(test)-aware
 cd bindings/typescript && bun install && bun run lint && bun run typecheck && bun test && bun run build
 ```
 
@@ -209,6 +210,16 @@ script IS the per-file gate. Two complementary complexity lints are enabled in t
 workspace lint table (`Cargo.toml [workspace.lints.clippy]`, thresholds in
 [`clippy.toml`](clippy.toml)): `too_many_lines` (300) and `cognitive_complexity`
 (30), set just above today's worst case and ratcheted down by the refactor todos.
+
+The workspace also enables one bounded six-lint pedantic/nursery subset:
+`suspicious_operation_groupings`, `unchecked_time_subtraction`,
+`significant_drop_in_scrutinee`, `redundant_clone`, `needless_collect`, and
+`nonminimal_bool`. The complete warn-only discovery inventory, accepted/rejected
+rationale, panic-shortcut audit, and dead-code/dependency results are recorded in
+[`docs/notes/static-quality-audit.md`](docs/notes/static-quality-audit.md). Do not
+turn on the whole `pedantic` or `nursery` group as a follow-on cleanup; widen the
+set only through a separately bounded review. `scripts/check_unwrap_audit.sh` is
+the production `.unwrap()` gate and reuses `check_loc.py`'s cfg-aware Rust lexer.
 
 ## CI CACHE CONTRACT
 

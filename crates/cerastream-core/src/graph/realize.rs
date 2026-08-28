@@ -267,8 +267,7 @@ fn install_pad_added(
 ) -> PadAddedHandlerBinding {
     let marker = Arc::new(());
     let marker_for_closure = marker.clone();
-    let state = Arc::new(Mutex::new(pending));
-    let state_for_closure = state.clone();
+    let state_for_closure = Arc::new(Mutex::new(pending));
     let id = element.connect_pad_added(move |_src, pad| {
         // Hold the marker alive inside the closure — dropped when the signal
         // is disconnected on RealizedGraph::drop.

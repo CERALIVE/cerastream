@@ -578,8 +578,10 @@ fn encode_tail_spec_uses_codec_parser_and_preserves_terminal_shape() {
     params.codec = Some(WireVideoCodec::H265);
     let rk = resolve_session_encode(HardwareKind::Rk3588, &params).unwrap();
     let tail = build_encode_tail_spec(&rk.base, rk.video).unwrap();
-    let factories: Vec<&str> = tail.elements.iter().map(|e| e.factory.as_str()).collect();
-    assert!(factories.contains(&"h265parse"), "h265 tail uses h265parse");
+    assert!(
+        tail.elements.iter().any(|e| e.factory == "h265parse"),
+        "h265 tail uses h265parse"
+    );
     assert_eq!(
         encoder_bitrate_unit(&rk.base),
         BitrateUnit::BitsPerSecond,
@@ -1593,7 +1595,7 @@ fn an_inert_passthrough_mpp_tap_is_never_spliced() {
             );
             let collides = caps.contains(&format!("format={MPP_TAP_FORMAT}"));
             assert!(
-                !(collides && !taps),
+                !collides || taps,
                 "{platform:?} leg caps `{caps}` carry the MPP tap format `{MPP_TAP_FORMAT}` \
                  while still requesting a tap, which puts the tap's videoconvert into \
                  passthrough and silently reintroduces the RK3588 librga failure"

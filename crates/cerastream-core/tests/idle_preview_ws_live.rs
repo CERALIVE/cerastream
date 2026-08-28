@@ -78,7 +78,8 @@ impl LegControl for RealIdleLeg {
     }
 
     fn deactivate(&self) {
-        if let Some(pipeline) = self.pipeline.lock().take() {
+        let pipeline = self.pipeline.lock().take();
+        if let Some(pipeline) = pipeline {
             let nulled = pipeline.stop_bounded(Duration::from_secs(3));
             self.reached_null.store(nulled, Ordering::SeqCst);
         }

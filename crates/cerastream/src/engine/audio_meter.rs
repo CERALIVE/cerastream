@@ -27,7 +27,7 @@ use cerastream_ipc::events::Event;
 use self::demotion::Live;
 use self::reservation::Reservation;
 use super::meter_bridge::{drain_events, observation_to_event};
-use super::meter_select::{alsa_card_key, select_idle_candidates, MeterTarget, MeterTargetKind};
+use super::meter_select::{select_idle_candidates, MeterTarget, MeterTargetKind};
 
 /// How the coordinator realizes the idle sidecar for a device. Abstracted behind a
 /// trait so the *selection* policy is exercised against a fake ALSA device — the
@@ -124,13 +124,10 @@ impl<F: SidecarFactory> AudioMeter<F> {
         };
         match cerastream_core::sources::AlsaPcmSpec::classify(preferred) {
             cerastream_core::sources::AlsaPcmSpec::Card { card_id, .. } => {
-                let wanted = alsa_card_key(preferred)
-                    .expect("AlsaPcmSpec classified this preference as a physical card");
-                debug_assert_eq!(wanted, card_id);
                 candidates.sort_by_key(|candidate| match &candidate.kind {
                     MeterTargetKind::Card {
                         card_id: candidate_id,
-                    } => candidate_id != &wanted,
+                    } => candidate_id != &card_id,
                     MeterTargetKind::Opaque => true,
                 });
             }
@@ -221,7 +218,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
             .live
             .as_ref()
             .is_some_and(|live| self.is_reserved(&live.device));
-        let live = self.live.as_mut().expect("checked above");
+        let Some(live) = self.live.as_mut() else {
+            return Ok(Vec::new());
+        };
         let outcome = live.host.begin_stream_handoff(now);
         // The lease acked a release; the device layer is the one that has to agree.
         // Handing the program a card we still hold would turn our own handle into the
@@ -798,7 +797,10 @@ mod tests {
         meter
             .begin_stream(Some(DJI), t0)
             .expect("no sidecar, nothing to release");
-        meter.tick(&registry, t0 + LAUNCH_RESERVATION_MAX - TICK);
+        let before_expiry = (t0 + LAUNCH_RESERVATION_MAX)
+            .checked_sub(TICK)
+            .expect("the launch reservation exceeds one test tick");
+        meter.tick(&registry, before_expiry);
         assert!(
             !held.borrow().contains(DJI),
             "still reserved right up to the backstop"

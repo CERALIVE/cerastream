@@ -245,10 +245,19 @@ mod imp {
 
         let mut engine = SwitchEngine::new(SwitchPolicy::with_timeout(args.timeout_ms));
         for id in ["a", "b"] {
-            engine.add_source(id).unwrap();
-            engine.pre_rolled(id).unwrap();
+            if let Err(error) = engine.add_source(id) {
+                let _ = writeln!(r, "SETUP FAILED: add source {id}: {error}");
+                return false;
+            }
+            if let Err(error) = engine.pre_rolled(id) {
+                let _ = writeln!(r, "SETUP FAILED: pre-roll source {id}: {error}");
+                return false;
+            }
         }
-        engine.switch_to("a").unwrap();
+        if let Err(error) = engine.switch_to("a") {
+            let _ = writeln!(r, "SETUP FAILED: select source a: {error}");
+            return false;
+        }
         let _ = writeln!(
             r,
             "policy: failover_timeout={}ms, fallback=next-priority, auto_switch_back={}",
@@ -326,8 +335,17 @@ mod imp {
         let recovered_health = wait_until(Duration::from_secs(3), || {
             graph.leg_is_healthy("a") == Some(true)
         });
-        engine.source_reattached("a").unwrap();
-        let rec_events = engine.pre_rolled("a").unwrap();
+        if let Err(error) = engine.source_reattached("a") {
+            let _ = writeln!(r, "RECOVERY FAILED: reattach source a: {error}");
+            return false;
+        }
+        let rec_events = match engine.pre_rolled("a") {
+            Ok(events) => events,
+            Err(error) => {
+                let _ = writeln!(r, "RECOVERY FAILED: pre-roll source a: {error}");
+                return false;
+            }
+        };
         let recovered = rec_events
             .iter()
             .any(|e| matches!(e, SwitchEvent::SourceRecovered { id } if id == "a"));

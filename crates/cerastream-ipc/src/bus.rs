@@ -89,10 +89,17 @@ impl Default for EventBus {
 }
 
 fn topic_index(topic: EventTopic) -> usize {
-    EventTopic::ALL
-        .iter()
-        .position(|t| *t == topic)
-        .expect("EventTopic::ALL covers every topic")
+    match topic {
+        EventTopic::Status => 0,
+        EventTopic::Switch => 1,
+        EventTopic::Device => 2,
+        EventTopic::Bitrate => 3,
+        EventTopic::SrtStats => 4,
+        EventTopic::Error => 5,
+        EventTopic::Preview => 6,
+        EventTopic::AudioLevel => 7,
+        EventTopic::ConfigChange => 8,
+    }
 }
 
 #[cfg(test)]

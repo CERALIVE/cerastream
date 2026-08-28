@@ -138,7 +138,9 @@ impl Engine {
         timeout: Duration,
     ) -> Result<Option<RealizedCaptureLeg>, EngineError> {
         #[cfg(test)]
-        if let Some(realizer) = self.test_leg_realizer.lock().clone() {
+        let test_realizer = self.test_leg_realizer.lock().clone();
+        #[cfg(test)]
+        if let Some(realizer) = test_realizer {
             return realizer(pipeline, switch, &device.id, index);
         }
         let spec = bus_error::named_capture_leg_spec(build, device)?;
@@ -305,11 +307,9 @@ impl Engine {
         };
         let pipeline = session.pipeline.clone();
         let index = session.legs.len();
-        let build = session
-            .rebind
-            .as_ref()
-            .expect("rebind ctx present in the tick")
-            .leg_build();
+        let Some(build) = session.rebind.as_ref().map(CaptureRebindCtx::leg_build) else {
+            return false;
+        };
         let realized = self.realize_capture_leg_probed(
             &pipeline,
             &switch,

@@ -327,7 +327,7 @@ impl Engine {
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
             active_audio,
-            input_codec: Arc::new(Mutex::new(input_token.clone())),
+            input_codec: Arc::new(Mutex::new(input_token)),
             min_kbps: params.bitrate.min_bitrate,
             max_bps: Arc::new(AtomicI32::new(kbps_to_bps_i32(params.bitrate.max_bitrate))),
             bitrate_stop: Arc::new(AtomicBool::new(false)),

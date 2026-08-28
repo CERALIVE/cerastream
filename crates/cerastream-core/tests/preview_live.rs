@@ -212,11 +212,7 @@ fn preview_idle_return_and_program_isolation() {
     .expect("build generic test_pattern");
 
     let audio_ok = missing(&["opusenc", "opusparse", "audiotestsrc"]).is_none();
-    let mut realize_spec = if audio_ok {
-        spec.clone()
-    } else {
-        video_only(&spec)
-    };
+    let mut realize_spec = if audio_ok { spec } else { video_only(&spec) };
     splice_preview(&mut realize_spec, &PreviewLegSpec::default()).expect("splice preview leg");
 
     let realized = RealizedGraph::realize(&realize_spec).expect("realize spliced pipeline");

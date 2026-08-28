@@ -65,28 +65,3 @@ pub(super) fn select_idle_candidates(registry: &DeviceRegistry) -> Vec<MeterTarg
         })
         .collect()
 }
-
-/// The ALSA card identity inside a capture-device string, so `hw:CARD=usbaudio`,
-/// `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all resolve to one card. The
-/// preference arrives from CeraUI's selector and is compared against the registry's
-/// own `hw:CARD=<id>` form, which only agree once both are reduced to the card id.
-pub(super) fn alsa_card_key(device: &str) -> Result<String, String> {
-    AlsaPcmSpec::classify(device)
-        .card_id()
-        .map(str::to_string)
-        .ok_or_else(|| format!("ALSA PCM {device:?} has no physical card identity"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn card_key_rejects_an_opaque_pcm_by_name() {
-        let pcm = "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco";
-        let error = alsa_card_key(pcm).expect_err("plugin PCMs have no card key");
-
-        assert!(error.contains(pcm));
-        assert!(error.contains("no physical card identity"));
-    }
-}

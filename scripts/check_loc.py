@@ -28,6 +28,7 @@ Subcommands:
   count [--all|PATHS...]   report physical + pure LOC per file
   gate  [--base REF]       PR gate: threshold + register + monotonicity
   check-register [--base]  monotonicity check only (ceiling never raised)
+  unwrap-audit             reject production `.unwrap()` calls
 
 Stdlib only (no third-party deps): runs anywhere Python 3.8+ is present.
 """
@@ -463,6 +464,37 @@ def cmd_count(args: argparse.Namespace) -> int:
     return 0
 
 
+def unaudited_unwrap_lines(text: str) -> list[int]:
+    test_lines = test_line_numbers(text)
+    code, code_lines = _code_chars(text)
+    return [
+        code_lines[match.start()]
+        for match in re.finditer(r"\.\s*unwrap\s*\(\s*\)", code)
+        if code_lines[match.start()] not in test_lines
+    ]
+
+
+def cmd_unwrap_audit(_args: argparse.Namespace) -> int:
+    root = repo_root()
+    violations: list[str] = []
+    for path in iter_rust_files(root):
+        full = os.path.join(root, path)
+        with open(full, encoding="utf-8") as fh:
+            text = fh.read()
+        if is_excluded_path(path) or is_generated(text):
+            continue
+        for line in unaudited_unwrap_lines(text):
+            violations.append(f"{path}:{line}: production .unwrap() is unaudited")
+
+    if violations:
+        print("unwrap audit FAILED:", file=sys.stderr)
+        for violation in violations:
+            print(f"  {violation}", file=sys.stderr)
+        return 1
+    print("unwrap audit PASSED: no production .unwrap() calls")
+    return 0
+
+
 def cmd_gate(args: argparse.Namespace) -> int:
     root = repo_root()
     base = args.base
@@ -544,6 +576,9 @@ def main(argv: list[str] | None = None) -> int:
     p_reg = sub.add_parser("check-register", help="monotonicity check only")
     p_reg.add_argument("--base", default=DEFAULT_BASE)
     p_reg.set_defaults(func=cmd_check_register)
+
+    p_unwrap = sub.add_parser("unwrap-audit", help="reject production .unwrap() calls")
+    p_unwrap.set_defaults(func=cmd_unwrap_audit)
 
     args = parser.parse_args(argv)
     return args.func(args)

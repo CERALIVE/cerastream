@@ -606,7 +606,7 @@ async fn failing_change_with_no_known_good_never_attempts_a_blind_rollback() {
     assert_eq!(result.state, StreamState::Idle);
     let reason = result
         .reason
-        .clone()
+        .as_deref()
         .expect("a terminal phase names a cause");
     assert!(
         reason.contains(REASON_NO_KNOWN_GOOD),
@@ -657,7 +657,7 @@ async fn rollback_that_also_fails_ends_idle_after_exactly_one_attempt() {
     assert_eq!(result.state, StreamState::Idle);
     let reason = result
         .reason
-        .clone()
+        .as_deref()
         .expect("a terminal phase names a cause");
     assert!(
         reason.contains("rollback:"),

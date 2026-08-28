@@ -281,6 +281,10 @@ impl Engine {
     /// EOS handling) always starts; the adaptive-bitrate thread starts ONLY for a
     /// transcode session — a passthrough graph has no encoder to drive, so the loop
     /// would have nothing to adapt and the plan splits the two startups apart.
+    #[allow(
+        clippy::expect_used,
+        reason = "the wire BalancerAlgorithm enum maps exhaustively to supported runner algorithms"
+    )]
     pub(crate) fn spawn_threads(&self, session: &mut Session, algo: BalancerAlgorithm) {
         if let Some(encoder) = session.encoder.clone() {
             let cfg = self.cfg.lock().clone();

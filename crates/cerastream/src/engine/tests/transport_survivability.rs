@@ -115,7 +115,8 @@ impl Transport for LinkTransport {
         }
     }
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
-        if let Some(block) = *self.send_block.lock() {
+        let block = *self.send_block.lock();
+        if let Some(block) = block {
             thread::sleep(block);
         }
         if self.up.load(Ordering::Acquire) {

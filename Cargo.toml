@@ -47,3 +47,10 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 [workspace.lints.clippy]
 too_many_lines = "warn"
 cognitive_complexity = "warn"
+# Bounded static-quality subset selected from the full pedantic/nursery discovery pass.
+suspicious_operation_groupings = "warn"
+unchecked_time_subtraction = "warn"
+significant_drop_in_scrutinee = "warn"
+redundant_clone = "warn"
+needless_collect = "warn"
+nonminimal_bool = "warn"

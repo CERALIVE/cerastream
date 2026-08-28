@@ -120,6 +120,10 @@ impl DeviceRegistry {
     /// for emitting the returned events. The monitor calls this under its
     /// registry lock, releases the lock, then emits — a slow or panicking sink
     /// can then neither stall device discovery nor poison the registry mutex.
+    #[allow(
+        clippy::expect_used,
+        reason = "ready keys and was_present are snapshots of these maps in this exclusive mutable borrow"
+    )]
     pub fn flush_collect(&mut self, now: Instant) -> Vec<DeviceEvent> {
         let ready: Vec<String> = self
             .pending
@@ -343,7 +347,7 @@ mod tests {
         // A rapid flap entirely inside the debounce window.
         r.observe_added(dev.clone(), t0);
         r.observe_removed("/dev/video0", t0 + Duration::from_millis(5));
-        r.observe_added(dev.clone(), t0 + Duration::from_millis(10));
+        r.observe_added(dev, t0 + Duration::from_millis(10));
         // A flush mid-burst must not commit anything (intent keeps moving).
         assert_eq!(r.flush(t0 + Duration::from_millis(12)), 0);
 

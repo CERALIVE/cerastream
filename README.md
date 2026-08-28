@@ -34,7 +34,13 @@ cargo nextest run --all  # primary runner — unit tests + golden-fixture integr
 cargo test --all         # fallback runner (also covers doctests; nextest does not)
 cargo clippy -- -D warnings
 cargo fmt --check
+scripts/check_unwrap_audit.sh  # cfg(test)-aware production unwrap gate
 ```
+
+The workspace Clippy table carries a bounded six-lint pedantic/nursery subset; it
+does not enable either group wholesale. The complete discovery list, selection
+rationale, production `unwrap`/`expect` audit, and dead-code/dependency sweep are in
+[`docs/notes/static-quality-audit.md`](docs/notes/static-quality-audit.md).
 
 The primary test runner is [cargo-nextest](https://nexte.st) (`cargo install
 cargo-nextest --locked`): it runs test binaries in parallel and is configured in
