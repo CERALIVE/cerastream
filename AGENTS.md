@@ -282,11 +282,13 @@ build rather than a dead board, and so a broken install is a *refused* install
 instead of a crash-loop.
 
 **Validation mode.** A `workflow_dispatch` run with `publish: false` performs version
-calculation, the containerized build, the GLIBC gate, packaging and the artifact
-smoke, then stops: no tag, no GitHub release, no apt reindex. The `.deb` is still
-uploaded as a workflow **artifact** (that is what an install smoke consumes) — an
-artifact upload is not a publication. Pre-release validation therefore cannot release
-by accident.
+calculation, the containerized build, the GLIBC gate, packaging and a clean-container
+install smoke, then stops: no tag, no GitHub release, no apt reindex. The build job
+uploads the `.deb` as a workflow **artifact**, and a separate native-architecture job
+installs it in a fresh `debian:bookworm-slim` container: the SRT runtime comes from its
+checksum-pinned release asset, while the UVC source package is the only unavailable
+first-party dependency intentionally ignored for the load-only checks. An artifact
+upload is not a publication, so pre-release validation cannot release by accident.
 
 Gates: `python3 tests/ci/release-container-contract.py --self-test` (parses the YAML —
 `container:` attached to the build job, image resolved from the output rather than a

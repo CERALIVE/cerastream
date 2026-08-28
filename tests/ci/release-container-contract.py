@@ -158,6 +158,22 @@ def check(doc: dict) -> list[str]:
         "`build` must read the libc6 floor back off the packaged .deb",
     )
 
+    install_smoke = jobs.get("install-smoke")
+    require(isinstance(install_smoke, dict), "release workflow must define an `install-smoke` job")
+    if isinstance(install_smoke, dict):
+        require(install_smoke.get("needs") == "build", "`install-smoke` must run after `build`")
+        require(
+            install_smoke.get("runs-on") == "${{ matrix.runner }}",
+            "`install-smoke` must use the package architecture's native runner",
+        )
+        require(
+            any(
+                "tests/ci/deb-install-smoke.sh" in script
+                for script in run_scripts(install_smoke)
+            ),
+            "`install-smoke` must run the clean-container package smoke",
+        )
+
     publish = jobs.get("sign-and-publish", {})
     require(
         publish.get("if") == "${{ inputs.publish }}",
@@ -212,6 +228,10 @@ def skip_the_plugin_in_the_glibc_gate(doc: dict) -> None:
             step["run"] = f"{GLIBC_GATE} {ENGINE_ELF}\n"
 
 
+def drop_install_smoke(doc: dict) -> None:
+    del doc["jobs"]["install-smoke"]
+
+
 def ungate_publish(doc: dict) -> None:
     del doc["jobs"]["sign-and-publish"]["if"]
 
@@ -233,6 +253,7 @@ MUTATIONS = {
     "fpm-without-libc-floor": drop_libc_floor_depends,
     "libc-floor-relitigated-as-a-literal": drop_glibc_floor_env,
     "glibc-gate-skips-the-plugin": skip_the_plugin_in_the_glibc_gate,
+    "no-clean-container-install-smoke": drop_install_smoke,
     "ungated-publish": ungate_publish,
     "no-publish-input": drop_publish_input,
     "sudo-returns": reintroduce_sudo,

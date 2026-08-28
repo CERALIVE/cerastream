@@ -405,6 +405,37 @@ jobs:
         if: always()
         run: bash ci/enforce-release-cache-budget.sh
 
+  # This cannot run inside the build container: Docker needs the native runner to
+  # start a second, fresh target-suite container. It consumes the package artifact
+  # only after the packaging job has completed.
+  install-smoke:
+    name: Install smoke (${{ matrix.arch }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Download packaged artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: cerastream-${{ matrix.arch }}
+          path: artifacts
+
+      - name: Install and smoke the target-suite package
+        run: |
+          shopt -s nullglob
+          debs=(artifacts/*.deb)
+          [ "${#debs[@]}" -eq 1 ]
+          bash tests/ci/deb-install-smoke.sh "${debs[0]}"
+
   cache-finalize:
     name: Reconcile repository cache quota
     if: ${{ always() }}
@@ -428,14 +459,14 @@ jobs:
 
   # VALIDATION MODE STOPS HERE. With `publish: false` everything above still runs —
   # version calculation, the suite-container build, the GLIBC gate, packaging and the
-  # artifact smoke — and the .deb is still uploaded as a workflow ARTIFACT (which is
+  # artifact and clean-container install smoke — and the .deb is still uploaded as a workflow ARTIFACT (which is
   # what a pre-release install smoke consumes), but no tag is created, nothing reaches
   # the GitHub release, and no apt reindex is dispatched. Pre-release validation can
   # therefore never accidentally publish.
   sign-and-publish:
     name: Sign and Publish to R2
     if: ${{ inputs.publish }}
-    needs: [resolve-suite, calculate-version, build, cache-finalize]
+    needs: [resolve-suite, calculate-version, build, install-smoke, cache-finalize]
     runs-on: ubuntu-latest
     permissions:
       contents: write

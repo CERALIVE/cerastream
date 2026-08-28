@@ -258,7 +258,7 @@ assert_exact_line "publish-release.yml:cache-finalize must run after build failu
   "    if: ${expression_marker}{{ always() }}"
 publish_block="$(job_block "$release_workflow" sign-and-publish)"
 assert_exact_line "publish-release.yml:publish must wait for final cache reconciliation" "$publish_block" \
-  "    needs: [resolve-suite, calculate-version, build, cache-finalize]"
+  "    needs: [resolve-suite, calculate-version, build, install-smoke, cache-finalize]"
 resolve_block="$(job_block "$release_workflow" resolve-suite)"
 assert_exact_line "publish-release.yml:resolve-suite must publish the suite as a job output" "$resolve_block" \
   "      suite: ${expression_marker}{{ steps.suite.outputs.suite }}"

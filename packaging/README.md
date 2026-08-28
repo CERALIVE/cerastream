@@ -11,7 +11,7 @@ consumed by `image-building-pipeline` (`v2/lib/fetch-debs.sh` `REPOS`).
 | `postinst` | fpm `--after-install`: legacy migration or native config seed + `daemon-reload`. |
 | `cerastream.toml.example` | Commented reference config (the `/etc/cerastream.toml` schema, every key optional). Documents the additive `[platform] hardware` selector. |
 | `tests/killmode-helper-survival/` | Hardware-free systemd probe proving the unit's `KillMode` lets libuvc's reattach helper finish its repair. Manual — CI containers have no systemd. |
-| `../.github/workflows/publish-release.yml` | CalVer build (per arch) → fpm `.deb` → signed apt repo → R2 + GitHub release. |
+| `../.github/workflows/publish-release.yml` | CalVer build (per arch) → fpm `.deb` → clean-container install smoke → signed apt repo → R2 + GitHub release. |
 
 ## Why the unit is `KillMode=process`
 
@@ -49,6 +49,13 @@ build additionally runs [`../ci/check-glibc-floor.sh`](../ci/check-glibc-floor.s
 over `/usr/bin/cerastream` **and** the bundled `libgstfallbackswitch.so` before
 packaging, because a plugin is `dlopen`'d by GStreamer and an over-ceiling import
 there produces no package-manager warning at all.
+
+After packaging, [`../tests/ci/deb-install-smoke.sh`](../tests/ci/deb-install-smoke.sh)
+starts a fresh native-architecture `debian:bookworm-slim` container. It installs
+the standard Bookworm dependencies and checksum-pinned CeraLive SRT artifact, then
+checks both `cerastream --version` and `gst-inspect-1.0 fallbackswitch`. The UVC
+source package is absent from Debian and irrelevant to these load-only checks, so it
+is the intentionally ignored first-party dependency.
 
 Then: `srtla`, `gstreamer1.0-libuvch264src`, `libgstreamer1.0-0`,
 `libgstreamer-plugins-base1.0-0`, `gstreamer1.0-plugins-base`, `-good`, `-bad`
