@@ -37,12 +37,10 @@ impl Engine {
             // so a request carrying one valid number can still produce an inverted
             // range against the half already in force — and mutating the two fields
             // one at a time is what let that range become live.
-            let proposed = {
-                let inner = self.inner.lock();
-                let current = inner.session.as_ref().map(|s| s.bounds.get());
-                resolve_reload_bounds(current, bitrate.min_bitrate, bitrate.max_bitrate)?
-            };
             let mut inner = self.inner.lock();
+            let current = inner.session.as_ref().map(|s| s.bounds.get());
+            let proposed =
+                resolve_reload_bounds(current, bitrate.min_bitrate, bitrate.max_bitrate)?;
             if let Some(session) = inner.session.as_mut() {
                 if let Some(encoder) = session.encoder.clone() {
                     if let Some(bounds) = proposed {
@@ -221,5 +219,74 @@ mod tests {
             .expect("a complete valid pair is accepted");
 
         assert_eq!(live_bounds(&engine), BitrateBounds::new(3_000, 12_000));
+    }
+
+    /// Two IPC connections may dispatch at the same time. A min-only and a
+    /// max-only reload must therefore compose against one linearized live pair;
+    /// neither call may restore the omitted half from a stale snapshot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_partial_reloads_compose_without_losing_an_omitted_bound() {
+        const ROUNDS: usize = 4_096;
+
+        let engine = Arc::new(engine_with_fake_session());
+        let initial = live_bounds(&engine);
+        let expected = BitrateBounds::new(2_500, 9_000);
+        let start = Arc::new(tokio::sync::Barrier::new(3));
+        let done = Arc::new(tokio::sync::Barrier::new(3));
+
+        let min_task = {
+            let engine = Arc::clone(&engine);
+            let start = Arc::clone(&start);
+            let done = Arc::clone(&done);
+            tokio::spawn(async move {
+                for _ in 0..ROUNDS {
+                    start.wait().await;
+                    engine
+                        .reload_config_impl(reload_bitrate(Some(2_500), None))
+                        .expect("the min-only reload is valid");
+                    done.wait().await;
+                }
+            })
+        };
+        let max_task = {
+            let engine = Arc::clone(&engine);
+            let start = Arc::clone(&start);
+            let done = Arc::clone(&done);
+            tokio::spawn(async move {
+                for _ in 0..ROUNDS {
+                    start.wait().await;
+                    engine
+                        .reload_config_impl(reload_bitrate(None, Some(9_000)))
+                        .expect("the max-only reload is valid");
+                    done.wait().await;
+                }
+            })
+        };
+
+        let mut first_lost_update = None;
+        for round in 0..ROUNDS {
+            engine
+                .inner
+                .lock()
+                .session
+                .as_ref()
+                .expect("a fake session is installed")
+                .bounds
+                .set(initial);
+            start.wait().await;
+            done.wait().await;
+
+            let observed = live_bounds(&engine);
+            if first_lost_update.is_none() && observed != expected {
+                first_lost_update = Some((round, observed));
+            }
+        }
+
+        min_task.await.expect("the min reload task completes");
+        max_task.await.expect("the max reload task completes");
+        assert_eq!(
+            first_lost_update, None,
+            "concurrent partial reloads must leave {expected:?}"
+        );
     }
 }
