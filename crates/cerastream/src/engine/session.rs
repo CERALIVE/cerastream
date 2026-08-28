@@ -7,7 +7,7 @@
 //! per-session control-thread spawn. As a child module it reaches the engine's
 //! private session state and the graph-wiring helpers that stay in `engine.rs`.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
 use gstreamer::prelude::*;
@@ -291,7 +291,13 @@ impl Engine {
         let reconnect_request = Arc::new(AtomicBool::new(false));
         let spool = self.build_spool()?;
         let egress = EgressHandles::for_start(params);
-        attach_appsink(&appsink, Arc::clone(&egress.ring), self.origin)?;
+        let produced = Arc::new(AtomicU64::new(0));
+        attach_appsink(
+            &appsink,
+            Arc::clone(&egress.ring),
+            Arc::clone(&produced),
+            self.origin,
+        )?;
 
         // No preview leg is spliced (there is no encoder to tap): mark the shared
         // preview director so the WS server reports `passthrough-active`.
@@ -323,6 +329,7 @@ impl Engine {
             switch_engine: SwitchEngine::new(SwitchPolicy::default()),
             metrics: Arc::new(Mutex::new(SwitchMetrics::default())),
             liveness,
+            produced,
             origin: self.origin,
             audio,
             audio_stop: Arc::new(AtomicBool::new(false)),

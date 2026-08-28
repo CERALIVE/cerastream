@@ -2,7 +2,7 @@
 //! bitrate/bus control loops, extracted from the engine facade (E5, no behavior
 //! change).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -107,9 +107,16 @@ pub(crate) fn attach_switch_metrics(
 /// `audio_actuator_loop` rebuild storm that came with it. Survivability is now
 /// unconditional rather than a property of whether a disk spool happened to
 /// exist.
+///
+/// `produced` is the session's PRODUCTION counter, and this boundary is the only
+/// place it can honestly be taken: everything downstream of here has already been
+/// filtered by whether the link happened to be up. It is deliberately NOT
+/// [`cerastream_core::liveness::FrameLiveness`], which stays exclusively the
+/// ADR-0009 egress/watchdog signal that only a delivered chunk advances.
 pub(crate) fn attach_appsink(
     sink: &gst::Element,
     ring: Arc<CatchUpRing>,
+    produced: Arc<AtomicU64>,
     origin: Instant,
 ) -> Result<(), EngineError> {
     let appsink = sink
@@ -125,6 +132,7 @@ pub(crate) fn attach_appsink(
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                 if let Some(buffer) = sample.buffer() {
                     if let Ok(map) = buffer.map_readable() {
+                        produced.fetch_add(1, Ordering::Relaxed);
                         ring.push(map.as_slice(), origin.elapsed().as_millis() as u64);
                     }
                 }

@@ -6,7 +6,7 @@
 //! hardware-free. The gate is driven by pre-recording frames on a `FrameLiveness`
 //! the test owns: two frames ⇒ the session proves itself, zero ⇒ it is frozen.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -128,6 +128,7 @@ fn gate_requires_playing_and_advancing_frames_not_playing_alone() {
     let frozen = GateSample {
         playing: true,
         frames: 0,
+        egress_frames: 0,
         links_down: false,
     };
     assert!(!frozen.satisfied(), "PLAYING with no frames is NOT applied");
@@ -135,6 +136,7 @@ fn gate_requires_playing_and_advancing_frames_not_playing_alone() {
 
     let one_frame = GateSample {
         frames: GATE_MIN_FRAMES - 1,
+        egress_frames: GATE_MIN_FRAMES - 1,
         ..frozen
     };
     assert!(
@@ -144,6 +146,7 @@ fn gate_requires_playing_and_advancing_frames_not_playing_alone() {
 
     let advancing = GateSample {
         frames: GATE_MIN_FRAMES,
+        egress_frames: GATE_MIN_FRAMES,
         ..frozen
     };
     assert!(advancing.satisfied());
@@ -165,16 +168,18 @@ fn egress_leg_is_waived_only_when_no_transport_is_connected() {
     let links_up_advancing = GateSample {
         playing: true,
         frames: GATE_MIN_FRAMES,
+        egress_frames: GATE_MIN_FRAMES,
         links_down: false,
     };
     assert!(
         links_up_advancing.egress_leg(),
-        "frames recorded with links up ARE successful egress sends",
+        "delivered chunks with the links up satisfy the egress leg",
     );
 
     let links_down_frozen = GateSample {
         playing: true,
         frames: 0,
+        egress_frames: 0,
         links_down: true,
     };
     assert!(
@@ -184,6 +189,34 @@ fn egress_leg_is_waived_only_when_no_transport_is_connected() {
     assert!(
         !links_down_frozen.satisfied(),
         "but the frame leg still has to pass on its own",
+    );
+}
+
+/// The finding, at the pure gate: a replacement graph that is PRODUCING normally
+/// while every egress link is down can never reach a second successful send. With
+/// one fused counter it therefore failed the frame leg too, and a healthy capture
+/// configuration was rolled back for a link outage the gate explicitly waives.
+#[test]
+fn a_producing_session_with_every_link_down_satisfies_the_gate() {
+    let producing_offline = GateSample {
+        playing: true,
+        frames: GATE_MIN_FRAMES,
+        egress_frames: 0,
+        links_down: true,
+    };
+    assert!(producing_offline.frames_leg(), "the graph IS producing");
+    assert!(
+        producing_offline.satisfied(),
+        "a link outage is not a bad capture configuration",
+    );
+
+    let same_but_links_up = GateSample {
+        links_down: false,
+        ..producing_offline
+    };
+    assert!(
+        !same_but_links_up.satisfied(),
+        "with a connected transport, producing without delivering is NOT success",
     );
 }
 
@@ -314,6 +347,10 @@ struct SessionPlan {
     connect_fails: bool,
     /// Make `Session::teardown` block inside `transport.stop()`.
     stop_delay: Duration,
+    /// Every egress link is down for this session: it PRODUCES `frames` normally
+    /// but delivers none of them, so the ADR-0009 egress-liveness counter never
+    /// advances. The case a single fused counter could not express.
+    links_down: bool,
 }
 
 impl SessionPlan {
@@ -323,6 +360,13 @@ impl SessionPlan {
             frames_delay: Duration::ZERO,
             connect_fails: false,
             stop_delay: Duration::ZERO,
+            links_down: false,
+        }
+    }
+    const fn produces_with_every_link_down() -> Self {
+        Self {
+            links_down: true,
+            ..Self::healthy()
         }
     }
     const fn frozen() -> Self {
@@ -360,11 +404,18 @@ fn planned_factory(plans: Vec<SessionPlan>) -> (Arc<SessionFactory>, Arc<Counts>
             counts: Arc::clone(&seen),
         });
         let liveness = Arc::new(FrameLiveness::new(0, 0));
+        let produced = Arc::new(AtomicU64::new(0));
         let record = {
             let liveness = Arc::clone(&liveness);
+            let produced = Arc::clone(&produced);
             move || {
                 for tick in 0..plan.frames {
-                    liveness.record(tick);
+                    produced.fetch_add(1, Ordering::SeqCst);
+                    // A chunk that never left records production but no egress
+                    // liveness — exactly what the appsink and the worker each see.
+                    if !plan.links_down {
+                        liveness.record(tick);
+                    }
                 }
             }
         };
@@ -376,7 +427,11 @@ fn planned_factory(plans: Vec<SessionPlan>) -> (Arc<SessionFactory>, Arc<Counts>
                 record();
             });
         }
-        Ok(Session::fake_with_liveness(transport, liveness))
+        let session = Session::fake_with_gate(transport, produced, liveness);
+        if plan.links_down {
+            session.reconnect_request.store(true, Ordering::SeqCst);
+        }
+        Ok(session)
     });
     (factory, counts)
 }
@@ -528,6 +583,52 @@ async fn change_that_proves_itself_is_applied_and_becomes_known_good() {
     assert!(
         ids.iter().all(|id| *id == result.attempt_id),
         "every phase echoes the attempt_id the RPC result carries: {ids:?}",
+    );
+    engine.stop(None).await.expect("stop ok");
+}
+
+/// THE OUTAGE CASE: the replacement is producing normally, but the operator's
+/// links went down before it started, so no chunk is ever delivered. That is a
+/// transport condition, not a bad capture configuration, and the gate documents
+/// the egress leg as waived exactly here — yet with production and egress fused
+/// into one counter it also failed the FRAME leg, timed out, and rolled a healthy
+/// config back for a reason that had nothing to do with the config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_producing_with_every_link_down_is_applied_not_rolled_back() {
+    let Some((engine, counts, mut rx)) = streaming_engine(vec![
+        SessionPlan::healthy(),
+        SessionPlan::produces_with_every_link_down(),
+    ])
+    .await
+    else {
+        eprintln!("SKIP a_replacement_producing_with_every_link_down: gstreamer init failed");
+        return;
+    };
+    engine.known_good_tick();
+
+    let result = engine
+        .change_config(delta_720p())
+        .await
+        .expect("a realizable change runs the transaction");
+
+    assert_eq!(
+        result.phase,
+        ConfigChangePhase::Applied,
+        "a link outage must not be judged as a bad capture configuration ({:?})",
+        result.reason
+    );
+    assert_eq!(result.state, StreamState::Streaming);
+    assert_eq!(
+        counts.sessions.load(Ordering::SeqCst),
+        2,
+        "one rebuild, and NO rollback session"
+    );
+    assert_eq!(
+        drain_phases(&mut rx)
+            .iter()
+            .map(|(_, p, _)| *p)
+            .collect::<Vec<_>>(),
+        vec![ConfigChangePhase::Applying, ConfigChangePhase::Applied],
     );
     engine.stop(None).await.expect("stop ok");
 }

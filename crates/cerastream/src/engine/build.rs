@@ -7,7 +7,7 @@
 //! helpers directly; the session facade's `build_session` dispatches here.
 
 use std::str::FromStr;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -279,7 +279,13 @@ impl Engine {
         let spool = self.build_spool()?;
         // ADR-0009 §6.1: sized once here, on the start path, never on the hot path.
         let egress = EgressHandles::for_start(params);
-        attach_appsink(&appsink, Arc::clone(&egress.ring), self.origin)?;
+        let produced = Arc::new(AtomicU64::new(0));
+        attach_appsink(
+            &appsink,
+            Arc::clone(&egress.ring),
+            Arc::clone(&produced),
+            self.origin,
+        )?;
 
         // Recover the spliced preview leg (if the tee splice ran), pump its appsink
         // onto the preview bus (and its sidecar MSE muxer, so an MSE-tier client is
@@ -315,6 +321,7 @@ impl Engine {
             switch_engine,
             metrics,
             liveness,
+            produced,
             origin: self.origin,
             audio,
             audio_stop: Arc::new(AtomicBool::new(false)),

@@ -273,6 +273,13 @@ pub(crate) struct Session {
     switch_engine: SwitchEngine,
     metrics: Arc<Mutex<SwitchMetrics>>,
     liveness: Arc<FrameLiveness>,
+    /// Chunks this session's appsink handed to the catch-up ring — what the
+    /// pipeline PRODUCED, before anything downstream judged whether a link was up
+    /// to carry it. Distinct from [`Self::liveness`] on purpose: that one is the
+    /// ADR-0009 egress contract and only a delivered chunk advances it, so reading
+    /// it as production made an all-links-down start look like a bad capture
+    /// configuration.
+    produced: Arc<AtomicU64>,
     /// Copied in so the session can evaluate frame liveness for its own
     /// `pipeline_playing` report without an engine handle.
     origin: Instant,
@@ -394,6 +401,7 @@ impl Session {
             switch_engine: SwitchEngine::new(SwitchPolicy::default()),
             metrics: Arc::new(Mutex::new(SwitchMetrics::default())),
             liveness: Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, 0)),
+            produced: Arc::new(AtomicU64::new(0)),
             origin: Instant::now(),
             audio: None,
             audio_stop: Arc::new(AtomicBool::new(false)),
@@ -429,6 +437,19 @@ impl Session {
     fn fake_with_liveness(transport: Arc<dyn Transport>, liveness: Arc<FrameLiveness>) -> Session {
         let mut session = Self::fake(transport);
         session.liveness = liveness;
+        session
+    }
+
+    /// A fake session whose PRODUCTION counter and egress liveness the test owns
+    /// SEPARATELY — the only way to build the case the config gate used to get
+    /// wrong: a graph producing normally while every egress link is down.
+    fn fake_with_gate(
+        transport: Arc<dyn Transport>,
+        produced: Arc<AtomicU64>,
+        liveness: Arc<FrameLiveness>,
+    ) -> Session {
+        let mut session = Self::fake_with_liveness(transport, liveness);
+        session.produced = produced;
         session
     }
 
