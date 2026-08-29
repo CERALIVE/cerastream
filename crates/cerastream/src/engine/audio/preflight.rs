@@ -17,6 +17,7 @@
 //! own idle-meter handoff releasing the card a beat before the probe opens it) is
 //! only meaningful here.
 
+use std::str::FromStr;
 use std::time::Duration;
 
 use gstreamer as gst;
@@ -27,6 +28,7 @@ use cerastream_ipc::error::EngineError;
 use super::super::encode::{link, make};
 use super::{program_audio_source_spec, AudioSourceFactory};
 use cerastream_core::config::AudioBackend;
+use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
 
 mod alsa_retry;
 
@@ -77,17 +79,7 @@ fn probe_audio_open_once(
     timeout: Duration,
     source_factory: &AudioSourceFactory,
 ) -> Result<(), EngineError> {
-    let pipeline = gst::Pipeline::new();
-    let source_spec = program_audio_source_spec(backend, device);
-    let src =
-        source_factory(&source_spec).map_err(|_| audio_device_unavailable(backend, device))?;
-    let sink = make("fakesink")?;
-    sink.set_property("sync", false);
-    sink.set_property("async", false);
-    pipeline
-        .add_many([&src, &sink])
-        .map_err(|e| EngineError::Internal(format!("add audio probe: {e}")))?;
-    link(&src, &sink)?;
+    let pipeline = build_audio_probe_pipeline(backend, device, source_factory)?;
 
     let outcome = (|| {
         pipeline
@@ -103,6 +95,47 @@ fn probe_audio_open_once(
     })();
     let _ = pipeline.set_state(gst::State::Null);
     outcome
+}
+
+fn build_audio_probe_pipeline(
+    backend: AudioBackend,
+    device: &str,
+    source_factory: &AudioSourceFactory,
+) -> Result<gst::Pipeline, EngineError> {
+    let pipeline = gst::Pipeline::new();
+    let source_spec = program_audio_source_spec(backend, device);
+    let src =
+        source_factory(&source_spec).map_err(|_| audio_device_unavailable(backend, device))?;
+    let sink = make("fakesink")?;
+    sink.set_property("sync", false);
+    sink.set_property("async", false);
+
+    match backend {
+        AudioBackend::Alsa => {
+            pipeline
+                .add_many([&src, &sink])
+                .map_err(|e| EngineError::Internal(format!("add audio probe: {e}")))?;
+            link(&src, &sink)?;
+        }
+        AudioBackend::Pipewire => {
+            let convert = make("audioconvert")?;
+            let resample = make("audioresample")?;
+            let capsfilter = make("capsfilter")?;
+            let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS).map_err(|e| {
+                EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}"))
+            })?;
+            capsfilter.set_property("caps", &caps);
+            pipeline
+                .add_many([&src, &convert, &resample, &capsfilter, &sink])
+                .map_err(|e| EngineError::Internal(format!("add audio probe: {e}")))?;
+            link(&src, &convert)?;
+            link(&convert, &resample)?;
+            link(&resample, &capsfilter)?;
+            link(&capsfilter, &sink)?;
+        }
+    }
+
+    Ok(pipeline)
 }
 
 /// The typed, machine-stable audio-open failure — `cerastream.params.invalid`
@@ -123,9 +156,11 @@ pub(crate) fn audio_device_unavailable(backend: AudioBackend, device: &str) -> E
 mod tests {
     use super::*;
 
+    use std::str::FromStr;
     use std::sync::Arc;
 
     use cerastream_core::config::AudioBackend;
+    use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
 
     const BACKENDS: [AudioBackend; 2] = [AudioBackend::Alsa, AudioBackend::Pipewire];
 
@@ -155,6 +190,79 @@ mod tests {
                 Duration::from_secs(3)
             );
         }
+    }
+
+    #[test]
+    fn pipewire_preflight_builds_the_negotiated_program_audio_shape() {
+        // Given the real plugins used by the program-audio normalization chain.
+        if gst::init().is_err()
+            || [
+                "audiotestsrc",
+                "audioconvert",
+                "audioresample",
+                "capsfilter",
+                "fakesink",
+            ]
+            .into_iter()
+            .any(|factory| gst::ElementFactory::find(factory).is_none())
+        {
+            eprintln!("SKIP negotiated PipeWire preflight: GStreamer factories unavailable");
+            return;
+        }
+        let factory: Arc<AudioSourceFactory> = Arc::new(fake_daemon_source);
+
+        // When the production preflight graph is assembled for a PipeWire target.
+        let pipeline =
+            build_audio_probe_pipeline(AudioBackend::Pipewire, "present", factory.as_ref())
+                .expect("PipeWire preflight graph builds");
+
+        // Then every source buffer must traverse conversion, resampling, and the
+        // same fixed raw-audio caps used by the real program leg before the sink.
+        let mut elements = pipeline.iterate_elements();
+        let mut current = loop {
+            let element = elements
+                .next()
+                .expect("pipeline element iteration succeeds")
+                .expect("preflight pipeline carries its source");
+            if element
+                .factory()
+                .is_some_and(|candidate| candidate.name() == "audiotestsrc")
+            {
+                break element;
+            }
+        };
+        let expected_caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS).expect("audio caps parse");
+        let mut factories = Vec::new();
+        loop {
+            let factory = current.factory().expect("preflight element has a factory");
+            factories.push(factory.name().to_string());
+            if factory.name() == "capsfilter" {
+                let caps = current.property::<gst::Caps>("caps");
+                assert!(
+                    caps.is_equal_fixed(&expected_caps),
+                    "preflight caps must match the program-audio caps, got {caps}"
+                );
+            }
+            let Some(src_pad) = current.static_pad("src") else {
+                break;
+            };
+            let peer = src_pad
+                .peer()
+                .expect("preflight element is linked downstream");
+            current = peer
+                .parent_element()
+                .expect("preflight peer belongs to an element");
+        }
+        assert_eq!(
+            factories,
+            [
+                "audiotestsrc",
+                "audioconvert",
+                "audioresample",
+                "capsfilter",
+                "fakesink"
+            ]
+        );
     }
 
     #[test]
