@@ -319,9 +319,13 @@ CeraUI can relate a device it already knows to the node the engine lists. Engine
 `pipewire-capture` feature token, which is emitted only when the engine is
 configured for PipeWire and the image installs `pipewiresrc`.
 The live program-audio branch uses that same backend source for initial attach and
-three-second preflight through the PipeWire daemon. An explicit selection that has
-no live node fails with the existing `audio-device-unavailable:` prefix; it never
-opens another microphone. Device-to-silence failover, the three-second rebuild
+three-second preflight through the PipeWire daemon. Unlike ALSA's unchanged direct
+source→sink probe, the PipeWire probe negotiates through `audioconvert`,
+`audioresample`, and the program's fixed S16LE/48 kHz/stereo caps before `fakesink`;
+this avoids the real-hardware PAUSED stall of a bare `pipewiresrc → fakesink` graph.
+An explicit selection that has no live node still fails within the same bound with
+the existing `audio-device-unavailable:` prefix; it never opens another microphone.
+Device-to-silence failover, the three-second rebuild
 cadence, and sticky recovery behavior are shared unchanged across both backends.
 The always-on meter sidecar uses the same source seam. ALSA retains ADR-0007's
 exclusive reservation and acknowledged release/reacquire; PipeWire keeps the

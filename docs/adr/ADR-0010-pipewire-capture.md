@@ -8,11 +8,14 @@ The graph and program-audio implementation seams are now present: `[audio] backe
 = "alsa" | "pipewire"` defaults to `alsa`, graph and `SourceSpec` capture sources
 select `alsasrc device=` or `pipewiresrc target-object=`, and the live program
 branch uses the same constructor for bounded preflight, attach, and rebuild. Both
-backends keep the three-second open budget. PipeWire probes through the daemon's
-node registry; it never raw-opens ALSA, and an explicit selection with no live node
-fails with the existing `audio-device-unavailable:` prefix rather than substituting
-another source. The device↔silence switch and actuator timing are unchanged. The
-meter sidecar now uses the same source seam. On PipeWire it stays open concurrently
+backends keep the three-second open budget. The PipeWire preflight normalizes the
+source through `audioconvert → audioresample →` the program's fixed S16LE/48 kHz/
+stereo caps before `fakesink`; the ALSA preflight keeps its direct source→sink graph.
+PipeWire probes through the daemon's node registry; it never raw-opens ALSA, and an
+explicit selection with no live node fails with the existing
+`audio-device-unavailable:` prefix rather than substituting another source. The
+device↔silence switch and actuator timing are unchanged. The meter sidecar now uses
+the same source seam. On PipeWire it stays open concurrently
 with the program leg; stream launch and stop perform no reservation, release,
 handoff, or reacquire. Stable PipeWire-node identity and provider-driven hotplug are
 implemented: the unchanged persisted card vocabulary resolves to the live node for
@@ -254,10 +257,12 @@ the release gate:
 | HDMI-RX | **Standalone PASS, product FAIL.** The mainline `hdmirx` sound card captured through `pipewiresrc` at S16LE/48 kHz/stereo, exited 0 after 200 buffers, and emitted 43 varying non-floor level messages (RMS roughly -34..-28 dB, peaks to -8.59 dB). The engine sidecar also published real HDMI levels, but product `start` then stuck in the shared preflight defect and delivered zero receiver bytes. |
 | ALSA rollback, partial | Stopping the user PipeWire services and restarting the same current engine with `backend = "alsa"` restored idle sidecar capture, a 19 s product stream with program-owned levels and HEVC/AAC receiver media, then the idle sidecar. The candidate-image reboot half remains unrun. |
 
-A separate fix is active on `fix/pipewire-preflight-negotiation`; it was not
-merged and was not present in the `20e1762` binary measured here. Positive results
-from that branch must be recorded as a new run, never retroactively attributed to
-this evidence.
+The preflight implementation now carries the negotiated chain that succeeded in the
+standalone control, with a structural regression over real GStreamer conversion,
+resampling, capsfilter, and sink elements. That code was not present in the `20e1762`
+binary measured here and has not yet been rerun on the target image. A positive
+post-fix result must be recorded as a new run, never retroactively attributed to this
+evidence.
 
 USB hotplug, Bluetooth capture, the full 24-hour soak, system-mode permissions,
 and ALSA reboot rollback remain unvalidated by that run. The fallback finding is
@@ -491,8 +496,9 @@ later todo of this effort, as a package-set exclusivity check.
 - One thing is deliberately still open: **PipeWire capture has not passed the
   target-image board drill.** A Bookworm/mainline fallback run proved the current
   daemon can share the onboard card and that the engine sidecar publishes from it,
-  but the engine program preflight failed against PipeWire 0.3.65 and no Trixie
-  system-mode image, hotplug mic, Bluetooth mic, or HDMI audio stimulus was
-  available. Until the exact-image rerun passes, treat the PipeWire path as
-  documented-and-implemented with partial hardware evidence, not validated, and
-  keep `backend = "alsa"` as the default and rollback hatch.
+  and exposed the bare-preflight failure against PipeWire 0.3.65. The engine now
+  carries the negotiated preflight fix, but no post-fix Trixie system-mode program
+  stream, hotplug mic, Bluetooth mic, or HDMI audio run has been recorded. Until the
+  exact-image rerun passes, treat the PipeWire path as documented-and-implemented
+  with partial hardware evidence, not validated, and keep `backend = "alsa"` as the
+  default and rollback hatch.
