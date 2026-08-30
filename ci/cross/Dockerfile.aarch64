@@ -7,14 +7,19 @@
 # the GNU cross linker. This image bakes that sysroot once so the cross build is
 # bit-for-bit reproducible on any host (and in CI) with no host assumptions.
 #
-# WHY debian:bookworm-slim: the device image rootfs is Debian bookworm (Debian 12,
-# VERSION_ID=12 — image-building-pipeline). Cross-compiling against bookworm's
-# arm64 GStreamer (1.22) + pinned CeraLive SRT headers/SONAME matches what the
-# binary links against on the Jetson/RK3588/N100 device — no ABI drift.
+# WHY the base is the TARGET SUITE and not a literal: the device image rootfs is
+# whatever ci/cross/target-suite.env declares, and cross-compiling against that
+# suite's arm64 GStreamer + pinned CeraLive SRT headers/SONAME is the entire point
+# of this image — a stale literal reintroduces exactly the ABI drift it exists to
+# prevent. It arrives as a build ARG because a Dockerfile cannot read a file in
+# FROM; ci/cross/build-image.sh is the single caller that supplies it, and the
+# default below is deliberately absent so a bare `docker build` fails loudly
+# rather than silently baking a guess.
 #
-# Build:  docker build -t cerastream-cross-aarch64 -f ci/cross/Dockerfile.aarch64 ci/cross
+# Build:  bash ci/cross/build-image.sh
 # Use:    docker run --rm -v "$PWD":/src -w /src cerastream-cross-aarch64 ci/cross/build-cross.sh
-FROM debian:bookworm-slim
+ARG TARGET_SUITE
+FROM debian:${TARGET_SUITE}-slim
 
 ARG RUST_VERSION=1.92.0
 ARG TARGET=aarch64-unknown-linux-gnu

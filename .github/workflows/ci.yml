@@ -282,19 +282,17 @@ jobs:
       # libsrt (pkg-config srt + bindgen FFI, ADR-0001), so a bare `cargo check
       # --target aarch64` fails at pkg-config cross-probe time. The Docker image
       # (ci/cross/Dockerfile.aarch64) bakes the arm64 sysroot — gcc-aarch64 cross
-      # toolchain + GStreamer/libsrt arm64 dev packages on debian:bookworm-slim
-      # (== the device rootfs) — so the cross build is reproducible with no host
-      # assumptions. See ci/cross/README.md and docs/notes/hardware-validation.md.
+      # toolchain + GStreamer/libsrt arm64 dev packages on the DECLARED target
+      # suite (== the device rootfs) — so the cross build is reproducible with no
+      # host assumptions. See ci/cross/README.md and docs/notes/hardware-validation.md.
       - uses: docker/setup-buildx-action@v4
 
       # --load keeps the image in the local daemon so the later `docker run
       # cerastream-cross-aarch64` cross-compile + qemu-smoke steps find it.
       - name: Build the aarch64 cross sysroot image
         run: |
-          docker buildx build --load \
-            --tag cerastream-cross-aarch64 \
-            --cache-from type=gha --cache-to type=gha,mode=max \
-            -f ci/cross/Dockerfile.aarch64 ci/cross
+          bash ci/cross/build-image.sh \
+            --cache-from type=gha --cache-to type=gha,mode=max
 
       # Fails closed unless `file …/release/cerastream` reports an ARM aarch64 ELF.
       - name: Cross-compile + assert ARM aarch64 ELF
