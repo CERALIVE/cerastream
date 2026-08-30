@@ -24,12 +24,15 @@ Nettle as private link requirements that pkg-config must resolve.
 [`Dockerfile.aarch64`](Dockerfile.aarch64) bakes exactly that, once, so the build
 is bit-for-bit reproducible on any host and in CI with no host assumptions.
 
-## Why Debian bookworm
+## Why the declared target suite
 
-The device image rootfs is **Debian bookworm** (Debian 12, `VERSION_ID=12` —
-image-building-pipeline). Cross-compiling against bookworm's arm64 GStreamer (1.22)
-and the exact CeraLive SRT release package used on-device prevents header/runtime
-ABI drift.
+The device image rootfs is whatever [`target-suite.env`](target-suite.env) declares —
+**Debian trixie** (Debian 13, `VERSION_ID=13`) as of the trixie release.
+Cross-compiling against that suite's arm64 GStreamer and the exact CeraLive SRT
+release package used on-device prevents header/runtime ABI drift. The suite is never
+spelled a second time: a Dockerfile cannot read a file in its `FROM`, so
+[`build-image.sh`](build-image.sh) reads it and passes it as the `TARGET_SUITE` build
+ARG, and that script is the only supported way to build the image.
 
 [`ceralive-srt.env`](ceralive-srt.env) pins the CERALIVE/srt tag, immutable commit,
 and per-architecture package checksums. [`install-ceralive-srt.sh`](install-ceralive-srt.sh)
@@ -50,10 +53,10 @@ variable should win (how a contract test drives a script with a deliberately wro
 
 ## The RELEASE build runs in the target suite too
 
-The bookworm-parity argument above is not specific to cross-compiling — it applies to
+The suite-parity argument above is not specific to cross-compiling — it applies to
 any host whose userland differs from the device's, and the **native** release lanes were
 the one place that ignored it. `ubuntu-latest` is 24.04 (glibc 2.39) and the device is
-bookworm (2.36), so a natively-linked engine imported symbols the device could not
+on a different suite, so a natively-linked engine imported symbols the device could not
 resolve.
 
 [`../../.github/workflows/publish-release.yml`](../../.github/workflows/publish-release.yml)
@@ -79,8 +82,8 @@ artifact, which is what an install smoke consumes.
 ## Build it
 
 ```bash
-# from the repo root
-docker build -t cerastream-cross-aarch64 -f ci/cross/Dockerfile.aarch64 ci/cross
+# from the repo root — reads TARGET_SUITE from ci/cross/target-suite.env
+bash ci/cross/build-image.sh
 ```
 
 The image build itself asserts the arm64 sysroot is complete (`pkg-config

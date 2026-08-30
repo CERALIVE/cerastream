@@ -55,8 +55,8 @@ CI leaves it unset for the full 60 s soak. The env var only shortens deliberate 
 sleeps — every assertion runs in both modes (see `AGENTS.md` "Soak gating").
 
 The release `.deb` is built **inside `debian:${TARGET_SUITE}-slim`** on a native-arch
-runner, not on the runner's own Ubuntu: the device rootfs is bookworm (glibc 2.36) and
-`ubuntu-latest` is 24.04 (glibc 2.39), so a natively-linked engine imports symbols the
+runner, not on the runner's own Ubuntu: the device rootfs is trixie (glibc 2.41) and
+the runner's userland is its own, so a natively-linked engine can import symbols the
 board cannot resolve. The suite, its GLIBC floor and the ABI-matched `gst-plugins-rs`
 pin all live in [`ci/cross/target-suite.env`](ci/cross/target-suite.env) and reach the
 job's `container:` through a `resolve-suite` prepare job's outputs. After the build,
