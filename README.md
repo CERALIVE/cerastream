@@ -308,7 +308,9 @@ node's own address second, and such a node is then discovered, listed, selected,
 opened and metered under that address. The engine gains no Bluetooth vocabulary,
 no BlueZ dependency and no MAC parsing for it — a card-less node is simply a node
 whose card fields are empty — and the ALSA arm's opaque `bluealsa:` path for the
-same hardware is untouched.
+same hardware is untouched. Program-audio presence re-runs that same live-node
+resolution on every actuator decision; it does not reinterpret a bare `node.name`
+as an ALSA card. ALSA card and opaque-PCM presence behavior remains unchanged.
 
 Such a node's provider may also advertise a device address, and `list-devices`
 carries it verbatim as the additive optional `device_address`. It is read through

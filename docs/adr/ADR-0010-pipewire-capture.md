@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted.
+Accepted and implemented. PipeWire is the shipped default as of cerastream
+`2026.8.4`; ALSA remains the supported rollback backend.
 
 The graph and program-audio implementation seams are now present: `[audio] backend
 = "alsa" | "pipewire"` defaults to `pipewire` as of the trixie release (see the
@@ -23,14 +24,15 @@ with the program leg; stream launch and stop perform no reservation, release,
 handoff, or reacquire. Stable PipeWire-node identity and provider-driven hotplug are
 implemented: the unchanged persisted card vocabulary resolves to the live node for
 both program and sidecar opens, and the PipeWire arm consumes only PipeWire-provider
-audio devices. Bluetooth-node policy is implemented. The target-image program and
-physical USB-hotplug drills are recorded below; the full-duration soak remains open.
+audio devices. Bluetooth-node policy is implemented. The target-image program,
+physical USB-hotplug, bounded-soak, and ALSA-rollback drills passed as recorded below.
+Bluetooth capture remains the conditional B4 hardware gap because no paired microphone
+was available; it did not block the proven physical-card migration.
 
 It does not retract ADR-0007. The lease FSM, its transition table, its generation
 fence and its `audio.mode` matrix all remain the contract for the ALSA backend,
 which stays supported (see "Rollback hatch"). What this ADR changes is which
-backend is intended to become the DEFAULT after the remaining release gate passes,
-and therefore how often that FSM will have to do anything at all.
+backend is the default and therefore how often that FSM has to do anything at all.
 
 ## Context
 
@@ -249,7 +251,7 @@ External, all current documentation:
 | trixie ships `pipewire` 1.4.2-1 in `main` | [Debian trixie](https://packages.debian.org/stable/net/pipewire) |
 | BlueZ permits only one service to provide a Bluetooth audio profile; running BlueALSA alongside PipeWire's Bluetooth modules is not advisable | [bluez-alsa TROUBLESHOOTING §6](https://github.com/arkq/bluez-alsa/blob/master/TROUBLESHOOTING.md), [bluez-alsa PipeWire/PulseAudio integration wiki](https://github-wiki-see.page/m/arkq/bluez-alsa/wiki/PulseAudio-integration) |
 
-### Partial CeraLive board evidence (2026-08-28)
+### Partial CeraLive board evidence (historical, 2026-08-28)
 
 This is **not** validation of the decided deployment. No Trixie image had been
 built, so the reachable Rock 5B+ remained on Debian 12 Bookworm with the mainline
@@ -270,9 +272,9 @@ the release gate:
 The preflight implementation now carries the negotiated chain that succeeded in the
 standalone control, with a structural regression over real GStreamer conversion,
 resampling, capsfilter, and sink elements. That code was not present in the `20e1762`
-binary measured here and has not yet been rerun on the target image. A positive
-post-fix result must be recorded as a new run, never retroactively attributed to this
-evidence.
+binary measured here and had not yet been rerun on the target image when this evidence
+was recorded. The later target-image amendment and closing status record the positive
+post-fix runs separately rather than retroactively attributing them to this evidence.
 
 ### 2026-08-30 target-image drill amendment
 
@@ -283,9 +285,9 @@ The idle sidecar still used a bare `pipewiresrc → level → fakesink` graph an
 published a sidecar-owned sample; and `Engine::new` installed `NullSink` in the
 live registry, discarding every committed device transition before IPC. The fixes
 reuse the proven negotiated program caps for the sidecar and attach a real registry
-event publisher. They are separate root causes and still require a post-fix board
-rerun before the backend default may move. That rerun confirmed negotiated idle
-levels and remove/add publication, then found one further lifecycle boundary:
+event publisher. They are separate root causes and were validated in a post-fix board
+rerun. That rerun confirmed negotiated idle levels and remove/add publication, then
+found one further lifecycle boundary:
 NULL→PLAYING on a parked `pipewiresrc` did not bind the re-enumerated node. A full
 sidecar rebuild restored levels immediately and is now the PipeWire return path;
 the coordinator also rebuilds when a silent metadata refresh changes the resolved
@@ -309,11 +311,19 @@ never mutated; sticky silence continues throughout, and the bridge counter still
 re-promotion. ALSA deliberately stays direct because its capture and opaque-PCM arms are
 single-handle paths; it retains the in-place rebuild behind a blocked stable leg.
 
-USB hotplug, Bluetooth capture, the full 24-hour soak, system-mode permissions,
-and ALSA reboot rollback remain unvalidated by that run. The fallback finding is
-release-blocking rather than waived: the backend default cannot move until the
-exact Trixie/system-mode image completes every drill leg, including a successful
-engine program stream from the same source the sidecar is metering.
+Program-audio presence follows the same backend boundary. ALSA still classifies a
+selection as a physical card or opaque PCM. PipeWire instead re-resolves the persisted
+selection against the current `PipeWireNodeIdentity` set before each actuator decision,
+using the same card-alias-first/node-address-second rule as initial attach. A bare
+card-less `node.name` must never be reclassified as an ALSA card id: that makes a healthy
+node look absent and prevents the actuator from ever reaching its rebuild action.
+
+At that stage, USB hotplug, Bluetooth capture, the original literal 24-hour soak,
+system-mode permissions, and ALSA reboot rollback remained unvalidated and blocked the
+release. On 2026-08-29 the project owner explicitly replaced the literal 24-hour wait
+with a bounded functional soak backed by the comprehensive automated suite. The final
+released drill below met that approved criterion and closed every reachable leg;
+Bluetooth remained the conditional B4 missing-hardware record.
 
 The final post-fix program drill used candidate `cbe0f8c3…` with a real SRT listener
 and a physical 20-second DJI power cycle. Receiver bytes increased continuously before,
@@ -321,7 +331,8 @@ during, and after the outage; `frames_emitted` advanced from 1 through 2312 with
 `pipeline_playing:true`; exactly one remove and one add were published; and non-floor
 DJI program levels returned about 4.5 seconds after add. The 3.06 MB result probed as
 H.264 plus AAC, and the service remained active with zero restarts. This closes the
-program hotplug leg, not the separate full-duration soak or remaining HDMI assertion.
+program hotplug leg; the final released drill recorded below subsequently closed the
+HDMI assertion, bounded soak, and rollback gate.
 
 ## Rejected alternatives
 
@@ -419,7 +430,7 @@ SUITE").
 
 ## Compatibility contract
 
-These are the invariants the implementation todos must preserve. A PipeWire
+These are the invariants the implementation and future changes preserve. A PipeWire
 backend that breaks any of them is not a drop-in and does not ship.
 
 1. **Capture format stays S16LE / 48000 Hz / stereo.** This is what the current
@@ -475,13 +486,13 @@ backend that breaks any of them is not a drop-in and does not ship.
 
 ## Rollback hatch
 
-**A new `[audio] backend` config key selects the backend, `"pipewire"` or
+**The `[audio] backend` config key selects the backend, `"pipewire"` or
 `"alsa"`, and the ALSA path stays fully functional.** This ADR does not delete,
 deprecate or stub the ALSA code path, and it does not retire ADR-0007.
 
 Concretely, and non-negotiably:
 
-- `backend = "alsa"` restores today's behaviour end to end: the `alsasrc` idle
+- `backend = "alsa"` restores the ALSA behaviour end to end: the `alsasrc` idle
   sidecar, the ADR-0007 lease with its full transition table and generation fence,
   the `/proc/asound` hotplug reconcile, delivery-confirmed candidate selection, the
   launch reservation, and the program audio tail's `level` tap.
@@ -491,10 +502,10 @@ Concretely, and non-negotiably:
   tests stay green and stay in the gate. "The default moved" is not "the design was
   wrong".
 
-The reason this is written as a hard rule rather than a nice-to-have: the PipeWire
-path is documentation-backed but not yet board-proven on this hardware, and the
-first drill is still ahead. A migration whose failure mode is "the board has no
-audio and no way back" is not a migration anyone should accept.
+The PipeWire path is now board-proven, but the rollback remains a hard rule rather than
+a nice-to-have. A future regression must have a bounded operator recovery path; a
+migration whose failure mode is "the board has no audio and no way back" is not one
+this project accepts.
 
 ## BT manager exclusivity
 
@@ -528,36 +539,33 @@ The rule for this project:
 The engine has, deliberately, no Bluetooth vocabulary at all: it receives an opaque
 PCM or node address and nothing more (`AGENTS.md`, "OPAQUE ALSA PCM SPECS"). Adding
 a BlueZ dependency to the engine to police this would duplicate a registry that
-already lives a layer up. Enforcement belongs to `image-building-pipeline`, in a
-later todo of this effort, as a package-set exclusivity check.
+already lives a layer up. `image-building-pipeline` enforces the package-set
+exclusivity and the shipped PipeWire image does not carry `bluealsad`.
 
 ## Consequences
 
-- The implementation todos have a decision-complete target: which backend, from
-  which archive, in which deployment mode, under which compatibility invariants,
-  with which escape hatch.
+- The implementation followed one decision-complete target: PipeWire from the Trixie
+  archive, in headless system mode, under the compatibility invariants above, with
+  ALSA as the escape hatch.
 - The ADR-0007 lease stops being on the hot path for the default backend, but is
   neither deleted nor weakened. Two backends means the meter, selection and program
   audio paths share one source seam; the PipeWire sidecar stays concurrent, and the
   ALSA branch behind it keeps every test it has.
-- The device image gains a system-mode PipeWire service, a session manager unit, a
+- The device image ships a system-mode PipeWire service, a session manager unit, a
   group-based access model on the system socket, and a package-set rule that
-  `bluealsad` and PipeWire's BlueZ backend are mutually exclusive. All of that is
-  `image-building-pipeline` work.
+  `bluealsad` and PipeWire's BlueZ backend are mutually exclusive.
 - No IPC schema version moves for this decision. Backend capability, if it needs to
   be advertised at all, is an additive `features` token.
-- One thing is deliberately still open: **PipeWire capture has not passed the full
-  target-image soak.** The Trixie run proved program capture, A/V timing,
-  and ALSA rollback, then exposed the idle-sidecar negotiation and registry-event
-  sink defects described above. The post-fix rerun proved both, exposed the stale
-  PipeWire proxy on replug, and drove the fresh-sidecar rebuild fix. The final
-  physical program drill proved stream continuity and bounded real-audio recovery.
-  The full drill then PASSED on released `2026.8.3` (todo 31): concurrent
+- **The migration is complete.** The first Trixie run exposed the idle-sidecar
+  negotiation and registry-event sink defects; the post-fix rerun exposed the stale
+  PipeWire proxy on replug; and the final physical program drill proved stream
+  continuity and bounded real-audio recovery. The full drill PASSED on released
+  `2026.8.3` (todo 31) under the owner-approved bounded-soak criterion: concurrent
   idle-meter + program capture, HDMI-RX audio through `pipewiresrc`, A/V p95
   15.355 ms inside the 80 ms bound, physical USB unplug/replug recovery at
   5.75 s after the add event, a 20-minute soak with 5,994 sidecar events and
   zero restarts, and a rebooted ALSA rollback cycle. `backend = "pipewire"` is
-  therefore the DEFAULT from the trixie release; `alsa` remains fully supported
+  therefore the DEFAULT in released `2026.8.4`; `alsa` remains fully supported
   as the rollback hatch. One gap was found immediately after that drill and is
   now closed rather than shipped: an ingest (RTMP/SRT) source's meter was dark
   for the whole session because `attach_embedded_audio` (`engine/network.rs`)
