@@ -558,7 +558,9 @@ later todo of this effort, as a package-set exclusivity check.
   5.75 s after the add event, a 20-minute soak with 5,994 sidecar events and
   zero restarts, and a rebooted ALSA rollback cycle. `backend = "pipewire"` is
   therefore the DEFAULT from the trixie release; `alsa` remains fully supported
-  as the rollback hatch. One gap ships known and unfixed: an ingest (RTMP/SRT)
-  source's meter is dark for the whole session because `attach_embedded_audio`
-  (`engine/network.rs`) wires no `level` element — physical-device sources,
-  which are what this drill covered, are unaffected.
+  as the rollback hatch. One gap was found immediately after that drill and is
+  now closed rather than shipped: an ingest (RTMP/SRT) source's meter was dark
+  for the whole session because `attach_embedded_audio` (`engine/network.rs`)
+  wired no `level` element. PR #134 splices one into the embedded chain and
+  `2026.8.4` is the first release carrying it, so the meter contract now holds
+  on the ingest path as well as the physical-device paths the drill covered.
