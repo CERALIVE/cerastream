@@ -69,6 +69,9 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     /// Devices that owned the handle without ever delivering a sample. Skipped while
     /// any candidate can still deliver, so one dead card never shadows a working one.
     untriggered: BTreeSet<String>,
+    /// PipeWire targets already given one fresh-proxy retry after opening without
+    /// delivering. Keyed by the resolved target so a metadata refresh earns a new try.
+    pipewire_retried_targets: BTreeSet<String>,
     /// When to re-arm every demotion, set only while EVERY candidate is demoted.
     retry_at: Option<Instant>,
     /// The device the operator picked in CeraUI's audio-source selector, which the
@@ -115,6 +118,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             backend,
             live: None,
             untriggered: BTreeSet::new(),
+            pipewire_retried_targets: BTreeSet::new(),
             retry_at: None,
             preferred: None,
             streaming_device: None,
@@ -146,6 +150,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         // demotion earned under the previous ordering must not veto the new pick,
         // and the newly selected card has to earn its own probe window.
         self.untriggered.clear();
+        self.pipewire_retried_targets.clear();
         self.retry_at = None;
     }
 
@@ -393,6 +398,11 @@ impl<F: SidecarFactory> AudioMeter<F> {
         // unplug/replug always earns a fresh probe.
         self.untriggered
             .retain(|device| candidates.iter().any(|c| &c.device == device));
+        self.pipewire_retried_targets.retain(|target| {
+            candidates
+                .iter()
+                .any(|candidate| &candidate.capture_target == target)
+        });
         self.demote_untriggered_live(now);
         self.rearm_when_no_candidate_can_deliver(candidates, now);
 
@@ -406,11 +416,27 @@ impl<F: SidecarFactory> AudioMeter<F> {
             .is_some_and(|live| self.is_reserved(&live.device));
         match (target, self.live.as_mut()) {
             (Some(t), Some(live)) if live.device == t.device => {
+                let target_changed = self.backend == AudioBackend::Pipewire
+                    && live.capture_target != t.capture_target;
+                if target_changed {
+                    self.live = None;
+                    self.live = self.build_live(t, now);
+                    return;
+                }
                 // Already on the wanted device. A host that parked while the device
                 // was away takes the ADR's confirmation-gated re-entry rather than
                 // reporting a present device as unavailable forever.
                 if live.host.is_parked() && !reserved_live {
-                    live.host.on_device_returned(now);
+                    match self.backend {
+                        AudioBackend::Alsa => live.host.on_device_returned(now),
+                        // A PipeWire source proxy remains tied to the vanished node
+                        // even after NULL -> PLAYING. Re-realize it against the fresh
+                        // registry record so target-object binds the new node.
+                        AudioBackend::Pipewire => {
+                            self.live = None;
+                            self.live = self.build_live(t, now);
+                        }
+                    }
                 }
             }
             (Some(t), Some(live)) if live.host.is_idle_stable() => {
@@ -446,6 +472,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         Some(Live {
             host,
             device: target.device.clone(),
+            capture_target: target.capture_target.clone(),
             owning_since: None,
         })
     }
@@ -489,6 +516,8 @@ mod tests {
         NeverTriggers,
         ZeroChannels,
         Producing,
+        StaleAfterReopen,
+        ReadyOnSecondRealization,
     }
 
     /// Which devices are open RIGHT NOW, shared with the factory that made them.
@@ -504,12 +533,15 @@ mod tests {
         open_calls: Rc<Cell<usize>>,
         close_calls: Rc<Cell<usize>>,
         level_polls: Rc<Cell<usize>>,
+        reopened: bool,
+        live_instances: Rc<Cell<usize>>,
     }
 
     impl MeterSidecar for FakeSidecar {
         fn open(&mut self) -> bool {
             self.open_calls.set(self.open_calls.get() + 1);
             self.open = true;
+            self.reopened = true;
             self.held.borrow_mut().insert(self.device.clone());
             true
         }
@@ -527,9 +559,13 @@ mod tests {
                 return None;
             }
             match self.card {
-                Card::NeverTriggers => None,
+                Card::NeverTriggers | Card::ReadyOnSecondRealization => None,
                 Card::ZeroChannels => Some(AudioLevel::new(0, Vec::new(), Vec::new())),
                 Card::Producing => Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0])),
+                Card::StaleAfterReopen if self.reopened => None,
+                Card::StaleAfterReopen => {
+                    Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
+                }
             }
         }
 
@@ -549,6 +585,8 @@ mod tests {
         open_calls: Rc<Cell<usize>>,
         close_calls: Rc<Cell<usize>>,
         level_polls: Rc<Cell<usize>>,
+        live_instances: Rc<Cell<usize>>,
+        overlapping_opens: Rc<Cell<usize>>,
     }
 
     impl FakeFactory {
@@ -562,7 +600,20 @@ mod tests {
         type Sidecar = FakeSidecar;
 
         fn open(&mut self, _backend: AudioBackend, device: &str) -> Option<FakeSidecar> {
-            let card = *self.cards.get(device)?;
+            let configured = *self.cards.get(device)?;
+            let card = match configured {
+                Card::ReadyOnSecondRealization
+                    if self.opened.borrow().iter().any(|opened| opened == device) =>
+                {
+                    Card::Producing
+                }
+                Card::ReadyOnSecondRealization => Card::NeverTriggers,
+                other => other,
+            };
+            if self.live_instances.get() > 0 {
+                self.overlapping_opens.set(self.overlapping_opens.get() + 1);
+            }
+            self.live_instances.set(self.live_instances.get() + 1);
             self.opened.borrow_mut().push(device.to_string());
             self.held.borrow_mut().insert(device.to_string());
             Some(FakeSidecar {
@@ -573,6 +624,8 @@ mod tests {
                 open_calls: Rc::clone(&self.open_calls),
                 close_calls: Rc::clone(&self.close_calls),
                 level_polls: Rc::clone(&self.level_polls),
+                reopened: false,
+                live_instances: Rc::clone(&self.live_instances),
             })
         }
     }
@@ -582,6 +635,7 @@ mod tests {
             if self.open {
                 self.held.borrow_mut().remove(&self.device);
             }
+            self.live_instances.set(self.live_instances.get() - 1);
         }
     }
 
@@ -657,6 +711,7 @@ mod tests {
             backend: AudioBackend::Alsa,
             live: None,
             untriggered: BTreeSet::new(),
+            pipewire_retried_targets: BTreeSet::new(),
             retry_at: None,
             preferred: None,
             streaming_device: None,
@@ -676,6 +731,7 @@ mod tests {
                 backend: AudioBackend::Alsa,
                 live: None,
                 untriggered: BTreeSet::new(),
+                pipewire_retried_targets: BTreeSet::new(),
                 retry_at: None,
                 preferred: None,
                 streaming_device: None,
@@ -949,8 +1005,8 @@ mod tests {
         );
         assert_eq!(
             *opened.borrow(),
-            vec![DEAD.to_string(), LIVE.to_string()],
-            "the silent candidate is still demoted before the delivering one wins"
+            vec![DEAD.to_string(), DEAD.to_string(), LIVE.to_string()],
+            "the silent candidate gets one fresh-proxy retry, then is demoted before the delivering one wins"
         );
     }
 
@@ -1764,5 +1820,119 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_returning_pipewire_node_rebuilds_the_sidecar_instead_of_reusing_its_stale_proxy() {
+        let t0 = Instant::now();
+        let present = registry(&[("audio0", "DJIPocket3")], t0);
+        let factory = FakeFactory::default().with(DJI, Card::StaleAfterReopen);
+        let overlapping_opens = Rc::clone(&factory.overlapping_opens);
+        let (mut meter, opened) = meter_with_backend(factory, AudioBackend::Pipewire);
+
+        meter.tick(&present, t0);
+        meter.tick(&present, t0 + TICK);
+        assert!(
+            meter
+                .live
+                .as_ref()
+                .is_some_and(|live| live.host.has_produced_level()),
+            "the first realized PipeWire proxy delivers"
+        );
+
+        let gone = registry(&[], t0 + TICK * 2);
+        meter.tick(&gone, t0 + TICK * 2);
+        let back = registry(&[("audio0", "DJIPocket3")], t0 + TICK * 3);
+        meter.tick(&back, t0 + TICK * 3);
+        meter.tick(&back, t0 + TICK * 4);
+
+        assert_eq!(
+            &*opened.borrow(),
+            &[DJI.to_string(), DJI.to_string()],
+            "a re-enumerated PipeWire node needs a fresh source proxy"
+        );
+        assert_eq!(
+            overlapping_opens.get(),
+            0,
+            "the vanished proxy must be dropped before its replacement is realized"
+        );
+        assert!(
+            meter
+                .live
+                .as_ref()
+                .is_some_and(|live| live.host.has_produced_level()),
+            "the rebuilt sidecar resumes delivery"
+        );
+    }
+
+    #[test]
+    fn a_pipewire_metadata_refresh_rebuilds_a_changed_capture_target() {
+        const TARGET: &str = "alsa_input.usb-DJI_MIC_MINI.analog-stereo";
+        let t0 = Instant::now();
+        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        registry.observe_added(
+            DiscoveredDevice::audio("DJI MIC MINI", "audio0")
+                .with_alsa_card_id("DJIPocket3")
+                .with_pipewire_node(PipeWireNodeIdentity {
+                    object_serial: Some("71".to_string()),
+                    alsa_card_id: Some("DJIPocket3".to_string()),
+                    ..PipeWireNodeIdentity::default()
+                }),
+            t0,
+        );
+        registry.flush(t0);
+        let factory = FakeFactory::default()
+            .with("71", Card::NeverTriggers)
+            .with(TARGET, Card::Producing);
+        let (mut meter, opened) = meter_with_backend(factory, AudioBackend::Pipewire);
+        meter.tick(&registry, t0);
+
+        registry.observe_added(
+            DiscoveredDevice::audio("DJI MIC MINI", "audio0")
+                .with_alsa_card_id("DJIPocket3")
+                .with_pipewire_node(PipeWireNodeIdentity {
+                    node_name: Some(TARGET.to_string()),
+                    object_serial: Some("72".to_string()),
+                    alsa_card_id: Some("DJIPocket3".to_string()),
+                    ..PipeWireNodeIdentity::default()
+                }),
+            t0 + TICK,
+        );
+        registry.flush(t0 + TICK);
+        meter.tick(&registry, t0 + TICK);
+
+        assert_eq!(
+            &*opened.borrow(),
+            &["71".to_string(), TARGET.to_string()],
+            "a silent metadata refresh must replace the proxy when its resolved target changes"
+        );
+        assert!(
+            meter
+                .live
+                .as_ref()
+                .is_some_and(|live| live.host.has_produced_level()),
+            "the replacement target delivers without a process restart"
+        );
+    }
+
+    #[test]
+    fn pipewire_retries_one_fresh_realization_before_demoting_a_returned_target() {
+        let t0 = Instant::now();
+        let registry = registry(&[("audio0", "DJIPocket3")], t0);
+        let factory = FakeFactory::default().with(DJI, Card::ReadyOnSecondRealization);
+        let (mut meter, opened) = meter_with_backend(factory, AudioBackend::Pipewire);
+
+        let levels = run(&mut meter, &registry, t0);
+
+        assert_eq!(
+            &*opened.borrow(),
+            &[DJI.to_string(), DJI.to_string()],
+            "the first delivery timeout retries a fresh PipeWire proxy"
+        );
+        assert_eq!(
+            last_level(&levels),
+            Some((Some("card:DJIPocket3".to_string()), 2)),
+            "the second realization recovers before the normal demotion cooldown"
+        );
     }
 }
