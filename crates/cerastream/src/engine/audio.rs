@@ -206,14 +206,17 @@ impl ProgramAudioBranch {
     }
 
     fn device_present(&self, registry: &DeviceRegistry) -> bool {
-        match AlsaPcmSpec::classify(self.device.selection()) {
-            AlsaPcmSpec::Card { card_id, .. } => registry.list().iter().any(|device| {
-                device
-                    .alsa_card_id
-                    .as_deref()
-                    .is_some_and(|candidate| candidate == card_id)
-            }),
-            AlsaPcmSpec::Opaque(_) => true,
+        match self.device.backend() {
+            AudioBackend::Alsa => match AlsaPcmSpec::classify(self.device.selection()) {
+                AlsaPcmSpec::Card { card_id, .. } => registry.list().iter().any(|device| {
+                    device
+                        .alsa_card_id
+                        .as_deref()
+                        .is_some_and(|candidate| candidate == card_id)
+                }),
+                AlsaPcmSpec::Opaque(_) => true,
+            },
+            AudioBackend::Pipewire => registry.pipewire_target(self.device.selection()).is_some(),
         }
     }
 
@@ -831,6 +834,143 @@ mod failure_log_tests {
             assert!(seen.iter().all(|spec| spec.factory == expected_factory));
             let _ = pipeline.set_state(gst::State::Null);
         }
+    }
+
+    #[test]
+    fn a_cardless_pipewire_node_recovers_through_program_audio_presence_and_actuation() {
+        const BT_NODE_NAME: &str = "bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit";
+
+        if gst::init().is_err()
+            || [
+                "mpegtsmux",
+                "fallbackswitch",
+                "audiotestsrc",
+                "audioconvert",
+                "audioresample",
+                "capsfilter",
+                "opusenc",
+                "opusparse",
+                "identity",
+                "queue",
+                "level",
+                "fakesink",
+                "interaudiosrc",
+                "interaudiosink",
+            ]
+            .into_iter()
+            .any(|factory| gst::ElementFactory::find(factory).is_none())
+        {
+            eprintln!("SKIP cardless PipeWire recovery: GStreamer test factories unavailable");
+            return;
+        }
+
+        // Given a selected PipeWire node with no ALSA card properties.
+        let cardless_node = || {
+            DiscoveredDevice::audio("Bluetooth microphone", BT_NODE_NAME).with_pipewire_node(
+                PipeWireNodeIdentity {
+                    node_name: Some(BT_NODE_NAME.to_string()),
+                    object_serial: Some("104".to_string()),
+                    ..PipeWireNodeIdentity::default()
+                },
+            )
+        };
+        let now = Instant::now();
+        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        registry.observe_added(cardless_node(), now);
+        registry.flush(now);
+        let resolved = resolve_audio_device(AudioBackend::Pipewire, BT_NODE_NAME, &registry)
+            .expect("the cardless node resolves through its own address");
+
+        let source_opens = Arc::new(AtomicU64::new(0));
+        let source_opens_by_factory = Arc::clone(&source_opens);
+        let factory: Arc<AudioSourceFactory> = Arc::new(move |_| {
+            source_opens_by_factory.fetch_add(1, Ordering::Relaxed);
+            let source = make("audiotestsrc")?;
+            source.set_property("is-live", true);
+            Ok(source)
+        });
+        let pipeline = gst::Pipeline::new();
+        let mux = make("mpegtsmux").expect("mpegtsmux");
+        let sink = make("fakesink").expect("fakesink");
+        sink.set_property("sync", false);
+        pipeline.add_many([&mux, &sink]).expect("add mux and sink");
+        link(&mux, &sink).expect("link mux to sink");
+        let encoder = NetworkAudioBranch {
+            encoder: "opusenc",
+            parser: "opusparse",
+        };
+        let mut branch = attach_device_audio_with_factory(
+            &pipeline,
+            &mux,
+            DeviceAudioAttach {
+                device_id: BT_NODE_NAME,
+                device: &resolved,
+                branch: &encoder,
+                delay_ms: 0,
+            },
+            factory,
+        )
+        .expect("attach cardless PipeWire program audio");
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("program pipeline reaches PLAYING");
+        let healthy_deadline = Instant::now() + Duration::from_secs(2);
+        while !branch.observed_healthy(&registry) && Instant::now() < healthy_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // When the node disappears, returns, and reaches the rebuild cadence.
+        assert!(
+            branch.device_present(&registry),
+            "a cardless node selected by node.name is present"
+        );
+        let mut actuator = AudioActuator::new();
+        assert_eq!(
+            actuator.poll(branch.observed_healthy(&registry), 0),
+            AudioAction::None
+        );
+        registry.observe_removed(BT_NODE_NAME, now + Duration::from_millis(1));
+        registry.flush(now + Duration::from_millis(1));
+        assert!(!branch.device_present(&registry));
+        assert_eq!(
+            actuator.poll(branch.observed_healthy(&registry), 100),
+            AudioAction::None
+        );
+        let failover = actuator.poll(branch.observed_healthy(&registry), 1_100);
+        assert_eq!(failover, AudioAction::SelectSilence);
+        branch.select(AudioLeg::Silence);
+
+        registry.observe_added(cardless_node(), now + Duration::from_millis(2));
+        registry.flush(now + Duration::from_millis(2));
+        assert!(
+            branch.device_present(&registry),
+            "the returned cardless node is present before its bridge rebuild"
+        );
+        let rebuild = actuator.poll(branch.observed_healthy(&registry), 4_100);
+        assert_eq!(rebuild, AudioAction::RebuildDevice);
+        branch
+            .rebuild()
+            .expect("rebuild the returned PipeWire bridge");
+        let recovered_deadline = Instant::now() + Duration::from_secs(2);
+        while !branch.observed_healthy(&registry) && Instant::now() < recovered_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Then a fresh buffer satisfies recovery hysteresis and re-selects the device.
+        assert_eq!(
+            actuator.poll(branch.observed_healthy(&registry), 4_200),
+            AudioAction::None
+        );
+        let recovery = actuator.poll(branch.observed_healthy(&registry), 6_200);
+        assert_eq!(recovery, AudioAction::SelectDevice);
+        branch.select(AudioLeg::Device);
+        assert_eq!(branch.active_id(), BT_NODE_NAME);
+        assert_eq!(
+            source_opens.load(Ordering::Relaxed),
+            2,
+            "initial attach and recovery each open one isolated PipeWire bridge"
+        );
+        let _ = pipeline.set_state(gst::State::Null);
     }
 
     #[test]
