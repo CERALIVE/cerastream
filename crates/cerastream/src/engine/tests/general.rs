@@ -2316,7 +2316,7 @@ fn every_program_audio_shape_carries_the_meter_level_tap() {
         parser: "opusparse",
     };
 
-    for shape in ["device", "silence"] {
+    for shape in ["device", "silence", "embedded"] {
         let pipeline = gstreamer::Pipeline::new();
         let mux = gstreamer::ElementFactory::make("mpegtsmux")
             .name("mux")
@@ -2333,6 +2333,17 @@ fn every_program_audio_shape_carries_the_meter_level_tap() {
                 super::attach_device_audio(&pipeline, &mux, "usbaudio", &device, &enc, 0)
                     .map(|_| ())
                     .expect("device branch builds");
+            }
+            "embedded" => {
+                let src = gstreamer::ElementFactory::make("audiotestsrc")
+                    .name("ingest_audio")
+                    .build()
+                    .expect("audiotestsrc");
+                pipeline.add(&src).expect("add fake ingest audio source");
+                let src_pad = src.static_pad("src").expect("audiotestsrc src pad");
+                super::attach_embedded_audio(&pipeline, &mux, &enc, &src_pad)
+                    .map(|_| ())
+                    .expect("embedded branch builds");
             }
             _ => super::attach_silence_audio(&pipeline, &mux, &enc, 0)
                 .expect("silence branch builds"),
@@ -2352,6 +2363,16 @@ fn every_program_audio_shape_carries_the_meter_level_tap() {
             super::PROGRAM_LEVEL_INTERVAL_NS,
             "{shape}: the tap posts at the same 10 Hz the host's throttle expects"
         );
+        for direction in ["sink", "src"] {
+            assert!(
+                level
+                    .static_pad(direction)
+                    .and_then(|pad| pad.peer())
+                    .is_some(),
+                "{shape}: the tap must be LINKED IN-LINE on the audio path ({direction} pad) — \
+                 an orphaned level element is parented, named, and meters nothing"
+            );
+        }
         let _ = pipeline.set_state(gstreamer::State::Null);
     }
 }

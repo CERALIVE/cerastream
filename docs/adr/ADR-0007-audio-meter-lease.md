@@ -623,6 +623,30 @@ because §10's demotion judges whether *that host's own* device can be clocked a
 program leg may be on another card. This amendment wires the `Active` row that was
 always specified — it does not redesign it.
 
+### 13a. Amendment (2026-08-30) — the shared tail is not the only program-audio chain
+
+§13 above says "the SHARED tail", and for the device, silence and passthrough shapes
+that is exact. It is not exhaustive. A network-ingest source's audio arrives already
+muxed, so it never reaches `build_program_audio_tail` at all — the graph builder
+returns no program-audio branch for `AudioPlan::NetworkEmbedded` and the audio is
+spliced lazily, on `pad-added`, by its own chain.
+
+That chain had no `level`, which under §7 is not a partial outcome. `MeterMode::
+ProgramAudio` `takes_the_lease()`, so the launch releases the idle sidecar; with no
+tap on the only remaining chain, an ingest stream published **no `audio-level` event
+of any kind** for its whole duration. Board-measured on a Rock 5B+ 2026-08-30 across
+3 RTMP runs and 1 SRT run, with a real publisher connected and the encoder busy.
+
+The embedded chain now carries the same tap from the same factory. §13's rule is
+therefore restated as a property of the SHAPE rather than of one builder: **every
+program-audio chain carries exactly one `PROGRAM_LEVEL_ELEMENT`**, wherever it is
+assembled.
+
+The §13 `STREAMING_LEVEL_TIMEOUT` fallback is explicitly NOT what saved this case —
+no `unavailable` was emitted either, so the "stated, never silently dark" guarantee
+did not hold for this shape. Its arming is a separate open question; the tap makes it
+unreachable on the ingest path rather than resolving it.
+
 ## Consequences
 
 - Todo 21 has a decision-complete contract: the 7-state lease, the full transition

@@ -475,7 +475,11 @@ pub(crate) fn build_program_audio_tail(
 
 /// The program-audio `level` tap: same 100 ms post interval as the idle sidecar and
 /// the host's `LevelThrottle`, so the ≤10 Hz meter contract holds on both owners.
-fn make_program_level() -> Result<gst::Element, EngineError> {
+///
+/// Shared with `network::attach_embedded_audio`, which builds its chain lazily on
+/// `pad-added` and so cannot reuse [`build_program_audio_tail`]. One factory, so the
+/// two shapes cannot drift into metering under different names or cadences.
+pub(super) fn make_program_level() -> Result<gst::Element, EngineError> {
     let level = make("level")?;
     level.set_property("name", PROGRAM_LEVEL_ELEMENT);
     level.set_property("post-messages", true);
