@@ -54,7 +54,26 @@ fn cerastream_default_sections_present() {
     assert!(cfg.preview.enabled);
     assert_eq!(cfg.preview.tier, PreviewTier::Webcodecs);
     assert_eq!(cfg.switching.mode, InputMode::Manual);
-    assert_eq!(cfg.audio.backend, AudioBackend::Alsa);
+    assert_eq!(cfg.audio.backend, AudioBackend::Pipewire);
+}
+
+#[test]
+fn a_config_that_never_spelled_the_audio_key_runs_pipewire() {
+    let cfg = Config::from_toml_str("").expect("parse");
+    assert_eq!(cfg.audio.backend, AudioBackend::Pipewire);
+
+    let serialized = cfg.to_toml_string().expect("serialize");
+    assert!(
+        !serialized.contains("[audio]"),
+        "the default backend must stay off the serialized output: {serialized}"
+    );
+    assert_eq!(
+        Config::from_toml_str(&serialized)
+            .expect("re-parse")
+            .audio
+            .backend,
+        AudioBackend::Pipewire
+    );
 }
 
 #[test]
@@ -62,8 +81,32 @@ fn audio_backend_pipewire_round_trips_through_toml() {
     let cfg = Config::from_toml_str("[audio]\nbackend = \"pipewire\"\n").expect("parse");
     assert_eq!(cfg.audio.backend, AudioBackend::Pipewire);
 
+    assert_eq!(
+        Config::from_toml_str(&cfg.to_toml_string().expect("serialize"))
+            .expect("re-parse")
+            .audio
+            .backend,
+        AudioBackend::Pipewire
+    );
+}
+
+#[test]
+fn the_alsa_rollback_hatch_round_trips_and_is_written_out() {
+    let cfg = Config::from_toml_str("[audio]\nbackend = \"alsa\"\n").expect("parse");
+    assert_eq!(cfg.audio.backend, AudioBackend::Alsa);
+
     let serialized = cfg.to_toml_string().expect("serialize");
-    assert!(serialized.contains("[audio]\nbackend = \"pipewire\""));
+    assert!(
+        serialized.contains("[audio]\nbackend = \"alsa\""),
+        "the rollback hatch is non-default and must survive a rewrite: {serialized}"
+    );
+    assert_eq!(
+        Config::from_toml_str(&serialized)
+            .expect("re-parse")
+            .audio
+            .backend,
+        AudioBackend::Alsa
+    );
 }
 
 #[test]

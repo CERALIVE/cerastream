@@ -16,7 +16,8 @@ handoff, and publishing the IPC topic is **Todo 21**; the bindings publish is
 ### Backend scope (2026-08-28)
 
 This ADR is the **ALSA arm's** contract. It is accepted in full and unamended for
-`[audio] backend = "alsa"`, which is the shipped default and the rollback hatch.
+`[audio] backend = "alsa"`, which is the rollback hatch. It stopped being the
+shipped default at the trixie release, when the board drill promoted PipeWire.
 On `backend = "pipewire"` the daemon multiplexes the capture device, so the rules
 here split in two: the ones that exist ONLY to arbitrate a single exclusive handle
 are bypassed, and the ones that keep the meter's signal honest are enforced

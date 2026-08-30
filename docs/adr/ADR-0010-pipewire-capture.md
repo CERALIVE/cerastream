@@ -5,7 +5,8 @@
 Accepted.
 
 The graph and program-audio implementation seams are now present: `[audio] backend
-= "alsa" | "pipewire"` defaults to `alsa`, graph and `SourceSpec` capture sources
+= "alsa" | "pipewire"` defaults to `pipewire` as of the trixie release (see the
+closing status note), graph and `SourceSpec` capture sources
 select `alsasrc device=` or `pipewiresrc target-object=`, and the live program
 branch uses the same constructor for bounded preflight, attach, and rebuild. Both
 backends keep the three-second open budget. The PipeWire preflight normalizes the
@@ -551,5 +552,13 @@ later todo of this effort, as a package-set exclusivity check.
   sink defects described above. The post-fix rerun proved both, exposed the stale
   PipeWire proxy on replug, and drove the fresh-sidecar rebuild fix. The final
   physical program drill proved stream continuity and bounded real-audio recovery.
-  Until the full-duration soak and remaining HDMI assertion pass, keep
-  `backend = "alsa"` as the default and rollback hatch.
+  The full drill then PASSED on released `2026.8.3` (todo 31): concurrent
+  idle-meter + program capture, HDMI-RX audio through `pipewiresrc`, A/V p95
+  15.355 ms inside the 80 ms bound, physical USB unplug/replug recovery at
+  5.75 s after the add event, a 20-minute soak with 5,994 sidecar events and
+  zero restarts, and a rebooted ALSA rollback cycle. `backend = "pipewire"` is
+  therefore the DEFAULT from the trixie release; `alsa` remains fully supported
+  as the rollback hatch. One gap ships known and unfixed: an ingest (RTMP/SRT)
+  source's meter is dark for the whole session because `attach_embedded_audio`
+  (`engine/network.rs`) wires no `level` element — physical-device sources,
+  which are what this drill covered, are unaffected.

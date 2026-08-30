@@ -270,8 +270,10 @@ pub struct Config {
     pub ipc: IpcConfig,
     pub preview: PreviewConfig,
     pub switching: SwitchingConfig,
-    /// Audio capture backend. Skipped while it is the default ALSA rollback path
-    /// so pre-field config serialization remains byte-stable.
+    /// Audio capture backend, PipeWire by default since the trixie release.
+    /// Skipped when it holds that default so a config that never spelled the key
+    /// serializes byte-stably; `backend = "alsa"` is the rollback hatch and is
+    /// written out because it is non-default.
     #[serde(skip_serializing_if = "AudioConfig::is_default")]
     pub audio: AudioConfig,
     pub spool: SpoolConfig,

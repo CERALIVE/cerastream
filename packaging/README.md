@@ -185,16 +185,18 @@ ownership lease. `pipewire` lets the daemon multiplex the device, so both open t
 same target concurrently and every exclusivity arm of that lease is bypassed —
 `docs/adr/ADR-0010-pipewire-capture.md` §1.1 classifies each rule.
 
-The section is optional and the default is `alsa`, which is deliberate: it is the
-shipped, board-proven path, so leaving the section out keeps today's behaviour end
-to end and the key is the rollback hatch rather than a migration toggle. The
-persisted device vocabulary is identical on both arms (`hw:CARD=<id>`,
-`plughw:CARD=<id>,DEV=0`, bare card ids), resolved to a live PipeWire node on the
-pipewire arm, so flipping it needs no operator reconfiguration.
+The section is optional and the default is `pipewire` as of the trixie release,
+which the board drill proved end to end on RK3588. `alsa` remains fully supported
+and is the rollback hatch: set it, reboot, and the engine returns to the
+single-handle lease path. The persisted device vocabulary is identical on both arms
+(`hw:CARD=<id>`, `plughw:CARD=<id>,DEV=0`, bare card ids), resolved to a live
+PipeWire node on the pipewire arm, so flipping either way needs no operator
+reconfiguration.
 
 `backend = "pipewire"` needs `pipewiresrc` in the image (`gstreamer1.0-pipewire`),
-which this `.deb` does **not** `Depends` on — the default arm does not use it and a
-dependency would pull the daemon onto every device regardless of configuration.
+which this `.deb` does **not** `Depends` on — the image installs it as a platform
+package, and a hard dependency would pull the daemon onto any host that installs the
+engine regardless of configuration.
 Absent the factory, a PipeWire-configured graph fails construction typed
 (`GraphError::AudioBackendUnavailable`) and never silently falls back to ALSA, and
 the engine withholds the `pipewire-capture` feature token so a consumer gates
