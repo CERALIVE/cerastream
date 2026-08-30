@@ -1759,6 +1759,16 @@ properties through `graph::properties::apply_properties` like every other
 realizer, so a plugin drift on a capture leg is a typed leg-build failure instead
 of a daemon abort.
 
+**Retroactive reload linearizability note (2026-08-29):** PR #129
+([`c14afb4`](https://github.com/CERALIVE/cerastream/commit/c14afb49c3a38514faeaf87f618299010fdd9e33))
+changed `reload-config` bitrate updates so bounds resolution and commit hold the
+same `inner` guard. Before that change, validation read a snapshot under a
+short-lived guard and mutation happened after it was released; concurrent
+partial reloads could therefore compose against stale state and lose an omitted
+bound. The single guard makes each update linearizable while preserving the
+complete-pair validation rule above. This note backfills the owning contract
+documentation omitted from that implementation PR.
+
 None of these was closed on hardware. All seven are proven against fakes and
 injected seams on a dev host — the same basis the findings were derived from —
 and the standing board drills are unaffected and still owed.
