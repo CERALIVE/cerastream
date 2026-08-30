@@ -7,7 +7,7 @@
 //! above, so it is re-exported here rather than written here.
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,6 +37,8 @@ pub(crate) use preflight::{audio_device_unavailable, probe_audio_open};
 pub(crate) const AUDIO_SILENCE_LEG_ID: &str = "silence";
 
 const OPAQUE_REBUILD_LOG_INTERVAL: Duration = Duration::from_secs(30);
+const PIPEWIRE_BRIDGE_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+const PIPEWIRE_BRIDGE_CHANNEL: &str = "cerastream-program-audio";
 
 type AudioSourceFactory = dyn Fn(&ElementSpec) -> Result<gst::Element, EngineError> + Send + Sync;
 
@@ -133,15 +135,67 @@ pub(crate) struct ProgramAudioBranch {
     pipeline: gst::Pipeline,
     switch: gst::Element,
     device_id: String,
-    device: String,
+    device: ResolvedAudioDevice,
     device_pad: gst::Pad,
     silence_pad: gst::Pad,
     device_head: gst::Element,
     source_spec: ElementSpec,
     source: gst::Element,
+    capture_bridge: Option<gst::Pipeline>,
     source_factory: Arc<AudioSourceFactory>,
     active: AudioLeg,
     rebuild_failure_log: Option<FailureLogLimiter>,
+    availability: AudioDeviceAvailability,
+    delivered_buffers: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct AudioDeviceAvailability {
+    rebuild_required: bool,
+    delivery_floor: Option<u64>,
+}
+
+struct BlockedPad {
+    pad: gst::Pad,
+    probe: Option<gst::PadProbeId>,
+}
+
+impl BlockedPad {
+    fn install(pad: gst::Pad) -> Result<Self, EngineError> {
+        let probe = pad
+            .add_probe(gst::PadProbeType::IDLE, |_, _| gst::PadProbeReturn::Ok)
+            .ok_or_else(|| EngineError::Internal("block audio device leg for rebuild".into()))?;
+        Ok(Self {
+            pad,
+            probe: Some(probe),
+        })
+    }
+}
+
+impl Drop for BlockedPad {
+    fn drop(&mut self) {
+        if let Some(probe) = self.probe.take() {
+            self.pad.remove_probe(probe);
+        }
+    }
+}
+
+impl AudioDeviceAvailability {
+    fn health(&mut self, present: bool, pad_healthy: bool, delivered_buffers: u64) -> bool {
+        if !present {
+            self.rebuild_required = true;
+            return false;
+        }
+        let delivered_since_rebuild = self
+            .delivery_floor
+            .is_none_or(|floor| delivered_buffers != floor);
+        !self.rebuild_required && delivered_since_rebuild && pad_healthy
+    }
+
+    fn note_rebuilt(&mut self, delivered_buffers: u64) {
+        self.rebuild_required = false;
+        self.delivery_floor = Some(delivered_buffers);
+    }
 }
 
 impl ProgramAudioBranch {
@@ -149,6 +203,27 @@ impl ProgramAudioBranch {
     /// input.
     fn device_healthy(&self) -> bool {
         self.device_pad.property::<bool>("is-healthy")
+    }
+
+    fn device_present(&self, registry: &DeviceRegistry) -> bool {
+        match AlsaPcmSpec::classify(self.device.selection()) {
+            AlsaPcmSpec::Card { card_id, .. } => registry.list().iter().any(|device| {
+                device
+                    .alsa_card_id
+                    .as_deref()
+                    .is_some_and(|candidate| candidate == card_id)
+            }),
+            AlsaPcmSpec::Opaque(_) => true,
+        }
+    }
+
+    fn observed_healthy(&mut self, registry: &DeviceRegistry) -> bool {
+        let present = self.device_present(registry);
+        self.availability.health(
+            present,
+            self.device_healthy(),
+            self.delivered_buffers.load(Ordering::Relaxed),
+        )
     }
 
     /// Point `active-pad` at `leg` and record it (so reporting/`switch-audio`
@@ -164,7 +239,7 @@ impl ProgramAudioBranch {
 
     /// The operator device selection this branch opened (`hw:CARD=…`).
     pub(crate) fn device(&self) -> &str {
-        &self.device
+        self.device.selection()
     }
 
     /// The wire id of the currently active leg (device id or `silence`).
@@ -192,6 +267,14 @@ impl ProgramAudioBranch {
     /// Recreate the backend source, re-link it into the leg head, and sync its
     /// state — the explicit recovery a starved/errored source cannot do itself.
     fn rebuild(&mut self) -> Result<(), EngineError> {
+        if self.device.backend() == AudioBackend::Pipewire {
+            return self.rebuild_pipewire_bridge();
+        }
+        let device_head_sink = self
+            .device_head
+            .static_pad("sink")
+            .ok_or_else(|| EngineError::Internal("audio device leg head has no sink pad".into()))?;
+        let _blocked_device_leg = BlockedPad::install(device_head_sink)?;
         let _ = self.source.set_state(gst::State::Null);
         let _ = self.pipeline.remove(&self.source);
         let src = (self.source_factory)(&self.source_spec)?;
@@ -202,6 +285,23 @@ impl ProgramAudioBranch {
         src.sync_state_with_parent()
             .map_err(|e| EngineError::Internal(format!("sync rebuilt audio source: {e}")))?;
         self.source = src;
+        self.availability
+            .note_rebuilt(self.delivered_buffers.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    fn rebuild_pipewire_bridge(&mut self) -> Result<(), EngineError> {
+        if let Some(bridge) = self.capture_bridge.take() {
+            let _ = bridge.set_state(gst::State::Null);
+        }
+        let bridge = build_pipewire_capture_bridge(
+            self.device.target(),
+            &self.source_spec,
+            Arc::clone(&self.source_factory),
+        )?;
+        self.capture_bridge = Some(bridge);
+        self.availability
+            .note_rebuilt(self.delivered_buffers.load(Ordering::Relaxed));
         Ok(())
     }
 
@@ -212,6 +312,15 @@ impl ProgramAudioBranch {
             .is_none_or(|limiter| limiter.should_emit(now));
         if emit {
             eprintln!("audio device rebuild failed: {error}");
+        }
+    }
+}
+
+impl Drop for ProgramAudioBranch {
+    fn drop(&mut self) {
+        let _ = self.source.set_state(gst::State::Null);
+        if let Some(bridge) = self.capture_bridge.take() {
+            let _ = bridge.set_state(gst::State::Null);
         }
     }
 }
@@ -266,6 +375,56 @@ pub(crate) fn build_audio_leg_chain(
         .link(&sink_pad)
         .map_err(|e| EngineError::Internal(format!("link audio leg into switch: {e}")))?;
     Ok((convert, sink_pad))
+}
+
+fn watch_audio_delivery(head: &gst::Element) -> Result<Arc<AtomicU64>, EngineError> {
+    let delivered_buffers = Arc::new(AtomicU64::new(0));
+    let delivered_buffers_probe = Arc::clone(&delivered_buffers);
+    let sink = head
+        .static_pad("sink")
+        .ok_or_else(|| EngineError::Internal("audio device leg head has no sink pad".into()))?;
+    sink.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        delivered_buffers_probe.fetch_add(1, Ordering::Relaxed);
+        gst::PadProbeReturn::Ok
+    });
+    Ok(delivered_buffers)
+}
+
+fn build_pipewire_capture_bridge(
+    target: &str,
+    source_spec: &ElementSpec,
+    source_factory: Arc<AudioSourceFactory>,
+) -> Result<gst::Pipeline, EngineError> {
+    let pipeline = gst::Pipeline::new();
+    let source = source_factory(source_spec)?;
+    let convert = make("audioconvert")?;
+    let resample = make("audioresample")?;
+    let capsfilter = make("capsfilter")?;
+    let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS)
+        .map_err(|e| EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}")))?;
+    capsfilter.set_property("caps", &caps);
+    let sink = make("interaudiosink")?;
+    sink.set_property("channel", PIPEWIRE_BRIDGE_CHANNEL);
+    pipeline
+        .add_many([&source, &convert, &resample, &capsfilter, &sink])
+        .map_err(|e| EngineError::Internal(format!("add PipeWire capture bridge: {e}")))?;
+    link(&source, &convert)?;
+    link(&convert, &resample)?;
+    link(&resample, &capsfilter)?;
+    link(&capsfilter, &sink)?;
+    let delivered_buffers = watch_audio_delivery(&sink)?;
+    pipeline
+        .set_state(gst::State::Playing)
+        .map_err(|_| audio_device_unavailable(AudioBackend::Pipewire, target))?;
+    let deadline = Instant::now() + PIPEWIRE_BRIDGE_OPEN_TIMEOUT;
+    while delivered_buffers.load(Ordering::Relaxed) == 0 {
+        if Instant::now() >= deadline {
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(audio_device_unavailable(AudioBackend::Pipewire, target));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(pipeline)
 }
 
 /// Build the shared audio tail `queue → level → a_delay(identity) → encoder →
@@ -412,13 +571,29 @@ fn attach_device_audio_with_factory(
         .map_err(|e| EngineError::Internal(format!("add audio fallbackswitch: {e}")))?;
 
     let source_spec = program_audio_source_spec(attach.device.backend(), attach.device.target());
-    let source = source_factory(&source_spec).map_err(|_| {
-        audio_device_unavailable(attach.device.backend(), attach.device.selection())
-    })?;
+    let (source, capture_bridge) = match attach.device.backend() {
+        AudioBackend::Alsa => (
+            source_factory(&source_spec).map_err(|_| {
+                audio_device_unavailable(attach.device.backend(), attach.device.selection())
+            })?,
+            None,
+        ),
+        AudioBackend::Pipewire => {
+            let source = make("interaudiosrc")?;
+            source.set_property("channel", PIPEWIRE_BRIDGE_CHANNEL);
+            let bridge = build_pipewire_capture_bridge(
+                attach.device.target(),
+                &source_spec,
+                Arc::clone(&source_factory),
+            )?;
+            (source, Some(bridge))
+        }
+    };
     pipeline
         .add(&source)
         .map_err(|e| EngineError::Internal(format!("add audio source: {e}")))?;
     let (device_head, device_pad) = build_audio_leg_chain(pipeline, &switch, 0)?;
+    let delivered_buffers = watch_audio_delivery(&device_head)?;
     link(&source, &device_head)?;
 
     let silence = make_silence_source()?;
@@ -436,12 +611,13 @@ fn attach_device_audio_with_factory(
         pipeline: pipeline.clone(),
         switch,
         device_id: attach.device_id.to_string(),
-        device: attach.device.selection().to_string(),
+        device: attach.device.clone(),
         device_pad,
         silence_pad,
         device_head,
         source_spec,
         source,
+        capture_bridge,
         source_factory,
         active: AudioLeg::Device,
         rebuild_failure_log: matches!(
@@ -449,6 +625,8 @@ fn attach_device_audio_with_factory(
             AlsaPcmSpec::Opaque(_)
         )
         .then(FailureLogLimiter::default),
+        availability: AudioDeviceAvailability::default(),
+        delivered_buffers,
     })
 }
 
@@ -456,7 +634,11 @@ fn attach_device_audio_with_factory(
 /// drive the device⇄silence switch (failover to silence on starve, re-select the
 /// device on recovery, rebuild the selected backend source while failed). Torn down with the
 /// session via `stop`.
-pub(crate) fn audio_actuator_loop(branch: Arc<Mutex<ProgramAudioBranch>>, stop: Arc<AtomicBool>) {
+pub(crate) fn audio_actuator_loop(
+    branch: Arc<Mutex<ProgramAudioBranch>>,
+    registry: Arc<std::sync::Mutex<DeviceRegistry>>,
+    stop: Arc<AtomicBool>,
+) {
     let started = Instant::now();
     let mut actuator = AudioActuator::new();
     while !stop.load(Ordering::Relaxed) {
@@ -465,12 +647,26 @@ pub(crate) fn audio_actuator_loop(branch: Arc<Mutex<ProgramAudioBranch>>, stop: 
             break;
         }
         let now_ms = started.elapsed().as_millis() as u64;
-        let healthy = branch.lock().device_healthy();
+        let healthy = {
+            let registry = registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            branch.lock().observed_healthy(&registry)
+        };
         match actuator.poll(healthy, now_ms) {
             AudioAction::None => {}
             AudioAction::SelectSilence => branch.lock().select(AudioLeg::Silence),
             AudioAction::SelectDevice => branch.lock().select(AudioLeg::Device),
             AudioAction::RebuildDevice => {
+                let present = {
+                    let registry = registry
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    branch.lock().device_present(&registry)
+                };
+                if !present {
+                    continue;
+                }
                 let mut branch = branch.lock();
                 if let Err(error) = branch.rebuild() {
                     branch.report_rebuild_failure(&error, Instant::now());
@@ -516,6 +712,8 @@ mod failure_log_tests {
                 "queue",
                 "level",
                 "fakesink",
+                "interaudiosrc",
+                "interaudiosink",
             ]
             .into_iter()
             .any(|factory| gst::ElementFactory::find(factory).is_none())
@@ -527,8 +725,15 @@ mod failure_log_tests {
         for backend in BACKENDS {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let seen_by_factory = Arc::clone(&seen);
+            let device_head_sink = Arc::new(Mutex::new(None::<gst::Pad>));
+            let device_head_sink_by_factory = Arc::clone(&device_head_sink);
+            let rebuild_saw_blocked_pad = Arc::new(AtomicBool::new(false));
+            let rebuild_saw_blocked_pad_by_factory = Arc::clone(&rebuild_saw_blocked_pad);
             let factory: Arc<AudioSourceFactory> = Arc::new(move |spec| {
                 seen_by_factory.lock().push(spec.clone());
+                if let Some(pad) = device_head_sink_by_factory.lock().as_ref() {
+                    rebuild_saw_blocked_pad_by_factory.store(pad.is_blocked(), Ordering::Relaxed);
+                }
                 let source = make("audiotestsrc")?;
                 source.set_property("is-live", true);
                 Ok(source)
@@ -564,11 +769,39 @@ mod failure_log_tests {
             .unwrap_or_else(|error| panic!("{backend} attach must pass: {error}"));
 
             assert_eq!(branch.active_id(), "program");
+            if backend == AudioBackend::Pipewire {
+                assert_eq!(
+                    branch.delivered_buffers.load(Ordering::Relaxed),
+                    0,
+                    "bridge delivery cannot stand in for delivery through the stable program leg"
+                );
+            }
             branch.select(AudioLeg::Silence);
             assert_eq!(branch.active_id(), AUDIO_SILENCE_LEG_ID);
+            let original_device_pad = branch.device_pad.clone();
+            let original_program_source = branch.source.clone();
+            *device_head_sink.lock() = branch.device_head.static_pad("sink");
             branch
                 .rebuild()
                 .unwrap_or_else(|error| panic!("{backend} rebuild must pass: {error}"));
+            assert_eq!(branch.device_pad, original_device_pad);
+            assert_eq!(
+                branch.source == original_program_source,
+                backend == AudioBackend::Pipewire,
+                "PipeWire recovery must rebuild only its isolated capture bridge; ALSA preserves its direct source replacement"
+            );
+            assert_eq!(
+                rebuild_saw_blocked_pad.load(Ordering::Relaxed),
+                backend == AudioBackend::Alsa,
+                "ALSA isolates its stable direct leg; PipeWire commits a separate complete leg"
+            );
+            assert!(
+                !device_head_sink
+                    .lock()
+                    .as_ref()
+                    .is_some_and(gst::Pad::is_blocked),
+                "{backend} rebuild must resume the device leg after replacement"
+            );
             assert_eq!(
                 branch.active_id(),
                 AUDIO_SILENCE_LEG_ID,
@@ -578,10 +811,14 @@ mod failure_log_tests {
             assert_eq!(branch.active_id(), "program");
 
             let seen = seen.lock();
+            let expected_source_opens = match backend {
+                AudioBackend::Alsa => 3,
+                AudioBackend::Pipewire => 3,
+            };
             assert_eq!(
                 seen.len(),
-                3,
-                "preflight, attach, and rebuild use one factory"
+                expected_source_opens,
+                "PipeWire recovery rebuilds its isolated capture bridge; ALSA preserves its direct single-handle rebuild"
             );
             let expected_factory = match backend {
                 AudioBackend::Alsa => "alsasrc",
@@ -633,5 +870,29 @@ mod failure_log_tests {
 
         assert_eq!(resolved.selection(), target);
         assert_eq!(resolved.target(), target);
+    }
+}
+
+#[cfg(test)]
+mod registry_availability_tests {
+    use super::*;
+
+    #[test]
+    fn a_registry_removal_forces_silence_until_a_present_device_is_rebuilt() {
+        let mut availability = AudioDeviceAvailability::default();
+
+        assert!(availability.health(true, true, 7));
+        assert!(!availability.health(false, true, 7));
+        assert!(
+            !availability.health(true, true, 7),
+            "a stale pad-health bit cannot re-promote the returned device"
+        );
+
+        availability.note_rebuilt(7);
+        assert!(
+            !availability.health(true, true, 7),
+            "a rebuilt source must deliver a new buffer before re-promotion"
+        );
+        assert!(availability.health(true, true, 8));
     }
 }

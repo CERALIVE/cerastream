@@ -327,8 +327,9 @@ impl Engine {
 
         if let Some(branch) = session.audio.clone() {
             let stop = Arc::clone(&session.audio_stop);
+            let registry = self.device_registry();
             session.audio_thread = Some(thread::spawn(move || {
-                audio_actuator_loop(branch, stop);
+                audio_actuator_loop(branch, registry, stop);
             }));
         }
 
