@@ -72,7 +72,8 @@ there produces no package-manager warning at all.
 After packaging, [`../tests/ci/deb-install-smoke.sh`](../tests/ci/deb-install-smoke.sh)
 starts a fresh native-architecture `debian:bookworm-slim` container. It installs
 the standard Bookworm dependencies and checksum-pinned CeraLive SRT artifact, then
-checks both `cerastream --version` and `gst-inspect-1.0 fallbackswitch`. The UVC
+checks `cerastream --version` plus `gst-inspect-1.0` for `fallbackswitch`,
+`interaudiosrc`, and `interaudiosink`. The UVC
 source package is absent from Debian and irrelevant to these load-only checks, so it
 is the intentionally ignored first-party dependency.
 
@@ -85,6 +86,11 @@ GStreamer plugin — `nicesrc`/`nicesink`, the ICE agent `webrtcbin` needs; a
 *separate* Debian package, not part of `-bad`). Derived from the availability matrix
 in `crates/cerastream-transport/tests/check-gst-plugins.sh` +
 `docs/notes/gst-plugins-packaging.md`.
+
+The PipeWire program-recovery bridge requires `interaudiosrc` and
+`interaudiosink`, both supplied by `gstreamer1.0-plugins-bad`. They are required
+rows in the availability matrix, and the clean-container `.deb` smoke inspects
+both so broad package membership cannot hide image/runtime drift.
 
 The WebRTC preview media path (ADR-0006 §7/§8) requires five elements the device
 image must pass `gst-inspect-1.0` for: `webrtcbin` (`-bad`), `nicesrc`
