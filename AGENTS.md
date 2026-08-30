@@ -400,7 +400,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Always-on audio-level meter — SHIPPED, idle + streaming (Todo 21) | `crates/cerastream/src/engine/audio_meter.rs` owns the persistent backend-specific sidecar, hotplug reopen, `unavailable` parking, and stream lifecycle; core plumbing is `crates/cerastream-core/src/preview/{meter_sidecar,audio_meter}.rs`. ALSA remains capture-source→`level`→fakesink with ADR-0007's full reservation + acknowledged release/reacquire. PipeWire inserts conversion, resampling, and fixed program caps before `level`, then keeps that sidecar `Open` while the program opens the same target concurrently. Genuine device loss still closes/parks/reopens the sidecar on both arms. The sidecar's error and level messages share one unfiltered bus drain. Publishes the additive **`audio-level` IPC event topic** (`crates/cerastream-ipc/src/audio_level.rs`: owner, source `stable_id`, per-channel RMS/peak dB, floor, `unavailable`, ≤10 Hz, hydration snapshot) on `Event` (`events.rs`), consumed by CeraUI's always-visible meter. |
 | Idle-meter device selection — delivery-confirmed, not positional (ADR-0007 §10) | `select_idle_candidates` returns every candidate in enumeration order; `AudioMeter::reconcile` demotes one that owns its sidecar for `SILENT_PROBE_WINDOW` (2 s) without delivering a sample and advances to the next. The discriminator is sample DELIVERY, not loudness (`AudioMeterHost::has_produced_level`) — a quiet mic still posts floor levels, an untriggered target posts nothing. ALSA defers swaps while its exclusive lease is mid-handoff or program-owned; PipeWire's sidecar remains independently `IdleMeter`, so delivery confirmation continues while program capture is concurrent. All candidates demoted ⇒ park + re-arm after `SILENT_RETRY_WINDOW` (10 s). A zero-channel `Level` is never published. Only ALSA excludes a whole-launch RESERVED card (§5.2); PipeWire creates no reservation. Selection tests are inline in `engine/audio_meter.rs` against a fake `SidecarFactory`. |
 | Idle-meter device PREFERENCE — the operator's audio-source pick (ADR-0007 §11) | `AudioMeter::set_preferred_device(Option<String>)` + `preferred_first()` stable-sort the operator's card to the HEAD of the §10 candidate list; `AlsaPcmSpec::classify` reduces the preference to a card IDENTITY so `hw:CARD=usbaudio`, `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all name one card. It is a PREFERENCE **layered on top of** §10's delivery confirmation, never a replacement: `reconcile` still demotes a preferred card that owns the handle for `SILENT_PROBE_WINDOW` without clocking a sample, so picking a powered-off receiver still ends on a working card rather than a dead meter. Changing the selection clears every demotion (an explicit operator action re-opens the question for all cards; bounded — a card that still cannot deliver re-demotes in 2 s). A preference naming an absent card is inert. Carried by `reload-config` `audio.meter_device` (schema 0.9.0) because that is the only audio-bearing method that works while IDLE — `switch-audio` answers `cerastream.state.not_streaming` there. THREE wire states: absent = unchanged, `null` = Auto (engine's own pick), string = prefer. Tests inline in `engine/audio_meter.rs` |
-| In-STREAM meter source — the program audio tail (ADR-0007 §13) | The `Active` half of the lease was routed but never fed: the meter went dark for a WHOLE live session (board soak 2026-07-26 — 0 `audio-level` frames across 9m38s while 298 `status` frames flowed on the same socket). `preview/leg.rs::splice_audio_level` keys on a `Role::AudioEncoder` in the encode-tail SPEC, but program audio is built imperatively against the REALIZED pipeline (`engine/audio.rs::build_program_audio`), so it was a permanent no-op — and `note_streaming_level`'s only caller was a test. Now `build_program_audio_tail` splices ONE `level` (`PROGRAM_LEVEL_ELEMENT`, 100 ms) into the SHARED tail, so device/silence/passthrough are all metered and a `fallbackswitch` failover to silence truthfully reads as the floor. The session `bus_loop` — the only party allowed to pop that bus — parses the messages into `StreamingLevelTap` (latest-wins, non-blocking) and `audio_meter_tick` drains it. Streaming levels are attributed to the PROGRAM's card, not the sidecar's (they can differ after a §10 demotion, and CeraUI drops a level whose identity is not the operator's pick). A streaming leg that owns the meter for `STREAMING_LEVEL_TIMEOUT` (2 s) without delivering reports `unavailable` — the mirror of §10, so a genuinely audio-less program is STATED, never silently dark. FSM untouched. Tests: `every_program_audio_shape_carries_the_meter_level_tap` (engine/tests), `the_meter_keeps_delivering_streaming_levels_for_the_whole_session` + `a_streaming_leg_that_delivers_nothing_reports_unavailable_never_silence` (audio_meter_wiring), plus attribution tests inline in `engine/audio_meter.rs` |
+| In-STREAM meter source — the program audio tail (ADR-0007 §13) | The `Active` half of the lease was routed but never fed: the meter went dark for a WHOLE live session (board soak 2026-07-26 — 0 `audio-level` frames across 9m38s while 298 `status` frames flowed on the same socket). `preview/leg.rs::splice_audio_level` keys on a `Role::AudioEncoder` in the encode-tail SPEC, but program audio is built imperatively against the REALIZED pipeline (`engine/audio.rs::build_program_audio`), so it was a permanent no-op — and `note_streaming_level`'s only caller was a test. Now `build_program_audio_tail` splices ONE `level` (`PROGRAM_LEVEL_ELEMENT`, 100 ms) into the SHARED tail, so device/silence/passthrough are all metered and a `fallbackswitch` failover to silence truthfully reads as the floor. **The network-embedded shape does not use that tail and needed the tap spliced separately** — see "AN INGEST SOURCE'S PROGRAM AUDIO CARRIES THE TAP TOO" below. The session `bus_loop` — the only party allowed to pop that bus — parses the messages into `StreamingLevelTap` (latest-wins, non-blocking) and `audio_meter_tick` drains it. Streaming levels are attributed to the PROGRAM's card, not the sidecar's (they can differ after a §10 demotion, and CeraUI drops a level whose identity is not the operator's pick). A streaming leg that owns the meter for `STREAMING_LEVEL_TIMEOUT` (2 s) without delivering reports `unavailable` — the mirror of §10, so a genuinely audio-less program is STATED, never silently dark. FSM untouched. Tests: `every_program_audio_shape_carries_the_meter_level_tap` (engine/tests), `the_meter_keeps_delivering_streaming_levels_for_the_whole_session` + `a_streaming_leg_that_delivers_nothing_reports_unavailable_never_silence` (audio_meter_wiring), plus attribution tests inline in `engine/audio_meter.rs` |
 | Capture-source decisions (Cam Link 4K, UVC/DJI H.264) | [`docs/notes/camlink.md`](docs/notes/camlink.md), [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) |
 | VideoSource-id vocabulary (advertise ⇒ accept, alias table) | [`docs/notes/source-id-vocabulary.md`](docs/notes/source-id-vocabulary.md) |
 | Capability contract (`get-capabilities` IPC method, tiered response) | `crates/cerastream-ipc/src/messages.rs` (`GetCapabilitiesResult`); dispatch arm in `crates/cerastream-ipc/src/dispatch.rs`; HAL surface in `crates/cerastream-hal/src/types.rs` (`Capabilities`, `PlatformProfile`) |
@@ -1292,6 +1292,43 @@ keeps its same-pipeline reopen. A destructive filtered bus read is no safer just
 because the daemon shares the device. Only the reservation/handoff arms below are
 no-ops on PipeWire.
 
+## AN INGEST SOURCE'S PROGRAM AUDIO CARRIES THE TAP TOO (2026-08-30) [EXISTS]
+
+ADR-0007 §13 put ONE `level` tap on the shared program-audio tail so every shape is
+metered by exactly one element. An RTMP/SRT ingest never reaches that tail: its audio
+arrives already muxed, so `build_program_audio_branch` returns `Ok((None, None))` for
+`AudioPlan::NetworkEmbedded` and `network::attach_embedded_audio` splices its own
+chain lazily on `pad-added`. That chain had no tap, and the consequence was total:
+
+- `meter_mode_for` resolves an ingest start to `MeterMode::ProgramAudio`, which
+  `takes_the_lease()`, so `begin_stream` RELEASES the idle sidecar for the session;
+- nothing then posted `level` element messages, so `bus_loop` never fed
+  `StreamingLevelTap` and `audio_meter_tick` had nothing to drain.
+
+Sidecar released, program tap absent: **zero `audio-level` frames for the entire
+session**. Board-measured on a Rock 5B+ 2026-08-30, 3× RTMP + 1× SRT — with a real
+`ffmpeg` publisher connected and `rkvenc0` busy at ~1 Mbps, the browser's frame
+counter froze for the whole 60 s window and resumed the instant the stream stopped.
+Not a §13 regression: the tail was always correct, and this shape was never on it.
+
+`attach_embedded_audio` now carries the same tap, from the same factory
+(`audio::make_program_level`, widened to `pub(super)` — one spelling, so the two
+shapes cannot drift into metering under different names or cadences), spliced
+`capsfilter → level → encoder` so it meters the audio actually being encoded. It
+cannot reuse `build_program_audio_tail`: that builder adds elements to a pipeline
+still being assembled, while this chain must `sync_state_with_parent` each element
+into an already-PLAYING pipeline.
+
+`every_program_audio_shape_carries_the_meter_level_tap` now iterates
+`["device", "silence", "embedded"]` and additionally asserts the tap is LINKED on
+both pads — an orphaned `level` is parented, correctly named, and meters nothing, so
+element presence alone was never the property worth pinning. Both mutations fail it.
+
+**The ADR-0007 §13 `STREAMING_LEVEL_TIMEOUT` (2 s) `unavailable` did not fire either**,
+so the operator got no frame at all rather than an honest "no audio here". That is a
+separate gap in the timeout's own arming and is NOT fixed here; with the tap in place
+it is no longer on the path an ingest stream takes.
+
 ## A STREAM LAUNCH RESERVES ITS ALSA CARD (2026-07-30) [EXISTS — ALSA ONLY]
 
 The ADR-0007 handoff released the idle sidecar before the program graph opened the
@@ -1783,6 +1820,13 @@ and the standing board drills are unaffected and still owed.
 
 ## ANTI-PATTERNS
 
+- **Never add a program-audio branch without the `level` tap, and never assume the
+  shared tail covers it.** `MeterMode::ProgramAudio` releases the idle sidecar, so a
+  branch with no tap does not degrade to sidecar levels — it goes completely dark for
+  the whole session, with no `unavailable` frame either. The network-embedded chain
+  shipped exactly that. A new branch either routes through `build_program_audio_tail`
+  or splices `audio::make_program_level()` itself, and
+  `every_program_audio_shape_carries_the_meter_level_tap` gets a row for it.
 - **Never let an error posted after the bounded PLAYING probe go unwatched.**
   `play_bounded` classifies only its own 1.5 s window; a pipeline that dies later
   is invisible unless `watch_post_probe_errors` is still armed, and the operator

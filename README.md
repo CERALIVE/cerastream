@@ -349,9 +349,13 @@ later PipeWire metadata refreshes also replace it when the resolved `target-obje
 changes. A PipeWire target that opens before it can deliver gets one fresh-proxy retry
 after the normal two-second delivery window before it is demoted; ALSA retains its
 same-pipeline NULL→PLAYING reopen. The in-stream meter still reads
-the shared program tail's `level` element;
-concurrent sidecar readings prove the idle source but do not overwrite the live
-program source on the wire.
+the shared program tail's `level` element, and an RTMP/SRT ingest — whose audio
+arrives already muxed and so never reaches that tail — carries its own tap from the
+same factory, spliced into the embedded-audio chain. That branch is not optional:
+an ingest start takes the meter lease and releases the idle sidecar, so a chain
+without a tap meters nothing at all for the whole session. Concurrent sidecar
+readings prove the idle source but do not overwrite the live program source on the
+wire.
 
 The monitor still enables every installed GStreamer provider. On the PipeWire arm,
 audio projection accepts only `GstPipeWireDevice` records (the

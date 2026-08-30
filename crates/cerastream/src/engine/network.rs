@@ -15,7 +15,7 @@ use cerastream_ipc::messages::AudioConfig;
 
 use crate::audio::{resolve_audio_plan, AudioPlan};
 
-use super::audio::resolve_audio_codec;
+use super::audio::{make_program_level, resolve_audio_codec};
 use super::encode::{link, make};
 use super::probe::{network_input_codec_token, NetworkCodecCell};
 
@@ -166,9 +166,16 @@ pub(crate) fn build_network_video_branch(
 
 /// Splice the embedded-audio encode chain into the program mux when a network
 /// source's audio pad appears: `(decode when compressed →) audioconvert →
-/// audioresample → capsfilter → encoder → parser → mpegtsmux.sink_%d`. Built
+/// audioresample → capsfilter → level → encoder → parser → mpegtsmux.sink_%d`. Built
 /// lazily on pad-added so a video-only publish never leaves the mux a stalled,
 /// buffer-less audio request pad. Returns the mux request sink pad.
+///
+/// The `level` tap is the ADR-0007 §13 `Active` meter source, and it is not optional
+/// here: `meter_mode_for` resolves an ingest start to [`MeterMode::ProgramAudio`],
+/// which TAKES THE LEASE and releases the idle sidecar for the whole session. Without
+/// a tap on this chain nothing then feeds `StreamingLevelTap`, so the meter goes dark
+/// from the first frame to the last — exactly what the shared tail's own test warns
+/// about, for the one shape that test never covered.
 pub(crate) fn attach_embedded_audio(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
@@ -181,10 +188,11 @@ pub(crate) fn attach_embedded_audio(
     let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS)
         .map_err(|e| EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}")))?;
     capsfilter.set_property("caps", &caps);
+    let level = make_program_level()?;
     let encoder = make(branch.encoder)?;
     let parser = make(branch.parser)?;
 
-    for e in [&convert, &resample, &capsfilter, &encoder, &parser] {
+    for e in [&convert, &resample, &capsfilter, &level, &encoder, &parser] {
         pipeline
             .add(e)
             .map_err(|err| EngineError::Internal(format!("add embedded audio element: {err}")))?;
@@ -193,7 +201,8 @@ pub(crate) fn attach_embedded_audio(
     }
     link(&convert, &resample)?;
     link(&resample, &capsfilter)?;
-    link(&capsfilter, &encoder)?;
+    link(&capsfilter, &level)?;
+    link(&level, &encoder)?;
     link(&encoder, &parser)?;
 
     let mux_sink = mux.request_pad_simple("sink_%d").ok_or_else(|| {
