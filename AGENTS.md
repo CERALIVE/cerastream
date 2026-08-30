@@ -1429,6 +1429,15 @@ could never be evicted), `registry::pipewire_target` resolves it for the program
 `object.serial` is re-issued per node creation, so persisting it names a different node
 after the next reconnect, while still being accepted as a live address.
 
+**Program-audio presence uses that resolver too.** `ProgramAudioBranch::device_present`
+is backend-aware: the ALSA arm keeps its physical-card/opaque-PCM classification
+unchanged, while the PipeWire arm re-runs `registry::pipewire_target` against the
+CURRENT committed node identities. Classifying both arms through `AlsaPcmSpec` turns a
+bare `node.name` into a physical-card id and then searches only `alsa_card_id`; every
+card-less node consequently looks absent, so the actuator selects silence and skips the
+rebuild forever. Presence, initial resolution, and rebuild eligibility must therefore
+share `resolve_target`'s card-alias-first/node-address-second answer on PipeWire.
+
 **Still no Bluetooth vocabulary anywhere in the engine.** No MAC parsing, no BlueZ or
 D-Bus dependency, no re-promote RPC — the rule the section above states is intact, and
 this arm honours it by having nothing to say about Bluetooth at all. A card-less node is
@@ -1463,7 +1472,9 @@ Regression coverage: two-pass resolution and its negative controls
 (`sources::pw_identity`), the id/removal chains and the registry round-trip
 (`sources::monitor`), per-arm candidate selection (`engine::meter_select`), the filter
 both ways plus a real per-arm `get-capabilities` (`engine/tests/general.rs`), and the
-catalog itself (`cerastream-ipc::constants`, mirrored by the TS parity suite).
+catalog itself (`cerastream-ipc::constants`, mirrored by the TS parity suite). Program
+presence and full loss→silence→rebuild→fresh-delivery→re-promotion are locked by
+`a_cardless_pipewire_node_recovers_through_program_audio_presence_and_actuation`.
 
 ## IDLE PREVIEW: POST-PROBE ERRORS + FRAMERATE-AWARE fMP4 FRAGMENTS (2026-07-30) [EXISTS]
 
