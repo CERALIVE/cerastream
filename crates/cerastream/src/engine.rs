@@ -32,12 +32,14 @@ use cerastream_core::config::Config;
 use cerastream_core::graph::{Overrides, Resolution, VideoCodec};
 use cerastream_core::liveness::FrameLiveness;
 use cerastream_core::preview::{PreviewEvent, RemoteSessionManager, StunConfig};
-use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, InputKind, NullSink};
+use cerastream_core::sources::{
+    DeviceEvent, DeviceRegistry, DiscoveredDevice, EventSink, InputKind,
+};
 use cerastream_core::switching::SwitchEngine;
 use cerastream_hal::{BitrateUnit, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::Event;
+use cerastream_ipc::events::{DeviceChange, Event};
 use cerastream_ipc::messages::{
     AppliedBitrate, BitrateControl, ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult,
     ListDevicesParams, ListDevicesResult, MediaClass, PreviewAvailability, PreviewSessionParams,
@@ -95,6 +97,31 @@ pub(crate) use self::preview_leg::SharedPreviewLeg;
 pub(crate) use self::preview_leg::{IdleBuildOutcome, IdlePreviewBuilder};
 #[cfg(test)]
 pub(crate) use self::preview_publish::select_idle_device;
+
+struct DeviceEventPublisher {
+    bus: Arc<OnceLock<EventBus>>,
+}
+
+impl EventSink for DeviceEventPublisher {
+    fn emit(&self, event: DeviceEvent) {
+        let Some(bus) = self.bus.get() else {
+            return;
+        };
+        let (change, device) = match event {
+            DeviceEvent::DeviceAdded(device) => (DeviceChange::Added, device),
+            DeviceEvent::DeviceRemoved(device) => (DeviceChange::Removed, device),
+            DeviceEvent::SourceLost(_) => return,
+        };
+        let Some(device) = devices::map_devices(&[device]).into_iter().next() else {
+            return;
+        };
+        bus.publish(Event::Device {
+            seq: 0,
+            change,
+            device,
+        });
+    }
+}
 // The moved tests reach these `cerastream-core` preview types through `super::`;
 // they have no non-test caller left in `engine.rs`, so gate the re-export.
 #[cfg(test)]
@@ -517,7 +544,7 @@ pub struct Engine {
     cfg: Mutex<Config>,
     platform: HardwareKind,
     inner: Arc<Mutex<Inner>>,
-    bus: OnceLock<EventBus>,
+    bus: Arc<OnceLock<EventBus>>,
     origin: Instant,
     /// On-demand WebRTC remote-preview sessions: the concurrent cap, signaling
     /// state, and per-session ICE-failure deadline (Task 30, ADR-0002 §5).
@@ -599,6 +626,7 @@ impl Engine {
             None => StunConfig::disabled(),
         };
         let max_remote = cfg.preview.max_remote_sessions.max(1);
+        let bus = Arc::new(OnceLock::new());
         Self {
             cfg: Mutex::new(cfg),
             platform,
@@ -610,7 +638,7 @@ impl Engine {
                 change_counter: 0,
                 change_in_flight: false,
             })),
-            bus: OnceLock::new(),
+            bus: Arc::clone(&bus),
             origin: Instant::now(),
             remote_preview: Mutex::new(RemoteSessionManager::with_capacity(max_remote)),
             stun,
@@ -618,7 +646,7 @@ impl Engine {
             preview_publisher: OnceLock::new(),
             preview_leg: Arc::new(SharedPreviewLeg::new()),
             device_registry: Arc::new(std::sync::Mutex::new(DeviceRegistry::new(Arc::new(
-                NullSink,
+                DeviceEventPublisher { bus },
             )))),
             buffering: Mutex::new(BufferingState::default()),
             audio_meter: Mutex::new(audio_meter::AudioMeter::with_backend(audio_backend)),
