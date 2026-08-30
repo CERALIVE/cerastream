@@ -269,12 +269,12 @@ hotplug reconciliation. Opaque addresses such as
 program-audio failover/recovery. Engines advertise this support with the
 `audio-pcm-spec` feature token.
 
-Audio capture now has an explicit backend seam, configured in `/etc/cerastream.toml`
+Audio capture has an explicit backend seam, configured in `/etc/cerastream.toml`
 (commented reference: [`packaging/cerastream.toml.example`](packaging/cerastream.toml.example)):
 
 ```toml
 [audio]
-backend = "alsa"   # alsa | pipewire
+backend = "pipewire"   # alsa | pipewire
 ```
 
 Two values, one difference: device **sharing**. `alsa` hands out one capture handle
@@ -284,8 +284,9 @@ lease. `pipewire` lets the daemon multiplex the device, so both open the same ta
 concurrently and every exclusivity arm of that lease is bypassed —
 [`docs/adr/ADR-0010-pipewire-capture.md`](docs/adr/ADR-0010-pipewire-capture.md)
 §1.1 classifies each ADR-0007 rule as exclusivity-only or signal-truth. The section
-is optional and the default is `alsa`, the shipped board-proven path, so the key is
-a rollback hatch rather than a migration toggle. Validate a candidate file with
+is optional and the default is `pipewire` as of the trixie release, proven end to
+end on RK3588 hardware; `alsa` remains fully supported as the rollback hatch — set
+it and reboot to return to the single-handle lease path. Validate a candidate file with
 `cerastream check-config <path>`; the loader detects both `.toml` and `.toml.example`
 filenames as TOML, so the `.example` template can be checked directly without copying
 or renaming it.

@@ -143,6 +143,18 @@ fn mux_and_sink(g: &mut GraphSpec) -> usize {
 
 // --- public entry ----------------------------------------------------------
 
+/// The backend [`build`] and [`build_probed`] assume for a caller that has loaded
+/// no config — the golden-fixture characterization path and the `dump-pipeline`
+/// diagnostic.
+///
+/// Spelled explicitly rather than as `AudioBackend::default()`: this is a frozen
+/// property of a 126-fixture corpus transcribed from an ALSA-only engine, NOT a
+/// restatement of whatever the config default happens to be. Tracking the enum
+/// default silently rewrote every fixture the moment the release flipped it to
+/// PipeWire. Production never reaches these entry points — the engine always calls
+/// the `*_with_audio_backend` forms with the backend its config resolved.
+const HISTORICAL_NO_CONFIG_AUDIO_BACKEND: AudioBackend = AudioBackend::Alsa;
+
 /// Build a [`GraphSpec`] for the requested platform/source/encode/overrides.
 ///
 /// # Errors
@@ -156,7 +168,13 @@ pub fn build(
     encode: super::spec::EncodeSpec,
     overrides: &super::spec::Overrides,
 ) -> Result<GraphSpec, GraphError> {
-    build_with_audio_backend(platform, source, encode, overrides, AudioBackend::default())
+    build_with_audio_backend(
+        platform,
+        source,
+        encode,
+        overrides,
+        HISTORICAL_NO_CONFIG_AUDIO_BACKEND,
+    )
 }
 
 /// Build with an explicit audio capture backend.
@@ -204,7 +222,7 @@ pub fn build_probed(
         encode,
         overrides,
         probe,
-        AudioBackend::default(),
+        HISTORICAL_NO_CONFIG_AUDIO_BACKEND,
     )
 }
 
@@ -487,6 +505,31 @@ mod tests {
             |_| true,
         )
         .expect("audio backend graph builds")
+    }
+
+    #[test]
+    fn the_no_config_entry_points_stay_on_alsa_when_the_config_default_moves() {
+        assert_eq!(HISTORICAL_NO_CONFIG_AUDIO_BACKEND, AudioBackend::Alsa);
+        assert_ne!(
+            HISTORICAL_NO_CONFIG_AUDIO_BACKEND,
+            AudioBackend::default(),
+            "the characterization corpus must not track the config default; \
+             re-spelling this as AudioBackend::default() rewrites all 126 fixtures"
+        );
+
+        let graph = build(
+            PlatformProfile::Rk3588,
+            SourceKind::Hdmi,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &Overrides::default(),
+        )
+        .expect("no-config build");
+        let source = graph
+            .elements
+            .iter()
+            .find(|element| element.role == Some(Role::AudioSource))
+            .expect("audio source");
+        assert_eq!(source.factory, "alsasrc");
     }
 
     #[test]

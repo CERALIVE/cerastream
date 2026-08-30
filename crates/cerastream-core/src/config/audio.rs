@@ -4,13 +4,18 @@ use serde::{Deserialize, Serialize};
 
 /// Capture backend used for physical and opaque program-audio selections.
 ///
-/// ALSA remains the default and rollback path. PipeWire is opt-in until the
-/// release-time default flip, and requires the `pipewiresrc` GStreamer factory.
+/// PipeWire is the default as of the trixie release: the board drill proved
+/// concurrent meter+program capture, HDMI-RX audio through `pipewiresrc`, A/V
+/// sync inside the 80 ms bound, and USB hotplug recovery on real hardware. It
+/// requires the `pipewiresrc` GStreamer factory, which the device image installs.
+///
+/// ALSA remains a fully supported value and the rollback hatch — an operator sets
+/// `backend = "alsa"` and reboots to return to the single-handle lease path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioBackend {
-    #[default]
     Alsa,
+    #[default]
     Pipewire,
 }
 
@@ -37,8 +42,13 @@ pub struct AudioConfig {
 }
 
 impl AudioConfig {
-    /// Keep configs written before this key existed byte-stable while ALSA is the
-    /// default. The later release flip changes only [`AudioBackend::default`].
+    /// Keep a config that does not spell the key byte-stable on rewrite. This
+    /// survives the default flip unchanged: an absent `[audio]` section still
+    /// deserializes to the default and therefore still serializes to nothing. What
+    /// the flip DOES change is which backend that silence means — such a config now
+    /// runs PipeWire, which is the point of the release. An operator who wants the
+    /// ALSA rollback must spell `backend = "alsa"`, and that value is non-default,
+    /// so it is written out.
     #[must_use]
     pub(super) fn is_default(&self) -> bool {
         self.backend == AudioBackend::default()

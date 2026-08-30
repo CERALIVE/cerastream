@@ -55,10 +55,13 @@ mode = "manual"           # manual | auto
 # The persisted device vocabulary is identical on both arms — `hw:CARD=<id>`,
 # `plughw:CARD=<id>,DEV=0` and bare card ids keep working, resolved to a live
 # PipeWire node on the pipewire arm — so flipping this key needs no reconfiguration.
-# The default is "alsa" and it is the ROLLBACK HATCH: it is the shipped, board-proven
-# path, and leaving the section out keeps today's behaviour end to end.
+# The default is "pipewire" as of the trixie release, proven end to end on real
+# RK3588 hardware: concurrent meter+program capture from one mic, HDMI-RX audio,
+# A/V sync inside the 80 ms bound, and USB unplug/replug recovery.
+# "alsa" is the ROLLBACK HATCH — set it, reboot, and the engine returns to the
+# single-handle ADR-0007 lease path. Leaving the section out selects the default.
 [audio]
-backend = "alsa"          # alsa | pipewire
+backend = "pipewire"      # alsa | pipewire
 
 # Privileged device-recovery escalation. A USB capture device that still has
 # `uvcvideo` bound but has lost its /dev/video* node can be recovered by a
