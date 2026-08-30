@@ -283,6 +283,45 @@ node is still gone while the camera is open; the companion libuvc fix
 (CeraLive/libuvc, `uvc_close` teardown) is what makes it come BACK afterwards
 instead of the interface being left bound to no driver at all.
 
+### 8. Audio-device transitions use the same published registry contract
+
+Audio capture does not splice through the video `capture_rebind_tick`, but its
+presence contract is the same `DeviceRegistry`: one committed remove, one committed
+add, and no provider-churn duplicates. The program's device⇄silence actuator owns
+media continuity and bounded source rebuild; the registry owns inventory truth. After a
+registry-confirmed removal, presence authorizes that rebuild but does not prove delivery.
+The rebuilt source must push a fresh buffer through its leg head before the actuator
+re-selects it; cached `fallbackswitch` pad health cannot promote a silent new proxy and
+stall the shared mux. PipeWire therefore keeps a stable `interaudiosrc` device leg in the
+program graph and owns the real `pipewiresrc` in an independent normalized
+`interaudiosink` bridge. Recovery rebuilds only that bridge and waits for its sink pad to
+observe a captured buffer; the program selector/mux is untouched and remains on silence
+until the fresh-delivery fence permits re-promotion. ALSA keeps the direct single-handle
+rebuild and blocks its stable leg during in-place source replacement.
+
+Board verification (`cbe0f8c3…`, 2026-08-30) exercised that boundary against the
+physical DJI receiver during a live H.264/AAC SRT session. Output bytes and production
+frames advanced continuously across remove/add, real program levels returned within
+about 4.5 seconds, and ffprobe found both streams. The unit stayed active with zero
+restarts.
+
+The production registry must therefore have a real event sink. A registry backed by
+`NullSink` can update `list-devices` while silently discarding every transition,
+which is exactly what the 2026-08-30 PipeWire USB drill observed. The engine now
+projects committed `DeviceAdded`/`DeviceRemoved` records onto the IPC `device` topic;
+`SourceLost` remains separate and is not emitted as a duplicate removal.
+
+The idle meter consumes the same transition with backend-specific recovery. ALSA
+reopens its existing sidecar pipeline after the card returns. PipeWire discards the
+parked sidecar and realizes a fresh one from the new registry record: the old
+`pipewiresrc` proxy remains attached to the vanished node across NULL→PLAYING, a
+physical DJI power-cycle reproduced this while a service restart restored levels.
+Because PipeWire may first publish a serial-only identity and later refresh the same
+registry row with its final `node.name`, the meter compares the resolved capture target
+as well as the persisted card selection and rebuilds on either change.
+If the first fresh proxy opens before the returned node can deliver, the meter retries
+one new realization after its two-second delivery probe before demoting the target.
+
 ## Consequence
 
 - Starting a stream on a board with a signal-less HDMI-RX input alongside a live

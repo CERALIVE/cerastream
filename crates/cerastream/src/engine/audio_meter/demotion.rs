@@ -30,6 +30,7 @@ const SILENT_RETRY_WINDOW: Duration = Duration::from_secs(10);
 pub(super) struct Live<S: MeterSidecar> {
     pub(super) host: AudioMeterHost<S>,
     pub(super) device: String,
+    pub(super) capture_target: String,
     /// When the sidecar most recently became the confirmed owner. Only time spent
     /// owning the handle counts toward [`SILENT_PROBE_WINDOW`] — time spent
     /// streaming or mid-handoff was never this device's chance to deliver a sample.
@@ -65,6 +66,14 @@ impl<F: SidecarFactory> AudioMeter<F> {
             return;
         };
         if live.host.is_idle_stable() && live.is_untriggered(now) {
+            if self.backend == cerastream_core::config::AudioBackend::Pipewire
+                && self
+                    .pipewire_retried_targets
+                    .insert(live.capture_target.clone())
+            {
+                self.live = None;
+                return;
+            }
             self.untriggered.insert(live.device.clone());
         }
     }

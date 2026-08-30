@@ -11,6 +11,7 @@
 use crate::config::AudioBackend;
 use crate::graph::spec::{ElementSpec, GraphSpec};
 use crate::sources::spec::audio_capture_source;
+use crate::switching::DEFAULT_AUDIO_CAPS;
 
 /// The `level` element's post interval (100 ms ⇒ ≤10 Hz), matching the streaming
 /// leg's `splice_audio_level` and the throttle's `MIN_EMIT_INTERVAL_US`.
@@ -44,13 +45,25 @@ pub fn build_meter_sidecar_spec_with_backend(backend: AudioBackend, device: &str
         AudioBackend::Pipewire => source,
     };
     let src = g.push(source);
+    let meter_input = match backend {
+        AudioBackend::Alsa => src,
+        AudioBackend::Pipewire => {
+            let convert = g.push(ElementSpec::new("audioconvert"));
+            g.link(src, convert);
+            let resample = g.push(ElementSpec::new("audioresample"));
+            g.link(convert, resample);
+            let caps = g.push(ElementSpec::new("capsfilter").prop("caps", DEFAULT_AUDIO_CAPS));
+            g.link(resample, caps);
+            caps
+        }
+    };
     let level = g.push(
         ElementSpec::new("level")
             .with_name(names::LEVEL)
             .prop("post-messages", "true")
             .prop("interval", LEVEL_INTERVAL_NS),
     );
-    g.link(src, level);
+    g.link(meter_input, level);
     let sink = g.push(
         ElementSpec::new("fakesink")
             .with_name(names::SINK)
@@ -642,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_backend_changes_only_the_capture_source() {
+    fn sidecar_backends_keep_the_same_meter_and_sink_semantics() {
         use crate::config::AudioBackend;
 
         let alsa = build_meter_sidecar_spec_with_backend(AudioBackend::Alsa, "hw:CARD=usbaudio");
@@ -659,12 +672,55 @@ mod tests {
             pipewire.elements[0].prop_value("target-object"),
             Some("hw:CARD=usbaudio")
         );
-        assert_eq!(
-            &alsa.elements[1..],
-            &pipewire.elements[1..],
-            "the level cadence and sink stay backend-independent"
+        for graph in [&alsa, &pipewire] {
+            let level = graph
+                .elements
+                .iter()
+                .find(|element| element.factory == "level")
+                .expect("both backends retain the level meter");
+            assert_eq!(level.prop_value("post-messages"), Some("true"));
+            assert_eq!(level.prop_value("interval"), Some(LEVEL_INTERVAL_NS));
+            assert_eq!(
+                graph
+                    .elements
+                    .last()
+                    .map(|element| element.factory.as_str()),
+                Some("fakesink")
+            );
+        }
+    }
+
+    #[test]
+    fn pipewire_sidecar_negotiates_the_program_audio_caps_before_level_metering() {
+        use crate::config::AudioBackend;
+        use crate::switching::DEFAULT_AUDIO_CAPS;
+
+        let graph = build_meter_sidecar_spec_with_backend(
+            AudioBackend::Pipewire,
+            "alsa_input.usb-DJI_Mic.analog-stereo",
         );
-        assert_eq!(alsa.links, pipewire.links);
+        let factories: Vec<&str> = graph
+            .elements
+            .iter()
+            .map(|element| element.factory.as_str())
+            .collect();
+
+        assert_eq!(
+            factories,
+            vec![
+                "pipewiresrc",
+                "audioconvert",
+                "audioresample",
+                "capsfilter",
+                "level",
+                "fakesink",
+            ],
+            "a bare pipewiresrc stalls in PAUSED on the device image and never posts idle levels"
+        );
+        assert_eq!(
+            graph.elements[3].prop_value("caps"),
+            Some(DEFAULT_AUDIO_CAPS)
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 # GStreamer element availability gate for cerastream's transport + capture paths.
 #
 # Prints a per-element table and fails CLOSED: if any REQUIRED element (the RTMP egress
-# remux chain + the fallbackswitch input selector) is missing, the script exits non-zero
+# remux chain + switching/program-audio elements) is missing, the script exits non-zero
 # and names every missing element. REPORT-ONLY rows (SRT-ingest source, platform video
 # encoders, AAC encoders) never change the exit code on their own — they are the
 # availability matrix whose gaps feed Task 37's per-platform .deb `Depends`.
@@ -30,6 +30,8 @@ ELEMENTS=(
     "appsrc|rtmp-egress|required"
     "queue|rtmp-egress|required"
     "fallbackswitch|switching|required"
+    "interaudiosrc|audio-bridge|required"
+    "interaudiosink|audio-bridge|required"
     "srtsrc|srt-ingest|optional"
     "x264enc|encode-video|optional"
     "nvv4l2h264enc|encode-video|optional"

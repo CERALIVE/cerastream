@@ -325,14 +325,31 @@ source→sink probe, the PipeWire probe negotiates through `audioconvert`,
 this avoids the real-hardware PAUSED stall of a bare `pipewiresrc → fakesink` graph.
 An explicit selection that has no live node still fails within the same bound with
 the existing `audio-device-unavailable:` prefix; it never opens another microphone.
-Device-to-silence failover, the three-second rebuild
-cadence, and sticky recovery behavior are shared unchanged across both backends.
-The always-on meter sidecar uses the same source seam. ALSA retains ADR-0007's
+Device-to-silence failover, the three-second rebuild cadence, and sticky recovery
+behavior are shared across both backends. After a registry-confirmed removal, a rebuilt
+device leg must deliver a fresh buffer before it can be selected again; the switch pad's
+cached `is-healthy` bit alone cannot re-promote a returned-but-not-ready source and stall
+the shared mux. PipeWire capture runs in an isolated bridge
+(`pipewiresrc → normalize → interaudiosink`); the program graph keeps one stable
+`interaudiosrc` device leg for the session. Hotplug rebuilds only that independent bridge,
+waits for a real captured buffer, and leaves the program pipeline untouched on sticky
+silence until delivery resumes. ALSA keeps its direct single-handle rebuild, with its
+stable leg blocked during source replacement.
+The always-on meter sidecar uses the same source seam and the same negotiated
+conversion/resample/fixed-caps chain on PipeWire; a bare `pipewiresrc → level`
+stalls in PAUSED on the shipped system-mode stack just as the old preflight did.
+ALSA retains ADR-0007's
 exclusive reservation and acknowledged release/reacquire; PipeWire keeps the
 sidecar open concurrently with the program leg and performs no stream-lifecycle
 handoff. Delivery-confirmed demotion, operator preference, unavailable parking,
 and program-tail level attribution remain identical signal-truth rules on both
-arms. The in-stream meter still reads the shared program tail's `level` element;
+arms. On a real PipeWire node removal the parked source proxy cannot be reused:
+the add transition rebuilds the sidecar against the fresh registry record, while
+later PipeWire metadata refreshes also replace it when the resolved `target-object`
+changes. A PipeWire target that opens before it can deliver gets one fresh-proxy retry
+after the normal two-second delivery window before it is demoted; ALSA retains its
+same-pipeline NULL→PLAYING reopen. The in-stream meter still reads
+the shared program tail's `level` element;
 concurrent sidecar readings prove the idle source but do not overwrite the live
 program source on the wire.
 
@@ -340,7 +357,9 @@ The monitor still enables every installed GStreamer provider. On the PipeWire ar
 audio projection accepts only `GstPipeWireDevice` records (the
 `pipewire-proplist` namespace), so an installed ALSA provider cannot double-project
 the same microphone; PipeWire's real `DeviceAdded`/`DeviceRemoved` bus messages feed
-the existing registry path. On the ALSA arm all providers remain accepted and the
+the existing registry path. Committed registry transitions are projected onto the
+IPC `device` topic by the engine's registry sink; the registry must never be built
+with `NullSink` in production. On the ALSA arm all providers remain accepted and the
 stable `hw:CARD=<id>` registry key de-duplicates them. The `/proc/asound` reconciler
 is now ALSA-only and remains intact as the rollback hatch.
 

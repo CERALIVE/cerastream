@@ -15,19 +15,21 @@ PipeWire probes through the daemon's node registry; it never raw-opens ALSA, and
 explicit selection with no live node fails with the existing
 `audio-device-unavailable:` prefix rather than substituting another source. The
 device↔silence switch and actuator timing are unchanged. The meter sidecar now uses
-the same source seam. On PipeWire it stays open concurrently
+the same source seam and the same conversion/resample/fixed-caps negotiation on
+PipeWire; the bare sidecar graph stalls in PAUSED on the shipped system-mode stack.
+On PipeWire it stays open concurrently
 with the program leg; stream launch and stop perform no reservation, release,
 handoff, or reacquire. Stable PipeWire-node identity and provider-driven hotplug are
 implemented: the unchanged persisted card vocabulary resolves to the live node for
 both program and sidecar opens, and the PipeWire arm consumes only PipeWire-provider
-audio devices. Bluetooth-node policy is implemented. The target-image hardware
-drill remains release-gating; a partial Bookworm/mainline run is recorded below.
+audio devices. Bluetooth-node policy is implemented. The target-image program and
+physical USB-hotplug drills are recorded below; the full-duration soak remains open.
 
 It does not retract ADR-0007. The lease FSM, its transition table, its generation
 fence and its `audio.mode` matrix all remain the contract for the ALSA backend,
 which stays supported (see "Rollback hatch"). What this ADR changes is which
-backend is the DEFAULT on a trixie image, and therefore how often that FSM has to
-do anything at all.
+backend is intended to become the DEFAULT after the remaining release gate passes,
+and therefore how often that FSM will have to do anything at all.
 
 ## Context
 
@@ -137,7 +139,7 @@ differs.
 | §4 lease transition table | Exclusivity-only | Retained as the ALSA execution table and test oracle; PipeWire's reserve/release/handoff/reacquire arms are no-ops. |
 | §5 transient lease timers and no-double-open invariant | Exclusivity-only | Retained on ALSA. PipeWire sharing removes these stream-lifecycle transitions rather than weakening their bounds. |
 | §5 hotplug terminal must be honest (`Unavailable`, never a fake level) | Signal-truth | Kept. A missing or failed sidecar parks honestly even though a healthy program may continue producing its own attributed levels. |
-| §5.1 parking closes a failed sidecar and a return performs a real reopen | Signal-truth | Kept for device loss/recovery. Only stream-launch release/reacquire is bypassed; genuine sidecar close/open stays bounded. |
+| §5.1 parking closes a failed sidecar and a return performs a real reopen | Signal-truth | Kept for device loss/recovery. ALSA reopens the same pipeline; PipeWire rebuilds the sidecar against the fresh registry node because the old source proxy remains tied to the vanished node. Only stream-launch release/reacquire is bypassed. |
 | §5.1 one unfiltered bus drain for error plus level messages | Signal-truth | Kept unchanged; backend sharing does not make destructive filtered bus reads safe. |
 | §5.2 whole-launch card reservation and acquire-timeout suppression | Exclusivity-only | Retired on PipeWire. No reservation is created, and the sidecar remains open for the whole launch/session/teardown. |
 | §5.3 stable card/opaque target vocabulary and typed absence | Signal-truth | Kept. Physical-card spellings resolve through `pw_identity` to the matching live node; a node with no ALSA card resolves through its own `node.name`/`object.serial` in the same resolver; absence still fails typed and never substitutes another node. Opaque ALSA plugin PCMs remain an ALSA-arm contract. |
@@ -148,7 +150,7 @@ differs.
 | §9 lease/FSM table tests | Exclusivity-only | Stay green as the ALSA regression lock; they are not rewritten into a PipeWire machine. |
 | §10 two-second delivery-confirmed demotion and ten-second re-arm | Signal-truth | Kept. The concurrently running sidecar still has to deliver samples; sharing does not make an untriggered node truthful. |
 | §11 operator preference orders candidates but never pins a dead one | Signal-truth | Kept unchanged on both arms. |
-| §12 candidate presence and honest unavailable parking | Signal-truth | Kept. ALSA uses the procfs reconciler; PipeWire uses its GStreamer provider's add/remove bus messages through the existing registry. |
+| §12 candidate presence and honest unavailable parking | Signal-truth | Kept. ALSA uses the procfs reconciler; PipeWire uses its GStreamer provider's add/remove bus messages through the existing registry, whose production sink projects committed transitions onto the IPC `device` topic. |
 | §13 program-tail `level`, streaming delivery timeout, and program-device attribution | Signal-truth | Kept unchanged. The in-stream meter still reads the program tail; concurrent sidecar samples never overwrite the streaming source on the wire. |
 
 The hotplug half comes free from the same place. PipeWire enumerates ALSA devices
@@ -161,6 +163,13 @@ scopes PipeWire-arm AUDIO projection to `pipewire-proplist` devices. Otherwise a
 installed `alsadeviceprovider` and `pipewiredeviceprovider` can project the same mic
 twice. The ALSA arm keeps all providers and de-duplicates on `hw:CARD=<id>`; its
 procfs reconciliation is gated off only when PipeWire is selected.
+
+The registry sink is part of this contract. `DeviceMonitor` can commit a correct
+add/remove transition while an `EventSink` silently discards it; that was the
+Trixie drill's no-device-event failure. The production engine therefore owns a
+deferred sink backed by the same `EventBus` attached during IPC startup. Initial
+enumeration may precede that attachment and emits nothing to absent subscribers;
+every later committed add/remove is published exactly once.
 
 ### 2. trixie's native 1.4.2, not a backport and not a local build
 
@@ -264,11 +273,54 @@ binary measured here and has not yet been rerun on the target image. A positive
 post-fix result must be recorded as a new run, never retroactively attributed to this
 evidence.
 
+### 2026-08-30 target-image drill amendment
+
+The exact Trixie/system-mode image with cerastream 2026.8.2 closed the old
+preflight and A/V-timing failures: DJI program audio delivered, the timing bound
+passed, and rebooted ALSA rollback passed. It exposed two later integration gaps.
+The idle sidecar still used a bare `pipewiresrc → level → fakesink` graph and never
+published a sidecar-owned sample; and `Engine::new` installed `NullSink` in the
+live registry, discarding every committed device transition before IPC. The fixes
+reuse the proven negotiated program caps for the sidecar and attach a real registry
+event publisher. They are separate root causes and still require a post-fix board
+rerun before the backend default may move. That rerun confirmed negotiated idle
+levels and remove/add publication, then found one further lifecycle boundary:
+NULL→PLAYING on a parked `pipewiresrc` did not bind the re-enumerated node. A full
+sidecar rebuild restored levels immediately and is now the PipeWire return path;
+the coordinator also rebuilds when a silent metadata refresh changes the resolved
+target from an early serial to the final `node.name`. ALSA's same-pipeline reopen
+remains unchanged. Because object appearance is not capture readiness, an opened but
+silent PipeWire target receives one fresh realization after the existing two-second
+delivery probe; only a second silent realization enters ordinary candidate demotion.
+The program branch has the same readiness boundary after a physical return. Registry
+presence authorizes a rebuild, not re-selection: the rebuilt source must push a new
+buffer through the device leg before the actuator may leave sticky silence. This avoids
+trusting `fallbackswitch`'s cached pre-removal `is-healthy` value, which can select a
+returned-but-not-yet-delivering source and stop the shared audio/video mux.
+PipeWire capture is isolated from the program graph rather than dynamically replaced
+inside it. A dedicated bridge owns
+`pipewiresrc → audioconvert → audioresample → fixed caps → interaudiosink`; the program
+pipeline owns one stable `interaudiosrc → normalized device leg` for the session. On
+return, recovery tears down and recreates only the independent bridge, and the bridge's
+sink-pad counter must observe a real captured buffer within the same three-second bound
+before it is committed. The program selector, encoder, mux, clock, and request pads are
+never mutated; sticky silence continues throughout, and the bridge counter still fences
+re-promotion. ALSA deliberately stays direct because its capture and opaque-PCM arms are
+single-handle paths; it retains the in-place rebuild behind a blocked stable leg.
+
 USB hotplug, Bluetooth capture, the full 24-hour soak, system-mode permissions,
 and ALSA reboot rollback remain unvalidated by that run. The fallback finding is
 release-blocking rather than waived: the backend default cannot move until the
 exact Trixie/system-mode image completes every drill leg, including a successful
 engine program stream from the same source the sidecar is metering.
+
+The final post-fix program drill used candidate `cbe0f8c3…` with a real SRT listener
+and a physical 20-second DJI power cycle. Receiver bytes increased continuously before,
+during, and after the outage; `frames_emitted` advanced from 1 through 2312 with
+`pipeline_playing:true`; exactly one remove and one add were published; and non-floor
+DJI program levels returned about 4.5 seconds after add. The 3.06 MB result probed as
+H.264 plus AAC, and the service remained active with zero restarts. This closes the
+program hotplug leg, not the separate full-duration soak or remaining HDMI assertion.
 
 ## Rejected alternatives
 
@@ -493,12 +545,11 @@ later todo of this effort, as a package-set exclusivity check.
   `image-building-pipeline` work.
 - No IPC schema version moves for this decision. Backend capability, if it needs to
   be advertised at all, is an additive `features` token.
-- One thing is deliberately still open: **PipeWire capture has not passed the
-  target-image board drill.** A Bookworm/mainline fallback run proved the current
-  daemon can share the onboard card and that the engine sidecar publishes from it,
-  and exposed the bare-preflight failure against PipeWire 0.3.65. The engine now
-  carries the negotiated preflight fix, but no post-fix Trixie system-mode program
-  stream, hotplug mic, Bluetooth mic, or HDMI audio run has been recorded. Until the
-  exact-image rerun passes, treat the PipeWire path as documented-and-implemented
-  with partial hardware evidence, not validated, and keep `backend = "alsa"` as the
-  default and rollback hatch.
+- One thing is deliberately still open: **PipeWire capture has not passed the full
+  target-image soak.** The Trixie run proved program capture, A/V timing,
+  and ALSA rollback, then exposed the idle-sidecar negotiation and registry-event
+  sink defects described above. The post-fix rerun proved both, exposed the stale
+  PipeWire proxy on replug, and drove the fresh-sidecar rebuild fix. The final
+  physical program drill proved stream continuity and bounded real-audio recovery.
+  Until the full-duration soak and remaining HDMI assertion pass, keep
+  `backend = "alsa"` as the default and rollback hatch.

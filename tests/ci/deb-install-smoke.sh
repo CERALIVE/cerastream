@@ -52,4 +52,7 @@ docker run --rm --platform="${platform}" \
     cerastream --version
     GST_REGISTRY_1_0=/tmp/gst-registry.bin gst-inspect-1.0 fallbackswitch >/dev/null
     echo "gst-inspect-1.0 fallbackswitch: available"
+    GST_REGISTRY_1_0=/tmp/gst-registry.bin gst-inspect-1.0 interaudiosrc >/dev/null
+    GST_REGISTRY_1_0=/tmp/gst-registry.bin gst-inspect-1.0 interaudiosink >/dev/null
+    echo "gst-inspect-1.0 interaudiosrc/interaudiosink: available"
   ' "${arch}"

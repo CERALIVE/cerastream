@@ -18,6 +18,7 @@ use cerastream_hal::{BitrateUnit, HardwareKind, VideoSourceDescriptor};
 use cerastream_ipc::constants::PIPEWIRE_CAPTURE_FEATURE;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
+use cerastream_ipc::events::DeviceChange;
 use cerastream_ipc::messages::{
     BalancerAlgorithm, BitrateConfig as IpcBitrate, BitrateControl, CaptureDeviceKind,
     DeviceTransport, GetCapabilitiesResult, InputMode, PreviewAvailability, ReloadConfigParams,
@@ -57,6 +58,53 @@ use super::{
 /// costs PURE LOC there, and `engine.rs` is at its no-regrowth register ceiling.
 #[path = "device_projection_snapshots.rs"]
 mod device_projection_snapshots;
+
+#[tokio::test]
+async fn registry_hotplug_transitions_reach_device_event_subscribers() {
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let event_bus = EventBus::new();
+    engine.set_bus(event_bus.clone());
+    let mut events = event_bus.subscribe();
+    let device =
+        DiscoveredDevice::audio("DJI MIC MINI", "hw:CARD=USB Audio").with_alsa_card_id("USB Audio");
+    let now = Instant::now();
+
+    {
+        let registry = engine.device_registry();
+        let mut registry = registry.lock().expect("device registry lock");
+        registry.observe_added(device.clone(), now);
+        registry.flush(now + Duration::from_secs(1));
+    }
+    let added = tokio::time::timeout(Duration::from_secs(1), events.recv())
+        .await
+        .expect("a committed registry add must reach the IPC device topic")
+        .expect("event bus remains open");
+    assert!(matches!(
+        added.params,
+        Event::Device {
+            change: DeviceChange::Added,
+            ..
+        }
+    ));
+
+    {
+        let registry = engine.device_registry();
+        let mut registry = registry.lock().expect("device registry lock");
+        registry.observe_removed(&device.id, now + Duration::from_secs(2));
+        registry.flush(now + Duration::from_secs(3));
+    }
+    let removed = tokio::time::timeout(Duration::from_secs(1), events.recv())
+        .await
+        .expect("a committed registry removal must reach the IPC device topic")
+        .expect("event bus remains open");
+    assert!(matches!(
+        removed.params,
+        Event::Device {
+            change: DeviceChange::Removed,
+            ..
+        }
+    ));
+}
 
 /// A registry holding `device` as a committed entry, hardware-free: a
 /// zero-debounce window so a single observe+flush commits immediately.
