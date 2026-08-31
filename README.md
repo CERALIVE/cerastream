@@ -76,6 +76,14 @@ the CeraLive SRT build contract, and the immutable `gst-plugins-rs` source commi
 aarch64 cross-build uses BuildKit's GHA layer cache. Release cache eviction remains
 dispatch-only and grants Actions write permission only to its two quota jobs.
 
+Release provenance is fail-closed too. The workflow accepts only canonical `main`,
+carries one validated full SHA through every build checkout and the binary's
+`CalVer+short-SHA` stamp, creates the Git tag at that exact commit, and keeps the
+GitHub Release in draft until the fetched tag is verified. A release build can no
+longer fall back to `+unknown`. The immutable historical `v2026.8.6` mismatch and
+the guard's positive and negative tests are documented in
+[`docs/notes/release-integrity.md`](docs/notes/release-integrity.md).
+
 The TypeScript bindings (`@ceralive/cerastream`, the public IPC contract) build and
 test with the exact Bun **1.4.0** runtime declared in their `packageManager` field:
 

@@ -255,19 +255,18 @@ workflow inventory and verification commands.
 
 `ci/cross/target-suite.env` is the ONE place the device target is spelled:
 `TARGET_SUITE`, `GLIBC_FLOOR`, `GST_RUNTIME_MINOR`, and the suite-coupled
-`GST_PLUGINS_RS_REV`/`GST_PLUGINS_RS_COMMIT`. A trixie flip edits that file and
+`GST_PLUGINS_RS_REV`/`GST_PLUGINS_RS_COMMIT`. A suite change edits that file and
 nothing else. Read it from shell through `ci/cross/target-suite-lib.sh` —
 `target_suite_declared` for an audit read (taken under `env -i`, so an exported
 override cannot mask drift) and `target_suite_default` where an already-set
 environment variable should win.
 
-**Why the release build moved into a container.** `ci/cross/Dockerfile.aarch64` has
-always cross-built against `debian:bookworm-slim` because the device rootfs is
-bookworm and header/runtime ABI drift is real. That argument was never specific to
-cross-compiling — it applies to any host whose userland differs from the device's —
-and the **native** release lanes were the one place that ignored it. `ubuntu-latest`
-is 24.04 (glibc 2.39) against a 2.36 device, so the shipped engine imported symbols
-the board could not resolve. `publish-release.yml`'s `build` matrix now runs inside
+**Why the release build moved into a container.** The aarch64 cross-build has always
+linked against the declared device suite because header/runtime ABI drift is real.
+That argument was never specific to cross-compiling — it applies to any host whose
+userland differs from the device's — and the **native** release lanes were the one
+place that ignored it. A runner-linked engine imported symbols the then-current
+device could not resolve. `publish-release.yml`'s `build` matrix now runs inside
 `debian:${TARGET_SUITE}-slim`.
 
 Four consequences worth knowing before editing that workflow:
@@ -300,10 +299,22 @@ instead of a crash-loop.
 calculation, the containerized build, the GLIBC gate, packaging and a clean-container
 install smoke, then stops: no tag, no GitHub release, no apt reindex. The build job
 uploads the `.deb` as a workflow **artifact**, and a separate native-architecture job
-installs it in a fresh `debian:bookworm-slim` container: the SRT runtime comes from its
+installs it in a fresh container for the declared target suite: the SRT runtime comes from its
 checksum-pinned release asset, while the UVC source package is the only unavailable
 first-party dependency intentionally ignored for the load-only checks. An artifact
 upload is not a publication, so pre-release validation cannot release by accident.
+
+**Release-source integrity.** `release-source` rejects every dispatch ref except
+`refs/heads/main`, requires the event SHA to equal the clean checkout and remain
+reachable from fetched `origin/main`, then publishes that one SHA to every build lane.
+`CERASTREAM_RELEASE_SHA` makes `build.rs` fail rather than emit `+unknown` when git
+cannot resolve that exact commit, and `ci/check-release-integrity.sh version` requires
+the binary's CalVer + short SHA to match before packaging. Publication creates a draft
+with `target_commitish` set to the built SHA, fetches and verifies the resulting tag,
+then exposes the release and triggers APT. Historical `v2026.8.6` is deliberately not
+moved: its tag and artifacts came from different commits, so `2026.8.7` is the first
+release eligible under this guard. Incident and verification record:
+[`docs/notes/release-integrity.md`](docs/notes/release-integrity.md).
 
 Gates: `python3 tests/ci/release-container-contract.py --self-test` (parses the YAML —
 `container:` attached to the build job, image resolved from the output rather than a
@@ -2083,10 +2094,15 @@ and the standing board drills are unaffected and still owed.
 - **Don't revert the aarch64 cross job to a bare `cargo check --target`** — the
   GStreamer/libsrt FFI means it now needs the `ci/cross/` arm64 sysroot (pkg-config
   cross + bindgen target). A plain `--target` build fails at pkg-config cross-probe.
-- **Never build the release `.deb` on the runner's own Ubuntu.** The runner is 24.04
-  (glibc 2.39) and the device is bookworm (2.36); a natively-linked engine imports
-  symbols the board cannot resolve, and the failure lands on the operator as a
-  service crash-loop, not a build error. Keep the `build` matrix in
+- **Never dispatch a release from a feature branch, let a release action infer its tag
+  target, or tolerate `+unknown` in a release binary.** `release-source` establishes one
+  canonical SHA; every build checkout, `CERASTREAM_RELEASE_SHA`, binary-version check,
+  `target_commitish`, and post-create tag check must consume that exact output. See
+  [`docs/notes/release-integrity.md`](docs/notes/release-integrity.md).
+- **Never build the release `.deb` on the runner's own Ubuntu.** Its userland can
+  differ from the declared device suite; a runner-linked engine can import symbols
+  the board cannot resolve, and the failure lands on the operator as a service
+  crash-loop, not a build error. Keep the `build` matrix in
   `debian:${TARGET_SUITE}-slim` (see "THE RELEASE `.deb` IS BUILT IN THE TARGET
   SUITE"). Equally: never swap the native runners for one QEMU cross-build — the
   container carries the userland, the runner still carries the architecture.
