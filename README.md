@@ -78,10 +78,12 @@ dispatch-only and grants Actions write permission only to its two quota jobs.
 
 Release provenance is fail-closed too. The workflow accepts only canonical `main`,
 carries one validated full SHA through every build checkout and the binary's
-`CalVer+short-SHA` stamp, creates the Git tag at that exact commit, and keeps the
-GitHub Release in draft until the fetched tag is verified. A release build can no
-longer fall back to `+unknown`. The immutable historical `v2026.8.6` mismatch and
-the guard's positive and negative tests are documented in
+`CalVer+short-SHA` stamp, atomically claims a protected Git tag at that commit, and
+refuses to reuse any existing release. The GitHub Release stays draft until tag and
+draft identity are verified; after publication, immutable-release enforcement and a
+final tag check precede APT dispatch. A release build can no longer fall back to
+`+unknown`. The historical `v2026.8.6` mismatch, repository policy, failure cleanup,
+and positive/negative tests are documented in
 [`docs/notes/release-integrity.md`](docs/notes/release-integrity.md).
 
 The TypeScript bindings (`@ceralive/cerastream`, the public IPC contract) build and

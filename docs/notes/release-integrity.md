@@ -56,17 +56,35 @@ SHA mismatch, is a build error in release mode. The built binary must report
 exactly `cerastream <workspace-version>+<source-sha[0:7]>`; `+unknown`, a stale
 CalVer, or a different SHA all fail before packaging.
 
-Publication stays draft-only until GitHub has created the tag with
-`target_commitish: source_sha` and the workflow has fetched and peeled that tag
-back to the same commit. Only then does it publish the GitHub Release and trigger
-the centralized APT reindex. A tag mismatch therefore exposes neither a public
-release nor an APT index update.
+Publication requires two repository policies, both enabled on 2026-08-31:
+
+- immutable releases, which lock a published release's tag and assets;
+- the active `Immutable release tags` tag ruleset, with no bypass actors, which
+  covers `refs/tags/v*` and prevents deletion or force updates from the moment a
+  release tag is created.
+
+The workflow verifies both policies before mutating GitHub. It then claims the
+tag with GitHub's create-reference API, an atomic operation that fails if the tag
+already exists, and fetches and peels it back to `source_sha`. Draft creation uses
+`gh release create --verify-tag --draft` and first refuses any existing draft or
+published release, so it cannot reuse a release or overwrite its assets. The tag
+and draft are verified again before publication. After publication, the workflow
+verifies the now-immutable tag and public release immediately before triggering
+the centralized APT reindex.
+
+A failure after the atomic tag claim remains fail-closed but may leave a protected
+tag or draft release. Do not rerun around it: inspect the failed run and draft
+first. If the attempt must be discarded, an administrator deletes the draft,
+temporarily disables the `Immutable release tags` ruleset, deletes only that
+unpublished tag, and restores the ruleset before retrying. A published immutable
+release is never cleaned up or reused this way.
 
 The executable policy is `ci/check-release-integrity.sh`. Its contract test
 creates a real temporary Git history and proves both directions: canonical and
 queued-main commits pass; feature refs, orphaned feature commits, dirty trees,
 mismatched event SHAs, wrong tag targets, missing tags, `+unknown`, wrong CalVer,
-and wrong binary SHAs fail.
+wrong binary SHAs, mutable-release policy, incomplete tag protection, and ruleset
+bypasses fail.
 
 ## Verification
 

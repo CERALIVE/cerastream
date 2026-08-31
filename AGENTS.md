@@ -309,17 +309,21 @@ upload is not a publication, so pre-release validation cannot release by acciden
 reachable from fetched `origin/main`, then publishes that one SHA to every build lane.
 `CERASTREAM_RELEASE_SHA` makes `build.rs` fail rather than emit `+unknown` when git
 cannot resolve that exact commit, and `ci/check-release-integrity.sh version` requires
-the binary's CalVer + short SHA to match before packaging. Publication creates a draft
-with `target_commitish` set to the built SHA, fetches and verifies the resulting tag,
-then exposes the release and triggers APT. Historical `v2026.8.6` is deliberately not
-moved: its tag and artifacts came from different commits, so `2026.8.7` is the first
-release eligible under this guard. Incident and verification record:
+the binary's CalVer + short SHA to match before packaging. Publication first requires
+GitHub immutable releases plus the active, no-bypass `Immutable release tags` ruleset
+covering `refs/tags/v*`. The create-reference API atomically claims the tag at the
+built SHA and fails if it already exists; `gh release create --verify-tag --draft`
+refuses an existing release rather than reusing or overwriting it. Tag + release state
+are checked while draft and again after publication, immediately before APT dispatch.
+Historical `v2026.8.6` is deliberately not moved: its tag and artifacts came from
+different commits, so `2026.8.7` is the first release eligible under this guard.
+Incident, failure cleanup, and verification record:
 [`docs/notes/release-integrity.md`](docs/notes/release-integrity.md).
 
 Gates: `python3 tests/ci/release-container-contract.py --self-test` (parses the YAML —
 `container:` attached to the build job, image resolved from the output rather than a
 suite literal, both arms on their native runners, the gate naming both ELFs, the libc6
-floor in the fpm call, `sign-and-publish` gated on the input; eleven mutations must all
+floor in the fpm call, `sign-and-publish` gated on the input; twelve mutations must all
 be rejected) and `bash ci/check-gst-rev.sh` (the plugin tag's minor must equal
 `GST_RUNTIME_MINOR`, and no workflow or `ci/` script may re-spell the pin).
 
@@ -2097,7 +2101,9 @@ and the standing board drills are unaffected and still owed.
 - **Never dispatch a release from a feature branch, let a release action infer its tag
   target, or tolerate `+unknown` in a release binary.** `release-source` establishes one
   canonical SHA; every build checkout, `CERASTREAM_RELEASE_SHA`, binary-version check,
-  `target_commitish`, and post-create tag check must consume that exact output. See
+  atomic tag claim, and pre-/post-publication tag check must consume that exact output.
+  Never replace `gh release create` with an action or upload path that reuses an existing
+  release, and never add a bypass actor to `Immutable release tags`. See
   [`docs/notes/release-integrity.md`](docs/notes/release-integrity.md).
 - **Never build the release `.deb` on the runner's own Ubuntu.** Its userland can
   differ from the declared device suite; a runner-linked engine can import symbols
