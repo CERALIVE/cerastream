@@ -618,8 +618,9 @@ Everything above this line stands as written and is deliberately unmodified. One
 it says has since changed: **Route B in c.3 — fork, rebuild `gstreamer1.0-rockchip1`,
 republish, repin the manifest — has been ACCEPTED**, by the `gstreamer-rockchip-fork`
 effort. The resulting repository is
-[CERALIVE/gstreamer-rockchip](https://github.com/CERALIVE/gstreamer-rockchip), which
-ships `gstreamer1.0-rockchip-ceralive`.
+[CERALIVE/gstreamer-rockchip](https://github.com/CERALIVE/gstreamer-rockchip); the package
+it produces, `gstreamer1.0-rockchip-ceralive`, is the drop-in replacement for the radxa
+build this note's §c.3 treated as immovable.
 
 Read that as a change of premises, not a change of verdict. Nothing here re-opens
 `auto_tile`: it is still a latency lever at a resolution unlikely to show one (a.5,
@@ -631,9 +632,8 @@ taken on anyway, for three reasons that have nothing to do with tiling:
 
 - **First-party control over the RK3588 MPP plugin.** The board's encode and decode path
   ran on a third-party binary we could neither patch nor time. Every defect found in it —
-  including the preview-tee allocator loss recorded in
-  [`rk3588-mpp-tee-allocation.md`](rk3588-mpp-tee-allocation.md), which this note's own
-  c.3 had no route to fix — was blocked on somebody else's release cadence.
+  the RK3588 preview-tee allocator loss among them, which this note's own c.3 had no route
+  to fix — was blocked on somebody else's release cadence.
 - **A verified fix ledger, not a patch pile.** The fork carries 23 first-party bug fixes
   plus verified upstream cherry-picks, each one independently reviewed and recorded in
   the repository's `docs/fix-audit.md`. That ledger is what makes the ongoing ABI and
