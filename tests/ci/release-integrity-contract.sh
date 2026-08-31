@@ -63,34 +63,38 @@ assert_exact_line "build must pass the validated SHA into build.rs" "$build" \
   "      CERASTREAM_RELEASE_SHA: ${expression_marker}{{ needs.release-source.outputs.source_sha }}"
 assert_exact_line "build must checkout the validated SHA" "$build" \
   "          ref: ${expression_marker}{{ needs.release-source.outputs.source_sha }}"
+assert_fragment "build must persist checkout trust outside actions/checkout's temporary HOME" "$build" \
+  "git config --global --add safe.directory \"\${GITHUB_WORKSPACE}\""
+assert_fragment "build must prove the trusted checkout still matches the validated SHA" "$build" \
+  "test \"\$(git rev-parse --verify HEAD)\" = \"\${CERASTREAM_RELEASE_SHA}\""
 assert_fragment "build must verify the binary version and stamped SHA" "$build" \
   "bash ci/check-release-integrity.sh version"
 assert_fragment "publish must require immutable release policy" "$publish" \
   "bash ci/check-release-integrity.sh policy"
 assert_fragment "publish must claim the release tag atomically" "$publish" \
-  'gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs"'
+  "gh api --method POST \"repos/\${GITHUB_REPOSITORY}/git/refs\""
 assert_fragment "publish must create a new release without action reuse semantics" "$publish" \
-  'args=(release create "${TAG}"'
+  "args=(release create \"\${TAG}\""
 assert_fragment "draft creation must require the remotely claimed tag" "$publish" \
   "--draft --title"
 assert_fragment "draft creation must verify the remotely claimed tag" "$publish" \
   "--verify-tag"
 assert_fragment "publish must refuse an existing release before asset upload" "$publish" \
-  'if gh release view "${TAG}"'
-if [[ "$(grep -c 'if gh release view "${TAG}"' <<<"$publish")" -ne 2 ]]; then
+  "if gh release view \"\${TAG}\""
+if [[ "$(grep -c "if gh release view \"\${TAG}\"" <<<"$publish")" -ne 2 ]]; then
   fail "publish must refuse an existing release before tag claim and again before upload"
 fi
 assert_fragment "publish must download the draft assets for verification" "$publish" \
-  'gh release download "${TAG}"'
+  "gh release download \"\${TAG}\""
 assert_fragment "publish must byte-compare every downloaded draft asset" "$publish" \
-  'cmp -s "${local_asset}" "${remote_asset}"'
+  "cmp -s \"\${local_asset}\" \"\${remote_asset}\""
 assert_fragment "publish must verify the claimed tag target" "$publish" \
   "bash ci/check-release-integrity.sh tag"
 if [[ "$(grep -c 'bash ci/check-release-integrity.sh tag' <<<"$publish")" -ne 3 ]]; then
   fail "publish must verify the tag after claim, while draft, and after publication"
 fi
 assert_fragment "publish must expose only the verified draft" "$publish" \
-  'gh release edit "${TAG}" --draft=false'
+  "gh release edit \"\${TAG}\" --draft=false"
 if grep -Fq "softprops/action-gh-release" <<<"$publish"; then
   fail "publish must not use release-action semantics that reuse an existing release"
 fi
@@ -98,6 +102,7 @@ if grep -Fq -- "--clobber" <<<"$publish"; then
   fail "publish must never overwrite an existing release asset"
 fi
 assert_step_order "Verify immutable release policy" "Claim release tag atomically"
+assert_step_order "Persist checkout trust for build scripts" "Build cerastream (release, native"
 assert_step_order "Verify immutable release policy" "Refuse occupied release namespace before tag claim"
 assert_step_order "Refuse occupied release namespace before tag claim" "Claim release tag atomically"
 assert_step_order "Claim release tag atomically" "Create new draft GitHub Release"
@@ -247,7 +252,7 @@ EOF
   if FAKE_IMMUTABLE=false run_policy >/dev/null 2>&1; then
     fail "policy guard must reject mutable releases"
   fi
-  if FAKE_RULESET_ID= run_policy >/dev/null 2>&1; then
+  if FAKE_RULESET_ID="" run_policy >/dev/null 2>&1; then
     fail "policy guard must reject a missing release-tag ruleset"
   fi
   if FAKE_INCLUDE_RELEASE_TAGS=false run_policy >/dev/null 2>&1; then
