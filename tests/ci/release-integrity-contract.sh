@@ -77,6 +77,13 @@ assert_fragment "draft creation must verify the remotely claimed tag" "$publish"
   "--verify-tag"
 assert_fragment "publish must refuse an existing release before asset upload" "$publish" \
   'if gh release view "${TAG}"'
+if [[ "$(grep -c 'if gh release view "${TAG}"' <<<"$publish")" -ne 2 ]]; then
+  fail "publish must refuse an existing release before tag claim and again before upload"
+fi
+assert_fragment "publish must download the draft assets for verification" "$publish" \
+  'gh release download "${TAG}"'
+assert_fragment "publish must byte-compare every downloaded draft asset" "$publish" \
+  'cmp -s "${local_asset}" "${remote_asset}"'
 assert_fragment "publish must verify the claimed tag target" "$publish" \
   "bash ci/check-release-integrity.sh tag"
 if [[ "$(grep -c 'bash ci/check-release-integrity.sh tag' <<<"$publish")" -ne 3 ]]; then
@@ -91,9 +98,12 @@ if grep -Fq -- "--clobber" <<<"$publish"; then
   fail "publish must never overwrite an existing release asset"
 fi
 assert_step_order "Verify immutable release policy" "Claim release tag atomically"
+assert_step_order "Verify immutable release policy" "Refuse occupied release namespace before tag claim"
+assert_step_order "Refuse occupied release namespace before tag claim" "Claim release tag atomically"
 assert_step_order "Claim release tag atomically" "Create new draft GitHub Release"
 assert_step_order "Create new draft GitHub Release" "Verify draft release provenance"
-assert_step_order "Verify draft release provenance" "Publish verified GitHub Release"
+assert_step_order "Verify draft release provenance" "Verify exact draft release assets"
+assert_step_order "Verify exact draft release assets" "Publish verified GitHub Release"
 assert_step_order "Publish verified GitHub Release" "Verify published release provenance"
 assert_step_order "Verify published release provenance" "Trigger centralized APT reindex"
 

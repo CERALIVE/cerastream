@@ -538,6 +538,16 @@ jobs:
           cp artifacts/cerastream-arm64/*.sha256 dist/release/
           cp artifacts/cerastream-amd64/*.sha256 dist/release/
 
+      - name: Refuse occupied release namespace before tag claim
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.calculate-version.outputs.version }}
+        run: |
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::error::release ${TAG} already exists; refusing to claim its tag"
+            exit 1
+          fi
+
       - name: Claim release tag atomically
         env:
           GH_TOKEN: ${{ github.token }}
@@ -645,6 +655,39 @@ jobs:
           bash ci/check-release-integrity.sh tag "${TAG}" "${SOURCE_SHA}"
           [ "$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" \
             --json isDraft --jq '.isDraft')" = "true" ]
+
+      - name: Verify exact draft release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.calculate-version.outputs.version }}
+          VERIFY_DIR: ${{ runner.temp }}/cerastream-release-assets
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          local_assets=(
+            dist/arm64/*.deb
+            dist/amd64/*.deb
+            dist/release/*.tar.gz
+            dist/release/*.sha256
+          )
+          if [ "${#local_assets[@]}" -eq 0 ]; then
+            echo "::error::no local release assets were selected"
+            exit 1
+          fi
+          mkdir -p "${VERIFY_DIR}"
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir "${VERIFY_DIR}"
+          downloaded_assets=("${VERIFY_DIR}"/*)
+          if [ "${#downloaded_assets[@]}" -ne "${#local_assets[@]}" ]; then
+            echo "::error::draft has ${#downloaded_assets[@]} assets; expected ${#local_assets[@]}"
+            exit 1
+          fi
+          for local_asset in "${local_assets[@]}"; do
+            remote_asset="${VERIFY_DIR}/$(basename "${local_asset}")"
+            if [ ! -f "${remote_asset}" ] || ! cmp -s "${local_asset}" "${remote_asset}"; then
+              echo "::error::draft asset $(basename "${local_asset}") is missing or byte-different"
+              exit 1
+            fi
+          done
 
       - name: Publish verified GitHub Release
         env:
