@@ -7,6 +7,7 @@ Usage:
   ci/check-release-integrity.sh source <event-ref> <event-sha> <canonical-ref>
   ci/check-release-integrity.sh tag <tag> <expected-sha>
   ci/check-release-integrity.sh version <binary> <expected-version> <expected-sha>
+  ci/check-release-integrity.sh policy <owner/repository>
 EOF
   exit 2
 }
@@ -22,6 +23,18 @@ commit_sha() {
     die "cannot resolve '${revision}' to a commit"
 }
 
+canonical_commit_sha() {
+  local revision="$1"
+  local resolved
+
+  [[ "$revision" =~ ^[0-9a-f]{40}$ ]] ||
+    die "expected a canonical 40-character lowercase commit SHA, got '${revision}'"
+  resolved="$(commit_sha "$revision")"
+  [[ "$resolved" == "$revision" ]] ||
+    die "commit SHA '${revision}' resolved unexpectedly to '${resolved}'"
+  printf '%s\n' "$resolved"
+}
+
 check_source() {
   (($# == 3)) || usage
   local event_ref="$1"
@@ -34,7 +47,7 @@ check_source() {
     die "publishing requires refs/heads/main; dispatch selected '${event_ref}'"
 
   head_sha="$(commit_sha HEAD)"
-  dispatched_sha="$(commit_sha "$event_sha")"
+  dispatched_sha="$(canonical_commit_sha "$event_sha")"
   [[ "$head_sha" == "$dispatched_sha" ]] ||
     die "checkout HEAD ${head_sha} does not equal dispatched SHA ${dispatched_sha}"
 
@@ -56,7 +69,7 @@ check_tag() {
   local built_sha
 
   tag_sha="$(commit_sha "refs/tags/${tag}")"
-  built_sha="$(commit_sha "$expected_sha")"
+  built_sha="$(canonical_commit_sha "$expected_sha")"
   [[ "$tag_sha" == "$built_sha" ]] ||
     die "tag ${tag} points at ${tag_sha}, but the artifacts were built from ${built_sha}"
 
@@ -73,13 +86,66 @@ check_version() {
   local actual
 
   [[ -x "$binary" ]] || die "version subject '${binary}' is not executable"
-  built_sha="$(commit_sha "$expected_sha")"
+  built_sha="$(canonical_commit_sha "$expected_sha")"
   expected="cerastream ${expected_version}+${built_sha:0:7}"
   actual="$($binary --version)" || die "${binary} --version failed"
   [[ "$actual" == "$expected" ]] ||
     die "binary version is '${actual}', expected '${expected}'"
 
   printf '%s\n' "$actual"
+}
+
+check_policy() {
+  (($# == 1)) || usage
+  local repository="$1"
+  local immutable
+  local ruleset_ids
+  local ruleset_id
+  local include_release_tags
+  local prevents_deletion
+  local prevents_force_update
+  local bypass_count
+
+  [[ "$repository" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] ||
+    die "invalid GitHub repository '${repository}'"
+  command -v gh >/dev/null 2>&1 || die "gh is required to verify release policy"
+
+  immutable="$(gh api "repos/${repository}/immutable-releases" --jq '.enabled')" ||
+    die "cannot read immutable-release policy for ${repository}"
+  [[ "$immutable" == "true" ]] ||
+    die "immutable releases are not enabled for ${repository}"
+
+  ruleset_ids="$(gh api "repos/${repository}/rulesets" \
+    --jq '.[] | select(.name == "Immutable release tags" and .target == "tag" and .enforcement == "active") | .id')" ||
+    die "cannot read release-tag rulesets for ${repository}"
+  [[ -n "$ruleset_ids" && "$ruleset_ids" != *$'\n'* ]] ||
+    die "${repository} must have exactly one active tag ruleset named 'Immutable release tags'"
+  ruleset_id="$ruleset_ids"
+
+  include_release_tags="$(gh api "repos/${repository}/rulesets/${ruleset_id}" \
+    --jq '.conditions.ref_name.include | index("refs/tags/v*") != null')" ||
+    die "cannot inspect release-tag ruleset ${ruleset_id}"
+  prevents_deletion="$(gh api "repos/${repository}/rulesets/${ruleset_id}" \
+    --jq '[.rules[].type] | index("deletion") != null')" ||
+    die "cannot inspect release-tag ruleset ${ruleset_id}"
+  prevents_force_update="$(gh api "repos/${repository}/rulesets/${ruleset_id}" \
+    --jq '[.rules[].type] | index("non_fast_forward") != null')" ||
+    die "cannot inspect release-tag ruleset ${ruleset_id}"
+  bypass_count="$(gh api "repos/${repository}/rulesets/${ruleset_id}" \
+    --jq '.bypass_actors | length')" ||
+    die "cannot inspect release-tag ruleset ${ruleset_id}"
+
+  [[ "$include_release_tags" == "true" ]] ||
+    die "release-tag ruleset ${ruleset_id} does not include refs/tags/v*"
+  [[ "$prevents_deletion" == "true" ]] ||
+    die "release-tag ruleset ${ruleset_id} does not prevent deletion"
+  [[ "$prevents_force_update" == "true" ]] ||
+    die "release-tag ruleset ${ruleset_id} does not prevent force updates"
+  [[ "$bypass_count" == "0" ]] ||
+    die "release-tag ruleset ${ruleset_id} has bypass actors"
+
+  printf 'immutable releases + protected release tags: %s (ruleset %s)\n' \
+    "$repository" "$ruleset_id"
 }
 
 mode="${1:-}"
@@ -90,5 +156,6 @@ case "$mode" in
   source) check_source "$@" ;;
   tag) check_tag "$@" ;;
   version) check_version "$@" ;;
+  policy) check_policy "$@" ;;
   *) usage ;;
 esac

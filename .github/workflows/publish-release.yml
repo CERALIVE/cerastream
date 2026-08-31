@@ -518,6 +518,11 @@ jobs:
           ref: ${{ needs.release-source.outputs.source_sha }}
           fetch-depth: 0
 
+      - name: Verify immutable release policy
+        env:
+          GH_TOKEN: ${{ secrets.CERALIVE_DISPATCH_TOKEN }}
+        run: bash ci/check-release-integrity.sh policy "${GITHUB_REPOSITORY}"
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -533,72 +538,131 @@ jobs:
           cp artifacts/cerastream-arm64/*.sha256 dist/release/
           cp artifacts/cerastream-amd64/*.sha256 dist/release/
 
-      - name: Create draft GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: v${{ needs.calculate-version.outputs.version }}
-          target_commitish: ${{ needs.release-source.outputs.source_sha }}
-          name: cerastream v${{ needs.calculate-version.outputs.version }}
-          draft: true
-          prerelease: ${{ needs.calculate-version.outputs.channel == 'beta' }}
-          files: |
-            dist/arm64/*.deb
-            dist/amd64/*.deb
-            dist/release/*.tar.gz
-            dist/release/*.sha256
-          body: |
-            ## cerastream v${{ needs.calculate-version.outputs.version }}
-
-            Rust SRT video encoder with dynamic bitrate control. The sole CeraLive
-            streaming engine (the legacy ceracoder was fully retired 2026-06-11 after
-            the generic boot-parity profile passed).
-
-            ### Build target
-            Built inside `debian:${{ needs.resolve-suite.outputs.suite }}-slim` on a
-            native-arch runner, so every shipped ELF links the device suite's glibc.
-            The `.deb` declares `libc6 (>= ${{ needs.resolve-suite.outputs.glibc_floor }})`.
-
-            ### Source provenance
-            Built from `${{ needs.release-source.outputs.source_sha }}` on canonical
-            `main`; this tag was verified to resolve to that exact commit before the
-            draft release was published.
-
-            ### Bundled plugin
-            The `.deb` ships the cross-built `libgstfallbackswitch.so` from
-            `gst-plugins-rs` (`${{ needs.resolve-suite.outputs.gst_plugins_rs_rev }}`) —
-            Debian ${{ needs.resolve-suite.outputs.suite }} has no
-            `gstreamer1.0-plugins-rs`. See `docs/notes/gst-plugins-packaging.md`.
-
-            ### Config migration
-            On install, the postinst migrates a legacy `/etc/ceracoder.conf` to
-            `/etc/cerastream.toml` (the original is kept) when no native config exists.
-
-            ### Debian Packages
-            | Architecture | Package |
-            |--------------|---------|
-            | ARM64 | `cerastream_${{ needs.calculate-version.outputs.version }}_arm64.deb` |
-            | AMD64 | `cerastream_${{ needs.calculate-version.outputs.version }}_amd64.deb` |
-
-            ### Installation
-            ```bash
-            sudo dpkg -i cerastream_${{ needs.calculate-version.outputs.version }}_<arch>.deb
-            sudo apt-get install -f  # Install dependencies
-            ```
-
-      - name: Verify release tag target
+      - name: Claim release tag atomically
         env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.release-source.outputs.source_sha }}
+          TAG: v${{ needs.calculate-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          created_sha="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/${TAG}" -f sha="${SOURCE_SHA}" --jq '.object.sha')"
+          if [ "${created_sha}" != "${SOURCE_SHA}" ]; then
+            echo "::error::GitHub created ${TAG} at ${created_sha}, expected ${SOURCE_SHA}"
+            exit 1
+          fi
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          bash ci/check-release-integrity.sh tag "${TAG}" "${SOURCE_SHA}"
+
+      - name: Prepare release notes
+        env:
+          VERSION: ${{ needs.calculate-version.outputs.version }}
+          SOURCE_SHA: ${{ needs.release-source.outputs.source_sha }}
+          TARGET_SUITE: ${{ needs.resolve-suite.outputs.suite }}
+          GLIBC_FLOOR: ${{ needs.resolve-suite.outputs.glibc_floor }}
+          GST_PLUGINS_RS_REV: ${{ needs.resolve-suite.outputs.gst_plugins_rs_rev }}
+          RELEASE_NOTES: ${{ runner.temp }}/cerastream-release-notes.md
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          source_sha = os.environ["SOURCE_SHA"]
+          suite = os.environ["TARGET_SUITE"]
+          glibc_floor = os.environ["GLIBC_FLOOR"]
+          plugin_revision = os.environ["GST_PLUGINS_RS_REV"]
+          notes = f"""## cerastream v{version}
+
+          Rust SRT video encoder with dynamic bitrate control. The sole CeraLive
+          streaming engine (the legacy ceracoder was fully retired 2026-06-11 after
+          the generic boot-parity profile passed).
+
+          ### Build target
+          Built inside `debian:{suite}-slim` on a native-arch runner, so every shipped
+          ELF links the device suite's glibc. The `.deb` declares
+          `libc6 (>= {glibc_floor})`.
+
+          ### Source provenance
+          Built from `{source_sha}` on canonical `main`. The release tag was claimed
+          atomically at that commit and verified before this draft was created.
+
+          ### Bundled plugin
+          The `.deb` ships the cross-built `libgstfallbackswitch.so` from
+          `gst-plugins-rs` (`{plugin_revision}`). Debian {suite} has no
+          `gstreamer1.0-plugins-rs`. See `docs/notes/gst-plugins-packaging.md`.
+
+          ### Config migration
+          On install, the postinst migrates a legacy `/etc/ceracoder.conf` to
+          `/etc/cerastream.toml` (the original is kept) when no native config exists.
+
+          ### Debian Packages
+          | Architecture | Package |
+          |--------------|---------|
+          | ARM64 | `cerastream_{version}_arm64.deb` |
+          | AMD64 | `cerastream_{version}_amd64.deb` |
+
+          ### Installation
+          ```bash
+          sudo dpkg -i cerastream_{version}_<arch>.deb
+          sudo apt-get install -f
+          ```
+          """
+          Path(os.environ["RELEASE_NOTES"]).write_text(notes, encoding="utf-8")
+          PY
+
+      - name: Create new draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ needs.calculate-version.outputs.channel }}
+          TAG: v${{ needs.calculate-version.outputs.version }}
+          RELEASE_NOTES: ${{ runner.temp }}/cerastream-release-notes.md
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::error::release ${TAG} already exists; refusing to reuse or overwrite it"
+            exit 1
+          fi
+          args=(release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag \
+            --draft --title "cerastream ${TAG}" --notes-file "${RELEASE_NOTES}")
+          if [ "${CHANNEL}" = "beta" ]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}" \
+            dist/arm64/*.deb \
+            dist/amd64/*.deb \
+            dist/release/*.tar.gz \
+            dist/release/*.sha256
+
+      - name: Verify draft release provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.release-source.outputs.source_sha }}
           TAG: v${{ needs.calculate-version.outputs.version }}
         run: |
           set -euo pipefail
           git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
           bash ci/check-release-integrity.sh tag "${TAG}" "${SOURCE_SHA}"
+          [ "$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --json isDraft --jq '.isDraft')" = "true" ]
 
       - name: Publish verified GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ needs.calculate-version.outputs.version }}
         run: gh release edit "${TAG}" --draft=false --repo "${GITHUB_REPOSITORY}"
+
+      - name: Verify published release provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.release-source.outputs.source_sha }}
+          TAG: v${{ needs.calculate-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          bash ci/check-release-integrity.sh tag "${TAG}" "${SOURCE_SHA}"
+          [ "$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --json isDraft --jq '.isDraft')" = "false" ]
 
       - name: Trigger centralized APT reindex
         uses: peter-evans/repository-dispatch@v4

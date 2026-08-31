@@ -65,17 +65,37 @@ assert_exact_line "build must checkout the validated SHA" "$build" \
   "          ref: ${expression_marker}{{ needs.release-source.outputs.source_sha }}"
 assert_fragment "build must verify the binary version and stamped SHA" "$build" \
   "bash ci/check-release-integrity.sh version"
-assert_exact_line "publish must create the tag at the built SHA" "$publish" \
-  "          target_commitish: ${expression_marker}{{ needs.release-source.outputs.source_sha }}"
-assert_exact_line "release must remain a draft until its tag is verified" "$publish" \
-  "          draft: true"
-assert_fragment "publish must verify the created tag target" "$publish" \
+assert_fragment "publish must require immutable release policy" "$publish" \
+  "bash ci/check-release-integrity.sh policy"
+assert_fragment "publish must claim the release tag atomically" "$publish" \
+  'gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs"'
+assert_fragment "publish must create a new release without action reuse semantics" "$publish" \
+  'args=(release create "${TAG}"'
+assert_fragment "draft creation must require the remotely claimed tag" "$publish" \
+  "--draft --title"
+assert_fragment "draft creation must verify the remotely claimed tag" "$publish" \
+  "--verify-tag"
+assert_fragment "publish must refuse an existing release before asset upload" "$publish" \
+  'if gh release view "${TAG}"'
+assert_fragment "publish must verify the claimed tag target" "$publish" \
   "bash ci/check-release-integrity.sh tag"
+if [[ "$(grep -c 'bash ci/check-release-integrity.sh tag' <<<"$publish")" -ne 3 ]]; then
+  fail "publish must verify the tag after claim, while draft, and after publication"
+fi
 assert_fragment "publish must expose only the verified draft" "$publish" \
   'gh release edit "${TAG}" --draft=false'
-assert_step_order "Create draft GitHub Release" "Verify release tag target"
-assert_step_order "Verify release tag target" "Publish verified GitHub Release"
-assert_step_order "Publish verified GitHub Release" "Trigger centralized APT reindex"
+if grep -Fq "softprops/action-gh-release" <<<"$publish"; then
+  fail "publish must not use release-action semantics that reuse an existing release"
+fi
+if grep -Fq -- "--clobber" <<<"$publish"; then
+  fail "publish must never overwrite an existing release asset"
+fi
+assert_step_order "Verify immutable release policy" "Claim release tag atomically"
+assert_step_order "Claim release tag atomically" "Create new draft GitHub Release"
+assert_step_order "Create new draft GitHub Release" "Verify draft release provenance"
+assert_step_order "Verify draft release provenance" "Publish verified GitHub Release"
+assert_step_order "Publish verified GitHub Release" "Verify published release provenance"
+assert_step_order "Verify published release provenance" "Trigger centralized APT reindex"
 
 if [[ ! -x "$integrity_check" ]]; then
   fail "ci/check-release-integrity.sh must exist and be executable"
@@ -131,6 +151,10 @@ else
   fi
   git -C "$fixture" restore source.txt
 
+  if run_check source refs/heads/main "${main_sha:0:7}" refs/heads/main >/dev/null 2>&1; then
+    fail "source guard must reject an abbreviated event SHA"
+  fi
+
   git -C "$fixture" tag v2026.8.7 "$main_sha"
   if ! run_check tag v2026.8.7 "$main_sha" >/dev/null 2>&1; then
     fail "tag guard must accept a tag at the built SHA"
@@ -140,6 +164,9 @@ else
   fi
   if run_check tag v2026.8.8 "$main_sha" >/dev/null 2>&1; then
     fail "tag guard must reject a missing tag"
+  fi
+  if run_check tag v2026.8.7 HEAD >/dev/null 2>&1; then
+    fail "tag guard must reject a revision expression in place of a canonical SHA"
   fi
 
   short_sha="${main_sha:0:7}"
@@ -168,6 +195,65 @@ EOF
   fi
   if run_check version "$fixture/version-good" 2026.8.6 "$main_sha" >/dev/null 2>&1; then
     fail "version guard must reject a different CalVer"
+  fi
+  if run_check version "$fixture/version-good" 2026.8.7 HEAD >/dev/null 2>&1; then
+    fail "version guard must reject a revision expression in place of a canonical SHA"
+  fi
+
+  mkdir -p "$fixture/bin"
+  cat >"$fixture/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+endpoint="${2:-}"
+query="${4:-}"
+case "$endpoint" in
+  repos/CERALIVE/cerastream/immutable-releases)
+    printf '%s\n' "${FAKE_IMMUTABLE:-true}"
+    ;;
+  repos/CERALIVE/cerastream/rulesets)
+    printf '%s\n' "${FAKE_RULESET_ID-42}"
+    ;;
+  repos/CERALIVE/cerastream/rulesets/42)
+    case "$query" in
+      *'refs/tags/v*'*) printf '%s\n' "${FAKE_INCLUDE_RELEASE_TAGS:-true}" ;;
+      *deletion*) printf '%s\n' "${FAKE_PREVENTS_DELETION:-true}" ;;
+      *non_fast_forward*) printf '%s\n' "${FAKE_PREVENTS_FORCE_UPDATE:-true}" ;;
+      *bypass_actors*) printf '%s\n' "${FAKE_BYPASS_COUNT:-0}" ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  *) exit 2 ;;
+esac
+EOF
+  chmod +x "$fixture/bin/gh"
+
+  run_policy() {
+    PATH="$fixture/bin:$PATH" "$integrity_check" policy CERALIVE/cerastream
+  }
+
+  if ! run_policy >/dev/null 2>&1; then
+    fail "policy guard must accept immutable releases plus an active no-bypass v* tag ruleset"
+  fi
+  if FAKE_IMMUTABLE=false run_policy >/dev/null 2>&1; then
+    fail "policy guard must reject mutable releases"
+  fi
+  if FAKE_RULESET_ID= run_policy >/dev/null 2>&1; then
+    fail "policy guard must reject a missing release-tag ruleset"
+  fi
+  if FAKE_INCLUDE_RELEASE_TAGS=false run_policy >/dev/null 2>&1; then
+    fail "policy guard must reject a ruleset that does not include refs/tags/v*"
+  fi
+  if FAKE_PREVENTS_DELETION=false run_policy >/dev/null 2>&1; then
+    fail "policy guard must reject deletable release tags"
+  fi
+  if FAKE_PREVENTS_FORCE_UPDATE=false run_policy >/dev/null 2>&1; then
+    fail "policy guard must reject force-updatable release tags"
+  fi
+  if FAKE_BYPASS_COUNT=1 run_policy >/dev/null 2>&1; then
+    fail "policy guard must reject release-tag protection bypass actors"
+  fi
+  if PATH="$fixture/bin:$PATH" "$integrity_check" policy invalid-repository >/dev/null 2>&1; then
+    fail "policy guard must reject an invalid GitHub repository name"
   fi
 
   build_script="$fixture/cerastream-build-script"
