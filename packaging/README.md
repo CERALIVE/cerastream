@@ -208,7 +208,9 @@ CalVer `YYYY.MINOR.PATCH`, sourced from `[workspace.package].version` in
 (`crates/cerastream/build.rs`). A release supplies the validated full commit as
 `CERASTREAM_RELEASE_SHA`; unresolved or mismatched git state fails the build, and
 the workflow checks the resulting output exactly before packaging. The same SHA is
-the explicit Git tag target, verified while the GitHub Release is still a draft.
+claimed atomically as a protected `v*` tag; an existing tag or release fails before
+asset upload. The workflow verifies the draft, publishes under immutable-release
+enforcement, then verifies the public tag again before dispatching the APT reindex.
 The immutable `v2026.8.6` split-source incident and the complete contract are in
 [`../docs/notes/release-integrity.md`](../docs/notes/release-integrity.md). The
 `gst-plugins-rs` revision for the bundled
