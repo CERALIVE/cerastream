@@ -82,7 +82,9 @@ carries one validated full SHA through every build checkout and the binary's
 refuses any existing release before the claim and again before upload. The GitHub
 Release stays draft until tag identity and every downloaded asset byte match the build;
 after publication, immutable-release enforcement and a final tag check precede APT
-dispatch. A release build can no longer fall back to
+dispatch. Container lanes persist Git trust for exactly the mounted checkout after
+`actions/checkout` restores its temporary `HOME`, then reassert that `HEAD` equals the
+validated SHA before Cargo runs. A release build can no longer fall back to
 `+unknown`. The historical `v2026.8.6` mismatch, repository policy, failure cleanup,
 and positive/negative tests are documented in
 [`docs/notes/release-integrity.md`](docs/notes/release-integrity.md).

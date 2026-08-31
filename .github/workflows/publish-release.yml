@@ -221,6 +221,14 @@ jobs:
           ref: ${{ needs.release-source.outputs.source_sha }}
           fetch-depth: 0 # build.rs stamps the short git SHA into --version
 
+      # actions/checkout writes safe.directory under a temporary HOME and restores
+      # HOME when the action exits. Persist the exact mounted workspace under the
+      # container's real HOME so Cargo build scripts can resolve the checked-out SHA.
+      - name: Persist checkout trust for build scripts
+        run: |
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          test "$(git rev-parse --verify HEAD)" = "${CERASTREAM_RELEASE_SHA}"
+
       # Containerized root: no sudo (the slim image has none, and does not need one).
       # System GStreamer dev stack for the engine and bundled fallbackswitch. The SRT
       # headers, pkg-config metadata, and runtime are installed from the
