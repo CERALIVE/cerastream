@@ -33,7 +33,7 @@ if the directive ever changes back.
   feature is the ONLY non-default feature the release build turns on; `rist` is
   **not** enabled in the shipped `.deb`.
 - `/usr/lib/<triple>/gstreamer-1.0/libgstfallbackswitch.so` — the cross-built
-  `fallbackswitch` plugin from `gst-plugins-rs`. Debian bookworm has no
+  `fallbackswitch` plugin from `gst-plugins-rs`. The target suite has no
   `gstreamer1.0-plugins-rs`, so the plugin is **bundled** rather than depended on
   (`docs/notes/gst-plugins-packaging.md`). It lands on the default
   `GST_PLUGIN_SYSTEM_PATH`, so `cerastream.service` needs no `GST_PLUGIN_PATH`.
@@ -44,9 +44,8 @@ if the directive ever changes back.
 ## Where the `.deb` is built
 
 The whole `build` matrix runs **inside `debian:${TARGET_SUITE}-slim`** on a
-native-architecture runner, not on the runner's own Ubuntu. The device rootfs is
-bookworm (glibc 2.36) and `ubuntu-latest` is 24.04 (glibc 2.39), so a natively-linked
-engine imported symbols the board could not resolve. The suite reaches the job's
+native-architecture runner, not on the runner's own Ubuntu. Linking against the
+runner can import symbols unavailable on the device. The suite reaches the job's
 `container:` through a `resolve-suite` prepare job that reads
 [`../ci/cross/target-suite.env`](../ci/cross/target-suite.env) and publishes it as a
 job **output** — GitHub selects `container:` before the first step runs, so a same-job
@@ -60,8 +59,8 @@ workflow re-spells the pin as a literal. The runners stay `ubuntu-latest` /
 ## `Depends`
 
 `libc6 (>= <GLIBC_FLOOR>)` — the glibc floor of the suite the `.deb` was built in,
-read from [`../ci/cross/target-suite.env`](../ci/cross/target-suite.env) (2.36 for
-bookworm). fpm emits **no** libc6 dependency of its own, so without this line apt
+read from [`../ci/cross/target-suite.env`](../ci/cross/target-suite.env). fpm emits
+**no** libc6 dependency of its own, so without this line apt
 will happily install an engine whose symbols the device cannot resolve, and the
 failure surfaces as a service crash-loop rather than a refused install. The release
 build additionally runs [`../ci/check-glibc-floor.sh`](../ci/check-glibc-floor.sh)
@@ -70,8 +69,8 @@ packaging, because a plugin is `dlopen`'d by GStreamer and an over-ceiling impor
 there produces no package-manager warning at all.
 
 After packaging, [`../tests/ci/deb-install-smoke.sh`](../tests/ci/deb-install-smoke.sh)
-starts a fresh native-architecture `debian:bookworm-slim` container. It installs
-the standard Bookworm dependencies and checksum-pinned CeraLive SRT artifact, then
+starts a fresh native-architecture container for the declared target suite. It
+installs the suite dependencies and checksum-pinned CeraLive SRT artifact, then
 checks `cerastream --version` plus `gst-inspect-1.0` for `fallbackswitch`,
 `interaudiosrc`, and `interaudiosink`. The UVC
 source package is absent from Debian and irrelevant to these load-only checks, so it
@@ -119,7 +118,7 @@ Build hosts also install GnuTLS development metadata because the fork's `srt.pc`
 publishes GnuTLS and Nettle as private requirements. The SRT headers and library
 still come exclusively from `libsrt1.5-ceralive`.
 
-It does **not** `Depends: gstreamer1.0-plugins-rs` (absent on bookworm; the
+It does **not** `Depends: gstreamer1.0-plugins-rs` (absent in the target suite; the
 `fallbackswitch` `.so` is bundled), and it does **not** `Depends: srtla` — the bonding
 sender is a separate unit the engine reaches over a loopback SRT socket (ADR-0001 §b),
 so it is an image-composition concern, not a package relation of this `.deb`. The engine dynamically links `libsrt.so.1.5`
@@ -206,7 +205,13 @@ closed. Wiring the image half is an `image-building-pipeline` change.
 
 CalVer `YYYY.MINOR.PATCH`, sourced from `[workspace.package].version` in
 `Cargo.toml`; the build stamps the short git SHA into `--version`
-(`crates/cerastream/build.rs`). The `gst-plugins-rs` revision for the bundled
+(`crates/cerastream/build.rs`). A release supplies the validated full commit as
+`CERASTREAM_RELEASE_SHA`; unresolved or mismatched git state fails the build, and
+the workflow checks the resulting output exactly before packaging. The same SHA is
+the explicit Git tag target, verified while the GitHub Release is still a draft.
+The immutable `v2026.8.6` split-source incident and the complete contract are in
+[`../docs/notes/release-integrity.md`](../docs/notes/release-integrity.md). The
+`gst-plugins-rs` revision for the bundled
 plugin lives in [`../ci/cross/target-suite.env`](../ci/cross/target-suite.env)
 alongside the target suite, because the plugin links that suite's GStreamer —
 `ci/check-gst-rev.sh` fails the build if the tag's minor and `GST_RUNTIME_MINOR`
