@@ -79,9 +79,10 @@ dispatch-only and grants Actions write permission only to its two quota jobs.
 Release provenance is fail-closed too. The workflow accepts only canonical `main`,
 carries one validated full SHA through every build checkout and the binary's
 `CalVer+short-SHA` stamp, atomically claims a protected Git tag at that commit, and
-refuses to reuse any existing release. The GitHub Release stays draft until tag and
-draft identity are verified; after publication, immutable-release enforcement and a
-final tag check precede APT dispatch. A release build can no longer fall back to
+refuses any existing release before the claim and again before upload. The GitHub
+Release stays draft until tag identity and every downloaded asset byte match the build;
+after publication, immutable-release enforcement and a final tag check precede APT
+dispatch. A release build can no longer fall back to
 `+unknown`. The historical `v2026.8.6` mismatch, repository policy, failure cleanup,
 and positive/negative tests are documented in
 [`docs/notes/release-integrity.md`](docs/notes/release-integrity.md).

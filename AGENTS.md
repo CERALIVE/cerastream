@@ -312,9 +312,11 @@ cannot resolve that exact commit, and `ci/check-release-integrity.sh version` re
 the binary's CalVer + short SHA to match before packaging. Publication first requires
 GitHub immutable releases plus the active, no-bypass `Immutable release tags` ruleset
 covering `refs/tags/v*`. The create-reference API atomically claims the tag at the
-built SHA and fails if it already exists; `gh release create --verify-tag --draft`
-refuses an existing release rather than reusing or overwriting it. Tag + release state
-are checked while draft and again after publication, immediately before APT dispatch.
+built SHA and fails if it already exists. Existing releases are refused BEFORE that
+claim and again immediately before `gh release create --verify-tag --draft`, so no
+concurrent release is reused or overwritten. Every draft asset is downloaded and
+byte-compared with its local source before publication. Tag + release state are checked
+while draft and again after publication, immediately before APT dispatch.
 Historical `v2026.8.6` is deliberately not moved: its tag and artifacts came from
 different commits, so `2026.8.7` is the first release eligible under this guard.
 Incident, failure cleanup, and verification record:

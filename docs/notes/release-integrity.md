@@ -63,14 +63,16 @@ Publication requires two repository policies, both enabled on 2026-08-31:
   covers `refs/tags/v*` and prevents deletion or force updates from the moment a
   release tag is created.
 
-The workflow verifies both policies before mutating GitHub. It then claims the
-tag with GitHub's create-reference API, an atomic operation that fails if the tag
-already exists, and fetches and peels it back to `source_sha`. Draft creation uses
-`gh release create --verify-tag --draft` and first refuses any existing draft or
-published release, so it cannot reuse a release or overwrite its assets. The tag
-and draft are verified again before publication. After publication, the workflow
-verifies the now-immutable tag and public release immediately before triggering
-the centralized APT reindex.
+The workflow verifies both policies before mutating GitHub and refuses an existing
+draft or published release before claiming any tag. It then claims the tag with
+GitHub's create-reference API, an atomic operation that fails if the tag already
+exists, and fetches and peels it back to `source_sha`. Draft creation uses
+`gh release create --verify-tag --draft` and repeats the existing-release refusal
+immediately before upload, so a concurrent creator cannot be reused or overwritten.
+The workflow downloads the complete draft asset set and requires every file to be
+present and byte-identical to the locally built package, archive, or checksum before
+publication. After publication, it verifies the now-immutable tag and public release
+immediately before triggering the centralized APT reindex.
 
 A failure after the atomic tag claim remains fail-closed but may leave a protected
 tag or draft release. Do not rerun around it: inspect the failed run and draft
