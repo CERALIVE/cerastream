@@ -135,6 +135,21 @@ assert_mutation_fails() {
         "$case_dir/.github/workflows/publish-release.yml"
       expected="refuse an existing release before asset upload"
       ;;
+    no-preclaim-release-refusal)
+      sed -i '0,/if gh release view "${TAG}"/{/if gh release view "${TAG}"/d;}' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="refuse an existing release before tag claim and again before upload"
+      ;;
+    no-draft-asset-download)
+      sed -i 's|gh release download "${TAG}"|echo draft-download-removed|' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="download the draft assets for verification"
+      ;;
+    no-draft-asset-byte-check)
+      sed -i 's|cmp -s "${local_asset}" "${remote_asset}"|true|' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="byte-compare every downloaded draft asset"
+      ;;
     missing-final-tag-verification)
       sed -i '/^      - name: Verify published release provenance$/,/^      - name: Trigger centralized APT reindex$/ s|bash ci/check-release-integrity.sh tag|echo final-tag-check-removed|' \
         "$case_dir/.github/workflows/publish-release.yml"
@@ -186,6 +201,9 @@ assert_mutation_fails missing-release-policy
 assert_mutation_fails non-atomic-release-tag
 assert_mutation_fails reusable-release-creation
 assert_mutation_fails existing-release-not-refused
+assert_mutation_fails no-preclaim-release-refusal
+assert_mutation_fails no-draft-asset-download
+assert_mutation_fails no-draft-asset-byte-check
 assert_mutation_fails missing-final-tag-verification
 assert_mutation_fails policy-allows-bypass
 
