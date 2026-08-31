@@ -12,14 +12,18 @@ assert_mutation_fails() {
   local expected=""
   local output
 
-  mkdir -p "$case_dir/.github/workflows" "$case_dir/tests/ci" "$case_dir/ci/cross"
+  mkdir -p "$case_dir/.github/workflows" "$case_dir/tests/ci" "$case_dir/ci/cross" \
+    "$case_dir/crates/cerastream"
   cp "$root"/.github/workflows/*.yml "$case_dir/.github/workflows/"
   cp "$root/tests/ci/workflow-cache-contract.sh" "$case_dir/tests/ci/"
   cp "$root/tests/ci/release-container-contract.py" "$case_dir/tests/ci/"
   cp "$root/tests/ci/gst-plugins-rs-checkout-contract.sh" "$case_dir/tests/ci/"
   cp "$root/tests/ci/release-cache-budget-contract.sh" "$case_dir/tests/ci/"
   cp "$root/tests/ci/actions-cache-quota-contract.sh" "$case_dir/tests/ci/"
+  cp "$root/tests/ci/release-integrity-contract.sh" "$case_dir/tests/ci/"
   cp "$root/tests/ci/fake-gh-cache.sh" "$case_dir/tests/ci/"
+  cp "$root/ci/check-release-integrity.sh" "$case_dir/ci/"
+  cp "$root/crates/cerastream/build.rs" "$case_dir/crates/cerastream/"
   cp "$root/ci/prepare-gst-plugins-rs-checkout.sh" "$case_dir/ci/" 2>/dev/null || true
   cp "$root/ci/enforce-release-cache-budget.sh" "$case_dir/ci/" 2>/dev/null || true
   cp "$root/ci/enforce-actions-cache-quota.sh" "$case_dir/ci/" 2>/dev/null || true
@@ -77,7 +81,7 @@ assert_mutation_fails() {
       expected="container image must be"
       ;;
     build-without-resolve-suite)
-      sed -i 's|^    needs: \[resolve-suite, calculate-version, cache-maintenance\]$|    needs: [calculate-version, cache-maintenance]|' \
+      sed -i 's|^    needs: \[release-source, resolve-suite, calculate-version, cache-maintenance\]$|    needs: [release-source, calculate-version, cache-maintenance]|' \
         "$case_dir/.github/workflows/publish-release.yml"
       expected="must wait for pre-build cache maintenance"
       ;;
@@ -95,6 +99,26 @@ assert_mutation_fails() {
       sed -i '/^    if: \${{ inputs.publish }}$/d' \
         "$case_dir/.github/workflows/publish-release.yml"
       expected="must be gated on the \`publish\` input"
+      ;;
+    noncanonical-release-source)
+      sed -i 's|bash ci/check-release-integrity.sh source|echo source-check-removed|' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="source-identity guard"
+      ;;
+    unbound-release-tag)
+      sed -i '/^          target_commitish: /d' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="create the tag at the built SHA"
+      ;;
+    ambiguous-release-version)
+      sed -i '/bash ci\/check-release-integrity.sh version/,+1d' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="verify the binary version"
+      ;;
+    permissive-release-build-script)
+      sed -i '/let expected = env::var(RELEASE_SHA_ENV)/c\    let expected: Option<String> = None;' \
+        "$case_dir/crates/cerastream/build.rs"
+      expected="build.rs must reject a release SHA"
       ;;
     *)
       echo "unknown mutation: $name" >&2
@@ -130,6 +154,10 @@ assert_mutation_fails build-without-resolve-suite
 assert_mutation_fails fpm-without-libc-floor
 assert_mutation_fails glibc-gate-skips-the-plugin
 assert_mutation_fails ungated-publish
+assert_mutation_fails noncanonical-release-source
+assert_mutation_fails unbound-release-tag
+assert_mutation_fails ambiguous-release-version
+assert_mutation_fails permissive-release-build-script
 
 if ((${#failures[@]} > 0)); then
   printf 'mutations unexpectedly passed:\n' >&2
