@@ -239,7 +239,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     ));
 
     let loop_origin = Instant::now();
-    let mut last_ping: Option<Instant> = None;
+    let mut watchdog_schedule = watchdog::WatchdogSchedule::new();
     while !term.load(Ordering::Relaxed) {
         if let Some(after) = stall_after_ms {
             if loop_origin.elapsed().as_millis() as u64 >= after && !stall.is_engaged() {
@@ -248,16 +248,16 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
             }
         }
 
-        let due = last_ping.is_none_or(|t| t.elapsed() >= ping_interval);
-        if due {
-            if stall.is_engaged() {
+        let stall_engaged = stall.is_engaged();
+        let ping_eligible = !stall_engaged && engine.watchdog_healthy();
+        if watchdog_schedule.should_attempt(loop_origin.elapsed(), ping_interval, ping_eligible) {
+            if stall_engaged {
                 eprintln!("WATCHDOG withheld: stall-injected (boot-parity CHECK 3 test hook)");
-            } else if engine.watchdog_healthy() {
+            } else if ping_eligible {
                 let _ = notifier.notify(State::Watchdog);
             } else {
                 eprintln!("WATCHDOG withheld: frames-not-advancing (streaming stalled)");
             }
-            last_ping = Some(Instant::now());
         }
         // No egress work runs here (ADR-0009 §7.6): reconnect and replay live on
         // the session's exclusive egress worker, so this thread never sits behind

@@ -10,11 +10,12 @@
 //! socket come up. `WATCHDOG=1` is a SEPARATE signal, pet only while frames are
 //! advancing during a live stream (the zombie-encode gate from
 //! `frame_liveness.c`); an idle daemon is always watchdog-healthy. All decision
-//! functions here are PURE — `now_ms` is injected — so the gating is unit-tested
+//! functions here take injected clock values, so the gating is unit-tested
 //! deterministically without systemd or a real clock.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use cerastream_core::liveness::FrameLiveness;
 
@@ -50,6 +51,47 @@ pub fn ping_interval_ms(default_ms: u64, watchdog_usec: Option<u64>) -> u64 {
     match watchdog_usec {
         Some(usec) if usec > 0 => default_ms.min((usec / 2) / 1000).max(1),
         _ => default_ms.max(1),
+    }
+}
+
+/// Monotonic watchdog-attempt scheduler.
+///
+/// Withheld attempts retain the normal cadence so a stalled stream cannot spam
+/// the journal. A transition back to an eligible state bypasses that cadence so
+/// an acknowledged stop can pet systemd immediately after the engine becomes
+/// watchdog-healthy while idle.
+#[derive(Debug, Default)]
+pub(crate) struct WatchdogSchedule {
+    last_attempt: Option<Duration>,
+    was_ping_eligible: Option<bool>,
+}
+
+impl WatchdogSchedule {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last_attempt: None,
+            was_ping_eligible: None,
+        }
+    }
+
+    pub(crate) fn should_attempt(
+        &mut self,
+        now: Duration,
+        interval: Duration,
+        ping_eligible: bool,
+    ) -> bool {
+        let recovered = self.was_ping_eligible == Some(false) && ping_eligible;
+        self.was_ping_eligible = Some(ping_eligible);
+
+        let cadence_elapsed = match self.last_attempt {
+            Some(last_attempt) => now.saturating_sub(last_attempt) >= interval,
+            None => true,
+        };
+        let should_attempt = recovered || cadence_elapsed;
+        if should_attempt {
+            self.last_attempt = Some(now);
+        }
+        should_attempt
     }
 }
 
@@ -137,6 +179,22 @@ pub fn tick(liveness: &FrameLiveness, stall: &StallHook, now_ms: u64) -> Tick {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_withheld_attempt_does_not_delay_the_first_recovery_notification() {
+        let interval = Duration::from_secs(30);
+        let mut schedule = WatchdogSchedule::new();
+
+        assert!(schedule.should_attempt(Duration::ZERO, interval, true));
+        assert!(schedule.should_attempt(interval, interval, false));
+        assert!(schedule.should_attempt(interval * 2, interval, false));
+        assert!(!schedule.should_attempt(interval * 2 + Duration::from_secs(1), interval, false,));
+        assert!(
+            schedule.should_attempt(interval * 2 + Duration::from_secs(7), interval, true,),
+            "an idle recovery must notify before the withheld attempt's cadence expires",
+        );
+    }
 
     #[test]
     fn ready_requires_control_plane_bound_and_healthy() {
