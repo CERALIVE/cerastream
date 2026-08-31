@@ -33,7 +33,10 @@ ADR-0005. **An idle daemon is fully ready.** Readiness deliberately does NOT wai
 for a live stream: a non-streaming device must reach `active` at boot so systemd
 ordering (`After=network-online.target srtla-send.service`) and the control socket
 come up. `WATCHDOG=1` is a separate, streaming-stall signal (frame-liveness gated);
-it does not affect readiness and an idle daemon is always watchdog-healthy.
+it does not affect readiness and an idle daemon is always watchdog-healthy. Withheld
+attempts stay on the configured cadence, but the first unhealthy→healthy transition
+bypasses that cadence and notifies immediately. An acknowledged stop therefore cannot
+reach idle and still lose to the stalled stream's existing systemd deadline.
 
 ## Connect-error codes → which window is in play
 
