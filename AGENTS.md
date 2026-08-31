@@ -317,6 +317,10 @@ claim and again immediately before `gh release create --verify-tag --draft`, so 
 concurrent release is reused or overwritten. Every draft asset is downloaded and
 byte-compared with its local source before publication. Tag + release state are checked
 while draft and again after publication, immediately before APT dispatch.
+Container lanes also persist `safe.directory` for exactly `GITHUB_WORKSPACE` after
+`actions/checkout` restores its temporary `HOME`, then prove `HEAD` still equals the
+validated SHA before invoking Cargo; otherwise `build.rs` cannot inspect the mounted
+checkout even though checkout itself succeeded.
 Historical `v2026.8.6` is deliberately not moved: its tag and artifacts came from
 different commits, so `2026.8.7` is the first release eligible under this guard.
 Incident, failure cleanup, and verification record:

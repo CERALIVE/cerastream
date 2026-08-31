@@ -56,6 +56,12 @@ SHA mismatch, is a build error in release mode. The built binary must report
 exactly `cerastream <workspace-version>+<source-sha[0:7]>`; `+unknown`, a stale
 CalVer, or a different SHA all fail before packaging.
 
+The build lanes run in job containers. `actions/checkout` adds the mounted workspace
+to Git's `safe.directory` list under a temporary `HOME`, then restores `HOME` when the
+action exits. The workflow therefore persists trust for exactly `GITHUB_WORKSPACE`
+under the container's real home and immediately proves `HEAD == source_sha` before
+Cargo runs. Without that step, `build.rs` cannot read the otherwise-correct checkout.
+
 Publication requires two repository policies, both enabled on 2026-08-31:
 
 - immutable releases, which lock a published release's tag and assets;
