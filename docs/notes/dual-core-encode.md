@@ -612,6 +612,64 @@ by patching.
 
 ---
 
+## Amendment (2026-08-31): Route B is accepted, for reasons other than `auto_tile`
+
+Everything above this line stands as written and is deliberately unmodified. One thing
+it says has since changed: **Route B in c.3 — fork, rebuild `gstreamer1.0-rockchip1`,
+republish, repin the manifest — has been ACCEPTED**, by the `gstreamer-rockchip-fork`
+effort. The resulting repository is
+[CERALIVE/gstreamer-rockchip](https://github.com/CERALIVE/gstreamer-rockchip), which
+ships `gstreamer1.0-rockchip-ceralive`.
+
+Read that as a change of premises, not a change of verdict. Nothing here re-opens
+`auto_tile`: it is still a latency lever at a resolution unlikely to show one (a.5,
+c.4), the measurement demanded in c.4 has still not been taken, and the c.5 conformance
+gate is still owed by anyone who wants the property. What moved is the **cost** side of
+c.6. Route B was rejected as "highest blast radius" because it meant taking on an
+ABI-match burden and a republish pipeline for the sake of one property. That burden was
+taken on anyway, for three reasons that have nothing to do with tiling:
+
+- **First-party control over the RK3588 MPP plugin.** The board's encode and decode path
+  ran on a third-party binary we could neither patch nor time. Every defect found in it —
+  including the preview-tee allocator loss recorded in
+  [`rk3588-mpp-tee-allocation.md`](rk3588-mpp-tee-allocation.md), which this note's own
+  c.3 had no route to fix — was blocked on somebody else's release cadence.
+- **A verified fix ledger, not a patch pile.** The fork carries 23 first-party bug fixes
+  plus verified upstream cherry-picks, each one independently reviewed and recorded in
+  the repository's `docs/fix-audit.md`. That ledger is what makes the ongoing ABI and
+  security ownership c.6 warns about tractable rather than open-ended.
+- **GStreamer 1.26 / Debian trixie.** The device moved to trixie, and radxa's
+  `gstreamer1.0-rockchip1` 1.14-4 predates trixie support entirely — it is a bookworm
+  pool build against GStreamer 1.22. The fork builds and tests against both 1.22 and
+  1.26. This alone would have forced the question; `auto_tile` did not.
+
+**The rollback lever c.3 asked for exists, and it is one line.** The device image is
+designed to consume the fork through a URL + SHA-256 swap of the existing
+`gstreamer1.0-rockchip1` row in `image-building-pipeline`'s
+`manifests/rk3588-userspace-deb-versions.txt`, with the original radxa row preserved
+directly above it, commented out. Same row, same platform layer, same fetch mechanism —
+reverting is uncommenting one line. That also answers the "hardest unresolved question"
+c.3 left open: there is no registry collision to settle, because this is a package
+*replacement* in the platform layer rather than a second `.so` shadowing an
+apt-installed one, and it is the reason Route B became cheaper than the Route C this
+note preferred.
+
+**Not yet true, as of this note's date:** that pin swap has not landed. The manifest
+still names radxa 1.14-4, and no device image has been built or flashed carrying the
+first-party package. Route B is accepted and the fork exists; the image consuming it is
+pending. Do not read this amendment as shipped reality — check the manifest.
+
+One concrete thing gates that swap, and it is worth knowing before anyone flips the row
+early. The fork's encoder element spells its runtime bitrate property `bitrate`, with
+`bitrate-min`/`bitrate-max`; this repo's RK3588 HAL profile still binds the OLD radxa
+spelling `bps` (`profiles/mod.rs`, `gobject_property`). GLib does not error on a write to
+a property an element does not have — it warns and no-ops — so pinning the fork ahead of
+that rename would leave the 20 ms bitrate loop silently writing into nothing, and the
+adaptive bonded bitrate would stop adapting with no failure anywhere to see it. The rename
+ships from this repo, in its own release, before the pin moves.
+
+---
+
 ## Cross-references
 
 | Topic | Where |
@@ -621,3 +679,4 @@ by patching.
 | Board bottleneck profile — the encoder is not the hot spot | [`perf-register.md`](perf-register.md) |
 | Hardware-gated validation policy (never promote a gated claim) | [`hardware-validation.md`](hardware-validation.md) |
 | The pinned `gstreamer1.0-rockchip1` artefact (read-only) | `image-building-pipeline/v2/manifests/rk3588-userspace-deb-versions.txt` |
+| The accepted Route-B fork and its fix ledger (2026-08-31 amendment) | [CERALIVE/gstreamer-rockchip](https://github.com/CERALIVE/gstreamer-rockchip) |
