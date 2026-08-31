@@ -105,11 +105,6 @@ assert_mutation_fails() {
         "$case_dir/.github/workflows/publish-release.yml"
       expected="source-identity guard"
       ;;
-    unbound-release-tag)
-      sed -i '/^          target_commitish: /d' \
-        "$case_dir/.github/workflows/publish-release.yml"
-      expected="create the tag at the built SHA"
-      ;;
     ambiguous-release-version)
       sed -i '/bash ci\/check-release-integrity.sh version/,+1d' \
         "$case_dir/.github/workflows/publish-release.yml"
@@ -119,6 +114,36 @@ assert_mutation_fails() {
       sed -i '/let expected = env::var(RELEASE_SHA_ENV)/c\    let expected: Option<String> = None;' \
         "$case_dir/crates/cerastream/build.rs"
       expected="build.rs must reject a release SHA"
+      ;;
+    missing-release-policy)
+      sed -i 's|bash ci/check-release-integrity.sh policy|echo policy-check-removed|' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="require immutable release policy"
+      ;;
+    non-atomic-release-tag)
+      sed -i 's|gh api --method POST|echo atomic-tag-claim-removed|' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="claim the release tag atomically"
+      ;;
+    reusable-release-creation)
+      sed -i 's|args=(release create|args=(release upload|' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="create a new release without action reuse semantics"
+      ;;
+    existing-release-not-refused)
+      sed -i '/if gh release view "${TAG}"/d' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="refuse an existing release before asset upload"
+      ;;
+    missing-final-tag-verification)
+      sed -i '/^      - name: Verify published release provenance$/,/^      - name: Trigger centralized APT reindex$/ s|bash ci/check-release-integrity.sh tag|echo final-tag-check-removed|' \
+        "$case_dir/.github/workflows/publish-release.yml"
+      expected="verify the tag after claim, while draft, and after publication"
+      ;;
+    policy-allows-bypass)
+      sed -i 's/  \[\[ "$bypass_count" == "0" \]\] ||/  true ||/' \
+        "$case_dir/ci/check-release-integrity.sh"
+      expected="policy guard must reject release-tag protection bypass actors"
       ;;
     *)
       echo "unknown mutation: $name" >&2
@@ -155,9 +180,14 @@ assert_mutation_fails fpm-without-libc-floor
 assert_mutation_fails glibc-gate-skips-the-plugin
 assert_mutation_fails ungated-publish
 assert_mutation_fails noncanonical-release-source
-assert_mutation_fails unbound-release-tag
 assert_mutation_fails ambiguous-release-version
 assert_mutation_fails permissive-release-build-script
+assert_mutation_fails missing-release-policy
+assert_mutation_fails non-atomic-release-tag
+assert_mutation_fails reusable-release-creation
+assert_mutation_fails existing-release-not-refused
+assert_mutation_fails missing-final-tag-verification
+assert_mutation_fails policy-allows-bypass
 
 if ((${#failures[@]} > 0)); then
   printf 'mutations unexpectedly passed:\n' >&2
