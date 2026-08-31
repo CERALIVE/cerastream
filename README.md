@@ -107,7 +107,10 @@ and a `start` resolves real hardware on the first call; bounded at 2 s, never bl
 boot), and pets `WATCHDOG=1` on a fixed cadence **gated on frame
 liveness** while streaming (the zombie-encode detector in
 [`crates/cerastream-core/src/liveness.rs`](crates/cerastream-core/src/liveness.rs),
-ported from `ceracoder/src/gst/frame_liveness.c`) — always healthy while idle. On
+ported from `ceracoder/src/gst/frame_liveness.c`) — always healthy while idle.
+Withheld attempts remain rate-limited to the normal cadence, but the first transition
+back to watchdog-healthy bypasses that cadence and pets systemd immediately. This keeps
+an acknowledged stream stop from inheriting the previous stalled stream's deadline. On
 `SIGTERM` it tears down in order (IPC stop → pipeline NULL → transport close →
 `STOPPING=1`) and exits 0. When frame production stalls mid-stream the ping is withheld,
 so systemd — the sole restart authority — kills and respawns the process; a `kill -9`
@@ -491,6 +494,7 @@ part of graph identity (see `crates/cerastream-core/src/graph/signature.rs`).
 | [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) | UVC/DJI H.264 source: consume `libuvch264src` as a dependency |
 | [`docs/notes/source-id-vocabulary.md`](docs/notes/source-id-vocabulary.md) | VideoSource-id vocabulary: why the engine rejected its own advertised ids, and the alias table that fixes it |
 | [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) | Per-platform encoder validation matrix + aarch64 cross-compile + hardware-gated runbooks |
+| [`docs/notes/rk3588-mpp-tee-allocation.md`](docs/notes/rk3588-mpp-tee-allocation.md) | Orange Pi preview-tee allocator loss: disproven stride-env workaround and plugin follow-up contract |
 | [`docs/notes/store-and-forward.md`](docs/notes/store-and-forward.md) | Store-and-forward design: attach point, discontinuity handling, `/data` bounds, config flag, replay validation |
 | [`docs/notes/gst-plugins-packaging.md`](docs/notes/gst-plugins-packaging.md) | `fallbackswitch`/gst-plugins-rs packaging decision (ship the `.so` in the cerastream `.deb`) |
 | [`docs/notes/ci-cache-contract.md`](docs/notes/ci-cache-contract.md) | CI dependency-store and build-cache contract |

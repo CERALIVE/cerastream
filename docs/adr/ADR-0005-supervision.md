@@ -33,6 +33,14 @@ production stalls mid-stream, the ping is withheld; systemd kills and respawns t
 process after `WatchdogSec=90`. The engine is always healthy while idle (no stream
 running), so idle periods never trigger a watchdog kill.
 
+The run loop observes watchdog eligibility on every supervision tick. Attempts made
+while unhealthy retain the configured cadence so a stalled stream cannot flood the
+journal, but the first transition back to healthy bypasses that cadence and sends
+`WATCHDOG=1` immediately. This recovery edge is load-bearing: an acknowledged `stop`
+makes the engine healthy by removing the session, but does not otherwise wake a
+cadence anchored to the last withheld attempt. Waiting for that cadence can let
+systemd's unchanged deadline expire while the process is already idle.
+
 ### Part 2 — in-process reconnect on transport send failure (robustness pass, 2026-06-19)
 
 **Before:** when the appsink callback's `tx.send()` returned `Err`, the engine returned
