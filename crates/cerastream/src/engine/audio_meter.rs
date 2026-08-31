@@ -514,6 +514,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Card {
         NeverTriggers,
+        StopsAfterFirstLevel,
         ZeroChannels,
         Producing,
         StaleAfterReopen,
@@ -535,6 +536,7 @@ mod tests {
         level_polls: Rc<Cell<usize>>,
         reopened: bool,
         live_instances: Rc<Cell<usize>>,
+        delivered_once: bool,
     }
 
     impl MeterSidecar for FakeSidecar {
@@ -560,6 +562,11 @@ mod tests {
             }
             match self.card {
                 Card::NeverTriggers | Card::ReadyOnSecondRealization => None,
+                Card::StopsAfterFirstLevel if self.delivered_once => None,
+                Card::StopsAfterFirstLevel => {
+                    self.delivered_once = true;
+                    Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
+                }
                 Card::ZeroChannels => Some(AudioLevel::new(0, Vec::new(), Vec::new())),
                 Card::Producing => Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0])),
                 Card::StaleAfterReopen if self.reopened => None,
@@ -626,6 +633,7 @@ mod tests {
                 level_polls: Rc::clone(&self.level_polls),
                 reopened: false,
                 live_instances: Rc::clone(&self.live_instances),
+                delivered_once: false,
             })
         }
     }
@@ -1457,6 +1465,32 @@ mod tests {
         assert!(
             events.iter().any(is_unavailable),
             "a card that never delivers must be reported unavailable, got {events:?}"
+        );
+    }
+
+    /// The live-board scheduling failure after the source had already proved itself:
+    /// the PipeWire proxy remains connected/open but stops receiving process callbacks.
+    /// A one-time delivery must not exempt that proxy from every future delivery window.
+    #[test]
+    fn a_pipewire_proxy_that_delivered_then_lost_scheduling_is_retried_and_parked_honestly() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-hdmi", "hdmirx")], t0);
+        let factory = FakeFactory::default().with("hw:CARD=hdmirx", Card::StopsAfterFirstLevel);
+        let (mut meter, opened) = meter_with_backend(factory, AudioBackend::Pipewire);
+
+        // Given a connected proxy that delivers once and then receives no callbacks.
+        // When the coordinator advances beyond both delivery-confirmation windows.
+        let events = run(&mut meter, &registry, t0);
+
+        // Then it performs exactly one fresh-proxy retry and states unavailability.
+        assert_eq!(
+            *opened.borrow(),
+            vec!["hw:CARD=hdmirx".to_string(), "hw:CARD=hdmirx".to_string()],
+            "a once-working proxy that stops callbacks still receives exactly one fresh-proxy retry"
+        );
+        assert!(
+            events.iter().any(is_unavailable),
+            "two connected proxies that stop delivering must park honestly, got {events:?}"
         );
     }
 

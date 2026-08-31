@@ -1,5 +1,5 @@
 //! Delivery-confirmation demotion (ADR-0007 §10): the judgement that a candidate
-//! whose sidecar owns its capture source without ever producing a sample is not
+//! whose sidecar owns its capture source without producing fresh samples is not
 //! metering, and the bounded re-arm that lets such a card back in.
 //!
 //! Split out of [`super`] alongside [`super::reservation`] so the coordinator keeps
@@ -14,8 +14,8 @@ use crate::engine::meter_select::MeterTarget;
 
 use super::{AudioMeter, SidecarFactory};
 
-/// How long a candidate may own the sidecar source without delivering a single
-/// sample before it is demoted. Generous enough for a slow USB card to start (the
+/// How long a candidate may own the sidecar source without a fresh sample before
+/// it is demoted. Generous enough for a slow USB card to start (the
 /// sidecar's own open budget is 1500 ms) and short enough that an operator sees the
 /// meter settle on a working card within a couple of seconds of boot or hotplug.
 const SILENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
@@ -46,13 +46,17 @@ impl<S: MeterSidecar> Live<S> {
         }
     }
 
-    /// The card opened but was never triggered: it has held the handle for the whole
-    /// probe window without ever delivering a sample.
+    /// The card has held the handle for the whole probe window without a delivery.
     fn is_untriggered(&self, now: Instant) -> bool {
-        !self.host.has_produced_level()
-            && self
-                .owning_since
-                .is_some_and(|since| now.saturating_duration_since(since) >= SILENT_PROBE_WINDOW)
+        let Some(owning_since) = self.owning_since else {
+            return false;
+        };
+        let delivery_floor = self
+            .host
+            .last_sidecar_delivery()
+            .filter(|delivered| *delivered >= owning_since)
+            .unwrap_or(owning_since);
+        now.saturating_duration_since(delivery_floor) >= SILENT_PROBE_WINDOW
     }
 }
 
