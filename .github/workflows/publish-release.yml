@@ -371,8 +371,9 @@ jobs:
           # Depends: the libc floor of the suite this was built in — fpm emits no
           # libc6 dependency of its own, so without it apt would happily install an
           # engine whose symbols the device cannot resolve, and the failure would
-          # surface as a service crash-loop instead of a refused install. Plus srtla +
-          # the UVC/DJI source element by its published Debian package name
+          # surface as a service crash-loop instead of a refused install. The bonding
+          # sender is separate and is not a Debian package dependency. The UVC/DJI
+          # source element is named by its published Debian package name
           # `gstreamer1.0-libuvch264src` (the GStreamer-plugin convention emitted by
           # gstlibuvch264src's publish-release.yml — NOT the repo name, which no
           # package provides) + the GStreamer runtime the live graph needs: -bad
