@@ -249,12 +249,12 @@ program-sink/delay), not the ceracoder magic element names. The builder covers e
 source the TS `PipelineBuilder` lists; audio codec support is recorded in
 [`docs/CRATES.md`](docs/CRATES.md) ("Audio codec support (v1)").
 
-On RK3588, capture normalization resolves the RGA2 V4L2 converter by its live
-kernel identity (`rockchip-rga` / `rga2`) and then uses the GStreamer factory bound
-to that endpoint. It never assumes generic `v4l2convert` or a particular
-`v4l2videoNconvert` suffix: kernel 7.2 added RGA3 endpoints, making factory discovery
-order and `/dev/videoN` numbering unsafe identifiers. The dmabuf path and NV12
-encoder-facing caps are unchanged; other platforms retain software I420.
+On RK3588, capture normalization probes each V4L2 converter's live identity and
+M2M-input format list. It prefers RGA3 only when that endpoint no longer advertises
+two-plane NV16M; otherwise it uses RGA2. It never assumes generic `v4l2convert` or a
+particular `v4l2videoNconvert` suffix, and automatically promotes RGA3 when the
+kernel makes it safe. The dmabuf path and NV12 encoder-facing caps are unchanged;
+other platforms retain software I420.
 
 **Same-codec passthrough (Todo 16).** A compressed UVC capture whose codec matches
 the requested output can be muxed straight through with **no decoder and no encoder**

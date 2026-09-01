@@ -864,7 +864,7 @@ registry never changing. Each link fails red when its half of the fix is removed
 
 Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §6.
 
-## RK3588 HDMI NORMALIZATION SELECTS RGA2 BY IDENTITY (2026-08-31) [EXISTS]
+## RK3588 HDMI NORMALIZATION PREFERS SAFE RGA3, FALLS BACK TO RGA2 (2026-09-01) [EXISTS]
 
 The mainline 7.2 kernel exposes RGA3-core0/core1 as V4L2 M2M endpoints in addition
 to RGA2. GStreamer's generic `v4l2convert` factory belongs to the first converter
@@ -872,14 +872,20 @@ discovered at plugin-scan time, so it moved from RGA2 to RGA3-core0 without any
 cerastream graph change. RGA3 advertises two-plane NV16M; GStreamer prefers it, but
 HDMI-RX supplies one contiguous NV16 dma-buf, producing `Got 1 dmabuf but needed 2`.
 
-The RK3588 HAL now declares a V4L2 converter identity (`driver=rockchip-rga`,
-`card=rga2`) rather than a factory literal. `engine/capture_converter.rs` enumerates
-the registered V4L2 converter factories once, reads each factory's actual `device`
-property, reads that endpoint's authoritative `VIDIOC_QUERYCAP` driver/card pair,
-and selects the matching factory through the pure
-`graph::device_selection::resolve_converter_factory` seam. Factory names and
-`/dev/videoN` suffixes are outputs of the probe, never assumptions; a missing RGA2
-match fails the leg build rather than silently returning to generic RGA3.
+The RK3588 HAL declares a typed preference: driver `rockchip-rga`, preferred card
+prefix `rga3`, unsafe format `Nv16M`, exact fallback card `rga2`. The engine enumerates
+the registered V4L2 converter factories once, reads each factory's actual `device`,
+gets its authoritative driver/card through `VIDIOC_QUERYCAP`, and enumerates the
+M2M-input side with `VIDIOC_ENUM_FMT` / `VIDEO_OUTPUT_MPLANE`. The UAPI fourcc is
+`V4L2_PIX_FMT_NV16M = v4l2_fourcc('N','M','1','6')` (`NM16`, `0x36314d4e`).
+
+`resolve_preferred_converter_factory` chooses an RGA3 endpoint only when that exact
+endpoint does NOT advertise NV16M; otherwise it resolves the exact RGA2 fallback.
+The earlier pure `resolve_converter_factory(driver, card, …)` remains unchanged.
+Factory names and `/dev/videoN` suffixes are probe outputs, never assumptions. On
+the current v7.2 board, RGA3 advertises NM16 and the engine logs selection of
+`v4l2video1convert` (`/dev/video1`, RGA2, `advertises_nv16m=false`). Once the kernel
+removes NM16 from RGA3's OUTPUT formats, the same binary selects RGA3 automatically.
 
 Only converter selection changed. Source `io-mode=dmabuf`, converter
 `output-io-mode=dmabuf-import`/`capture-io-mode=dmabuf`, and encoder-facing NV12

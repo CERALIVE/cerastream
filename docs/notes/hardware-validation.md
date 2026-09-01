@@ -393,6 +393,16 @@ one-plane NV16 (4:2:2). The start could not reach PLAYING because the installed
 drift is independent of converter selection and was not changed in this capture-only
 fix. Therefore this recheck does not add a new end-to-end H.264 pass.
 
+**Forward-compatible policy recheck (2026-09-01) — PASS.** The same probe now also
+enumerates `VIDEO_OUTPUT_MPLANE` formats. On the unchanged v7.2 board, RGA3
+(`/dev/video0`) advertised `NM16` (`V4L2_PIX_FMT_NV16M`) while RGA2 (`/dev/video1`)
+did not. The cross-built engine's own decision line was
+`factory=v4l2video1convert node=/dev/video1 driver=rockchip-rga card=rga2
+advertises_nv16m=false`, proving the capability gate still declines RGA3 today.
+Pure fixtures prove the same policy flips to RGA3 when NM16 is absent and retains
+RGA2 when no RGA3 endpoint exists. The unrelated `bps` plugin mismatch still blocks
+an end-to-end start and remains out of scope.
+
 **H.264 — real capture, satisfies §3.2 "Live capture" for this codec.** With the FX3
 HDMI-to-USB-C dongle feeding a genuine 3840×2160@59.94 (60000/1001) signal, cerastream
 captured through the RK3588 HAL's HDMI capture-normalization path (RGA/`v4l2convert`)

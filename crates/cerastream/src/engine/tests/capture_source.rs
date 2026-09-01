@@ -588,12 +588,13 @@ fn an_rk3588_capture_leg_converts_in_hardware_straight_to_the_encoder_format() {
         "RK3588 legs must present the `mpp*` encoders' native format: {out}"
     );
 
-    let probe = [graph::ProbedConverter::new(
-        "v4l2video1convert",
-        "/dev/video1",
-        "rockchip-rga",
-        "rga2",
-    )];
+    let probe = [graph::ProbedConverter {
+        factory: "v4l2video1convert".to_string(),
+        node: "/dev/video1".to_string(),
+        driver: "rockchip-rga".to_string(),
+        card: "rga2".to_string(),
+        advertises_nv16m: false,
+    }];
     let leg = crate::engine::capture::build_capture_leg_spec_with_converter_probe(
         &InputKind::HdmiV4l2 {
             device: "/dev/video0".to_string(),
@@ -630,8 +631,20 @@ fn an_rk3588_capture_leg_converts_in_hardware_straight_to_the_encoder_format() {
 fn an_rk3588_capture_leg_targets_the_rga2_backed_converter_factory() {
     // Given RGA3 owns the generic factory and RGA2 has a node-derived factory,
     let probe = [
-        graph::ProbedConverter::new("v4l2convert", "/dev/video0", "rockchip-rga", "rga3-core0"),
-        graph::ProbedConverter::new("v4l2video1convert", "/dev/video1", "rockchip-rga", "rga2"),
+        graph::ProbedConverter {
+            factory: "v4l2convert".to_string(),
+            node: "/dev/video0".to_string(),
+            driver: "rockchip-rga".to_string(),
+            card: "rga3-core0".to_string(),
+            advertises_nv16m: true,
+        },
+        graph::ProbedConverter {
+            factory: "v4l2video1convert".to_string(),
+            node: "/dev/video1".to_string(),
+            driver: "rockchip-rga".to_string(),
+            card: "rga2".to_string(),
+            advertises_nv16m: false,
+        },
     ];
     let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
 

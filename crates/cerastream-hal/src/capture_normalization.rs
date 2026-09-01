@@ -39,6 +39,21 @@ pub enum CaptureConverter {
         driver: &'static str,
         card: &'static str,
     },
+    /// Prefer one V4L2 endpoint family only when it excludes the named unsafe
+    /// input format, otherwise use the exact fallback endpoint.
+    V4l2PreferredIdentity {
+        driver: &'static str,
+        preferred_card_prefix: &'static str,
+        preferred_unsafe_format: V4l2Format,
+        fallback_card: &'static str,
+    },
+}
+
+/// V4L2 formats whose advertisement changes converter safety policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V4l2Format {
+    /// Non-contiguous two-plane NV16.
+    Nv16M,
 }
 
 /// The converter, memory contract, and pixel format one platform's capture legs

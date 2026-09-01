@@ -111,13 +111,8 @@ pub(crate) fn build_capture_leg_spec_with_converter_probe(
     platform: HardwareKind,
     probe: &[graph::ProbedConverter],
 ) -> Result<GraphSpec, EngineError> {
-    build_capture_leg_spec_with(platform, kind, out_caps, |selection| match selection {
-        cerastream_hal::CaptureConverter::Factory(factory) => Ok(factory.to_string()),
-        cerastream_hal::CaptureConverter::V4l2Identity { driver, card } => {
-            graph::resolve_converter_factory(driver, card, probe)
-                .map(str::to_string)
-                .ok_or_else(|| EngineError::Internal("converter identity not found".to_string()))
-        }
+    build_capture_leg_spec_with(platform, kind, out_caps, |selection| {
+        super::capture_converter::resolve_from_probe(selection, probe)
     })
 }
 
