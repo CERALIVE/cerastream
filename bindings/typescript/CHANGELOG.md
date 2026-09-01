@@ -30,6 +30,18 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
+## [Unreleased] — schema 0.13.0
+
+- Added optional `start.audio.backend` (`"alsa" | "pipewire"`) as a per-session
+  override; absence delegates to persisted engine config.
+- Added optional `reload-config.audio.backend` and
+  `reload-config` result `applies: "next-session"`.
+- Added optional `get-capabilities.audio_backends` with factory-derived
+  `supported` values and the effective `active` backend.
+
+All fields are additive. The typed unavailable-backend failure remains fail-closed;
+the engine never substitutes ALSA for an unavailable PipeWire selection.
+
 ## [2026.7.6] — 2026-08-09
 
 The live-preview encoder contract. `SCHEMA_VERSION` stays **`0.11.0`** — every field

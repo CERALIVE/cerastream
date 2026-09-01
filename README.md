@@ -105,6 +105,16 @@ bun test
 bun run build
 ```
 
+Audio backend selection is additive on the control contract. `start.audio.backend`
+can override persisted `[audio] backend` for one session; absence keeps the persisted
+value. `reload-config.audio.backend` records the next-session value and reports
+`applies: "next-session"`. While idle, the engine immediately restarts its owned
+backend-bound device monitor, clears and reseeds the registry, and waits for bounded
+initial enumeration before acknowledging. While live, the current graph and monitor
+stay untouched until the next session. `get-capabilities.audio_backends` reports the
+factory-supported values and effective active backend. An unavailable PipeWire
+selection still fails typed; no ALSA fallback is attempted.
+
 ## Versioning
 
 CalVer (`YYYY.MINOR.PATCH`), mirroring the CeraUI Debian package convention

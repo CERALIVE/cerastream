@@ -128,6 +128,7 @@ export const startParamsSchema = z.object({
   resolution: z.string().optional(),      // additive (0.4.0): "WxH" pixel form, e.g. "1920x1080" (never a UI token)
   framerate: z.number().optional(),       // additive (0.4.0): fps, e.g. 29.97
   audio: z.object({                       // additive (0.4.0): audio device/codec/signed delay
+    backend: z.enum(["alsa", "pipewire"]).optional(), // additive (0.13.0): per-start override; absent ⇒ persisted [audio] backend
     mode: z.enum(["none", "default", "device"]).optional(), // additive (0.6.0): how program audio is sourced
     device: z.string().optional(),        // ALSA capture device id; absent ⇒ test-tone fallback
     codec: z.string().optional(),         // audio encoder codec id, e.g. "aac", "opus"
@@ -250,6 +251,7 @@ export const reloadConfigParamsSchema = z.object({
     latency_ms: z.number().int().min(100).max(10_000).optional(),
   }).optional(),
   audio: z.object({                       // additive (Phase 1.5)
+    backend: z.enum(["alsa", "pipewire"]).optional(), // additive (0.13.0): persist for the next session
     delay_ms: z.number().int().min(0).max(AUDIO_DELAY_MAX_MS).optional(),  // legacy unsigned; NOT retyped
     delay_ms_signed: z.number().int().optional(),  // additive (0.4.0): signed sibling; clamped at apply
     meter_device: z.string().nullable().optional(),  // additive (0.9.0): idle-meter card preference; null restores auto-pick
@@ -261,6 +263,7 @@ export const reloadConfigResultSchema = z.object({
   applied: reloadConfigParamsSchema,      // post-clamp values actually applied
   bitrate_control: z.enum(["encoder", "source-fixed"]).optional(), // additive (0.5.0): "source-fixed" ⇒ a bitrate-bearing reload was NOT applied (passthrough)
   reason: z.string().optional(),          // additive (0.5.0): "passthrough" when bitrate_control is "source-fixed"
+  applies: z.literal("next-session").optional(), // additive (0.13.0): graph-bound change timing
 });
 ```
 
@@ -284,6 +287,13 @@ stream session; absent leaves the current selection unchanged (every legacy call
 Whether the platform can honour `"hardware"` at all is answered by
 `get-capabilities` → `preview.preview_hw_capability`, and what a live session
 actually got is reported on `status.preview_encoder_realized`.
+
+The additive `audio.backend` selects the persisted capture backend. The result
+reports `applies:"next-session"`: a live graph is never mutated. While idle, the
+engine nevertheless restarts its backend-bound device monitor, clears and reseeds
+the registry, and waits for bounded initial enumeration before acknowledging the
+reload, so the next start sees an already-consistent registry. While live, monitor
+and graph remain untouched until that session ends.
 
 ### 4. `set-bitrate` — client → server (request/response)
 
@@ -567,6 +577,10 @@ export const getCapabilitiesResultSchema = z.object({
   encoder: encoderCapsSchema,
   sources: z.array(videoSourceCapSchema),
   audio_live_switch: z.boolean().optional(),        // additive (0.3.0): live audio switch support
+  audio_backends: z.object({                        // additive (0.13.0): installed + effective backend
+    supported: z.array(z.enum(["alsa", "pipewire"])),
+    active: z.enum(["alsa", "pipewire"]),
+  }).optional(),
   latency_range: latencyRangeCapsSchema.optional(), // additive: device-side SRT latency control bounds
   fec_capable: z.boolean().optional(),              // additive: engine can encode FEC on egress (SRTO_PACKETFILTER)
   supported_profiles: z.array(z.string()).optional(),   // additive: SRT receive presets the device offers
@@ -581,6 +595,15 @@ export const getCapabilitiesResultSchema = z.object({
   features: z.array(z.string()).optional(),             // additive (0.5.0): named engine features for fail-closed negotiation, e.g. "video-passthrough"
 });
 ```
+
+`audio_backends.supported` is derived from the graph builder's factory-availability
+check; `active` is the effective persisted/per-start value. The start request's
+optional `audio.backend` overrides persisted TOML for that session only. Before graph
+construction, the engine resolves that one effective value and hands it to both the
+restartable monitor controller and the graph/audio builders. A backend move stops the
+old monitor, clears stale registry rows, starts the new monitor, and waits on bounded
+initial enumeration. A selected PipeWire backend without `pipewiresrc` retains the
+typed `AudioBackendUnavailable` failure; ALSA is never substituted.
 
 The additive (0.5.0) `features` array is the fail-closed feature-negotiation
 contract (Todo 16/17). CeraUI sends a new out-of-schema field (`video_passthrough`,
@@ -1071,6 +1094,7 @@ pinned by the bindings impl (Task 31).
 | `0.11.0` (cont.) | Shipped in the `@ceralive/cerastream` `2026.7.6` publish (engine `2026.7.3`). Live-preview encoder contract, additive-optional under the same `0.11.0` (no bump — legacy bytes still decode and prior consumers field-ignore the new keys): `reload-config.preview_encode` (`software\|hardware`) + `get-capabilities.preview.preview_hw_capability` + `status.preview_encoder_realized{selected_element?,realized_element,mode,fallback_reason?}`. THREE facts on THREE channels chosen by LIFETIME, never conflated into one "identity" field: the platform CAPABILITY has a process lifetime and rides the capability fetch because a consumer reads that while IDLE (a status-only capability would be invisible until a stream was already running); the REQUESTED mode is persisted by CeraUI and is deliberately not an engine-status fact; the REALIZED encoder has a session lifetime and rides live status, read from the resolution recorded when THAT session's graph was built (a mid-stream `reload-config` must not make live status claim an encoder the running graph does not have — the setting applies to the NEXT session). `fallback_reason` is an optional TAGGED UNION keyed on `code` — `{code:"factory-missing"}` or `{code:"property-failure",property}` — shared verbatim between the Rust serde type, the Zod mirror and the reload-config path; it is ABSENT whenever nothing fell back (software chosen, hardware delivered, or no capability), with no `{code:"none"}` sentinel. Absent `preview_encoder_realized` ≠ `mode:"software"` ≠ `preview_hw_capability:false`: unknown, a branch encoding in software, and a board that publishes no preview encoder are three distinct states, and an absent `preview_hw_capability` (legacy engine) is UNKNOWN, never a denial. `V1_METHODS` count stays at 8. |
 | `0.11.0` (cont. 2) | Node-advertised device address, additive-optional under the same `0.11.0` (no bump — legacy bytes still decode and prior consumers field-ignore the key): `list-devices.device.device_address`, mirrored on the `device` event's row. It is whatever address the node's own provider published, carried VERBATIM: today the sole candidate key is PipeWire's `api.bluez5.address`, read through the same `sources/props.rs` candidate list as `device.path` and `device.serial` and with exactly as little interpretation. WHY it exists: CeraUI keeps the Bluetooth device registry — pairing, MAC vocabulary, `bt:<underscored-MAC>` persisted ids — and had no way to relate a row it already owned to the PipeWire node the engine lists, because a card-less node's `input_id` is its `node.name` and nothing on the wire connected the two. WHY it is not a Bluetooth field: the engine neither parses the value, nor classifies a device by its presence, nor branches on it anywhere — carrying an address changes NO other field on the record, which is asserted directly rather than reviewed. `transport: bluetooth` is still NOT derived from it (that stays CeraUI's call from its own registry), and a device whose provider publishes no address reports the key ABSENT, never an explicit `null` — every device on the board today. `V1_METHODS` stays at 8, `EVENT_TOPICS` stays at 9. |
 | `0.12.0` | Typed capture-probe causes on both existing error surfaces, additive and old-consumer-safe. Runtime events keep `code:"capture_video_error"` and may carry `capture_cause:"negotiation_failed"\|"no_signal"\|"device_busy"`; no `ProcessErrorCode` member was added because an old binding's closed enum would reject and drop the whole event. A rejected `start` keeps `error.data.code:"cerastream.params.invalid"` and adds `capture_causes:[{device,cause}]`. The binding retains the full data object on `CerastreamRpcError.data` and exposes `captureCauses()`. A 0.11.0-shaped Zod consumer strips the new event field and ignores the new RPC detail without dropping either envelope. |
+| `0.13.0` | Audio-backend control and capability reporting, additive: `start.audio.backend` (`alsa\|pipewire`) is a per-session override whose absence delegates to persisted TOML; `reload-config.audio.backend` persists for the next session and replies with optional `applies:"next-session"`; `get-capabilities.audio_backends` reports `{supported,active}` from graph-factory availability and the effective config. The backend-bound device monitor is restartable and registry-reseeding, so monitor enumeration and graph construction consume the same resolved backend. Typed `AudioBackendUnavailable` and the no-ALSA-fallback rule are unchanged. |
 
 ---
 
