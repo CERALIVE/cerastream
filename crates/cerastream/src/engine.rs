@@ -64,6 +64,7 @@ pub(crate) use self::session::{resolve_overrides, resolve_session_encode, Resolv
 #[cfg(test)]
 pub(crate) use self::transport::{map_protocol, ReconnectArm};
 mod audio;
+mod audio_backend;
 mod audio_meter;
 mod bitrate_bounds;
 mod buffering;
@@ -571,6 +572,10 @@ pub struct Engine {
     /// `run.rs` can hand the SAME registry to `DeviceMonitor::start`, whose worker
     /// thread commits discovered devices into it.
     device_registry: Arc<std::sync::Mutex<DeviceRegistry>>,
+    /// Restartable owner of the backend-bound device monitor. It shares
+    /// `device_registry` with `list-devices` and reseeds it before a backend
+    /// change is acknowledged.
+    audio_monitor: audio_backend::SharedAudioMonitorController,
     /// Last-published egress-spool telemetry for the rate-limited buffering
     /// `Status` stream (Task 32), owned by [`Engine::buffering_tick`].
     buffering: Mutex<BufferingState>,
@@ -628,6 +633,11 @@ impl Engine {
         };
         let max_remote = cfg.preview.max_remote_sessions.max(1);
         let bus = Arc::new(OnceLock::new());
+        let device_registry = Arc::new(std::sync::Mutex::new(DeviceRegistry::new(Arc::new(
+            DeviceEventPublisher {
+                bus: Arc::clone(&bus),
+            },
+        ))));
         Self {
             cfg: Mutex::new(cfg),
             platform,
@@ -646,9 +656,10 @@ impl Engine {
             preview_availability: OnceLock::new(),
             preview_publisher: OnceLock::new(),
             preview_leg: Arc::new(SharedPreviewLeg::new()),
-            device_registry: Arc::new(std::sync::Mutex::new(DeviceRegistry::new(Arc::new(
-                DeviceEventPublisher { bus },
-            )))),
+            device_registry: Arc::clone(&device_registry),
+            audio_monitor: Mutex::new(audio_backend::AudioMonitorController::production(
+                device_registry,
+            )),
             buffering: Mutex::new(BufferingState::default()),
             audio_meter: Mutex::new(audio_meter::AudioMeter::with_backend(audio_backend)),
             streaming_levels: meter_bridge::StreamingLevelTap::default(),
@@ -951,6 +962,10 @@ impl EngineControl for Engine {
 #[cfg(test)]
 #[path = "engine/tests/general.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "engine/tests/audio_backend.rs"]
+mod audio_backend_tests;
 
 #[cfg(test)]
 #[path = "engine/tests/discontinuity.rs"]

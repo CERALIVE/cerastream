@@ -29,7 +29,6 @@ use cerastream_core::config::Config;
 use cerastream_core::preview::{
     preview_bind_port, PreviewServer, StunConfig, PREVIEW_HEIGHT, PREVIEW_WIDTH,
 };
-use cerastream_core::sources::{DeviceMonitor, MonitorConfig, INITIAL_ENUMERATION_BOUND};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::messages::PreviewAvailability;
 use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
@@ -82,7 +81,6 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         Some(uri) => StunConfig::new(uri),
         None => StunConfig::disabled(),
     };
-    let audio_backend = cfg.audio.backend;
     let engine = Arc::new(Engine::new(cfg, platform));
 
     // Feed the engine's device registry from a live GstDeviceMonitor so
@@ -91,14 +89,9 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     // A start failure (no device provider in this environment) degrades to an empty
     // list and never blocks READY=1; the handle is held for the process lifetime and
     // its worker thread is stopped when it drops at shutdown.
-    let device_monitor = match DeviceMonitor::start(
-        engine.device_registry(),
-        MonitorConfig {
-            audio_backend,
-            ..MonitorConfig::default()
-        },
-    ) {
-        Ok(monitor) => Some(monitor),
+    let enumeration_started = Instant::now();
+    let device_enumeration = match engine.start_device_monitor() {
+        Ok(settled) => Some(settled),
         Err(e) => {
             eprintln!("device monitor unavailable: {e}; list-devices will be empty");
             None
@@ -201,19 +194,17 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     // READY=1 is the only signal an orchestrator gets that this engine may be
     // driven, so it must not fire while `list-devices` is still empty — a restart
     // restoration that enumerates on that edge would see no hardware at all.
-    if let Some(monitor) = device_monitor.as_ref() {
-        let waited = Instant::now();
-        if monitor.wait_initial_enumeration(INITIAL_ENUMERATION_BOUND) {
+    if let Some(settled) = device_enumeration {
+        if settled {
             eprintln!(
                 "device enumeration settled after {} ms ({} device(s))",
-                waited.elapsed().as_millis(),
+                enumeration_started.elapsed().as_millis(),
                 engine.device_count(),
             );
         } else {
             eprintln!(
-                "device enumeration did not settle within {} ms; \
+                "device enumeration did not settle within the bounded wait; \
                  becoming ready anyway (list-devices may fill in late)",
-                INITIAL_ENUMERATION_BOUND.as_millis()
             );
         }
     }

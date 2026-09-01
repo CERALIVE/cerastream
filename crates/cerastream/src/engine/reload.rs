@@ -11,7 +11,9 @@
 //! ([`ReloadConfigParams::preview_encode`]).
 
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::messages::{BitrateControl, ReloadConfigParams, ReloadConfigResult};
+use cerastream_ipc::messages::{
+    BitrateControl, ReloadApplies, ReloadConfigParams, ReloadConfigResult,
+};
 
 use super::bitrate_bounds::resolve_reload_bounds;
 use super::encode::{
@@ -42,6 +44,7 @@ impl Engine {
         // drive) — report it honestly rather than let the loop think it adapted.
         let mut bitrate_control = None;
         let mut reason = None;
+        let mut applies = None;
         if let Some(bitrate) = &params.bitrate {
             // Resolve the COMPLETE pair the session would end up with, and reject
             // it, BEFORE anything is mutated. `min` and `max` arrive independently,
@@ -84,6 +87,15 @@ impl Engine {
             }
         }
         if let Some(audio) = applied.audio.as_mut() {
+            if let Some(backend) = audio.backend {
+                let backend = super::audio_backend::backend_from_wire(backend);
+                let live = self.inner.lock().session.is_some();
+                if !live {
+                    self.apply_audio_backend(backend)?;
+                }
+                self.cfg.lock().audio.backend = backend;
+                applies = Some(ReloadApplies::NextSession);
+            }
             // Idle-safe by design: the meter's selection policy sits above the lease,
             // so an operator changing the audio source while not streaming is exactly
             // when this must take effect (`switch-audio` is stream-only).
@@ -109,6 +121,7 @@ impl Engine {
             applied,
             bitrate_control,
             reason,
+            applies,
         })
     }
 }

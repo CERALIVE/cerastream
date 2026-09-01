@@ -116,6 +116,27 @@ impl DeviceRegistry {
         emitted
     }
 
+    /// Clear every pending and committed observation before a monitor bound to a
+    /// different backend reseeds the registry. Emits removals for committed rows
+    /// so subscribers never retain devices from the retired provider view.
+    pub fn clear(&mut self) -> usize {
+        self.pending.clear();
+        let selected = self.selected.take();
+        let devices = std::mem::take(&mut self.committed);
+        let mut events = Vec::with_capacity(devices.len() + usize::from(selected.is_some()));
+        for (id, device) in devices {
+            events.push(DeviceEvent::DeviceRemoved(device.clone()));
+            if selected.as_deref() == Some(id.as_str()) {
+                events.push(DeviceEvent::SourceLost(device));
+            }
+        }
+        let emitted = events.len();
+        for event in events {
+            self.sink.emit(event);
+        }
+        emitted
+    }
+
     /// Commit every pending intent stable for the debounce window and return the
     /// resulting events in order, **without** emitting them. Mutates committed
     /// state exactly as [`flush`](Self::flush) does; the caller is responsible
@@ -306,6 +327,29 @@ mod tests {
         assert_eq!(emitted, 1);
         assert_eq!(sink.tags(), vec!["device-added", "device-removed"]);
         assert!(r.list().is_empty());
+    }
+
+    #[test]
+    fn clear_removes_committed_pending_and_selected_state_for_a_fresh_reseed() {
+        let sink = CollectingSink::default();
+        let mut r = reg(&sink);
+        let t0 = Instant::now();
+        r.observe_added(DiscoveredDevice::audio("Old", "old-device"), t0);
+        r.flush(t0 + DB);
+        assert!(r.select("old-device"));
+        r.observe_added(
+            DiscoveredDevice::audio("Pending", "pending-device"),
+            t0 + DB,
+        );
+
+        assert_eq!(r.clear(), 2, "remove plus selected-source loss");
+        assert!(r.is_empty());
+        assert_eq!(r.selected(), None);
+        assert_eq!(r.flush(t0 + DB * 3), 0, "pending observations were cleared");
+        assert_eq!(
+            sink.tags(),
+            vec!["device-added", "device-removed", "source-lost"]
+        );
     }
 
     /// A re-enumeration re-runs the sysfs walk, and that walk answers `None`

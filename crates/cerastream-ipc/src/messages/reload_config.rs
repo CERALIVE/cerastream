@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::preview_encode::PreviewEncodeMode;
+use super::AudioBackendWire;
 use super::BalancerAlgorithm;
 use super::BitrateControl;
 
@@ -36,6 +37,11 @@ pub struct ReloadSrt {
 /// [`crate::constants::AUDIO_DELAY_MAX_MS`].
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ReloadAudioConfig {
+    /// Additive: persist the audio-capture backend for subsequent starts. While
+    /// idle the monitor is reconfigured before the ack; while live the graph is
+    /// untouched and the monitor follows at the next session boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<AudioBackendWire>,
     /// A/V-sync delay in milliseconds, clamped to
     /// [`crate::constants::AUDIO_DELAY_MAX_MS`]; unchanged when absent. The legacy
     /// unsigned field — NEVER retyped (a 0.3.0 caller keeps sending it).
@@ -111,6 +117,17 @@ pub struct ReloadConfigResult {
     /// bitrate change could not be applied; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Additive application timing for graph-bound settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applies: Option<ReloadApplies>,
+}
+
+/// When a graph-bound reload becomes visible to a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReloadApplies {
+    /// The current graph is untouched; the setting is used by the next session.
+    NextSession,
 }
 
 #[cfg(test)]
@@ -137,5 +154,26 @@ mod tests {
     fn an_untouched_reload_serializes_without_the_new_key() {
         let params = ReloadConfigParams::default();
         assert_eq!(serde_json::to_value(params).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn backend_reload_and_next_session_ack_are_additive() {
+        let params: ReloadConfigParams =
+            serde_json::from_value(json!({ "audio": { "backend": "alsa" } })).unwrap();
+        assert_eq!(
+            params.audio.as_ref().and_then(|audio| audio.backend),
+            Some(super::super::AudioBackendWire::Alsa)
+        );
+
+        let result = ReloadConfigResult {
+            applied: params,
+            bitrate_control: None,
+            reason: None,
+            applies: Some(ReloadApplies::NextSession),
+        };
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["applies"],
+            "next-session"
+        );
     }
 }

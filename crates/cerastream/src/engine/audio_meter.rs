@@ -129,6 +129,22 @@ impl<F: SidecarFactory> AudioMeter<F> {
         }
     }
 
+    pub(crate) fn reconfigure_backend(&mut self, backend: AudioBackend) {
+        if self.backend == backend {
+            return;
+        }
+        self.live = None;
+        self.backend = backend;
+        self.untriggered.clear();
+        self.pipewire_retried_targets.clear();
+        self.retry_at = None;
+        self.streaming_device = None;
+        self.streaming_identity = None;
+        self.reserved = None;
+        self.program_mode = None;
+        self.concurrent_stream_active = false;
+    }
+
     const fn uses_exclusive_lease(&self) -> bool {
         matches!(self.backend, AudioBackend::Alsa)
     }

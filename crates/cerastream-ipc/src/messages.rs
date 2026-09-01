@@ -244,6 +244,17 @@ pub enum AudioMode {
     Device,
 }
 
+/// Audio-capture backend vocabulary carried over IPC. Kept separate from the
+/// engine-core enum so the public contract crate remains dependency-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioBackendWire {
+    /// Capture directly through ALSA (the rollback hatch).
+    Alsa,
+    /// Capture through PipeWire (the shipped default).
+    Pipewire,
+}
+
 /// Audio config section of the unified engine config (`audioConfigSchema`).
 /// Additive (0.4.0): every field is optional, so a legacy caller omits the whole
 /// `audio` section and a 0.3.0 engine ignores it. `delay_ms` is the A/V-sync
@@ -252,6 +263,10 @@ pub enum AudioMode {
 /// ([`clamp_audio_delay_ms_signed`]) when applied.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct AudioConfig {
+    /// Additive: per-start backend override. Absent delegates to the engine's
+    /// persisted `[audio] backend` value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<AudioBackendWire>,
     /// Additive (0.6.0): how the program audio is sourced (none/default/device).
     /// Absent ⇒ legacy inference from `device`/source kind, so a pre-0.6.0 caller
     /// keeps working unchanged.
@@ -545,8 +560,8 @@ pub struct PreviewSessionResult {
 
 mod capabilities;
 pub use capabilities::{
-    BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps, PlatformCaps,
-    PreviewAvailability, VideoSourceCap,
+    AudioBackendsCaps, BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps,
+    PlatformCaps, PreviewAvailability, VideoSourceCap,
 };
 
 mod preview_encode;
@@ -554,7 +569,8 @@ pub use preview_encode::{PreviewEncodeFallback, PreviewEncodeMode};
 
 mod reload_config;
 pub use reload_config::{
-    ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult, ReloadSrt,
+    ReloadApplies, ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult,
+    ReloadSrt,
 };
 
 #[cfg(test)]
@@ -840,6 +856,31 @@ mod tests {
     }
 
     #[test]
+    fn audio_backend_override_is_additive_and_absence_stays_distinct() {
+        let legacy: AudioConfig = serde_json::from_value(json!({ "device": "hw:1,0" })).unwrap();
+        assert_eq!(
+            legacy.backend, None,
+            "absence delegates to persisted config"
+        );
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("backend")
+                .is_none(),
+            "a legacy audio object stays byte-identical"
+        );
+
+        for (backend, wire) in [
+            (AudioBackendWire::Alsa, "alsa"),
+            (AudioBackendWire::Pipewire, "pipewire"),
+        ] {
+            let parsed: AudioConfig = serde_json::from_value(json!({ "backend": wire })).unwrap();
+            assert_eq!(parsed.backend, Some(backend));
+            assert_eq!(serde_json::to_value(parsed).unwrap()["backend"], wire);
+        }
+    }
+
+    #[test]
     fn audio_delay_signed_clamps_to_bounds() {
         let max = crate::constants::AUDIO_DELAY_MAX_MS as i32;
         assert_eq!(clamp_audio_delay_ms_signed(0), 0);
@@ -941,6 +982,10 @@ mod tests {
                 },
             ],
             audio_live_switch: Some(true),
+            audio_backends: Some(AudioBackendsCaps {
+                supported: vec![AudioBackendWire::Alsa, AudioBackendWire::Pipewire],
+                active: AudioBackendWire::Pipewire,
+            }),
             latency_range: Some(LatencyRangeCaps {
                 min: 100,
                 default: 1500,
@@ -993,6 +1038,11 @@ mod tests {
         assert_eq!(v["sources"][1]["supports_framerate_override"], false);
 
         assert_eq!(v["network_embedded_audio"], true);
+        assert_eq!(
+            v["audio_backends"]["supported"],
+            json!(["alsa", "pipewire"])
+        );
+        assert_eq!(v["audio_backends"]["active"], "pipewire");
 
         let back: GetCapabilitiesResult = serde_json::from_value(v).unwrap();
         assert_eq!(back, r);
@@ -1025,6 +1075,7 @@ mod tests {
                 default_framerate: 30,
             }],
             audio_live_switch: Some(true),
+            audio_backends: None,
             latency_range: None,
             fec_capable: None,
             supported_profiles: None,
@@ -1074,6 +1125,7 @@ mod tests {
             },
             sources: vec![],
             audio_live_switch: Some(true),
+            audio_backends: None,
             latency_range: None,
             fec_capable: None,
             supported_profiles: None,
@@ -1131,6 +1183,7 @@ mod tests {
             },
             sources: vec![],
             audio_live_switch: Some(true),
+            audio_backends: None,
             latency_range: None,
             fec_capable: None,
             supported_profiles: None,

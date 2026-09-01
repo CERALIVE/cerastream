@@ -1,0 +1,211 @@
+//! Effective audio-backend selection and restartable device-monitor ownership.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+
+use cerastream_core::config::AudioBackend;
+use cerastream_core::sources::{
+    DeviceMonitor, DeviceRegistry, MonitorConfig, INITIAL_ENUMERATION_BOUND,
+};
+use cerastream_ipc::error::EngineError;
+use cerastream_ipc::messages::{AudioBackendWire, AudioConfig};
+
+pub(crate) trait AudioMonitorHandle: Send {
+    fn wait_initial_enumeration(&self, bound: Duration) -> bool;
+    fn stop(&mut self);
+}
+
+impl AudioMonitorHandle for DeviceMonitor {
+    fn wait_initial_enumeration(&self, bound: Duration) -> bool {
+        Self::wait_initial_enumeration(self, bound)
+    }
+
+    fn stop(&mut self) {
+        Self::stop(self);
+    }
+}
+
+pub(crate) trait AudioMonitorFactory: Send + Sync {
+    fn start(
+        &self,
+        registry: Arc<std::sync::Mutex<DeviceRegistry>>,
+        backend: AudioBackend,
+    ) -> Result<Box<dyn AudioMonitorHandle>, String>;
+}
+
+struct GstAudioMonitorFactory;
+
+impl AudioMonitorFactory for GstAudioMonitorFactory {
+    fn start(
+        &self,
+        registry: Arc<std::sync::Mutex<DeviceRegistry>>,
+        backend: AudioBackend,
+    ) -> Result<Box<dyn AudioMonitorHandle>, String> {
+        DeviceMonitor::start(
+            registry,
+            MonitorConfig {
+                audio_backend: backend,
+                ..MonitorConfig::default()
+            },
+        )
+        .map(|monitor| Box::new(monitor) as Box<dyn AudioMonitorHandle>)
+    }
+}
+
+struct RunningMonitor {
+    backend: AudioBackend,
+    handle: Box<dyn AudioMonitorHandle>,
+}
+
+pub(crate) struct AudioMonitorController {
+    registry: Arc<std::sync::Mutex<DeviceRegistry>>,
+    factory: Arc<dyn AudioMonitorFactory>,
+    running: Option<RunningMonitor>,
+    initialized: bool,
+}
+
+impl AudioMonitorController {
+    pub(crate) fn production(registry: Arc<std::sync::Mutex<DeviceRegistry>>) -> Self {
+        Self::new(registry, Arc::new(GstAudioMonitorFactory))
+    }
+
+    pub(crate) fn new(
+        registry: Arc<std::sync::Mutex<DeviceRegistry>>,
+        factory: Arc<dyn AudioMonitorFactory>,
+    ) -> Self {
+        Self {
+            registry,
+            factory,
+            running: None,
+            initialized: false,
+        }
+    }
+
+    pub(crate) fn start_initial(&mut self, backend: AudioBackend) -> Result<bool, String> {
+        self.initialized = true;
+        self.restart(backend)
+    }
+
+    pub(crate) fn apply(&mut self, backend: AudioBackend) -> Result<bool, String> {
+        if !self.initialized || self.active_backend() == Some(backend) {
+            return Ok(true);
+        }
+        self.restart(backend)
+    }
+
+    fn restart(&mut self, backend: AudioBackend) -> Result<bool, String> {
+        let previous_backend = self.active_backend();
+        if let Some(mut running) = self.running.take() {
+            running.handle.stop();
+        }
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let handle = match self.factory.start(Arc::clone(&self.registry), backend) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if let Some(previous) = previous_backend {
+                    self.registry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                    if let Ok(handle) = self.factory.start(Arc::clone(&self.registry), previous) {
+                        let _ = handle.wait_initial_enumeration(INITIAL_ENUMERATION_BOUND);
+                        self.running = Some(RunningMonitor {
+                            backend: previous,
+                            handle,
+                        });
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let enumerated = handle.wait_initial_enumeration(INITIAL_ENUMERATION_BOUND);
+        self.running = Some(RunningMonitor { backend, handle });
+        Ok(enumerated)
+    }
+
+    pub(crate) fn active_backend(&self) -> Option<AudioBackend> {
+        self.running.as_ref().map(|running| running.backend)
+    }
+}
+
+pub(crate) const fn backend_from_wire(backend: AudioBackendWire) -> AudioBackend {
+    match backend {
+        AudioBackendWire::Alsa => AudioBackend::Alsa,
+        AudioBackendWire::Pipewire => AudioBackend::Pipewire,
+    }
+}
+
+pub(crate) const fn backend_to_wire(backend: AudioBackend) -> AudioBackendWire {
+    match backend {
+        AudioBackend::Alsa => AudioBackendWire::Alsa,
+        AudioBackend::Pipewire => AudioBackendWire::Pipewire,
+    }
+}
+
+pub(crate) fn effective_audio_backend(
+    persisted: AudioBackend,
+    audio: Option<&AudioConfig>,
+) -> AudioBackend {
+    audio
+        .and_then(|config| config.backend)
+        .map_or(persisted, backend_from_wire)
+}
+
+impl super::Engine {
+    pub(crate) fn start_device_monitor(&self) -> Result<bool, String> {
+        let backend = self.cfg.lock().audio.backend;
+        self.audio_monitor.lock().start_initial(backend)
+    }
+
+    pub(crate) fn prepare_audio_backend(
+        &self,
+        audio: Option<&AudioConfig>,
+    ) -> Result<AudioBackend, EngineError> {
+        let backend = effective_audio_backend(self.cfg.lock().audio.backend, audio);
+        self.apply_audio_backend(backend)?;
+        Ok(backend)
+    }
+
+    pub(crate) fn restore_persisted_audio_backend(&self) -> Result<(), EngineError> {
+        let backend = self.cfg.lock().audio.backend;
+        self.apply_audio_backend(backend)
+    }
+
+    pub(crate) fn apply_audio_backend(&self, backend: AudioBackend) -> Result<(), EngineError> {
+        let enumerated = self.audio_monitor.lock().apply(backend).map_err(|error| {
+            EngineError::Internal(format!("device monitor reconfigure: {error}"))
+        })?;
+        if !enumerated {
+            eprintln!(
+                "device enumeration did not settle within {} ms after audio backend changed to {backend}",
+                INITIAL_ENUMERATION_BOUND.as_millis()
+            );
+        }
+        self.audio_meter.lock().reconfigure_backend(backend);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_audio_monitor(
+        &self,
+        factory: Arc<dyn AudioMonitorFactory>,
+    ) -> Result<bool, String> {
+        let backend = self.cfg.lock().audio.backend;
+        let mut controller = AudioMonitorController::new(self.device_registry(), factory);
+        let enumerated = controller.start_initial(backend)?;
+        *self.audio_monitor.lock() = controller;
+        Ok(enumerated)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn monitor_backend(&self) -> Option<AudioBackend> {
+        self.audio_monitor.lock().active_backend()
+    }
+}
+
+pub(crate) type SharedAudioMonitorController = Mutex<AudioMonitorController>;
