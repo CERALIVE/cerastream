@@ -53,10 +53,7 @@ hal_spec() {
     esac
 }
 
-# GObject bitrate property the 20 ms loop set_property's — `bps` on RK3588's mpp*
-# encoders, `bitrate` everywhere else. MIRRORS the HAL
-# `BitrateProperty.gobject_property`; distinct from the bps/kbps unit in hal_spec.
-hal_bitrate_prop() { [ "$1" = "rk3588" ] && echo "bps" || echo "bitrate"; }
+hal_bitrate_prop() { echo "bitrate"; }
 
 # Default codec (== HAL default_encoder): hardware platforms default to H.265,
 # generic to H.264 (x264enc — x265enc has no golden fixture).
@@ -80,7 +77,7 @@ hal_prop_values() {
 }
 
 # Encode bitrate arg: "<gobject_property>=<value>", value in the element's unit
-# (bps → 4000000, kbps → 4000). The property name is `bps` on RK3588, else `bitrate`.
+# (bps → 4000000, kbps → 4000).
 bitrate_arg() {
     local prop="$1" unit="$2"
     [ "$unit" = "bps" ] && echo "${prop}=4000000" || echo "${prop}=4000"

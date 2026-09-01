@@ -420,10 +420,11 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | PipeWire audio-capture migration — SHIPPED DEFAULT since the trixie release (board drill PASSED) [EXISTS] | [`docs/adr/ADR-0010-pipewire-capture.md`](docs/adr/ADR-0010-pipewire-capture.md). `[audio] backend = "alsa" | "pipewire"` defaults to `pipewire`; graph, program preflight/attach/rebuild, and the meter sidecar share `audio_capture_source`. `pw_identity` translates the unchanged persisted card vocabulary to a live PipeWire node. Both the program preflight and the idle sidecar negotiate `audioconvert -> audioresample -> DEFAULT_AUDIO_CAPS`; the bare sidecar graph was the same PAUSED-with-no-level failure PR #130 had already removed from preflight. The monitor accepts only PipeWire-provider audio devices, and the engine registry sink publishes committed add/remove transitions on the IPC `device` topic (production must never install `NullSink` there); ALSA retains its procfs reconciler. PipeWire program capture is a separate `pipewiresrc → normalize → interaudiosink` bridge feeding one stable session-lifetime `interaudiosrc` switch leg; recovery rebuilds only that bridge, waits for a captured buffer, and requires fresh delivery before cached pad health can leave sticky silence, so the program graph is never dynamically mutated. ALSA preserves its direct single-handle rebuild and blocks its stable leg during replacement. The full board drill PASSED on `2026.8.3` (todo 31): concurrent idle-meter + program capture from one DJI mic, HDMI-RX audio through `pipewiresrc`, A/V deltas p95 15.355 ms against the 80 ms bound, a physical 20 s USB power-cut recovering real levels 5.75 s after the add event with the session never leaving `streaming`, a 20-minute soak publishing 5,994 sidecar events with zero restarts, and a rebooted `backend = "alsa"` rollback cycle. Bluetooth remains the accepted B4 missing-hardware gap. An INGEST (RTMP/SRT) source's meter was dark for a whole session because `attach_embedded_audio` (`engine/network.rs`) wired no `level` element, leaving `StreamingLevelTap` nothing to report; PR #134 splices one into the embedded chain (`capsfilter → level → encoder`) and `2026.8.4` is the first release carrying it. The tap is not optional on either the device or the ingest path — a program branch with no `level` reads as silence rather than as an absent meter. |
 | Audio-meter lease/ownership FSM — the ADR-0007 reference design | `crates/cerastream-core/src/preview/audio_lease.rs` is the pure, unwired design oracle (`AudioLeaseMachine`, acknowledged handoffs, generation fence) with table tests in `crates/cerastream-core/tests/audio_lease_fsm.rs`. The canonical decision record is [`docs/adr/ADR-0007-audio-meter-lease.md`](docs/adr/ADR-0007-audio-meter-lease.md); the *shipped* always-on meter (row below) implements the ALSA protocol directly in the engine and bypasses its exclusivity arms for PipeWire. Do not rewrite the reference FSM for PipeWire. |
 | Always-on audio-level meter — SHIPPED, idle + streaming (Todo 21) | `crates/cerastream/src/engine/audio_meter.rs` owns the persistent backend-specific sidecar, hotplug reopen, `unavailable` parking, and stream lifecycle; core plumbing is `crates/cerastream-core/src/preview/{meter_sidecar,audio_meter}.rs`. ALSA remains capture-source→`level`→fakesink with ADR-0007's full reservation + acknowledged release/reacquire. PipeWire inserts conversion, resampling, and fixed program caps before `level`, then keeps that sidecar `Open` while the program opens the same target concurrently. Genuine device loss still closes/parks/reopens the sidecar on both arms. The sidecar's error and level messages share one unfiltered bus drain. Publishes the additive **`audio-level` IPC event topic** (`crates/cerastream-ipc/src/audio_level.rs`: owner, source `stable_id`, per-channel RMS/peak dB, floor, `unavailable`, ≤10 Hz, hydration snapshot) on `Event` (`events.rs`), consumed by CeraUI's always-visible meter. |
-| Idle-meter device selection — delivery-confirmed, not positional (ADR-0007 §10) | `select_idle_candidates` returns every candidate in enumeration order; `AudioMeter::reconcile` demotes one that owns its sidecar for `SILENT_PROBE_WINDOW` (2 s) without delivering a sample and advances to the next. The discriminator is sample DELIVERY, not loudness (`AudioMeterHost::has_produced_level`) — a quiet mic still posts floor levels, an untriggered target posts nothing. ALSA defers swaps while its exclusive lease is mid-handoff or program-owned; PipeWire's sidecar remains independently `IdleMeter`, so delivery confirmation continues while program capture is concurrent. All candidates demoted ⇒ park + re-arm after `SILENT_RETRY_WINDOW` (10 s). A zero-channel `Level` is never published. Only ALSA excludes a whole-launch RESERVED card (§5.2); PipeWire creates no reservation. Selection tests are inline in `engine/audio_meter.rs` against a fake `SidecarFactory`. |
+| Idle-meter device selection — delivery-confirmed on a ROLLING window, not positional (ADR-0007 §10) | `select_idle_candidates` returns every candidate in enumeration order; `AudioMeter::reconcile` demotes one that owns its sidecar for `SILENT_PROBE_WINDOW` (2 s) without a FRESH sample and advances to the next. The window starts at the LATER of the current ownership window and `last_sidecar_delivery` — see "THE IDLE METER'S DELIVERY CONFIRMATION IS ROLLING" below; `has_produced_level()` is lifetime evidence for diagnostics and must never gate selection. The discriminator is sample DELIVERY, not loudness (`AudioMeterHost::has_produced_level`) — a quiet mic still posts floor levels, an untriggered target posts nothing. ALSA defers swaps while its exclusive lease is mid-handoff or program-owned; PipeWire's sidecar remains independently `IdleMeter`, so delivery confirmation continues while program capture is concurrent. All candidates demoted ⇒ park + re-arm after `SILENT_RETRY_WINDOW` (10 s). A zero-channel `Level` is never published. Only ALSA excludes a whole-launch RESERVED card (§5.2); PipeWire creates no reservation. Selection tests are inline in `engine/audio_meter.rs` against a fake `SidecarFactory`. |
 | Idle-meter device PREFERENCE — the operator's audio-source pick (ADR-0007 §11) | `AudioMeter::set_preferred_device(Option<String>)` + `preferred_first()` stable-sort the operator's card to the HEAD of the §10 candidate list; `AlsaPcmSpec::classify` reduces the preference to a card IDENTITY so `hw:CARD=usbaudio`, `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all name one card. It is a PREFERENCE **layered on top of** §10's delivery confirmation, never a replacement: `reconcile` still demotes a preferred card that owns the handle for `SILENT_PROBE_WINDOW` without clocking a sample, so picking a powered-off receiver still ends on a working card rather than a dead meter. Changing the selection clears every demotion (an explicit operator action re-opens the question for all cards; bounded — a card that still cannot deliver re-demotes in 2 s). A preference naming an absent card is inert. Carried by `reload-config` `audio.meter_device` (schema 0.9.0) because that is the only audio-bearing method that works while IDLE — `switch-audio` answers `cerastream.state.not_streaming` there. THREE wire states: absent = unchanged, `null` = Auto (engine's own pick), string = prefer. Tests inline in `engine/audio_meter.rs` |
 | In-STREAM meter source — the program audio tail (ADR-0007 §13) | The `Active` half of the lease was routed but never fed: the meter went dark for a WHOLE live session (board soak 2026-07-26 — 0 `audio-level` frames across 9m38s while 298 `status` frames flowed on the same socket). `preview/leg.rs::splice_audio_level` keys on a `Role::AudioEncoder` in the encode-tail SPEC, but program audio is built imperatively against the REALIZED pipeline (`engine/audio.rs::build_program_audio`), so it was a permanent no-op — and `note_streaming_level`'s only caller was a test. Now `build_program_audio_tail` splices ONE `level` (`PROGRAM_LEVEL_ELEMENT`, 100 ms) into the SHARED tail, so device/silence/passthrough are all metered and a `fallbackswitch` failover to silence truthfully reads as the floor. **The network-embedded shape does not use that tail and needed the tap spliced separately** — see "AN INGEST SOURCE'S PROGRAM AUDIO CARRIES THE TAP TOO" below. The session `bus_loop` — the only party allowed to pop that bus — parses the messages into `StreamingLevelTap` (latest-wins, non-blocking) and `audio_meter_tick` drains it. Streaming levels are attributed to the PROGRAM's card, not the sidecar's (they can differ after a §10 demotion, and CeraUI drops a level whose identity is not the operator's pick). A streaming leg that owns the meter for `STREAMING_LEVEL_TIMEOUT` (2 s) without delivering reports `unavailable` — the mirror of §10, so a genuinely audio-less program is STATED, never silently dark. FSM untouched. Tests: `every_program_audio_shape_carries_the_meter_level_tap` (engine/tests), `the_meter_keeps_delivering_streaming_levels_for_the_whole_session` + `a_streaming_leg_that_delivers_nothing_reports_unavailable_never_silence` (audio_meter_wiring), plus attribution tests inline in `engine/audio_meter.rs` |
 | Capture-source decisions (Cam Link 4K, UVC/DJI H.264) | [`docs/notes/camlink.md`](docs/notes/camlink.md), [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) |
+| RK3588 HDMI-RX negotiation — what the receiver offers per chroma, the 8-bit capture limit, why the FX30/FX3 line has no camera-side workaround, and the RGA2/RGA3 verdict | [`docs/notes/hdmirx-negotiation.md`](docs/notes/hdmirx-negotiation.md) |
 | VideoSource-id vocabulary (advertise ⇒ accept, alias table) | [`docs/notes/source-id-vocabulary.md`](docs/notes/source-id-vocabulary.md) |
 | Capability contract (`get-capabilities` IPC method, tiered response) | `crates/cerastream-ipc/src/messages.rs` (`GetCapabilitiesResult`); dispatch arm in `crates/cerastream-ipc/src/dispatch.rs`; HAL surface in `crates/cerastream-hal/src/types.rs` (`Capabilities`, `PlatformProfile`) |
 | `InputKind` variants (source type enum) | `crates/cerastream-core/src/sources/spec.rs` — includes `UvcH264`, `UvcH265`, `Mjpeg`, `Hdmi`, `Rtmp`, `Srt`, `Test`, and others; `UvcH265` reuses the dual-codec `libuvch264src` element negotiated to `video/x-h265` |
@@ -459,11 +460,11 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
 - **A/V-sync harness** (`crates/cerastream-core/tests/avsync_audio_switch.rs`): three tests
   (happy-path pipeline, desync-detection, synthetic unit). Thresholds: `AUDIO_GAP_MAX_MS=40`,
   `AV_PTS_DELTA_MAX_MS=80`, `VIDEO_GAP_MAX_MS=67`. Skips gracefully without ffprobe.
-- **Schema version**: `SCHEMA_VERSION = "0.11.0"`, synced in both `constants.rs` and
+- **Schema version**: `SCHEMA_VERSION = "0.12.0"`, synced in both `constants.rs` and
   `constants.ts` and NEVER moved on one side alone — a Rust-only stamp makes `hello`
   advertise a version whose TS counterpart does not exist. Last published as npm
-  `2026.7.4` (schema `0.10.0`); `0.11.0` is STAGED UNPUBLISHED and rides todo 20's
-  single publish. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
+  `2026.7.6` (schema `0.11.0`); `0.12.0` is STAGED UNPUBLISHED and carries typed
+  capture-probe causes. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
   "Schema version history".
 
 Where to look:
@@ -863,6 +864,84 @@ bus-error-degraded leg rejoins through the untouched `capture_rebind_tick` with 
 registry never changing. Each link fails red when its half of the fix is removed.
 
 Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §6.
+
+### CAPTURE-CAUSE TAXONOMY (schema 0.12.0) [EXISTS]
+
+`LegReadiness` used to carry ONE failure variant, `SignalLess`, so an unplugged
+receiver, a converter that could not negotiate the source's real offering, and a
+device another process already owned were all reported to the operator as "no
+signal". The RK3588 v7.2 converter regression is the middle case, and it surfaced
+as `signal-less: /dev/video2` — which sent the investigation to the cable. The
+variant is now `Unavailable(cause)`, and the old `SignalLess` maps to **`no_signal`**.
+
+Classification is by the probe's BOUNDED OUTCOME
+(`engine/capture.rs::classify_capture_probe_outcome`), never by string-matching a
+GStreamer message:
+
+| Probe outcome | Readiness |
+|---|---|
+| a sample arrived within the bound | `Playable` |
+| bus error whose domain is `ResourceError::Busy` (EBUSY) | `device_busy` |
+| any other bus error during start, `not-negotiated` included | `negotiation_failed` |
+| never reached PLAYING, no bus error | `negotiation_failed` |
+| reached PLAYING, no bus error, no sample in the bound | `no_signal` |
+
+The DEGRADE DECISION is untouched — `plan_capture_start` still keys on "playable vs
+not", so §1's degrade, §2's only-source `Fatal`, and all five pre-existing
+capture-start assertions are byte-identical. Only the payload widened:
+`CaptureStartPlan::{Degraded,Fatal}` carry `CaptureCauseEntry { device, cause }`
+instead of a bare id.
+
+Pre-flight failures now carry one of `negotiation_failed` / `no_signal` /
+`device_busy` through both error surfaces. Runtime notices keep the existing
+`capture_video_error` code and add optional `capture_cause`; start rejection keeps
+`cerastream.params.invalid` and adds `error.data.capture_causes[]`. The TS client
+retains the full data object on `CerastreamRpcError.data` and exposes
+`captureCauses()`. This shape is deliberately field-additive: a 0.11.0 Zod object
+strips the event field and RPC detail rather than rejecting the envelope. The CI
+Rust job regenerates the IPC corpus and fails on a fixture diff, preventing a
+serde/Zod change from landing with stale conformance bytes.
+
+Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md)
+§1 amendment (2026-09-01).
+
+## RK3588 HDMI NORMALIZATION PREFERS SAFE RGA3, FALLS BACK TO RGA2 (2026-09-01) [EXISTS]
+
+The mainline 7.2 kernel exposes RGA3-core0/core1 as V4L2 M2M endpoints in addition
+to RGA2. GStreamer's generic `v4l2convert` factory belongs to the first converter
+discovered at plugin-scan time, so it moved from RGA2 to RGA3-core0 without any
+cerastream graph change. RGA3 advertises two-plane NV16M; GStreamer prefers it, but
+HDMI-RX supplies one contiguous NV16 dma-buf, producing `Got 1 dmabuf but needed 2`.
+
+The RK3588 HAL declares a typed preference: driver `rockchip-rga`, preferred card
+prefix `rga3`, unsafe format `Nv16M`, exact fallback card `rga2`. The engine enumerates
+the registered V4L2 converter factories once, reads each factory's actual `device`,
+gets its authoritative driver/card through `VIDIOC_QUERYCAP`, and enumerates the
+M2M-input side with `VIDIOC_ENUM_FMT` / `VIDEO_OUTPUT_MPLANE`. The UAPI fourcc is
+`V4L2_PIX_FMT_NV16M = v4l2_fourcc('N','M','1','6')` (`NM16`, `0x36314d4e`).
+
+`resolve_preferred_converter_factory` chooses an RGA3 endpoint only when that exact
+endpoint does NOT advertise NV16M; otherwise it resolves the exact RGA2 fallback.
+The earlier pure `resolve_converter_factory(driver, card, …)` remains unchanged.
+Factory names and `/dev/videoN` suffixes are probe outputs, never assumptions. On
+the current v7.2 board, RGA3 advertises NM16 and the engine logs selection of
+`v4l2video1convert` (`/dev/video1`, RGA2, `advertises_nv16m=false`). Once the kernel
+removes NM16 from RGA3's OUTPUT formats, the same binary selects RGA3 automatically.
+
+**RGA3 is not production-usable, and this policy does not claim it is.** The
+preference exists so a future kernel is picked up with no code change; today it
+always resolves to RGA2. What the receiver actually offers per chroma, why the
+FX30/FX3 line has no camera-side workaround (its HDMI feed is ALWAYS 4:2:2 — depth
+is selectable, sampling is not), why 4K capture is 8-bit regardless of the cable's
+depth, and the three ruled-out alternatives are all recorded in
+[`docs/notes/hdmirx-negotiation.md`](docs/notes/hdmirx-negotiation.md). Every board
+result there was taken on DEV/validation builds — **pending release drill**.
+
+Only converter selection changed. Source `io-mode=dmabuf`, converter
+`output-io-mode=dmabuf-import`/`capture-io-mode=dmabuf`, and encoder-facing NV12
+stay intact. `SOFTWARE_I420` remains the unchanged default for every other platform.
+The separate preview-tee/MPP-pool rule below is also unchanged: it prevents the
+encoder's fallback librga blit, while this fix selects the capture-side RGA endpoint.
 
 ## PREVIEW TEE vs. MPP ENCODER POOL (RK3588 librga stride pad, 2026-07-27) [EXISTS]
 
@@ -1314,6 +1393,56 @@ keeps its same-pipeline reopen. A destructive filtered bus read is no safer just
 because the daemon shares the device. Only the reservation/handoff arms below are
 no-ops on PipeWire.
 
+## THE IDLE METER'S DELIVERY CONFIRMATION IS ROLLING, NOT STICKY (2026-08-31) [EXISTS]
+
+ADR-0007 §10 demotes a candidate that owns its sidecar for `SILENT_PROBE_WINDOW`
+(2 s) without delivering a sample. That judgement was gated on
+`AudioMeterHost::produced_level`, which is **sticky for the host's whole lifetime** —
+so a proxy that delivered even ONCE was exempt from every later delivery window,
+forever. The hole is narrow and it is exactly the failure the board hits.
+
+**The observed state.** On system-mode PipeWire, a sidecar proxy connects to the
+correct target, reports `sidecar_open=true` and `device_error=false`, and then
+receives no process callbacks: it was never uncorked into a useful schedule. The
+existing 2 s demotion plus the one fresh-proxy retry already recover an INITIAL
+scheduling miss. What nothing recovered was a proxy that delivered and LATER lost
+its callbacks — `produced_level` stayed true, demotion could never reconsider it,
+no `unavailable` frame was emitted, and only a service restart created a new host.
+Measured on a Rock 5B+: CeraUI's bridge logged
+`no audio level for 2500 ms while hw:CARD=…i2s-hifi is selected` every 30–32 s for
+over an hour, with the engine believing the meter was healthy.
+
+**The fix is a rolling clock, not a new state.** Every valid sidecar sample records
+`last_sidecar_delivery`, and `Live::is_untriggered` measures the 2 s window from the
+LATER of (a) the start of the current ownership window and (b) that timestamp. So an
+initially unscheduled proxy still gets the existing decision, a once-working proxy
+that stops gets the SAME decision, PipeWire still gets exactly one fresh-proxy retry,
+a second silent proxy is parked with the existing `no_device` reason, and all-demoted
+candidates still re-arm after `SILENT_RETRY_WINDOW` (10 s).
+
+**Nothing else moved, and that is the point.** No lease state, no transition, no
+timer constant, and — read this before reaching for ADR-0007 — **no new
+`UnavailableReason`**. The ADR needs no amendment: §10's rule is unchanged, only the
+clock it reads. `produced_level` survives as lifetime evidence for diagnostics and
+the existing fake-factory tables; it is simply no longer the selection health signal.
+
+Regression lock:
+`a_pipewire_proxy_that_delivered_then_lost_scheduling_is_retried_and_parked_honestly`
+(inline in `engine/audio_meter.rs`) drives a fake that delivers one real two-channel
+level and then returns `None` forever. Pre-fix it recorded ONE open; post-fix it
+records two opens and an honest `unavailable`.
+
+Board evidence: a 15-minute idle soak on the HDMI-RX PipeWire target, with PipeWire
+and WirePlumber restarted immediately before engine start to exercise the startup
+race rather than hide it behind a warm daemon, logged **zero** `no audio level for
+2500 ms` occurrences and zero service restarts. That soak ran a cross-built
+validation binary — **pending release drill**.
+
+**Not fixed here, deliberately.** Kernel HDMI-audio warnings can accompany signal
+transitions (`snps_hdmirx …: hdmirx_delayed_work_audio: audio underflow 0x2000000,
+with fs valid 48000`). That is a source-robustness observation, not a meter defect,
+and this change does not act on it.
+
 ## AN INGEST SOURCE'S PROGRAM AUDIO CARRIES THE TAP TOO (2026-08-30) [EXISTS]
 
 ADR-0007 §13 put ONE `level` tap on the shared program-audio tail so every shape is
@@ -1624,9 +1753,9 @@ The descriptor is COMPLETE on purpose — factory name, codec, the bitrate prope
 AND its unit AND its scale divisor, the keyframe property and its unit, who repeats
 SPS/PPS, the input-caps contract, and the static properties that must be pinned
 (`rc-mode=cbr`, `zero-copy-pkt=0`). A bare factory name leaves the consumer guessing
-how the bitrate is spelled, and `mpp*` takes `bps` in **bits per second**, not
-`bitrate` in kbit/s: the wrong name silently no-ops rate control and the wrong scale
-is a 1000× error. `engine/preview_encode.rs` is the single site that flattens the
+how the bitrate is spelled or scaled. The first-party `mpp*` plugin takes `bitrate`
+in **bits per second**, while software encoders use the same property in kbit/s: the
+wrong scale is a 1000× error. `engine/preview_encode.rs` is the single site that flattens the
 descriptor into the property writes the element actually needs — without that
 flattening `PreviewEncode::Hardware` realizes a BARE element that inherits whatever
 rate control `gstreamer1.0-rockchip1` happens to default to, and that package is
@@ -1860,6 +1989,19 @@ and the standing board drills are unaffected and still owed.
   shipped exactly that. A new branch either routes through `build_program_audio_tail`
   or splices `audio::make_program_level()` itself, and
   `every_program_audio_shape_carries_the_meter_level_tap` gets a row for it.
+- **Never gate idle-meter selection on `has_produced_level()`.** It is sticky for the
+  host's lifetime, so one delivered sample exempts a proxy from every future delivery
+  window — a PipeWire proxy that loses its process callbacks then meters nothing,
+  forever, with no `unavailable` frame and no way back short of a service restart.
+  Judge on the rolling `last_sidecar_delivery` clock (see "THE IDLE METER'S DELIVERY
+  CONFIRMATION IS ROLLING").
+- **Never report a capture leg that failed NEGOTIATION as "no signal".** They are
+  different faults with different operator actions — check the cable versus check the
+  converter/format path — and collapsing them cost a full investigation on the RK3588
+  v7.2 regression. Classify from the probe's bounded outcome
+  (`classify_capture_probe_outcome`), never by matching a GStreamer message string,
+  and never add a new `ProcessErrorCode` to carry a cause: an older binding validates
+  that enum as closed and drops the whole event.
 - **Never let an error posted after the bounded PLAYING probe go unwatched.**
   `play_bounded` classifies only its own 1.5 s window; a pipeline that dies later
   is invisible unless `watch_post_probe_errors` is still armed, and the operator
@@ -2135,17 +2277,15 @@ and the standing board drills are unaffected and still owed.
   the aarch64 ELF *starts*, nothing more. Hardware encoders (`nvv4l2*`/`mpp*`/`qsv*`)
   are validated ONLY on the real board (`tests/hw-smoke.sh`,
   `docs/notes/hardware-validation.md`); never promote a gated HAL claim to validated.
-- **The encoder's runtime bitrate GObject property is NOT universally `bitrate`.**
-  RK3588's `mpp*` encoders (`mpph264enc`/`mpph265enc`) expose it as `bps` (with
-  `bps-min`/`bps-max`), not `bitrate` — writing `bitrate` there silently no-ops live
-  bitrate control (GLib raises `g_object_set_is_valid_property`). The real property
-  name lives in the HAL `BitrateProperty.gobject_property`
-  (`crates/cerastream-hal/src/types.rs`: `MPP_BPS` ⇒ `bps`, `VENC_BPS`/`VENC_KBPS`
-  ⇒ `bitrate`), kept DISTINCT from the `element_name` instance handle
+- **The encoder's runtime bitrate GObject property name and value unit are separate.**
+  The first-party RK3588 `mpp*` encoders (`mpph264enc`/`mpph265enc`) expose
+  `bitrate`/`bitrate-min`/`bitrate-max` in bits/second. Software and QSV encoders
+  also expose `bitrate`, but in kilobits/second. The real property name lives in
+  the HAL `BitrateProperty.gobject_property`, kept DISTINCT from the `element_name` instance handle
   (`venc_bps`/`venc_kbps`) the graph builder assigns and the 20 ms loop looks the
   encoder up by. `engine.rs::set_encoder_bitrate` resolves the property from the HAL
   (`encoder_bitrate_property`); `tests/hw-smoke.sh` Phase A mirrors it. Never
-  re-hardcode `"bitrate"` at a bitrate write site.
+  re-hardcode a property name or scaling rule at a bitrate write site.
 
 ## ROBUSTNESS FIXES (2026-06-19)
 

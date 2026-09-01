@@ -20,7 +20,7 @@ mod profiles;
 mod source_kinds;
 mod types;
 
-pub use capture_normalization::CaptureNormalization;
+pub use capture_normalization::{CaptureConverter, CaptureNormalization, V4l2Format};
 pub use decoder_selection::{
     preference_hint, select_decoder, DecoderClass, DecoderCodec, DecoderSelectionError,
     DecoderSpec, DetectedDecoder,

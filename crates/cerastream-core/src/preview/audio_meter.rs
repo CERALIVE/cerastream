@@ -46,9 +46,13 @@ pub struct AudioMeterHost<S: MeterSidecar> {
     /// Whether this device has ever delivered a real (≥1 channel) sample. Keys on
     /// sample DELIVERY, not on loudness: a working card in a silent room still
     /// posts levels (at the `-inf` floor), whereas a card that opens but is never
-    /// triggered posts nothing at all. The engine's device selection uses this to
-    /// tell "this device is quiet" apart from "this device is not running".
+    /// triggered posts nothing at all. Retained as lifetime proof for diagnostics
+    /// and tests; rolling selection health is recorded separately below.
     pub(super) produced_level: bool,
+    /// The most recent valid sidecar delivery. Unlike [`Self::produced_level`], this
+    /// is not sticky evidence: the coordinator uses it to detect a connected proxy
+    /// that stops receiving process callbacks after it previously worked.
+    pub(super) last_sidecar_delivery: Option<Instant>,
     /// The `unavailable` reason an in-flight `FailStart` dictates for the next
     /// emit within the same drive (e.g. a `device_busy` release timeout), cleared
     /// after it is consumed.
@@ -79,6 +83,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             pending: Vec::new(),
             mode_none: false,
             produced_level: false,
+            last_sidecar_delivery: None,
             fail_reason: None,
             streaming_deadline: None,
             concurrent_streaming: false,
@@ -107,6 +112,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             pending: vec![MeterObservation::Unavailable { reason }],
             mode_none,
             produced_level: false,
+            last_sidecar_delivery: None,
             fail_reason: None,
             streaming_deadline: None,
             concurrent_streaming: false,
@@ -166,11 +172,17 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     /// Whether this device has ever delivered a real (≥1 channel) sample. Keys on
     /// sample delivery, not on loudness — a working card in a silent room still
     /// posts levels at the floor, an untriggered card posts nothing — so a caller
-    /// can tell "quiet device" from "device that never started". Sticky: a device
-    /// that has proven it produces audio is never re-judged as untriggered.
+    /// can tell "quiet device" from "device that never started". This is sticky
+    /// lifetime evidence; rolling delivery health uses [`Self::last_sidecar_delivery`].
     #[must_use]
     pub fn has_produced_level(&self) -> bool {
         self.produced_level
+    }
+
+    /// The most recent valid sidecar sample, used for rolling delivery confirmation.
+    #[must_use]
+    pub fn last_sidecar_delivery(&self) -> Option<Instant> {
+        self.last_sidecar_delivery
     }
 
     /// The stable device identity (`stable_id`) the meter reports as its source.

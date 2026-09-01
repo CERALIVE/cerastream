@@ -12,6 +12,7 @@ import type { Subprocess } from 'bun';
 // If no engine binary is present (Bun-only CI), the suite self-skips.
 
 import { type CerastreamClient, connect } from '../src/client.js';
+import { CerastreamRpcError } from '../src/errors.js';
 import type { EventParams, StatusEvent } from '../src/events.js';
 
 const REPO_ROOT = join(import.meta.dir, '..', '..', '..');
@@ -146,5 +147,23 @@ run('client drives the live engine', () => {
 		// A second start while a malformed param is sent proves typed validation
 		// rejects before the wire; unknown params shape is caught client-side.
 		await expect(client.setBitrate({ max_bitrate: -1 })).rejects.toBeDefined();
+	});
+
+	test('capture causes survive the live Rust response into the binding exception', async () => {
+		try {
+			await client.start({
+				pipeline: 'capture-probe-error',
+				srt: { host: 'relay.example.com', port: 8890, latency_ms: 2000 },
+				bitrate: { min_bitrate: 500, max_bitrate: 6000, balancer: 'adaptive' },
+				input_id: '/dev/video0',
+			});
+			throw new Error('the demo engine must reject the capture-probe fixture');
+		} catch (error) {
+			expect(error).toBeInstanceOf(CerastreamRpcError);
+			if (!(error instanceof CerastreamRpcError)) throw error;
+			expect(error.captureCauses()).toEqual([
+				{ device: '/dev/video0', cause: 'negotiation_failed' },
+			]);
+		}
 	});
 });

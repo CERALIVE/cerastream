@@ -46,8 +46,7 @@ fn assert_encoder_well_formed(kind: HardwareKind, label: &str, spec: &EncoderSpe
     );
     // The GObject property the runtime bitrate write targets — distinct from the
     // element instance name above. Unset here is the exact bug that silently
-    // no-ops live bitrate control on an encoder whose property is not `bitrate`
-    // (RK3588's `mpp*` → `bps`); a future 5th platform that forgets it trips here.
+    // no-ops live bitrate control; a future 5th platform that forgets it trips here.
     assert!(
         !spec.bitrate.gobject_property.is_empty(),
         "{kind:?}: {label} GObject bitrate property must be named"

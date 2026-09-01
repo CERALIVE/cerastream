@@ -11,7 +11,7 @@ use cerastream_core::graph::{
 };
 use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT};
 use cerastream_hal::{DecoderCodec, HardwareKind};
-use cerastream_ipc::error::EngineError;
+use cerastream_ipc::error::{CaptureCause, EngineError};
 
 use super::capture_resilience::LegReadiness;
 use super::devices::CaptureFamily;
@@ -79,31 +79,41 @@ pub(crate) fn build_capture_leg_spec(
     out_caps: &str,
     platform: HardwareKind,
 ) -> Result<GraphSpec, EngineError> {
+    build_capture_leg_spec_with(platform, kind, out_caps, super::capture_converter::resolve)
+}
+
+fn build_capture_leg_spec_with(
+    platform: HardwareKind,
+    kind: &InputKind,
+    out_caps: &str,
+    resolve_converter: impl FnOnce(cerastream_hal::CaptureConverter) -> Result<String, EngineError>,
+) -> Result<GraphSpec, EngineError> {
     let source = SourceSpec::build(kind.clone());
     let decoder = resolve_leg_decoder(kind, platform)?;
+    let hal = cerastream_hal::profile(platform).capture_normalization();
+    let converter = resolve_converter(hal.converter)?;
     Ok(graph::build_capture_leg(
         &source,
         decoder.as_deref(),
-        &leg_normalization(platform, out_caps),
+        &LegNormalization {
+            converter: &converter,
+            converter_properties: hal.converter_properties,
+            source_io_mode: hal.source_io_mode,
+            out_caps,
+        },
     ))
 }
 
-/// The platform's capture normalization, projected onto `out_caps`.
-///
-/// The HAL owns the converter/memory/format decision; this is the single seam
-/// that carries it into the graph builder, so no board name or vendor element
-/// ever appears in `cerastream-core`.
-pub(crate) fn leg_normalization<'a>(
+#[cfg(test)]
+pub(crate) fn build_capture_leg_spec_with_converter_probe(
+    kind: &InputKind,
+    out_caps: &str,
     platform: HardwareKind,
-    out_caps: &'a str,
-) -> LegNormalization<'a> {
-    let hal = cerastream_hal::profile(platform).capture_normalization();
-    LegNormalization {
-        converter: hal.converter,
-        converter_properties: hal.converter_properties,
-        source_io_mode: hal.source_io_mode,
-        out_caps,
-    }
+    probe: &[graph::ProbedConverter],
+) -> Result<GraphSpec, EngineError> {
+    build_capture_leg_spec_with(platform, kind, out_caps, |selection| {
+        super::capture_converter::resolve_from_probe(selection, probe)
+    })
 }
 
 /// Map a [`GraphError`] raised while applying a capture-leg element's declared
@@ -229,20 +239,56 @@ pub(crate) fn probe_capture_leg_spec(
         link(tail, sink)?;
     }
 
-    let readiness = if pipeline.set_state(gst::State::Playing).is_err() {
-        LegReadiness::SignalLess
-    } else {
+    let reached_playing = pipeline.set_state(gst::State::Playing).is_ok();
+    let sample_received = if reached_playing {
         let sample = appsink.try_pull_sample(gst::ClockTime::from_mseconds(
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         ));
-        if sample.is_some() {
-            LegReadiness::Playable
-        } else {
-            LegReadiness::SignalLess
-        }
+        sample.is_some()
+    } else {
+        false
     };
+    let bus_error = pipeline.bus().and_then(|bus| {
+        while let Some(message) = bus.pop() {
+            if matches!(message.view(), gst::MessageView::Error(_)) {
+                return Some(message);
+            }
+        }
+        None
+    });
+    let error = bus_error.as_ref().and_then(|message| match message.view() {
+        gst::MessageView::Error(error) => Some(error),
+        _ => None,
+    });
+    let readiness = classify_capture_probe_outcome(reached_playing, sample_received, error);
     let _ = pipeline.set_state(gst::State::Null);
     Ok(readiness)
+}
+
+pub(crate) fn classify_capture_probe_outcome(
+    reached_playing: bool,
+    sample_received: bool,
+    error: Option<&gst::message::Error>,
+) -> LegReadiness {
+    if sample_received {
+        return LegReadiness::Playable;
+    }
+    if let Some(error) = error {
+        return LegReadiness::Unavailable(classify_capture_probe_error(error));
+    }
+    if reached_playing {
+        LegReadiness::Unavailable(CaptureCause::NoSignal)
+    } else {
+        LegReadiness::Unavailable(CaptureCause::NegotiationFailed)
+    }
+}
+
+fn classify_capture_probe_error(error: &gst::message::Error) -> CaptureCause {
+    if error.error().kind::<gst::ResourceError>() == Some(gst::ResourceError::Busy) {
+        CaptureCause::DeviceBusy
+    } else {
+        CaptureCause::NegotiationFailed
+    }
 }
 
 pub(crate) struct CaptureLegBuild<'a> {

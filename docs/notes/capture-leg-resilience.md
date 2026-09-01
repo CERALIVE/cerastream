@@ -60,6 +60,43 @@ GStreamer preroll in production; a fake readiness map in tests), the same
 `#[cfg(test)]` factory pattern as `test_session_factory`. This is what lets the
 new behavior be proven red→green with fake legs, no hardware.
 
+**Amendment (2026-09-01, schema 0.12.0): `SignalLess` was one word for three
+failures.** `LegReadiness` originally carried a single `SignalLess` variant, so a
+receiver with nothing plugged in, a converter that could not negotiate the source's
+real offering, and a camera another process already owned all reported the same
+thing — and the operator was told "no signal" in all three cases. The RK3588 v7.2
+converter regression is exactly the middle case: the leg failed
+`Got 1 dmabuf but needed 2` and surfaced as `signal-less: /dev/video2`, which sent
+the investigation looking at the cable.
+
+`LegReadiness::SignalLess` is therefore replaced by `LegReadiness::Unavailable(cause)`
+carrying one of three typed causes. The old variant maps to **`no_signal`** — that
+name now means only what it says. Classification is by the probe's BOUNDED OUTCOME,
+never by string-matching a GStreamer message:
+
+| Probe outcome | Cause |
+|---|---|
+| a sample arrived within the bound | `Playable` (unchanged) |
+| bus error whose domain is `ResourceError::Busy` (EBUSY) | `device_busy` |
+| any other bus error during start, `not-negotiated` included | `negotiation_failed` |
+| never reached PLAYING, no bus error | `negotiation_failed` |
+| reached PLAYING, no bus error, no sample within the bound | `no_signal` — the old `SignalLess` |
+
+The DECISION table above is untouched: `plan_capture_start` still keys on
+"playable vs not", so §1's degrade, §2's only-source `Fatal`, and every existing
+capture-start assertion behave byte-identically. What changed is that
+`CaptureStartPlan::{Degraded,Fatal}` now carry `CaptureCauseEntry { device, cause }`
+instead of a bare id, so the cause reaches both error surfaces.
+
+Wire shape (additive, old-consumer-safe — see the Non-goals amendment below): a
+degraded runtime notice keeps `code: "capture_video_error"` and gains an optional
+`capture_cause`; a rejected `start` keeps `cerastream.params.invalid` and the stable
+`capture-source-unavailable` message token and gains
+`error.data.capture_causes: [{device, cause}]`. Deliberately NO new
+`ProcessErrorCode` member: an older binding validates that enum as CLOSED and would
+drop the whole event on an unknown code, whereas its ordinary Zod object simply
+strips an unknown optional sibling. Never parse the human message for a cause.
+
 ### 2. Only-source-missing keeps the typed failure (negative case)
 
 The degraded policy applies ONLY when at least one other capture leg can play. A
@@ -352,6 +389,12 @@ one new realization after its two-second delivery probe before demoting the targ
   `REBIND_ATTEMPT_BUDGET` is still left degraded for the session.
 - **No schema/bindings change.** Degraded state rides existing events; the richer
   `degraded_inputs` field is deferred (see Decision §4).
+  **Amended 2026-09-01:** still true of the degrade MECHANISM, no longer true of the
+  wire. Schema `0.12.0` adds the optional `capture_cause` on the existing event and
+  `error.data.capture_causes[]` on the existing start rejection (§1 amendment). Both
+  are field-additive on surfaces that already existed — no new event topic, no new
+  method, no new `ProcessErrorCode`, and `V1_METHODS` unchanged — so a pre-0.12.0
+  consumer strips the additions rather than dropping either envelope.
 - **No held-device state on the wire (§7).** `list-devices` reports a held device
   exactly as it reported it before the leg opened it; there is no new "held" flag,
   so no schema moves and no npm publish is needed.

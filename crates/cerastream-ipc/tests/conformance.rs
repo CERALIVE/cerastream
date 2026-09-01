@@ -22,7 +22,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use cerastream_ipc::constants::{PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VERSION};
-use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
+use cerastream_ipc::error::{CaptureCause, ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
 use cerastream_ipc::events::{
     ActiveEncode, DeviceChange, Event, EventEnvelope, MeterOwner, MeterSourceIdentity,
     PreviewEncoderRealized,
@@ -299,10 +299,11 @@ fn emit_events(e: &mut Emitter) {
         EventTopic::Error,
         &EventEnvelope::new(Event::Error {
             seq: 6,
-            code: ProcessErrorCode::SrtConnectFailed,
+            code: ProcessErrorCode::CaptureVideoError,
             source: ProcessErrorSource::Engine,
             reason: Some("connection timed out".into()),
             selected: false,
+            capture_cause: Some(CaptureCause::NegotiationFailed),
         }),
     );
     e.event(
@@ -597,8 +598,14 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         "error",
         &ErrorResponse::application(
             Some(RequestId::Number(7)),
-            RpcErrorCode::BitrateOutOfRange,
-            "bitrate out of range",
+            RpcErrorCode::ParamsInvalid,
+            "invalid params: capture-source-unavailable",
+            Some(json!({
+                "capture_causes": [{
+                    "device": "/dev/video0",
+                    "cause": "negotiation_failed"
+                }]
+            })),
         ),
     );
 

@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ProcessErrorCode, ProcessErrorSource};
+use crate::error::{CaptureCause, ProcessErrorCode, ProcessErrorSource};
 use crate::messages::{
     CaptureDevice, ConfigChangePhase, EventTopic, InputMode, MediaClass, StreamState,
 };
@@ -131,6 +131,11 @@ pub enum Event {
         /// Omitted from the wire when `false`, so 0.10.0 peers are unaffected.
         #[serde(default, skip_serializing_if = "crate::messages::is_false")]
         selected: bool,
+        /// Additive capture-probe cause. The Tier-2 `code` intentionally remains
+        /// `capture_video_error` so older consumers with a closed code enum keep
+        /// the event and ignore only this unknown field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_cause: Option<CaptureCause>,
     },
     /// Preview session lifecycle.
     Preview {
@@ -600,6 +605,7 @@ mod tests {
             source: ProcessErrorSource::Engine,
             reason: Some("connection timed out".into()),
             selected: false,
+            capture_cause: None,
         };
         let v = serde_json::to_value(&ev).unwrap();
         assert_eq!(v["type"], "error");
@@ -620,6 +626,7 @@ mod tests {
             source: ProcessErrorSource::Engine,
             reason: Some("selected capture input 'hdmi' unavailable".into()),
             selected: true,
+            capture_cause: None,
         };
         let v = serde_json::to_value(&ev).unwrap();
         assert_eq!(v["selected"], true);

@@ -28,12 +28,40 @@
 //! that feeds it zero-copy, and the format together rather than as four
 //! independently-settable knobs.
 
+/// How a platform identifies the raw-video converter its capture legs require.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureConverter {
+    /// A portable converter with one stable GStreamer factory name.
+    Factory(&'static str),
+    /// A V4L2 M2M endpoint selected by kernel driver and card identity. The
+    /// engine resolves the GStreamer factory bound to that endpoint at boot.
+    V4l2Identity {
+        driver: &'static str,
+        card: &'static str,
+    },
+    /// Prefer one V4L2 endpoint family only when it excludes the named unsafe
+    /// input format, otherwise use the exact fallback endpoint.
+    V4l2PreferredIdentity {
+        driver: &'static str,
+        preferred_card_prefix: &'static str,
+        preferred_unsafe_format: V4l2Format,
+        fallback_card: &'static str,
+    },
+}
+
+/// V4L2 formats whose advertisement changes converter safety policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V4l2Format {
+    /// Non-contiguous two-plane NV16.
+    Nv16M,
+}
+
 /// The converter, memory contract, and pixel format one platform's capture legs
 /// normalize through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureNormalization {
     /// The raw-video converter element the leg normalizes through.
-    pub converter: &'static str,
+    pub converter: CaptureConverter,
     /// Properties the converter needs to stay on its intended memory path. Empty
     /// for a software converter, which has no memory contract to state.
     pub converter_properties: &'static [(&'static str, &'static str)],
@@ -50,7 +78,7 @@ impl CaptureNormalization {
     /// I420. Correct everywhere, optimal only where the encoder takes I420
     /// natively or the frames are small enough for the CPU to keep up.
     pub const SOFTWARE_I420: Self = Self {
-        converter: "videoconvert",
+        converter: CaptureConverter::Factory("videoconvert"),
         converter_properties: &[],
         source_io_mode: None,
         format: "I420",

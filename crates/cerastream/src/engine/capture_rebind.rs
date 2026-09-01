@@ -14,7 +14,7 @@ use gstreamer::prelude::*;
 use cerastream_core::graph::{Overrides, VideoCodec};
 use cerastream_core::sources::{stable_identity, DiscoveredDevice};
 use cerastream_hal::HardwareKind;
-use cerastream_ipc::error::EngineError;
+use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
 use cerastream_ipc::events::Event;
 
 use super::capture::{
@@ -38,6 +38,11 @@ pub(super) mod bus_error;
 /// supervision-loop tick that probes a returned device stays responsive.
 const START_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const REBIND_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+enum ProbedCaptureLeg {
+    Playable(RealizedCaptureLeg),
+    Unavailable(CaptureCause),
+}
 
 /// The owned build context a capture-leg transcode session keeps so the rebind can
 /// re-splice a returned device's leg with the same parameters the start used, plus
@@ -63,6 +68,7 @@ pub(crate) struct CaptureRebindCtx {
     /// The operator's OWN selection when it degraded at start, so the start
     /// notice can say the stream is holding rather than silently switching.
     pub degraded_selected: Option<String>,
+    pub capture_causes: BTreeMap<String, CaptureCause>,
 }
 
 #[cfg(test)]
@@ -70,6 +76,8 @@ impl CaptureRebindCtx {
     /// A minimal context carrying only the start-policy record, for tests that
     /// drive the start notices on a fake session.
     pub(crate) fn fake_degraded_selected(id: &str) -> Self {
+        let mut capture_causes = BTreeMap::new();
+        capture_causes.insert(id.to_string(), CaptureCause::NoSignal);
         Self {
             out_caps: String::new(),
             intent: CaptureIntent::Auto,
@@ -82,6 +90,7 @@ impl CaptureRebindCtx {
             operator_active: None,
             identities: BTreeMap::new(),
             degraded_selected: Some(id.to_string()),
+            capture_causes,
         }
     }
 }
@@ -128,7 +137,7 @@ impl Engine {
     /// the production probe-then-splice the degrade/rebind paths share. `Ok(None)`
     /// means signal-less (degrade), `Err` a build failure. Delegated to the test
     /// realizer when one is installed so the behavior runs without hardware.
-    pub(crate) fn realize_capture_leg_probed(
+    fn realize_capture_leg_probed(
         &self,
         pipeline: &gst::Pipeline,
         switch: &gst::Element,
@@ -136,17 +145,22 @@ impl Engine {
         device: &DiscoveredDevice,
         index: usize,
         timeout: Duration,
-    ) -> Result<Option<RealizedCaptureLeg>, EngineError> {
+    ) -> Result<ProbedCaptureLeg, EngineError> {
         #[cfg(test)]
         let test_realizer = self.test_leg_realizer.lock().clone();
         #[cfg(test)]
         if let Some(realizer) = test_realizer {
-            return realizer(pipeline, switch, &device.id, index);
+            return realizer(pipeline, switch, &device.id, index).map(|leg| match leg {
+                Some(leg) => ProbedCaptureLeg::Playable(leg),
+                None => ProbedCaptureLeg::Unavailable(CaptureCause::NoSignal),
+            });
         }
         let spec = bus_error::named_capture_leg_spec(build, device)?;
         match probe_capture_leg_spec(&spec, timeout)? {
-            LegReadiness::SignalLess => Ok(None),
-            LegReadiness::Playable => realize_capture_leg(pipeline, switch, &spec, index).map(Some),
+            LegReadiness::Unavailable(cause) => Ok(ProbedCaptureLeg::Unavailable(cause)),
+            LegReadiness::Playable => {
+                realize_capture_leg(pipeline, switch, &spec, index).map(ProbedCaptureLeg::Playable)
+            }
         }
     }
 
@@ -163,7 +177,7 @@ impl Engine {
         devices: &[DiscoveredDevice],
         selected: Option<&str>,
         legs: &mut Vec<Leg>,
-    ) -> Result<Vec<String>, EngineError> {
+    ) -> Result<Vec<CaptureCauseEntry>, EngineError> {
         let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
         for device in devices {
             match self.realize_capture_leg_probed(
@@ -174,7 +188,7 @@ impl Engine {
                 legs.len(),
                 START_PROBE_TIMEOUT,
             ) {
-                Ok(Some(realized)) => {
+                Ok(ProbedCaptureLeg::Playable(realized)) => {
                     legs.push(Leg {
                         id: device.id.clone(),
                         sink_pad: realized.sink_pad,
@@ -184,17 +198,28 @@ impl Engine {
                     });
                     outcomes.push(CaptureLegOutcome::playable(device.id.clone()));
                 }
-                Ok(None) => outcomes.push(CaptureLegOutcome::signal_less(device.id.clone())),
+                Ok(ProbedCaptureLeg::Unavailable(cause)) => outcomes.push(match cause {
+                    CaptureCause::NoSignal => CaptureLegOutcome::signal_less(device.id.clone()),
+                    CaptureCause::NegotiationFailed | CaptureCause::DeviceBusy => {
+                        CaptureLegOutcome::unavailable(device.id.clone(), cause)
+                    }
+                }),
                 Err(e) if selected == Some(device.id.as_str()) => return Err(e),
                 Err(e) => eprintln!("capture device '{}' unavailable, skipping: {e}", device.id),
             }
         }
         match plan_capture_start(&outcomes) {
-            CaptureStartPlan::Fatal { unavailable } => Err(EngineError::ParamsInvalid(format!(
-                "capture-source-unavailable: no capture input reached PLAYING \
-                 (signal-less: {})",
-                unavailable.join(", ")
-            ))),
+            CaptureStartPlan::Fatal { unavailable } => Err(EngineError::CaptureUnavailable {
+                message: format!(
+                    "capture-source-unavailable: no capture input reached PLAYING ({})",
+                    unavailable
+                        .iter()
+                        .map(|entry| entry.device.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                capture_causes: unavailable,
+            }),
             CaptureStartPlan::Degraded { degraded } => Ok(degraded),
             CaptureStartPlan::Proceed => Ok(Vec::new()),
         }
@@ -273,7 +298,11 @@ impl Engine {
 
             for id in &actions.teardown {
                 session.degrade_capture_leg(id);
-                notices.push(capture_degraded_notice(id, "device vanished mid-stream"));
+                notices.push(capture_degraded_notice(
+                    id,
+                    "device vanished mid-stream",
+                    None,
+                ));
             }
             if actions.teardown.iter().any(|id| id == &session.active) {
                 session.repoint_active_to_first_leg();
@@ -330,8 +359,10 @@ impl Engine {
                 job.index,
                 REBIND_PROBE_TIMEOUT,
             )
-            .ok()
-            .flatten()?;
+            .ok()?;
+        let ProbedCaptureLeg::Playable(leg) = leg else {
+            return None;
+        };
         for element in &leg.elements {
             let _ = element.sync_state_with_parent();
         }

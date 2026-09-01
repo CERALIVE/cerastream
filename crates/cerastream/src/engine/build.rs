@@ -212,8 +212,12 @@ impl Engine {
             };
             // A signal-less leg degrades as long as another capture leg can play;
             // when the ONLY requested source is signal-less the typed failure stays.
-            degraded = self
+            let degraded_causes = self
                 .splice_capture_legs(&pipeline, &switch, &build, &devices, selected, &mut legs)?;
+            degraded = degraded_causes
+                .iter()
+                .map(|entry| entry.device.clone())
+                .collect();
             // Seed the incoming codec for a compressed capture (static mapping); a
             // raw capture leaves it absent.
             if let Some(kind) = active_capture_kind(&build, &devices, &degraded) {
@@ -231,6 +235,10 @@ impl Engine {
                 &devices,
                 params.input_id.as_deref(),
                 &degraded,
+                degraded_causes
+                    .into_iter()
+                    .map(|entry| (entry.device, entry.cause))
+                    .collect(),
             ));
         }
         // Test-pattern fallback legs (always present behind the same switch).

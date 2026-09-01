@@ -16,7 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cerastream_ipc::constants::PREVIEW_SOCKET_PATH;
 use cerastream_ipc::engine::EngineControl;
-use cerastream_ipc::error::EngineError;
+use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
     AppliedBitrate, BitrateRangeCaps, CaptureCap, CaptureDevice, ChangeConfigParams,
@@ -36,7 +36,16 @@ struct DemoEngine {
 
 #[async_trait]
 impl EngineControl for DemoEngine {
-    async fn start(&self, _p: StartParams) -> Result<StartResult, EngineError> {
+    async fn start(&self, p: StartParams) -> Result<StartResult, EngineError> {
+        if p.pipeline == "capture-probe-error" {
+            return Err(EngineError::CaptureUnavailable {
+                message: "capture-source-unavailable: no capture input reached PLAYING".to_string(),
+                capture_causes: vec![CaptureCauseEntry {
+                    device: p.input_id.unwrap_or_else(|| "/dev/video0".to_string()),
+                    cause: CaptureCause::NegotiationFailed,
+                }],
+            });
+        }
         self.streaming.store(true, Ordering::SeqCst);
         Ok(StartResult {
             session_id: "demo-session".into(),

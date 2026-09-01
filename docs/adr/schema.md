@@ -54,7 +54,7 @@ export const rpcErrorSchema = z.object({
   error: z.object({
     code: z.number().int(),               // JSON-RPC numeric (see Error Codes)
     message: z.string(),
-    data: z.object({ code: z.string() }).passthrough().optional(), // stable string code
+    data: z.object({ code: z.string() }).passthrough().optional(), // stable string code + additive method-specific detail
   }),
 });
 
@@ -141,6 +141,25 @@ export const startResultSchema = z.object({
   state: streamStateSchema,               // "starting" | "streaming"
 });
 ```
+
+When every requested capture leg fails its bounded pre-flight, `start` returns
+`cerastream.params.invalid` and preserves the stable
+`capture-source-unavailable` message token. Its additive structured detail is:
+
+```ts
+error.data = {
+  code: "cerastream.params.invalid",
+  capture_causes: [{
+    device: z.string(),
+    cause: z.enum(["negotiation_failed", "no_signal", "device_busy"]),
+  }],
+};
+```
+
+The envelope schema deliberately remains `.passthrough()`. A current binding
+retains the full object on `CerastreamRpcError.data` and exposes
+`captureCauses()`; a pre-0.12.0 binding keeps `data.code` and strips the unknown
+array.
 
 The additive (0.4.0) `codec` / `resolution` / `framerate` fields carry the
 operator's egress-encode picks; all three are absent on a legacy caller (the
@@ -824,8 +843,17 @@ export const runtimeErrorEventSchema = z.object({
   code: processErrorCodeSchema,           // Tier 2, below
   source: z.enum(["srtla", "engine"]),
   reason: z.string().optional(),          // structured replacement for the stderr `<reason>`
+  selected: z.boolean().optional(),       // degraded input is the operator's own selection
+  capture_cause: z.enum([                 // capture probe classification (0.12.0)
+    "negotiation_failed", "no_signal", "device_busy",
+  ]).optional(),
 });
 ```
+
+`capture_cause` is additive on the existing `capture_video_error` event. There is
+intentionally no new [`ProcessErrorCode`](#tier-2--asynchronous-runtime-error-events):
+older bindings validate that enum as closed and would drop the whole event on an
+unknown code, while their ordinary `z.object` safely strips this optional field.
 
 The additive `status.preview_encoder_realized` reports what the session's PREVIEW
 branch is actually encoding with. It is a SEPARATE realized fact from
@@ -1042,6 +1070,7 @@ pinned by the bindings impl (Task 31).
 | `0.11.0` | Per-device capture MODE contract (Todo 18), additive: `list-devices.device.modes[]` — one entry per STARTABLE capture family the device exposes, each `{media_type, pipeline_kind, caps[]}` — plus `start.input_mode` and `change-config.input_mode` (a `captureDeviceKind` naming one of those `pipeline_kind`s) and the `input-mode` entry in `get-capabilities.features`. WHY: a dual-format camera (the DJI Osmo Pocket 3 carries H.264 AND MJPEG on ONE `/dev/video1`, selected by `VIDIOC_S_FMT` pixelformat) can only be described by the scalar `kind` as its HIGHEST-PRECEDENCE family, so its MJPEG ladder was visible in `caps` but impossible to start. Each mode carries its OWN ladder, never the device-wide union: the Osmo's H.264 offers 4K at 60/50/48 fps and its MJPEG does not, so a merged list would advertise `3840x2160@60 image/jpeg` — a mode the hardware cannot deliver. `modes[0]` is ALWAYS the family `kind` names, so a consumer renders the default from it; `kind` itself is byte-for-byte unchanged. A node advertising zero formats (the Osmo's `/dev/video2`, a metadata node) contributes NO mode, and a device with no probed caps reports `modes` ABSENT rather than an empty list. `input_mode` is fail-closed: a family the device does not advertise, or a `captureDeviceKind` that names no selectable family (`hdmi`/`camlink`/`audio`/`test`/`network`), is a typed `cerastream.params.invalid` — never a silent fallback to the precedence family, which would stream a mode the operator did not choose. Switching a LIVE device across the libuvc/v4l2 boundary is a TRANSACTION, not a parameter change: `libuvch264src` detaches `uvcvideo`, so while an `uvc_h264`/`uvc_h265` leg is up the `/dev/videoN` node an `mjpeg` leg needs DOES NOT EXIST (board-verified: the naive open answers `Cannot identify device '/dev/video1'`). The engine releases the hold, then waits on a bounded RE-ENUMERATION BARRIER (5 000 ms) for a node whose stable USB identity matches the SAME device — matched on vendor/product/serial, never the path or bus address, because the kernel re-probes asynchronously and may republish under a different `videoN` minor — and only then opens the fresh node. A barrier that expires rolls back through the existing known-good path with `reason` `mode_barrier_timeout` or `mode_barrier_identity_changed`. Measured barrier latency on the board: 4–5 ms. `V1_METHODS` count stays at 8; a 0.10.0 consumer field-ignores `modes` and never sends `input_mode`. |
 | `0.11.0` (cont.) | Shipped in the `@ceralive/cerastream` `2026.7.6` publish (engine `2026.7.3`). Live-preview encoder contract, additive-optional under the same `0.11.0` (no bump — legacy bytes still decode and prior consumers field-ignore the new keys): `reload-config.preview_encode` (`software\|hardware`) + `get-capabilities.preview.preview_hw_capability` + `status.preview_encoder_realized{selected_element?,realized_element,mode,fallback_reason?}`. THREE facts on THREE channels chosen by LIFETIME, never conflated into one "identity" field: the platform CAPABILITY has a process lifetime and rides the capability fetch because a consumer reads that while IDLE (a status-only capability would be invisible until a stream was already running); the REQUESTED mode is persisted by CeraUI and is deliberately not an engine-status fact; the REALIZED encoder has a session lifetime and rides live status, read from the resolution recorded when THAT session's graph was built (a mid-stream `reload-config` must not make live status claim an encoder the running graph does not have — the setting applies to the NEXT session). `fallback_reason` is an optional TAGGED UNION keyed on `code` — `{code:"factory-missing"}` or `{code:"property-failure",property}` — shared verbatim between the Rust serde type, the Zod mirror and the reload-config path; it is ABSENT whenever nothing fell back (software chosen, hardware delivered, or no capability), with no `{code:"none"}` sentinel. Absent `preview_encoder_realized` ≠ `mode:"software"` ≠ `preview_hw_capability:false`: unknown, a branch encoding in software, and a board that publishes no preview encoder are three distinct states, and an absent `preview_hw_capability` (legacy engine) is UNKNOWN, never a denial. `V1_METHODS` count stays at 8. |
 | `0.11.0` (cont. 2) | Node-advertised device address, additive-optional under the same `0.11.0` (no bump — legacy bytes still decode and prior consumers field-ignore the key): `list-devices.device.device_address`, mirrored on the `device` event's row. It is whatever address the node's own provider published, carried VERBATIM: today the sole candidate key is PipeWire's `api.bluez5.address`, read through the same `sources/props.rs` candidate list as `device.path` and `device.serial` and with exactly as little interpretation. WHY it exists: CeraUI keeps the Bluetooth device registry — pairing, MAC vocabulary, `bt:<underscored-MAC>` persisted ids — and had no way to relate a row it already owned to the PipeWire node the engine lists, because a card-less node's `input_id` is its `node.name` and nothing on the wire connected the two. WHY it is not a Bluetooth field: the engine neither parses the value, nor classifies a device by its presence, nor branches on it anywhere — carrying an address changes NO other field on the record, which is asserted directly rather than reviewed. `transport: bluetooth` is still NOT derived from it (that stays CeraUI's call from its own registry), and a device whose provider publishes no address reports the key ABSENT, never an explicit `null` — every device on the board today. `V1_METHODS` stays at 8, `EVENT_TOPICS` stays at 9. |
+| `0.12.0` | Typed capture-probe causes on both existing error surfaces, additive and old-consumer-safe. Runtime events keep `code:"capture_video_error"` and may carry `capture_cause:"negotiation_failed"\|"no_signal"\|"device_busy"`; no `ProcessErrorCode` member was added because an old binding's closed enum would reject and drop the whole event. A rejected `start` keeps `error.data.code:"cerastream.params.invalid"` and adds `capture_causes:[{device,cause}]`. The binding retains the full data object on `CerastreamRpcError.data` and exposes `captureCauses()`. A 0.11.0-shaped Zod consumer strips the new event field and ignores the new RPC detail without dropping either envelope. |
 
 ---
 
@@ -1056,3 +1085,6 @@ and the three envelope shapes into `bindings/typescript/fixtures/ipc/` plus a
 schema — so a drift on either side fails CI in **both** languages over the **same**
 bytes. The fixtures are generated, deterministic, and committed; never edit them by
 hand — re-run `cargo test -p cerastream-ipc` to regenerate.
+CI also runs that generator followed by
+`git diff --exit-code bindings/typescript/fixtures/ipc/`, so a serde/Zod change
+whose committed fixtures are stale fails closed.

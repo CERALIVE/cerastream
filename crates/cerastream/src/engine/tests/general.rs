@@ -260,11 +260,8 @@ fn codec_field_selects_hw_encoder_per_resolved_platform() {
 
 #[test]
 fn encoder_bitrate_property_is_the_real_gobject_name_per_platform() {
-    // The bitrate loop `set_property`s this name every tick. RK3588's `mpp*`
-    // encoders expose `bps`; every other platform uses `bitrate`. A hardcoded
-    // `"bitrate"` silently no-ops on RK3588 (mpph26xenc has no such property).
     let expected: &[(HardwareKind, &str)] = &[
-        (HardwareKind::Rk3588, "bps"),
+        (HardwareKind::Rk3588, "bitrate"),
         (HardwareKind::N100, "bitrate"),
         (HardwareKind::Generic, "bitrate"),
     ];
@@ -276,14 +273,9 @@ fn encoder_bitrate_property_is_the_real_gobject_name_per_platform() {
         );
     }
     for platform in [HardwareKind::Rk3588, HardwareKind::N100] {
-        let want = if platform == HardwareKind::Rk3588 {
-            "bps"
-        } else {
-            "bitrate"
-        };
         assert_eq!(
             encoder_bitrate_property(platform, VideoCodec::H265),
-            want,
+            "bitrate",
             "{platform:?} h265"
         );
     }

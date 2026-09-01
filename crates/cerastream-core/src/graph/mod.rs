@@ -36,8 +36,9 @@ pub use config_mapping::{
     framerate_from_wire, framerate_to_wire, resolution_from_wire, resolution_to_wire, ParamsInvalid,
 };
 pub use device_selection::{
-    device_defaults, resolve_audio_device, resolve_video_device, DeviceDefaults, DeviceRole,
-    DeviceSelectionError, ProbedDevice,
+    device_defaults, resolve_audio_device, resolve_converter_factory,
+    resolve_preferred_converter_factory, resolve_video_device, ConverterPreference, DeviceDefaults,
+    DeviceRole, DeviceSelectionError, ProbedConverter, ProbedDevice,
 };
 pub use error::GraphError;
 #[cfg(feature = "gst")]

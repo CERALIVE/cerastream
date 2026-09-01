@@ -43,7 +43,7 @@ file is the F1 audit reference.
 | Export | Kind | Notes |
 |--------|------|-------|
 | `NotImplementedError` | class | Frozen marker (no longer thrown by any path) |
-| `CerastreamRpcError` | class | Thrown on a JSON-RPC error response: `.code` (numeric), `.dataCode` (string), `.requestId` |
+| `CerastreamRpcError` | class | Thrown on a JSON-RPC error response: `.code` (numeric), `.dataCode` (string), `.requestId`, additive `.data`, and typed `.captureCauses()` |
 | `CerastreamConnectionError` | class | Thrown when the control connection can't be reached / is lost; `.cause` |
 | `CerastreamTimeoutError` | class | Thrown when a request exceeds `requestTimeoutMs` |
 | `rpcErrorCodeSchema` | Zod enum | Tier 1 string codes (9; `audio.device_not_found` added with `switch-audio`) |

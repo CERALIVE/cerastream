@@ -28,7 +28,7 @@ Full enumeration: [`API.md`](./API.md) (the F1 audit reference). Summary:
 | Module | Exports |
 |--------|---------|
 | `constants.ts` | protocol/socket/version constants, config defaults, 1 MiB line cap |
-| `errors.ts` | `NotImplementedError`, `CerastreamRpcError`/`CerastreamConnectionError`/`CerastreamTimeoutError`, Tier 1 RPC codes, Tier 2 runtime codes |
+| `errors.ts` | `NotImplementedError`, `CerastreamRpcError`/`CerastreamConnectionError`/`CerastreamTimeoutError`, typed capture causes, Tier 1 RPC codes, Tier 2 runtime codes |
 | `envelope.ts` | JSON-RPC request/response/error/event + `hello` schemas |
 | `types.ts` | domain enums, unified `cerastreamConfigSchema`, device/stats |
 | `messages.ts` | the 8 v1 methods (params + result), the additive `switch-audio` / `get-capabilities` / `change-config` schemas, `requestSchemas`, `V1_METHODS` |

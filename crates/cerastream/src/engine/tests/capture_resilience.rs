@@ -32,7 +32,7 @@ use cerastream_core::graph::{
 use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
-use cerastream_ipc::error::{EngineError, ProcessErrorCode};
+use cerastream_ipc::error::{CaptureCause, EngineError, ProcessErrorCode};
 use cerastream_ipc::events::{Event, EventEnvelope};
 use cerastream_ipc::messages::{
     BalancerAlgorithm, BitrateConfig as IpcBitrate, InputMode, SrtConfig, StartParams, StreamState,
@@ -44,7 +44,10 @@ use cerastream_transport::{Transport, TransportConfig, TransportError, Transport
 use crate::engine::preview_leg::IdleBuildOutcome;
 use cerastream_core::preview::LegControl as _;
 
-use super::capture::{realize_capture_leg, CaptureIntent, CaptureLegBuild, RealizedCaptureLeg};
+use super::capture::{
+    classify_capture_probe_outcome, realize_capture_leg, CaptureIntent, CaptureLegBuild,
+    RealizedCaptureLeg,
+};
 use super::capture_rebind::bus_error::{
     attribute_bus_error, capture_leg_element_name, name_capture_leg_elements,
     named_capture_leg_spec, CaptureErrorRouter,
@@ -136,6 +139,46 @@ fn reaches_playing(pipeline: &gst::Pipeline) -> bool {
     let ok = res.is_ok() && cur == gst::State::Playing;
     let _ = pipeline.set_state(gst::State::Null);
     ok
+}
+
+#[test]
+fn not_negotiated_probe_error_is_negotiation_failed() {
+    gst::init().expect("GStreamer initializes for the error-message fixture");
+    let message =
+        gst::message::Error::builder(gst::StreamError::Format, "Internal data stream error")
+            .debug("streaming stopped, reason not-negotiated (-4)")
+            .build();
+    let gst::MessageView::Error(error) = message.view() else {
+        panic!("the fixture must be an error message");
+    };
+
+    assert_eq!(
+        classify_capture_probe_outcome(false, false, Some(error)),
+        super::capture_resilience::LegReadiness::Unavailable(CaptureCause::NegotiationFailed,),
+    );
+}
+
+#[test]
+fn playing_without_a_sample_is_no_signal() {
+    assert_eq!(
+        classify_capture_probe_outcome(true, false, None),
+        super::capture_resilience::LegReadiness::Unavailable(CaptureCause::NoSignal),
+    );
+}
+
+#[test]
+fn ebusy_resource_probe_error_is_device_busy() {
+    gst::init().expect("GStreamer initializes for the error-message fixture");
+    let message =
+        gst::message::Error::builder(gst::ResourceError::Busy, "Device or resource busy").build();
+    let gst::MessageView::Error(error) = message.view() else {
+        panic!("the fixture must be an error message");
+    };
+
+    assert_eq!(
+        classify_capture_probe_outcome(false, false, Some(error)),
+        super::capture_resilience::LegReadiness::Unavailable(CaptureCause::DeviceBusy),
+    );
 }
 
 /// CHARACTERIZATION (expected CURRENT behavior — pre-fix): a single signal-less
@@ -434,12 +477,42 @@ fn only_source_missing_keeps_the_typed_start_failure() {
     *engine.device_registry.lock().unwrap() =
         registry(vec![DiscoveredDevice::video("HDMI", "hdmi")]);
 
-    match engine.build_session(&capture_start_params()) {
+    let result = engine
+        .build_session(&capture_start_params())
+        .map_err(|error| match error {
+            EngineError::CaptureUnavailable { message, .. } => EngineError::ParamsInvalid(message),
+            other => other,
+        });
+    match result {
         Err(EngineError::ParamsInvalid(msg)) => assert!(
             msg.contains("capture-source-unavailable"),
             "typed capture-source-unavailable, got: {msg}",
         ),
         Err(other) => panic!("expected a typed ParamsInvalid, got {other:?}"),
+        Ok(_) => panic!("only-source-missing must NOT build a session"),
+    }
+}
+
+#[test]
+fn only_source_missing_carries_no_signal_in_structured_error_data() {
+    if gst::init().is_err() {
+        eprintln!("SKIP only_source_missing_structured: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&["hdmi"]));
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("HDMI", "hdmi")]);
+
+    match engine.build_session(&capture_start_params()) {
+        Err(EngineError::CaptureUnavailable { capture_causes, .. }) => assert_eq!(
+            capture_causes,
+            vec![cerastream_ipc::error::CaptureCauseEntry {
+                device: "hdmi".to_string(),
+                cause: CaptureCause::NoSignal,
+            }],
+        ),
+        Err(other) => panic!("expected structured capture error, got {other:?}"),
         Ok(_) => panic!("only-source-missing must NOT build a session"),
     }
 }

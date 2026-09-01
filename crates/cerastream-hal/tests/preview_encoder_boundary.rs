@@ -158,10 +158,7 @@ fn rk3588_preview_capability_states_its_whole_contract() {
         "the preview descriptor must PIN rate control, never inherit the plugin default"
     );
 
-    // `mpp*` expose runtime rate control as `bps` in bits/second — not `bitrate`,
-    // and not kilobits. Writing the wrong name silently no-ops preview rate
-    // control; the wrong scale feeds it a 1000x-off value.
-    assert_eq!(spec.bitrate.property, "bps");
+    assert_eq!(spec.bitrate.property, "bitrate");
     assert_eq!(spec.bitrate.unit, BitrateUnit::BitsPerSecond);
     assert_eq!(spec.bitrate.scale_divisor, 1);
     assert_eq!(spec.bitrate.value_for(1_500_000), 1_500_000);

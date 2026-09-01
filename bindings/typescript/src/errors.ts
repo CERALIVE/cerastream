@@ -25,18 +25,28 @@ export class CerastreamRpcError extends Error {
 	readonly dataCode: string | undefined;
 	/** The request id this error answered, when present. */
 	readonly requestId: number | string | null;
+	/** Full JSON-RPC `error.data` object, retained for additive typed detail. */
+	readonly data?: unknown;
 
 	constructor(
 		code: number,
 		message: string,
 		dataCode: string | undefined,
 		requestId: number | string | null,
+		data?: unknown,
 	) {
 		super(message);
 		this.name = 'CerastreamRpcError';
 		this.code = code;
 		this.dataCode = dataCode;
 		this.requestId = requestId;
+		if (data !== undefined) this.data = data;
+	}
+
+	/** Typed capture-probe failures carried by a rejected stream start. */
+	captureCauses(): readonly CaptureCauseEntry[] {
+		const parsed = rpcCaptureDataSchema.safeParse(this.data);
+		return parsed.success ? parsed.data.capture_causes : [];
 	}
 }
 
@@ -146,6 +156,21 @@ export const processErrorCodeSchema = z.enum([
 	'capture_unrecoverable',
 ]);
 export type ProcessErrorCode = z.infer<typeof processErrorCodeSchema>;
+
+export const captureCauseSchema = z.enum(['negotiation_failed', 'no_signal', 'device_busy']);
+export type CaptureCause = z.infer<typeof captureCauseSchema>;
+
+export const captureCauseEntrySchema = z.object({
+	device: z.string(),
+	cause: captureCauseSchema,
+});
+export type CaptureCauseEntry = z.infer<typeof captureCauseEntrySchema>;
+
+const rpcCaptureDataSchema = z
+	.object({
+		capture_causes: z.array(captureCauseEntrySchema),
+	})
+	.passthrough();
 
 /**
  * Why a capture device became `capture_unrecoverable` — the `reason` field of the

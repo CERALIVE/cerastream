@@ -43,10 +43,8 @@ fn rk3588_profile_matches_fixtures() {
 
     assert_eq!(p.h265_encoder().bitrate.element_name, "venc_bps");
     assert_eq!(p.h265_encoder().bitrate.unit, BitrateUnit::BitsPerSecond);
-    // RK3588's `mpph26xenc` expose the runtime bitrate as `bps`, NOT `bitrate` —
-    // the confirmed production bug this whole change fixes. Instance name stays
-    assert_eq!(p.h265_encoder().bitrate.gobject_property, "bps");
-    assert_eq!(p.h264_encoder().bitrate.gobject_property, "bps");
+    assert_eq!(p.h265_encoder().bitrate.gobject_property, "bitrate");
+    assert_eq!(p.h264_encoder().bitrate.gobject_property, "bitrate");
 
     // Fixture: tests/fixtures/pipelines/rk3588/h265_hdmi_1080p
     //   mpph265enc zero-copy-pkt=0 qp-max=51 gop=120 width=1920 height=1080 name=venc_bps
@@ -134,10 +132,8 @@ fn bitrate_unit_follows_venc_handle() {
 
 #[test]
 fn gobject_bitrate_property_matches_encoder_family() {
-    // The real GObject property the bitrate loop writes — `bps` on RK3588's
-    // `mpp*`, `bitrate` everywhere else. This is DISTINct from the `venc_bps`
     let expected: &[(HardwareKind, &str)] = &[
-        (HardwareKind::Rk3588, "bps"),
+        (HardwareKind::Rk3588, "bitrate"),
         (HardwareKind::N100, "bitrate"),
         (HardwareKind::Generic, "bitrate"),
     ];

@@ -1,7 +1,7 @@
 //! Rockchip RK3588 profile — `mpp*` encoders, in-encoder scaling, bits/second.
 
 use super::{MPP_BPS, MPP_PREVIEW_BPS};
-use crate::capture_normalization::CaptureNormalization;
+use crate::capture_normalization::{CaptureConverter, CaptureNormalization, V4l2Format};
 use crate::preview_capability::{
     HeaderEmission, KeyframeIntervalUnit, PreviewCapsContract, PreviewDimensionSource,
     PreviewEncoderSpec, PreviewFramerateHandling, PreviewKeyframeContract,
@@ -61,7 +61,12 @@ impl PlatformProfile for Rk3588 {
     /// software frame copy.
     fn capture_normalization(&self) -> CaptureNormalization {
         CaptureNormalization {
-            converter: "v4l2convert",
+            converter: CaptureConverter::V4l2PreferredIdentity {
+                driver: "rockchip-rga",
+                preferred_card_prefix: "rga3",
+                preferred_unsafe_format: V4l2Format::Nv16M,
+                fallback_card: "rga2",
+            },
             converter_properties: &[
                 ("output-io-mode", "dmabuf-import"),
                 ("capture-io-mode", "dmabuf"),

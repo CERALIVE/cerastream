@@ -140,15 +140,10 @@ fn builder_realizes_hal_encoder_element_for_every_hw_platform_codec_combo() {
 }
 
 #[test]
-fn rk3588_encoder_carries_venc_bps_handle_for_the_bps_property() {
-    // The RK3588 encoder the builder places is the `mpp*` family whose runtime
-    // bitrate lives on the GObject `bps` property (NOT `bitrate`) — the exact
-    // mismatch the HAL `BitrateProperty.gobject_property` field encodes. Core has
-    // no `cerastream-hal` dep, so this locks only the graph half: the encoder
-    // factory is `mpph26xenc` and the bitrate-loop lookup handle is `venc_bps`.
-    // The `gobject_property == "bps"` assertion lives in `cerastream-hal`'s
-    // `platform_profiles`/`profile_conformance` tests and the engine's
-    // `encoder_bitrate_property` test.
+fn rk3588_encoder_carries_venc_bps_handle_for_the_bps_unit() {
+    // Core has no HAL dependency, so this locks only the graph half: the MPP
+    // encoder keeps the `venc_bps` lookup handle even though its GObject property
+    // is `bitrate`. HAL and engine tests lock that independent property mapping.
     for (codec, factory) in [
         (VideoCodec::H264, "mpph264enc"),
         (VideoCodec::H265, "mpph265enc"),

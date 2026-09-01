@@ -4,8 +4,9 @@
   "params": {
     "type": "error",
     "seq": 6,
-    "code": "srt_connect_failed",
+    "code": "capture_video_error",
     "source": "engine",
-    "reason": "connection timed out"
+    "reason": "connection timed out",
+    "capture_cause": "negotiation_failed"
   }
 }
