@@ -351,8 +351,10 @@ when absent).
 ### Added
 
 - **`captureDeviceSchema.alsa_card_id`** (`z.string().optional()`) — the ALSA card
-  id, populated for `media_class: "audio"` devices ONLY (from the GStreamer props
-  `alsa.id` / `alsa.card_name` / `api.alsa.card.name`, first non-empty wins).
+  id, populated for `media_class: "audio"` devices ONLY. ALSA-provider records
+  carry it directly in `alsa.id`; PipeWire Node records resolve their numeric
+  `alsa.card` / `api.alsa.pcm.card` through `/proc/asound/cards` because Node
+  `alsa.id` is the PCM id, not the parent card id.
   Absent on video devices and on legacy producers. Rides both the `list-devices`
   result and the `device` hotplug event. Distinct from `display_name`, which is
   GStreamer's generic `device.display_name()` and whose accuracy as a card name is
