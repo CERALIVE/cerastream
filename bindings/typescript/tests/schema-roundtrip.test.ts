@@ -349,6 +349,14 @@ describe('0.4.0 additive audio config + signed reload delay', () => {
 		expect(parsed.audio).toBeUndefined();
 	});
 
+	test('audio backend override stays optional and typed', () => {
+		const legacy = audioConfigSchema.parse({ device: 'hw:1,0' });
+		expect(legacy.backend).toBeUndefined();
+		expect(audioConfigSchema.parse({ backend: 'alsa' }).backend).toBe('alsa');
+		expect(audioConfigSchema.parse({ backend: 'pipewire' }).backend).toBe('pipewire');
+		expect(audioConfigSchema.safeParse({ backend: 'pulseaudio' }).success).toBe(false);
+	});
+
 	test('audio.delay_ms is unbounded (clamped at apply, never rejected)', () => {
 		const parsed = audioConfigSchema.parse({ delay_ms: 999999 });
 		expect(parsed.delay_ms).toBe(999999);
@@ -375,6 +383,15 @@ describe('0.4.0 additive audio config + signed reload delay', () => {
 		expect(both.audio?.delay_ms).toBe(500);
 		expect(both.audio?.delay_ms_signed).toBe(-500);
 		expect(reloadConfigParamsSchema.parse(both)).toEqual(both);
+	});
+
+	test('reload-config backend reports next-session application timing', () => {
+		const parsed = reloadConfigResultSchema.parse({
+			applied: { audio: { backend: 'alsa' } },
+			applies: 'next-session',
+		});
+		expect(parsed.applied.audio?.backend).toBe('alsa');
+		expect(parsed.applies).toBe('next-session');
 	});
 
 	test('reload-config legacy delay_ms still rejects out-of-range (0.3.0 path intact)', () => {
@@ -443,6 +460,26 @@ describe('0.4.0 additive active_encode status + preview availability', () => {
 		});
 		expect(parsed.preview).toEqual({ enabled: true, port: 9997, bound: true });
 		expect(getCapabilitiesResultSchema.parse(parsed)).toEqual(parsed);
+	});
+
+	test('get-capabilities carries supported and active audio backends', () => {
+		const parsed = getCapabilitiesResultSchema.parse({
+			platform: {
+				supports_h265: false,
+				hardware_accelerated: false,
+				max_resolution: '1920x1080',
+			},
+			encoder: {
+				codecs: ['h264'],
+				bitrate_range: { min: 500, max: 6000, unit: 'kbps' },
+			},
+			sources: [],
+			audio_backends: { supported: ['alsa', 'pipewire'], active: 'pipewire' },
+		});
+		expect(parsed.audio_backends).toEqual({
+			supported: ['alsa', 'pipewire'],
+			active: 'pipewire',
+		});
 	});
 
 	test('get-capabilities without preview still parses; unbound omits port', () => {

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { AUDIO_DELAY_MAX_MS } from './constants.js';
 import { helloParamsSchema, helloResultSchema } from './envelope.js';
 import {
+	audioBackendSchema,
 	balancerAlgorithmSchema,
 	bitrateControlSchema,
 	captureDeviceKindSchema,
@@ -60,6 +61,7 @@ export const reloadConfigParamsSchema = z.object({
 		.optional(),
 	audio: z
 		.object({
+			backend: audioBackendSchema.optional(),
 			delay_ms: z.number().int().min(0).max(AUDIO_DELAY_MAX_MS).optional(), // legacy unsigned; kept for 0.3.0 callers
 			delay_ms_signed: z.number().int().optional(), // signed sibling; clamped at apply, so unbounded
 			// additive (0.9.0): idle-meter card preference — absent leaves it unchanged,
@@ -83,6 +85,7 @@ export const reloadConfigResultSchema = z.object({
 	// "source-fixed" + reason "passthrough" report that. Absent on a transcode reload.
 	bitrate_control: bitrateControlSchema.optional(),
 	reason: z.string().optional(),
+	applies: z.literal('next-session').optional(),
 });
 export type ReloadConfigResult = z.infer<typeof reloadConfigResultSchema>;
 
@@ -265,6 +268,12 @@ export const getCapabilitiesResultSchema = z.object({
 	encoder: encoderCapsSchema,
 	sources: z.array(videoSourceCapSchema),
 	audio_live_switch: z.boolean().optional(),
+	audio_backends: z
+		.object({
+			supported: z.array(audioBackendSchema),
+			active: audioBackendSchema,
+		})
+		.optional(),
 	latency_range: latencyRangeCapsSchema.optional(),
 	fec_capable: z.boolean().optional(), // engine can encode FEC on egress (SRTO_PACKETFILTER)
 	supported_profiles: z.array(z.string()).optional(), // SRT receive presets the device offers

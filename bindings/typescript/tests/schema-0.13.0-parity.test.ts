@@ -47,9 +47,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, '..', 'fixtures', 'ipc');
 
-describe('schema version is 0.12.0 in lockstep across languages', () => {
-	test('the TS constant is 0.12.0', () => {
-		expect(SCHEMA_VERSION).toBe('0.12.0');
+describe('schema version is 0.13.0 in lockstep across languages', () => {
+	test('the TS constant is 0.13.0', () => {
+		expect(SCHEMA_VERSION).toBe('0.13.0');
 	});
 
 	test('the Rust-emitted conformance manifest agrees', () => {
@@ -101,9 +101,9 @@ describe('TS Zod field set matches the Rust serde field set (0.4.0 additions)', 
 		expect(Object.keys(captureDeviceSchema.shape)).toContain('kind');
 	});
 
-	test('AudioConfig carries device, codec, delay_ms (plus the 0.6.0 mode)', () => {
+	test('AudioConfig carries the historical fields plus mode and backend', () => {
 		expect(Object.keys(audioConfigSchema.shape).sort()).toEqual(
-			[...ADDED_0_4_0_FIELDS.audio, 'mode'].sort(),
+			[...ADDED_0_4_0_FIELDS.audio, 'mode', 'backend'].sort(),
 		);
 	});
 
@@ -125,6 +125,44 @@ describe('TS Zod field set matches the Rust serde field set (0.4.0 additions)', 
 			[...ADDED_0_4_0_FIELDS.preview, 'preview_hw_capability'].sort(),
 		);
 		expect(Object.keys(getCapabilitiesResultSchema.shape)).toContain('preview');
+	});
+});
+
+describe('0.13.0 audio-backend additive contract', () => {
+	test('start audio and reload audio carry the backend vocabulary', () => {
+		for (const backend of ['alsa', 'pipewire'] as const) {
+			expect(audioConfigSchema.parse({ backend }).backend).toBe(backend);
+			expect(reloadConfigParamsSchema.parse({ audio: { backend } }).audio?.backend).toBe(backend);
+		}
+		expect(audioConfigSchema.parse({}).backend).toBeUndefined();
+	});
+
+	test('reload result carries next-session timing', () => {
+		const result = reloadConfigResultSchema.parse({
+			applied: { audio: { backend: 'alsa' } },
+			applies: 'next-session',
+		});
+		expect(result.applies).toBe('next-session');
+	});
+
+	test('capabilities preserve supported and active backends', () => {
+		const result = getCapabilitiesResultSchema.parse({
+			platform: {
+				supports_h265: false,
+				hardware_accelerated: false,
+				max_resolution: '1920x1080',
+			},
+			encoder: {
+				codecs: ['h264'],
+				bitrate_range: { min: 500, max: 6000, unit: 'kbps' },
+			},
+			sources: [],
+			audio_backends: { supported: ['alsa', 'pipewire'], active: 'pipewire' },
+		});
+		expect(result.audio_backends).toEqual({
+			supported: ['alsa', 'pipewire'],
+			active: 'pipewire',
+		});
 	});
 });
 

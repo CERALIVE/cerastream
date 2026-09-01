@@ -153,7 +153,11 @@ export type BitrateConfig = z.infer<typeof bitrateConfigSchema>;
 export const audioModeSchema = z.enum(['none', 'default', 'device']);
 export type AudioMode = z.infer<typeof audioModeSchema>;
 
+export const audioBackendSchema = z.enum(['alsa', 'pipewire']);
+export type AudioBackend = z.infer<typeof audioBackendSchema>;
+
 export const audioConfigSchema = z.object({
+	backend: audioBackendSchema.optional(),
 	mode: audioModeSchema.optional(),
 	device: z.string().optional(), // ALSA capture device id; absent ⇒ test-tone fallback
 	codec: z.string().optional(), // audio encoder codec id (e.g. "aac", "opus")

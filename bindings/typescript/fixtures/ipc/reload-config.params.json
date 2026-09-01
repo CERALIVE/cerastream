@@ -4,6 +4,7 @@
     "balancer": "aimd"
   },
   "audio": {
+    "backend": "pipewire",
     "delay_ms": 120
   },
   "preview_encode": "hardware"
