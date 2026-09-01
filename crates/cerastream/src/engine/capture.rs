@@ -11,7 +11,7 @@ use cerastream_core::graph::{
 };
 use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT};
 use cerastream_hal::{DecoderCodec, HardwareKind};
-use cerastream_ipc::error::EngineError;
+use cerastream_ipc::error::{CaptureCause, EngineError};
 
 use super::capture_resilience::LegReadiness;
 use super::devices::CaptureFamily;
@@ -239,20 +239,56 @@ pub(crate) fn probe_capture_leg_spec(
         link(tail, sink)?;
     }
 
-    let readiness = if pipeline.set_state(gst::State::Playing).is_err() {
-        LegReadiness::SignalLess
-    } else {
+    let reached_playing = pipeline.set_state(gst::State::Playing).is_ok();
+    let sample_received = if reached_playing {
         let sample = appsink.try_pull_sample(gst::ClockTime::from_mseconds(
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         ));
-        if sample.is_some() {
-            LegReadiness::Playable
-        } else {
-            LegReadiness::SignalLess
-        }
+        sample.is_some()
+    } else {
+        false
     };
+    let bus_error = pipeline.bus().and_then(|bus| {
+        while let Some(message) = bus.pop() {
+            if matches!(message.view(), gst::MessageView::Error(_)) {
+                return Some(message);
+            }
+        }
+        None
+    });
+    let error = bus_error.as_ref().and_then(|message| match message.view() {
+        gst::MessageView::Error(error) => Some(error),
+        _ => None,
+    });
+    let readiness = classify_capture_probe_outcome(reached_playing, sample_received, error);
     let _ = pipeline.set_state(gst::State::Null);
     Ok(readiness)
+}
+
+pub(crate) fn classify_capture_probe_outcome(
+    reached_playing: bool,
+    sample_received: bool,
+    error: Option<&gst::message::Error>,
+) -> LegReadiness {
+    if sample_received {
+        return LegReadiness::Playable;
+    }
+    if let Some(error) = error {
+        return LegReadiness::Unavailable(classify_capture_probe_error(error));
+    }
+    if reached_playing {
+        LegReadiness::Unavailable(CaptureCause::NoSignal)
+    } else {
+        LegReadiness::Unavailable(CaptureCause::NegotiationFailed)
+    }
+}
+
+fn classify_capture_probe_error(error: &gst::message::Error) -> CaptureCause {
+    if error.error().kind::<gst::ResourceError>() == Some(gst::ResourceError::Busy) {
+        CaptureCause::DeviceBusy
+    } else {
+        CaptureCause::NegotiationFailed
+    }
 }
 
 pub(crate) struct CaptureLegBuild<'a> {

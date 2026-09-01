@@ -226,6 +226,14 @@ found`. A leg that is the ONLY live capture source, and any error not scoped to 
 still surface unchanged. See `AGENTS.md §CAPTURE-LEG BUS ERRORS` and
 [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §6.
 
+**Typed capture-probe failures (schema 0.12.0):** a bounded pre-flight distinguishes
+caps negotiation failure, a PLAYING source that emits no sample, and a busy capture
+device. Degraded runtime notices remain `capture_video_error` with additive optional
+`capture_cause`; a rejected `start` carries the per-device causes in
+`error.data.capture_causes`. The TypeScript client preserves the complete data object
+and exposes `CerastreamRpcError.captureCauses()`. Older bindings strip the additions
+without dropping the event or RPC error.
+
 ### CLI
 
 ```bash

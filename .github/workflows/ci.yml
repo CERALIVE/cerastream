@@ -136,6 +136,9 @@ jobs:
           CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
         run: cargo nextest run --all --profile ci
 
+      - name: IPC conformance fixtures are current
+        run: cargo test -p cerastream-ipc && git diff --exit-code bindings/typescript/fixtures/ipc/
+
       # nextest does not run doctests; `cargo test --doc` keeps them in the gate so
       # no test is dropped (cerastream currently has none — the only doc fence is
       # ```text in rtmp.rs — but this keeps the contract whole as doctests are added).

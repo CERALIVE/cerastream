@@ -383,7 +383,13 @@ class ClientImpl implements CerastreamClient {
 		const parsed = rpcErrorSchema.safeParse(msg);
 		if (!parsed.success) return;
 		const { id, error } = parsed.data;
-		const rpcErr = new CerastreamRpcError(error.code, error.message, error.data?.code, id);
+		const rpcErr = new CerastreamRpcError(
+			error.code,
+			error.message,
+			error.data?.code,
+			id,
+			error.data,
+		);
 		if (id == null) return; // parse error with null id — no request to settle.
 		const pending = this.pending.get(id);
 		if (!pending) return;

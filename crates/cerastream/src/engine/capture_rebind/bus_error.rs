@@ -199,6 +199,7 @@ impl CaptureErrorRouter {
                 Some(capture_degraded_notice(
                     &id,
                     &format!("capture error mid-stream: {reason}"),
+                    None,
                 ))
             }
         }
@@ -214,6 +215,7 @@ fn raw_capture_error(reason: &str) -> Event {
         source: ProcessErrorSource::Engine,
         reason: Some(reason.to_string()),
         selected: false,
+        capture_cause: None,
     }
 }
 
@@ -251,6 +253,7 @@ fn egress_transport_error(reason: &str) -> Event {
         source: ProcessErrorSource::Engine,
         reason: Some(reason.to_string()),
         selected: false,
+        capture_cause: None,
     }
 }
 

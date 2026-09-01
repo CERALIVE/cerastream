@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 use cerastream_core::graph::{Overrides, VideoCodec};
 use cerastream_core::sources::{stable_identity, DiscoveredDevice};
 use cerastream_hal::HardwareKind;
-use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::error::{
+    CaptureCause, CaptureCauseEntry, ProcessErrorCode, ProcessErrorSource,
+};
 use cerastream_ipc::events::Event;
 
 use super::capture::{CaptureIntent, CaptureLegBuild};
@@ -32,7 +34,7 @@ pub(crate) mod capture_start_policy;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LegReadiness {
     Playable,
-    SignalLess,
+    Unavailable(CaptureCause),
 }
 
 /// One discovered capture device's leg id paired with its pre-flight readiness.
@@ -51,9 +53,13 @@ impl CaptureLegOutcome {
     }
 
     pub(crate) fn signal_less(id: impl Into<String>) -> Self {
+        Self::unavailable(id, CaptureCause::NoSignal)
+    }
+
+    pub(crate) fn unavailable(id: impl Into<String>, cause: CaptureCause) -> Self {
         Self {
             id: id.into(),
-            readiness: LegReadiness::SignalLess,
+            readiness: LegReadiness::Unavailable(cause),
         }
     }
 }
@@ -66,10 +72,10 @@ pub(crate) enum CaptureStartPlan {
     Proceed,
     /// At least one leg is signal-less AND at least one other can play: drop the
     /// signal-less ids and keep the stream (the degraded placeholder path).
-    Degraded { degraded: Vec<String> },
+    Degraded { degraded: Vec<CaptureCauseEntry> },
     /// Every capture leg is signal-less — the requested real source is
     /// unavailable, so the start fails with the typed error (only-source-missing).
-    Fatal { unavailable: Vec<String> },
+    Fatal { unavailable: Vec<CaptureCauseEntry> },
 }
 
 /// Decide the start plan from each capture leg's pre-flight readiness. The rule:
@@ -78,12 +84,17 @@ pub(crate) enum CaptureStartPlan {
 /// proceeds. The always-present test-pattern fallback legs are NOT counted here:
 /// a stream that requested a real capture must not silently become colour bars.
 pub(crate) fn plan_capture_start(outcomes: &[CaptureLegOutcome]) -> CaptureStartPlan {
-    let signal_less: Vec<String> = outcomes
+    let unavailable: Vec<CaptureCauseEntry> = outcomes
         .iter()
-        .filter(|o| o.readiness == LegReadiness::SignalLess)
-        .map(|o| o.id.clone())
+        .filter_map(|outcome| match outcome.readiness {
+            LegReadiness::Playable => None,
+            LegReadiness::Unavailable(cause) => Some(CaptureCauseEntry {
+                device: outcome.id.clone(),
+                cause,
+            }),
+        })
         .collect();
-    if signal_less.is_empty() {
+    if unavailable.is_empty() {
         return CaptureStartPlan::Proceed;
     }
     let any_playable = outcomes
@@ -91,12 +102,10 @@ pub(crate) fn plan_capture_start(outcomes: &[CaptureLegOutcome]) -> CaptureStart
         .any(|o| o.readiness == LegReadiness::Playable);
     if any_playable {
         CaptureStartPlan::Degraded {
-            degraded: signal_less,
+            degraded: unavailable,
         }
     } else {
-        CaptureStartPlan::Fatal {
-            unavailable: signal_less,
-        }
+        CaptureStartPlan::Fatal { unavailable }
     }
 }
 
@@ -278,6 +287,7 @@ impl CaptureRebindCtx {
         devices: &[DiscoveredDevice],
         requested: Option<&str>,
         degraded: &[String],
+        capture_causes: BTreeMap<String, CaptureCause>,
     ) -> Self {
         let ordered: Vec<(String, Option<String>)> = devices
             .iter()
@@ -296,6 +306,7 @@ impl CaptureRebindCtx {
             operator_active,
             identities: ordered.into_iter().collect(),
             degraded_selected: None,
+            capture_causes,
         }
     }
 
@@ -342,12 +353,17 @@ impl OwnedCaptureLegBuild {
 
 /// The non-fatal `Event::Error` a health consumer renders as DEGRADED-not-dead
 /// when a capture input drops out (signal-less at start, or vanished mid-stream).
-pub(crate) fn capture_degraded_notice(id: &str, why: &str) -> Event {
+pub(crate) fn capture_degraded_notice(
+    id: &str,
+    why: &str,
+    capture_cause: Option<CaptureCause>,
+) -> Event {
     capture_notice(
         format!(
             "capture input '{id}' unavailable ({why}); streaming continues on remaining inputs"
         ),
         false,
+        capture_cause,
     )
 }
 
@@ -357,13 +373,18 @@ pub(crate) fn capture_degraded_notice(id: &str, why: &str) -> Event {
 /// means the stream is deliberately NOT going out on that camera and will not
 /// move itself — only the operator can pick another input. Carries the additive
 /// `selected` flag (0.11.0) so a consumer branches on the fact, not the prose.
-pub(crate) fn capture_degraded_selected_notice(id: &str, why: &str) -> Event {
+pub(crate) fn capture_degraded_selected_notice(
+    id: &str,
+    why: &str,
+    capture_cause: Option<CaptureCause>,
+) -> Event {
     capture_notice(
         format!(
             "selected capture input '{id}' unavailable ({why}); streaming continues \
              degraded and will NOT switch to another input on its own"
         ),
         true,
+        capture_cause,
     )
 }
 
@@ -372,6 +393,7 @@ pub(crate) fn capture_rejoined_notice(id: &str) -> Event {
     capture_notice(
         format!("capture input '{id}' rejoined after returning"),
         false,
+        None,
     )
 }
 
@@ -380,16 +402,18 @@ pub(crate) fn capture_promoted_notice(id: &str) -> Event {
     capture_notice(
         format!("capture input '{id}' restored as the active source"),
         false,
+        None,
     )
 }
 
-fn capture_notice(reason: String, selected: bool) -> Event {
+fn capture_notice(reason: String, selected: bool, capture_cause: Option<CaptureCause>) -> Event {
     Event::Error {
         seq: 0,
         code: ProcessErrorCode::CaptureVideoError,
         source: ProcessErrorSource::Engine,
         reason: Some(reason),
         selected,
+        capture_cause,
     }
 }
 
@@ -422,7 +446,10 @@ mod tests {
         assert_eq!(
             plan_capture_start(&outcomes),
             CaptureStartPlan::Degraded {
-                degraded: vec!["hdmi".to_string()],
+                degraded: vec![CaptureCauseEntry {
+                    device: "hdmi".to_string(),
+                    cause: CaptureCause::NoSignal,
+                }],
             },
         );
     }
@@ -435,7 +462,10 @@ mod tests {
         assert_eq!(
             plan_capture_start(&outcomes),
             CaptureStartPlan::Fatal {
-                unavailable: vec!["hdmi".to_string()],
+                unavailable: vec![CaptureCauseEntry {
+                    device: "hdmi".to_string(),
+                    cause: CaptureCause::NoSignal,
+                }],
             },
         );
     }
@@ -449,7 +479,39 @@ mod tests {
         assert_eq!(
             plan_capture_start(&outcomes),
             CaptureStartPlan::Fatal {
-                unavailable: vec!["hdmi".to_string(), "usb0".to_string()],
+                unavailable: vec![
+                    CaptureCauseEntry {
+                        device: "hdmi".to_string(),
+                        cause: CaptureCause::NoSignal,
+                    },
+                    CaptureCauseEntry {
+                        device: "usb0".to_string(),
+                        cause: CaptureCause::NoSignal,
+                    },
+                ],
+            },
+        );
+    }
+
+    #[test]
+    fn every_unavailable_variant_keeps_its_cause() {
+        let outcomes = [
+            CaptureLegOutcome::unavailable("hdmi", CaptureCause::NegotiationFailed),
+            CaptureLegOutcome::unavailable("usb0", CaptureCause::DeviceBusy),
+        ];
+        assert_eq!(
+            plan_capture_start(&outcomes),
+            CaptureStartPlan::Fatal {
+                unavailable: vec![
+                    CaptureCauseEntry {
+                        device: "hdmi".to_string(),
+                        cause: CaptureCause::NegotiationFailed,
+                    },
+                    CaptureCauseEntry {
+                        device: "usb0".to_string(),
+                        cause: CaptureCause::DeviceBusy,
+                    },
+                ],
             },
         );
     }

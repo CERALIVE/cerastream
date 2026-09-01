@@ -125,14 +125,20 @@ impl ErrorResponse {
         id: Option<RequestId>,
         code: RpcErrorCode,
         message: impl Into<String>,
+        extra_data: Option<Value>,
     ) -> Self {
+        let mut data = match extra_data {
+            Some(Value::Object(data)) => data,
+            Some(_) | None => serde_json::Map::new(),
+        };
+        data.insert("code".to_string(), Value::String(code.as_str().to_string()));
         Self {
             jsonrpc: JsonRpcV2,
             id,
             error: RpcErrorObject {
                 code: code.numeric(),
                 message: message.into(),
-                data: Some(serde_json::json!({ "code": code.as_str() })),
+                data: Some(Value::Object(data)),
             },
         }
     }
@@ -212,6 +218,7 @@ mod tests {
             Some(RequestId::Number(7)),
             RpcErrorCode::BitrateOutOfRange,
             "bitrate out of range",
+            None,
         );
         let json = serde_json::to_value(&err).unwrap();
         assert_eq!(json["error"]["code"], -32004);

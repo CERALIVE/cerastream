@@ -62,7 +62,11 @@ pub enum Dispatch {
 #[derive(Debug)]
 pub enum DispatchError {
     /// An application Tier-1 error (a member of the frozen `rpcErrorCodeSchema` enum).
-    Application { code: RpcErrorCode, message: String },
+    Application {
+        code: RpcErrorCode,
+        message: String,
+        data: Option<Value>,
+    },
     /// A reserved-range protocol error (handshake/method-not-found): NOT a member of
     /// the frozen Tier-1 enum — a transport-tier diagnostic.
     Protocol {
@@ -77,6 +81,7 @@ impl DispatchError {
         Self::Application {
             code,
             message: message.into(),
+            data: None,
         }
     }
 
@@ -84,7 +89,11 @@ impl DispatchError {
     #[must_use]
     pub fn into_response(self, id: Option<RequestId>) -> ErrorResponse {
         match self {
-            Self::Application { code, message } => ErrorResponse::application(id, code, message),
+            Self::Application {
+                code,
+                message,
+                data,
+            } => ErrorResponse::application(id, code, message, data),
             Self::Protocol {
                 numeric,
                 data_code,
@@ -175,7 +184,11 @@ fn optional_or_default<T: DeserializeOwned + Default>(
 }
 
 fn engine_fail(e: EngineError) -> DispatchError {
-    DispatchError::application(e.rpc_code(), e.to_string())
+    DispatchError::Application {
+        code: e.rpc_code(),
+        message: e.to_string(),
+        data: e.rpc_data(),
+    }
 }
 
 fn to_value<T: serde::Serialize>(v: T) -> Result<Value, DispatchError> {

@@ -17,6 +17,7 @@
 //! diagnostics, not domain errors.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 /// Tier-1 synchronous RPC error codes (the stable string `error.data.code`).
 ///
@@ -148,6 +149,25 @@ pub enum ProcessErrorCode {
     CaptureUnrecoverable,
 }
 
+/// Machine-readable cause of a failed capture pre-flight probe. This is carried
+/// additively on `capture_video_error` events and in start-RPC `error.data`;
+/// [`ProcessErrorCode`] remains unchanged so older closed-enum consumers keep the
+/// event and simply strip this field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureCause {
+    NegotiationFailed,
+    NoSignal,
+    DeviceBusy,
+}
+
+/// One capture device and the typed reason its start probe rejected it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureCauseEntry {
+    pub device: String,
+    pub cause: CaptureCause,
+}
+
 /// Why a capture device became [`ProcessErrorCode::CaptureUnrecoverable`] — the
 /// `reason` field of the event.
 ///
@@ -229,6 +249,14 @@ pub enum EngineError {
     /// encode — e.g. Generic + H.265). Maps to `cerastream.params.invalid`.
     #[error("invalid params: {0}")]
     ParamsInvalid(String),
+    /// Every requested capture source failed its bounded pre-flight. The message
+    /// keeps the stable `capture-source-unavailable` token while the structured
+    /// entries become `error.data.capture_causes` at the IPC boundary.
+    #[error("invalid params: {message}")]
+    CaptureUnavailable {
+        message: String,
+        capture_causes: Vec<CaptureCauseEntry>,
+    },
     /// `switch-input` referenced an unknown input id.
     #[error("device not found: {0}")]
     DeviceNotFound(String),
@@ -255,11 +283,30 @@ impl EngineError {
             Self::NotStreaming => RpcErrorCode::StateNotStreaming,
             Self::AlreadyStreaming => RpcErrorCode::StateAlreadyStreaming,
             Self::ParamsInvalid(_) => RpcErrorCode::ParamsInvalid,
+            Self::CaptureUnavailable { .. } => RpcErrorCode::ParamsInvalid,
             Self::DeviceNotFound(_) => RpcErrorCode::DeviceNotFound,
             Self::AudioDeviceNotFound(_) => RpcErrorCode::AudioDeviceNotFound,
             Self::BitrateOutOfRange { .. } => RpcErrorCode::BitrateOutOfRange,
             Self::PreviewUnsupportedTier(_) => RpcErrorCode::PreviewUnsupportedTier,
             Self::Internal(_) => RpcErrorCode::Internal,
+        }
+    }
+
+    /// Additive application error data beyond the stable `data.code` field.
+    #[must_use]
+    pub fn rpc_data(&self) -> Option<Value> {
+        match self {
+            Self::CaptureUnavailable { capture_causes, .. } => {
+                Some(json!({ "capture_causes": capture_causes }))
+            }
+            Self::NotStreaming
+            | Self::AlreadyStreaming
+            | Self::ParamsInvalid(_)
+            | Self::DeviceNotFound(_)
+            | Self::AudioDeviceNotFound(_)
+            | Self::BitrateOutOfRange { .. }
+            | Self::PreviewUnsupportedTier(_)
+            | Self::Internal(_) => None,
         }
     }
 }

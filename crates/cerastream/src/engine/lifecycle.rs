@@ -167,6 +167,11 @@ impl Engine {
             .rebind
             .as_ref()
             .and_then(|c| c.degraded_selected.clone());
+        let capture_causes = session
+            .rebind
+            .as_ref()
+            .map(|context| context.capture_causes.clone())
+            .unwrap_or_default();
         let session_id;
         {
             let mut inner = self.inner.lock();
@@ -189,13 +194,18 @@ impl Engine {
             preview_realized,
         ));
         for input in &degraded {
+            let capture_cause = capture_causes.get(input).copied();
+            let why = match capture_cause {
+                Some(cerastream_ipc::error::CaptureCause::NegotiationFailed) => {
+                    "negotiation_failed at start"
+                }
+                Some(cerastream_ipc::error::CaptureCause::NoSignal) | None => "no signal at start",
+                Some(cerastream_ipc::error::CaptureCause::DeviceBusy) => "device_busy at start",
+            };
             if degraded_selected.as_deref() == Some(input.as_str()) {
-                self.publish(capture_degraded_selected_notice(
-                    input,
-                    "no signal at start",
-                ));
+                self.publish(capture_degraded_selected_notice(input, why, capture_cause));
             } else {
-                self.publish(capture_degraded_notice(input, "no signal at start"));
+                self.publish(capture_degraded_notice(input, why, capture_cause));
             }
         }
 

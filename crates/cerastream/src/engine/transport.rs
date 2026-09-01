@@ -165,6 +165,7 @@ pub(crate) fn reconnect_step(ctx: &EgressCtx) -> Option<ReconnectOutcome> {
                     .to_string(),
             ),
             selected: false,
+            capture_cause: None,
         });
     }
     Some(outcome)

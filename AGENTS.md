@@ -459,11 +459,11 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
 - **A/V-sync harness** (`crates/cerastream-core/tests/avsync_audio_switch.rs`): three tests
   (happy-path pipeline, desync-detection, synthetic unit). Thresholds: `AUDIO_GAP_MAX_MS=40`,
   `AV_PTS_DELTA_MAX_MS=80`, `VIDEO_GAP_MAX_MS=67`. Skips gracefully without ffprobe.
-- **Schema version**: `SCHEMA_VERSION = "0.11.0"`, synced in both `constants.rs` and
+- **Schema version**: `SCHEMA_VERSION = "0.12.0"`, synced in both `constants.rs` and
   `constants.ts` and NEVER moved on one side alone — a Rust-only stamp makes `hello`
   advertise a version whose TS counterpart does not exist. Last published as npm
-  `2026.7.4` (schema `0.10.0`); `0.11.0` is STAGED UNPUBLISHED and rides todo 20's
-  single publish. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
+  `2026.7.6` (schema `0.11.0`); `0.12.0` is STAGED UNPUBLISHED and carries typed
+  capture-probe causes. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
   "Schema version history".
 
 Where to look:
@@ -863,6 +863,16 @@ bus-error-degraded leg rejoins through the untouched `capture_rebind_tick` with 
 registry never changing. Each link fails red when its half of the fix is removed.
 
 Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §6.
+
+Pre-flight failures now carry one of `negotiation_failed` / `no_signal` /
+`device_busy` through both error surfaces. Runtime notices keep the existing
+`capture_video_error` code and add optional `capture_cause`; start rejection keeps
+`cerastream.params.invalid` and adds `error.data.capture_causes[]`. The TS client
+retains the full data object on `CerastreamRpcError.data` and exposes
+`captureCauses()`. This shape is deliberately field-additive: a 0.11.0 Zod object
+strips the event field and RPC detail rather than rejecting the envelope. The CI
+Rust job regenerates the IPC corpus and fails on a fixture diff, preventing a
+serde/Zod change from landing with stale conformance bytes.
 
 ## RK3588 HDMI NORMALIZATION PREFERS SAFE RGA3, FALLS BACK TO RGA2 (2026-09-01) [EXISTS]
 

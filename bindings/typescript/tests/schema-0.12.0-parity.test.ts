@@ -13,6 +13,7 @@ import { z } from 'zod';
 // and the non-applied set-bitrate/reload-config fields).
 
 import { ENGINE_FEATURES, PIPEWIRE_CAPTURE_FEATURE, SCHEMA_VERSION } from '../src/constants.js';
+import { rpcErrorSchema } from '../src/envelope.js';
 import { CERASTREAM_CONNECT_ERROR_CODES } from '../src/errors.js';
 import {
 	activeEncodeSchema,
@@ -46,9 +47,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, '..', 'fixtures', 'ipc');
 
-describe('schema version is 0.11.0 in lockstep across languages', () => {
-	test('the TS constant is 0.11.0', () => {
-		expect(SCHEMA_VERSION).toBe('0.11.0');
+describe('schema version is 0.12.0 in lockstep across languages', () => {
+	test('the TS constant is 0.12.0', () => {
+		expect(SCHEMA_VERSION).toBe('0.12.0');
 	});
 
 	test('the Rust-emitted conformance manifest agrees', () => {
@@ -233,7 +234,7 @@ describe('0.8.0 device-naming additive contract (Todo 20)', () => {
 	});
 
 	test('deviceTransportSchema parses every transport tag and rejects a bogus one', () => {
-		for (const t of ['usb', 'hdmi', 'bluetooth', 'onboard']) {
+		for (const t of ['usb', 'hdmi', 'bluetooth', 'onboard'] as const) {
 			expect(deviceTransportSchema.parse(t)).toBe(t);
 		}
 		expect(() => deviceTransportSchema.parse('thunderbolt')).toThrow();
@@ -296,7 +297,7 @@ describe('0.8.0 audio-level event topic additive contract (Todo 21, ADR-0007)', 
 
 describe('0.8.0 classified connect-error codes additive contract (Todo 30)', () => {
 	test('every classified connect-error code is present', () => {
-		for (const code of ['absent', 'refused', 'unreachable', 'lost', 'closed']) {
+		for (const code of ['absent', 'refused', 'unreachable', 'lost', 'closed'] as const) {
 			expect(CERASTREAM_CONNECT_ERROR_CODES).toContain(code);
 		}
 	});
@@ -560,7 +561,7 @@ describe('0.10.0 transactional config change additive contract (Todo 9)', () => 
 	});
 
 	test('the four phases parse and a bogus one is rejected', () => {
-		for (const phase of ['applying', 'applied', 'reverted', 'rollback_failed']) {
+		for (const phase of ['applying', 'applied', 'reverted', 'rollback_failed'] as const) {
 			expect(configChangePhaseSchema.parse(phase)).toBe(phase);
 		}
 		expect(() => configChangePhaseSchema.parse('rolling_back')).toThrow();
@@ -1067,5 +1068,54 @@ describe('device_address additive contract', () => {
 			device_address: 'AA:BB:CC:DD:EE:FF',
 		}) as Record<string, unknown>;
 		expect(parsed.device_address).toBeUndefined();
+	});
+});
+
+describe('0.11.0 consumer accepts 0.12.0 typed capture causes', () => {
+	const processErrorCode011 = z.enum([
+		'srtla_initial_connect_failed',
+		'srtla_no_connections',
+		'capture_audio_error',
+		'capture_video_error',
+		'pipeline_stall',
+		'srt_connect_failed',
+		'srt_connection_lost',
+		'capture_unrecoverable',
+	]);
+	const runtimeErrorEvent011 = z.object({
+		type: z.literal('error'),
+		seq: z.number().int().nonnegative(),
+		code: processErrorCode011,
+		source: z.enum(['srtla', 'engine']),
+		reason: z.string().optional(),
+		selected: z.boolean().optional(),
+	});
+	const rpcError011 = z.object({
+		jsonrpc: z.literal('2.0'),
+		id: z.union([z.number().int(), z.string()]).nullable(),
+		error: z.object({
+			code: z.number().int(),
+			message: z.string(),
+			data: z.object({ code: z.string() }).optional(),
+		}),
+	});
+
+	test('new error event is stripped, not dropped, and new RPC data is ignored', () => {
+		const eventEnvelope = JSON.parse(
+			readFileSync(join(FIXTURES_DIR, 'event.error.json'), 'utf8'),
+		) as { params: unknown };
+		const newEvent = runtimeErrorEventSchema.parse(eventEnvelope.params);
+		expect(newEvent.capture_cause).toBe('negotiation_failed');
+		const oldEvent = runtimeErrorEvent011.parse(eventEnvelope.params) as Record<string, unknown>;
+		expect(oldEvent.code).toBe('capture_video_error');
+		expect(oldEvent.capture_cause).toBeUndefined();
+
+		const rpcEnvelope = JSON.parse(readFileSync(join(FIXTURES_DIR, 'envelope.error.json'), 'utf8'));
+		const newRpc = rpcErrorSchema.parse(rpcEnvelope);
+		expect(newRpc.error.data?.capture_causes).toEqual([
+			{ device: '/dev/video0', cause: 'negotiation_failed' },
+		]);
+		const oldRpc = rpcError011.parse(rpcEnvelope);
+		expect(oldRpc.error.data).toEqual({ code: 'cerastream.params.invalid' });
 	});
 });

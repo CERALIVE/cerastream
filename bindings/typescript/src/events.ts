@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { processErrorCodeSchema, processErrorSourceSchema } from './errors.js';
+import { captureCauseSchema, processErrorCodeSchema, processErrorSourceSchema } from './errors.js';
 import {
 	captureDeviceSchema,
 	configChangePhaseSchema,
@@ -149,6 +149,8 @@ export const runtimeErrorEventSchema = z.object({
 	source: processErrorSourceSchema,
 	reason: z.string().optional(), // structured replacement for the stderr <reason>
 	selected: z.boolean().optional(), // additive (0.11.0): the degraded input is the operator's OWN selection, so the stream will not move itself and only they can pick another — a materially different operator response than a degraded non-selected input, and one to branch on rather than string-match. Absent ⇒ false
+	// The code stays capture_video_error because older consumers reject unknown code values.
+	capture_cause: captureCauseSchema.optional(),
 });
 /** Payload of a {@link runtimeErrorEventSchema} event. */
 export type RuntimeErrorEvent = z.infer<typeof runtimeErrorEventSchema>;
