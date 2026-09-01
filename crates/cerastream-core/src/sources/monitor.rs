@@ -256,10 +256,18 @@ fn run_loop(
                     }
                 }
                 gst::MessageView::DeviceRemoved(m) => {
-                    if let Some(id) =
-                        convert_guarded("device_id", || device_id(&m.device(), config))
+                    if let Some(device) =
+                        convert_guarded("device_id", || removal_identity(&m.device(), config))
                     {
-                        lock_recover(registry).observe_removed(&id, Instant::now());
+                        let mut registry = lock_recover(registry);
+                        let id = device
+                            .node_address
+                            .as_deref()
+                            .and_then(|address| registry.pipewire_registry_id(address))
+                            .or(device.fallback_id);
+                        if let Some(id) = id {
+                            registry.observe_removed(&id, Instant::now());
+                        }
                     }
                 }
                 _ => {}
@@ -289,7 +297,8 @@ pub(super) fn to_discovered(
         return None;
     }
 
-    let card_ids = audio_card_ids(props.as_ref());
+    let pipewire_node = pipewire_node_identity(props.as_ref());
+    let card_ids = audio_card_ids(props.as_ref(), pipewire_node.as_ref());
     if kind == DeviceKind::Audio && config.is_excluded_audio(&card_ids) {
         return None;
     }
@@ -299,7 +308,6 @@ pub(super) fn to_discovered(
         None
     };
 
-    let pipewire_node = pipewire_node_identity(props.as_ref());
     let path = pipewire_node
         .as_ref()
         .and_then(|node| node.persisted_device())
@@ -355,10 +363,10 @@ fn device_id(device: &gst::Device, config: &MonitorConfig) -> Option<String> {
     if kind == DeviceKind::Audio && !config.accepts_audio_provider(props.as_ref()) {
         return None;
     }
-    let card_id = (kind == DeviceKind::Audio)
-        .then(|| audio_card_ids(props.as_ref()))
-        .and_then(|ids| ids.into_iter().find(|id| !id.is_empty()));
     let pipewire_node = pipewire_node_identity(props.as_ref());
+    let card_id = (kind == DeviceKind::Audio)
+        .then(|| audio_card_ids(props.as_ref(), pipewire_node.as_ref()))
+        .and_then(|ids| ids.into_iter().find(|id| !id.is_empty()));
     let pipewire_path = pipewire_node
         .as_ref()
         .and_then(|node| node.persisted_device());
@@ -372,6 +380,27 @@ fn device_id(device: &gst::Device, config: &MonitorConfig) -> Option<String> {
             .or_else(|| device_serial(props.as_ref()))
             .unwrap_or(display_name),
     )
+}
+
+struct RemovalIdentity {
+    node_address: Option<String>,
+    fallback_id: Option<String>,
+}
+
+fn removal_identity(device: &gst::Device, config: &MonitorConfig) -> Option<RemovalIdentity> {
+    let props = device.properties();
+    let kind = device_kind(device)?;
+    if kind == DeviceKind::Audio && !config.accepts_audio_provider(props.as_ref()) {
+        return None;
+    }
+    let node_address = pipewire_node_identity(props.as_ref())
+        .as_ref()
+        .and_then(PipeWireNodeIdentity::node_address)
+        .map(str::to_string);
+    Some(RemovalIdentity {
+        node_address,
+        fallback_id: device_id(device, config),
+    })
 }
 
 /// The removal and add id chains must agree element for element, or a node the
@@ -691,8 +720,8 @@ mod tests {
         gst::init().expect("gst init");
         let props = gst::Structure::builder("pipewire-proplist")
             .field("device.api", "alsa")
-            .field("api.alsa.card.id", "DJIPocket3")
-            .field("alsa.card_name", "DJI Pocket 3")
+            .field("alsa.id", "DJIPocket3 USB Audio PCM")
+            .field("alsa.card_name", "DJIPocket3")
             .field("api.alsa.pcm.card", "5")
             .field("node.name", "alsa_input.usb-DJI_Pocket3.analog-stereo")
             .field("object.serial", "71")

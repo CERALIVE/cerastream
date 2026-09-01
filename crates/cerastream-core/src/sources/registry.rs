@@ -243,6 +243,21 @@ impl DeviceRegistry {
         }
     }
 
+    pub(crate) fn pipewire_registry_id(&self, node_address: &str) -> Option<String> {
+        self.pending
+            .iter()
+            .filter_map(|(id, pending)| pending.device.as_ref().map(|device| (id, device)))
+            .chain(self.committed.iter())
+            .find(|(_, device)| {
+                device
+                    .pipewire_node
+                    .as_ref()
+                    .and_then(super::pw_identity::PipeWireNodeIdentity::node_address)
+                    == Some(node_address)
+            })
+            .map(|(id, _)| id.clone())
+    }
+
     /// Mark a committed device as the selected/active source. Returns `false` if
     /// no committed device has that `id`. Selection drives [`DeviceEvent::SourceLost`]
     /// on removal; it is not a switching policy (Task 25 owns switching).
@@ -327,6 +342,28 @@ mod tests {
         assert_eq!(emitted, 1);
         assert_eq!(sink.tags(), vec!["device-added", "device-removed"]);
         assert!(r.list().is_empty());
+    }
+
+    #[test]
+    fn pipewire_node_address_recovers_the_card_id_used_by_a_pending_add() {
+        let sink = CollectingSink::default();
+        let mut r = reg(&sink);
+        let node_address = "alsa_input.usb-DJI_Pocket3.analog-stereo";
+        let device = DiscoveredDevice::audio("DJI Pocket 3", "hw:CARD=Pocket3")
+            .with_id("hw:CARD=Pocket3")
+            .with_pipewire_node(super::super::pw_identity::PipeWireNodeIdentity {
+                node_name: Some(node_address.to_string()),
+                alsa_card_id: Some("Pocket3".to_string()),
+                alsa_card_name: Some("DJI Pocket 3".to_string()),
+                alsa_card_index: Some("5".to_string()),
+                object_serial: Some("71".to_string()),
+            });
+        r.observe_added(device, Instant::now());
+
+        assert_eq!(
+            r.pipewire_registry_id(node_address).as_deref(),
+            Some("hw:CARD=Pocket3")
+        );
     }
 
     #[test]
