@@ -317,9 +317,14 @@ single-handle paths; it retains the in-place rebuild behind a blocked stable leg
 Program-audio presence follows the same backend boundary. ALSA still classifies a
 selection as a physical card or opaque PCM. PipeWire instead re-resolves the persisted
 selection against the current `PipeWireNodeIdentity` set before each actuator decision,
-using the same card-alias-first/node-address-second rule as initial attach. A bare
-card-less `node.name` must never be reclassified as an ALSA card id: that makes a healthy
-node look absent and prevents the actuator from ever reaching its rebuild action.
+using the same true-card-id-first, compatibility-alias-second, node-address-last rule as
+initial attach. The PipeWire GStreamer provider exposes only the Node proplist: its
+`device.id` points to the parent Device, but that Device's properties are not merged into
+the `GstDevice`. Node `alsa.id` is the PCM id, so the engine instead follows the
+equivalent numeric card link (`alsa.card` / `api.alsa.pcm.card`) through ALSA's
+authoritative `/proc/asound/cards` table. A bare card-less `node.name` must never be
+reclassified as an ALSA card id: that makes a healthy node look absent and prevents the
+actuator from ever reaching its rebuild action.
 
 At that stage, USB hotplug, Bluetooth capture, the original literal 24-hour soak,
 system-mode permissions, and ALSA reboot rollback remained unvalidated and blocked the

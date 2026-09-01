@@ -395,9 +395,11 @@ from the display name.
 
 The additive `alsa_card_id` is populated for `media_class: audio` devices ONLY —
 the ALSA card identity extracted in the monitor (`to_discovered` in
-`cerastream-core/src/sources/monitor.rs`) from the FIRST non-empty of the same
-three GStreamer device props the card-exclusion path already reads:
-`alsa.id` → `alsa.card_name` → `api.alsa.card.name` (`audio_card_ids`). It is
+`cerastream-core/src/sources/monitor.rs`). An ALSA-provider record publishes the
+id directly as `alsa.id`. A PipeWire-provider record is a Node proplist, where
+`alsa.id` instead means PCM id, so the monitor resolves the Node's numeric
+`alsa.card` / `api.alsa.pcm.card` through `/proc/asound/cards`. Card names remain
+selection compatibility aliases but are never reported as the true id. It is
 absent (`skip_serializing_if`) on video devices and on legacy producers. It rides
 BOTH this `list-devices` result and the `device` hotplug event (same
 `CaptureDevice` struct).
