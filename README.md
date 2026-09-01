@@ -358,11 +358,20 @@ the typed `GraphError::AudioBackendUnavailable` and never falls back to ALSA.
 PipeWire node's `node.name`, with `object.serial` as the fallback target. Unknown
 cards fail typed; another microphone is never substituted.
 
+The GStreamer PipeWire provider exposes each Node's proplist but not the parent
+PipeWire Device object. On an ALSA Node, `alsa.id` is the PCM id rather than the
+card id; `alsa.card` / `api.alsa.pcm.card` is the numeric link to that parent card.
+The engine resolves that number through `/proc/asound/cards`, whose bracketed token
+is the actual `hw:CARD=<id>` value. True ids are matched across all nodes before the
+legacy card-name/index compatibility aliases, so a USB card whose name and id differ
+cannot be displaced by another card's descriptive name. The dead
+`api.alsa.card.id` candidate is not used.
+
 A node need not be ALSA-backed. A Bluetooth microphone publishes a `node.name` and
 an `object.serial` and no `api.alsa.*` property, so it has no card alias to match;
-the same resolver matches card aliases across the whole node list first and a
-node's own address second, and such a node is then discovered, listed, selected,
-opened and metered under that address. The engine gains no Bluetooth vocabulary,
+the same resolver matches true card ids across the whole node list first, legacy
+card name/index aliases second, and a node's own address last. Such a node is then
+discovered, listed, selected, opened and metered under that address. The engine gains no Bluetooth vocabulary,
 no BlueZ dependency and no MAC parsing for it — a card-less node is simply a node
 whose card fields are empty — and the ALSA arm's opaque `bluealsa:` path for the
 same hardware is untouched. Program-audio presence re-runs that same live-node
