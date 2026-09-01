@@ -864,6 +864,29 @@ registry never changing. Each link fails red when its half of the fix is removed
 
 Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §6.
 
+## RK3588 HDMI NORMALIZATION SELECTS RGA2 BY IDENTITY (2026-08-31) [EXISTS]
+
+The mainline 7.2 kernel exposes RGA3-core0/core1 as V4L2 M2M endpoints in addition
+to RGA2. GStreamer's generic `v4l2convert` factory belongs to the first converter
+discovered at plugin-scan time, so it moved from RGA2 to RGA3-core0 without any
+cerastream graph change. RGA3 advertises two-plane NV16M; GStreamer prefers it, but
+HDMI-RX supplies one contiguous NV16 dma-buf, producing `Got 1 dmabuf but needed 2`.
+
+The RK3588 HAL now declares a V4L2 converter identity (`driver=rockchip-rga`,
+`card=rga2`) rather than a factory literal. `engine/capture_converter.rs` enumerates
+the registered V4L2 converter factories once, reads each factory's actual `device`
+property, reads that endpoint's authoritative `VIDIOC_QUERYCAP` driver/card pair,
+and selects the matching factory through the pure
+`graph::device_selection::resolve_converter_factory` seam. Factory names and
+`/dev/videoN` suffixes are outputs of the probe, never assumptions; a missing RGA2
+match fails the leg build rather than silently returning to generic RGA3.
+
+Only converter selection changed. Source `io-mode=dmabuf`, converter
+`output-io-mode=dmabuf-import`/`capture-io-mode=dmabuf`, and encoder-facing NV12
+stay intact. `SOFTWARE_I420` remains the unchanged default for every other platform.
+The separate preview-tee/MPP-pool rule below is also unchanged: it prevents the
+encoder's fallback librga blit, while this fix selects the capture-side RGA endpoint.
+
 ## PREVIEW TEE vs. MPP ENCODER POOL (RK3588 librga stride pad, 2026-07-27) [EXISTS]
 
 `mpph264enc`/`mpph265enc` propose a DRM/dmabuf pool upstream whose

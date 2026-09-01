@@ -165,6 +165,47 @@ pub struct ProbedDevice {
     pub is_audio: bool,
 }
 
+/// One GStreamer V4L2 converter factory projected onto the kernel identity of
+/// the M2M endpoint it opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbedConverter {
+    pub factory: String,
+    pub node: String,
+    pub driver: String,
+    pub card: String,
+}
+
+impl ProbedConverter {
+    #[must_use]
+    pub fn new(
+        factory: impl Into<String>,
+        node: impl Into<String>,
+        driver: impl Into<String>,
+        card: impl Into<String>,
+    ) -> Self {
+        Self {
+            factory: factory.into(),
+            node: node.into(),
+            driver: driver.into(),
+            card: card.into(),
+        }
+    }
+}
+
+/// Resolve the factory bound to one V4L2 M2M endpoint by kernel identity.
+/// Discovery order and `/dev/videoN` numbering are deliberately irrelevant.
+#[must_use]
+pub fn resolve_converter_factory<'a>(
+    driver: &str,
+    card: &str,
+    probe: &'a [ProbedConverter],
+) -> Option<&'a str> {
+    probe
+        .iter()
+        .find(|endpoint| endpoint.driver == driver && endpoint.card == card)
+        .map(|endpoint| endpoint.factory.as_str())
+}
+
 impl ProbedDevice {
     /// A raw HDMI-RX video device on `node`.
     #[must_use]
@@ -356,6 +397,48 @@ fn probe_audio(devices: &[ProbedDevice]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn post_v72_rga_converters() -> [ProbedConverter; 3] {
+        [
+            ProbedConverter::new("v4l2convert", "/dev/video0", "rockchip-rga", "rga3-core0"),
+            ProbedConverter::new("v4l2video1convert", "/dev/video1", "rockchip-rga", "rga2"),
+            ProbedConverter::new(
+                "v4l2video3convert",
+                "/dev/video3",
+                "rockchip-rga",
+                "rga3-core1",
+            ),
+        ]
+    }
+
+    #[test]
+    fn rga2_converter_resolution_uses_driver_and_card_identity_not_discovery_order() {
+        // Given the post-v7.2 converter order where RGA3 owns the generic factory,
+        let probe = post_v72_rga_converters();
+
+        // When the RGA2 endpoint is resolved by its kernel identity,
+        let factory = resolve_converter_factory("rockchip-rga", "rga2", &probe)
+            .expect("the RGA2 endpoint is present");
+
+        // Then graph construction receives RGA2's factory, not the first factory.
+        assert_eq!(factory, "v4l2video1convert");
+    }
+
+    #[test]
+    fn blind_generic_converter_selection_picks_rga3_in_the_regression_fixture() {
+        // Given the same post-v7.2 converter order,
+        let probe = post_v72_rga_converters();
+
+        // When the old behavior blindly asks for the generic factory,
+        let generic = probe
+            .iter()
+            .find(|endpoint| endpoint.factory == "v4l2convert")
+            .expect("the generic factory is registered");
+
+        // Then it selects RGA3-core0, proving generic-name selection is unsafe.
+        assert_eq!(generic.card, "rga3-core0");
+        assert_ne!(generic.card, "rga2");
+    }
 
     // The historic hardcodes the golden `pipeline-matrix` fixtures pin. Kept
     // here as the behaviour-freeze reference: the default profile MUST equal

@@ -69,6 +69,7 @@ mod bitrate_bounds;
 mod buffering;
 mod build;
 mod capture;
+mod capture_converter;
 mod capture_rebind;
 mod capture_resilience;
 mod catchup;

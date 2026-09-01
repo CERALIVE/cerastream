@@ -79,31 +79,46 @@ pub(crate) fn build_capture_leg_spec(
     out_caps: &str,
     platform: HardwareKind,
 ) -> Result<GraphSpec, EngineError> {
+    build_capture_leg_spec_with(platform, kind, out_caps, super::capture_converter::resolve)
+}
+
+fn build_capture_leg_spec_with(
+    platform: HardwareKind,
+    kind: &InputKind,
+    out_caps: &str,
+    resolve_converter: impl FnOnce(cerastream_hal::CaptureConverter) -> Result<String, EngineError>,
+) -> Result<GraphSpec, EngineError> {
     let source = SourceSpec::build(kind.clone());
     let decoder = resolve_leg_decoder(kind, platform)?;
+    let hal = cerastream_hal::profile(platform).capture_normalization();
+    let converter = resolve_converter(hal.converter)?;
     Ok(graph::build_capture_leg(
         &source,
         decoder.as_deref(),
-        &leg_normalization(platform, out_caps),
+        &LegNormalization {
+            converter: &converter,
+            converter_properties: hal.converter_properties,
+            source_io_mode: hal.source_io_mode,
+            out_caps,
+        },
     ))
 }
 
-/// The platform's capture normalization, projected onto `out_caps`.
-///
-/// The HAL owns the converter/memory/format decision; this is the single seam
-/// that carries it into the graph builder, so no board name or vendor element
-/// ever appears in `cerastream-core`.
-pub(crate) fn leg_normalization<'a>(
+#[cfg(test)]
+pub(crate) fn build_capture_leg_spec_with_converter_probe(
+    kind: &InputKind,
+    out_caps: &str,
     platform: HardwareKind,
-    out_caps: &'a str,
-) -> LegNormalization<'a> {
-    let hal = cerastream_hal::profile(platform).capture_normalization();
-    LegNormalization {
-        converter: hal.converter,
-        converter_properties: hal.converter_properties,
-        source_io_mode: hal.source_io_mode,
-        out_caps,
-    }
+    probe: &[graph::ProbedConverter],
+) -> Result<GraphSpec, EngineError> {
+    build_capture_leg_spec_with(platform, kind, out_caps, |selection| match selection {
+        cerastream_hal::CaptureConverter::Factory(factory) => Ok(factory.to_string()),
+        cerastream_hal::CaptureConverter::V4l2Identity { driver, card } => {
+            graph::resolve_converter_factory(driver, card, probe)
+                .map(str::to_string)
+                .ok_or_else(|| EngineError::Internal("converter identity not found".to_string()))
+        }
+    })
 }
 
 /// Map a [`GraphError`] raised while applying a capture-leg element's declared

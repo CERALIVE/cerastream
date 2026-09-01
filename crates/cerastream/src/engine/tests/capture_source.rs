@@ -588,12 +588,19 @@ fn an_rk3588_capture_leg_converts_in_hardware_straight_to_the_encoder_format() {
         "RK3588 legs must present the `mpp*` encoders' native format: {out}"
     );
 
-    let leg = crate::engine::capture::build_capture_leg_spec(
+    let probe = [graph::ProbedConverter::new(
+        "v4l2video1convert",
+        "/dev/video1",
+        "rockchip-rga",
+        "rga2",
+    )];
+    let leg = crate::engine::capture::build_capture_leg_spec_with_converter_probe(
         &InputKind::HdmiV4l2 {
             device: "/dev/video0".to_string(),
         },
         &out,
         HardwareKind::Rk3588,
+        &probe,
     )
     .expect("rk3588 hdmi leg builds");
     let factories: Vec<&str> = leg.elements.iter().map(|e| e.factory.as_str()).collect();
@@ -604,7 +611,7 @@ fn an_rk3588_capture_leg_converts_in_hardware_straight_to_the_encoder_format() {
     let converter = leg
         .elements
         .iter()
-        .find(|e| e.factory == "v4l2convert")
+        .find(|e| e.factory == "v4l2video1convert")
         .expect("hardware converter");
     assert_eq!(
         converter.prop_value("output-io-mode"),
@@ -617,6 +624,37 @@ fn an_rk3588_capture_leg_converts_in_hardware_straight_to_the_encoder_format() {
         .find(|e| e.factory == "v4l2src")
         .expect("v4l2 source");
     assert_eq!(source.prop_value("io-mode"), Some("dmabuf"));
+}
+
+#[test]
+fn an_rk3588_capture_leg_targets_the_rga2_backed_converter_factory() {
+    // Given RGA3 owns the generic factory and RGA2 has a node-derived factory,
+    let probe = [
+        graph::ProbedConverter::new("v4l2convert", "/dev/video0", "rockchip-rga", "rga3-core0"),
+        graph::ProbedConverter::new("v4l2video1convert", "/dev/video1", "rockchip-rga", "rga2"),
+    ];
+    let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
+
+    // When the production RK3588 normalization is built from that probe,
+    let leg = crate::engine::capture::build_capture_leg_spec_with_converter_probe(
+        &InputKind::HdmiV4l2 {
+            device: "/dev/video2".to_string(),
+        },
+        &out,
+        HardwareKind::Rk3588,
+        &probe,
+    )
+    .expect("rk3588 hdmi leg builds");
+
+    // Then the converter element is RGA2's factory, never the ambiguous generic.
+    assert!(leg
+        .elements
+        .iter()
+        .any(|element| element.factory == "v4l2video1convert"));
+    assert!(!leg
+        .elements
+        .iter()
+        .any(|element| element.factory == "v4l2convert"));
 }
 
 /// The negative control: a software platform keeps the historical leg shape

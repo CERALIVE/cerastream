@@ -379,6 +379,20 @@ real, on real hardware, against a real HDMI-RX signal, on **both** RK3588 boards
 hand — a Rock 5B+ and an Orange Pi 5 Plus, both on the mainline/edge `7.1.7-ceralive-rk3588`
 kernel track.
 
+**2026-08-31 kernel-7.2 converter-selection recheck — capture selection fixed,
+end-to-end start blocked by a separate plugin-property mismatch.** Kernel 7.2
+exposes RGA3 before RGA2, moving generic `v4l2convert` onto RGA3. The engine now
+enumerates converter factories once and resolves the endpoint whose authoritative
+`VIDIOC_QUERYCAP` identity is driver `rockchip-rga`, card `rga2`; it never assumes
+the board's current `v4l2video1convert` name. On the Rock 5B+, `/dev/video0` reported
+card `rga3`, `/dev/video1` card `rga2`, and the test engine passed this selection
+gate. The attached FX30 signal was 3840×2160 progressive 59.94 and HDMI-RX exposed
+one-plane NV16 (4:2:2). The start could not reach PLAYING because the installed
+`mpph264enc` exposes `bitrate` while this branch's HAL writes `bps`, causing
+`property 'bps' of type 'GstMppH264Enc' not found`. That encoder-package contract
+drift is independent of converter selection and was not changed in this capture-only
+fix. Therefore this recheck does not add a new end-to-end H.264 pass.
+
 **H.264 — real capture, satisfies §3.2 "Live capture" for this codec.** With the FX3
 HDMI-to-USB-C dongle feeding a genuine 3840×2160@59.94 (60000/1001) signal, cerastream
 captured through the RK3588 HAL's HDMI capture-normalization path (RGA/`v4l2convert`)
