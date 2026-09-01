@@ -943,6 +943,14 @@ stay intact. `SOFTWARE_I420` remains the unchanged default for every other platf
 The separate preview-tee/MPP-pool rule below is also unchanged: it prevents the
 encoder's fallback librga blit, while this fix selects the capture-side RGA endpoint.
 
+The RK3588 profile's encoder bitrate writes also require the image's
+`gstreamer1.0-rockchip-ceralive` fork: its `mpp*` encoder exposes the GObject
+property `bitrate`, unlike stock Radxa `gstreamer1.0-rockchip1`, which exposes
+`bps`. This is an image-layer, board-agnostic packaging requirement rather than an
+apt `Depends` relationship; unlike the typed PipeWire absence path, the current
+stock-package mismatch panics (`property 'bps' of type 'GstMppH264Enc' not found`).
+Graceful mismatch handling is a separate follow-up.
+
 ## PREVIEW TEE vs. MPP ENCODER POOL (RK3588 librga stride pad, 2026-07-27) [EXISTS]
 
 `mpph264enc`/`mpph265enc` propose a DRM/dmabuf pool upstream whose

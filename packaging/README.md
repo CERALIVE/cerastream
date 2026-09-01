@@ -126,6 +126,15 @@ so it is an image-composition concern, not a package relation of this `.deb`. Th
 is built from the CeraLive SRT fork and provides the GnuTLS-compatible SONAME alias
 that GStreamer needs, ensuring the plugin and direct FFI resolve one shared object.
 
+The RK3588 `mpp*` encoder's bitrate control requires the image's
+`gstreamer1.0-rockchip-ceralive` fork, whose GObject property is `bitrate`; it is
+not compatible with stock Radxa `gstreamer1.0-rockchip1`, which exposes `bps`.
+This is **not** an apt `Depends` change: like PipeWire, the board-specific package
+belongs to the image layer so this `.deb` remains board-agnostic. Unlike the
+PipeWire mismatch, the current failure is not graceful — starting a stream on a
+stock-package board panics with `property 'bps' of type 'GstMppH264Enc' not found`.
+Graceful mismatch handling is a separate follow-up, not a packaging change here.
+
 ## `Provides` (virtual packages)
 
 The `.deb` declares two virtual packages via fpm `--provides`:
