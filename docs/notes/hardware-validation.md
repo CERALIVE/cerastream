@@ -119,10 +119,10 @@ HAL claims (`profiles.rs::Rk3588`): H.265 `mpph265enc` {zero-copy-pkt, qp-max, g
 width, height}; H.264 `mpph264enc` {zero-copy-pkt, qp-max, gop}; convert none
 (scales inside the encoder); caps `video/x-raw,format=NV12`; bitrate **bps**.
 
-- [x] **Property mapping:** `gst-inspect-1.0 mpph265enc` / `mpph264enc` expose
-      every claimed property + the dynamic bitrate knob `bps` — these encoders
-      have NO `bitrate` property (verified on a Rock 5B+; Joshua-Riek/ubuntu-rockchip#972),
-      the HAL `MPP_BPS.gobject_property` (`tests/hw-smoke.sh rk3588` Phase A).
+- [x] **Property mapping:** the first-party `mpph265enc` / `mpph264enc` expose
+      every claimed property plus `bitrate`, `bitrate-min`, and `bitrate-max` in
+      bits/second. The HAL `MPP_BPS.gobject_property` and `tests/hw-smoke.sh`
+      Phase A mirror `bitrate`.
 - [ ] **In-encoder scale:** the `width`/`height` props are accepted on
       `mpph265enc` (the HAL relies on the encoder scaling, with an empty convert
       chain) — confirm output resolution matches `width=1920 height=1080`.
@@ -131,7 +131,7 @@ width, height}; H.264 `mpph264enc` {zero-copy-pkt, qp-max, gop}; convert none
       gst-launch-1.0 -e videotestsrc num-buffers=30 ! videoconvert ! videoscale ! \
         video/x-raw,width=640,height=480,framerate=30/1 ! videoconvert ! \
         video/x-raw,format=NV12 ! mpph265enc zero-copy-pkt=0 qp-max=51 gop=120 \
-        width=1920 height=1080 bps=4000000 ! h265parse ! mpegtsmux ! \
+        width=1920 height=1080 bitrate=4000000 ! h265parse ! mpegtsmux ! \
         filesink location=test-results/hw-smoke/rk3588-h265.ts
       ffprobe -hide_banner test-results/hw-smoke/rk3588-h265.ts   # -> hevc, non-empty
       ```
@@ -158,7 +158,7 @@ verified + real encode produced 304936-byte TS)` (`EOS clean, 304936 bytes, ffpr
 video codec='h264'`), exit 0; `tests/hw-smoke.sh rk3588 --codec h265` selected
 `mpph265enc` and returned `STATUS: PASS (HAL props verified + real encode produced
 453456-byte TS)` (`EOS clean, 453456 bytes, ffprobe video codec='hevc'`), exit 0.
-Both Phase-A property maps — including the RK3588 `bps` dynamic bitrate knob — verified
+Both Phase-A property maps — including the then-shipped RK3588 `bps` dynamic bitrate knob — verified
 against the HAL with zero drift; the byte sizes reproduce the 2026-07-16 run exactly.
 The systemd boot-parity gate also ran **GREEN (6/6)** on this board with
 `BOOT_PARITY_PROFILE=rk3588` — see
@@ -393,6 +393,18 @@ one-plane NV16 (4:2:2). The start could not reach PLAYING because the installed
 drift is independent of converter selection and was not changed in this capture-only
 fix. Therefore this recheck does not add a new end-to-end H.264 pass.
 
+**2026-09-01 bitrate correction board recheck — PASS.** The RK3588 HAL program
+and hardware-preview descriptors now target the first-party plugin's `bitrate`
+property while retaining `BitrateUnit::BitsPerSecond`, the `venc_bps` lookup
+handle, and raw bits/second writes. The focused HAL and engine regression tests
+pass. A cross-built engine was deployed to the Rock 5B+ against
+`gstreamer1.0-rockchip-ceralive 1.14.4+ceralive.1`; `gst-inspect-1.0 mpph264enc`
+reported `bitrate`/`bitrate-min`/`bitrate-max` as BPS properties. With the FX30
+still listed as 3840×2160 progressive 60000/1001 on `/dev/video2`, the engine
+selected RGA2 (`v4l2video1convert`, `advertises_nv16m=false`) and the direct H.264
+start returned `{"session_id":"cs-1","state":"streaming"}`. The subsequent
+`stop` returned `idle`, and `cerastream.service` remained active.
+
 **Forward-compatible policy recheck (2026-09-01) — PASS.** The same probe now also
 enumerates `VIDEO_OUTPUT_MPLANE` formats. On the unchanged v7.2 board, RGA3
 (`/dev/video0`) advertised `NM16` (`V4L2_PIX_FMT_NV16M`) while RGA2 (`/dev/video1`)
@@ -400,8 +412,8 @@ did not. The cross-built engine's own decision line was
 `factory=v4l2video1convert node=/dev/video1 driver=rockchip-rga card=rga2
 advertises_nv16m=false`, proving the capability gate still declines RGA3 today.
 Pure fixtures prove the same policy flips to RGA3 when NM16 is absent and retains
-RGA2 when no RGA3 endpoint exists. The unrelated `bps` plugin mismatch still blocks
-an end-to-end start and remains out of scope.
+RGA2 when no RGA3 endpoint exists. The bitrate-property correction above removes
+the former plugin mismatch and completes the end-to-end H.264 start.
 
 **H.264 — real capture, satisfies §3.2 "Live capture" for this codec.** With the FX3
 HDMI-to-USB-C dongle feeding a genuine 3840×2160@59.94 (60000/1001) signal, cerastream

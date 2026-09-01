@@ -37,24 +37,22 @@ pub(crate) const VENC_BPS: BitrateProperty = BitrateProperty {
     unit: BitrateUnit::BitsPerSecond,
 };
 
-/// RK3588 `mpp*` bitrate property: the GObject `bps` (in bits/second) on the
-/// `venc_bps`-named element. The `mpph264enc`/`mpph265enc` plugins expose rate
-/// control as `bps` (with `bps-min`/`bps-max`) rather than the `bitrate` property
-/// used by most other encoders (verified on a Rock 5B+ via `gst-inspect-1.0
-/// mpph264enc`; corroborated by Joshua-Riek/ubuntu-rockchip#972). The element
-/// *instance* name remains `venc_bps`, which is the bitrate-loop lookup key.
+/// RK3588 `mpp*` bitrate property: the GObject `bitrate` in bits/second on the
+/// `venc_bps`-named element. The first-party `mpph264enc`/`mpph265enc` plugin
+/// also exposes `bitrate-min`/`bitrate-max`. The element *instance* name remains
+/// `venc_bps`, which is the bitrate-loop lookup key and unit signal.
 pub(crate) const MPP_BPS: BitrateProperty = BitrateProperty {
     element_name: "venc_bps",
-    gobject_property: "bps",
+    gobject_property: "bitrate",
     unit: BitrateUnit::BitsPerSecond,
 };
 
-/// RK3588 `mpp*` PREVIEW bitrate property: the same GObject `bps` in
+/// RK3588 `mpp*` PREVIEW bitrate property: the same GObject `bitrate` in
 /// bits/second the program path writes, minus the `venc_bps` instance handle —
 /// the preview branch reaches its encoder by the preview leg's own name. The
 /// `scale_divisor` of 1 records that a bits/second target is written verbatim.
 pub(crate) const MPP_PREVIEW_BPS: PreviewBitrateProperty = PreviewBitrateProperty {
-    property: "bps",
+    property: "bitrate",
     unit: BitrateUnit::BitsPerSecond,
     scale_divisor: 1,
 };

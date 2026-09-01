@@ -1653,9 +1653,9 @@ The descriptor is COMPLETE on purpose — factory name, codec, the bitrate prope
 AND its unit AND its scale divisor, the keyframe property and its unit, who repeats
 SPS/PPS, the input-caps contract, and the static properties that must be pinned
 (`rc-mode=cbr`, `zero-copy-pkt=0`). A bare factory name leaves the consumer guessing
-how the bitrate is spelled, and `mpp*` takes `bps` in **bits per second**, not
-`bitrate` in kbit/s: the wrong name silently no-ops rate control and the wrong scale
-is a 1000× error. `engine/preview_encode.rs` is the single site that flattens the
+how the bitrate is spelled or scaled. The first-party `mpp*` plugin takes `bitrate`
+in **bits per second**, while software encoders use the same property in kbit/s: the
+wrong scale is a 1000× error. `engine/preview_encode.rs` is the single site that flattens the
 descriptor into the property writes the element actually needs — without that
 flattening `PreviewEncode::Hardware` realizes a BARE element that inherits whatever
 rate control `gstreamer1.0-rockchip1` happens to default to, and that package is
@@ -2164,17 +2164,15 @@ and the standing board drills are unaffected and still owed.
   the aarch64 ELF *starts*, nothing more. Hardware encoders (`nvv4l2*`/`mpp*`/`qsv*`)
   are validated ONLY on the real board (`tests/hw-smoke.sh`,
   `docs/notes/hardware-validation.md`); never promote a gated HAL claim to validated.
-- **The encoder's runtime bitrate GObject property is NOT universally `bitrate`.**
-  RK3588's `mpp*` encoders (`mpph264enc`/`mpph265enc`) expose it as `bps` (with
-  `bps-min`/`bps-max`), not `bitrate` — writing `bitrate` there silently no-ops live
-  bitrate control (GLib raises `g_object_set_is_valid_property`). The real property
-  name lives in the HAL `BitrateProperty.gobject_property`
-  (`crates/cerastream-hal/src/types.rs`: `MPP_BPS` ⇒ `bps`, `VENC_BPS`/`VENC_KBPS`
-  ⇒ `bitrate`), kept DISTINCT from the `element_name` instance handle
+- **The encoder's runtime bitrate GObject property name and value unit are separate.**
+  The first-party RK3588 `mpp*` encoders (`mpph264enc`/`mpph265enc`) expose
+  `bitrate`/`bitrate-min`/`bitrate-max` in bits/second. Software and QSV encoders
+  also expose `bitrate`, but in kilobits/second. The real property name lives in
+  the HAL `BitrateProperty.gobject_property`, kept DISTINCT from the `element_name` instance handle
   (`venc_bps`/`venc_kbps`) the graph builder assigns and the 20 ms loop looks the
   encoder up by. `engine.rs::set_encoder_bitrate` resolves the property from the HAL
   (`encoder_bitrate_property`); `tests/hw-smoke.sh` Phase A mirrors it. Never
-  re-hardcode `"bitrate"` at a bitrate write site.
+  re-hardcode a property name or scaling rule at a bitrate write site.
 
 ## ROBUSTNESS FIXES (2026-06-19)
 

@@ -77,19 +77,17 @@ pub enum Codec {
 ///   the encoder up by; it also doubles as the unit signal (`venc_bps` vs
 ///   `venc_kbps`). It is NOT a GObject property name.
 /// - `gobject_property` is the real element **property** the bitrate loop
-///   `set_property`s each tick. It is `bitrate` on most encoders but NOT
-///   universal: RK3588's `mpp*` encoders expose it as `bps` (verified on a
-///   Rock 5B+ via `gst-inspect-1.0 mpph264enc`; `mpph265enc` likewise — see
-///   Joshua-Riek/ubuntu-rockchip#972). Writing the wrong name silently no-ops
-///   the live bitrate control (GLib raises `g_object_set_is_valid_property`).
+///   `set_property`s each tick. The first-party RK3588 `mpp*` encoders expose
+///   `bitrate` in bits/second, while software/QSV encoders use the same property
+///   name in kilobits/second. Writing the wrong name refuses stream startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitrateProperty {
     /// GStreamer `name=` instance handle — `venc_bps` or `venc_kbps`. The
     /// bitrate-loop lookup key + unit signal; NOT the GObject property name.
     pub element_name: &'static str,
-    /// The real GObject property the runtime bitrate write targets — `bitrate`
-    /// on most encoders, `bps` on RK3588's `mpp*`. Distinct from `element_name`
-    /// (see the type doc); this is what `set_property` receives.
+    /// The real GObject property the runtime bitrate write targets. Distinct
+    /// from `element_name` (see the type doc); this is what `set_property`
+    /// receives.
     pub gobject_property: &'static str,
     /// Unit the property value is interpreted in.
     pub unit: BitrateUnit,

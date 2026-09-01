@@ -89,9 +89,8 @@ pub(crate) fn encoder_bitrate_unit(base: &GraphSpec) -> BitrateUnit {
 }
 
 /// The encoder's runtime GObject bitrate property name — the *real* element
-/// property the bitrate loop `set_property`s each tick, which is NOT universally
-/// `"bitrate"`: RK3588's `mpp*` encoders expose it as `bps`
-/// (`gst-inspect-1.0 mpph264enc`), while N100/generic use `bitrate`.
+/// property the bitrate loop `set_property`s each tick. The name and unit remain
+/// independently HAL-owned even where multiple encoder families use `bitrate`.
 /// Resolved from the HAL [`BitrateProperty`](cerastream_hal::BitrateProperty)
 /// (the single source of truth), keyed by the active platform + graph codec.
 /// Distinct from the element *instance* name (`venc_bps`/`venc_kbps`) that
@@ -215,10 +214,8 @@ pub(crate) fn link(from: &gst::Element, to: &gst::Element) -> Result<(), EngineE
 }
 
 /// Set the encoder's bitrate, honoring the HAL's per-element unit (`x264enc` reads
-/// Kbps; the hardware encoders read bps) and its real GObject property name
-/// (`bitrate` for most encoders, `bps` for RK3588's `mpp*` — see
-/// [`encoder_bitrate_property`]). Writing a hardcoded `"bitrate"` silently no-ops
-/// on `mpph264enc`/`mpph265enc`, which have no such property.
+/// Kbps; the hardware encoders read bps) and its HAL-owned GObject property name
+/// (see [`encoder_bitrate_property`]).
 pub(crate) fn set_encoder_bitrate(
     encoder: &gst::Element,
     property: &str,
@@ -233,9 +230,8 @@ pub(crate) fn set_encoder_bitrate(
 }
 
 /// Read the encoder's CURRENT target back in Kbps, through the property name and
-/// unit the HAL resolved for it (`bps` in bits/s on RK3588's `mpp*`, else
-/// `bitrate` in Kbps). Every bounds change that must re-clamp the running encode
-/// rather than jump it goes through this.
+/// unit the HAL resolved for it. Every bounds change that must re-clamp the
+/// running encode rather than jump it goes through this.
 pub(crate) fn encoder_bitrate_kbps(
     encoder: &gst::Element,
     property: &str,

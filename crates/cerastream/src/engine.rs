@@ -279,9 +279,9 @@ pub(crate) struct Session {
     /// bitrate write site guards on this being `Some`.
     encoder: Option<gst::Element>,
     bitrate_unit: BitrateUnit,
-    /// The encoder's real GObject bitrate property name (`bitrate`, or `bps` on
-    /// RK3588's `mpp*`), resolved from the HAL at build time so every bitrate
-    /// write targets the property the element actually exposes.
+    /// The encoder's real GObject bitrate property name, resolved from the HAL
+    /// at build time so every bitrate write targets the property the element
+    /// actually exposes independently of its value unit.
     bitrate_property: &'static str,
     legs: Vec<Leg>,
     transport: Arc<dyn Transport>,
@@ -792,7 +792,7 @@ impl EngineControl for Engine {
             .set(BitrateBounds::new(live.min_kbps, params.max_bitrate));
         // Cap the running encode down to the new ceiling, then floor it so a stale
         // 0/sub-floor encoder value is never written back as a 0 bitrate. Read back
-        // through the encoder's real property name (`bps` on RK3588, else `bitrate`).
+        // through the encoder's HAL-resolved property name and unit.
         let current_kbps =
             encoder_bitrate_kbps(&encoder, session.bitrate_property, session.bitrate_unit);
         let target_kbps = floor_bitrate_kbps(current_kbps.min(params.max_bitrate), live.min_kbps);

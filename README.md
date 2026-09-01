@@ -42,6 +42,10 @@ does not enable either group wholesale. The complete discovery list, selection
 rationale, production `unwrap`/`expect` audit, and dead-code/dependency sweep are in
 [`docs/notes/static-quality-audit.md`](docs/notes/static-quality-audit.md).
 
+RK3588's first-party `mpph264enc`/`mpph265enc` expose `bitrate` in bits/second;
+the HAL keeps that property name separate from the `venc_bps` lookup handle so
+runtime writes retain raw-bps scaling.
+
 The primary test runner is [cargo-nextest](https://nexte.st) (`cargo install
 cargo-nextest --locked`): it runs test binaries in parallel and is configured in
 [`.config/nextest.toml`](.config/nextest.toml). Timing-sensitive engine soaks and
