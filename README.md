@@ -232,7 +232,19 @@ device. Degraded runtime notices remain `capture_video_error` with additive opti
 `capture_cause`; a rejected `start` carries the per-device causes in
 `error.data.capture_causes`. The TypeScript client preserves the complete data object
 and exposes `CerastreamRpcError.captureCauses()`. Older bindings strip the additions
-without dropping the event or RPC error.
+without dropping the event or RPC error. `no_signal` is what the former single
+`SignalLess` readiness meant; the other two were previously reported under that same
+word. See `AGENTS.md §CAPTURE-CAUSE TAXONOMY`.
+
+**Idle-meter delivery confirmation is rolling (2026-08-31):** ADR-0007 §10's two-second
+demotion was gated on a lifetime "has ever delivered" flag, so a PipeWire sidecar proxy
+that delivered once and then stopped receiving process callbacks was exempt from every
+later delivery window — it metered nothing for the rest of the process, emitted no
+`unavailable` frame, and recovered only on a service restart. Each valid sidecar sample
+now records its timestamp and the window is measured from the later of that sample and
+the current ownership window, so an initially unscheduled proxy and a once-working proxy
+get the same decision. No lease state, timer constant, or unavailable reason changed.
+See `AGENTS.md §THE IDLE METER'S DELIVERY CONFIRMATION IS ROLLING, NOT STICKY`.
 
 ### CLI
 
@@ -525,6 +537,7 @@ part of graph identity (see `crates/cerastream-core/src/graph/signature.rs`).
 | [`docs/notes/camlink.md`](docs/notes/camlink.md) | Cam Link 4K colorspace fix: in-graph YUY2 caps by USB id |
 | [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) | UVC/DJI H.264 source: consume `libuvch264src` as a dependency |
 | [`docs/notes/source-id-vocabulary.md`](docs/notes/source-id-vocabulary.md) | VideoSource-id vocabulary: why the engine rejected its own advertised ids, and the alias table that fixes it |
+| [`docs/notes/hdmirx-negotiation.md`](docs/notes/hdmirx-negotiation.md) | RK3588 HDMI-RX capture negotiation: the receiver's per-chroma offering, the 8-bit capture limit, why the FX30/FX3 line offers no 4:2:0 workaround, and the RGA2/RGA3 converter verdict |
 | [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) | Per-platform encoder validation matrix + aarch64 cross-compile + hardware-gated runbooks |
 | [`docs/notes/rk3588-mpp-tee-allocation.md`](docs/notes/rk3588-mpp-tee-allocation.md) | Orange Pi preview-tee allocator loss: disproven stride-env workaround and plugin follow-up contract |
 | [`docs/notes/store-and-forward.md`](docs/notes/store-and-forward.md) | Store-and-forward design: attach point, discontinuity handling, `/data` bounds, config flag, replay validation |
