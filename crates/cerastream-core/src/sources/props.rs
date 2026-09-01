@@ -33,14 +33,8 @@ const SERIAL_KEYS: &[&str] = &["device.serial", "serial", "api.v4l2.cap.bus_info
 /// today — PipeWire's BlueZ device profile publishes `api.bluez5.address` — but
 /// it is a key like every other key in this file, read without interpretation.
 const DEVICE_ADDRESS_KEYS: &[&str] = &["api.bluez5.address"];
-const AUDIO_CARD_KEYS: &[&str] = &[
-    "api.alsa.card.id",
-    "alsa.id",
-    "alsa.card_name",
-    "api.alsa.card.name",
-];
+const AUDIO_CARD_KEYS: &[&str] = &["alsa.id", "alsa.card_name", "api.alsa.card.name"];
 
-const PIPEWIRE_CARD_ID_KEYS: &[&str] = &["api.alsa.card.id", "alsa.id"];
 const PIPEWIRE_CARD_NAME_KEYS: &[&str] = &["alsa.card_name", "api.alsa.card.name"];
 const PIPEWIRE_CARD_INDEX_KEYS: &[&str] = &["api.alsa.pcm.card", "alsa.card"];
 
@@ -63,7 +57,13 @@ pub(super) fn device_address(props: Option<&gst::Structure>) -> Option<String> {
 }
 
 /// Candidate ALSA card identifiers for exclusion matching.
-pub(super) fn audio_card_ids(props: Option<&gst::Structure>) -> Vec<String> {
+pub(super) fn audio_card_ids(
+    props: Option<&gst::Structure>,
+    pipewire_node: Option<&PipeWireNodeIdentity>,
+) -> Vec<String> {
+    if let Some(node) = pipewire_node {
+        return node.card_aliases().map(str::to_string).collect();
+    }
     AUDIO_CARD_KEYS
         .iter()
         .filter_map(|key| str_prop(props, key))
@@ -77,12 +77,25 @@ pub(super) fn is_pipewire_provider(props: Option<&gst::Structure>) -> bool {
 pub(super) fn pipewire_node_identity(
     props: Option<&gst::Structure>,
 ) -> Option<PipeWireNodeIdentity> {
+    pipewire_node_identity_with(props, super::alsa_hotplug::alsa_card_id_from_index)
+}
+
+fn pipewire_node_identity_with(
+    props: Option<&gst::Structure>,
+    card_id_from_index: impl FnOnce(&str) -> Option<String>,
+) -> Option<PipeWireNodeIdentity> {
     let props = props.filter(|_| is_pipewire_provider(props))?;
+    let alsa_card_index = first_str(Some(props), PIPEWIRE_CARD_INDEX_KEYS);
+    // GstPipeWireDevice exposes the Node proplist only. Node `alsa.id` is the
+    // PCM id, while `alsa.card` is the numeric link to the same ALSA card as the
+    // parent PipeWire Device. Resolve that index through ALSA's authoritative
+    // card table instead of treating descriptive names as card ids.
+    let alsa_card_id = alsa_card_index.as_deref().and_then(card_id_from_index);
     let identity = PipeWireNodeIdentity {
         node_name: str_prop(Some(props), "node.name"),
-        alsa_card_id: first_str(Some(props), PIPEWIRE_CARD_ID_KEYS),
+        alsa_card_id,
         alsa_card_name: first_str(Some(props), PIPEWIRE_CARD_NAME_KEYS),
-        alsa_card_index: first_str(Some(props), PIPEWIRE_CARD_INDEX_KEYS),
+        alsa_card_index,
         object_serial: str_prop(Some(props), "object.serial"),
     };
     if identity.target_object().is_some() {
@@ -118,4 +131,33 @@ pub(super) fn str_prop(props: Option<&gst::Structure>, key: &str) -> Option<Stri
 /// The first of `keys` the device actually publishes.
 fn first_str(props: Option<&gst::Structure>, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| str_prop(props, key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipewire_node_resolves_usb_card_id_from_numeric_card_link() {
+        gst::init().expect("gst init");
+        let props = gst::Structure::builder("pipewire-proplist")
+            .field("node.name", "alsa_input.usb-DJI_Pocket3.analog-stereo")
+            .field("device.id", "58")
+            .field("alsa.id", "DJI Pocket 3 USB Audio PCM")
+            .field("alsa.card", "5")
+            .field("alsa.card_name", "DJI Pocket 3")
+            .build();
+
+        let identity = pipewire_node_identity_with(Some(&props), |index| {
+            (index == "5").then(|| "Pocket3".to_string())
+        })
+        .expect("the PipeWire node has a target");
+
+        assert_eq!(identity.alsa_card_id.as_deref(), Some("Pocket3"));
+        assert_eq!(identity.alsa_card_name.as_deref(), Some("DJI Pocket 3"));
+        assert_ne!(
+            identity.alsa_card_id.as_deref(),
+            Some("DJI Pocket 3 USB Audio PCM")
+        );
+    }
 }
