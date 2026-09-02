@@ -30,7 +30,7 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
-## [Unreleased] — schema 0.13.0
+## [2026.9.1] — 2026-09-01 — schema 0.13.0
 
 - Added optional `start.audio.backend` (`"alsa" | "pipewire"`) as a per-session
   override; absence delegates to persisted engine config.
