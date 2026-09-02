@@ -112,6 +112,15 @@ fn card_entry(line: &str) -> Option<(u32, String)> {
     (!id.is_empty()).then(|| (number, id.to_string()))
 }
 
+pub(super) fn alsa_card_id_from_index(index: &str) -> Option<String> {
+    let number = index.parse::<u32>().ok()?;
+    let cards = std::fs::read_to_string(ALSA_CARDS_PROC).ok()?;
+    cards.lines().find_map(|line| {
+        let (candidate, id) = card_entry(line)?;
+        (candidate == number).then_some(id)
+    })
+}
+
 /// `"05-00: USB Audio : USB Audio : capture 1"` → `Some(5)`.
 ///
 /// The id and name fields are colon-delimited too, so "contains a field starting

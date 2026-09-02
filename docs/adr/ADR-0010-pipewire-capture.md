@@ -279,8 +279,11 @@ post-fix runs separately rather than retroactively attributing them to this evid
 ### 2026-08-30 target-image drill amendment
 
 The exact Trixie/system-mode image with cerastream 2026.8.2 closed the old
-preflight and A/V-timing failures: DJI program audio delivered, the timing bound
-passed, and rebooted ALSA rollback passed. It exposed two later integration gaps.
+preflight and A/V-timing failures: DJI program audio delivered and the timing
+bound passed. Rebooted ALSA rollback is deliberately NOT claimed for this stage —
+it was still outstanding here (the paragraph closing this section says so) and
+passed only in the final drill recorded under "Consequences". It exposed two later
+integration gaps.
 The idle sidecar still used a bare `pipewiresrc → level → fakesink` graph and never
 published a sidecar-owned sample; and `Engine::new` installed `NullSink` in the
 live registry, discarding every committed device transition before IPC. The fixes
@@ -314,9 +317,14 @@ single-handle paths; it retains the in-place rebuild behind a blocked stable leg
 Program-audio presence follows the same backend boundary. ALSA still classifies a
 selection as a physical card or opaque PCM. PipeWire instead re-resolves the persisted
 selection against the current `PipeWireNodeIdentity` set before each actuator decision,
-using the same card-alias-first/node-address-second rule as initial attach. A bare
-card-less `node.name` must never be reclassified as an ALSA card id: that makes a healthy
-node look absent and prevents the actuator from ever reaching its rebuild action.
+using the same true-card-id-first, compatibility-alias-second, node-address-last rule as
+initial attach. The PipeWire GStreamer provider exposes only the Node proplist: its
+`device.id` points to the parent Device, but that Device's properties are not merged into
+the `GstDevice`. Node `alsa.id` is the PCM id, so the engine instead follows the
+equivalent numeric card link (`alsa.card` / `api.alsa.pcm.card`) through ALSA's
+authoritative `/proc/asound/cards` table. A bare card-less `node.name` must never be
+reclassified as an ALSA card id: that makes a healthy node look absent and prevents the
+actuator from ever reaching its rebuild action.
 
 At that stage, USB hotplug, Bluetooth capture, the original literal 24-hour soak,
 system-mode permissions, and ALSA reboot rollback remained unvalidated and blocked the
@@ -566,7 +574,21 @@ exclusivity and the shipped PipeWire image does not carry `bluealsad`.
   5.75 s after the add event, a 20-minute soak with 5,994 sidecar events and
   zero restarts, and a rebooted ALSA rollback cycle. `backend = "pipewire"` is
   therefore the DEFAULT in released `2026.8.4`; `alsa` remains fully supported
-  as the rollback hatch. One gap was found immediately after that drill and is
+  as the rollback hatch.
+- **The drill engine and the defaulting engine are two different builds, and the
+  gap is stated rather than smoothed over.** `2026.8.3` predates the suite flip in
+  the same PR that moved the default, so it was built in `debian:bookworm-slim`
+  against glibc 2.36 and GStreamer 1.22.12; `2026.8.4` is the FIRST
+  `debian:trixie-slim` build (glibc 2.41, GStreamer 1.26.11). The drill therefore
+  ran the correct Trixie/system-mode IMAGE with a bookworm-targeted ENGINE, which is
+  what "released `2026.8.3`" above means and all it means. What the drill proves is
+  the PipeWire capture behaviour; it does not additionally certify the trixie-linked
+  binary that carries the default. Nor were the daemon versions of the passing run
+  recorded — the only PipeWire/WirePlumber versions written down anywhere in this ADR
+  are the 0.3.65 / 0.4.13 pair from the explicitly repudiated Bookworm fallback above,
+  which are NOT the shipped stack. Do not read this section as evidence for a
+  particular PipeWire or WirePlumber release.
+- One gap was found immediately after that drill and is
   now closed rather than shipped: an ingest (RTMP/SRT) source's meter was dark
   for the whole session because `attach_embedded_audio` (`engine/network.rs`)
   wired no `level` element. PR #134 splices one into the embedded chain and

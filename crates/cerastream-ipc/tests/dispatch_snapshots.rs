@@ -89,6 +89,7 @@ impl EngineControl for ScriptedEngine {
             applied: p,
             bitrate_control: None,
             reason: None,
+            applies: None,
         })
     }
     async fn set_bitrate(&self, p: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
@@ -186,6 +187,7 @@ impl EngineControl for ScriptedEngine {
                 default_framerate: 30,
             }],
             audio_live_switch: Some(true),
+            audio_backends: None,
             latency_range: None,
             fec_capable: None,
             supported_profiles: None,

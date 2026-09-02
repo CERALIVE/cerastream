@@ -17,6 +17,7 @@
   },
   "input_id": "video0",
   "audio": {
+    "backend": "pipewire",
     "mode": "device",
     "device": "usbaudio",
     "codec": "opus",

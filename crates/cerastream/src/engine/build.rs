@@ -77,6 +77,7 @@ impl Engine {
             overrides,
             base,
             intent,
+            audio_backend,
         } = resolved;
 
         // Resolved encode group (reporter-of-record, Todo 10) computed up front so
@@ -309,8 +310,13 @@ impl Engine {
         }
 
         let is_network = network_leg(intent).is_some();
-        let (audio, active_audio) =
-            self.build_program_audio(&pipeline, &mux, params.audio.as_ref(), is_network)?;
+        let (audio, active_audio) = self.build_program_audio(
+            &pipeline,
+            &mux,
+            params.audio.as_ref(),
+            is_network,
+            audio_backend,
+        )?;
 
         let session = Session {
             pipeline,
@@ -378,6 +384,7 @@ impl Engine {
         mux: &gst::Element,
         audio: Option<&AudioConfig>,
         is_network: bool,
+        backend: AudioBackend,
     ) -> Result<(Option<Arc<Mutex<ProgramAudioBranch>>>, Option<String>), EngineError> {
         let plan = resolve_audio_plan(
             audio.and_then(|a| a.mode),
@@ -391,7 +398,6 @@ impl Engine {
         })?;
         let delay_ms = clamp_audio_delay_ms_signed(audio.and_then(|a| a.delay_ms).unwrap_or(0));
         let enc = resolve_network_audio_branch(audio);
-        let backend: AudioBackend = self.cfg.lock().audio.backend;
         match plan {
             AudioPlan::Disabled | AudioPlan::NetworkEmbedded => Ok((None, None)),
             AudioPlan::Silence => match attach_silence_audio(pipeline, mux, &enc, delay_ms) {

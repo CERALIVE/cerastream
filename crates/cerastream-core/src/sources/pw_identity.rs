@@ -19,9 +19,9 @@ use super::alsa_pcm::AlsaPcmSpec;
 pub struct PipeWireNodeIdentity {
     /// Session-manager-stable `pipewiresrc` target.
     pub node_name: Option<String>,
-    /// Stable ALSA card id (`api.alsa.card.id` / `alsa.id`).
+    /// Stable ALSA card id resolved from the Node's numeric card linkage.
     pub alsa_card_id: Option<String>,
-    /// ALSA card name, used when no dedicated id is published.
+    /// Descriptive ALSA card name retained as a compatibility alias.
     pub alsa_card_name: Option<String>,
     /// Runtime ALSA index used by legacy `hw:<N>` platform defaults.
     pub alsa_card_index: Option<String>,
@@ -53,8 +53,13 @@ impl PipeWireNodeIdentity {
         non_empty(self.node_name.as_deref()).or_else(|| non_empty(self.object_serial.as_deref()))
     }
 
-    fn matches_card(&self, card_id: &str) -> bool {
-        self.card_aliases().any(|candidate| candidate == card_id)
+    fn matches_card_id(&self, card_id: &str) -> bool {
+        non_empty(self.alsa_card_id.as_deref()) == Some(card_id)
+    }
+
+    fn matches_legacy_card_alias(&self, card_id: &str) -> bool {
+        self.legacy_card_aliases()
+            .any(|candidate| candidate == card_id)
     }
 
     fn matches_node_address(&self, selection: &str) -> bool {
@@ -64,9 +69,15 @@ impl PipeWireNodeIdentity {
             .any(|candidate| candidate == selection)
     }
 
-    fn card_aliases(&self) -> impl Iterator<Item = &str> {
+    pub(super) fn card_aliases(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.alsa_card_id.as_deref())
+            .chain(self.legacy_card_aliases().map(Some))
+            .flatten()
+            .filter_map(|value| non_empty(Some(value)))
+    }
+
+    fn legacy_card_aliases(&self) -> impl Iterator<Item = &str> {
         [
-            self.alsa_card_id.as_deref(),
             self.alsa_card_name.as_deref(),
             self.alsa_card_index.as_deref(),
         ]
@@ -78,10 +89,11 @@ impl PipeWireNodeIdentity {
 
 /// Resolve a persisted selection to its matching live PipeWire target.
 ///
-/// Card aliases are matched FIRST across every node, so an ALSA-backed selection
-/// always lands on the card that owns it even if some other node's address happens
-/// to spell the same string. A node's own address is the second pass, and the only
-/// one a card-less node (Bluetooth, network, virtual) can satisfy.
+/// True ALSA card ids are matched FIRST across every node. Descriptive card names
+/// and numeric indices form a compatibility pass only after no id matched; this
+/// prevents a USB card's id from being intercepted by another card with that name.
+/// A node's own address is the final pass, and the only one a card-less node
+/// (Bluetooth, network, virtual) can satisfy.
 #[must_use]
 pub fn resolve_target<'a>(
     selection: &str,
@@ -99,7 +111,12 @@ pub fn resolve_target<'a>(
         .and_then(|card_id| {
             nodes
                 .iter()
-                .find(|node| node.matches_card(&card_id))
+                .find(|node| node.matches_card_id(&card_id))
+                .or_else(|| {
+                    nodes
+                        .iter()
+                        .find(|node| node.matches_legacy_card_alias(&card_id))
+                })
                 .copied()
         })
         .or_else(|| {
@@ -157,6 +174,24 @@ mod tests {
         let node = node();
 
         assert_eq!(resolve_target(CARD_ID, [&node]), Some(NODE_NAME));
+    }
+
+    #[test]
+    fn usb_card_id_outranks_another_cards_matching_name() {
+        let name_collision = PipeWireNodeIdentity {
+            node_name: Some("alsa_input.usb-Other_Camera.analog-stereo".to_string()),
+            alsa_card_id: Some("OtherCamera".to_string()),
+            alsa_card_name: Some(CARD_ID.to_string()),
+            alsa_card_index: Some("6".to_string()),
+            object_serial: Some("72".to_string()),
+        };
+        let usb = node();
+
+        assert_eq!(
+            resolve_target("hw:CARD=DJIPocket3", [&name_collision, &usb]),
+            Some(NODE_NAME),
+            "the parent card id wins over a descriptive-name collision"
+        );
     }
 
     #[test]

@@ -68,6 +68,7 @@ impl EngineControl for DemoEngine {
             applied: p,
             bitrate_control: None,
             reason: None,
+            applies: None,
         })
     }
 
@@ -178,6 +179,7 @@ impl EngineControl for DemoEngine {
                 default_framerate: 30,
             }],
             audio_live_switch: Some(true),
+            audio_backends: None,
             latency_range: None,
             fec_capable: None,
             supported_profiles: None,

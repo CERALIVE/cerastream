@@ -121,6 +121,7 @@ mod tests {
 
     fn audio(mode: Option<AudioMode>, device: Option<&str>) -> AudioConfig {
         AudioConfig {
+            backend: None,
             mode,
             device: device.map(str::to_string),
             codec: None,

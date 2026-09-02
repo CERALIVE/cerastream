@@ -5,9 +5,11 @@
       "balancer": "aimd"
     },
     "audio": {
+      "backend": "pipewire",
       "delay_ms": 120
     },
     "preview_encode": "hardware"
   },
-  "bitrate_control": "encoder"
+  "bitrate_control": "encoder",
+  "applies": "next-session"
 }

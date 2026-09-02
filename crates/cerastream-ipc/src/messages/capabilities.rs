@@ -5,6 +5,18 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::AudioBackendWire;
+
+/// Audio-capture backends this image can realize and the backend the effective
+/// configuration currently selects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioBackendsCaps {
+    /// Backends whose required factories are available, in stable preference order.
+    pub supported: Vec<AudioBackendWire>,
+    /// Backend selected by the effective persisted/per-session configuration.
+    pub active: AudioBackendWire,
+}
+
 /// Tier-1 platform capability flags (`platformCapsSchema`). Mirrors HAL's
 /// `cerastream-hal::Capabilities` as plain wire data; `max_resolution` is the
 /// `"<width>x<height>"` label (e.g. `"1920x1080"`), never a structured pair.
@@ -141,6 +153,10 @@ pub struct GetCapabilitiesResult {
     /// Absent on legacy producers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_live_switch: Option<bool>,
+    /// Additive: installed audio-capture backends plus the effective active one.
+    /// Absent on legacy producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_backends: Option<AudioBackendsCaps>,
     /// Additive: SRT receive-latency range for the device-side latency control.
     /// Absent on legacy producers.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -28,6 +28,13 @@
     }
   ],
   "audio_live_switch": true,
+  "audio_backends": {
+    "supported": [
+      "alsa",
+      "pipewire"
+    ],
+    "active": "pipewire"
+  },
   "latency_range": {
     "min": 100,
     "default": 1500,

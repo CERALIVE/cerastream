@@ -28,16 +28,17 @@ use cerastream_ipc::events::{
     PreviewEncoderRealized,
 };
 use cerastream_ipc::messages::{
-    AppliedBitrate, AudioConfig, AudioMode, BalancerAlgorithm, BitrateConfig, BitrateControl,
-    BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, ChangeConfigParams,
-    ChangeConfigResult, ConfigChangePhase, EncoderCaps, EventTopic, GetCapabilitiesResult,
-    HelloParams, HelloResult, InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult,
-    MediaClass, PlatformCaps, PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode,
-    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadAudioConfig,
-    ReloadBitrate, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
-    SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
-    SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult,
-    SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
+    AppliedBitrate, AudioBackendWire, AudioBackendsCaps, AudioConfig, AudioMode, BalancerAlgorithm,
+    BitrateConfig, BitrateControl, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind,
+    ChangeConfigParams, ChangeConfigResult, ConfigChangePhase, EncoderCaps, EventTopic,
+    GetCapabilitiesResult, HelloParams, HelloResult, InputMode, LatencyRangeCaps,
+    ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps, PreviewAvailability,
+    PreviewEncodeFallback, PreviewEncodeMode, PreviewSessionParams, PreviewSessionResult,
+    PreviewTier, PreviewTransport, ReloadApplies, ReloadAudioConfig, ReloadBitrate,
+    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, SrtConfig,
+    StartParams, StartResult, StopParams, StopResult, StreamState, SubscribeEventsParams,
+    SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    SwitchInputResult, VideoPassthrough, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 
@@ -170,6 +171,7 @@ fn sample_start_params() -> StartParams {
         resolution: None,
         framerate: None,
         audio: Some(AudioConfig {
+            backend: Some(AudioBackendWire::Pipewire),
             mode: Some(AudioMode::Device),
             device: Some("usbaudio".into()),
             codec: Some("opus".into()),
@@ -395,6 +397,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         }),
         srt: None,
         audio: Some(ReloadAudioConfig {
+            backend: Some(AudioBackendWire::Pipewire),
             delay_ms: Some(120),
             delay_ms_signed: None,
             meter_device: None,
@@ -408,6 +411,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             applied: reload.clone(),
             bitrate_control: Some(BitrateControl::Encoder),
             reason: None,
+            applies: Some(ReloadApplies::NextSession),
         },
     );
 
@@ -528,6 +532,10 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 default_framerate: 30,
             }],
             audio_live_switch: Some(true),
+            audio_backends: Some(AudioBackendsCaps {
+                supported: vec![AudioBackendWire::Alsa, AudioBackendWire::Pipewire],
+                active: AudioBackendWire::Pipewire,
+            }),
             latency_range: Some(LatencyRangeCaps {
                 min: 100,
                 default: 1500,

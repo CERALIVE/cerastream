@@ -69,6 +69,9 @@ impl Engine {
             // Return the audio-meter sidecar to the device on every post-handoff
             // failure (a no-op/fenced when the handoff never advanced past idle).
             engine.audio_meter_confirm_stream(false);
+            if let Err(restore) = engine.restore_persisted_audio_backend() {
+                eprintln!("audio backend restore after failed start: {restore}");
+            }
             engine.inner.lock().state = StreamState::Idle;
             engine.publish(Event::status(StreamState::Idle, false, None));
             err
@@ -86,13 +89,17 @@ impl Engine {
                 ),
             ));
         }
+        let audio_backend = match self.prepare_audio_backend(params.audio.as_ref()) {
+            Ok(backend) => backend,
+            Err(error) => return Err(fail_idle(self, error)),
+        };
         // ALSA releases and reserves the meter sidecar before program open
         // (ADR-0007); PipeWire deliberately leaves it running as a concurrent
         // consumer (ADR-0010). The coordinator owns that backend distinction.
         if let Err(code) = self.audio_meter_begin_stream(&meter_mode_for(&params)) {
             return Err(fail_idle(self, EngineError::Internal(code.to_string())));
         }
-        let mut session = match self.make_session(&params) {
+        let mut session = match self.make_session(&params, audio_backend) {
             Ok(s) => s,
             Err(e) => return Err(fail_idle(self, e)),
         };
@@ -266,6 +273,9 @@ impl Engine {
         }
         if was_streaming {
             self.audio_meter_stream_released();
+        }
+        if let Err(error) = self.restore_persisted_audio_backend() {
+            eprintln!("audio backend restore after stop: {error}");
         }
         // Drop the now-dead program preview leg and leave session mode: the device
         // is released, so re-arm the idle preview pipeline if a consumer is still

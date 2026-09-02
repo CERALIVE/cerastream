@@ -2054,6 +2054,7 @@ async fn reload_config_clamps_audio_delay_in_applied() {
             bitrate: None,
             srt: None,
             audio: Some(ReloadAudioConfig {
+                backend: None,
                 delay_ms: Some(999_999),
                 delay_ms_signed: None,
                 meter_device: None,
@@ -2077,6 +2078,7 @@ async fn reload_config_preserves_in_range_audio_delay() {
             bitrate: None,
             srt: None,
             audio: Some(ReloadAudioConfig {
+                backend: None,
                 delay_ms: Some(120),
                 delay_ms_signed: None,
                 meter_device: None,
@@ -2101,6 +2103,7 @@ async fn reload_config_accepts_the_idle_meter_device_preference() {
                 bitrate: None,
                 srt: None,
                 audio: Some(ReloadAudioConfig {
+                    backend: None,
                     delay_ms: None,
                     delay_ms_signed: None,
                     meter_device: wanted.clone(),

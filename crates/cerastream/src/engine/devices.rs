@@ -12,8 +12,9 @@ use cerastream_core::sources::{
 use cerastream_ipc::constants::{ENGINE_FEATURES, PIPEWIRE_CAPTURE_FEATURE};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
-    BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, CaptureMode, DeviceTransport,
-    EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps, MediaClass, PlatformCaps, VideoSourceCap,
+    AudioBackendsCaps, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, CaptureMode,
+    DeviceTransport, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps, MediaClass,
+    PlatformCaps, VideoSourceCap,
 };
 
 /// Per-`list-devices` mode resolution: the DV-timings current-signal probe and
@@ -317,6 +318,23 @@ impl Engine {
         } else {
             "detected"
         };
+        let persisted_backend = self.cfg.lock().audio.backend;
+        let active_backend =
+            self.inner
+                .lock()
+                .current_params
+                .as_ref()
+                .map_or(persisted_backend, |params| {
+                    super::audio_backend::effective_audio_backend(
+                        persisted_backend,
+                        params.audio.as_ref(),
+                    )
+                });
+        let supported_audio_backends = [AudioBackend::Alsa, AudioBackend::Pipewire]
+            .into_iter()
+            .filter(|backend| graph::audio_backend_available(*backend))
+            .map(super::audio_backend::backend_to_wire)
+            .collect();
         Ok(GetCapabilitiesResult {
             platform: PlatformCaps {
                 supports_h265: caps.supports_h265,
@@ -352,6 +370,10 @@ impl Engine {
                 })
                 .collect(),
             audio_live_switch: Some(true),
+            audio_backends: Some(AudioBackendsCaps {
+                supported: supported_audio_backends,
+                active: super::audio_backend::backend_to_wire(active_backend),
+            }),
             latency_range: Some(LatencyRangeCaps {
                 min: cerastream_ipc::constants::LATENCY_MIN_MS,
                 default: cerastream_ipc::constants::LATENCY_DEFAULT_MS,

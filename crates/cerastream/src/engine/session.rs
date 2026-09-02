@@ -13,6 +13,7 @@ use std::sync::Arc;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
+use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::{
     self, config_mapping, AudioCodec, EncodeSpec, Framerate, GraphSpec, Overrides, PlatformProfile,
     RealizedGraph, Resolution, SourceKind, VideoCodec,
@@ -80,6 +81,7 @@ pub(crate) struct ResolvedEncode {
     pub(crate) overrides: Overrides,
     pub(crate) base: GraphSpec,
     pub(crate) intent: CaptureIntent,
+    pub(crate) audio_backend: AudioBackend,
 }
 
 /// Resolve the field-driven encode graph for a `start` request: reverse-map the
@@ -92,15 +94,24 @@ pub(crate) fn resolve_session_encode(
     platform: HardwareKind,
     params: &StartParams,
 ) -> Result<ResolvedEncode, EngineError> {
+    resolve_session_encode_with_audio_backend(platform, params, AudioBackend::Alsa)
+}
+
+pub(crate) fn resolve_session_encode_with_audio_backend(
+    platform: HardwareKind,
+    params: &StartParams,
+    audio_backend: AudioBackend,
+) -> Result<ResolvedEncode, EngineError> {
     let profile = platform_profile(platform);
     let intent = capture_intent_from_pipeline(&params.pipeline)?;
     let video = resolve_video_codec(params.codec, profile);
     let overrides = resolve_overrides(params)?;
-    let base = graph::build(
+    let base = graph::build_with_audio_backend(
         profile,
         SourceKind::TestPattern,
         EncodeSpec::new(video, AudioCodec::Aac),
         &overrides,
+        audio_backend,
     )
     .map_err(|e| map_graph_error(e, profile, video))?;
     Ok(ResolvedEncode {
@@ -109,6 +120,7 @@ pub(crate) fn resolve_session_encode(
         overrides,
         base,
         intent,
+        audio_backend,
     })
 }
 
@@ -117,7 +129,11 @@ impl Engine {
     /// The session-build seam `start` goes through. In production it is exactly
     /// `build_session`; under test it can be swapped for a hook that sleeps and
     /// returns a fake session, to exercise the lifecycle race deterministically.
-    pub(crate) fn make_session(&self, params: &StartParams) -> Result<Session, EngineError> {
+    pub(crate) fn make_session(
+        &self,
+        params: &StartParams,
+        audio_backend: AudioBackend,
+    ) -> Result<Session, EngineError> {
         #[cfg(test)]
         {
             let factory = self.test_session_factory.lock().clone();
@@ -125,7 +141,7 @@ impl Engine {
                 return factory();
             }
         }
-        self.build_session(params)
+        self.build_session_with_audio_backend(params, audio_backend)
     }
 
     #[cfg(test)]
@@ -136,8 +152,13 @@ impl Engine {
     /// Build the live session, choosing a same-codec PASSTHROUGH graph or today's
     /// transcode graph per the layer-C decision (mode × adaptive × static gates ×
     /// GOP preflight). A `force`-ineligible request is a typed start failure.
-    pub(crate) fn build_session(&self, params: &StartParams) -> Result<Session, EngineError> {
-        let resolved = resolve_session_encode(self.platform, params)?;
+    pub(crate) fn build_session_with_audio_backend(
+        &self,
+        params: &StartParams,
+        audio_backend: AudioBackend,
+    ) -> Result<Session, EngineError> {
+        let resolved =
+            resolve_session_encode_with_audio_backend(self.platform, params, audio_backend)?;
         // The operator's geometry is now RESOLVED and realizable. Recording it here
         // — rather than after a successful start — is what lets the idle preview
         // follow the configuration even when the stream itself never connects, and
@@ -168,6 +189,11 @@ impl Engine {
                 self.build_transcode_session(params, resolved, gop_probe_outcome, gop_probe_ms)
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_session(&self, params: &StartParams) -> Result<Session, EngineError> {
+        self.build_session_with_audio_backend(params, AudioBackend::Alsa)
     }
 
     /// Resolve whether this `start` builds a passthrough or transcode session (layer
@@ -309,8 +335,13 @@ impl Engine {
         let mux = pipeline.by_name("mux").ok_or_else(|| {
             EngineError::Internal("passthrough graph has no program mux".to_string())
         })?;
-        let (audio, active_audio) =
-            self.build_program_audio(&pipeline, &mux, params.audio.as_ref(), false)?;
+        let (audio, active_audio) = self.build_program_audio(
+            &pipeline,
+            &mux,
+            params.audio.as_ref(),
+            false,
+            resolved.audio_backend,
+        )?;
 
         Ok(Session {
             pipeline,

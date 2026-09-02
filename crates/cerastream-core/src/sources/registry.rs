@@ -116,6 +116,27 @@ impl DeviceRegistry {
         emitted
     }
 
+    /// Clear every pending and committed observation before a monitor bound to a
+    /// different backend reseeds the registry. Emits removals for committed rows
+    /// so subscribers never retain devices from the retired provider view.
+    pub fn clear(&mut self) -> usize {
+        self.pending.clear();
+        let selected = self.selected.take();
+        let devices = std::mem::take(&mut self.committed);
+        let mut events = Vec::with_capacity(devices.len() + usize::from(selected.is_some()));
+        for (id, device) in devices {
+            events.push(DeviceEvent::DeviceRemoved(device.clone()));
+            if selected.as_deref() == Some(id.as_str()) {
+                events.push(DeviceEvent::SourceLost(device));
+            }
+        }
+        let emitted = events.len();
+        for event in events {
+            self.sink.emit(event);
+        }
+        emitted
+    }
+
     /// Commit every pending intent stable for the debounce window and return the
     /// resulting events in order, **without** emitting them. Mutates committed
     /// state exactly as [`flush`](Self::flush) does; the caller is responsible
@@ -222,6 +243,21 @@ impl DeviceRegistry {
         }
     }
 
+    pub(crate) fn pipewire_registry_id(&self, node_address: &str) -> Option<String> {
+        self.pending
+            .iter()
+            .filter_map(|(id, pending)| pending.device.as_ref().map(|device| (id, device)))
+            .chain(self.committed.iter())
+            .find(|(_, device)| {
+                device
+                    .pipewire_node
+                    .as_ref()
+                    .and_then(super::pw_identity::PipeWireNodeIdentity::node_address)
+                    == Some(node_address)
+            })
+            .map(|(id, _)| id.clone())
+    }
+
     /// Mark a committed device as the selected/active source. Returns `false` if
     /// no committed device has that `id`. Selection drives [`DeviceEvent::SourceLost`]
     /// on removal; it is not a switching policy (Task 25 owns switching).
@@ -306,6 +342,51 @@ mod tests {
         assert_eq!(emitted, 1);
         assert_eq!(sink.tags(), vec!["device-added", "device-removed"]);
         assert!(r.list().is_empty());
+    }
+
+    #[test]
+    fn pipewire_node_address_recovers_the_card_id_used_by_a_pending_add() {
+        let sink = CollectingSink::default();
+        let mut r = reg(&sink);
+        let node_address = "alsa_input.usb-DJI_Pocket3.analog-stereo";
+        let device = DiscoveredDevice::audio("DJI Pocket 3", "hw:CARD=Pocket3")
+            .with_id("hw:CARD=Pocket3")
+            .with_pipewire_node(super::super::pw_identity::PipeWireNodeIdentity {
+                node_name: Some(node_address.to_string()),
+                alsa_card_id: Some("Pocket3".to_string()),
+                alsa_card_name: Some("DJI Pocket 3".to_string()),
+                alsa_card_index: Some("5".to_string()),
+                object_serial: Some("71".to_string()),
+            });
+        r.observe_added(device, Instant::now());
+
+        assert_eq!(
+            r.pipewire_registry_id(node_address).as_deref(),
+            Some("hw:CARD=Pocket3")
+        );
+    }
+
+    #[test]
+    fn clear_removes_committed_pending_and_selected_state_for_a_fresh_reseed() {
+        let sink = CollectingSink::default();
+        let mut r = reg(&sink);
+        let t0 = Instant::now();
+        r.observe_added(DiscoveredDevice::audio("Old", "old-device"), t0);
+        r.flush(t0 + DB);
+        assert!(r.select("old-device"));
+        r.observe_added(
+            DiscoveredDevice::audio("Pending", "pending-device"),
+            t0 + DB,
+        );
+
+        assert_eq!(r.clear(), 2, "remove plus selected-source loss");
+        assert!(r.is_empty());
+        assert_eq!(r.selected(), None);
+        assert_eq!(r.flush(t0 + DB * 3), 0, "pending observations were cleared");
+        assert_eq!(
+            sink.tags(),
+            vec!["device-added", "device-removed", "source-lost"]
+        );
     }
 
     /// A re-enumeration re-runs the sysfs walk, and that walk answers `None`
