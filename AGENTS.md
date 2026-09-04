@@ -905,43 +905,34 @@ serde/Zod change from landing with stale conformance bytes.
 Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md)
 §1 amendment (2026-09-01).
 
-## RK3588 HDMI NORMALIZATION PREFERS SAFE RGA3, FALLS BACK TO RGA2 (2026-09-01) [EXISTS]
+## RK3588 CAPTURE NORMALIZATION PREFERS LIBRGA, FALLS BACK TO V4L2-RGA2 [EXISTS]
 
-The mainline 7.2 kernel exposes RGA3-core0/core1 as V4L2 M2M endpoints in addition
-to RGA2. GStreamer's generic `v4l2convert` factory belongs to the first converter
-discovered at plugin-scan time, so it moved from RGA2 to RGA3-core0 without any
-cerastream graph change. RGA3 advertises two-plane NV16M; GStreamer prefers it, but
-HDMI-RX supplies one contiguous NV16 dma-buf, producing `Got 1 dmabuf but needed 2`.
+The island's first-party `rgaconvert` is the preferred capture converter. Selection
+uses `graph::properties::preflight_element`, including its NULL→READY transition, so
+factory registration alone never claims librga availability: the element's own
+`/dev/rga` driver/version trial must pass.
 
-The RK3588 HAL declares a typed preference: driver `rockchip-rga`, preferred card
-prefix `rga3`, unsafe format `Nv16M`, exact fallback card `rga2`. The engine enumerates
-the registered V4L2 converter factories once, reads each factory's actual `device`,
-gets its authoritative driver/card through `VIDIOC_QUERYCAP`, and enumerates the
-M2M-input side with `VIDIOC_ENUM_FMT` / `VIDEO_OUTPUT_MPLANE`. The UAPI fourcc is
-`V4L2_PIX_FMT_NV16M = v4l2_fourcc('N','M','1','6')` (`NM16`, `0x36314d4e`).
+One engine binary remains valid across the image handover. If the librga trial fails,
+it enumerates registered V4L2 converter factories once, reads each factory's actual
+`device`, and resolves the exact `VIDIOC_QUERYCAP` identity
+`driver=rockchip-rga, card=rga2`. The factory name and `/dev/videoN` suffix remain
+probe outputs, never assumptions. Its existing `output-io-mode=dmabuf-import`,
+`capture-io-mode=dmabuf`, source `io-mode=dmabuf`, and NV12 output are unchanged.
 
-`resolve_preferred_converter_factory` chooses an RGA3 endpoint only when that exact
-endpoint does NOT advertise NV16M; otherwise it resolves the exact RGA2 fallback.
-The earlier pure `resolve_converter_factory(driver, card, …)` remains unchanged.
-Factory names and `/dev/videoN` suffixes are probe outputs, never assumptions. On
-the current v7.2 board, RGA3 advertises NM16 and the engine logs selection of
-`v4l2video1convert` (`/dev/video1`, RGA2, `advertises_nv16m=false`). Once the kernel
-removes NM16 from RGA3's OUTPUT formats, the same binary selects RGA3 automatically.
+If both silicon paths are absent, capture-leg readiness is
+`Unavailable(NoSiliconConverter)`. The ordinary degrade/fatal policy then carries
+`capture_causes[].cause = "no_silicon_converter"` through the existing typed
+`cerastream.params.invalid` start failure. No RK3588 branch selects `videoconvert`.
 
-**RGA3 is not production-usable, and this policy does not claim it is.** The
-preference exists so a future kernel is picked up with no code change; today it
-always resolves to RGA2. What the receiver actually offers per chroma, why the
-FX30/FX3 line has no camera-side workaround (its HDMI feed is ALWAYS 4:2:2 — depth
-is selectable, sampling is not), why 4K capture is 8-bit regardless of the cable's
-depth, and the three ruled-out alternatives are all recorded in
-[`docs/notes/hdmirx-negotiation.md`](docs/notes/hdmirx-negotiation.md). Every board
-result there was taken on DEV/validation builds — **pending release drill**.
+The retired NV16M advertisement guard belonged to mainline RGA3 and is obsolete by
+construction once the island's `multi_rga` owns conversion. The historical failure
+and receiver format facts remain in
+[`docs/notes/hdmirx-negotiation.md`](docs/notes/hdmirx-negotiation.md). The separate
+program `mpp_tap` is unchanged.
 
-Only converter selection changed. Source `io-mode=dmabuf`, converter
-`output-io-mode=dmabuf-import`/`capture-io-mode=dmabuf`, and encoder-facing NV12
-stay intact. `SOFTWARE_I420` remains the unchanged default for every other platform.
-The separate preview-tee/MPP-pool rule below is also unchanged: it prevents the
-encoder's fallback librga blit, while this fix selects the capture-side RGA endpoint.
+`get-capabilities.platform.converter` reports `librga`, `v4l2-rga2`, or `none`.
+The field is additive in staged schema 0.13.0; absence still means a legacy emitter.
+`SOFTWARE_I420` remains the unchanged default for every other platform.
 
 The RK3588 profile's encoder bitrate writes also require the image's
 `gstreamer1.0-rockchip-ceralive` fork: its `mpp*` encoder exposes the GObject

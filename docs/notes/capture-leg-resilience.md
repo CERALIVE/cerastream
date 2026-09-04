@@ -70,7 +70,7 @@ converter regression is exactly the middle case: the leg failed
 the investigation looking at the cable.
 
 `LegReadiness::SignalLess` is therefore replaced by `LegReadiness::Unavailable(cause)`
-carrying one of three typed causes. The old variant maps to **`no_signal`** — that
+carrying typed causes. The old variant maps to **`no_signal`** — that
 name now means only what it says. Classification is by the probe's BOUNDED OUTCOME,
 never by string-matching a GStreamer message:
 
@@ -81,6 +81,7 @@ never by string-matching a GStreamer message:
 | any other bus error during start, `not-negotiated` included | `negotiation_failed` |
 | never reached PLAYING, no bus error | `negotiation_failed` |
 | reached PLAYING, no bus error, no sample within the bound | `no_signal` — the old `SignalLess` |
+| RK3588 has neither a READY-verified `rgaconvert` nor the exact RGA2 V4L2 endpoint | `no_silicon_converter` |
 
 The DECISION table above is untouched: `plan_capture_start` still keys on
 "playable vs not", so §1's degrade, §2's only-source `Fatal`, and every existing

@@ -28,7 +28,7 @@ use super::AUDIO_DELAY_ELEMENT;
 pub(crate) fn leg_output_caps(overrides: &Overrides, platform: HardwareKind) -> String {
     let format = cerastream_hal::profile(platform)
         .capture_normalization()
-        .format;
+        .format();
     let (w, h) = overrides.resolution.map_or((640, 480), Resolution::dims);
     let fraction = overrides.framerate.map_or("30/1", Framerate::fraction);
     format!("video/x-raw,format={format},width={w},height={h},framerate={fraction}")

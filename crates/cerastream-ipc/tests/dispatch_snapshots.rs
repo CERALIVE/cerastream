@@ -32,10 +32,10 @@ use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
     AppliedBitrate, BitrateRangeCaps, ChangeConfigParams, ChangeConfigResult, ConfigChangePhase,
     EncoderCaps, GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, PlatformCaps,
-    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams,
-    ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
-    StopResult, StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
-    SwitchInputResult, VideoSourceCap,
+    PlatformConverter, PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport,
+    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams,
+    StartResult, StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult,
+    SwitchInputParams, SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, RequestId, Response};
 
@@ -169,6 +169,7 @@ impl EngineControl for ScriptedEngine {
                 max_resolution: "1920x1080".into(),
                 hardware_kind: Some("rk3588".into()),
                 source: Some("detected".into()),
+                converter: Some(PlatformConverter::Librga),
             },
             encoder: EncoderCaps {
                 codecs: vec!["h265".into(), "h264".into()],

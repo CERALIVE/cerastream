@@ -208,6 +208,9 @@ impl Engine {
                 }
                 Some(cerastream_ipc::error::CaptureCause::NoSignal) | None => "no signal at start",
                 Some(cerastream_ipc::error::CaptureCause::DeviceBusy) => "device_busy at start",
+                Some(cerastream_ipc::error::CaptureCause::NoSiliconConverter) => {
+                    "no_silicon_converter at start"
+                }
             };
             if degraded_selected.as_deref() == Some(input.as_str()) {
                 self.publish(capture_degraded_selected_notice(input, why, capture_cause));

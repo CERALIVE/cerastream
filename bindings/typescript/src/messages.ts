@@ -234,6 +234,9 @@ export const encoderCapsSchema = z.object({
 });
 export type EncoderCaps = z.infer<typeof encoderCapsSchema>;
 
+export const platformConverterSchema = z.enum(['librga', 'v4l2-rga2', 'none']);
+export type PlatformConverter = z.infer<typeof platformConverterSchema>;
+
 export const platformCapsSchema = z.object({
 	supports_h265: z.boolean(),
 	hardware_accelerated: z.boolean(),
@@ -242,6 +245,7 @@ export const platformCapsSchema = z.object({
 	// Optional so a pre-field engine (which omits both) still parses.
 	hardware_kind: z.enum(['rk3588', 'jetson', 'n100', 'generic']).optional(),
 	source: z.enum(['detected', 'override']).optional(),
+	converter: platformConverterSchema.optional(),
 });
 export type PlatformCaps = z.infer<typeof platformCapsSchema>;
 

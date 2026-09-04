@@ -32,13 +32,13 @@ use cerastream_ipc::messages::{
     BitrateConfig, BitrateControl, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind,
     ChangeConfigParams, ChangeConfigResult, ConfigChangePhase, EncoderCaps, EventTopic,
     GetCapabilitiesResult, HelloParams, HelloResult, InputMode, LatencyRangeCaps,
-    ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps, PreviewAvailability,
-    PreviewEncodeFallback, PreviewEncodeMode, PreviewSessionParams, PreviewSessionResult,
-    PreviewTier, PreviewTransport, ReloadApplies, ReloadAudioConfig, ReloadBitrate,
-    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, SrtConfig,
-    StartParams, StartResult, StopParams, StopResult, StreamState, SubscribeEventsParams,
-    SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
-    SwitchInputResult, VideoPassthrough, VideoSourceCap,
+    ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps, PlatformConverter,
+    PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode, PreviewSessionParams,
+    PreviewSessionResult, PreviewTier, PreviewTransport, ReloadApplies, ReloadAudioConfig,
+    ReloadBitrate, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
+    SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
+    SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult,
+    SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 
@@ -514,6 +514,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 max_resolution: "1920x1080".into(),
                 hardware_kind: Some("rk3588".into()),
                 source: Some("detected".into()),
+                converter: Some(PlatformConverter::Librga),
             },
             encoder: EncoderCaps {
                 codecs: vec!["h265".into(), "h264".into()],

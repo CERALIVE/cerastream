@@ -21,6 +21,7 @@
         ]
       },
       "platform": {
+        "converter": "librga",
         "hardware_accelerated": true,
         "hardware_kind": "rk3588",
         "max_resolution": "1920x1080",

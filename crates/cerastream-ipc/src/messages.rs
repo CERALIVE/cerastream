@@ -561,7 +561,7 @@ pub struct PreviewSessionResult {
 mod capabilities;
 pub use capabilities::{
     AudioBackendsCaps, BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps,
-    PlatformCaps, PreviewAvailability, VideoSourceCap,
+    PlatformCaps, PlatformConverter, PreviewAvailability, VideoSourceCap,
 };
 
 mod preview_encode;
@@ -954,6 +954,7 @@ mod tests {
                 max_resolution: "3840x2160".into(),
                 hardware_kind: None,
                 source: None,
+                converter: None,
             },
             encoder: EncoderCaps {
                 codecs: vec!["h265".into(), "h264".into()],
@@ -1057,6 +1058,7 @@ mod tests {
                 max_resolution: "1920x1080".into(),
                 hardware_kind: None,
                 source: None,
+                converter: None,
             },
             encoder: EncoderCaps {
                 codecs: vec!["h264".into()],
@@ -1114,6 +1116,7 @@ mod tests {
                 max_resolution: "1920x1080".into(),
                 hardware_kind: None,
                 source: None,
+                converter: None,
             },
             encoder: EncoderCaps {
                 codecs: vec!["h264".into()],
@@ -1172,6 +1175,7 @@ mod tests {
                 max_resolution: "1920x1080".into(),
                 hardware_kind: None,
                 source: None,
+                converter: None,
             },
             encoder: EncoderCaps {
                 codecs: vec!["h264".into()],
@@ -1326,17 +1330,19 @@ mod tests {
     }
 
     #[test]
-    fn platform_caps_hardware_kind_and_source_round_trip() {
+    fn platform_caps_hardware_kind_source_and_converter_round_trip() {
         let caps = PlatformCaps {
             supports_h265: true,
             hardware_accelerated: true,
             max_resolution: "1920x1080".into(),
             hardware_kind: Some("rk3588".into()),
             source: Some("detected".into()),
+            converter: Some(PlatformConverter::Librga),
         };
         let v = serde_json::to_value(&caps).unwrap();
         assert_eq!(v["hardware_kind"], "rk3588");
         assert_eq!(v["source"], "detected");
+        assert_eq!(v["converter"], "librga");
         let back: PlatformCaps = serde_json::from_value(v).unwrap();
         assert_eq!(back, caps);
     }
@@ -1348,6 +1354,7 @@ mod tests {
         let decoded: PlatformCaps = serde_json::from_str(legacy).unwrap();
         assert_eq!(decoded.hardware_kind, None);
         assert_eq!(decoded.source, None);
+        assert_eq!(decoded.converter, None);
         let reencoded = serde_json::to_string(&decoded).unwrap();
         assert!(
             !reencoded.contains("hardware_kind") && !reencoded.contains("source"),

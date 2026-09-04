@@ -5,67 +5,117 @@ use std::sync::OnceLock;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use cerastream_core::graph::{
-    resolve_converter_factory, resolve_preferred_converter_factory, ConverterPreference,
-    ProbedConverter,
-};
-use cerastream_hal::{CaptureConverter, V4l2Format};
-use cerastream_ipc::error::EngineError;
+use cerastream_core::graph::properties::preflight_element;
+use cerastream_core::graph::{resolve_converter_factory, ElementSpec, ProbedConverter};
+use cerastream_hal::CaptureNormalization;
+use cerastream_ipc::error::CaptureCause;
+use cerastream_ipc::messages::PlatformConverter;
 
 static CONVERTER_ENDPOINTS: OnceLock<Vec<ProbedConverter>> = OnceLock::new();
 
-pub(super) fn resolve(selection: CaptureConverter) -> Result<String, EngineError> {
-    match selection {
-        CaptureConverter::Factory(factory) => Ok(factory.to_string()),
-        CaptureConverter::V4l2Identity { .. } | CaptureConverter::V4l2PreferredIdentity { .. } => {
-            let endpoints = CONVERTER_ENDPOINTS.get_or_init(detect_v4l2_converters);
-            let factory = resolve_from_probe(selection, endpoints)?;
-            if let Some(endpoint) = endpoints
-                .iter()
-                .find(|endpoint| endpoint.factory == factory)
-            {
-                eprintln!(
-                    "capture converter selected: factory={} node={} driver={} card={} advertises_nv16m={}",
-                    endpoint.factory,
-                    endpoint.node,
-                    endpoint.driver,
-                    endpoint.card,
-                    endpoint.advertises_nv16m
-                );
-            }
-            Ok(factory)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedCaptureNormalization {
+    pub(super) element: String,
+    pub(super) converter_properties: &'static [(&'static str, &'static str)],
+    pub(super) source_io_mode: Option<&'static str>,
+    pub(super) format: &'static str,
+    pub(super) capability: PlatformConverter,
+}
+
+pub(super) fn resolve(
+    preferred: CaptureNormalization,
+    fallback: Option<CaptureNormalization>,
+) -> Result<ResolvedCaptureNormalization, CaptureCause> {
+    let endpoints = CONVERTER_ENDPOINTS.get_or_init(detect_v4l2_converters);
+    resolve_with(
+        preferred,
+        fallback,
+        |element| gst::init().is_ok() && preflight_element(&ElementSpec::new(element)).is_ok(),
+        endpoints,
+    )
+}
+
+pub(super) fn capability(
+    preferred: CaptureNormalization,
+    fallback: Option<CaptureNormalization>,
+) -> PlatformConverter {
+    resolve(preferred, fallback)
+        .map(|normalization| normalization.capability)
+        .unwrap_or(PlatformConverter::None)
+}
+
+fn resolve_with(
+    preferred: CaptureNormalization,
+    fallback: Option<CaptureNormalization>,
+    rgaconvert_ready: impl FnOnce(&str) -> bool,
+    endpoints: &[ProbedConverter],
+) -> Result<ResolvedCaptureNormalization, CaptureCause> {
+    match preferred {
+        CaptureNormalization::Rga { element, .. } if rgaconvert_ready(element) => Ok(resolved(
+            preferred,
+            element.to_string(),
+            PlatformConverter::Librga,
+        )),
+        CaptureNormalization::Rga { .. } => fallback
+            .and_then(|normalization| resolve_v4l2_rga2(normalization, endpoints))
+            .ok_or(CaptureCause::NoSiliconConverter),
+        CaptureNormalization::V4l2Rga2 { .. } => {
+            resolve_v4l2_rga2(preferred, endpoints).ok_or(CaptureCause::NoSiliconConverter)
         }
+        CaptureNormalization::Software { element, .. } => Ok(resolved(
+            preferred,
+            element.to_string(),
+            PlatformConverter::None,
+        )),
     }
 }
 
-pub(super) fn resolve_from_probe(
-    selection: CaptureConverter,
+fn resolve_v4l2_rga2(
+    normalization: CaptureNormalization,
     endpoints: &[ProbedConverter],
-) -> Result<String, EngineError> {
-    let factory = match selection {
-        CaptureConverter::Factory(factory) => Some(factory),
-        CaptureConverter::V4l2Identity { driver, card } => {
-            resolve_converter_factory(driver, card, endpoints)
-        }
-        CaptureConverter::V4l2PreferredIdentity {
-            driver,
-            preferred_card_prefix,
-            preferred_unsafe_format,
-            fallback_card,
-        } => match preferred_unsafe_format {
-            V4l2Format::Nv16M => resolve_preferred_converter_factory(
-                ConverterPreference {
-                    driver,
-                    preferred_card_prefix,
-                    fallback_card,
-                },
-                endpoints,
-            ),
-        },
+) -> Option<ResolvedCaptureNormalization> {
+    let CaptureNormalization::V4l2Rga2 { driver, card, .. } = normalization else {
+        return None;
     };
-    factory.map(str::to_string).ok_or_else(|| {
-        EngineError::Internal("no safe V4L2 converter factory matched the platform policy".into())
-    })
+    let factory = resolve_converter_factory(driver, card, endpoints)?;
+    if let Some(endpoint) = endpoints
+        .iter()
+        .find(|endpoint| endpoint.factory == factory)
+    {
+        eprintln!(
+            "capture converter selected: factory={} node={} driver={} card={}",
+            endpoint.factory, endpoint.node, endpoint.driver, endpoint.card
+        );
+    }
+    Some(resolved(
+        normalization,
+        factory.to_string(),
+        PlatformConverter::V4l2Rga2,
+    ))
+}
+
+fn resolved(
+    normalization: CaptureNormalization,
+    element: String,
+    capability: PlatformConverter,
+) -> ResolvedCaptureNormalization {
+    ResolvedCaptureNormalization {
+        element,
+        converter_properties: normalization.converter_properties(),
+        source_io_mode: normalization.source_io_mode(),
+        format: normalization.format(),
+        capability,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn resolve_from_probe(
+    preferred: CaptureNormalization,
+    fallback: Option<CaptureNormalization>,
+    rgaconvert_ready: bool,
+    endpoints: &[ProbedConverter],
+) -> Result<ResolvedCaptureNormalization, CaptureCause> {
+    resolve_with(preferred, fallback, |_| rgaconvert_ready, endpoints)
 }
 
 fn detect_v4l2_converters() -> Vec<ProbedConverter> {
@@ -89,21 +139,18 @@ fn probe_factory(factory: &gst::ElementFactory) -> Option<ProbedConverter> {
     let element = factory.create().build().ok()?;
     element.find_property("device")?;
     let node = element.property_value("device").get::<String>().ok()?;
-    let (driver, card, advertises_nv16m) = probe_v4l2(&node)?;
+    let (driver, card) = probe_v4l2(&node)?;
     Some(ProbedConverter {
         factory: factory.name().to_string(),
         node,
         driver,
         card,
-        advertises_nv16m,
     })
 }
 
 const VIDIOC_QUERYCAP: libc::c_ulong = (2 << 30) | (104 << 16) | (0x56 << 8);
 const VIDIOC_ENUM_FMT: libc::c_ulong = (3 << 30) | (64 << 16) | (0x56 << 8) | 2;
 const V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE: u32 = 10;
-const V4L2_PIX_FMT_NV16M: u32 = u32::from_le_bytes(*b"NM16");
-const _: () = assert!(V4L2_PIX_FMT_NV16M == 0x3631_4d4e);
 
 #[repr(C)]
 struct V4l2Capability {
@@ -131,10 +178,10 @@ struct V4l2FormatDescription {
 
 const _: () = assert!(std::mem::size_of::<V4l2FormatDescription>() == 64);
 
-fn probe_v4l2(node: &str) -> Option<(String, String, bool)> {
+fn probe_v4l2(node: &str) -> Option<(String, String)> {
     let file = OpenOptions::new().read(true).write(true).open(node).ok()?;
-    let (driver, card) = querycap_identity(&file)?;
-    Some((driver, card, advertises_nv16m(&file)?))
+    let identity = querycap_identity(&file)?;
+    has_m2m_output_format(&file).then_some(identity)
 }
 
 fn querycap_identity(file: &File) -> Option<(String, String)> {
@@ -165,42 +212,6 @@ fn querycap_identity(file: &File) -> Option<(String, String)> {
     })?
 }
 
-fn advertises_nv16m(file: &File) -> Option<bool> {
-    let mut index = 0_u32;
-    let mut saw_format = false;
-    loop {
-        let mut description = V4l2FormatDescription {
-            index,
-            kind: V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
-            flags: 0,
-            description: [0; 32],
-            pixel_format: 0,
-            mbus_code: 0,
-            reserved: [0; 3],
-        };
-        // SAFETY: [Category 8 — FFI boundary] `description` has the exact
-        // repr(C) `v4l2_fmtdesc` layout and is exclusively borrowed for this
-        // ioctl; the kernel may write only within that 64-byte object.
-        let result = unsafe {
-            libc::ioctl(
-                file.as_raw_fd(),
-                VIDIOC_ENUM_FMT,
-                std::ptr::from_mut(&mut description),
-            )
-        };
-        if result == 0 {
-            saw_format = true;
-            if description.pixel_format == V4L2_PIX_FMT_NV16M {
-                return Some(true);
-            }
-            index = index.checked_add(1)?;
-            continue;
-        }
-        let exhausted = std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL);
-        return (saw_format && exhausted).then_some(false);
-    }
-}
-
 fn nul_terminated(field: &[u8]) -> Option<String> {
     let end = field
         .iter()
@@ -209,13 +220,24 @@ fn nul_terminated(field: &[u8]) -> Option<String> {
     std::str::from_utf8(&field[..end]).ok().map(str::to_string)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nv16m_fourcc_matches_the_v4l2_uapi_byte_order() {
-        assert_eq!(V4L2_PIX_FMT_NV16M, u32::from_le_bytes(*b"NM16"));
-        assert_eq!(V4L2_PIX_FMT_NV16M, 0x3631_4d4e);
+fn has_m2m_output_format(file: &File) -> bool {
+    let mut description = V4l2FormatDescription {
+        index: 0,
+        kind: V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+        flags: 0,
+        description: [0; 32],
+        pixel_format: 0,
+        mbus_code: 0,
+        reserved: [0; 3],
+    };
+    // SAFETY: [Category 8 — FFI boundary] `description` has the kernel's exact
+    // repr(C) `v4l2_fmtdesc` layout and is exclusively borrowed for this ioctl;
+    // the kernel may write only within that 64-byte object.
+    unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            VIDIOC_ENUM_FMT,
+            std::ptr::from_mut(&mut description),
+        ) == 0
     }
 }

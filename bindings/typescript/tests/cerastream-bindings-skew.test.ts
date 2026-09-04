@@ -105,6 +105,7 @@ describe('cerastream bindings version-skew guard', () => {
 				supports_h265: true,
 				hardware_accelerated: true,
 				max_resolution: '1920x1080',
+				converter: 'librga',
 			},
 			encoder: {
 				codecs: ['h264', 'h265'],
@@ -114,6 +115,7 @@ describe('cerastream bindings version-skew guard', () => {
 			preview: { enabled: true, port: 9997, bound: true },
 		});
 		expect(caps.preview?.bound).toBe(true);
+		expect(caps.platform.converter).toBe('librga');
 	});
 
 	test('the Todo-20 device naming fields parse and stay backward-compatible', () => {

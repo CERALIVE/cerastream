@@ -286,6 +286,13 @@ pub trait PlatformProfile {
         CaptureNormalization::SOFTWARE_I420
     }
 
+    /// A silicon-backed compatibility path tried only when the preferred
+    /// normalization cannot activate. Software conversion is never an implicit
+    /// fallback for a hardware profile.
+    fn capture_normalization_fallback(&self) -> Option<CaptureNormalization> {
+        None
+    }
+
     /// Static capability flags.
     fn capabilities(&self) -> Capabilities;
 

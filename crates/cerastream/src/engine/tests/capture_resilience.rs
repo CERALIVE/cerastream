@@ -46,7 +46,7 @@ use cerastream_core::preview::LegControl as _;
 
 use super::capture::{
     classify_capture_probe_outcome, realize_capture_leg, CaptureIntent, CaptureLegBuild,
-    RealizedCaptureLeg,
+    CaptureProbeOutcome, RealizedCaptureLeg,
 };
 use super::capture_rebind::bus_error::{
     attribute_bus_error, capture_leg_element_name, name_capture_leg_elements,
@@ -153,7 +153,11 @@ fn not_negotiated_probe_error_is_negotiation_failed() {
     };
 
     assert_eq!(
-        classify_capture_probe_outcome(false, false, Some(error)),
+        classify_capture_probe_outcome(CaptureProbeOutcome::Pipeline {
+            reached_playing: false,
+            sample_received: false,
+            error: Some(error),
+        }),
         super::capture_resilience::LegReadiness::Unavailable(CaptureCause::NegotiationFailed,),
     );
 }
@@ -161,7 +165,11 @@ fn not_negotiated_probe_error_is_negotiation_failed() {
 #[test]
 fn playing_without_a_sample_is_no_signal() {
     assert_eq!(
-        classify_capture_probe_outcome(true, false, None),
+        classify_capture_probe_outcome(CaptureProbeOutcome::Pipeline {
+            reached_playing: true,
+            sample_received: false,
+            error: None,
+        }),
         super::capture_resilience::LegReadiness::Unavailable(CaptureCause::NoSignal),
     );
 }
@@ -176,7 +184,11 @@ fn ebusy_resource_probe_error_is_device_busy() {
     };
 
     assert_eq!(
-        classify_capture_probe_outcome(false, false, Some(error)),
+        classify_capture_probe_outcome(CaptureProbeOutcome::Pipeline {
+            reached_playing: false,
+            sample_received: false,
+            error: Some(error),
+        }),
         super::capture_resilience::LegReadiness::Unavailable(CaptureCause::DeviceBusy),
     );
 }

@@ -104,6 +104,7 @@ impl EngineControl for NoopEngine {
                 max_resolution: "1920x1080".into(),
                 hardware_kind: None,
                 source: None,
+                converter: None,
             },
             encoder: EncoderCaps {
                 codecs: vec!["h264".into()],

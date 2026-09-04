@@ -37,6 +37,10 @@ pub enum GraphError {
     },
 
     #[cfg(feature = "gst")]
+    #[error("gstreamer element '{factory}' failed its READY-state preflight")]
+    ElementPreflight { factory: String },
+
+    #[cfg(feature = "gst")]
     #[error("failed to link {from} -> {to}: {source}")]
     Link {
         from: String,

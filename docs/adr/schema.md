@@ -152,7 +152,7 @@ error.data = {
   code: "cerastream.params.invalid",
   capture_causes: [{
     device: z.string(),
-    cause: z.enum(["negotiation_failed", "no_signal", "device_busy"]),
+    cause: z.enum(["negotiation_failed", "no_signal", "device_busy", "no_silicon_converter"]),
   }],
 };
 ```
@@ -526,7 +526,9 @@ capability contract, split into tiers that never overlap:
 - **Tier-1 `platform`** — coarse platform flags (H.265 support, hardware
   acceleration, the max-resolution label `"<width>x<height>"`) plus the additive
   `hardware_kind` (the resolved `HardwareKind` token) and `source` (`"detected"`
-  vs `"override"`) so a consumer can read the engine's live hardware identity.
+  vs `"override"`) so a consumer can read the engine's live hardware identity,
+  and `converter` (`"librga" | "v4l2-rga2" | "none"`) for the selected capture
+  normalization backend.
 - **Tier-3 `encoder`** — codec ids the platform can encode plus the bitrate
   range (`unit` is `"bps"` or `"kbps"`).
 - **`sources`** — the supported video sources by CeraUI pipeline id, each with
@@ -545,6 +547,7 @@ export const platformCapsSchema = z.object({
   max_resolution: z.string(),             // e.g. "1920x1080"
   hardware_kind: z.enum(["rk3588", "jetson", "n100", "generic"]).optional(), // additive: resolved HardwareKind token
   source: z.enum(["detected", "override"]).optional(),                       // additive: how hardware_kind was resolved
+  converter: z.enum(["librga", "v4l2-rga2", "none"]).optional(),           // additive (0.13.0): selected silicon capture converter
 });
 
 export const bitrateRangeCapsSchema = z.object({
@@ -1096,7 +1099,7 @@ pinned by the bindings impl (Task 31).
 | `0.11.0` (cont.) | Shipped in the `@ceralive/cerastream` `2026.7.6` publish (engine `2026.7.3`). Live-preview encoder contract, additive-optional under the same `0.11.0` (no bump — legacy bytes still decode and prior consumers field-ignore the new keys): `reload-config.preview_encode` (`software\|hardware`) + `get-capabilities.preview.preview_hw_capability` + `status.preview_encoder_realized{selected_element?,realized_element,mode,fallback_reason?}`. THREE facts on THREE channels chosen by LIFETIME, never conflated into one "identity" field: the platform CAPABILITY has a process lifetime and rides the capability fetch because a consumer reads that while IDLE (a status-only capability would be invisible until a stream was already running); the REQUESTED mode is persisted by CeraUI and is deliberately not an engine-status fact; the REALIZED encoder has a session lifetime and rides live status, read from the resolution recorded when THAT session's graph was built (a mid-stream `reload-config` must not make live status claim an encoder the running graph does not have — the setting applies to the NEXT session). `fallback_reason` is an optional TAGGED UNION keyed on `code` — `{code:"factory-missing"}` or `{code:"property-failure",property}` — shared verbatim between the Rust serde type, the Zod mirror and the reload-config path; it is ABSENT whenever nothing fell back (software chosen, hardware delivered, or no capability), with no `{code:"none"}` sentinel. Absent `preview_encoder_realized` ≠ `mode:"software"` ≠ `preview_hw_capability:false`: unknown, a branch encoding in software, and a board that publishes no preview encoder are three distinct states, and an absent `preview_hw_capability` (legacy engine) is UNKNOWN, never a denial. `V1_METHODS` count stays at 8. |
 | `0.11.0` (cont. 2) | Node-advertised device address, additive-optional under the same `0.11.0` (no bump — legacy bytes still decode and prior consumers field-ignore the key): `list-devices.device.device_address`, mirrored on the `device` event's row. It is whatever address the node's own provider published, carried VERBATIM: today the sole candidate key is PipeWire's `api.bluez5.address`, read through the same `sources/props.rs` candidate list as `device.path` and `device.serial` and with exactly as little interpretation. WHY it exists: CeraUI keeps the Bluetooth device registry — pairing, MAC vocabulary, `bt:<underscored-MAC>` persisted ids — and had no way to relate a row it already owned to the PipeWire node the engine lists, because a card-less node's `input_id` is its `node.name` and nothing on the wire connected the two. WHY it is not a Bluetooth field: the engine neither parses the value, nor classifies a device by its presence, nor branches on it anywhere — carrying an address changes NO other field on the record, which is asserted directly rather than reviewed. `transport: bluetooth` is still NOT derived from it (that stays CeraUI's call from its own registry), and a device whose provider publishes no address reports the key ABSENT, never an explicit `null` — every device on the board today. `V1_METHODS` stays at 8, `EVENT_TOPICS` stays at 9. |
 | `0.12.0` | Typed capture-probe causes on both existing error surfaces, additive and old-consumer-safe. Runtime events keep `code:"capture_video_error"` and may carry `capture_cause:"negotiation_failed"\|"no_signal"\|"device_busy"`; no `ProcessErrorCode` member was added because an old binding's closed enum would reject and drop the whole event. A rejected `start` keeps `error.data.code:"cerastream.params.invalid"` and adds `capture_causes:[{device,cause}]`. The binding retains the full data object on `CerastreamRpcError.data` and exposes `captureCauses()`. A 0.11.0-shaped Zod consumer strips the new event field and ignores the new RPC detail without dropping either envelope. |
-| `0.13.0` | Audio-backend control and capability reporting, additive: `start.audio.backend` (`alsa\|pipewire`) is a per-session override whose absence delegates to persisted TOML; `reload-config.audio.backend` persists for the next session and replies with optional `applies:"next-session"`; `get-capabilities.audio_backends` reports `{supported,active}` from graph-factory availability and the effective config. The backend-bound device monitor is restartable and registry-reseeding, so monitor enumeration and graph construction consume the same resolved backend. Typed `AudioBackendUnavailable` and the no-ALSA-fallback rule are unchanged. |
+| `0.13.0` | Audio-backend control and capability reporting plus the RK3588 converter seam, additive: `start.audio.backend` (`alsa\|pipewire`) is a per-session override whose absence delegates to persisted TOML; `reload-config.audio.backend` persists for the next session and replies with optional `applies:"next-session"`; `get-capabilities.audio_backends` reports `{supported,active}` from graph-factory availability and the effective config. `get-capabilities.platform.converter` reports `librga`, `v4l2-rga2`, or `none`, and capture causes add `no_silicon_converter`. The backend-bound device monitor is restartable and registry-reseeding, so monitor enumeration and graph construction consume the same resolved backend. Typed unavailable-backend behavior and both no-fallback rules are unchanged. |
 
 ---
 

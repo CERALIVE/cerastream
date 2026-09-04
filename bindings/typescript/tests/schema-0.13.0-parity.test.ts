@@ -14,7 +14,7 @@ import { z } from 'zod';
 
 import { ENGINE_FEATURES, PIPEWIRE_CAPTURE_FEATURE, SCHEMA_VERSION } from '../src/constants.js';
 import { rpcErrorSchema } from '../src/envelope.js';
-import { CERASTREAM_CONNECT_ERROR_CODES } from '../src/errors.js';
+import { CERASTREAM_CONNECT_ERROR_CODES, captureCauseSchema } from '../src/errors.js';
 import {
 	activeEncodeSchema,
 	audioLevelEventSchema,
@@ -28,6 +28,8 @@ import {
 	changeConfigParamsSchema,
 	changeConfigResultSchema,
 	getCapabilitiesResultSchema,
+	platformCapsSchema,
+	platformConverterSchema,
 	previewAvailabilitySchema,
 	REASON_TEARDOWN_TIMEOUT,
 	reloadConfigParamsSchema,
@@ -163,6 +165,33 @@ describe('0.13.0 audio-backend additive contract', () => {
 			supported: ['alsa', 'pipewire'],
 			active: 'pipewire',
 		});
+	});
+});
+
+describe('0.13.0 RK3588 capture-converter additive contract', () => {
+	test('platform converter preserves every typed value and remains optional', () => {
+		for (const converter of ['librga', 'v4l2-rga2', 'none'] as const) {
+			expect(platformConverterSchema.parse(converter)).toBe(converter);
+			expect(
+				platformCapsSchema.parse({
+					supports_h265: true,
+					hardware_accelerated: true,
+					max_resolution: '3840x2160',
+					converter,
+				}).converter,
+			).toBe(converter);
+		}
+		expect(
+			platformCapsSchema.parse({
+				supports_h265: false,
+				hardware_accelerated: false,
+				max_resolution: '1920x1080',
+			}).converter,
+		).toBeUndefined();
+	});
+
+	test('typed capture causes include silicon-converter absence', () => {
+		expect(captureCauseSchema.parse('no_silicon_converter')).toBe('no_silicon_converter');
 	});
 });
 
