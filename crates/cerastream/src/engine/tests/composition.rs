@@ -1,0 +1,377 @@
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use cerastream_core::config::Config;
+use cerastream_core::graph::{
+    self, AudioCodec, EncodeSpec, LegNormalization, Overrides, PlatformProfile, SourceKind,
+    VideoCodec,
+};
+use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec};
+use cerastream_hal::HardwareKind;
+use cerastream_ipc::constants::COMPOSITION_FEATURE;
+use cerastream_ipc::error::{CaptureCause, EngineError};
+use cerastream_ipc::messages::{
+    BalancerAlgorithm, BitrateConfig, ConfigChangePhase, SrtConfig, StartParams, StreamState,
+};
+use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
+use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+use parking_lot::Mutex;
+
+use super::composition::{
+    apply_live_change_with, available_with, composition_caps, validate_request_with,
+    CompositionProperty,
+};
+use super::{advertised_features, build_composition_tail_spec, Engine};
+
+struct StubTransport;
+
+impl Transport for StubTransport {
+    fn start(&self, _config: &TransportConfig) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        Ok(payload.len())
+    }
+
+    fn stats(&self) -> Result<TransportStats, TransportError> {
+        Ok(TransportStats::default())
+    }
+
+    fn stop(&self) {}
+}
+
+fn composition(secondary_input_id: &str, layout: CompositionLayout) -> CompositionConfig {
+    CompositionConfig {
+        secondary_input_id: secondary_input_id.to_string(),
+        layout,
+        alpha: Some(0.65),
+    }
+}
+
+fn start_params(composition: CompositionConfig) -> StartParams {
+    StartParams {
+        pipeline: "hdmi".to_string(),
+        srt: SrtConfig {
+            host: "127.0.0.1".to_string(),
+            port: 9000,
+            streamid: None,
+            latency_ms: 200,
+            latency_max_ms: None,
+            reduced_packet_size: None,
+            fec: None,
+            receiver_supports_fec: false,
+        },
+        bitrate: BitrateConfig {
+            min_bitrate: 500,
+            max_bitrate: 6000,
+            balancer: BalancerAlgorithm::Adaptive,
+        },
+        input_id: None,
+        codec: None,
+        resolution: None,
+        framerate: None,
+        audio: None,
+        video_passthrough: None,
+        input_mode: None,
+        composition: Some(composition),
+    }
+}
+
+fn capture_cause(error: EngineError) -> CaptureCause {
+    match error {
+        EngineError::CaptureUnavailable {
+            mut capture_causes, ..
+        } => {
+            assert_eq!(capture_causes.len(), 1);
+            capture_causes.remove(0).cause
+        }
+        other => panic!("expected typed capture refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn composition_session_graph_has_two_normalized_legs_and_the_unchanged_encode_tail() {
+    // Given the same SourceSpec -> build_capture_leg machinery used by ordinary capture,
+    let overrides = Overrides::default();
+    let primary_caps = composition_caps(&overrides, "NV12");
+    let secondary_caps = composition_caps(&overrides, "BGRA");
+    let primary = graph::build_capture_leg(
+        &SourceSpec::build(InputKind::HdmiV4l2 {
+            device: "/dev/video0".to_string(),
+        }),
+        None,
+        &LegNormalization {
+            converter: "rgaconvert",
+            converter_properties: &[],
+            source_io_mode: Some("dmabuf"),
+            out_caps: &primary_caps,
+        },
+    );
+    let secondary = graph::build_capture_leg(
+        &SourceSpec::build(InputKind::Camlink {
+            device: Some("/dev/video1".to_string()),
+        }),
+        None,
+        &LegNormalization {
+            converter: "rgaconvert",
+            converter_properties: &[],
+            source_io_mode: Some("dmabuf"),
+            out_caps: &secondary_caps,
+        },
+    );
+    let base = graph::build(
+        PlatformProfile::Rk3588,
+        SourceKind::TestPattern,
+        EncodeSpec::new(VideoCodec::H264, AudioCodec::Aac),
+        &overrides,
+    )
+    .expect("RK3588 H.264 base graph");
+
+    // When composition selects the input element for the existing encode tail,
+    let tail = build_composition_tail_spec(&base, VideoCodec::H264, CompositionLayout::PipTopRight)
+        .expect("composition encode tail");
+
+    // Then both capture legs keep the shared builder and meet rgacompositor's real pad caps,
+    for (leg, format) in [(&primary, "NV12"), (&secondary, "BGRA")] {
+        assert_eq!(leg.factories().get("rgaconvert"), Some(&1));
+        assert!(!leg.factories().contains_key("videoconvert"));
+        assert!(leg.elements.iter().any(|element| {
+            element
+                .prop_value("caps")
+                .is_some_and(|caps| caps.contains("memory:DMABuf") && caps.contains(format))
+        }));
+    }
+    // and the compositor's output feeds the same queue -> encoder -> parser -> mux -> appsink tail.
+    assert_eq!(tail.elements[0].factory, "rgacompositor");
+    assert_eq!(tail.elements[0].prop_value("layout"), Some("pip-top-right"));
+    assert_eq!(
+        tail.elements
+            .iter()
+            .map(|element| element.factory.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "rgacompositor",
+            "queue",
+            "mpph264enc",
+            "h264parse",
+            "mpegtsmux",
+            "appsink",
+        ]
+    );
+}
+
+#[test]
+fn layout_change_writes_live_properties_without_rebinding_or_rebuilding() {
+    // Given a running composition whose secondary remains the same,
+    let current = composition("secondary-a", CompositionLayout::PipTopRight);
+    let next = CompositionConfig {
+        layout: CompositionLayout::PbpLeftRight,
+        alpha: Some(0.4),
+        ..current.clone()
+    };
+    let writes = RefCell::new(Vec::new());
+    let rebinds = RefCell::new(Vec::new());
+
+    // When change-config applies the live-only composition delta,
+    apply_live_change_with(
+        &current,
+        &next,
+        |write| writes.borrow_mut().push(write),
+        |input_id, alpha| {
+            rebinds.borrow_mut().push((input_id.to_string(), alpha));
+            Ok(())
+        },
+    )
+    .expect("live layout update");
+
+    // Then it reaches only rgacompositor's live element/pad properties; no leg rebind/build runs.
+    assert_eq!(
+        writes.into_inner(),
+        [
+            CompositionProperty::Layout(CompositionLayout::PbpLeftRight),
+            CompositionProperty::Alpha(0.4),
+        ]
+    );
+    assert!(rebinds.into_inner().is_empty());
+}
+
+#[test]
+fn change_config_layout_path_keeps_the_live_pipeline_instance() {
+    gstreamer::init().expect("GStreamer initializes");
+    let current = composition("secondary-a", CompositionLayout::PipTopRight);
+    let next = CompositionConfig {
+        layout: CompositionLayout::PbpTopBottom,
+        alpha: Some(0.35),
+        ..current.clone()
+    };
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let element = gstreamer::ElementFactory::make("identity")
+        .build()
+        .expect("identity element");
+    let transport: Arc<dyn Transport> = Arc::new(StubTransport);
+    let mut session = super::Session::fake(transport);
+    let pipeline = session.pipeline.clone();
+    session.mode = super::SessionMode::Composition;
+    session.switch = None;
+    session.composition = Some(super::composition::CompositionSession::fake(
+        element,
+        "primary".to_string(),
+        current.clone(),
+        Arc::clone(&writes),
+    ));
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    {
+        let mut inner = engine.inner.lock();
+        inner.state = StreamState::Streaming;
+        inner.current_params = Some(start_params(current));
+        inner.session = Some(session);
+    }
+    let merged = start_params(next.clone());
+
+    let result = engine.run_live_composition_change("cc-live", merged, next.clone());
+
+    assert_eq!(result.phase, ConfigChangePhase::Applied);
+    let inner = engine.inner.lock();
+    let live = inner.session.as_ref().expect("session stays live");
+    assert_eq!(
+        live.pipeline, pipeline,
+        "the pipeline instance was not rebuilt"
+    );
+    assert_eq!(
+        inner
+            .current_params
+            .as_ref()
+            .and_then(|params| params.composition.as_ref()),
+        Some(&next)
+    );
+    assert_eq!(
+        *writes.lock(),
+        [
+            CompositionProperty::Layout(CompositionLayout::PbpTopBottom),
+            CompositionProperty::Alpha(0.35),
+        ]
+    );
+}
+
+#[test]
+fn secondary_change_routes_through_the_capture_rebind_seam() {
+    // Given a composition delta selecting a different secondary device,
+    let current = composition("secondary-a", CompositionLayout::PipTopLeft);
+    let next = CompositionConfig {
+        secondary_input_id: "secondary-b".to_string(),
+        layout: CompositionLayout::PipBottomLeft,
+        alpha: Some(0.25),
+    };
+    let writes = RefCell::new(Vec::new());
+    let rebinds = RefCell::new(Vec::new());
+
+    // When the live delta is applied,
+    apply_live_change_with(
+        &current,
+        &next,
+        |write| writes.borrow_mut().push(write),
+        |input_id, alpha| {
+            rebinds.borrow_mut().push((input_id.to_string(), alpha));
+            Ok(())
+        },
+    )
+    .expect("secondary rebind");
+
+    // Then the existing capture rebind callback owns the source replacement.
+    assert_eq!(
+        rebinds.into_inner(),
+        [("secondary-b".to_string(), Some(0.25))]
+    );
+    assert_eq!(
+        writes.into_inner(),
+        [
+            CompositionProperty::Layout(CompositionLayout::PipBottomLeft),
+            CompositionProperty::Alpha(0.25),
+        ]
+    );
+}
+
+#[test]
+fn composition_refusals_are_typed_for_backend_and_secondary_absence() {
+    let primary = DiscoveredDevice::video("HDMI-RX", "/dev/video0");
+    let config = composition("/dev/video1", CompositionLayout::PipBottomRight);
+
+    let unsupported = validate_request_with(
+        HardwareKind::Rk3588,
+        Some("/dev/video0"),
+        &config,
+        std::slice::from_ref(&primary),
+        false,
+    )
+    .expect_err("a failed READY trial must refuse composition");
+    assert_eq!(
+        capture_cause(unsupported),
+        CaptureCause::CompositionUnsupported
+    );
+
+    let missing_secondary = validate_request_with(
+        HardwareKind::Rk3588,
+        Some("/dev/video0"),
+        &config,
+        &[primary],
+        true,
+    )
+    .expect_err("an unknown secondary id must fail before graph mutation");
+    assert_eq!(
+        capture_cause(missing_secondary),
+        CaptureCause::SecondaryUnavailable
+    );
+
+    let duplicate = validate_request_with(
+        HardwareKind::Rk3588,
+        Some("/dev/video0"),
+        &composition("/dev/video0", CompositionLayout::PipTopLeft),
+        &[DiscoveredDevice::video("HDMI-RX", "/dev/video0")],
+        true,
+    )
+    .expect_err("the primary device cannot also be the secondary leg");
+    assert_eq!(capture_cause(duplicate), CaptureCause::SecondaryUnavailable);
+}
+
+#[test]
+fn composition_feature_is_emitted_only_for_an_rk3588_ready_trial() {
+    let ready = available_with(HardwareKind::Rk3588, |spec| {
+        assert_eq!(spec.factory, "rgacompositor");
+        true
+    });
+    let failed_trial = available_with(HardwareKind::Rk3588, |_| false);
+    let wrong_platform = available_with(HardwareKind::Generic, |_| true);
+
+    assert!(advertised_features(false, ready).contains(&COMPOSITION_FEATURE.to_string()));
+    assert!(!advertised_features(false, failed_trial).contains(&COMPOSITION_FEATURE.to_string()));
+    assert!(!advertised_features(false, wrong_platform).contains(&COMPOSITION_FEATURE.to_string()));
+
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    let capable = engine
+        .capabilities_with_composition_for_test(true)
+        .expect("capabilities with fake READY backend");
+    let incapable = engine
+        .capabilities_with_composition_for_test(false)
+        .expect("capabilities with failed READY backend");
+    assert!(capable
+        .features
+        .expect("features")
+        .contains(&COMPOSITION_FEATURE.to_string()));
+    assert!(!incapable
+        .features
+        .expect("features")
+        .contains(&COMPOSITION_FEATURE.to_string()));
+}
+
+#[test]
+fn composition_capture_causes_keep_the_exact_hyphenated_wire_tokens() {
+    assert_eq!(
+        serde_json::to_value(CaptureCause::CompositionUnsupported).expect("serialize"),
+        "composition-unsupported"
+    );
+    assert_eq!(
+        serde_json::to_value(CaptureCause::SecondaryUnavailable).expect("serialize"),
+        "secondary-unavailable"
+    );
+}

@@ -99,6 +99,15 @@ fragments:
 export const streamStateSchema = z.enum(["idle", "starting", "streaming", "stopping"]);
 export const inputModeSchema = z.enum(["manual", "auto"]);
 export const balancerAlgorithmSchema = z.enum(["adaptive", "fixed", "aimd"]); // re-used from ceracoder
+export const compositionLayoutSchema = z.enum([
+  "pip-top-right", "pip-top-left", "pip-bottom-right", "pip-bottom-left",
+  "pbp-left-right", "pbp-top-bottom",
+]);
+export const compositionConfigSchema = z.object({
+  secondary_input_id: z.string(),
+  layout: compositionLayoutSchema,
+  alpha: z.number().min(0).max(1).optional(),
+});
 ```
 
 ### 1. `start` — client → server (request/response)
@@ -135,6 +144,7 @@ export const startParamsSchema = z.object({
     delay_ms: z.number().int().optional(),// signed A/V-sync delay; clamped to ±AUDIO_DELAY_MAX_MS at apply
   }).optional(),
   video_passthrough: z.enum(["auto", "force", "off"]).optional(), // additive (0.5.0): same-codec passthrough policy; absent ⇒ "auto"
+  composition: compositionConfigSchema.optional(), // additive (0.14.0): absent preserves switching mode
 });
 
 export const startResultSchema = z.object({
@@ -152,7 +162,7 @@ error.data = {
   code: "cerastream.params.invalid",
   capture_causes: [{
     device: z.string(),
-    cause: z.enum(["negotiation_failed", "no_signal", "device_busy", "no_silicon_converter"]),
+    cause: z.enum(["negotiation_failed", "no_signal", "device_busy", "no_silicon_converter", "composition-unsupported", "secondary-unavailable"]),
   }],
 };
 ```
@@ -597,7 +607,7 @@ export const getCapabilitiesResultSchema = z.object({
     preview_hw_capability: z.boolean().optional(),      // additive: this PLATFORM publishes a hardware preview encoder
   }).optional(),
   network_embedded_audio: z.boolean().optional(),       // additive: engine routes network-ingest embedded audio to the mux
-  features: z.array(z.string()).optional(),             // additive (0.5.0): named engine features for fail-closed negotiation, e.g. "video-passthrough"
+  features: z.array(z.string()).optional(),             // additive (0.5.0): named engine features for fail-closed negotiation, incl. trial-gated "composition"
 });
 ```
 
@@ -627,6 +637,11 @@ and it means capture sources are addressed as PipeWire nodes — so a source wit
 ALSA card (a Bluetooth microphone is the first one) is selectable by its node
 address through the same `AudioConfig.device` field. Gate on the token in the
 engine's own `features` array, never on membership in the constant.
+
+`"composition"` follows the same conditional-token rule. It is emitted only on
+RK3588 when a real `rgacompositor` instance passes its NULL→READY backend trial;
+factory registration alone is insufficient. A caller sends `start.composition`
+only when that token appears in the response.
 
 The additive (0.4.0) `preview` reports the preview-server availability
 (`enabled` / `port` / `bound`) so the UI can distinguish "engine up but preview
@@ -705,11 +720,11 @@ subscriber can tell an audio program switch (`media_class:"audio"`, emitted by
 
 ### 11. `change-config` — client → server (request/response)
 
-Change the live capture/encode configuration as ONE transaction. Resolution,
-framerate, codec, pipeline profile and input device are baked into the graph at
-build time, so changing any of them means REPLACING the session — this method
-makes that replacement recoverable instead of leaving a dead stream when the new
-settings turn out to be unrealizable on the actual hardware. **Additive**
+Change the live capture/encode configuration. Resolution, framerate, codec,
+pipeline profile and primary input device are baked into the graph at build time,
+so changing any of them means REPLACING the session — this method makes that
+replacement recoverable instead of leaving a dead stream when the new settings
+turn out to be unrealizable on the actual hardware. **Additive**
 (ADR-0002 §4), kept out of the frozen eight-method `V1_METHODS` count like
 `get-capabilities` and `switch-audio`. `StreamState` is UNCHANGED — a config
 change is a transaction over the live stream, not a new stream state.
@@ -721,6 +736,15 @@ worst possible outcome. `input_id` is part of the delta, so a **source change
 rides this transaction** rather than the live `switch-input` path (which switches
 a pad and cannot renegotiate caps).
 
+A composition-only delta on an already-composed session is the narrow live
+exception. Repeating `secondary_input_id` writes `layout` on the running
+`rgacompositor` and `alpha` on `sink_1` without rebuilding the pipeline. A changed
+secondary id releases and realizes that one capture leg through the existing
+bounded rebind seam. It still emits `applying` then one terminal phase; `applied`
+means the property write/rebind completed, while `reverted` leaves the primary
+program running and the old secondary eligible for the normal rejoin loop. Any
+delta carrying another field follows the full transaction below.
+
 ```ts
 export const changeConfigParamsSchema = z.object({
   pipeline: z.string().optional(),        // new profile name
@@ -728,6 +752,8 @@ export const changeConfigParamsSchema = z.object({
   framerate: z.number().optional(),       // fps, e.g. 29.97
   codec: videoCodecSchema.optional(),     // new egress video codec
   input_id: z.string().optional(),        // new active input device
+  input_mode: captureDeviceKindSchema.optional(),
+  composition: compositionConfigSchema.optional(), // complete live composition settings
 }).refine((d) => Object.keys(d).length > 0); // empty delta ⇒ params.invalid
 
 export const configChangePhaseSchema = z.enum([
@@ -754,7 +780,7 @@ touched. An unrealizable request fails synchronously with the stream still
 running and NO `config-change` event published at all — a typo never costs a
 restart. The rollback below is the backstop, not the first line of defence.
 
-**Outcome gate — `applied` is never merely PLAYING.** A GStreamer pipeline
+**Rebuild outcome gate — `applied` is never merely PLAYING.** A GStreamer pipeline
 reaches PLAYING long before anyone knows whether the capture device honours the
 requested mode; a camera asked for a format it cannot produce sits in PLAYING
 emitting nothing. A terminal `applied`/`reverted` is therefore published only
@@ -1100,6 +1126,7 @@ pinned by the bindings impl (Task 31).
 | `0.11.0` (cont. 2) | Node-advertised device address, additive-optional under the same `0.11.0` (no bump — legacy bytes still decode and prior consumers field-ignore the key): `list-devices.device.device_address`, mirrored on the `device` event's row. It is whatever address the node's own provider published, carried VERBATIM: today the sole candidate key is PipeWire's `api.bluez5.address`, read through the same `sources/props.rs` candidate list as `device.path` and `device.serial` and with exactly as little interpretation. WHY it exists: CeraUI keeps the Bluetooth device registry — pairing, MAC vocabulary, `bt:<underscored-MAC>` persisted ids — and had no way to relate a row it already owned to the PipeWire node the engine lists, because a card-less node's `input_id` is its `node.name` and nothing on the wire connected the two. WHY it is not a Bluetooth field: the engine neither parses the value, nor classifies a device by its presence, nor branches on it anywhere — carrying an address changes NO other field on the record, which is asserted directly rather than reviewed. `transport: bluetooth` is still NOT derived from it (that stays CeraUI's call from its own registry), and a device whose provider publishes no address reports the key ABSENT, never an explicit `null` — every device on the board today. `V1_METHODS` stays at 8, `EVENT_TOPICS` stays at 9. |
 | `0.12.0` | Typed capture-probe causes on both existing error surfaces, additive and old-consumer-safe. Runtime events keep `code:"capture_video_error"` and may carry `capture_cause:"negotiation_failed"\|"no_signal"\|"device_busy"`; no `ProcessErrorCode` member was added because an old binding's closed enum would reject and drop the whole event. A rejected `start` keeps `error.data.code:"cerastream.params.invalid"` and adds `capture_causes:[{device,cause}]`. The binding retains the full data object on `CerastreamRpcError.data` and exposes `captureCauses()`. A 0.11.0-shaped Zod consumer strips the new event field and ignores the new RPC detail without dropping either envelope. |
 | `0.13.0` | Audio-backend control and capability reporting plus the RK3588 converter seam, additive: `start.audio.backend` (`alsa\|pipewire`) is a per-session override whose absence delegates to persisted TOML; `reload-config.audio.backend` persists for the next session and replies with optional `applies:"next-session"`; `get-capabilities.audio_backends` reports `{supported,active}` from graph-factory availability and the effective config. `get-capabilities.platform.converter` reports `librga`, `v4l2-rga2`, or `none`, and capture causes add `no_silicon_converter`. The backend-bound device monitor is restartable and registry-reseeding, so monitor enumeration and graph construction consume the same resolved backend. Typed unavailable-backend behavior and both no-fallback rules are unchanged. |
+| `0.14.0` | RK3588 composition mode, additive: optional `start.composition = {secondary_input_id,layout,alpha?}` selects one primary plus one secondary capture leg feeding `rgacompositor`; `change-config.composition` replaces that complete object, applying layout/alpha as live property writes and routing a changed secondary id through capture-leg rebind. Layout is closed over the element's six usable PiP/PbP enum nicks; `custom` is not exposed without a geometry contract. `get-capabilities.features` gains the conditional `composition` token only after a real NULL→READY trial succeeds. Typed start refusals add `composition-unsupported` and `secondary-unavailable` to the existing capture-cause detail while retaining `cerastream.params.invalid`. |
 
 ---
 

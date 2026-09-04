@@ -166,6 +166,28 @@ impl Engine {
         self.preview_leg
             .capture_geometry()
             .record(&resolved.overrides);
+        if let Some(selection) =
+            self.resolve_composition(params.input_id.as_deref(), params.composition.as_ref())?
+        {
+            if params.video_passthrough == Some(VideoPassthrough::Force) {
+                return Err(EngineError::ParamsInvalid(
+                    "video_passthrough=force cannot be combined with composition".to_string(),
+                ));
+            }
+            ensure_encoder_survives(EncoderProbeRequest {
+                platform: self.platform,
+                codec: resolved.video,
+                resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
+                framerate: resolved.overrides.framerate.unwrap_or(Framerate::F30),
+            })?;
+            return self.build_transcode_session(
+                params,
+                resolved,
+                "skipped",
+                None,
+                Some(selection),
+            );
+        }
         match self.resolve_passthrough_decision(params, &resolved)? {
             PassthroughDecision::Passthrough { kind, gop_probe_ms } => {
                 self.build_passthrough_session(params, &resolved, kind, gop_probe_ms)
@@ -186,7 +208,13 @@ impl Engine {
                     resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
                     framerate: resolved.overrides.framerate.unwrap_or(Framerate::F30),
                 })?;
-                self.build_transcode_session(params, resolved, gop_probe_outcome, gop_probe_ms)
+                self.build_transcode_session(
+                    params,
+                    resolved,
+                    gop_probe_outcome,
+                    gop_probe_ms,
+                    None,
+                )
             }
         }
     }
@@ -347,10 +375,12 @@ impl Engine {
             pipeline,
             mode: SessionMode::Passthrough,
             switch: None,
+            composition: None,
             encoder: None,
             bitrate_unit: BitrateUnit::BitsPerSecond,
             bitrate_property: "bitrate",
             legs: Vec::new(),
+            capture_targets: std::collections::BTreeMap::new(),
             transport,
             transport_cfg,
             reconnect: ReconnectEpisode::default(),

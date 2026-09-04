@@ -6,6 +6,7 @@
 //! child module it reaches the engine's private state and the sibling concern
 //! helpers directly; the session facade's `build_session` dispatches here.
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
@@ -37,11 +38,13 @@ use super::capture::{
 };
 use super::capture_rebind::CaptureRebindCtx;
 use super::capture_resilience::capture_start_policy::plan_initial_active;
+use super::composition::CompositionSelection;
 use super::devices::capture_video_devices;
 use super::egress::EgressHandles;
 use super::encode::{
-    build_encode_tail_spec, encoder_bitrate_property, encoder_bitrate_unit, leg_output_caps,
-    map_graph_error, resolved_encode_wire, set_encoder_bitrate, video_codec_label,
+    build_composition_tail_spec, build_encode_tail_spec, encoder_bitrate_property,
+    encoder_bitrate_unit, leg_output_caps, map_graph_error, resolved_encode_wire,
+    set_encoder_bitrate, video_codec_label, VIDEO_COMPOSITOR_NAME,
 };
 use super::hardware::VIDEO_SWITCH_NAME;
 use super::network::{
@@ -64,18 +67,19 @@ fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
 }
 
 impl Engine {
-    pub(crate) fn build_transcode_session(
+    pub(super) fn build_transcode_session(
         &self,
         params: &StartParams,
         resolved: ResolvedEncode,
         gop_probe_outcome: &'static str,
         gop_probe_ms: Option<u64>,
+        composition_selection: Option<CompositionSelection>,
     ) -> Result<Session, EngineError> {
         let ResolvedEncode {
             profile,
             video,
-            overrides,
-            base,
+            ref overrides,
+            ref base,
             intent,
             audio_backend,
         } = resolved;
@@ -83,15 +87,16 @@ impl Engine {
         // Resolved encode group (reporter-of-record, Todo 10) computed up front so
         // a network leg's codec resolver can snapshot it; reused verbatim below.
         let encode_codec = video_codec_label(video).to_string();
-        let (encode_resolution, encode_framerate) = resolved_encode_wire(&overrides);
+        let (encode_resolution, encode_framerate) = resolved_encode_wire(overrides);
         // Session-level incoming-codec slot (active_encode.input_codec): seeded
         // statically for a compressed capture, resolved asynchronously for a
         // network leg, absent for a raw capture.
         let input_codec: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-        // The graph builder produces no multi-leg fallbackswitch, so the engine
-        // realizes the field-driven encode tail and splices the switch legs on.
-        let mut tail = build_encode_tail_spec(&base, video)?;
+        let mut tail = match params.composition.as_ref() {
+            Some(composition) => build_composition_tail_spec(base, video, composition.layout)?,
+            None => build_encode_tail_spec(base, video)?,
+        };
         // Splice the on-demand preview tap ONLY when a preview server is bound
         // (`run.rs` set the publisher). The tap is a fixed-H.264 640x360 downscale
         // off the raw video feeding the program encoder — independent of the egress
@@ -106,7 +111,7 @@ impl Engine {
             splice_preview(&mut tail, &preview_encode.leg_spec(self.platform))
                 .map_err(|e| EngineError::Internal(format!("preview leg splice: {e}")))?;
         }
-        let bitrate_unit = encoder_bitrate_unit(&base);
+        let bitrate_unit = encoder_bitrate_unit(base);
         let bitrate_property = encoder_bitrate_property(self.platform, video);
         let realized =
             RealizedGraph::realize(&tail).map_err(|e| map_graph_error(e, profile, video))?;
@@ -122,158 +127,182 @@ impl Engine {
             .element()
             .clone();
         drop(realized);
-        let switch = pipeline.by_name(VIDEO_SWITCH_NAME).ok_or_else(|| {
-            EngineError::Internal("realized graph has no video switch".to_string())
-        })?;
         let mux = pipeline.by_name("mux").ok_or_else(|| {
             EngineError::Internal("realized graph has no program mux".to_string())
         })?;
 
-        let out_caps = leg_output_caps(&overrides, self.platform);
-        let caps = gst::Caps::from_str(&out_caps)
-            .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
+        let out_caps = leg_output_caps(overrides, self.platform);
         let input_mode = requested_capture_mode(params.input_mode)?;
-
-        let mut legs = Vec::new();
-        // Capture inputs that could not reach PLAYING (signal-less) at start —
-        // dropped from `legs` but recorded so the hotplug rebind can restore them.
-        let mut degraded: Vec<String> = Vec::new();
-        // The build context the mid-stream rebind re-splices with; set only on the
-        // capture-leg path below.
-        let mut rebind: Option<CaptureRebindCtx> = None;
-        // A network ingest source (rtmp/srt) is one dynamic-pad leg spliced onto the
-        // same fallbackswitch; in embedded-audio mode its demuxed audio also feeds
-        // the program mux (Todo 21). A splice failure (missing plugin) degrades to
-        // the test-pattern fallback — start never fails on a best-effort leg.
-        if let Some((source_kind, net_kind)) = network_leg(intent) {
-            let audio_branch = network_embedded_audio_enabled(&net_kind, params.audio.as_ref())
-                .then(|| resolve_network_audio_branch(params.audio.as_ref()));
-            // The network leg's incoming codec is unknown until the demux exposes
-            // its first pad (after the publisher connects); the cell records it and
-            // self-repairs the initial status with ONE fresh publish.
-            let net_active = params
-                .input_id
-                .clone()
-                .unwrap_or_else(|| source_kind.as_str().to_string());
-            let codec_cell = Arc::new(NetworkCodecCell::new(
-                Arc::clone(&input_codec),
-                self.bus.get().cloned(),
-                Some(net_active.clone()),
-                params.pipeline.clone(),
-                ActiveEncode {
-                    codec: encode_codec.clone(),
-                    resolution: encode_resolution.clone(),
-                    framerate: encode_framerate,
-                    active_input: Some(net_active),
-                    decoder: None,
-                    input_codec: None,
-                    passthrough: Some(false),
-                    gop_probe_outcome: Some(gop_probe_outcome.to_string()),
-                    gop_probe_ms,
-                    frames_emitted: None,
-                    pipeline_playing: None,
-                },
-                preview_encode.realized(),
-            ));
-            match splice_network_leg(
-                &pipeline,
-                &switch,
-                &mux,
-                &net_kind,
-                &caps,
-                legs.len(),
-                audio_branch,
-                Some(codec_cell),
-            ) {
-                Ok(pad) => legs.push(passive_leg(source_kind.as_str().to_string(), pad)),
-                Err(e) => eprintln!(
-                    "network ingest '{}' unavailable, skipping: {e}",
-                    source_kind.as_str()
-                ),
+        let (
+            switch,
+            composition,
+            legs,
+            capture_targets,
+            degraded,
+            rebind,
+            initial,
+            switch_engine,
+            metrics,
+        ) = if let (Some(config), Some(selection)) =
+            (params.composition.as_ref(), composition_selection)
+        {
+            let compositor = pipeline.by_name(VIDEO_COMPOSITOR_NAME).ok_or_else(|| {
+                EngineError::Internal("realized graph has no video compositor".to_string())
+            })?;
+            let inputs = self.build_composition_inputs(
+                &pipeline, compositor, config, selection, &resolved, input_mode,
+            )?;
+            *input_codec.lock() = inputs.input_codec;
+            (
+                None,
+                Some(inputs.session),
+                inputs.legs,
+                inputs.capture_targets,
+                inputs.degraded_inputs,
+                Some(inputs.rebind),
+                inputs.active,
+                inputs.switch_engine,
+                inputs.metrics,
+            )
+        } else {
+            let switch = pipeline.by_name(VIDEO_SWITCH_NAME).ok_or_else(|| {
+                EngineError::Internal("realized graph has no video switch".to_string())
+            })?;
+            let caps = gst::Caps::from_str(&out_caps)
+                .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
+            let mut legs = Vec::new();
+            let mut capture_targets = BTreeMap::new();
+            let mut degraded: Vec<String> = Vec::new();
+            let mut rebind: Option<CaptureRebindCtx> = None;
+            if let Some((source_kind, net_kind)) = network_leg(intent) {
+                let audio_branch = network_embedded_audio_enabled(&net_kind, params.audio.as_ref())
+                    .then(|| resolve_network_audio_branch(params.audio.as_ref()));
+                let net_active = params
+                    .input_id
+                    .clone()
+                    .unwrap_or_else(|| source_kind.as_str().to_string());
+                let codec_cell = Arc::new(NetworkCodecCell::new(
+                    Arc::clone(&input_codec),
+                    self.bus.get().cloned(),
+                    Some(net_active.clone()),
+                    params.pipeline.clone(),
+                    ActiveEncode {
+                        codec: encode_codec.clone(),
+                        resolution: encode_resolution.clone(),
+                        framerate: encode_framerate,
+                        active_input: Some(net_active),
+                        decoder: None,
+                        input_codec: None,
+                        passthrough: Some(false),
+                        gop_probe_outcome: Some(gop_probe_outcome.to_string()),
+                        gop_probe_ms,
+                        frames_emitted: None,
+                        pipeline_playing: None,
+                    },
+                    preview_encode.realized(),
+                ));
+                match splice_network_leg(
+                    &pipeline,
+                    &switch,
+                    &mux,
+                    &net_kind,
+                    &caps,
+                    legs.len(),
+                    audio_branch,
+                    Some(codec_cell),
+                ) {
+                    Ok(pad) => legs.push(passive_leg(source_kind.as_str().to_string(), pad)),
+                    Err(e) => eprintln!(
+                        "network ingest '{}' unavailable, skipping: {e}",
+                        source_kind.as_str()
+                    ),
+                }
+            } else if !matches!(intent, CaptureIntent::TestPattern) {
+                let devices = capture_video_devices(&self.device_registry_guard());
+                let selected = params
+                    .input_id
+                    .as_deref()
+                    .or_else(|| devices.first().map(|device| device.id.as_str()));
+                let build = CaptureLegBuild {
+                    out_caps: &out_caps,
+                    intent,
+                    selected,
+                    overrides,
+                    platform: self.platform,
+                    video,
+                    input_mode,
+                };
+                let degraded_causes = self.splice_capture_legs(
+                    &pipeline,
+                    &switch,
+                    &build,
+                    &devices,
+                    &mut legs,
+                    &mut capture_targets,
+                )?;
+                degraded = degraded_causes
+                    .iter()
+                    .map(|entry| entry.device.clone())
+                    .collect();
+                if let Some(kind) = active_capture_kind(&build, &devices, &degraded) {
+                    *input_codec.lock() = capture_input_codec_token(&kind);
+                }
+                rebind = Some(CaptureRebindCtx::for_start(
+                    out_caps.clone(),
+                    intent,
+                    selected.map(str::to_string),
+                    overrides.clone(),
+                    self.platform,
+                    video,
+                    input_mode,
+                    &devices,
+                    params.input_id.as_deref(),
+                    &degraded,
+                    degraded_causes
+                        .into_iter()
+                        .map(|entry| (entry.device, entry.cause))
+                        .collect(),
+                ));
             }
-        } else if !matches!(intent, CaptureIntent::TestPattern) {
-            // Real capture legs — one per discovered video device. Each is
-            // pre-flighted to PLAYING BEFORE it is spliced (Todo 35): a signal-less
-            // leg (the HDMI `not-negotiated` repro) is NOT spliced, so it can never
-            // fail the whole-pipeline PLAYING transition. A test-pattern intent (or a
-            // device-less host) builds none, so the CI path stays the two test legs.
-            let devices = capture_video_devices(&self.device_registry_guard());
-            let selected = params
-                .input_id
-                .as_deref()
-                .or_else(|| devices.first().map(|device| device.id.as_str()));
-            let build = CaptureLegBuild {
-                out_caps: &out_caps,
-                intent,
-                selected,
-                overrides: &overrides,
-                platform: self.platform,
-                video,
-                input_mode,
-            };
-            // A signal-less leg degrades as long as another capture leg can play;
-            // when the ONLY requested source is signal-less the typed failure stays.
-            let degraded_causes = self
-                .splice_capture_legs(&pipeline, &switch, &build, &devices, selected, &mut legs)?;
-            degraded = degraded_causes
+            for (id, pattern) in [LEG_A, LEG_B] {
+                let pad = build_leg(&pipeline, &switch, &caps, legs.len(), pattern)?;
+                legs.push(passive_leg(id.to_string(), pad));
+            }
+            let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
+            attach_switch_metrics(&switch, &metrics)?;
+            let initial_active = plan_initial_active(&legs, params.input_id.as_deref(), &degraded);
+            if let Some(ctx) = rebind.as_mut() {
+                ctx.degraded_selected = initial_active.degraded_selected;
+            }
+            let initial = initial_active.active.unwrap_or_else(|| LEG_A.0.to_string());
+            let initial_pad = legs
                 .iter()
-                .map(|entry| entry.device.clone())
-                .collect();
-            // Seed the incoming codec for a compressed capture (static mapping); a
-            // raw capture leaves it absent.
-            if let Some(kind) = active_capture_kind(&build, &devices, &degraded) {
-                *input_codec.lock() = capture_input_codec_token(&kind);
+                .find(|leg| leg.id == initial)
+                .map(|leg| &leg.sink_pad)
+                .ok_or_else(|| EngineError::DeviceNotFound(initial.clone()))?;
+            switch.set_property("active-pad", initial_pad);
+            let mut switch_engine = SwitchEngine::new(SwitchPolicy::default());
+            for leg in &legs {
+                switch_engine
+                    .add_source(&leg.id)
+                    .and_then(|_| switch_engine.pre_rolled(&leg.id))
+                    .map_err(|e| EngineError::Internal(format!("switch engine setup: {e}")))?;
             }
-            // Rebind context: hotplug re-splice (Todo 35) + operator re-promote (Todo 36).
-            rebind = Some(CaptureRebindCtx::for_start(
-                out_caps.clone(),
-                intent,
-                selected.map(str::to_string),
-                overrides.clone(),
-                self.platform,
-                video,
-                input_mode,
-                &devices,
-                params.input_id.as_deref(),
-                &degraded,
-                degraded_causes
-                    .into_iter()
-                    .map(|entry| (entry.device, entry.cause))
-                    .collect(),
-            ));
-        }
-        // Test-pattern fallback legs (always present behind the same switch).
-        for (id, pattern) in [LEG_A, LEG_B] {
-            let pad = build_leg(&pipeline, &switch, &caps, legs.len(), pattern)?;
-            legs.push(passive_leg(id.to_string(), pad));
-        }
-
-        let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
-        attach_switch_metrics(&switch, &metrics)?;
-
-        // Only auto mode fails over; a degraded SELECTION holds the placeholder.
-        let initial_active = plan_initial_active(&legs, params.input_id.as_deref(), &degraded);
-        if let Some(ctx) = rebind.as_mut() {
-            ctx.degraded_selected = initial_active.degraded_selected;
-        }
-        let initial = initial_active.active.unwrap_or_else(|| LEG_A.0.to_string());
-        let initial_pad = legs
-            .iter()
-            .find(|l| l.id == initial)
-            .map(|l| &l.sink_pad)
-            .ok_or_else(|| EngineError::DeviceNotFound(initial.clone()))?;
-        switch.set_property("active-pad", initial_pad);
-
-        let mut switch_engine = SwitchEngine::new(SwitchPolicy::default());
-        for leg in &legs {
             switch_engine
-                .add_source(&leg.id)
-                .and_then(|_| switch_engine.pre_rolled(&leg.id))
-                .map_err(|e| EngineError::Internal(format!("switch engine setup: {e}")))?;
-        }
-        switch_engine
-            .switch_to(&initial)
-            .map_err(|e| EngineError::Internal(format!("initial switch: {e}")))?;
+                .switch_to(&initial)
+                .map_err(|e| EngineError::Internal(format!("initial switch: {e}")))?;
+            (
+                Some(switch),
+                None,
+                legs,
+                capture_targets,
+                degraded,
+                rebind,
+                initial,
+                switch_engine,
+                metrics,
+            )
+        };
 
         let transport = self.make_transport_unconnected()?;
         let transport_cfg = self.transport_config(params);
@@ -320,12 +349,14 @@ impl Engine {
 
         let session = Session {
             pipeline,
-            mode: SessionMode::Transcode,
-            switch: Some(switch),
+            mode: SessionMode::transcode(composition.is_some()),
+            switch,
+            composition,
             encoder: Some(encoder),
             bitrate_unit,
             bitrate_property,
             legs,
+            capture_targets,
             transport,
             transport_cfg,
             reconnect: ReconnectEpisode::default(),

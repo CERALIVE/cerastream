@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::messages::{CaptureDeviceKind, StreamState, VideoCodec};
+use crate::messages::{CaptureDeviceKind, CompositionConfig, StreamState, VideoCodec};
 
 /// Phase of one `change-config` transaction (`configChangePhaseSchema`).
 ///
@@ -120,6 +120,11 @@ pub struct ChangeConfigParams {
     /// rolls back honestly if the barrier times out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_mode: Option<CaptureDeviceKind>,
+    /// Complete composition request replacing the live composition settings.
+    /// When it is the only delta on an already-composed session, layout/alpha are
+    /// property writes and a changed secondary id uses live capture rebind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition: Option<CompositionConfig>,
 }
 
 impl ChangeConfigParams {
@@ -127,6 +132,20 @@ impl ChangeConfigParams {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.pipeline.is_none()
+            && self.resolution.is_none()
+            && self.framerate.is_none()
+            && self.codec.is_none()
+            && self.input_id.is_none()
+            && self.input_mode.is_none()
+            && self.composition.is_none()
+    }
+
+    /// Whether this delta can use composition's live property/rebind path rather
+    /// than replacing the whole session.
+    #[must_use]
+    pub const fn is_composition_only(&self) -> bool {
+        self.composition.is_some()
+            && self.pipeline.is_none()
             && self.resolution.is_none()
             && self.framerate.is_none()
             && self.codec.is_none()
@@ -216,6 +235,23 @@ mod tests {
         assert_eq!(wire, r#"{"input_id":"video1"}"#);
         let back: ChangeConfigParams = serde_json::from_str(&wire).unwrap();
         assert_eq!(back, delta);
+    }
+
+    #[test]
+    fn delta_carries_a_complete_composition_request() {
+        let delta: ChangeConfigParams = serde_json::from_value(serde_json::json!({
+            "composition": {
+                "secondary_input_id": "video1",
+                "layout": "pip-bottom-left",
+                "alpha": 0.75
+            }
+        }))
+        .unwrap();
+        assert!(!delta.is_empty());
+        let composition = delta.composition.as_ref().unwrap();
+        assert_eq!(composition.secondary_input_id, "video1");
+        assert_eq!(composition.layout.as_str(), "pip-bottom-left");
+        assert_eq!(composition.alpha, Some(0.75));
     }
 
     #[test]

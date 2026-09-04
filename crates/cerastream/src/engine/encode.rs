@@ -12,10 +12,12 @@ use cerastream_core::switching::DEFAULT_FAILOVER_TIMEOUT_MS;
 use cerastream_hal::{BitrateUnit, Codec, HardwareKind};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::{ActiveEncode, Event, PreviewEncoderRealized};
-use cerastream_ipc::messages::StreamState;
+use cerastream_ipc::messages::{CompositionLayout, StreamState};
 
 use super::hardware::VIDEO_SWITCH_NAME;
 use super::AUDIO_DELAY_ELEMENT;
+
+pub(super) const VIDEO_COMPOSITOR_NAME: &str = "video_compositor";
 
 /// The switch-normalized caps every leg is reconciled to. All legs share one caps
 /// so a switch never renegotiates the encoder (the ≤2-frame switch contract).
@@ -122,6 +124,32 @@ pub(crate) fn build_encode_tail_spec(
     base: &GraphSpec,
     video: VideoCodec,
 ) -> Result<GraphSpec, EngineError> {
+    let timeout_ns = DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000;
+    let mut switch = ElementSpec::new("fallbackswitch")
+        .prop("auto-switch", "false")
+        .prop("timeout", timeout_ns.to_string());
+    switch.name = Some(VIDEO_SWITCH_NAME.to_string());
+    build_video_tail_spec(base, video, switch)
+}
+
+/// Build the composition variant of [`build_encode_tail_spec`]. Only the input
+/// element differs; the queue, encoder, parser, mux, and appsink are assembled by
+/// the same function as switching mode.
+pub(crate) fn build_composition_tail_spec(
+    base: &GraphSpec,
+    video: VideoCodec,
+    layout: CompositionLayout,
+) -> Result<GraphSpec, EngineError> {
+    let mut compositor = ElementSpec::new("rgacompositor").prop("layout", layout.as_str());
+    compositor.name = Some(VIDEO_COMPOSITOR_NAME.to_string());
+    build_video_tail_spec(base, video, compositor)
+}
+
+fn build_video_tail_spec(
+    base: &GraphSpec,
+    video: VideoCodec,
+    input: ElementSpec,
+) -> Result<GraphSpec, EngineError> {
     let enc_idx = base
         .role_index(Role::Encoder)
         .ok_or_else(|| EngineError::Internal("graph builder produced no encoder".to_string()))?;
@@ -132,14 +160,8 @@ pub(crate) fn build_encode_tail_spec(
             .push(("tune".to_string(), "zerolatency".to_string()));
     }
 
-    let timeout_ns = DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000;
-    let mut switch = ElementSpec::new("fallbackswitch")
-        .prop("auto-switch", "false")
-        .prop("timeout", timeout_ns.to_string());
-    switch.name = Some(VIDEO_SWITCH_NAME.to_string());
-
     let mut tail = GraphSpec::new();
-    let switch_i = tail.push(switch);
+    let input_i = tail.push(input);
     let queue_i = tail.push(ElementSpec::new("queue"));
     let enc_i = tail.push(encoder);
     let parse_i = tail.push(video_parser_spec(video));
@@ -149,7 +171,7 @@ pub(crate) fn build_encode_tail_spec(
             .named("mux", Role::Mux),
     );
     let sink_i = tail.push(ElementSpec::new("appsink").named("appsink", Role::ProgramSink));
-    tail.link(switch_i, queue_i);
+    tail.link(input_i, queue_i);
     tail.link(queue_i, enc_i);
     tail.link(enc_i, parse_i);
     tail.link(parse_i, mux_i);

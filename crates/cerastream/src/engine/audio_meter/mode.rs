@@ -116,6 +116,7 @@ mod tests {
             audio,
             video_passthrough: None,
             input_mode: None,
+            composition: None,
         }
     }
 

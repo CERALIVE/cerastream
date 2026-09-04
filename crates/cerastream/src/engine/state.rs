@@ -9,7 +9,18 @@ use super::{DiscoveredDevice, InputKind, Overrides, Resolution, VideoCodec, Vide
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionMode {
     Transcode,
+    Composition,
     Passthrough,
+}
+
+impl SessionMode {
+    pub(crate) const fn transcode(composition: bool) -> Self {
+        if composition {
+            Self::Composition
+        } else {
+            Self::Transcode
+        }
+    }
 }
 
 /// A static (pre-probe) passthrough ineligibility reason. Each maps to a

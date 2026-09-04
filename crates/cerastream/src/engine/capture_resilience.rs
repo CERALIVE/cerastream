@@ -294,7 +294,7 @@ impl CaptureRebindCtx {
             .map(|d| (d.id.clone(), stable_identity(d)))
             .collect();
         let operator_active = resolve_operator_active(requested, &ordered, degraded);
-        Self {
+        let build = OwnedCaptureLegBuild {
             out_caps,
             intent,
             selected,
@@ -302,6 +302,12 @@ impl CaptureRebindCtx {
             platform,
             video,
             input_mode,
+        };
+        Self {
+            builds: devices
+                .iter()
+                .map(|device| (device.id.clone(), build.clone()))
+                .collect(),
             attempts: BTreeMap::new(),
             operator_active,
             identities: ordered.into_iter().collect(),
@@ -313,20 +319,50 @@ impl CaptureRebindCtx {
     /// The build context a rebind probes against, OWNED — so it can be carried
     /// out of the engine mutex and the probe can run while `Inner` is free (see
     /// `Engine::capture_rebind_tick`).
-    pub(crate) fn snapshot_build(&self) -> OwnedCaptureLegBuild {
-        OwnedCaptureLegBuild {
-            out_caps: self.out_caps.clone(),
-            intent: self.intent,
-            selected: self.selected.clone(),
-            overrides: self.overrides.clone(),
-            platform: self.platform,
-            video: self.video,
-            input_mode: self.input_mode,
+    pub(crate) fn snapshot_build(&self, id: &str) -> Option<OwnedCaptureLegBuild> {
+        self.builds.get(id).cloned()
+    }
+
+    pub(crate) fn for_routes(
+        routes: Vec<(DiscoveredDevice, OwnedCaptureLegBuild)>,
+        capture_causes: BTreeMap<String, CaptureCause>,
+    ) -> Self {
+        let identities = routes
+            .iter()
+            .map(|(device, _)| (device.id.clone(), stable_identity(device)))
+            .collect();
+        let builds = routes
+            .into_iter()
+            .map(|(device, build)| (device.id, build))
+            .collect();
+        Self {
+            builds,
+            attempts: BTreeMap::new(),
+            operator_active: None,
+            identities,
+            degraded_selected: None,
+            capture_causes,
         }
+    }
+
+    pub(crate) fn replace_route(
+        &mut self,
+        old_id: &str,
+        device: &DiscoveredDevice,
+        build: OwnedCaptureLegBuild,
+    ) {
+        self.builds.remove(old_id);
+        self.identities.remove(old_id);
+        self.attempts.remove(old_id);
+        self.capture_causes.remove(old_id);
+        self.builds.insert(device.id.clone(), build);
+        self.identities
+            .insert(device.id.clone(), stable_identity(device));
     }
 }
 
 /// A detached copy of a session's capture-leg build context.
+#[derive(Clone)]
 pub(crate) struct OwnedCaptureLegBuild {
     out_caps: String,
     intent: CaptureIntent,
@@ -338,6 +374,25 @@ pub(crate) struct OwnedCaptureLegBuild {
 }
 
 impl OwnedCaptureLegBuild {
+    pub(crate) fn from_build(build: &CaptureLegBuild<'_>) -> Self {
+        Self {
+            out_caps: build.out_caps.to_string(),
+            intent: build.intent,
+            selected: build.selected.map(str::to_string),
+            overrides: build.overrides.clone(),
+            platform: build.platform,
+            video: build.video,
+            input_mode: build.input_mode,
+        }
+    }
+
+    pub(crate) fn with_selected(&self, selected: String) -> Self {
+        let mut build = self.clone();
+        build.selected = Some(selected);
+        build.input_mode = None;
+        build
+    }
+
     pub(crate) fn leg_build(&self) -> CaptureLegBuild<'_> {
         CaptureLegBuild {
             out_caps: &self.out_caps,

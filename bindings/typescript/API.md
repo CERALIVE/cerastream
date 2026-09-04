@@ -24,7 +24,8 @@ file is the F1 audit reference.
 | Export | Kind | Value / Type |
 |--------|------|--------------|
 | `PROTOCOL_VERSION` | const | `"cerastream-ipc/1"` |
-| `SCHEMA_VERSION` | const | `"0.3.0-stub"` |
+| `SCHEMA_VERSION` | const | `"0.14.0"` |
+| `COMPOSITION_FEATURE` | const | `"composition"` (catalog token; gate on the engine response) |
 | `DEFAULT_IPC_DIR` | const | `"/run/cerastream"` |
 | `IPC_DIR_ENV` | const | `"CERASTREAM_IPC_DIR"` |
 | `CONTROL_SOCKET_NAME` | const | `"control.sock"` |
@@ -51,6 +52,7 @@ file is the F1 audit reference.
 | `RPC_ERROR_NUMERIC` | const record | `RpcErrorCode → number` (JSON-RPC numeric) |
 | `processErrorCodeSchema` | Zod enum | Tier 2 runtime codes (7) — 1:1 with CeraUI `PROCESS_ERROR_CODES` |
 | `ProcessErrorCode` | type | `z.infer<typeof processErrorCodeSchema>` |
+| `captureCauseSchema` / `CaptureCause` | schema + type | Capture refusal detail, including `composition-unsupported` and `secondary-unavailable` |
 | `processErrorSourceSchema` | Zod enum | `"srtla" \| "engine"` |
 | `ProcessErrorSource` | type | inferred |
 
@@ -79,6 +81,8 @@ file is the F1 audit reference.
 | `previewTierSchema` / `PreviewTier` | enum + type | `webcodecs \| webrtc` |
 | `srtConfigSchema` / `SrtConfig` | schema + type | SRT transport config |
 | `bitrateConfigSchema` / `BitrateConfig` | schema + type | bitrate / balancer config |
+| `compositionLayoutSchema` / `CompositionLayout` | enum + type | Six exact `rgacompositor` PiP/PbP enum nicks |
+| `compositionConfigSchema` / `CompositionConfig` | schema + type | `{ secondary_input_id, layout, alpha? }` |
 | `cerastreamConfigSchema` / `CerastreamConfig` | schema + type | **unified engine config** (= `start` params) |
 | `PartialCerastreamConfig` | type | `z.input<typeof cerastreamConfigSchema>` |
 | `DEFAULT_BITRATE_CONFIG` | const | convenience default |
@@ -116,7 +120,9 @@ Also additive: `changeConfigParamsSchema` / `ChangeConfigParams` +
 `changeConfigResultSchema` / `ChangeConfigResult` for `change-config`, the
 transactional live reconfigure (Todo 9), plus the `REASON_TEARDOWN_TIMEOUT`
 `reason` token. Params are a DELTA of `startParamsSchema` — an absent field keeps
-the live value and an empty delta is refused. Likewise kept out of `V1_METHODS`.
+the live value and an empty delta is refused. Its optional `composition` field
+reuses `compositionConfigSchema`; on an active composition it is applied without
+a pipeline rebuild. Likewise kept out of `V1_METHODS`.
 
 ## `events.ts` — the nine event payloads
 

@@ -59,6 +59,25 @@ export type VideoCodec = z.infer<typeof videoCodecSchema>;
 export const videoPassthroughSchema = z.enum(['auto', 'force', 'off']);
 export type VideoPassthrough = z.infer<typeof videoPassthroughSchema>;
 
+/** Exact preset nicks accepted by the first-party `rgacompositor` element. */
+export const compositionLayoutSchema = z.enum([
+	'pip-top-right',
+	'pip-top-left',
+	'pip-bottom-right',
+	'pip-bottom-left',
+	'pbp-left-right',
+	'pbp-top-bottom',
+]);
+export type CompositionLayout = z.infer<typeof compositionLayoutSchema>;
+
+/** One secondary capture leg composited with the primary session input. */
+export const compositionConfigSchema = z.object({
+	secondary_input_id: z.string().min(1),
+	layout: compositionLayoutSchema,
+	alpha: z.number().min(0).max(1).optional(),
+});
+export type CompositionConfig = z.infer<typeof compositionConfigSchema>;
+
 // Which surface owns the running bitrate, reported additively on a set-bitrate /
 // reload-config response (0.5.0). "encoder" = applied; "source-fixed" = a
 // passthrough graph fixes the bitrate at the source, so the request was NOT
@@ -182,6 +201,7 @@ export const cerastreamConfigSchema = z.object({
 	audio: audioConfigSchema.optional(), // additive (0.4.0): audio device/codec/signed delay
 	video_passthrough: videoPassthroughSchema.optional(), // additive (0.5.0): auto|force|off; absent ⇒ auto
 	input_mode: captureDeviceKindSchema.optional(), // additive (0.11.0): which MODE family of the selected device to capture in, naming a list-devices modes[].pipeline_kind. Absent ⇒ the engine's precedence pick (h265 → h264 → mjpeg → raw). The ONLY way to reach the non-precedence family of a dual-format camera; a family the device does not expose is a typed cerastream.params.invalid, never a silent fallback
+	composition: compositionConfigSchema.optional(),
 });
 export type CerastreamConfig = z.infer<typeof cerastreamConfigSchema>;
 export type PartialCerastreamConfig = z.input<typeof cerastreamConfigSchema>;

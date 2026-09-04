@@ -30,13 +30,13 @@ use cerastream_ipc::events::{
 use cerastream_ipc::messages::{
     AppliedBitrate, AudioBackendWire, AudioBackendsCaps, AudioConfig, AudioMode, BalancerAlgorithm,
     BitrateConfig, BitrateControl, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind,
-    ChangeConfigParams, ChangeConfigResult, ConfigChangePhase, EncoderCaps, EventTopic,
-    GetCapabilitiesResult, HelloParams, HelloResult, InputMode, LatencyRangeCaps,
-    ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps, PlatformConverter,
-    PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode, PreviewSessionParams,
-    PreviewSessionResult, PreviewTier, PreviewTransport, ReloadApplies, ReloadAudioConfig,
-    ReloadBitrate, ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult,
-    SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
+    ChangeConfigParams, ChangeConfigResult, CompositionConfig, CompositionLayout,
+    ConfigChangePhase, EncoderCaps, EventTopic, GetCapabilitiesResult, HelloParams, HelloResult,
+    InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
+    PlatformConverter, PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode,
+    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadApplies,
+    ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
+    SetBitrateResult, SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
     SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult,
     SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
 };
@@ -179,6 +179,11 @@ fn sample_start_params() -> StartParams {
         }),
         video_passthrough: Some(VideoPassthrough::Auto),
         input_mode: None,
+        composition: Some(CompositionConfig {
+            secondary_input_id: "video1".into(),
+            layout: CompositionLayout::PipBottomRight,
+            alpha: Some(0.75),
+        }),
     }
 }
 
@@ -558,7 +563,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 preview_hw_capability: Some(true),
             }),
             network_embedded_audio: None,
-            features: Some(vec!["video-passthrough".into()]),
+            features: Some(vec!["video-passthrough".into(), "composition".into()]),
         },
     );
 

@@ -11,21 +11,20 @@ use std::time::Duration;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use cerastream_core::graph::{Overrides, VideoCodec};
 use cerastream_core::sources::{stable_identity, DiscoveredDevice};
-use cerastream_hal::HardwareKind;
 use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
 use cerastream_ipc::events::Event;
 
 use super::capture::{
-    probe_capture_leg_spec, realize_capture_leg, CaptureIntent, CaptureLegBuild, RealizedCaptureLeg,
+    probe_capture_leg_spec, realize_capture_leg_into, CaptureLegBuild, CaptureLegTarget,
+    RealizedCaptureLeg,
 };
 use super::capture_resilience::{
     capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice, plan_capture_start,
     plan_rejoins, reconcile_capture_legs, ActiveIntent, CaptureLegOutcome, CaptureStartPlan,
     LegReadiness, OwnedCaptureLegBuild,
 };
-use super::devices::{capture_video_devices, CaptureFamily};
+use super::devices::capture_video_devices;
 use super::held_devices::{held_for, merge_held};
 use super::{Engine, Leg, Session};
 
@@ -36,10 +35,10 @@ pub(super) mod bus_error;
 /// The pre-flight probe bound at start (the full negotiation budget, matching the
 /// audio `probe_alsa_open`); the mid-stream rebind uses a shorter bound so the
 /// supervision-loop tick that probes a returned device stays responsive.
-const START_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const START_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const REBIND_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
-enum ProbedCaptureLeg {
+pub(super) enum ProbedCaptureLeg {
     Playable(RealizedCaptureLeg),
     Unavailable(CaptureCause),
 }
@@ -48,16 +47,7 @@ enum ProbedCaptureLeg {
 /// re-splice a returned device's leg with the same parameters the start used, plus
 /// the per-device attempt counter that bounds the rebind loop.
 pub(crate) struct CaptureRebindCtx {
-    pub out_caps: String,
-    pub intent: CaptureIntent,
-    pub selected: Option<String>,
-    pub overrides: Overrides,
-    pub platform: HardwareKind,
-    pub video: VideoCodec,
-    /// The operator's capture-MODE pick, retained so a hotplug re-splice restores
-    /// the SAME family. Dropping it would silently demote a device back to its
-    /// precedence family on the first replug.
-    pub input_mode: Option<CaptureFamily>,
+    pub builds: BTreeMap<String, OwnedCaptureLegBuild>,
     pub attempts: BTreeMap<String, u32>,
     /// The operator's intended active source (Todo 36), distinct from the CURRENT
     /// active leg (a fallback after a degrade): the re-promotion target.
@@ -79,13 +69,7 @@ impl CaptureRebindCtx {
         let mut capture_causes = BTreeMap::new();
         capture_causes.insert(id.to_string(), CaptureCause::NoSignal);
         Self {
-            out_caps: String::new(),
-            intent: CaptureIntent::Auto,
-            selected: None,
-            overrides: Overrides::default(),
-            platform: HardwareKind::Generic,
-            video: VideoCodec::H264,
-            input_mode: None,
+            builds: BTreeMap::new(),
             attempts: BTreeMap::new(),
             operator_active: None,
             identities: BTreeMap::new(),
@@ -121,8 +105,8 @@ impl Session {
         if let Some(peer) = leg.sink_pad.peer() {
             let _ = peer.unlink(&leg.sink_pad);
         }
-        if let Some(switch) = &self.switch {
-            switch.release_request_pad(&leg.sink_pad);
+        if let Some(target) = self.capture_targets.get(id) {
+            target.release_pad(&leg.sink_pad);
         }
         for element in &leg.elements {
             let _ = element.set_state(gst::State::Null);
@@ -137,10 +121,10 @@ impl Engine {
     /// the production probe-then-splice the degrade/rebind paths share. `Ok(None)`
     /// means signal-less (degrade), `Err` a build failure. Delegated to the test
     /// realizer when one is installed so the behavior runs without hardware.
-    fn realize_capture_leg_probed(
+    pub(super) fn realize_capture_leg_probed(
         &self,
         pipeline: &gst::Pipeline,
-        switch: &gst::Element,
+        target: &CaptureLegTarget,
         build: &CaptureLegBuild,
         device: &DiscoveredDevice,
         index: usize,
@@ -150,7 +134,7 @@ impl Engine {
         let test_realizer = self.test_leg_realizer.lock().clone();
         #[cfg(test)]
         if let Some(realizer) = test_realizer {
-            return realizer(pipeline, switch, &device.id, index).map(|leg| match leg {
+            return realizer(pipeline, target.element(), &device.id, index).map(|leg| match leg {
                 Some(leg) => ProbedCaptureLeg::Playable(leg),
                 None => ProbedCaptureLeg::Unavailable(CaptureCause::NoSignal),
             });
@@ -164,9 +148,8 @@ impl Engine {
         };
         match probe_capture_leg_spec(&spec, timeout)? {
             LegReadiness::Unavailable(cause) => Ok(ProbedCaptureLeg::Unavailable(cause)),
-            LegReadiness::Playable => {
-                realize_capture_leg(pipeline, switch, &spec, index).map(ProbedCaptureLeg::Playable)
-            }
+            LegReadiness::Playable => realize_capture_leg_into(pipeline, target, &spec, index)
+                .map(ProbedCaptureLeg::Playable),
         }
     }
 
@@ -181,14 +164,16 @@ impl Engine {
         switch: &gst::Element,
         build: &CaptureLegBuild,
         devices: &[DiscoveredDevice],
-        selected: Option<&str>,
         legs: &mut Vec<Leg>,
+        capture_targets: &mut BTreeMap<String, CaptureLegTarget>,
     ) -> Result<Vec<CaptureCauseEntry>, EngineError> {
         let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
+        let target = CaptureLegTarget::Switch(switch.clone());
         for device in devices {
+            capture_targets.insert(device.id.clone(), target.clone());
             match self.realize_capture_leg_probed(
                 pipeline,
-                switch,
+                &target,
                 build,
                 device,
                 legs.len(),
@@ -208,11 +193,13 @@ impl Engine {
                     CaptureCause::NoSignal => CaptureLegOutcome::signal_less(device.id.clone()),
                     CaptureCause::NegotiationFailed
                     | CaptureCause::DeviceBusy
-                    | CaptureCause::NoSiliconConverter => {
+                    | CaptureCause::NoSiliconConverter
+                    | CaptureCause::CompositionUnsupported
+                    | CaptureCause::SecondaryUnavailable => {
                         CaptureLegOutcome::unavailable(device.id.clone(), cause)
                     }
                 }),
-                Err(e) if selected == Some(device.id.as_str()) => return Err(e),
+                Err(e) if build.selected == Some(device.id.as_str()) => return Err(e),
                 Err(e) => eprintln!("capture device '{}' unavailable, skipping: {e}", device.id),
             }
         }
@@ -236,6 +223,66 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn set_test_leg_realizer(&self, realizer: std::sync::Arc<super::LegRealizer>) {
         *self.test_leg_realizer.lock() = Some(realizer);
+    }
+
+    pub(super) fn rebind_composition_secondary(
+        &self,
+        input_id: &str,
+        alpha: Option<f64>,
+    ) -> Result<(), EngineError> {
+        let registry = capture_video_devices(&self.device_registry_guard());
+        let device = registry
+            .into_iter()
+            .find(|device| device.id == input_id)
+            .ok_or_else(|| super::composition::secondary_unavailable(input_id))?;
+        let job = {
+            let mut inner = self.inner.lock();
+            let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
+            let composition = session.composition.as_ref().ok_or_else(|| {
+                EngineError::ParamsInvalid("composition is not active".to_string())
+            })?;
+            if composition.secondary_input_id == input_id {
+                return Ok(());
+            }
+            let route_id = composition.secondary_input_id.clone();
+            let build = session
+                .rebind
+                .as_ref()
+                .and_then(|context| context.snapshot_build(&route_id))
+                .ok_or_else(|| {
+                    EngineError::Internal("composition secondary has no rebind route".to_string())
+                })?
+                .with_selected(input_id.to_string());
+            let target = CaptureLegTarget::Compositor {
+                element: composition.element.clone(),
+                pad_index: super::composition::SECONDARY_PAD_INDEX,
+                alpha,
+            };
+            session.degrade_capture_leg(&route_id);
+            RebindJob {
+                session_id: session.session_id.clone(),
+                device,
+                pipeline: session.pipeline.clone(),
+                target,
+                build,
+                route_id,
+                index: super::composition::SECONDARY_PAD_INDEX as usize,
+            }
+        };
+
+        let leg = match self.realize_rebind_job_result(&job)? {
+            ProbedCaptureLeg::Playable(leg) => leg,
+            ProbedCaptureLeg::Unavailable(cause) => {
+                return Err(super::composition::secondary_capture_unavailable(
+                    &job.device.id,
+                    cause,
+                ));
+            }
+        };
+        for notice in self.commit_rebind_job(&job, Some(leg)) {
+            self.publish(notice);
+        }
+        Ok(())
     }
 
     /// Reconcile the live session's capture legs against the hotplug registry:
@@ -271,6 +318,9 @@ impl Engine {
         let mut work: Vec<RebindJob> = Vec::new();
         {
             let mut inner = self.inner.lock();
+            if inner.change_in_flight {
+                return (notices, work);
+            }
             let Some(session) = inner.session.as_mut() else {
                 return (notices, work);
             };
@@ -312,7 +362,9 @@ impl Engine {
                     None,
                 ));
             }
-            if actions.teardown.iter().any(|id| id == &session.active) {
+            if session.mode != super::SessionMode::Composition
+                && actions.teardown.iter().any(|id| id == &session.active)
+            {
                 session.repoint_active_to_first_leg();
             }
 
@@ -333,21 +385,27 @@ impl Engine {
                 if let Some(stale) = &rj.cleared_degraded_id {
                     session.degraded_inputs.retain(|d| d != stale);
                 }
-                let (Some(switch), Some(build)) = (
-                    session.switch.clone(),
-                    session
-                        .rebind
-                        .as_ref()
-                        .map(CaptureRebindCtx::snapshot_build),
-                ) else {
+                let route_id = rj
+                    .cleared_degraded_id
+                    .as_deref()
+                    .unwrap_or(rj.present_id.as_str());
+                let Some(build) = session
+                    .rebind
+                    .as_ref()
+                    .and_then(|context| context.snapshot_build(route_id))
+                else {
+                    continue;
+                };
+                let Some(target) = session.capture_targets.get(route_id).cloned() else {
                     continue;
                 };
                 work.push(RebindJob {
                     session_id: session.session_id.clone(),
                     device: device.clone(),
                     pipeline: session.pipeline.clone(),
-                    switch,
+                    target,
                     build,
+                    route_id: route_id.to_string(),
                     index: session.legs.len() + work.len(),
                 });
             }
@@ -358,23 +416,27 @@ impl Engine {
     /// The UNLOCKED half: probe the returned device and, when it is playable,
     /// realize its leg. This is the part that waits on GStreamer.
     fn realize_rebind_job(&self, job: &RebindJob) -> Option<RealizedCaptureLeg> {
-        let leg = self
-            .realize_capture_leg_probed(
-                &job.pipeline,
-                &job.switch,
-                &job.build.leg_build(),
-                &job.device,
-                job.index,
-                REBIND_PROBE_TIMEOUT,
-            )
-            .ok()?;
-        let ProbedCaptureLeg::Playable(leg) = leg else {
-            return None;
-        };
-        for element in &leg.elements {
-            let _ = element.sync_state_with_parent();
+        match self.realize_rebind_job_result(job).ok()? {
+            ProbedCaptureLeg::Playable(leg) => Some(leg),
+            ProbedCaptureLeg::Unavailable(_) => None,
         }
-        Some(leg)
+    }
+
+    fn realize_rebind_job_result(&self, job: &RebindJob) -> Result<ProbedCaptureLeg, EngineError> {
+        let outcome = self.realize_capture_leg_probed(
+            &job.pipeline,
+            &job.target,
+            &job.build.leg_build(),
+            &job.device,
+            job.index,
+            REBIND_PROBE_TIMEOUT,
+        )?;
+        if let ProbedCaptureLeg::Playable(leg) = &outcome {
+            for element in &leg.elements {
+                let _ = element.sync_state_with_parent();
+            }
+        }
+        Ok(outcome)
     }
 
     /// Reacquire the lock and commit — but only if the answer is still ABOUT the
@@ -393,7 +455,7 @@ impl Engine {
             .is_none_or(|session| session.session_id != job.session_id);
         if stale {
             drop(inner);
-            discard_realized_leg(&job.pipeline, &job.switch, leg);
+            discard_realized_leg(&job.pipeline, &job.target, leg);
             return notices;
         }
         let Some(session) = inner.session.as_mut() else {
@@ -401,7 +463,7 @@ impl Engine {
         };
         let Some(leg) = leg else {
             if let Some(ctx) = session.rebind.as_mut() {
-                *ctx.attempts.entry(job.device.id.clone()).or_insert(0) += 1;
+                *ctx.attempts.entry(job.route_id.clone()).or_insert(0) += 1;
             }
             return notices;
         };
@@ -412,6 +474,9 @@ impl Engine {
             is_capture: true,
             held_device: held_for(&job.build.leg_build(), &job.device),
         });
+        session
+            .capture_targets
+            .insert(job.device.id.clone(), job.target.clone());
         if session.switch_engine.state(&job.device.id).is_some() {
             let _ = session.switch_engine.source_reattached(&job.device.id);
         } else {
@@ -421,10 +486,16 @@ impl Engine {
                 .and_then(|_| session.switch_engine.pre_rolled(&job.device.id));
         }
         session.degraded_inputs.retain(|d| d != &job.device.id);
+        session.degraded_inputs.retain(|d| d != &job.route_id);
         if let Some(ctx) = session.rebind.as_mut() {
-            ctx.attempts.remove(&job.device.id);
-            ctx.identities
-                .insert(job.device.id.clone(), stable_identity(&job.device));
+            if job.route_id == job.device.id {
+                ctx.attempts.remove(&job.device.id);
+                ctx.identities
+                    .insert(job.device.id.clone(), stable_identity(&job.device));
+            } else {
+                ctx.replace_route(&job.route_id, &job.device, job.build.clone());
+                session.capture_targets.remove(&job.route_id);
+            }
         }
         notices.push(capture_rejoined_notice(&job.device.id));
         if session.maybe_promote_operator_active(&job.device) {
@@ -444,8 +515,9 @@ struct RebindJob {
     session_id: String,
     device: DiscoveredDevice,
     pipeline: gst::Pipeline,
-    switch: gst::Element,
+    target: CaptureLegTarget,
     build: OwnedCaptureLegBuild,
+    route_id: String,
     index: usize,
 }
 
@@ -454,7 +526,7 @@ struct RebindJob {
 /// leave orphaned elements running inside a graph nobody is reading.
 fn discard_realized_leg(
     pipeline: &gst::Pipeline,
-    switch: &gst::Element,
+    target: &CaptureLegTarget,
     leg: Option<RealizedCaptureLeg>,
 ) {
     let Some(leg) = leg else {
@@ -463,7 +535,7 @@ fn discard_realized_leg(
     if let Some(peer) = leg.sink_pad.peer() {
         let _ = peer.unlink(&leg.sink_pad);
     }
-    switch.release_request_pad(&leg.sink_pad);
+    target.release_pad(&leg.sink_pad);
     for element in &leg.elements {
         let _ = element.set_state(gst::State::Null);
         let _ = pipeline.remove(element);

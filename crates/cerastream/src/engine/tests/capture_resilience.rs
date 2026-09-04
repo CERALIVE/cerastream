@@ -343,6 +343,7 @@ fn capture_start_params() -> StartParams {
         audio: None,
         video_passthrough: Some(VideoPassthrough::Off),
         input_mode: None,
+        composition: None,
     }
 }
 

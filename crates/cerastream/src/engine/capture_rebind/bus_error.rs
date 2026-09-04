@@ -41,7 +41,7 @@ use cerastream_ipc::events::Event;
 
 use crate::engine::capture::{capture_leg_spec, CaptureLegBuild, CaptureLegSpecError};
 use crate::engine::capture_resilience::capture_degraded_notice;
-use crate::engine::{Inner, Session};
+use crate::engine::{Inner, Session, SessionMode};
 
 /// Element-name prefix every capture-leg element carries so a bus `Error` can be
 /// attributed back to its leg. The leg id is embedded VERBATIM, which also makes
@@ -148,6 +148,20 @@ pub(crate) fn plan_bus_error(
     }
 }
 
+fn plan_session_bus_error(
+    mode: SessionMode,
+    active: &str,
+    leg: Option<&str>,
+    live_capture_ids: &[String],
+    degraded_ids: &[String],
+) -> BusErrorDisposition {
+    if mode == SessionMode::Composition && leg == Some(active) {
+        BusErrorDisposition::Surface
+    } else {
+        plan_bus_error(leg, live_capture_ids, degraded_ids)
+    }
+}
+
 /// The seam the session's bus thread routes a pipeline `Error` through. It holds
 /// the SAME `Inner` mutex the engine's own run-loop ticks lock, so a bus-error
 /// degrade and a concurrent `capture_rebind_tick` degrade are serialized by one
@@ -185,7 +199,13 @@ impl CaptureErrorRouter {
             return Some(egress_transport_error(reason));
         }
         let live = session.live_capture_ids();
-        match plan_bus_error(leg.as_deref(), &live, &session.degraded_inputs) {
+        match plan_session_bus_error(
+            session.mode,
+            &session.active,
+            leg.as_deref(),
+            &live,
+            &session.degraded_inputs,
+        ) {
             BusErrorDisposition::Surface => Some(raw_capture_error(reason)),
             BusErrorDisposition::AlreadyDegraded => None,
             BusErrorDisposition::Degrade => {
@@ -321,6 +341,31 @@ mod tests {
         assert_eq!(
             plan_bus_error(Some("hdmi"), &ids(&["usb0", "hdmi"]), &[]),
             BusErrorDisposition::Degrade,
+        );
+    }
+
+    #[test]
+    fn composition_secondary_degrades_but_primary_stays_fatal() {
+        let live = ids(&["primary", "secondary"]);
+        assert_eq!(
+            plan_session_bus_error(
+                SessionMode::Composition,
+                "primary",
+                Some("secondary"),
+                &live,
+                &[],
+            ),
+            BusErrorDisposition::Degrade,
+        );
+        assert_eq!(
+            plan_session_bus_error(
+                SessionMode::Composition,
+                "primary",
+                Some("primary"),
+                &live,
+                &[],
+            ),
+            BusErrorDisposition::Surface,
         );
     }
 

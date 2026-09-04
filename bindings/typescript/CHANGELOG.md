@@ -30,6 +30,18 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
+## [2026.9.3] — 2026-09-04 — schema 0.14.0
+
+- Added optional `start.composition` with a secondary input id, one of the six
+  `rgacompositor` PiP/PbP layout nicks, and optional bounded alpha.
+- Added the same complete composition object to `change-config` for live layout,
+  alpha, and secondary-input changes.
+- Added the conditional `composition` feature token and typed
+  `composition-unsupported` / `secondary-unavailable` capture causes.
+
+The new object remains absent for switching sessions. Consumers must gate it on
+the token emitted by the engine, not on the bindings catalog constant.
+
 ## [2026.9.2] — 2026-09-04 — schema 0.13.0
 
 - Added optional `get-capabilities.platform.converter` with the typed values

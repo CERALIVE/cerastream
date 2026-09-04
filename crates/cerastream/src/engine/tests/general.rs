@@ -219,6 +219,7 @@ fn race_start_params() -> StartParams {
         audio: None,
         video_passthrough: None,
         input_mode: None,
+        composition: None,
     }
 }
 
@@ -1492,8 +1493,8 @@ fn the_features_array_is_gated_by_the_configured_audio_backend() {
 /// Host-independent half of the gate: the filter itself, both ways.
 #[test]
 fn the_feature_catalog_is_filtered_not_reordered() {
-    let with = advertised_features(true);
-    let without = advertised_features(false);
+    let with = advertised_features(true, true);
+    let without = advertised_features(false, true);
 
     assert_eq!(with.len(), cerastream_ipc::constants::ENGINE_FEATURES.len());
     assert_eq!(without.len(), with.len() - 1);

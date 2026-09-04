@@ -173,12 +173,78 @@ pub(crate) struct RealizedCaptureLeg {
     pub elements: Vec<gst::Element>,
 }
 
+/// The live element/pad contract a capture leg feeds. Ordinary switching asks
+/// `fallbackswitch` for its next pad and sets priority; composition names one of
+/// `rgacompositor`'s two fixed request-pad indices and configures secondary alpha.
+#[derive(Clone)]
+pub(crate) enum CaptureLegTarget {
+    Switch(gst::Element),
+    Compositor {
+        element: gst::Element,
+        pad_index: u32,
+        alpha: Option<f64>,
+    },
+}
+
+impl CaptureLegTarget {
+    pub(crate) fn element(&self) -> &gst::Element {
+        match self {
+            Self::Switch(element) | Self::Compositor { element, .. } => element,
+        }
+    }
+
+    fn request_pad(&self, priority: usize) -> Result<gst::Pad, EngineError> {
+        match self {
+            Self::Switch(element) => {
+                let pad = element.request_pad_simple("sink_%u").ok_or_else(|| {
+                    EngineError::Internal("fallbackswitch denied a capture sink pad".to_string())
+                })?;
+                pad.set_property("priority", u32::try_from(priority).unwrap_or(u32::MAX));
+                Ok(pad)
+            }
+            Self::Compositor {
+                element,
+                pad_index,
+                alpha,
+            } => {
+                let name = format!("sink_{pad_index}");
+                let pad = element.request_pad_simple(&name).ok_or_else(|| {
+                    EngineError::Internal(format!("rgacompositor denied request pad {name}"))
+                })?;
+                if *pad_index == super::composition::SECONDARY_PAD_INDEX {
+                    pad.set_property("alpha", alpha.unwrap_or(1.0));
+                }
+                Ok(pad)
+            }
+        }
+    }
+
+    pub(crate) fn release_pad(&self, pad: &gst::Pad) {
+        self.element().release_request_pad(pad);
+    }
+}
+
 /// Realize a linear capture-leg spec into `pipeline` and link its tail into a fresh
 /// `fallbackswitch` sink pad (priority `index`). Rejects a spec carrying a
 /// named/dynamic pad — the discoverable capture families are all static chains.
+#[cfg(test)]
 pub(crate) fn realize_capture_leg(
     pipeline: &gst::Pipeline,
     switch: &gst::Element,
+    leg: &GraphSpec,
+    index: usize,
+) -> Result<RealizedCaptureLeg, EngineError> {
+    realize_capture_leg_into(
+        pipeline,
+        &CaptureLegTarget::Switch(switch.clone()),
+        leg,
+        index,
+    )
+}
+
+pub(crate) fn realize_capture_leg_into(
+    pipeline: &gst::Pipeline,
+    target: &CaptureLegTarget,
     leg: &GraphSpec,
     index: usize,
 ) -> Result<RealizedCaptureLeg, EngineError> {
@@ -208,16 +274,13 @@ pub(crate) fn realize_capture_leg(
     let tail = elements
         .last()
         .ok_or_else(|| EngineError::Internal("empty capture leg spec".to_string()))?;
-    let sink_pad = switch.request_pad_simple("sink_%u").ok_or_else(|| {
-        EngineError::Internal("fallbackswitch denied a capture sink pad".to_string())
-    })?;
-    sink_pad.set_property("priority", u32::try_from(index).unwrap_or(u32::MAX));
+    let sink_pad = target.request_pad(index)?;
     let tail_src = tail
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("capture leg tail has no src pad".to_string()))?;
     tail_src
         .link(&sink_pad)
-        .map_err(|e| EngineError::Internal(format!("link capture leg into switch: {e}")))?;
+        .map_err(|e| EngineError::Internal(format!("link capture leg into target: {e}")))?;
     Ok(RealizedCaptureLeg { sink_pad, elements })
 }
 
