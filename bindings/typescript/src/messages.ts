@@ -105,6 +105,11 @@ export const setBitrateResultSchema = z.object({
 });
 export type SetBitrateResult = z.infer<typeof setBitrateResultSchema>;
 
+export const requestKeyframeParamsSchema = z.object({});
+export type RequestKeyframeParams = z.infer<typeof requestKeyframeParamsSchema>;
+export const requestKeyframeResultSchema = z.object({ applied: z.literal(true) });
+export type RequestKeyframeResult = z.infer<typeof requestKeyframeResultSchema>;
+
 // ---- 5. switch-input ----
 export const switchInputParamsSchema = z.object({
 	input_id: z.string(), // device/input identifier from list-devices
@@ -286,6 +291,7 @@ export const getCapabilitiesResultSchema = z.object({
 	preview: previewAvailabilitySchema.optional(), // preview-server availability (unbound vs down)
 	network_embedded_audio: z.boolean().optional(), // engine routes network-ingest embedded audio to the mux
 	features: z.array(z.string()).optional(), // named engine features (e.g. "video-passthrough") for fail-closed negotiation
+	pixel_paths: z.literal('silicon-only').optional(),
 });
 export type GetCapabilitiesResult = z.infer<typeof getCapabilitiesResultSchema>;
 

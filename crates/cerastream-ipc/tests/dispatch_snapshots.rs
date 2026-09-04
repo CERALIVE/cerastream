@@ -196,6 +196,7 @@ impl EngineControl for ScriptedEngine {
             preview: None,
             network_embedded_audio: None,
             features: None,
+            pixel_paths: Some(cerastream_ipc::messages::PixelPaths::SiliconOnly),
         })
     }
 }

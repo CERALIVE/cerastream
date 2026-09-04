@@ -497,6 +497,21 @@ the program encoder is untouched (byte-frozen fixture). Two delivery tiers (ADR-
   [`docs/adr/ADR-0006-webrtc-preview.md`](docs/adr/ADR-0006-webrtc-preview.md) and
   [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md).
 
+RK3588 runs a silicon-only video policy. Planned graphs and elements added later
+by GStreamer bins are checked against the RK3588 factory allow-list; software
+pixel paths fail as `software-pixel-path-rejected` unless the debug-only
+`CERASTREAM_ALLOW_SOFTWARE_PIXEL=1` override is set. Its decoder ladder contains
+only `mppvideodec` / `mppjpegdec`, and `get-capabilities.pixel_paths` reports
+`silicon-only`.
+
+Preview encode now defaults to the RK3588 `mpph264enc` descriptor for both live
+and idle preview. The idle director synchronously releases that encoder before a
+stream graph is built and returns `preview-encoder-busy` if the bounded release
+cannot be acknowledged. `preview_hw_capability` remains the same platform fact.
+The additive `request-keyframe` RPC sends an all-headers upstream force-key-unit
+event to the live program encoder; passthrough sessions refuse it with the stable
+`passthrough-restart-required` prefix because they have no encoder.
+
 ## Egress spool ring (Task 29)
 
 A disk-backed bounded **spool ring** sits beside the `appsink → transport` path

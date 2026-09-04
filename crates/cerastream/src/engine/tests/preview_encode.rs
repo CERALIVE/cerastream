@@ -247,10 +247,8 @@ fn the_bitrate_write_follows_the_descriptors_own_scale() {
 
 // ---- default-off ----
 
-/// Shipped dark: a stock config resolves to software even on a platform that
-/// publishes a capability.
 #[test]
-fn the_shipped_default_is_software_on_every_platform() {
+fn the_shipped_default_requests_hardware_and_portable_profiles_stay_software() {
     init();
     for platform in [
         HardwareKind::Generic,
@@ -260,14 +258,13 @@ fn the_shipped_default_is_software_on_every_platform() {
     ] {
         let engine = Engine::new(Config::default(), platform);
         let resolution = engine.preview_encode_resolution();
-        assert!(
-            matches!(resolution.encode, PreviewEncode::X264 { .. }),
-            "{platform:?} must default to software preview"
-        );
-        assert_eq!(
-            resolution.fallback, None,
-            "{platform:?} reported a fallback"
-        );
+        assert_eq!(resolution.requested, PreviewEncodeMode::Hardware);
+        if platform == HardwareKind::Rk3588 {
+            assert_eq!(resolution.selected, Some("mpph264enc"));
+        } else {
+            assert!(matches!(resolution.encode, PreviewEncode::X264 { .. }));
+            assert_eq!(resolution.fallback, None);
+        }
     }
 }
 
@@ -291,45 +288,38 @@ async fn reload_config_writes_the_authoritative_preview_encoder_for_the_next_ses
     let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
     assert_eq!(
         engine.preview_encode_resolution().requested,
-        PreviewEncodeMode::Software,
+        PreviewEncodeMode::Hardware,
         "the engine starts on the shipped default"
     );
 
     let result: ReloadConfigResult = engine
-        .reload_config(reload(PreviewEncodeMode::Hardware))
+        .reload_config(reload(PreviewEncodeMode::Software))
         .await
         .expect("reload-config is idle-safe");
     assert_eq!(
         result.applied.preview_encode,
-        Some(PreviewEncodeMode::Hardware)
+        Some(PreviewEncodeMode::Software)
     );
 
     // The fact landed in the config the NEXT session build reads …
     assert_eq!(
         engine.cfg.lock().preview.preview_encode,
-        ConfigPreviewEncodeMode::Hardware
+        ConfigPreviewEncodeMode::Software
     );
     // … and that build resolves the REQUESTED encoder, honouring or falling back
     // according to what this host actually has installed.
     let resolution = engine.preview_encode_resolution();
-    assert_eq!(resolution.requested, PreviewEncodeMode::Hardware);
-    if resolution.is_hardware() {
-        assert_eq!(resolution.fallback, None);
-    } else {
-        assert!(
-            resolution.fallback.is_some(),
-            "a hardware request that did not resolve to hardware MUST say why"
-        );
-    }
+    assert_eq!(resolution.requested, PreviewEncodeMode::Software);
+    assert!(matches!(resolution.encode, PreviewEncode::X264 { .. }));
 
     // And it is reversible on the same idle-safe surface.
     engine
-        .reload_config(reload(PreviewEncodeMode::Software))
+        .reload_config(reload(PreviewEncodeMode::Hardware))
         .await
         .expect("reload-config is idle-safe");
     assert_eq!(
         engine.cfg.lock().preview.preview_encode,
-        ConfigPreviewEncodeMode::Software
+        ConfigPreviewEncodeMode::Hardware
     );
 }
 

@@ -67,6 +67,50 @@ fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
 }
 
 impl Engine {
+    fn realize_transcode_tail(
+        &self,
+        tail: &cerastream_core::graph::GraphSpec,
+        profile: cerastream_core::graph::PlatformProfile,
+        video: cerastream_core::graph::VideoCodec,
+    ) -> Result<
+        (
+            RealizedGraph,
+            Option<cerastream_core::graph::Rk3588PipelineAudit>,
+        ),
+        EngineError,
+    > {
+        let realized =
+            RealizedGraph::realize(tail).map_err(|error| map_graph_error(error, profile, video))?;
+        let audit = (self.platform == cerastream_hal::HardwareKind::Rk3588)
+            .then(|| cerastream_core::graph::Rk3588PipelineAudit::install(realized.pipeline()));
+        Ok((realized, audit))
+    }
+
+    fn prepare_preview_tail(
+        &self,
+        tail: &mut cerastream_core::graph::GraphSpec,
+    ) -> Result<
+        (
+            Option<tokio::sync::broadcast::Sender<cerastream_core::preview::PreviewEvent>>,
+            super::preview_encode::PreviewEncodeResolution,
+        ),
+        EngineError,
+    > {
+        let publisher = self.preview_publisher.get().cloned();
+        let preview_encode = self
+            .preview_encode_resolution()
+            .attached(publisher.is_some());
+        if publisher.is_some() {
+            splice_preview(tail, &preview_encode.leg_spec(self.platform))
+                .map_err(|error| EngineError::Internal(format!("preview leg splice: {error}")))?;
+        }
+        if self.platform == cerastream_hal::HardwareKind::Rk3588 {
+            cerastream_core::graph::audit_rk3588_graph(tail)
+                .map_err(|error| EngineError::ParamsInvalid(error.to_string()))?;
+        }
+        Ok((publisher, preview_encode))
+    }
+
     pub(super) fn build_transcode_session(
         &self,
         params: &StartParams,
@@ -102,19 +146,10 @@ impl Engine {
         // off the raw video feeding the program encoder — independent of the egress
         // `video` codec (Gap 12). Splice can only fail without a program encoder,
         // which the tail always has, so a failure is a real internal error.
-        let preview_publisher = self.preview_publisher.get().cloned();
-        let previewing = preview_publisher.is_some();
-        // Read ONCE, here: the resolved element is baked into the graph below, so
-        // a `reload-config` that arrives mid-stream lands on the NEXT session.
-        let preview_encode = self.preview_encode_resolution().attached(previewing);
-        if previewing {
-            splice_preview(&mut tail, &preview_encode.leg_spec(self.platform))
-                .map_err(|e| EngineError::Internal(format!("preview leg splice: {e}")))?;
-        }
+        let (preview_publisher, preview_encode) = self.prepare_preview_tail(&mut tail)?;
         let bitrate_unit = encoder_bitrate_unit(base);
         let bitrate_property = encoder_bitrate_property(self.platform, video);
-        let realized =
-            RealizedGraph::realize(&tail).map_err(|e| map_graph_error(e, profile, video))?;
+        let (realized, pixel_audit) = self.realize_transcode_tail(&tail, profile, video)?;
         let pipeline = realized.pipeline().clone();
         let encoder = realized
             .encoder()
@@ -210,6 +245,7 @@ impl Engine {
                     legs.len(),
                     audio_branch,
                     Some(codec_cell),
+                    self.platform,
                 ) {
                     Ok(pad) => legs.push(passive_leg(source_kind.as_str().to_string(), pad)),
                     Err(e) => eprintln!(
@@ -265,7 +301,14 @@ impl Engine {
                 ));
             }
             for (id, pattern) in [LEG_A, LEG_B] {
-                let pad = build_leg(&pipeline, &switch, &caps, legs.len(), pattern)?;
+                let pad = build_leg(
+                    &pipeline,
+                    &switch,
+                    &caps,
+                    legs.len(),
+                    pattern,
+                    self.platform,
+                )?;
                 legs.push(passive_leg(id.to_string(), pad));
             }
             let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
@@ -347,7 +390,8 @@ impl Engine {
             audio_backend,
         )?;
 
-        let session = Session {
+        preview_encode.report();
+        Ok(Session {
             pipeline,
             mode: SessionMode::transcode(composition.is_some()),
             switch,
@@ -396,9 +440,8 @@ impl Engine {
             degraded_inputs: degraded,
             rebind,
             preview_encode,
-        };
-        session.preview_encode.report();
-        Ok(session)
+            pixel_audit,
+        })
     }
 
     /// Resolve and attach the program audio branch into `mux` per the wire

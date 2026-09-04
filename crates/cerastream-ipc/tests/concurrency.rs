@@ -124,6 +124,7 @@ impl EngineControl for NoopEngine {
             preview: None,
             network_embedded_audio: None,
             features: None,
+            pixel_paths: None,
         })
     }
 }

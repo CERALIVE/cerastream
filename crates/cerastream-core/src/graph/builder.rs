@@ -339,6 +339,9 @@ fn build_probed_inner(
         }
     }
 
+    if platform == PlatformProfile::Rk3588 {
+        super::silicon::audit_rk3588_graph(&g)?;
+    }
     Ok(g)
 }
 
@@ -432,7 +435,9 @@ pub fn build_capture_leg(
             _ => {}
         }
         s.push(norm.converter_element());
-        s.push(ElementSpec::new("videoscale"));
+        if norm.converter == "videoconvert" {
+            s.push(ElementSpec::new("videoscale"));
+        }
         s.push(ElementSpec::new("videorate"));
         s.caps(norm.out_caps);
         s.push(pqueue());

@@ -35,10 +35,11 @@ use cerastream_ipc::messages::{
     InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
     PlatformConverter, PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode,
     PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadApplies,
-    ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
-    SetBitrateResult, SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
-    SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult,
-    SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
+    ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult,
+    RequestKeyframeResult, SetBitrateParams, SetBitrateResult, SrtConfig, StartParams, StartResult,
+    StopParams, StopResult, StreamState, SubscribeEventsParams, SubscribeEventsResult,
+    SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough,
+    VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 
@@ -431,6 +432,9 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         },
     );
 
+    e.method_params("request-keyframe", &serde_json::json!({}));
+    e.method_result("request-keyframe", &RequestKeyframeResult { applied: true });
+
     // ---- 5. switch-input ----
     e.method_params(
         "switch-input",
@@ -564,6 +568,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             }),
             network_embedded_audio: None,
             features: Some(vec!["video-passthrough".into(), "composition".into()]),
+            pixel_paths: Some(cerastream_ipc::messages::PixelPaths::SiliconOnly),
         },
     );
 
@@ -625,8 +630,8 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
 
     let count = e.finish();
 
-    // 2 hello + 21 method (10×2 + 1 get-capabilities result, incl. additive switch-audio + change-config) + 9 events (additive audio-level, config-change) + 3 envelopes = 35.
-    assert_eq!(count, 35, "fixture corpus count drifted");
+    // 2 hello + 23 method (11×2 + 1 get-capabilities result) + 9 events + 3 envelopes = 37.
+    assert_eq!(count, 37, "fixture corpus count drifted");
 }
 
 #[test]

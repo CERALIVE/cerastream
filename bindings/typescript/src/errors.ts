@@ -162,6 +162,8 @@ export const captureCauseSchema = z.enum([
 	'no_signal',
 	'device_busy',
 	'no_silicon_converter',
+	'decoder-unavailable',
+	'software-pixel-path-rejected',
 	'composition-unsupported',
 	'secondary-unavailable',
 ]);

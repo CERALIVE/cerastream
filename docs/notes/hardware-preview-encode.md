@@ -1,7 +1,7 @@
-# Hardware preview encode (live branch)
+# Hardware preview encode
 
-**Status:** shipped, **off by default**. Live preview branch only — the idle
-preview pipeline is deliberately unchanged (see §6).
+**Status:** shipped as the RK3588 default for both live and idle preview. The idle
+pipeline releases its encoder synchronously before stream graph construction.
 
 The preview branch encodes a 640×360 copy of the tapped program video. That
 encode has always been software `x264enc`: cheap, portable, and correct on every
@@ -17,12 +17,12 @@ WebRTC tier's no-re-encode contract.
 
 ```toml
 [preview]
-preview_encode = "software"   # default; "hardware" opts in
+preview_encode = "hardware"   # default; "software" remains an explicit override
 ```
 
 - **Persistent fact:** `PreviewConfig::preview_encode`
   (`crates/cerastream-core/src/config/preview.rs`). Absent from an old config ⇒
-  `software`, via serde default. An unknown token is a typed parse error, never a
+  `hardware`, via serde default. An unknown token is a typed parse error, never a
   silent default.
 - **Mutation:** the additive `preview_encode` field on **`reload-config`**
   (`crates/cerastream-ipc/src/messages/reload_config.rs`). Absent ⇒ unchanged.
@@ -142,19 +142,16 @@ same code path a board with a mismatched plugin package takes. No mocks.
 
 ---
 
-## 6. Follow-up: idle preview
+## 6. Idle preview lease
 
-The idle preview pipeline (`preview/idle.rs`) stays **software** this iteration.
-`preview_encode` does not reach it.
-
-The reason is contention, not effort: the idle pipeline runs while the engine is
-NOT streaming, and a board with exactly one spare encode session should not have
-the idle path holding it when a stream starts. Wiring idle needs a
-release-on-stream-start handshake with the same lease discipline the audio meter
-uses (ADR-0007) — that is the follow-up, and it is not a config change.
-
-Its hardware arm does honour declared properties, so it can never become the
-bare-element trap the live branch had.
+On RK3588 the idle pipeline uses the same HAL descriptor and `mpph264enc` property
+set as the live branch. `SharedPreviewLeg::enter_session` claims session mode first,
+then drives the idle pipeline to NULL and waits for the bounded acknowledgement
+before `build_session` may open the program graph. A missed acknowledgement fails
+the start as `preview-encoder-busy`; it never races two encoder owners. Stop and
+failed-start paths call `leave_session`, which reacquires idle preview only after
+the stream pipeline has released its resources. This is the acknowledged handoff
+shape established by ADR-0007, applied to the video encoder lease.
 
 ---
 

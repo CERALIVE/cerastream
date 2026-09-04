@@ -13,6 +13,9 @@ pub enum GraphError {
     #[error("unsupported combination: {0}")]
     Unsupported(String),
 
+    #[error("software-pixel-path-rejected: RK3588 graph contains factory '{factory}'")]
+    SoftwarePixelPathRejected { factory: String },
+
     #[error(
         "audio.backend='{backend}' requires GStreamer element factory '{factory}', but it is not installed"
     )]

@@ -188,6 +188,7 @@ impl EngineControl for DemoEngine {
             preview: None,
             network_embedded_audio: None,
             features: None,
+            pixel_paths: None,
         })
     }
 }

@@ -45,6 +45,7 @@ signal-hook = "0.4"
 # API features for the device image ABI).
 gstreamer = { version = "0.25", features = ["v1_22"] }
 gstreamer-app = { version = "0.25", features = ["v1_22"] }
+gstreamer-video.workspace = true
 # The IPC server is async (Tokio); the bin owns the runtime that serves control.sock.
 tokio = { workspace = true }
 async-trait = "0.1"

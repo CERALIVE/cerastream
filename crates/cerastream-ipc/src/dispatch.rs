@@ -258,6 +258,15 @@ pub async fn handle_method(
                 .and_then(to_value)
                 .map(Dispatch::Reply)
         }
+        "request-keyframe" => {
+            let _: Option<serde_json::Map<String, Value>> = optional(params)?;
+            engine
+                .request_keyframe()
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
         "change-config" => {
             let p: ChangeConfigParams = required(params)?;
             if p.is_empty() {
@@ -361,8 +370,8 @@ mod tests {
     use crate::messages::{
         AppliedBitrate, BalancerAlgorithm, BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult,
         InputMode, ListDevicesResult, PlatformCaps, PreviewSessionResult, PreviewTier,
-        PreviewTransport, ReloadConfigResult, SetBitrateResult, StartResult, StopResult,
-        StreamState, SwitchAudioResult, SwitchInputResult, VideoSourceCap,
+        PreviewTransport, ReloadConfigResult, RequestKeyframeResult, SetBitrateResult, StartResult,
+        StopResult, StreamState, SwitchAudioResult, SwitchInputResult, VideoSourceCap,
     };
     use async_trait::async_trait;
     use serde_json::json;
@@ -420,6 +429,9 @@ mod tests {
                 bitrate_control: None,
                 reason: None,
             })
+        }
+        async fn request_keyframe(&self) -> Result<RequestKeyframeResult, EngineError> {
+            Ok(RequestKeyframeResult { applied: true })
         }
         async fn switch_input(
             &self,
@@ -498,6 +510,7 @@ mod tests {
                 preview: None,
                 network_embedded_audio: None,
                 features: None,
+                pixel_paths: None,
             })
         }
     }

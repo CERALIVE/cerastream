@@ -69,6 +69,10 @@ pub(crate) fn h265parse() -> ElementSpec {
     ElementSpec::new("h265parse").prop("config-interval", "-1")
 }
 
+pub(crate) fn aac_decoder() -> ElementSpec {
+    ElementSpec::new("avdec_aac")
+}
+
 pub(crate) fn nvvidconv_im() -> ElementSpec {
     ElementSpec::new("nvvidconv").prop("interpolation-method", "5")
 }

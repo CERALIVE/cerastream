@@ -20,6 +20,7 @@ pub mod normalization;
 pub mod registry;
 pub mod render;
 pub mod signature;
+pub mod silicon;
 pub mod spec;
 pub(crate) mod templates;
 
@@ -46,6 +47,9 @@ pub use normalization::LegNormalization;
 pub use registry::RoleRegistry;
 pub use render::render_launch_string;
 pub use signature::{GraphSignature, SigEdge, SigNode};
+#[cfg(feature = "gst")]
+pub use silicon::Rk3588PipelineAudit;
+pub use silicon::{audit_rk3588_factory, audit_rk3588_graph, RK3588_PIXEL_FACTORIES};
 pub use spec::{
     video_encoder_factory, AudioCodec, ElementSpec, EncodeSpec, Framerate, GraphSpec, Link,
     Overrides, PlatformProfile, Resolution, Role, SourceKind, VideoCodec,

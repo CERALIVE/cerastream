@@ -71,8 +71,24 @@ pub fn build_idle_preview_spec(
     decoder: Option<&str>,
     opts: &IdlePreviewSpec,
 ) -> GraphSpec {
-    let out_caps = format!("video/x-raw,width={},height={}", opts.width, opts.height);
-    let mut g = build_capture_leg(source, decoder, &LegNormalization::software(&out_caps));
+    let hardware = matches!(&opts.encode, PreviewEncode::Hardware { .. });
+    let out_caps = format!(
+        "video/x-raw,width={},height={}{}",
+        opts.width,
+        opts.height,
+        if hardware { ",format=NV12" } else { "" }
+    );
+    let normalization = if hardware {
+        LegNormalization {
+            converter: "rgaconvert",
+            converter_properties: &[],
+            source_io_mode: Some("dmabuf"),
+            out_caps: &out_caps,
+        }
+    } else {
+        LegNormalization::software(&out_caps)
+    };
+    let mut g = build_capture_leg(source, decoder, &normalization);
     // `build_capture_leg` terminates in its tail queue; append the encode chain
     // onto it. (The leg is a static linear chain, so the last element is the tail.)
     let tail = g.elements.len() - 1;
@@ -224,6 +240,42 @@ mod tests {
             .find(|e| e.factory == "appsink")
             .expect("idle preview must terminate in an appsink");
         assert_eq!(sink.name.as_deref(), Some("appsink"));
+    }
+
+    #[test]
+    fn rk3588_idle_preview_defaults_to_hardware_without_software_pixel_elements() {
+        let source = SourceSpec::build(InputKind::Mjpeg {
+            device: Some("/dev/video1".to_string()),
+            resolution: None,
+            framerate: None,
+        });
+        let options = IdlePreviewSpec {
+            encode: PreviewEncode::Hardware {
+                factory: "hardware-preview-encoder".to_string(),
+                properties: vec![("gop".to_string(), "15".to_string())],
+            },
+            ..IdlePreviewSpec::default()
+        };
+
+        let graph = build_idle_preview_spec(&source, Some("mppjpegdec"), &options);
+
+        assert!(graph
+            .elements
+            .iter()
+            .any(|element| element.factory == "hardware-preview-encoder"));
+        assert!(graph
+            .elements
+            .iter()
+            .any(|element| element.factory == "rgaconvert"));
+        for banned in ["videoconvert", "videoscale", "x264enc", "jpegdec"] {
+            assert!(
+                !graph
+                    .elements
+                    .iter()
+                    .any(|element| element.factory == banned),
+                "RK3588 idle preview must not contain {banned}"
+            );
+        }
     }
 
     #[test]

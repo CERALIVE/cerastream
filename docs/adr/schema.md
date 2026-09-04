@@ -330,6 +330,14 @@ that while `applied` still echoes the request (existing fields keep their exact
 semantics). On a transcode session the change is applied and `bitrate_control` is
 absent or `"encoder"`. Legacy consumers ignore the new fields.
 
+### 4b. `request-keyframe` — client → server (request/response)
+
+Requests an immediate keyframe from the running program encoder. The engine sends
+an upstream force-key-unit event to the encoder sink pad with `all_headers=true`.
+The method takes `{}` and returns `{ applied: true }`. A passthrough session has no
+encoder and refuses the request as `cerastream.params.invalid` with the stable
+`passthrough-restart-required:` prefix.
+
 ### 5. `switch-input` — client → server (request/response)
 
 Switch the active capture source (wraps `fallbackswitch` `active-pad` in manual
@@ -608,6 +616,7 @@ export const getCapabilitiesResultSchema = z.object({
   }).optional(),
   network_embedded_audio: z.boolean().optional(),       // additive: engine routes network-ingest embedded audio to the mux
   features: z.array(z.string()).optional(),             // additive (0.5.0): named engine features for fail-closed negotiation, incl. trial-gated "composition"
+  pixel_paths: z.literal("silicon-only").optional(),    // additive (0.15.0): RK3588 rejects software pixel factories
 });
 ```
 
@@ -660,6 +669,12 @@ a legacy producer, capability UNKNOWN (never assume `false`); `false` ⇒ this b
 publishes none, so the toggle must not be offered; `true` ⇒ it does. It is
 independent of whether any session is currently realizing it — that is
 `status.preview_encoder_realized`, a session-scoped fact on a different channel.
+
+`pixel_paths:"silicon-only"` is emitted only for RK3588. It states that both the
+planned `GraphSpec` and elements added dynamically inside realized bins are audited
+against the RK3588 factory policy. A rejected factory fails with the stable
+`software-pixel-path-rejected` reason; `CERASTREAM_ALLOW_SOFTWARE_PIXEL=1` is the
+debug-only escape hatch.
 
 The additive `latency_range` (continuous min/default/max, ms) advertises the
 device-side SRT receive-latency control — CeraUI renders it as a slider wired to
@@ -1127,6 +1142,7 @@ pinned by the bindings impl (Task 31).
 | `0.12.0` | Typed capture-probe causes on both existing error surfaces, additive and old-consumer-safe. Runtime events keep `code:"capture_video_error"` and may carry `capture_cause:"negotiation_failed"\|"no_signal"\|"device_busy"`; no `ProcessErrorCode` member was added because an old binding's closed enum would reject and drop the whole event. A rejected `start` keeps `error.data.code:"cerastream.params.invalid"` and adds `capture_causes:[{device,cause}]`. The binding retains the full data object on `CerastreamRpcError.data` and exposes `captureCauses()`. A 0.11.0-shaped Zod consumer strips the new event field and ignores the new RPC detail without dropping either envelope. |
 | `0.13.0` | Audio-backend control and capability reporting plus the RK3588 converter seam, additive: `start.audio.backend` (`alsa\|pipewire`) is a per-session override whose absence delegates to persisted TOML; `reload-config.audio.backend` persists for the next session and replies with optional `applies:"next-session"`; `get-capabilities.audio_backends` reports `{supported,active}` from graph-factory availability and the effective config. `get-capabilities.platform.converter` reports `librga`, `v4l2-rga2`, or `none`, and capture causes add `no_silicon_converter`. The backend-bound device monitor is restartable and registry-reseeding, so monitor enumeration and graph construction consume the same resolved backend. Typed unavailable-backend behavior and both no-fallback rules are unchanged. |
 | `0.14.0` | RK3588 composition mode, additive: optional `start.composition = {secondary_input_id,layout,alpha?}` selects one primary plus one secondary capture leg feeding `rgacompositor`; `change-config.composition` replaces that complete object, applying layout/alpha as live property writes and routing a changed secondary id through capture-leg rebind. Layout is closed over the element's six usable PiP/PbP enum nicks; `custom` is not exposed without a geometry contract. `get-capabilities.features` gains the conditional `composition` token only after a real NULL→READY trial succeeds. Typed start refusals add `composition-unsupported` and `secondary-unavailable` to the existing capture-cause detail while retaining `cerastream.params.invalid`. |
+| `0.15.0` | RK3588 silicon-only policy and forced-IDR control, additive: `request-keyframe` returns `{applied:true}` after sending an all-headers upstream force-key-unit event, with passthrough refusal in the `passthrough-restart-required` class; `get-capabilities.pixel_paths` may report `silicon-only`; capture causes add `decoder-unavailable` and `software-pixel-path-rejected`. RK3588 preview encode defaults to hardware for idle and live graphs, with a bounded release-on-stream-start lease. |
 
 ---
 

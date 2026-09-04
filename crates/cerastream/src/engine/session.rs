@@ -422,6 +422,7 @@ impl Engine {
             // A passthrough graph re-encodes nothing, so it splices no preview leg
             // at all — the resolution is the inert software default.
             preview_encode: self.preview_encode_resolution(),
+            pixel_audit: None,
         })
     }
 }

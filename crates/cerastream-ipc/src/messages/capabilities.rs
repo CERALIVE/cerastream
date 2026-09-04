@@ -18,6 +18,12 @@ pub enum PlatformConverter {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PixelPaths {
+    #[serde(rename = "silicon-only")]
+    SiliconOnly,
+}
+
 /// Audio-capture backends this image can realize and the backend the effective
 /// configuration currently selects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +216,8 @@ pub struct GetCapabilitiesResult {
     /// treat as "no new features" and keep the exact legacy payload behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_paths: Option<PixelPaths>,
 }
 
 #[cfg(test)]

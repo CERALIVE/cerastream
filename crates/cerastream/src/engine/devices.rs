@@ -13,7 +13,7 @@ use cerastream_ipc::constants::{COMPOSITION_FEATURE, ENGINE_FEATURES, PIPEWIRE_C
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
     AudioBackendsCaps, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, CaptureMode,
-    DeviceTransport, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps, MediaClass,
+    DeviceTransport, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps, MediaClass, PixelPaths,
     PlatformCaps, VideoSourceCap,
 };
 
@@ -406,6 +406,8 @@ impl Engine {
                 self.pipewire_capture_available(),
                 composition,
             )),
+            pixel_paths: (self.platform == cerastream_hal::HardwareKind::Rk3588)
+                .then_some(PixelPaths::SiliconOnly),
         })
     }
 

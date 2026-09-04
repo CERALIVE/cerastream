@@ -137,6 +137,9 @@ jobs:
           CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
         run: cargo nextest run --all --profile ci
 
+      - name: RK3588 templates contain no software pixel factories
+        run: python3 scripts/check_rk3588_templates.py
+
       - name: IPC conformance fixtures are current
         run: cargo test -p cerastream-ipc && git diff --exit-code bindings/typescript/fixtures/ipc/
 

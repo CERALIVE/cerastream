@@ -59,5 +59,6 @@
   "features": [
     "video-passthrough",
     "composition"
-  ]
+  ],
+  "pixel_paths": "silicon-only"
 }

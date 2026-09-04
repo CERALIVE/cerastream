@@ -17,11 +17,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PreviewEncodeMode {
-    /// Portable software `x264enc` — the default, and the only universally
-    /// available option.
-    #[default]
+    /// Portable software `x264enc` override.
     Software,
-    /// The platform's published preview encoder, when it has one.
+    /// The platform's published preview encoder, when it has one; the default.
+    #[default]
     Hardware,
 }
 
@@ -88,8 +87,8 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_is_a_lowercase_token_and_defaults_to_software() {
-        assert_eq!(PreviewEncodeMode::default(), PreviewEncodeMode::Software);
+    fn the_mode_is_a_lowercase_token_and_defaults_to_hardware() {
+        assert_eq!(PreviewEncodeMode::default(), PreviewEncodeMode::Hardware);
         assert_eq!(
             serde_json::to_value(PreviewEncodeMode::Hardware).unwrap(),
             json!("hardware")
