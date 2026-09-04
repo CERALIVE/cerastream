@@ -157,7 +157,12 @@ export const processErrorCodeSchema = z.enum([
 ]);
 export type ProcessErrorCode = z.infer<typeof processErrorCodeSchema>;
 
-export const captureCauseSchema = z.enum(['negotiation_failed', 'no_signal', 'device_busy']);
+export const captureCauseSchema = z.enum([
+	'negotiation_failed',
+	'no_signal',
+	'device_busy',
+	'no_silicon_converter',
+]);
 export type CaptureCause = z.infer<typeof captureCauseSchema>;
 
 export const captureCauseEntrySchema = z.object({

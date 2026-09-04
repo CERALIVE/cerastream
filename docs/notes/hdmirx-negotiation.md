@@ -1,9 +1,9 @@
 # Note: RK3588 HDMI-RX capture negotiation — what the receiver offers, and which converter may take it
 
-**Status:** decided and implemented (2026-09-01). The engine-side fix is the
-identity-based converter selection described in `AGENTS.md` "RK3588 HDMI NORMALIZATION
-PREFERS SAFE RGA3, FALLS BACK TO RGA2". Board evidence below was gathered on
-DEV/validation builds; the released-artifact drill is **pending release drill**.
+**Status:** historical mainline-RGA3 diagnosis retained; converter policy superseded
+by the media-island seam. The engine now prefers READY-verified `rgaconvert`, falls
+back to the exact V4L2 RGA2 identity on a pre-flip image, and fails typed when neither
+silicon path exists. Board evidence below remains the reason that fallback is exact.
 
 ## Verdict: this was a REGRESSION, not an uncovered path
 
@@ -82,17 +82,30 @@ allocated 2 dmabuf buffers out of 2 requested
 PIPELINE_EXIT=0
 ```
 
-## The engine's rule
+## Historical mainline rule and the island replacement
 
-`resolve_preferred_converter_factory` (`crates/cerastream/src/engine/capture_converter.rs`
-over the pure seam in `crates/cerastream-core/src/graph/device_selection.rs`) enumerates
-the registered V4L2 converter factories ONCE per process, reads each factory's own
-`device` property, takes the authoritative driver/card identity from `VIDIOC_QUERYCAP`,
-and enumerates that endpoint's M2M **input** side (`VIDEO_OUTPUT_MPLANE`) with
-`VIDIOC_ENUM_FMT`. It then prefers an `rga3*` card **only when that exact endpoint does
-not advertise `NV16M`**, and otherwise resolves the exact card `rga2`.
+The former selector enumerated RGA3's M2M input formats and rejected an endpoint that
+advertised NV16M. That guard is now deleted: it protected the mainline RGA3 driver,
+while the island target is `multi_rga` behind librga and does not carry that bug.
 
-Three details that are easy to get wrong:
+Current selection first runs `preflight_element` on `rgaconvert`; the NULL→READY
+transition executes the plugin's `/dev/rga` version trial. On failure, the engine
+enumerates V4L2 factories and resolves exactly `driver=rockchip-rga, card=rga2` via
+`VIDIOC_QUERYCAP`, preserving the pre-flip image path. With neither converter, it
+reports `no_silicon_converter` and never emits a software `videoconvert` graph.
+
+### Fixture impact
+
+The 64-cell `pipeline-matrix` changed **zero cells**. Its two present RK3588 capture
+cells (`rk3588__hdmirx__alsa_named` and `rk3588__usb_capture__alsa_named`) snapshot
+the legacy whole-program `graph::build` characterization path; neither contains the
+runtime capture-normalization tail. The changed seam is `build_capture_leg`, locked
+instead by `rk3588_prefers_rgaconvert_when_trial_passes`,
+`falls_back_to_v4l2_rga2_when_dev_rga_absent`, and
+`refuses_software_converter_on_rk3588`. A normal matrix run passed all 64 committed
+bytes, so no unrelated fixture was rewritten under the guise of regeneration.
+
+The historical guard depended on three details:
 
 - **The input side is `VIDEO_OUTPUT_MPLANE`.** Safety is a property of what the
   converter will ACCEPT. Enumerating the capture side answers the opposite question and
@@ -101,22 +114,19 @@ Three details that are easy to get wrong:
   reads `rockchip-rga` for BOTH endpoints, and GStreamer's `device-name` came back null
   in a standalone READY probe. Only `VIDIOC_QUERYCAP`'s `card` separates `rga3` from
   `rga2`; read driver and card from the same ioctl.
-- **The fourcc is derived, not guessed.** `V4L2_PIX_FMT_NV16M = v4l2_fourcc('N','M','1','6')`
-  — bytes `NM16`, little-endian `0x36314d4e`. Production spells it
-  `u32::from_le_bytes(*b"NM16")` with a compile-time numeric assertion.
+- **The fourcc was derived, not guessed.** `V4L2_PIX_FMT_NV16M =
+  v4l2_fourcc('N','M','1','6')` — bytes `NM16`, little-endian `0x36314d4e`.
 
-**RGA3 is NOT production-usable today, and this policy does not make it so.** On the
-current v7.2 board RGA3 still advertises `NM16`, so the selector declines it and the
-engine logs the RGA2 choice verbatim:
+On the pre-island v7.2 image RGA3 advertised `NM16`, so the former selector declined
+it and logged the RGA2 choice verbatim:
 
 ```
 capture converter selected: factory=v4l2video1convert node=/dev/video1 \
-  driver=rockchip-rga card=rga2 advertises_nv16m=false
+  driver=rockchip-rga card=rga2
 ```
 
-The RGA3 arm is forward-compatibility only: the same binary promotes RGA3 automatically
-if and when a kernel stops advertising `NM16` on its OUTPUT side. Do not read the
-preference as a claim that RGA3 works.
+That direct-RGA3 promotion arm no longer exists. `rgaconvert` is the preferred island
+path and RGA2 remains only the pre-flip compatibility path.
 
 ## Alternatives investigated and ruled out
 
@@ -140,7 +150,7 @@ Do not promote these results to production-proven until that drill runs.
 
 ## Related
 
-- `AGENTS.md` "RK3588 HDMI NORMALIZATION PREFERS SAFE RGA3, FALLS BACK TO RGA2" — the
+- `AGENTS.md` "RK3588 CAPTURE NORMALIZATION PREFERS LIBRGA, FALLS BACK TO V4L2-RGA2" — the
   implementation contract.
 - `AGENTS.md` "PREVIEW TEE vs. MPP ENCODER POOL" — a DIFFERENT RGA concern on the
   encoder side (it prevents the MPP encoder's fallback librga blit). Unchanged by this

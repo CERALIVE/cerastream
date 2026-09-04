@@ -83,7 +83,8 @@ pub fn apply_properties(element: &gst::Element, spec: &ElementSpec) -> Result<()
 ///
 /// # Errors
 /// [`GraphError::MissingElement`] when the factory is not installed,
-/// [`GraphError::ElementBuild`] when it cannot be instantiated, and
+/// [`GraphError::ElementBuild`] when it cannot be instantiated,
+/// [`GraphError::ElementPreflight`] when its NULL→READY trial fails, and
 /// [`GraphError::Property`]/[`GraphError::Caps`] from [`apply_properties`].
 pub fn preflight_element(spec: &ElementSpec) -> Result<(), GraphError> {
     preflight_probe(spec).0
@@ -118,7 +119,14 @@ fn preflight_probe(spec: &ElementSpec) -> (Result<(), GraphError>, glib::WeakRef
         }
     };
     weak.set(Some(&probe));
-    let result = apply_properties(&probe, spec);
+    let result = apply_properties(&probe, spec).and_then(|()| {
+        probe
+            .set_state(gst::State::Ready)
+            .map(|_| ())
+            .map_err(|_| GraphError::ElementPreflight {
+                factory: spec.factory.clone(),
+            })
+    });
     // The probe never joined a pipeline, so nothing else holds a reference: the
     // explicit Null plus this drop is the whole teardown.
     let _ = probe.set_state(gst::State::Null);
@@ -204,6 +212,23 @@ mod tests {
         assert!(matches!(
             preflight_element(&spec),
             Err(GraphError::MissingElement(f)) if f == "no-such-factory-xyz"
+        ));
+    }
+
+    #[test]
+    fn a_ready_state_failure_is_a_typed_preflight_rejection() {
+        // Given a source whose backing file cannot be opened,
+        init();
+        let spec =
+            ElementSpec::new("filesink").prop("location", "/proc/1/cerastream-ready-preflight");
+
+        // When its element preflight performs the READY-state trial,
+        let result = preflight_element(&spec);
+
+        // Then activation failure is typed instead of passing a class-only check.
+        assert!(matches!(
+            result,
+            Err(GraphError::ElementPreflight { factory }) if factory == "filesink"
         ));
     }
 

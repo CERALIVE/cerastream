@@ -36,6 +36,18 @@ pub(crate) enum CaptureIntent {
 
 pub(crate) const AUTO_CAPTURE_ALIASES: [&str; 2] = ["usb", "auto"];
 
+#[derive(Debug)]
+pub(crate) enum CaptureLegSpecError {
+    Engine(EngineError),
+    Unavailable(CaptureCause),
+}
+
+impl From<EngineError> for CaptureLegSpecError {
+    fn from(error: EngineError) -> Self {
+        Self::Engine(error)
+    }
+}
+
 /// Reverse-map a `start.pipeline` id onto a [`CaptureIntent`]: legacy test aliases
 /// stay the test program; `usb`/`auto` request auto format resolution; every other
 /// id must be a known [`SourceKind`] (a garbage id is a typed reject).
@@ -78,7 +90,7 @@ pub(crate) fn build_capture_leg_spec(
     kind: &InputKind,
     out_caps: &str,
     platform: HardwareKind,
-) -> Result<GraphSpec, EngineError> {
+) -> Result<GraphSpec, CaptureLegSpecError> {
     build_capture_leg_spec_with(platform, kind, out_caps, super::capture_converter::resolve)
 }
 
@@ -86,19 +98,36 @@ fn build_capture_leg_spec_with(
     platform: HardwareKind,
     kind: &InputKind,
     out_caps: &str,
-    resolve_converter: impl FnOnce(cerastream_hal::CaptureConverter) -> Result<String, EngineError>,
-) -> Result<GraphSpec, EngineError> {
+    resolve_converter: impl FnOnce(
+        cerastream_hal::CaptureNormalization,
+        Option<cerastream_hal::CaptureNormalization>,
+    ) -> Result<
+        super::capture_converter::ResolvedCaptureNormalization,
+        CaptureCause,
+    >,
+) -> Result<GraphSpec, CaptureLegSpecError> {
     let source = SourceSpec::build(kind.clone());
     let decoder = resolve_leg_decoder(kind, platform)?;
-    let hal = cerastream_hal::profile(platform).capture_normalization();
-    let converter = resolve_converter(hal.converter)?;
+    let profile = cerastream_hal::profile(platform);
+    let normalization = resolve_converter(
+        profile.capture_normalization(),
+        profile.capture_normalization_fallback(),
+    )
+    .map_err(|cause| {
+        let readiness = classify_capture_probe_outcome(CaptureProbeOutcome::NoSiliconConverter);
+        let classified = match readiness {
+            LegReadiness::Unavailable(classified) => classified,
+            LegReadiness::Playable => cause,
+        };
+        CaptureLegSpecError::Unavailable(classified)
+    })?;
     Ok(graph::build_capture_leg(
         &source,
         decoder.as_deref(),
         &LegNormalization {
-            converter: &converter,
-            converter_properties: hal.converter_properties,
-            source_io_mode: hal.source_io_mode,
+            converter: &normalization.element,
+            converter_properties: normalization.converter_properties,
+            source_io_mode: normalization.source_io_mode,
             out_caps,
         },
     ))
@@ -109,10 +138,17 @@ pub(crate) fn build_capture_leg_spec_with_converter_probe(
     kind: &InputKind,
     out_caps: &str,
     platform: HardwareKind,
+    rgaconvert_ready: bool,
     probe: &[graph::ProbedConverter],
-) -> Result<GraphSpec, EngineError> {
-    build_capture_leg_spec_with(platform, kind, out_caps, |selection| {
-        super::capture_converter::resolve_from_probe(selection, probe)
+) -> Result<GraphSpec, CaptureCause> {
+    build_capture_leg_spec_with(platform, kind, out_caps, |preferred, fallback| {
+        super::capture_converter::resolve_from_probe(preferred, fallback, rgaconvert_ready, probe)
+    })
+    .map_err(|error| match error {
+        CaptureLegSpecError::Unavailable(cause) => cause,
+        CaptureLegSpecError::Engine(error) => {
+            panic!("test converter probe reached an unrelated engine error: {error}")
+        }
     })
 }
 
@@ -260,26 +296,46 @@ pub(crate) fn probe_capture_leg_spec(
         gst::MessageView::Error(error) => Some(error),
         _ => None,
     });
-    let readiness = classify_capture_probe_outcome(reached_playing, sample_received, error);
+    let readiness = classify_capture_probe_outcome(CaptureProbeOutcome::Pipeline {
+        reached_playing,
+        sample_received,
+        error,
+    });
     let _ = pipeline.set_state(gst::State::Null);
     Ok(readiness)
 }
 
-pub(crate) fn classify_capture_probe_outcome(
-    reached_playing: bool,
-    sample_received: bool,
-    error: Option<&gst::message::Error>,
-) -> LegReadiness {
-    if sample_received {
-        return LegReadiness::Playable;
-    }
-    if let Some(error) = error {
-        return LegReadiness::Unavailable(classify_capture_probe_error(error));
-    }
-    if reached_playing {
-        LegReadiness::Unavailable(CaptureCause::NoSignal)
-    } else {
-        LegReadiness::Unavailable(CaptureCause::NegotiationFailed)
+pub(crate) enum CaptureProbeOutcome<'a> {
+    Pipeline {
+        reached_playing: bool,
+        sample_received: bool,
+        error: Option<&'a gst::message::Error>,
+    },
+    NoSiliconConverter,
+}
+
+pub(crate) fn classify_capture_probe_outcome(outcome: CaptureProbeOutcome<'_>) -> LegReadiness {
+    match outcome {
+        CaptureProbeOutcome::NoSiliconConverter => {
+            LegReadiness::Unavailable(CaptureCause::NoSiliconConverter)
+        }
+        CaptureProbeOutcome::Pipeline {
+            sample_received: true,
+            ..
+        } => LegReadiness::Playable,
+        CaptureProbeOutcome::Pipeline {
+            error: Some(error), ..
+        } => LegReadiness::Unavailable(classify_capture_probe_error(error)),
+        CaptureProbeOutcome::Pipeline {
+            reached_playing: true,
+            sample_received: false,
+            error: None,
+        } => LegReadiness::Unavailable(CaptureCause::NoSignal),
+        CaptureProbeOutcome::Pipeline {
+            reached_playing: false,
+            sample_received: false,
+            error: None,
+        } => LegReadiness::Unavailable(CaptureCause::NegotiationFailed),
     }
 }
 
@@ -323,7 +379,7 @@ impl CaptureLegBuild<'_> {
 pub(crate) fn capture_leg_spec(
     build: &CaptureLegBuild,
     device: &DiscoveredDevice,
-) -> Result<GraphSpec, EngineError> {
+) -> Result<GraphSpec, CaptureLegSpecError> {
     let kind = super::held_devices::leg_input_kind(build, device)?;
     build_capture_leg_spec(&kind, build.out_caps, build.platform)
 }

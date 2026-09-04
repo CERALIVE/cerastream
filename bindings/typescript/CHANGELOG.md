@@ -30,6 +30,15 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
+## [2026.9.2] — 2026-09-04 — schema 0.13.0
+
+- Added optional `get-capabilities.platform.converter` with the typed values
+  `"librga"`, `"v4l2-rga2"`, and `"none"`.
+- Added `"no_silicon_converter"` to the typed capture-probe cause vocabulary.
+
+Both additions complete the already-staged schema 0.13.0 line and are additive:
+older consumers strip the field/cause detail without losing the enclosing response.
+
 ## [2026.9.1] — 2026-09-01 — schema 0.13.0
 
 - Added optional `start.audio.backend` (`"alsa" | "pipewire"`) as a per-session

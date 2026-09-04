@@ -161,6 +161,7 @@ impl EngineControl for DemoEngine {
                 max_resolution: "1920x1080".into(),
                 hardware_kind: None,
                 source: None,
+                converter: None,
             },
             encoder: EncoderCaps {
                 codecs: vec!["h265".into(), "h264".into()],

@@ -7,6 +7,17 @@ use serde::{Deserialize, Serialize};
 
 use super::AudioBackendWire;
 
+/// Capture converter selected for this platform on the running image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlatformConverter {
+    #[serde(rename = "librga")]
+    Librga,
+    #[serde(rename = "v4l2-rga2")]
+    V4l2Rga2,
+    #[serde(rename = "none")]
+    None,
+}
+
 /// Audio-capture backends this image can realize and the backend the effective
 /// configuration currently selects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +49,11 @@ pub struct PlatformCaps {
     /// legacy producer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Additive: the silicon capture converter selected by the running image.
+    /// `none` means no platform converter is available; it never authorizes an
+    /// RK3588 software-conversion fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converter: Option<PlatformConverter>,
 }
 
 /// Tier-3 bitrate range (`bitrateRangeCapsSchema`). `unit` is the wire string
@@ -194,4 +210,27 @@ pub struct GetCapabilitiesResult {
     /// treat as "no new features" and keep the exact legacy payload behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<String>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_converter_wire_values_are_stable() {
+        // Given every converter capability variant,
+        let cases = [
+            (PlatformConverter::Librga, "librga"),
+            (PlatformConverter::V4l2Rga2, "v4l2-rga2"),
+            (PlatformConverter::None, "none"),
+        ];
+
+        // When each value is serialized, Then its public string is exact.
+        for (converter, expected) in cases {
+            assert_eq!(
+                serde_json::to_value(converter).expect("serialize"),
+                expected
+            );
+        }
+    }
 }

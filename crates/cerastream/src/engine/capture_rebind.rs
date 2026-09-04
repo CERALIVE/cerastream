@@ -155,7 +155,13 @@ impl Engine {
                 None => ProbedCaptureLeg::Unavailable(CaptureCause::NoSignal),
             });
         }
-        let spec = bus_error::named_capture_leg_spec(build, device)?;
+        let spec = match bus_error::named_capture_leg_spec(build, device) {
+            Ok(spec) => spec,
+            Err(super::capture::CaptureLegSpecError::Unavailable(cause)) => {
+                return Ok(ProbedCaptureLeg::Unavailable(cause));
+            }
+            Err(super::capture::CaptureLegSpecError::Engine(error)) => return Err(error),
+        };
         match probe_capture_leg_spec(&spec, timeout)? {
             LegReadiness::Unavailable(cause) => Ok(ProbedCaptureLeg::Unavailable(cause)),
             LegReadiness::Playable => {
@@ -200,7 +206,9 @@ impl Engine {
                 }
                 Ok(ProbedCaptureLeg::Unavailable(cause)) => outcomes.push(match cause {
                     CaptureCause::NoSignal => CaptureLegOutcome::signal_less(device.id.clone()),
-                    CaptureCause::NegotiationFailed | CaptureCause::DeviceBusy => {
+                    CaptureCause::NegotiationFailed
+                    | CaptureCause::DeviceBusy
+                    | CaptureCause::NoSiliconConverter => {
                         CaptureLegOutcome::unavailable(device.id.clone(), cause)
                     }
                 }),

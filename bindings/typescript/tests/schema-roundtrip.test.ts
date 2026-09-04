@@ -450,6 +450,7 @@ describe('0.4.0 additive active_encode status + preview availability', () => {
 				supports_h265: true,
 				hardware_accelerated: true,
 				max_resolution: '1920x1080',
+				converter: 'librga',
 			},
 			encoder: {
 				codecs: ['h264', 'h265'],
@@ -459,6 +460,7 @@ describe('0.4.0 additive active_encode status + preview availability', () => {
 			preview: { enabled: true, port: 9997, bound: true },
 		});
 		expect(parsed.preview).toEqual({ enabled: true, port: 9997, bound: true });
+		expect(parsed.platform.converter).toBe('librga');
 		expect(getCapabilitiesResultSchema.parse(parsed)).toEqual(parsed);
 	});
 

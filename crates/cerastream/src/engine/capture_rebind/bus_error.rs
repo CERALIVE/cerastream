@@ -36,10 +36,10 @@ use parking_lot::Mutex;
 
 use cerastream_core::graph::GraphSpec;
 use cerastream_core::sources::DiscoveredDevice;
-use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::Event;
 
-use crate::engine::capture::{capture_leg_spec, CaptureLegBuild};
+use crate::engine::capture::{capture_leg_spec, CaptureLegBuild, CaptureLegSpecError};
 use crate::engine::capture_resilience::capture_degraded_notice;
 use crate::engine::{Inner, Session};
 
@@ -60,7 +60,7 @@ pub(crate) fn capture_leg_element_name(leg_id: &str, index: usize) -> String {
 pub(crate) fn named_capture_leg_spec(
     build: &CaptureLegBuild,
     device: &DiscoveredDevice,
-) -> Result<GraphSpec, EngineError> {
+) -> Result<GraphSpec, CaptureLegSpecError> {
     let mut leg = capture_leg_spec(build, device)?;
     name_capture_leg_elements(&mut leg, &device.id);
     Ok(leg)

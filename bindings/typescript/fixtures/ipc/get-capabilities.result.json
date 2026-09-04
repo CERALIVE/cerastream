@@ -4,7 +4,8 @@
     "hardware_accelerated": true,
     "max_resolution": "1920x1080",
     "hardware_kind": "rk3588",
-    "source": "detected"
+    "source": "detected",
+    "converter": "librga"
   },
   "encoder": {
     "codecs": [

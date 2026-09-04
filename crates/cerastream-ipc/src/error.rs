@@ -159,6 +159,7 @@ pub enum CaptureCause {
     NegotiationFailed,
     NoSignal,
     DeviceBusy,
+    NoSiliconConverter,
 }
 
 /// One capture device and the typed reason its start probe rejected it.

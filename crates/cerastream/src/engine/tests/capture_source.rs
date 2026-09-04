@@ -12,7 +12,7 @@ use cerastream_core::sources::{
 };
 use cerastream_hal::{DecoderCodec, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
-use cerastream_ipc::error::EngineError;
+use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::messages::{AudioConfig, CaptureCap, CaptureDeviceKind, MediaClass};
 
 use crate::engine::devices::{map_devices_with, no_deliverable_verdict};
@@ -572,53 +572,36 @@ fn uvc_input_kind_omits_the_selector_when_the_device_has_no_vendor_product() {
     );
 }
 
-/// The 4K59.94 defect this locks: an RK3588 HDMI leg used to normalize through a
-/// software `videoconvert` to I420, so every frame was colour-converted on the
-/// CPU and then converted AGAIN inside `mpph26xenc` to its native NV12. Measured
-/// on a Rock 5B+ against a 59.9 fps capture ceiling that shape delivered under
-/// 8 fps; RGA on dmabuf straight to NV12 delivered 51.3.
-///
-/// Asserting the built leg, not the resolved `InputKind`: a correct `InputKind`
-/// coexisted with the wrong graph for a whole prior fix attempt on this repo.
 #[test]
-fn an_rk3588_capture_leg_converts_in_hardware_straight_to_the_encoder_format() {
+fn rk3588_prefers_rgaconvert_when_trial_passes() {
+    // Given the island converter passes its READY-state trial,
     let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
-    assert!(
-        out.contains("format=NV12"),
-        "RK3588 legs must present the `mpp*` encoders' native format: {out}"
-    );
-
-    let probe = [graph::ProbedConverter {
+    let fallback_probe = [graph::ProbedConverter {
         factory: "v4l2video1convert".to_string(),
         node: "/dev/video1".to_string(),
         driver: "rockchip-rga".to_string(),
         card: "rga2".to_string(),
-        advertises_nv16m: false,
     }];
+
+    // When the production RK3588 normalization is selected,
     let leg = crate::engine::capture::build_capture_leg_spec_with_converter_probe(
         &InputKind::HdmiV4l2 {
             device: "/dev/video0".to_string(),
         },
         &out,
         HardwareKind::Rk3588,
-        &probe,
+        true,
+        &fallback_probe,
     )
     .expect("rk3588 hdmi leg builds");
+
+    // Then librga is preferred even though the legacy RGA2 endpoint is present.
     let factories: Vec<&str> = leg.elements.iter().map(|e| e.factory.as_str()).collect();
+    assert!(factories.contains(&"rgaconvert"), "{factories:?}");
     assert!(
         !factories.contains(&"videoconvert"),
         "a software converter cannot keep up with 4K59.94: {factories:?}"
     );
-    let converter = leg
-        .elements
-        .iter()
-        .find(|e| e.factory == "v4l2video1convert")
-        .expect("hardware converter");
-    assert_eq!(
-        converter.prop_value("output-io-mode"),
-        Some("dmabuf-import")
-    );
-    assert_eq!(converter.prop_value("capture-io-mode"), Some("dmabuf"));
     let source = leg
         .elements
         .iter()
@@ -628,46 +611,65 @@ fn an_rk3588_capture_leg_converts_in_hardware_straight_to_the_encoder_format() {
 }
 
 #[test]
-fn an_rk3588_capture_leg_targets_the_rga2_backed_converter_factory() {
-    // Given RGA3 owns the generic factory and RGA2 has a node-derived factory,
-    let probe = [
-        graph::ProbedConverter {
-            factory: "v4l2convert".to_string(),
-            node: "/dev/video0".to_string(),
-            driver: "rockchip-rga".to_string(),
-            card: "rga3-core0".to_string(),
-            advertises_nv16m: true,
-        },
-        graph::ProbedConverter {
-            factory: "v4l2video1convert".to_string(),
-            node: "/dev/video1".to_string(),
-            driver: "rockchip-rga".to_string(),
-            card: "rga2".to_string(),
-            advertises_nv16m: false,
-        },
-    ];
+fn falls_back_to_v4l2_rga2_when_dev_rga_absent() {
+    // Given `/dev/rga` made the rgaconvert READY trial fail while the pre-flip
+    // image still exposes its exact RGA2 V4L2 endpoint,
+    let probe = [graph::ProbedConverter {
+        factory: "v4l2video1convert".to_string(),
+        node: "/dev/video1".to_string(),
+        driver: "rockchip-rga".to_string(),
+        card: "rga2".to_string(),
+    }];
     let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
 
-    // When the production RK3588 normalization is built from that probe,
+    // When the same engine builds the capture leg,
     let leg = crate::engine::capture::build_capture_leg_spec_with_converter_probe(
         &InputKind::HdmiV4l2 {
             device: "/dev/video2".to_string(),
         },
         &out,
         HardwareKind::Rk3588,
+        false,
         &probe,
     )
     .expect("rk3588 hdmi leg builds");
 
-    // Then the converter element is RGA2's factory, never the ambiguous generic.
+    // Then today's V4L2-RGA2 element and its dmabuf properties are unchanged.
     assert!(leg
         .elements
         .iter()
         .any(|element| element.factory == "v4l2video1convert"));
-    assert!(!leg
+    let converter = leg
         .elements
         .iter()
-        .any(|element| element.factory == "v4l2convert"));
+        .find(|element| element.factory == "v4l2video1convert")
+        .expect("RGA2 converter");
+    assert_eq!(
+        converter.prop_value("output-io-mode"),
+        Some("dmabuf-import")
+    );
+    assert_eq!(converter.prop_value("capture-io-mode"), Some("dmabuf"));
+}
+
+#[test]
+fn refuses_software_converter_on_rk3588() {
+    // Given neither the librga trial nor the exact RGA2 endpoint is available,
+    let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
+
+    // When RK3588 capture normalization is selected,
+    let result = crate::engine::capture::build_capture_leg_spec_with_converter_probe(
+        &InputKind::HdmiV4l2 {
+            device: "/dev/video2".to_string(),
+        },
+        &out,
+        HardwareKind::Rk3588,
+        false,
+        &[],
+    );
+
+    // Then selection fails with the typed cause; no graph containing a software
+    // `videoconvert` is returned for the caller to splice.
+    assert_eq!(result, Err(CaptureCause::NoSiliconConverter));
 }
 
 /// The negative control: a software platform keeps the historical leg shape
