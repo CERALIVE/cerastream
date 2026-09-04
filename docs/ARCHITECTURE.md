@@ -25,7 +25,7 @@ The workspace contains at most six crates. Each owns a single, named concern.
 
 | Crate | Kind | Responsibility |
 |-------|------|----------------|
-| `cerastream-core` | lib | Pipeline orchestration: builds the GStreamer graph programmatically (no `gst_parse_launch`), owns the `fallbackswitch` input switcher, the `sources` module (source-leg builders + `GstDeviceMonitor` hotplug discovery), drives the appsink callback, and wires the other crates together. |
+| `cerastream-core` | lib | Pipeline orchestration: builds the GStreamer graph programmatically (no `gst_parse_launch`), owns the reusable source-leg builders used by the default `fallbackswitch` path and RK3588 `rgacompositor` mode, the `sources` module (`GstDeviceMonitor` hotplug discovery), and the appsink callback. |
 | `cerastream-hal` | lib | Hardware abstraction: selects the encoder element at startup (`nvv4l2h265enc`, `v4l2h264enc`, `x264enc`, …) via a `match`-only dispatch table. No dynamic plugin loading. |
 | `cerastream-transport` | lib | The `Transport` trait and its concrete impls (`SrtDirect`, `SrtlaFeed`, `Rtmp`, and `Rist` — a librist simple-profile sender behind the non-default `rist` feature, uninhabited otherwise). Owns the hand-rolled `bindgen` libsrt + librist FFI. See ADR-0001. |
 | `cerastream-bitrate` | lib | The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder. Reads `TransportStats` from `dyn Transport`; writes `bitrate` back to the encoder element. |
@@ -175,11 +175,27 @@ The `stats()` call on `dyn Transport` is strictly non-blocking (ADR-0001 Oracle
 caution 1): a slow tick skips the balancer update rather than stalling the appsink
 send thread that shares the libsrt socket.
 
+When `start.composition` is present on RK3588, the source side of Diagram 3 is
+replaced without forking the encode tail:
+
+```text
+primary device   -> capture/decode -> rgaconvert -> NV12 DMA-BUF -> sink_0 --┐
+secondary device -> capture/decode -> rgaconvert -> BGRA DMA-BUF -> sink_1 --┴-> rgacompositor -> encoder -> mux -> appsink
+```
+
+`rgacompositor` owns the PiP/PbP layout and secondary alpha. Losing the secondary
+releases `sink_1`, so the element continues primary-only; the shared capture-rebind
+loop restores that leg. The inverse is deliberately not true: a primary failure is
+surfaced as fatal because the overlay cannot become the program. A live layout
+change is one GObject property write. The default path remains the `fallbackswitch`
+graph shown below.
+
 ---
 
 ## 4. Input-Switching State Machine
 
-`cerastream-core` manages per-source health states through `fallbackswitch`. The
+In the default (non-composed) mode, `cerastream-core` manages per-source health
+states through `fallbackswitch`. The
 switcher guarantees a gap of **at most 2 frames** between the last frame of the
 outgoing source and the first frame of the incoming source — the same contract
 `fallbackswitch` provides by design.

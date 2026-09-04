@@ -17,6 +17,7 @@
 //! state/ordering. Generic profile only (x264enc) — real capture sources plug in
 //! behind the same `SwitchEngine`/`fallbackswitch` seam on hardware.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -75,6 +76,7 @@ mod capture_rebind;
 mod capture_resilience;
 mod catchup;
 mod change_policy;
+mod composition;
 mod config_change;
 mod devices;
 mod egress;
@@ -193,9 +195,9 @@ pub(crate) use self::devices::{
 };
 #[cfg(test)]
 pub(crate) use self::encode::{
-    build_encode_tail_spec, clamp_audio_delay_ms, encoder_bitrate_property, encoder_bitrate_unit,
-    leg_output_caps, make, resolved_encode_wire, set_audio_delay, set_audio_delay_signed,
-    streaming_status, video_codec_label,
+    build_composition_tail_spec, build_encode_tail_spec, clamp_audio_delay_ms,
+    encoder_bitrate_property, encoder_bitrate_unit, leg_output_caps, make, resolved_encode_wire,
+    set_audio_delay, set_audio_delay_signed, streaming_status, video_codec_label,
 };
 #[cfg(test)]
 pub(crate) use self::hardware::{
@@ -276,6 +278,7 @@ pub(crate) struct Session {
     /// The input `fallbackswitch` — `None` in a passthrough session (a single
     /// source is muxed straight through, so there is no switch to drive).
     switch: Option<gst::Element>,
+    composition: Option<composition::CompositionSession>,
     /// The program encoder — `None` in a passthrough session (no re-encode). Every
     /// bitrate write site guards on this being `Some`.
     encoder: Option<gst::Element>,
@@ -285,6 +288,7 @@ pub(crate) struct Session {
     /// actually exposes independently of its value unit.
     bitrate_property: &'static str,
     legs: Vec<Leg>,
+    capture_targets: BTreeMap<String, capture::CaptureLegTarget>,
     transport: Arc<dyn Transport>,
     /// The connect parameters the appsink negotiated, kept so an in-process
     /// reconnect can re-`start` the SAME transport without a config round-trip.
@@ -413,6 +417,7 @@ impl Session {
             pipeline,
             mode: SessionMode::Transcode,
             switch: Some(switch),
+            composition: None,
             encoder: Some(encoder),
             bitrate_unit: BitrateUnit::KilobitsPerSecond,
             // `identity` stands in for the encoder, and it has no `bitrate`: naming
@@ -421,6 +426,7 @@ impl Session {
             // (or wrongly-typed) GObject property.
             bitrate_property: "sleep-time",
             legs: Vec::new(),
+            capture_targets: BTreeMap::new(),
             transport,
             transport_cfg: TransportConfig::loopback(9000),
             reconnect: ReconnectEpisode::default(),
@@ -847,15 +853,23 @@ impl EngineControl for Engine {
         let metrics = {
             let mut inner = self.inner.lock();
             let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
-            // A passthrough graph has no `fallbackswitch` — every `switch-input`
-            // fails with ONE machine-stable reason regardless of target eligibility;
-            // the operator must restart the stream to change source.
+            // Passthrough and composition deliberately have no program switch;
+            // each refuses this unrelated actuator with its own stable remedy.
             let Some(switch) = session.switch.clone() else {
-                return Err(EngineError::ParamsInvalid(
-                    "passthrough-restart-required: switch-input is unavailable during a \
-                     same-codec passthrough stream; restart the stream to change source"
-                        .to_string(),
-                ));
+                let reason = match session.mode {
+                    SessionMode::Passthrough => {
+                        "passthrough-restart-required: switch-input is unavailable during a \
+                         same-codec passthrough stream; restart the stream to change source"
+                    }
+                    SessionMode::Composition => {
+                        "composition-restart-required: switch-input does not change composition; \
+                         use change-config.composition to replace the secondary input"
+                    }
+                    SessionMode::Transcode => {
+                        "switch-input unavailable: transcode session has no video switch"
+                    }
+                };
+                return Err(EngineError::ParamsInvalid(reason.to_string()));
             };
             let pad = session
                 .leg_pad(&params.input_id)
@@ -1007,6 +1021,12 @@ mod capture_resilience_tests;
 #[cfg(test)]
 #[path = "engine/tests/config_change.rs"]
 mod config_change_tests;
+
+/// Media-island composition mode — graph shape, property-only layout changes,
+/// secondary rebind routing, typed refusals, and READY-trial feature gating.
+#[cfg(test)]
+#[path = "engine/tests/composition.rs"]
+mod composition_tests;
 
 /// Todo 21 (device-quality wave 3) — ADR-0009 transport survivability: the RAM
 /// catch-up ring's sizing/overflow/skip-to-live/discontinuity contract, the

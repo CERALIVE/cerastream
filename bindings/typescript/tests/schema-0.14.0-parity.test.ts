@@ -12,7 +12,12 @@ import { z } from 'zod';
 // contract (video_passthrough, features, active_encode.passthrough + GOP telemetry,
 // and the non-applied set-bitrate/reload-config fields).
 
-import { ENGINE_FEATURES, PIPEWIRE_CAPTURE_FEATURE, SCHEMA_VERSION } from '../src/constants.js';
+import {
+	COMPOSITION_FEATURE,
+	ENGINE_FEATURES,
+	PIPEWIRE_CAPTURE_FEATURE,
+	SCHEMA_VERSION,
+} from '../src/constants.js';
 import { rpcErrorSchema } from '../src/envelope.js';
 import { CERASTREAM_CONNECT_ERROR_CODES, captureCauseSchema } from '../src/errors.js';
 import {
@@ -42,6 +47,8 @@ import {
 	captureDeviceSchema,
 	captureModeSchema,
 	cerastreamConfigSchema,
+	compositionConfigSchema,
+	compositionLayoutSchema,
 	configChangePhaseSchema,
 	deviceTransportSchema,
 	streamStateSchema,
@@ -49,9 +56,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, '..', 'fixtures', 'ipc');
 
-describe('schema version is 0.13.0 in lockstep across languages', () => {
-	test('the TS constant is 0.13.0', () => {
-		expect(SCHEMA_VERSION).toBe('0.13.0');
+describe('schema version is 0.14.0 in lockstep across languages', () => {
+	test('the TS constant is 0.14.0', () => {
+		expect(SCHEMA_VERSION).toBe('0.14.0');
 	});
 
 	test('the Rust-emitted conformance manifest agrees', () => {
@@ -59,6 +66,56 @@ describe('schema version is 0.13.0 in lockstep across languages', () => {
 			schema_version: string;
 		};
 		expect(manifest.schema_version).toBe(SCHEMA_VERSION);
+	});
+});
+
+describe('0.14.0 composition contract', () => {
+	test('start and change-config retain the complete additive composition object', () => {
+		const value = {
+			secondary_input_id: '/dev/video1',
+			layout: 'pip-bottom-right' as const,
+			alpha: 0.4,
+		};
+		expect(cerastreamConfigSchema.shape.composition.parse(value)).toEqual(value);
+		expect(changeConfigParamsSchema.parse({ composition: value }).composition).toEqual(value);
+		expect(cerastreamConfigSchema.shape.composition.parse(undefined)).toBeUndefined();
+	});
+
+	test('layout is closed over the six usable rgacompositor presets', () => {
+		for (const layout of [
+			'pip-top-right',
+			'pip-top-left',
+			'pip-bottom-right',
+			'pip-bottom-left',
+			'pbp-left-right',
+			'pbp-top-bottom',
+		] as const) {
+			expect(compositionLayoutSchema.parse(layout)).toBe(layout);
+		}
+		expect(() => compositionLayoutSchema.parse('custom')).toThrow();
+		expect(() => compositionLayoutSchema.parse('pip-tr')).toThrow();
+	});
+
+	test('secondary alpha is bounded and optional', () => {
+		expect(
+			compositionConfigSchema.parse({ secondary_input_id: 'video1', layout: 'pbp-left-right' })
+				.alpha,
+		).toBeUndefined();
+		expect(() =>
+			compositionConfigSchema.parse({
+				secondary_input_id: 'video1',
+				layout: 'pbp-left-right',
+				alpha: 1.01,
+			}),
+		).toThrow();
+	});
+
+	test('feature and typed refusal tokens are exported exactly', () => {
+		expect(COMPOSITION_FEATURE).toBe('composition');
+		expect([...ENGINE_FEATURES]).toContain(COMPOSITION_FEATURE);
+		for (const cause of ['composition-unsupported', 'secondary-unavailable'] as const) {
+			expect(captureCauseSchema.parse(cause)).toBe(cause);
+		}
 	});
 });
 

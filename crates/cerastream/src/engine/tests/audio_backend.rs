@@ -130,6 +130,7 @@ fn start_params(backend: Option<AudioBackendWire>) -> StartParams {
         }),
         video_passthrough: None,
         input_mode: None,
+        composition: None,
     }
 }
 

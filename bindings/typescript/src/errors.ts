@@ -162,6 +162,8 @@ export const captureCauseSchema = z.enum([
 	'no_signal',
 	'device_busy',
 	'no_silicon_converter',
+	'composition-unsupported',
+	'secondary-unavailable',
 ]);
 export type CaptureCause = z.infer<typeof captureCauseSchema>;
 

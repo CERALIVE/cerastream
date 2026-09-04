@@ -12,7 +12,7 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.13.0";
+pub const SCHEMA_VERSION: &str = "0.14.0";
 
 /// Runtime dir holding both control + preview sockets. systemd provisions it via
 /// `RuntimeDirectory=cerastream`. Mirrors `DEFAULT_IPC_DIR`.
@@ -87,6 +87,12 @@ pub const PROFILE_CATALOG_VERSION: &str = "1.0.0";
 /// bindings.
 pub const PIPEWIRE_CAPTURE_FEATURE: &str = "pipewire-capture";
 
+/// Two-leg RK3588 hardware composition through a READY-trialled
+/// `rgacompositor`. This is a catalog entry only; the engine filters it from the
+/// wire when the element's backend trial fails. Mirrors `COMPOSITION_FEATURE` in
+/// the TypeScript bindings.
+pub const COMPOSITION_FEATURE: &str = "composition";
+
 /// The named engine features `get-capabilities` advertises in `features`. This is
 /// the fail-closed negotiation contract (todo 16/17): CeraUI sends a new
 /// out-of-schema field ONLY when its feature is listed here, so an engine that
@@ -96,11 +102,12 @@ pub const PIPEWIRE_CAPTURE_FEATURE: &str = "pipewire-capture";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 4] = [
+pub const ENGINE_FEATURES: [&str; 5] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
     PIPEWIRE_CAPTURE_FEATURE,
+    COMPOSITION_FEATURE,
 ];
 
 #[cfg(test)]
@@ -133,6 +140,12 @@ mod tests {
     fn pipewire_capture_support_is_feature_negotiated() {
         assert!(ENGINE_FEATURES.contains(&PIPEWIRE_CAPTURE_FEATURE));
         assert_eq!(PIPEWIRE_CAPTURE_FEATURE, "pipewire-capture");
+    }
+
+    #[test]
+    fn composition_support_is_feature_negotiated() {
+        assert!(ENGINE_FEATURES.contains(&COMPOSITION_FEATURE));
+        assert_eq!(COMPOSITION_FEATURE, "composition");
     }
 
     #[test]

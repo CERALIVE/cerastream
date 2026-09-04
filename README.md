@@ -290,6 +290,16 @@ endpoint by live driver/card identity and keeps its established DMA-BUF properti
 If neither silicon path exists, start fails with `no_silicon_converter`; RK3588
 never falls back to `videoconvert`. Other platforms retain software I420.
 
+RK3588 also supports an optional two-source composition session. Supplying
+`start.composition` builds a primary NV12 DMA-BUF leg and a secondary BGRA
+DMA-BUF leg through the same capture resolver, combines them in the first-party
+`rgacompositor`, and keeps the existing encode/mux/transport tail. The six
+PiP/PbP presets and optional secondary alpha mirror the element's real property
+contract. `change-config.composition` changes layout/alpha directly on the live
+element and rebinds a changed secondary through the existing capture recovery
+path. Clients offer this only when `get-capabilities.features` contains
+`composition`, which is withheld unless `rgacompositor` passes a real READY trial.
+
 **Same-codec passthrough (Todo 16).** A compressed UVC capture whose codec matches
 the requested output can be muxed straight through with **no decoder and no encoder**
 (`graph::build_passthrough`: `source → h26xparse(config-interval=-1) → queue →

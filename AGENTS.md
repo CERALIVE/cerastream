@@ -56,6 +56,7 @@ cerastream/
 │       │   ├── audio.rs · network.rs         # program/silence audio + rtmp/srt ingest legs
 │       │   ├── capture.rs · devices.rs       # capture-leg splicing + device→InputKind wiring
 │       │   ├── capture_rebind.rs             # hotplug leg reconcile tick (+ bus_error/: post-splice degrade)
+│       │   ├── composition.rs                 # RK3588 two-leg plan, READY gate, live layout/secondary control
 │       │   ├── encode.rs · pipeline.rs       # encode-tail + bitrate/bus loops + leg/switch wiring
 │       │   ├── hardware.rs · probe.rs        # platform/codec resolve + GOP/codec probes
 │       │   ├── buffering.rs                  # spool build + drain/buffering/liveness ticks
@@ -361,6 +362,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Same-codec passthrough graph (no decode/re-encode) | `crates/cerastream-core/src/graph/builder.rs::build_passthrough`; golden fixtures `tests/fixtures/passthrough/` + `crates/cerastream-core/tests/passthrough_fixtures.rs` |
 | Passthrough session mode + eligibility (layers A/B/C) | `crates/cerastream/src/engine.rs` (`SessionMode`, `libuvc_matched_kind`, `static_passthrough_eligibility`, `decide_passthrough`, `probe_gop`, `build_passthrough_session`); see "SAME-CODEC PASSTHROUGH" below |
 | Capture-source builders + hotplug device registry | `crates/cerastream-core/src/sources/` (`spec` builders · `registry` · `monitor` · `alsa_hotplug`) |
+| RK3588 PiP/PbP composition session | `crates/cerastream/src/engine/composition.rs` + `engine/build.rs`; wire `StartParams.composition` / `ChangeConfigParams.composition` in `cerastream-ipc`; `rgacompositor` properties/pads are consumed through `CaptureLegTarget::Compositor`; tests `engine/tests/composition.rs`. |
 | Per-device capture MODE contract + mode-aware start (Todo 18) | `crates/cerastream/src/engine/devices.rs::modes_for` (projects the per-`media_type` split ALREADY present in `caps_entries` instead of collapsing it) → `CaptureDevice.modes[]`; selection in `crates/cerastream/src/engine/capture/resolve.rs` (`requested_capture_mode` maps the wire kind, `resolve_input_kind_in_mode` applies it AHEAD of precedence, `mode_input_kind` realizes one family). Wire types in `crates/cerastream-ipc/src/capture_device.rs`. WHY it exists: a dual-format camera (the board's Osmo carries H.264 AND MJPEG on ONE `/dev/video1`, chosen by `VIDIOC_S_FMT` pixelformat) is classified by the scalar `kind` as its highest-precedence family only, so its MJPEG ladder was unreachable. Each mode carries its OWN caps ladder — H.264 offers 4K@60/50/48 and MJPEG does not, so a merged ladder would advertise a mode the device cannot deliver. `modes[0]` is ALWAYS the `kind` family (backcompat invariant); a zero-format node (`/dev/video2`, metadata) contributes NO mode. `input_mode` is FAIL-CLOSED: an unadvertised family, or a kind naming no selectable family, is `cerastream.params.invalid`, never a silent fallback. The mode applies to the SELECTED device only (`CaptureLegBuild::mode_for`) and is carried on `CaptureRebindCtx` so a replug does not silently demote it. Schema `0.11.0`. Tests: `engine/tests/capture_source.rs` + `engine/tests/device_projection_snapshots.rs` (additivity proven against the committed `tests/fixtures/device-projection-0.10.0/` golden) |
 | Live capture-MODE switch arbitration (release → barrier → open) | `crates/cerastream/src/engine/config_change/mode_switch.rs` (the policy: `plan_mode_switch`, `family_holds_node`, `usb_identity_of`) + `crates/cerastream-core/src/sources/mode_barrier.rs` (the bounded barrier: `await_v4l2_node`, `classify_barrier`); driven from `engine/config_change.rs::pending_mode_barrier`, resolved BEFORE the teardown (after it the device is unidentifiable). ONLY the libuvc-held → v4l2 direction needs it: `libuvch264src` detaches `uvcvideo`, so while a `uvc_h264`/`uvc_h265` leg is up the node an `mjpeg` leg opens DOES NOT EXIST — board-verified, the naive open answers `Cannot identify device '/dev/video1'`. Release alone is insufficient: the kernel re-probes ASYNCHRONOUSLY and may republish under a different `videoN` minor, so the barrier matches vendor/product/serial (NEVER the path or bus address) and returns the FRESH node. Bound `DEFAULT_MODE_BARRIER_BOUND` = 5 000 ms (measured on the board: 4–5 ms). Expiry rolls back honestly via the existing known-good path with `mode_barrier_timeout` / `mode_barrier_identity_changed`. The reverse direction (v4l2 → libuvc) is Direct — libuvc claims through `usbfs` and never waits on a node |
 | Which UVC camera `libuvch264src` actually opens (it is NOT `device_path`) | `crates/cerastream-core/src/sources/uvc_selector.rs::resolve_uvc_selector` (open-time `serial:` → `bus:` → `vid:pid`, over `naming.rs::uvc_device_selector` as the last tier) → `InputKind::UvcH264/UvcH265 { index }` → `SourceSpec::build`'s `index` prop; threaded by `crates/cerastream/src/engine/capture.rs`. See "UVC DEVICE SELECTION" below |
@@ -460,11 +462,11 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
 - **A/V-sync harness** (`crates/cerastream-core/tests/avsync_audio_switch.rs`): three tests
   (happy-path pipeline, desync-detection, synthetic unit). Thresholds: `AUDIO_GAP_MAX_MS=40`,
   `AV_PTS_DELTA_MAX_MS=80`, `VIDEO_GAP_MAX_MS=67`. Skips gracefully without ffprobe.
-- **Schema version**: `SCHEMA_VERSION = "0.12.0"`, synced in both `constants.rs` and
+- **Schema version**: `SCHEMA_VERSION = "0.14.0"`, synced in both `constants.rs` and
   `constants.ts` and NEVER moved on one side alone — a Rust-only stamp makes `hello`
   advertise a version whose TS counterpart does not exist. Last published as npm
-`2026.9.0` (schema `0.12.0`), including typed capture-probe causes. Schema `0.13.0`
-  is now staged for the next bindings publish. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
+  `2026.9.2` (schema `0.13.0`); schema `0.14.0` and package `2026.9.3` are prepared
+  for the composition binding publish. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
   "Schema version history".
 
 Where to look:
@@ -931,7 +933,7 @@ and receiver format facts remain in
 program `mpp_tap` is unchanged.
 
 `get-capabilities.platform.converter` reports `librga`, `v4l2-rga2`, or `none`.
-The field is additive in staged schema 0.13.0; absence still means a legacy emitter.
+The field is additive in schema 0.13.0; absence still means a legacy emitter.
 `SOFTWARE_I420` remains the unchanged default for every other platform.
 
 The RK3588 profile's encoder bitrate writes also require the image's
@@ -941,6 +943,36 @@ property `bitrate`, unlike stock Radxa `gstreamer1.0-rockchip1`, which exposes
 apt `Depends` relationship; unlike the typed PipeWire absence path, the current
 stock-package mismatch panics (`property 'bps' of type 'GstMppH264Enc' not found`).
 Graceful mismatch handling is a separate follow-up.
+
+## RK3588 COMPOSITION IS A DISTINCT SESSION MODE [EXISTS]
+
+`start.composition = { secondary_input_id, layout, alpha? }` selects a two-leg
+transcode graph instead of the default switching graph. Both device ids resolve
+through the same `DiscoveredDevice` → `InputKind` → `SourceSpec` →
+`build_capture_leg` path as ordinary capture. The primary normalizes to progressive
+NV12 DMA-BUF for `sink_0`; the secondary normalizes to progressive BGRA DMA-BUF for
+`sink_1`, matching the fork's asymmetric NV12-accumulator/BGRA-overlay contract.
+`rgacompositor` then feeds the unchanged queue → encoder → parser → MPEG-TS mux →
+appsink tail, so the preview tap and MPP direct-import decision still see native
+NV12 DMA-BUF.
+
+The mode is RK3588-only and fail-closed. `get-capabilities.features` includes
+`"composition"` only when `graph::properties::preflight_element` drives a real
+`rgacompositor` through NULL→READY successfully; registration alone is not support.
+A requested session without that trial returns `cerastream.params.invalid` with
+`capture_causes[].cause = "composition-unsupported"`. An unknown or duplicate
+secondary id returns `"secondary-unavailable"`.
+
+`change-config.composition` carries the complete object. On an already-composed
+session, a layout/alpha-only change writes `layout` on the running element and
+`alpha` on `sink_1`; it does not replace the pipeline. A changed secondary id runs
+through the existing capture-leg probe/realize/rebind path. Releasing `sink_1` on
+secondary loss leaves the compositor on its primary-only passthrough behavior, and
+the same bounded rejoin loop restores that exact leg. A primary-leg bus error stays
+fatal even while the secondary is present: `sink_1` is an overlay, never a substitute
+program source. The default no-composition path and its `fallbackswitch` semantics
+are unchanged. Schema `0.14.0`; bindings
+package prepared as `2026.9.3` for tag `bindings-v2026.9.3` after merge.
 
 ## PREVIEW TEE vs. MPP ENCODER POOL (RK3588 librga stride pad, 2026-07-27) [EXISTS]
 

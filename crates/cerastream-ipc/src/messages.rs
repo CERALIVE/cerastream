@@ -94,6 +94,48 @@ pub enum VideoPassthrough {
     Off,
 }
 
+/// Hardware-compositor layout preset (`compositionLayoutSchema`). The wire
+/// values are the exact `rgacompositor.layout` enum nicks; free-form `custom`
+/// geometry is deliberately absent from the v1 control surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompositionLayout {
+    PipTopRight,
+    PipTopLeft,
+    PipBottomRight,
+    PipBottomLeft,
+    PbpLeftRight,
+    PbpTopBottom,
+}
+
+impl CompositionLayout {
+    /// Exact GObject enum nick accepted by `rgacompositor.layout`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PipTopRight => "pip-top-right",
+            Self::PipTopLeft => "pip-top-left",
+            Self::PipBottomRight => "pip-bottom-right",
+            Self::PipBottomLeft => "pip-bottom-left",
+            Self::PbpLeftRight => "pbp-left-right",
+            Self::PbpTopBottom => "pbp-top-bottom",
+        }
+    }
+}
+
+/// Optional composition session request (`compositionConfigSchema`). Presence
+/// selects the two-leg `rgacompositor` mode; absence preserves switching mode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompositionConfig {
+    /// Device/input identifier for the secondary capture leg.
+    pub secondary_input_id: String,
+    /// PiP/PbP preset written to the live compositor element.
+    pub layout: CompositionLayout,
+    /// Secondary-pad global alpha. Absent uses the element default (`1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f64>,
+}
+
 /// Which control surface owns the running bitrate, reported additively on a
 /// `set-bitrate` / `reload-config` response so a caller can tell an APPLIED
 /// bitrate change from one the engine could not honor (`bitrateControlSchema`).
@@ -336,6 +378,10 @@ pub struct StartParams {
     /// `cerastream.params.invalid`, never a silent fallback to the default mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_mode: Option<CaptureDeviceKind>,
+    /// Additive (0.14.0): one secondary capture leg composited with the primary
+    /// through `rgacompositor`. Absent preserves the legacy switching graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition: Option<CompositionConfig>,
 }
 
 /// `start` result (`startResultSchema`).
@@ -1277,6 +1323,45 @@ mod tests {
             let back: StartParams = serde_json::from_value(v).unwrap();
             assert_eq!(back, p);
         }
+    }
+
+    #[test]
+    fn start_params_composition_is_additive_and_uses_element_layout_nicks() {
+        let legacy: StartParams = serde_json::from_value(json!({
+            "pipeline": "hdmi",
+            "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+            "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 }
+        }))
+        .unwrap();
+        assert!(legacy.composition.is_none());
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("composition")
+                .is_none(),
+            "a legacy start must stay byte-identical"
+        );
+
+        let composed: StartParams = serde_json::from_value(json!({
+            "pipeline": "hdmi",
+            "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+            "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 },
+            "composition": {
+                "secondary_input_id": "/dev/video1",
+                "layout": "pbp-top-bottom",
+                "alpha": 0.5
+            }
+        }))
+        .unwrap();
+        let composition = composed.composition.as_ref().unwrap();
+        assert_eq!(composition.layout, CompositionLayout::PbpTopBottom);
+        assert_eq!(composition.layout.as_str(), "pbp-top-bottom");
+        assert_eq!(composition.alpha, Some(0.5));
+        assert_eq!(
+            serde_json::from_value::<StartParams>(serde_json::to_value(&composed).unwrap())
+                .unwrap(),
+            composed
+        );
     }
 
     #[test]

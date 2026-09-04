@@ -8,6 +8,7 @@ import {
 	captureDeviceKindSchema,
 	captureDeviceSchema,
 	cerastreamConfigSchema,
+	compositionConfigSchema,
 	configChangePhaseSchema,
 	inputModeSchema,
 	mediaClassSchema,
@@ -309,6 +310,7 @@ export const changeConfigParamsSchema = z
 		// engine runs a release → re-enumeration-barrier → open transaction and
 		// rolls back honestly (reason: mode_barrier_timeout) if the barrier expires.
 		input_mode: captureDeviceKindSchema.optional(),
+		composition: compositionConfigSchema.optional(),
 	})
 	.refine((delta) => Object.keys(delta).length > 0, {
 		message: 'change-config delta must carry at least one field',

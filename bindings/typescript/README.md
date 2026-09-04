@@ -10,12 +10,15 @@ engine's JSON-RPC 2.0 / NDJSON control plane over a Unix domain socket.
 - Two-tier error codes (RPC + runtime)
 - Typed capture-probe causes retained on runtime events and rejected-start exceptions
 - Typed platform capture-converter reporting (`librga`, `v4l2-rga2`, or `none`)
+- Typed RK3588 composition config (secondary input, six PiP/PbP layouts, alpha),
+  gated by the READY-trialled `composition` capability token
 - A unified engine config schema (= `start` params)
 - A `CerastreamClient` interface + `connect()` factory (UDS transport)
 - Additive `client.getCapabilities()` discovery for platform, source, encoder, and
   local preview availability
 - Additive `client.changeConfig()` — reconfigure the live session (resolution,
-  framerate, codec, pipeline, source) as one transaction with typed rollback
+  framerate, codec, pipeline, source) as one transaction with typed rollback;
+  composition-only changes use live layout/alpha writes and secondary rebind
 
 The Zod schemas, types, and constants are the frozen wire contract; `connect()`
 drives that contract over an NDJSON/UDS transport with no native dependencies.

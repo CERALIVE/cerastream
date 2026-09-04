@@ -18,7 +18,7 @@ on the wire is the contract, not any Rust type.
 and **frozen**. `connect()` + the path/exec/config helpers now drive that contract
 over a Bun-native NDJSON/UDS transport (no native deps). `NotImplementedError`
 stays exported (frozen surface) but guards nothing. npm version is CalVer
-(`2026.9.2`); the wire-schema version (`SCHEMA_VERSION`) is a separate,
+(`2026.9.3`); the wire-schema version (`SCHEMA_VERSION`) is a separate,
 cross-language-pinned axis — see `CHANGELOG.md` "Versioning".
 
 ## PUBLIC API SURFACE

@@ -160,6 +160,10 @@ pub enum CaptureCause {
     NoSignal,
     DeviceBusy,
     NoSiliconConverter,
+    #[serde(rename = "composition-unsupported")]
+    CompositionUnsupported,
+    #[serde(rename = "secondary-unavailable")]
+    SecondaryUnavailable,
 }
 
 /// One capture device and the typed reason its start probe rejected it.

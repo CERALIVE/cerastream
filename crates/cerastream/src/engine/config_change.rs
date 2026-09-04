@@ -126,6 +126,18 @@ impl Engine {
         // request is refused with the stream STILL RUNNING and no `config-change`
         // event published at all, so a typo never costs a restart.
         resolve_session_encode(self.platform, &merged)?;
+        let live_composition = delta.is_composition_only() && base.composition.is_some();
+        let primary_input_id = if live_composition {
+            self.inner
+                .lock()
+                .session
+                .as_ref()
+                .and_then(|session| session.composition.as_ref())
+                .map(|composition| composition.primary_input_id.clone())
+        } else {
+            merged.input_id.clone()
+        };
+        self.resolve_composition(primary_input_id.as_deref(), merged.composition.as_ref())?;
 
         let deadlines = *self.change_deadlines.lock();
         let _lifecycle = self.lifecycle.lock().await;
@@ -141,7 +153,52 @@ impl Engine {
             ConfigChangePhase::Applying,
             None,
         ));
+        if live_composition {
+            if let Some(composition) = delta.composition {
+                return Ok(self.run_live_composition_change(&attempt_id, merged, composition));
+            }
+        }
         Ok(self.run_change(&attempt_id, merged, deadlines).await)
+    }
+
+    pub(crate) fn run_live_composition_change(
+        &self,
+        attempt_id: &str,
+        merged: StartParams,
+        composition: cerastream_ipc::messages::CompositionConfig,
+    ) -> ChangeConfigResult {
+        match self.apply_live_composition(composition) {
+            Ok(()) => {
+                if let Some(current) = self.inner.lock().current_params.as_mut() {
+                    *current = merged;
+                }
+                self.publish(Event::config_change(
+                    attempt_id,
+                    ConfigChangePhase::Applied,
+                    None,
+                ));
+                ChangeConfigResult {
+                    attempt_id: attempt_id.to_string(),
+                    phase: ConfigChangePhase::Applied,
+                    state: StreamState::Streaming,
+                    reason: None,
+                }
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                self.publish(Event::config_change(
+                    attempt_id,
+                    ConfigChangePhase::Reverted,
+                    Some(reason.clone()),
+                ));
+                ChangeConfigResult {
+                    attempt_id: attempt_id.to_string(),
+                    phase: ConfigChangePhase::Reverted,
+                    state: StreamState::Streaming,
+                    reason: Some(reason),
+                }
+            }
+        }
     }
 
     async fn run_change(

@@ -23,5 +23,10 @@
     "codec": "opus",
     "delay_ms": -120
   },
-  "video_passthrough": "auto"
+  "video_passthrough": "auto",
+  "composition": {
+    "secondary_input_id": "video1",
+    "layout": "pip-bottom-right",
+    "alpha": 0.75
+  }
 }

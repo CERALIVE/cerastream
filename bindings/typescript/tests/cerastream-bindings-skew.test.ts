@@ -24,8 +24,12 @@ import { z } from 'zod';
 
 import * as bindings from '../src/index.js';
 import {
+	COMPOSITION_FEATURE,
 	CONTROL_SOCKET_PATH,
+	captureCauseSchema,
 	captureDeviceSchema,
+	compositionConfigSchema,
+	compositionLayoutSchema,
 	connect,
 	EVENT_TOPICS,
 	eventParamsSchema,
@@ -57,8 +61,22 @@ describe('cerastream bindings version-skew guard', () => {
 		expect(PREVIEW_SOCKET_PATH).toBe('/run/cerastream/preview.sock');
 	});
 
-	test('schema version is at the additive 0.13.0 contract line', () => {
-		expect(SCHEMA_VERSION).toBe('0.13.0');
+	test('schema version is at the additive 0.14.0 contract line', () => {
+		expect(SCHEMA_VERSION).toBe('0.14.0');
+	});
+
+	test('composition schemas and conditional feature token are exported', () => {
+		expect(compositionLayoutSchema.parse('pip-top-right')).toBe('pip-top-right');
+		expect(
+			compositionConfigSchema.parse({
+				secondary_input_id: 'video1',
+				layout: 'pbp-top-bottom',
+				alpha: 0.5,
+			}),
+		).toEqual({ secondary_input_id: 'video1', layout: 'pbp-top-bottom', alpha: 0.5 });
+		expect(COMPOSITION_FEATURE).toBe('composition');
+		expect(captureCauseSchema.options).toContain('composition-unsupported');
+		expect(captureCauseSchema.options).toContain('secondary-unavailable');
 	});
 
 	test('the 0.4.0 additive fields are on the surface consumers depend on', () => {

@@ -502,6 +502,7 @@ mod tests {
             audio: None,
             video_passthrough: None,
             input_mode: None,
+            composition: None,
         };
         let store = CaptureGeometryStore::in_memory();
 

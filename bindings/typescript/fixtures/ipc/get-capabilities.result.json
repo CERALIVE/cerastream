@@ -57,6 +57,7 @@
     "preview_hw_capability": true
   },
   "features": [
-    "video-passthrough"
+    "video-passthrough",
+    "composition"
   ]
 }

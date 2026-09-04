@@ -9,7 +9,7 @@ use cerastream_core::sources::{
     DeliverableModes, DeviceIdentity, DeviceKind, DeviceRegistry, DiscoveredDevice, DvProbe,
     Transport,
 };
-use cerastream_ipc::constants::{ENGINE_FEATURES, PIPEWIRE_CAPTURE_FEATURE};
+use cerastream_ipc::constants::{COMPOSITION_FEATURE, ENGINE_FEATURES, PIPEWIRE_CAPTURE_FEATURE};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
     AudioBackendsCaps, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, CaptureMode,
@@ -311,6 +311,13 @@ pub(crate) fn driver_is_hdmi_rx(device: &DiscoveredDevice) -> bool {
 
 impl Engine {
     pub(crate) fn capabilities_impl(&self) -> Result<GetCapabilitiesResult, EngineError> {
+        self.capabilities_impl_with_composition(super::composition::available(self.platform))
+    }
+
+    fn capabilities_impl_with_composition(
+        &self,
+        composition: bool,
+    ) -> Result<GetCapabilitiesResult, EngineError> {
         let profile = cerastream_hal::profile(self.platform);
         let caps = profile.capabilities();
         let source = if self.cfg.lock().platform.hardware.is_some() {
@@ -395,7 +402,10 @@ impl Engine {
             ),
             preview: self.preview_capability_report(),
             network_embedded_audio: Some(true),
-            features: Some(advertised_features(self.pipewire_capture_available())),
+            features: Some(advertised_features(
+                self.pipewire_capture_available(),
+                composition,
+            )),
         })
     }
 
@@ -407,6 +417,14 @@ impl Engine {
         let backend = self.cfg.lock().audio.backend;
         backend == AudioBackend::Pipewire && graph::audio_backend_available(backend)
     }
+
+    #[cfg(test)]
+    pub(crate) fn capabilities_with_composition_for_test(
+        &self,
+        composition: bool,
+    ) -> Result<GetCapabilitiesResult, EngineError> {
+        self.capabilities_impl_with_composition(composition)
+    }
 }
 
 /// The catalog minus every token this engine cannot honour as configured.
@@ -414,10 +432,13 @@ impl Engine {
 /// A consumer gates fail-closed on the wire array, so an unconditional catalog
 /// would invite a call the engine refuses — the same failure the token exists to
 /// prevent, inverted.
-pub(crate) fn advertised_features(pipewire_capture: bool) -> Vec<String> {
+pub(crate) fn advertised_features(pipewire_capture: bool, composition: bool) -> Vec<String> {
     ENGINE_FEATURES
         .iter()
-        .filter(|feature| pipewire_capture || **feature != PIPEWIRE_CAPTURE_FEATURE)
+        .filter(|feature| {
+            (pipewire_capture || **feature != PIPEWIRE_CAPTURE_FEATURE)
+                && (composition || **feature != COMPOSITION_FEATURE)
+        })
         .map(|feature| (*feature).to_owned())
         .collect()
 }

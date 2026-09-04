@@ -211,6 +211,12 @@ impl Engine {
                 Some(cerastream_ipc::error::CaptureCause::NoSiliconConverter) => {
                     "no_silicon_converter at start"
                 }
+                Some(cerastream_ipc::error::CaptureCause::CompositionUnsupported) => {
+                    "composition-unsupported at start"
+                }
+                Some(cerastream_ipc::error::CaptureCause::SecondaryUnavailable) => {
+                    "secondary-unavailable at start"
+                }
             };
             if degraded_selected.as_deref() == Some(input.as_str()) {
                 self.publish(capture_degraded_selected_notice(input, why, capture_cause));
