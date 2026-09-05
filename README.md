@@ -115,6 +115,14 @@ stay untouched until the next session. `get-capabilities.audio_backends` reports
 factory-supported values and effective active backend. An unavailable PipeWire
 selection still fails typed; no ALSA fallback is attempted.
 
+`get-capabilities.encoders[]` is the engine-owned per-codec encode ladder. Each
+entry states its maximum resolution/framerate, accepted normalized pixel formats,
+and the `4k60` qualification gate. Until the board drill runs, every gate is
+`untested` with `board drill todo 36 pending`; the engine never promotes an
+unmeasured mode. Unsupported codec and selected capture-format requests are
+ParamsInvalid refusals prefixed `codec-unsupported` or
+`input-format-unsupported` and name the rejected value.
+
 ## Versioning
 
 CalVer (`YYYY.MINOR.PATCH`), mirroring the CeraUI Debian package convention
