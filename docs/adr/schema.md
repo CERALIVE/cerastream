@@ -585,6 +585,17 @@ export const encoderCapsSchema = z.object({
   bitrate_range: bitrateRangeCapsSchema,
 });
 
+export const encoderCapabilitySchema = z.object({
+  codec: z.string(),
+  max_resolution: z.string(),
+  max_framerate: z.number().int().positive(),
+  formats: z.array(z.string()),
+  gates: z.object({
+    "4k60": z.enum(["measured", "kept", "untested"]),
+    reason: z.string().optional(),
+  }),
+});
+
 export const videoSourceCapSchema = z.object({
   id: z.string(),                         // CeraUI pipeline id, e.g. "hdmi", "usb_mjpeg", "libuvch264"
   supports_audio: z.boolean(),
@@ -598,6 +609,7 @@ export const videoSourceCapSchema = z.object({
 export const getCapabilitiesResultSchema = z.object({
   platform: platformCapsSchema,
   encoder: encoderCapsSchema,
+  encoders: z.array(encoderCapabilitySchema).optional(), // additive (0.16.0): per-codec engine truth
   sources: z.array(videoSourceCapSchema),
   audio_live_switch: z.boolean().optional(),        // additive (0.3.0): live audio switch support
   audio_backends: z.object({                        // additive (0.13.0): installed + effective backend
@@ -1143,6 +1155,7 @@ pinned by the bindings impl (Task 31).
 | `0.13.0` | Audio-backend control and capability reporting plus the RK3588 converter seam, additive: `start.audio.backend` (`alsa\|pipewire`) is a per-session override whose absence delegates to persisted TOML; `reload-config.audio.backend` persists for the next session and replies with optional `applies:"next-session"`; `get-capabilities.audio_backends` reports `{supported,active}` from graph-factory availability and the effective config. `get-capabilities.platform.converter` reports `librga`, `v4l2-rga2`, or `none`, and capture causes add `no_silicon_converter`. The backend-bound device monitor is restartable and registry-reseeding, so monitor enumeration and graph construction consume the same resolved backend. Typed unavailable-backend behavior and both no-fallback rules are unchanged. |
 | `0.14.0` | RK3588 composition mode, additive: optional `start.composition = {secondary_input_id,layout,alpha?}` selects one primary plus one secondary capture leg feeding `rgacompositor`; `change-config.composition` replaces that complete object, applying layout/alpha as live property writes and routing a changed secondary id through capture-leg rebind. Layout is closed over the element's six usable PiP/PbP enum nicks; `custom` is not exposed without a geometry contract. `get-capabilities.features` gains the conditional `composition` token only after a real NULL→READY trial succeeds. Typed start refusals add `composition-unsupported` and `secondary-unavailable` to the existing capture-cause detail while retaining `cerastream.params.invalid`. |
 | `0.15.0` | RK3588 silicon-only policy and forced-IDR control, additive: `request-keyframe` returns `{applied:true}` after sending an all-headers upstream force-key-unit event, with passthrough refusal in the `passthrough-restart-required` class; `get-capabilities.pixel_paths` may report `silicon-only`; capture causes add `decoder-unavailable` and `software-pixel-path-rejected`. RK3588 preview encode defaults to hardware for idle and live graphs, with a bounded release-on-stream-start lease. |
+| `0.16.0` | Engine-owned encoder capability ladder, additive: optional `get-capabilities.encoders[]` entries carry `{codec,max_resolution,max_framerate,formats,gates}`. `gates."4k60"` is `untested` with reason `board drill todo 36 pending` until that drill produces evidence; no measured/kept verdict is inferred. The start/change-config codec vocabulary recognizes `av1` only to return the typed ParamsInvalid refusal `codec-unsupported` naming it. A selected capture mode absent from the device's advertised media-type ladder returns `input-format-unsupported` naming that format. |
 
 ---
 
