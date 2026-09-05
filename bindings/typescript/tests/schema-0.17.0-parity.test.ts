@@ -32,6 +32,7 @@ import {
 import {
 	changeConfigParamsSchema,
 	changeConfigResultSchema,
+	edidSettleOutcomeSchema,
 	encoderCapabilitySchema,
 	getCapabilitiesResultSchema,
 	platformCapsSchema,
@@ -41,6 +42,8 @@ import {
 	reloadConfigParamsSchema,
 	reloadConfigResultSchema,
 	setBitrateResultSchema,
+	setEdidProfileParamsSchema,
+	setEdidProfileResultSchema,
 	V1_METHODS,
 } from '../src/messages.js';
 import {
@@ -58,9 +61,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, '..', 'fixtures', 'ipc');
 
-describe('schema version is 0.16.0 in lockstep across languages', () => {
-	test('the TS constant is 0.16.0', () => {
-		expect(SCHEMA_VERSION).toBe('0.16.0');
+describe('schema version is 0.17.0 in lockstep across languages', () => {
+	test('the TS constant is 0.17.0', () => {
+		expect(SCHEMA_VERSION).toBe('0.17.0');
 	});
 
 	test('the Rust-emitted conformance manifest agrees', () => {
@@ -68,6 +71,39 @@ describe('schema version is 0.16.0 in lockstep across languages', () => {
 			schema_version: string;
 		};
 		expect(manifest.schema_version).toBe(SCHEMA_VERSION);
+	});
+});
+
+describe('0.17.0 hdmirx.setEdidProfile contract', () => {
+	test('the result carries both profiles, the settle outcome, and a device projection', () => {
+		const result = JSON.parse(
+			readFileSync(join(FIXTURES_DIR, 'hdmirx.setEdidProfile.result.json'), 'utf8'),
+		);
+		const parsed = setEdidProfileResultSchema.parse(result);
+
+		expect(parsed.profile).toBe('robust-4k60');
+		expect(parsed.previous).toBe('full');
+		expect(parsed.applied).toBe(true);
+		expect(parsed.settle).toBe('relocked');
+		expect(parsed.devices.length).toBeGreaterThan(0);
+	});
+
+	test('params accept exactly the two named profiles', () => {
+		expect(setEdidProfileParamsSchema.parse({ profile: 'full' }).profile).toBe('full');
+		expect(setEdidProfileParamsSchema.parse({ profile: 'robust-4k60' }).profile).toBe(
+			'robust-4k60',
+		);
+		expect(() => setEdidProfileParamsSchema.parse({ profile: 'custom' })).toThrow();
+	});
+
+	test('every settle outcome the engine can emit is in the closed enum', () => {
+		expect(edidSettleOutcomeSchema.options).toEqual(['relocked', 'no-signal', 'unknown']);
+	});
+
+	// The method is additive: it must NOT join the frozen v1 inventory, exactly
+	// like get-capabilities / change-config / request-keyframe before it.
+	test('the additive method stays outside the frozen v1 inventory', () => {
+		expect([...V1_METHODS]).not.toContain('hdmirx.setEdidProfile');
 	});
 });
 

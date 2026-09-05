@@ -1,0 +1,21 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "hdmirx.setEdidProfile",
+    "params": {
+      "profile": "robust-4k60"
+    }
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "applied": true,
+      "devices": [],
+      "previous": "full",
+      "profile": "robust-4k60",
+      "settle": "relocked"
+    }
+  }
+}

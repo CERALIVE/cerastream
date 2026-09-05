@@ -121,6 +121,14 @@ Additive (outside the frozen eight, like `get-capabilities`):
 `requestKeyframeResultSchema` / `RequestKeyframeResult` describe the additive
 `request-keyframe` method. `client.requestKeyframe()` sends the empty params object.
 
+`edidProfileSchema` / `EdidProfile`, `edidSettleOutcomeSchema` /
+`EdidSettleOutcome`, `setEdidProfileParamsSchema` / `SetEdidProfileParams` and
+`setEdidProfileResultSchema` / `SetEdidProfileResult` describe the additive
+`hdmirx.setEdidProfile` method, driven by `client.setEdidProfile()`. The result's
+`devices[]` is the `list-devices` projection re-read AFTER the link settles, so it
+is never the pre-switch mode list; `applied` is `z.literal(true)` because every
+non-applied attempt is an RPC error instead. Also kept out of `V1_METHODS`.
+
 Also additive: `changeConfigParamsSchema` / `ChangeConfigParams` +
 `changeConfigResultSchema` / `ChangeConfigResult` for `change-config`, the
 transactional live reconfigure (Todo 9), plus the `REASON_TEARDOWN_TIMEOUT`
@@ -189,5 +197,5 @@ what `client.start()` accepts.
 | `connect` | function | `(options?: ConnectOptions) => Promise<CerastreamClient>` — opens the UDS, runs `hello`, returns a live client |
 
 `CerastreamClient` members: `hello` (readonly), `start`, `stop`, `reloadConfig`,
-`setBitrate`, `requestKeyframe`, `switchInput`, `listDevices`, `getCapabilities`,
-`changeConfig`, `subscribeEvents`, `previewSession`, `close`.
+`setBitrate`, `requestKeyframe`, `setEdidProfile`, `switchInput`, `listDevices`,
+`getCapabilities`, `changeConfig`, `subscribeEvents`, `previewSession`, `close`.

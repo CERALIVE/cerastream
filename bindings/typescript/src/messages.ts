@@ -110,6 +110,31 @@ export type RequestKeyframeParams = z.infer<typeof requestKeyframeParamsSchema>;
 export const requestKeyframeResultSchema = z.object({ applied: z.literal(true) });
 export type RequestKeyframeResult = z.infer<typeof requestKeyframeResultSchema>;
 
+// ---- 4b. hdmirx.setEdidProfile (additive, 0.17.0; not in V1_METHODS) ----
+// The operator picks a named POLICY, never a blob: an EDID is a checksummed
+// 256-byte structure whose contents the device owns.
+export const edidProfileSchema = z.enum(['full', 'robust-4k60']);
+export type EdidProfile = z.infer<typeof edidProfileSchema>;
+
+export const setEdidProfileParamsSchema = z.object({ profile: edidProfileSchema });
+export type SetEdidProfileParams = z.infer<typeof setEdidProfileParamsSchema>;
+
+// How the receiver settled before `devices` below was re-read, so a consumer can
+// tell "relocked and here are its real modes" from "the link is dark".
+export const edidSettleOutcomeSchema = z.enum(['relocked', 'no-signal', 'unknown']);
+export type EdidSettleOutcome = z.infer<typeof edidSettleOutcomeSchema>;
+
+export const setEdidProfileResultSchema = z.object({
+	profile: edidProfileSchema,
+	previous: edidProfileSchema,
+	// Always true: a non-applied attempt is an RPC error, never this result.
+	applied: z.literal(true),
+	settle: edidSettleOutcomeSchema,
+	// The POST-SETTLE list-devices projection — never the pre-switch mode list.
+	devices: z.array(captureDeviceSchema),
+});
+export type SetEdidProfileResult = z.infer<typeof setEdidProfileResultSchema>;
+
 // ---- 5. switch-input ----
 export const switchInputParamsSchema = z.object({
 	input_id: z.string(), // device/input identifier from list-devices

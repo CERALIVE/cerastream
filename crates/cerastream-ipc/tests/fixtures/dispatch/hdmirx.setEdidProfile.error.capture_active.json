@@ -1,0 +1,21 @@
+{
+  "error": {
+    "error": {
+      "code": -32602,
+      "data": {
+        "code": "cerastream.params.invalid"
+      },
+      "message": "invalid params: capture-active: the HDMI-RX EDID cannot be switched while a capture leg is live; stop the stream and any preview, then retry"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "hdmirx.setEdidProfile",
+    "params": {
+      "profile": "robust-4k60"
+    }
+  }
+}

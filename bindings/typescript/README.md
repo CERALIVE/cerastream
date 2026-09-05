@@ -18,6 +18,9 @@ engine's JSON-RPC 2.0 / NDJSON control plane over a Unix domain socket.
   local preview availability
 - Per-codec encoder capability entries with format, resolution/framerate, and
   explicit 4K60 qualification-gate truth
+- Additive `client.setEdidProfile()` — switch the HDMI-RX EDID between the named
+  `full` / `robust-4k60` profiles as one transaction: written, byte-verified,
+  persisted, then the device projection re-read only after the link settles
 - Additive `client.changeConfig()` — reconfigure the live session (resolution,
   framerate, codec, pipeline, source) as one transaction with typed rollback;
   composition-only changes use live layout/alpha writes and secondary rebind

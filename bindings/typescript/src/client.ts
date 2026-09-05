@@ -33,6 +33,8 @@ import {
 	requestSchemas,
 	type SetBitrateParams,
 	type SetBitrateResult,
+	type SetEdidProfileParams,
+	type SetEdidProfileResult,
 	type StartParams,
 	type StartResult,
 	type StopParams,
@@ -41,6 +43,7 @@ import {
 	type SubscribeEventsResult,
 	type SwitchInputParams,
 	type SwitchInputResult,
+	setEdidProfileResultSchema,
 } from './messages.js';
 import { controlSocketPath } from './paths.js';
 import { LineSocket } from './transport.js';
@@ -116,6 +119,17 @@ export interface CerastreamClient {
 	 */
 	setBitrate(params: SetBitrateParams): Promise<SetBitrateResult>;
 	requestKeyframe(): Promise<RequestKeyframeResult>;
+
+	/**
+	 * Switch the HDMI-RX EDID profile transactionally: write, byte-verify,
+	 * persist, then re-read the device projection once the link has settled.
+	 * @param params The profile to advertise.
+	 * @returns The committed profile, the one it replaced, and the post-settle devices.
+	 * @throws {CerastreamRpcError} `cerastream.params.invalid` prefixed
+	 * `capture-active` while any capture leg is live — including when the driver
+	 * itself refuses the write — and `hdmirx-unavailable` on a board with no receiver.
+	 */
+	setEdidProfile(params: SetEdidProfileParams): Promise<SetEdidProfileResult>;
 
 	/**
 	 * Switch the active capture source (manual) or hand selection to failover (auto).
@@ -265,6 +279,9 @@ class ClientImpl implements CerastreamClient {
 	}
 	async requestKeyframe(): Promise<RequestKeyframeResult> {
 		return requestKeyframeResultSchema.parse(await this.rawRequest('request-keyframe', {}));
+	}
+	async setEdidProfile(params: SetEdidProfileParams): Promise<SetEdidProfileResult> {
+		return setEdidProfileResultSchema.parse(await this.rawRequest('hdmirx.setEdidProfile', params));
 	}
 	switchInput(params: SwitchInputParams): Promise<SwitchInputResult> {
 		return this.call('switch-input', params);

@@ -457,6 +457,85 @@ pub struct RequestKeyframeResult {
     pub applied: bool,
 }
 
+// ---- 4b. hdmirx.setEdidProfile (additive, not in `V1_METHODS`) ----
+
+/// The HDMI-RX EDID profile the receiver advertises to its source
+/// (`edidProfileSchema`).
+///
+/// Two named profiles, no free-form blob on the wire: an EDID is a checksummed
+/// 256-byte structure whose contents the device owns, so the operator picks a
+/// POLICY and the engine owns the bytes. `full` advertises everything the
+/// receiver can carry; `robust-4k60` trims the advertisement to the modes that
+/// survive a marginal cable at 4K60.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EdidProfile {
+    /// Advertise the receiver's complete mode list (the engine default).
+    #[default]
+    #[serde(rename = "full")]
+    Full,
+    /// Advertise the reduced, link-margin-friendly 4K60 mode list.
+    #[serde(rename = "robust-4k60")]
+    Robust4k60,
+}
+
+impl EdidProfile {
+    /// The wire token, for log lines and typed refusal messages.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Robust4k60 => "robust-4k60",
+        }
+    }
+}
+
+/// `hdmirx.setEdidProfile` params (`setEdidProfileParamsSchema`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetEdidProfileParams {
+    /// The profile to write and persist.
+    pub profile: EdidProfile,
+}
+
+/// How the receiver settled after the EDID write (`edidSettleOutcomeSchema`).
+///
+/// The device projection in [`SetEdidProfileResult::devices`] is re-enumerated
+/// only AFTER one of these is reached, so it can never be a pre-switch mode list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EdidSettleOutcome {
+    /// HPD relock completed: the receiver reports a concrete signal again.
+    Relocked,
+    /// The bounded wait elapsed and the receiver reports no signal — an honest
+    /// answer (nothing is plugged in, or the source has not re-driven the link),
+    /// not a timeout to retry.
+    NoSignal,
+    /// The bounded wait elapsed and the receiver answered neither — it does not
+    /// speak DV timings, its node could not be opened, or no HDMI-RX row exists.
+    Unknown,
+}
+
+/// `hdmirx.setEdidProfile` result (`setEdidProfileResultSchema`).
+///
+/// Returned ONLY on a fully committed transaction: written, byte-verified,
+/// persisted, and settled. Every failure path is an error response instead, so
+/// `applied` is always `true` here — it exists so a consumer reads the same
+/// affirmative shape `request-keyframe` uses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetEdidProfileResult {
+    /// The profile now active on the receiver.
+    pub profile: EdidProfile,
+    /// The profile that was active before this call (the persisted value, or
+    /// `full` when nothing was persisted yet).
+    pub previous: EdidProfile,
+    /// Always `true`; a non-applied attempt returns an error, never this result.
+    pub applied: bool,
+    /// How the receiver settled before the projection below was re-read.
+    pub settle: EdidSettleOutcome,
+    /// The post-settle `list-devices` projection, so a consumer never has to
+    /// guess when the receiver's mode list became current.
+    pub devices: Vec<CaptureDevice>,
+}
+
 // ---- 5. switch-input ----
 
 /// `switch-input` params (`switchInputParamsSchema`). `mode` defaults to manual.
