@@ -61,8 +61,8 @@ describe('cerastream bindings version-skew guard', () => {
 		expect(PREVIEW_SOCKET_PATH).toBe('/run/cerastream/preview.sock');
 	});
 
-	test('schema version is at the additive 0.15.0 contract line', () => {
-		expect(SCHEMA_VERSION).toBe('0.15.0');
+	test('schema version is at the additive 0.16.0 contract line', () => {
+		expect(SCHEMA_VERSION).toBe('0.16.0');
 	});
 
 	test('composition schemas and conditional feature token are exported', () => {
