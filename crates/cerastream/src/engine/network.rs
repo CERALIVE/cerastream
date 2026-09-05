@@ -19,6 +19,18 @@ use crate::audio::{resolve_audio_plan, AudioPlan};
 use super::audio::{make_program_level, resolve_audio_codec};
 use super::encode::{link, make};
 use super::probe::{network_input_codec_token, NetworkCodecCell};
+mod declared;
+
+type PadLinker = fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>;
+
+fn decode_path(platform: HardwareKind) -> (&'static str, PadLinker) {
+    match platform {
+        HardwareKind::Rk3588 => ("tsdemux", declared::link_pad),
+        HardwareKind::Generic | HardwareKind::N100 | HardwareKind::Jetson => {
+            ("decodebin", link_dynamic_source_pad)
+        }
+    }
+}
 
 /// Whether to route a network source's embedded audio into the program mux — the
 /// resolved [`AudioPlan::NetworkEmbedded`] case (network ingest + `default`/omitted
@@ -98,8 +110,16 @@ pub(crate) fn caps_is_raw(caps: &gst::Caps) -> bool {
 /// `auto-reconnect` on and `wait-for-connection` off so a down/absent publisher
 /// never blocks PLAYING; `decodebin` demuxes the muxed MPEG-TS so embedded audio
 /// survives into the program mux.
+#[cfg(test)]
 pub(crate) fn network_source_elements(
     kind: &InputKind,
+) -> Result<(gst::Element, gst::Element), EngineError> {
+    network_source_elements_with(kind, "decodebin")
+}
+
+fn network_source_elements_with(
+    kind: &InputKind,
+    srt_demux: &str,
 ) -> Result<(gst::Element, gst::Element), EngineError> {
     match kind {
         InputKind::RtmpLocalhost => {
@@ -113,7 +133,7 @@ pub(crate) fn network_source_elements(
             src.set_property_from_str("mode", "caller");
             src.set_property_from_str("auto-reconnect", "true");
             src.set_property_from_str("wait-for-connection", "false");
-            Ok((src, make("decodebin")?))
+            Ok((src, make(srt_demux)?))
         }
         _ => Err(EngineError::Internal(
             "network_source_elements called with a non-network kind".to_string(),
@@ -191,11 +211,22 @@ pub(crate) fn build_network_video_branch(
 /// a tap on this chain nothing then feeds `StreamingLevelTap`, so the meter goes dark
 /// from the first frame to the last — exactly what the shared tail's own test warns
 /// about, for the one shape that test never covered.
+#[cfg(test)]
 pub(crate) fn attach_embedded_audio(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
     branch: &NetworkAudioBranch,
     src_pad: &gst::Pad,
+) -> Result<gst::Pad, EngineError> {
+    attach_embedded_audio_with(pipeline, mux, branch, src_pad, link_dynamic_source_pad)
+}
+
+fn attach_embedded_audio_with(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    branch: &NetworkAudioBranch,
+    src_pad: &gst::Pad,
+    link_pad: PadLinker,
 ) -> Result<gst::Pad, EngineError> {
     let convert = make("audioconvert")?;
     let resample = make("audioresample")?;
@@ -233,7 +264,7 @@ pub(crate) fn attach_embedded_audio(
     let head_sink = convert
         .static_pad("sink")
         .ok_or_else(|| EngineError::Internal("audioconvert has no sink pad".to_string()))?;
-    link_dynamic_source_pad(pipeline, src_pad, &head_sink)?;
+    link_pad(pipeline, src_pad, &head_sink)?;
     Ok(mux_sink)
 }
 
@@ -290,7 +321,8 @@ pub(crate) fn splice_network_leg(
     codec_cell: Option<Arc<NetworkCodecCell>>,
     platform: HardwareKind,
 ) -> Result<gst::Pad, EngineError> {
-    let (source, demux) = network_source_elements(kind)?;
+    let (srt_demux, link_pad) = decode_path(platform);
+    let (source, demux) = network_source_elements_with(kind, srt_demux)?;
     for e in [&source, &demux] {
         pipeline
             .add(e)
@@ -302,7 +334,7 @@ pub(crate) fn splice_network_leg(
     // pads — the encoded media type is invisible there. Capture it PRE-DECODE via
     // decodebin's `autoplug-continue`, so `input_codec` is the true incoming codec.
     if let Some(cell) = codec_cell.as_ref() {
-        if matches!(kind, InputKind::SrtIngest { .. }) {
+        if srt_demux == "decodebin" && matches!(kind, InputKind::SrtIngest { .. }) {
             install_predecode_codec_sniffer(&demux, cell);
         }
     }
@@ -327,14 +359,22 @@ pub(crate) fn splice_network_leg(
                         cell.resolve(token);
                     }
                 }
-                if let Err(e) = link_dynamic_source_pad(&pipeline, pad, &video_head) {
+                if let Err(e) = link_pad(&pipeline, pad, &video_head) {
                     eprintln!("network video pad link failed: {e}");
+                    if srt_demux == "tsdemux" {
+                        gst::element_error!(pipeline, gst::StreamError::Decode, ("{e}"));
+                    }
                 }
             }
             NetworkMedia::Audio => {
                 if let Some(branch) = audio.as_ref() {
-                    if let Err(e) = attach_embedded_audio(&pipeline, &mux, branch, pad) {
+                    if let Err(e) =
+                        attach_embedded_audio_with(&pipeline, &mux, branch, pad, link_pad)
+                    {
                         eprintln!("embedded audio pad link failed: {e}");
+                        if srt_demux == "tsdemux" {
+                            gst::element_error!(pipeline, gst::StreamError::Decode, ("{e}"));
+                        }
                     }
                 }
             }
