@@ -23,8 +23,7 @@ pub enum PreviewTier {
 
 /// Which encoder the LIVE preview branch is asked to use.
 ///
-/// `software` (the default) is the portable `x264enc` path and the only setting
-/// that is guaranteed to work on every board. `hardware` asks the engine to use
+/// `hardware` (the default) asks the engine to use
 /// the encoder its platform publishes as a spare preview session; when that
 /// platform publishes none, or the element is not installed, or it rejects the
 /// declared properties, the branch falls back to software and reports why.
@@ -33,16 +32,15 @@ pub enum PreviewTier {
 /// takes effect on the NEXT stream session — never mid-stream. That is why the
 /// mutation rides the idle-safe `reload-config` surface and not `change-config`.
 ///
-/// The IDLE preview pipeline is deliberately unaffected: it stays software so it
-/// can never contend for the single hardware encode session the program path may
-/// want (see `docs/notes/hardware-preview-encode.md`).
+/// The IDLE preview uses the same hardware descriptor and releases it through the
+/// acknowledged stream-start lease (see `docs/notes/hardware-preview-encode.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PreviewEncodeMode {
     /// Portable software `x264enc`.
-    #[default]
     Software,
     /// The platform's published preview encoder, when it has one.
+    #[default]
     Hardware,
 }
 
@@ -52,7 +50,7 @@ impl PreviewEncodeMode {
     /// byte-identical. Matches [`super::RecoveryConfig`] / [`super::PlatformConfig`].
     #[must_use]
     fn is_default(&self) -> bool {
-        matches!(self, PreviewEncodeMode::Software)
+        matches!(self, PreviewEncodeMode::Hardware)
     }
 }
 
@@ -74,7 +72,7 @@ pub struct PreviewConfig {
     pub max_remote_sessions: usize,
     /// Live-preview encoder selection. The persistent fact the next session build
     /// reads; mutated through the idle-safe `reload-config` surface. Additive — an
-    /// old config without the key keeps [`PreviewEncodeMode::Software`], and the
+    /// old config without the key keeps [`PreviewEncodeMode::Hardware`], and the
     /// default writes no key, so serialization stays byte-stable.
     #[serde(skip_serializing_if = "PreviewEncodeMode::is_default")]
     pub preview_encode: PreviewEncodeMode,
@@ -101,23 +99,23 @@ mod tests {
     /// Hardware preview is OFF unless a config says otherwise — the whole point
     /// of shipping the capability dark.
     #[test]
-    fn preview_encode_defaults_to_software() {
+    fn preview_encode_defaults_to_hardware() {
         assert_eq!(
             PreviewConfig::default().preview_encode,
-            PreviewEncodeMode::Software
+            PreviewEncodeMode::Hardware
         );
         assert_eq!(
             Config::default().preview.preview_encode,
-            PreviewEncodeMode::Software
+            PreviewEncodeMode::Hardware
         );
     }
 
     /// A config written before this key existed must still load, and must load
     /// as software — never as "whatever the board can do".
     #[test]
-    fn a_config_without_the_key_stays_software() {
+    fn a_config_without_the_key_uses_the_hardware_default() {
         let cfg = Config::from_toml_str("[preview]\nenabled = true\n").expect("legacy config");
-        assert_eq!(cfg.preview.preview_encode, PreviewEncodeMode::Software);
+        assert_eq!(cfg.preview.preview_encode, PreviewEncodeMode::Hardware);
     }
 
     #[test]
@@ -151,10 +149,10 @@ mod tests {
             "an untouched config must serialize byte-identically to a pre-field one"
         );
         let mut cfg = Config::default();
-        cfg.preview.preview_encode = PreviewEncodeMode::Hardware;
+        cfg.preview.preview_encode = PreviewEncodeMode::Software;
         assert!(cfg
             .to_toml_string()
             .expect("serialize")
-            .contains("preview_encode = \"hardware\""));
+            .contains("preview_encode = \"software\""));
     }
 }

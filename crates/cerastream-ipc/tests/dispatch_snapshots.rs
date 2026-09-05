@@ -179,6 +179,7 @@ impl EngineControl for ScriptedEngine {
                     unit: "kbps".into(),
                 },
             },
+            encoders: vec![],
             sources: vec![VideoSourceCap {
                 id: "hdmi".into(),
                 supports_audio: true,
@@ -196,6 +197,7 @@ impl EngineControl for ScriptedEngine {
             preview: None,
             network_embedded_audio: None,
             features: None,
+            pixel_paths: Some(cerastream_ipc::messages::PixelPaths::SiliconOnly),
         })
     }
 }

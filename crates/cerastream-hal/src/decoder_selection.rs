@@ -177,21 +177,17 @@ impl std::error::Error for DecoderSelectionError {}
 pub fn preference_hint(codec: DecoderCodec, platform: HardwareKind) -> &'static [&'static str] {
     match (codec, platform) {
         // H.264
-        (DecoderCodec::H264, HardwareKind::Rk3588) => {
-            &["mppvideodec", "v4l2slh264dec", "avdec_h264"]
-        }
+        (DecoderCodec::H264, HardwareKind::Rk3588) => &["mppvideodec"],
         (DecoderCodec::H264, HardwareKind::N100) => &["qsvh264dec", "vah264dec", "avdec_h264"],
         (DecoderCodec::H264, HardwareKind::Jetson) => &["nvv4l2decoder", "avdec_h264"],
         (DecoderCodec::H264, HardwareKind::Generic) => &["avdec_h264", "openh264dec"],
         // H.265
-        (DecoderCodec::H265, HardwareKind::Rk3588) => {
-            &["mppvideodec", "v4l2slh265dec", "avdec_h265"]
-        }
+        (DecoderCodec::H265, HardwareKind::Rk3588) => &["mppvideodec"],
         (DecoderCodec::H265, HardwareKind::N100) => &["qsvh265dec", "vah265dec", "avdec_h265"],
         (DecoderCodec::H265, HardwareKind::Jetson) => &["nvv4l2decoder", "avdec_h265"],
         (DecoderCodec::H265, HardwareKind::Generic) => &["avdec_h265"],
         // MJPEG
-        (DecoderCodec::Mjpeg, HardwareKind::Rk3588) => &["mppjpegdec", "jpegdec"],
+        (DecoderCodec::Mjpeg, HardwareKind::Rk3588) => &["mppjpegdec"],
         (DecoderCodec::Mjpeg, HardwareKind::N100) => &["vajpegdec", "jpegdec"],
         (DecoderCodec::Mjpeg, HardwareKind::Jetson) => &["jpegdec"],
         (DecoderCodec::Mjpeg, HardwareKind::Generic) => &["jpegdec"],
@@ -210,6 +206,16 @@ pub fn select_decoder(
     detected: &[DetectedDecoder],
     platform: HardwareKind,
 ) -> Result<DecoderSpec, DecoderSelectionError> {
+    let detected = if platform == HardwareKind::Rk3588 {
+        let permitted = preference_hint(codec, platform);
+        detected
+            .iter()
+            .filter(|candidate| permitted.contains(&candidate.factory.as_str()))
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        detected.to_vec()
+    };
     if detected.is_empty() {
         return Err(DecoderSelectionError::NoCandidates { codec });
     }
@@ -302,28 +308,35 @@ mod tests {
     // --- v4l2sl only ------------------------------------------------------
 
     #[test]
-    fn rk3588_h264_v4l2sl_only_picks_v4l2slh264dec() {
-        let spec = select_decoder(
+    fn rk3588_h264_v4l2sl_only_is_decoder_unavailable() {
+        let error = select_decoder(
             DecoderCodec::H264,
             &[hw("v4l2slh264dec")],
             HardwareKind::Rk3588,
         )
-        .expect("v4l2sl detected");
-        assert_eq!(spec.element, "v4l2slh264dec");
-        assert_eq!(spec.class, DecoderClass::Hardware);
-        assert!(!spec.software_fallback);
+        .expect_err("RK3588 admits only the MPP decoder");
+        assert_eq!(
+            error,
+            DecoderSelectionError::NoCandidates {
+                codec: DecoderCodec::H264
+            }
+        );
     }
 
     #[test]
-    fn rk3588_h265_v4l2sl_only_picks_v4l2slh265dec() {
-        let spec = select_decoder(
+    fn rk3588_h265_v4l2sl_only_is_decoder_unavailable() {
+        let error = select_decoder(
             DecoderCodec::H265,
             &[hw("v4l2slh265dec")],
             HardwareKind::Rk3588,
         )
-        .expect("v4l2sl detected");
-        assert_eq!(spec.element, "v4l2slh265dec");
-        assert_eq!(spec.class, DecoderClass::Hardware);
+        .expect_err("RK3588 admits only the MPP decoder");
+        assert_eq!(
+            error,
+            DecoderSelectionError::NoCandidates {
+                codec: DecoderCodec::H265
+            }
+        );
     }
 
     // --- Coexistence (mpp + v4l2sl) --------------------------------------
@@ -360,18 +373,18 @@ mod tests {
     // --- Software-only fallback ------------------------------------------
 
     #[test]
-    fn rk3588_h264_software_only_falls_back_with_warning_flag() {
-        let spec = select_decoder(
+    fn rk3588_h264_software_only_is_decoder_unavailable() {
+        let error = select_decoder(
             DecoderCodec::H264,
             &[sw("avdec_h264")],
             HardwareKind::Rk3588,
         )
-        .expect("avdec detected");
-        assert_eq!(spec.element, "avdec_h264");
-        assert_eq!(spec.class, DecoderClass::Software);
-        assert!(
-            spec.software_fallback,
-            "software-only detection MUST raise software_fallback so the caller can log/report",
+        .expect_err("software decode is forbidden on RK3588");
+        assert_eq!(
+            error,
+            DecoderSelectionError::NoCandidates {
+                codec: DecoderCodec::H264
+            }
         );
     }
 
@@ -417,7 +430,7 @@ mod tests {
             sw("some_software_dec"),
             DetectedDecoder::new("bogus_hardware_dec", DecoderClass::Hardware, RANK_MARGINAL),
         ];
-        let spec = select_decoder(DecoderCodec::H264, &detected, HardwareKind::Rk3588)
+        let spec = select_decoder(DecoderCodec::H264, &detected, HardwareKind::Generic)
             .expect("candidates present");
         assert_eq!(spec.element, "bogus_hardware_dec");
         assert_eq!(spec.class, DecoderClass::Hardware);
@@ -431,7 +444,7 @@ mod tests {
             DetectedDecoder::new("low_rank_sw", DecoderClass::Software, RANK_MARGINAL),
             DetectedDecoder::new("high_rank_sw", DecoderClass::Software, RANK_PRIMARY),
         ];
-        let spec = select_decoder(DecoderCodec::H264, &detected, HardwareKind::Rk3588)
+        let spec = select_decoder(DecoderCodec::H264, &detected, HardwareKind::Generic)
             .expect("candidates present");
         assert_eq!(spec.element, "high_rank_sw");
     }
@@ -444,14 +457,19 @@ mod tests {
     /// AND in the detected set) — never panic, never return a phantom
     /// `mppvideodec`, never crash.
     #[test]
-    fn hint_can_never_select_an_undetected_element() {
-        let spec = select_decoder(
+    fn rk3588_hint_never_phantom_selects_when_only_software_is_detected() {
+        let error = select_decoder(
             DecoderCodec::H264,
             &[sw("avdec_h264")],
             HardwareKind::Rk3588,
         )
-        .expect("avdec detected");
-        assert_eq!(spec.element, "avdec_h264");
+        .expect_err("software is not a permitted RK3588 candidate");
+        assert_eq!(
+            error,
+            DecoderSelectionError::NoCandidates {
+                codec: DecoderCodec::H264
+            }
+        );
     }
 
     /// Even more adversarial: the detection set has ONLY a software decoder
@@ -462,7 +480,7 @@ mod tests {
     #[test]
     fn hint_skips_when_no_hint_entry_is_detected() {
         let detected = [sw("thirdparty_h264dec")];
-        let spec = select_decoder(DecoderCodec::H264, &detected, HardwareKind::Rk3588)
+        let spec = select_decoder(DecoderCodec::H264, &detected, HardwareKind::Generic)
             .expect("thirdparty detected");
         assert_eq!(spec.element, "thirdparty_h264dec");
         assert!(spec.software_fallback);
@@ -611,10 +629,9 @@ mod tests {
     }
 
     #[test]
-    fn rk3588_h264_hint_leads_with_mppvideodec_then_v4l2sl() {
+    fn rk3588_h264_hint_contains_only_mppvideodec() {
         let hint = preference_hint(DecoderCodec::H264, HardwareKind::Rk3588);
-        assert_eq!(hint[0], "mppvideodec");
-        assert_eq!(hint[1], "v4l2slh264dec");
+        assert_eq!(hint, &["mppvideodec"]);
     }
 
     #[test]

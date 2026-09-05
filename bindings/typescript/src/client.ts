@@ -28,6 +28,8 @@ import {
 	type PreviewSessionResult,
 	type ReloadConfigParams,
 	type ReloadConfigResult,
+	type RequestKeyframeResult,
+	requestKeyframeResultSchema,
 	requestSchemas,
 	type SetBitrateParams,
 	type SetBitrateResult,
@@ -113,6 +115,7 @@ export interface CerastreamClient {
 	 * @throws {CerastreamRpcError} when the value is out of the configured range.
 	 */
 	setBitrate(params: SetBitrateParams): Promise<SetBitrateResult>;
+	requestKeyframe(): Promise<RequestKeyframeResult>;
 
 	/**
 	 * Switch the active capture source (manual) or hand selection to failover (auto).
@@ -259,6 +262,9 @@ class ClientImpl implements CerastreamClient {
 	}
 	setBitrate(params: SetBitrateParams): Promise<SetBitrateResult> {
 		return this.call('set-bitrate', params);
+	}
+	async requestKeyframe(): Promise<RequestKeyframeResult> {
+		return requestKeyframeResultSchema.parse(await this.rawRequest('request-keyframe', {}));
 	}
 	switchInput(params: SwitchInputParams): Promise<SwitchInputResult> {
 		return this.call('switch-input', params);

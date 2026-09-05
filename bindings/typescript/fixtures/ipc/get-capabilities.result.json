@@ -18,6 +18,20 @@
       "unit": "kbps"
     }
   },
+  "encoders": [
+    {
+      "codec": "h264",
+      "max_resolution": "3840x2160",
+      "max_framerate": 60,
+      "formats": [
+        "NV12"
+      ],
+      "gates": {
+        "4k60": "untested",
+        "reason": "board drill todo 36 pending"
+      }
+    }
+  ],
   "sources": [
     {
       "id": "hdmi",
@@ -59,5 +73,6 @@
   "features": [
     "video-passthrough",
     "composition"
-  ]
+  ],
+  "pixel_paths": "silicon-only"
 }

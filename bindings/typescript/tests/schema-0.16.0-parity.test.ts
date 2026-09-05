@@ -32,6 +32,7 @@ import {
 import {
 	changeConfigParamsSchema,
 	changeConfigResultSchema,
+	encoderCapabilitySchema,
 	getCapabilitiesResultSchema,
 	platformCapsSchema,
 	platformConverterSchema,
@@ -52,13 +53,14 @@ import {
 	configChangePhaseSchema,
 	deviceTransportSchema,
 	streamStateSchema,
+	videoCodecSchema,
 } from '../src/types.js';
 
 const FIXTURES_DIR = join(import.meta.dir, '..', 'fixtures', 'ipc');
 
-describe('schema version is 0.14.0 in lockstep across languages', () => {
-	test('the TS constant is 0.14.0', () => {
-		expect(SCHEMA_VERSION).toBe('0.14.0');
+describe('schema version is 0.16.0 in lockstep across languages', () => {
+	test('the TS constant is 0.16.0', () => {
+		expect(SCHEMA_VERSION).toBe('0.16.0');
 	});
 
 	test('the Rust-emitted conformance manifest agrees', () => {
@@ -66,6 +68,25 @@ describe('schema version is 0.14.0 in lockstep across languages', () => {
 			schema_version: string;
 		};
 		expect(manifest.schema_version).toBe(SCHEMA_VERSION);
+	});
+});
+
+describe('0.16.0 encoder capability contract', () => {
+	test('the engine-owned ladder retains the complete gate and format shape', () => {
+		const encoder = {
+			codec: 'h264',
+			max_resolution: '3840x2160',
+			max_framerate: 60,
+			formats: ['NV12'],
+			gates: { '4k60': 'untested' as const, reason: 'board drill todo 36 pending' },
+		};
+
+		expect(encoderCapabilitySchema.parse(encoder)).toEqual(encoder);
+		expect(getCapabilitiesResultSchema.shape.encoders.parse([encoder])).toEqual([encoder]);
+	});
+
+	test('AV1 is parseable so the engine can return its named unsupported-codec refusal', () => {
+		expect(videoCodecSchema.parse('av1')).toBe('av1');
 	});
 });
 

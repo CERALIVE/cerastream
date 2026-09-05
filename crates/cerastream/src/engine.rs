@@ -44,9 +44,10 @@ use cerastream_ipc::events::{DeviceChange, Event};
 use cerastream_ipc::messages::{
     AppliedBitrate, BitrateControl, ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult,
     ListDevicesParams, ListDevicesResult, MediaClass, PreviewAvailability, PreviewSessionParams,
-    PreviewSessionResult, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
-    SetBitrateResult, StartParams, StartResult, StopParams, StopResult, StreamState,
-    SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough,
+    PreviewSessionResult, ReloadConfigParams, ReloadConfigResult, RequestKeyframeResult,
+    SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams, StopResult,
+    StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult,
+    VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::ReconnectEpisode;
@@ -397,6 +398,7 @@ pub(crate) struct Session {
     /// What this session's preview branch resolved its encoder to, and why. Fixed
     /// at build time — the graph pins the element, so it never changes mid-session.
     preview_encode: preview_encode::PreviewEncodeResolution,
+    pixel_audit: Option<cerastream_core::graph::Rk3588PipelineAudit>,
 }
 
 /// Test-only builder for a plugin-light session: an empty pipeline, two `identity`
@@ -463,6 +465,7 @@ impl Session {
             degraded_inputs: Vec::new(),
             rebind: None,
             preview_encode: preview_encode::PreviewEncodeResolution::default(),
+            pixel_audit: None,
         }
     }
 
@@ -833,6 +836,28 @@ impl EngineControl for Engine {
             bitrate_control: Some(BitrateControl::Encoder),
             reason: None,
         })
+    }
+
+    async fn request_keyframe(&self) -> Result<RequestKeyframeResult, EngineError> {
+        let encoder = {
+            let inner = self.inner.lock();
+            let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
+            session.encoder.clone().ok_or_else(|| {
+                EngineError::ParamsInvalid(
+                    "passthrough-restart-required: request-keyframe is unavailable during a \
+                     same-codec passthrough stream; restart with transcoding to force a keyframe"
+                        .to_string(),
+                )
+            })?
+        };
+        let sink = encoder.static_pad("sink").ok_or_else(|| {
+            EngineError::Internal("program encoder has no static sink pad".to_string())
+        })?;
+        let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
+            .all_headers(true)
+            .build();
+        let _ = sink.push_event(event);
+        Ok(RequestKeyframeResult { applied: true })
     }
 
     async fn change_config(

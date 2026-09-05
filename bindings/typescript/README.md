@@ -16,6 +16,8 @@ engine's JSON-RPC 2.0 / NDJSON control plane over a Unix domain socket.
 - A `CerastreamClient` interface + `connect()` factory (UDS transport)
 - Additive `client.getCapabilities()` discovery for platform, source, encoder, and
   local preview availability
+- Per-codec encoder capability entries with format, resolution/framerate, and
+  explicit 4K60 qualification-gate truth
 - Additive `client.changeConfig()` — reconfigure the live session (resolution,
   framerate, codec, pipeline, source) as one transaction with typed rollback;
   composition-only changes use live layout/alpha writes and secondary rebind

@@ -195,7 +195,9 @@ impl Engine {
                     | CaptureCause::DeviceBusy
                     | CaptureCause::NoSiliconConverter
                     | CaptureCause::CompositionUnsupported
-                    | CaptureCause::SecondaryUnavailable => {
+                    | CaptureCause::SecondaryUnavailable
+                    | CaptureCause::DecoderUnavailable
+                    | CaptureCause::SoftwarePixelPathRejected => {
                         CaptureLegOutcome::unavailable(device.id.clone(), cause)
                     }
                 }),

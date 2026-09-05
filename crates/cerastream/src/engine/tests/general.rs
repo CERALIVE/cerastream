@@ -21,8 +21,8 @@ use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::DeviceChange;
 use cerastream_ipc::messages::{
     BalancerAlgorithm, BitrateConfig as IpcBitrate, BitrateControl, CaptureDeviceKind,
-    DeviceTransport, GetCapabilitiesResult, InputMode, PreviewAvailability, ReloadConfigParams,
-    SetBitrateParams, SrtConfig, StartParams, StreamState, SwitchInputParams,
+    DeviceTransport, EncoderGateStatus, GetCapabilitiesResult, InputMode, PreviewAvailability,
+    ReloadConfigParams, SetBitrateParams, SrtConfig, StartParams, StreamState, SwitchInputParams,
     VideoCodec as WireVideoCodec, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
@@ -257,6 +257,21 @@ fn codec_field_selects_hw_encoder_per_resolved_platform() {
         let resolved = resolve_session_encode(platform, &params).expect("h265 encode resolves");
         assert_eq!(encoder_factory(&resolved), expected, "{platform:?} h265");
     }
+}
+
+#[test]
+fn unsupported_codec_is_a_named_params_refusal_while_supported_codec_resolves() {
+    let mut params = race_start_params();
+    params.codec = Some(WireVideoCodec::H264);
+    assert!(resolve_session_encode(HardwareKind::Rk3588, &params).is_ok());
+
+    params.codec = Some(WireVideoCodec::Av1);
+    let error = resolve_session_encode(HardwareKind::Rk3588, &params)
+        .expect_err("AV1 has no RK3588 encoder capability");
+    assert!(
+        matches!(error, EngineError::ParamsInvalid(ref message) if message.starts_with("codec-unsupported:") && message.contains("av1")),
+        "the refusal must be typed and name the codec: {error:?}"
+    );
 }
 
 #[test]
@@ -574,19 +589,21 @@ fn canonical_source_kind_spellings_still_resolve() {
 #[test]
 fn wire_codec_maps_1to1_and_defaults_by_platform() {
     assert_eq!(
-        resolve_video_codec(Some(WireVideoCodec::H264), PlatformProfile::Rk3588),
+        resolve_video_codec(Some(WireVideoCodec::H264), PlatformProfile::Rk3588)
+            .expect("h264 is supported"),
         VideoCodec::H264
     );
     assert_eq!(
-        resolve_video_codec(Some(WireVideoCodec::H265), PlatformProfile::Rk3588),
+        resolve_video_codec(Some(WireVideoCodec::H265), PlatformProfile::Rk3588)
+            .expect("h265 is supported"),
         VideoCodec::H265
     );
     assert_eq!(
-        resolve_video_codec(None, PlatformProfile::Generic),
+        resolve_video_codec(None, PlatformProfile::Generic).expect("generic default resolves"),
         VideoCodec::H264
     );
     assert_eq!(
-        resolve_video_codec(None, PlatformProfile::Rk3588),
+        resolve_video_codec(None, PlatformProfile::Rk3588).expect("rk3588 default resolves"),
         VideoCodec::H265
     );
 }
@@ -1441,6 +1458,35 @@ async fn get_capabilities_emits_profiles_fec_and_latency_range() {
     );
 }
 
+#[test]
+fn encoder_capability_ladder_is_engine_owned_and_unmeasured_4k60_stays_untested() {
+    let expected = [
+        (HardwareKind::Jetson, "3840x2160", "NV12"),
+        (HardwareKind::Rk3588, "3840x2160", "NV12"),
+        (HardwareKind::N100, "1920x1080", "NV12"),
+        (HardwareKind::Generic, "1920x1080", "I420"),
+    ];
+
+    for (hardware, max_resolution, format) in expected {
+        let engine = Engine::new(Config::default(), hardware);
+        let caps = engine
+            .capabilities_with_composition_for_test(false)
+            .expect("get-capabilities");
+
+        assert_eq!(caps.encoders.len(), 2, "{hardware:?} codec ladder");
+        for encoder in caps.encoders {
+            assert_eq!(encoder.max_resolution, max_resolution, "{hardware:?}");
+            assert_eq!(encoder.max_framerate, 60, "{hardware:?}");
+            assert_eq!(encoder.formats, [format], "{hardware:?}");
+            assert_eq!(encoder.gates.four_k_60, EncoderGateStatus::Untested);
+            assert_eq!(
+                encoder.gates.reason.as_deref(),
+                Some("board drill todo 36 pending")
+            );
+        }
+    }
+}
+
 fn capabilities_for_audio_backend(backend: AudioBackend) -> GetCapabilitiesResult {
     let mut cfg = Config::default();
     cfg.audio.backend = backend;
@@ -1900,7 +1946,7 @@ fn director_transition_table_idle_session_suspended() {
 }
 
 #[test]
-fn start_while_preview_active_suspends_before_build() {
+fn idle_preview_lease_releases_before_stream_build() {
     use std::sync::atomic::Ordering;
 
     // The start-while-preview-active race: a consumer is previewing idle when a
@@ -1934,6 +1980,20 @@ fn start_while_preview_active_suspends_before_build() {
         builds_before,
         "no idle build races the program graph for the capture device"
     );
+}
+
+#[test]
+fn an_idle_preview_encoder_release_race_fails_start_typed_busy() {
+    let error = super::lifecycle::preview_lease_error(
+        super::preview_leg::CaptureLeaseError::PreviewEncoderBusy,
+    );
+    match error {
+        EngineError::ParamsInvalid(message) => assert!(
+            message.starts_with("preview-encoder-busy:"),
+            "release race must retain the stable reason: {message}"
+        ),
+        other => panic!("expected params.invalid, got {other:?}"),
+    }
 }
 
 #[test]
@@ -2517,8 +2577,9 @@ fn network_video_branch_requests_a_switch_sink_pad() {
     let caps = gstreamer::Caps::from_str(OUTPUT_CAPS).expect("output caps");
 
     let before = switch.sink_pads().len();
-    let (head, switch_pad) = super::build_network_video_branch(&pipeline, &switch, &caps, 0)
-        .expect("network video branch splices into the switch");
+    let (head, switch_pad) =
+        super::build_network_video_branch(&pipeline, &switch, &caps, 0, HardwareKind::Generic)
+            .expect("network video branch splices into the switch");
 
     assert_eq!(
         switch.sink_pads().len(),
@@ -3158,6 +3219,72 @@ async fn switch_input_during_passthrough_requires_restart() {
         }
         other => panic!("expected params.invalid, got {other:?}"),
     }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn passthrough_refuses_keyframe_typed() {
+    let engine = started_passthrough_engine().await;
+    let error = engine
+        .request_keyframe()
+        .await
+        .expect_err("passthrough has no encoder to force");
+    match error {
+        EngineError::ParamsInvalid(message) => assert!(
+            message.starts_with("passthrough-restart-required:"),
+            "typed refusal must match switch-input's class: {message}"
+        ),
+        other => panic!("expected params.invalid, got {other:?}"),
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn request_keyframe_sends_force_key_unit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _ = gst::init();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let encoder = gst::ElementFactory::make("identity")
+        .build()
+        .expect("identity factory");
+    let source = gst::ElementFactory::make("identity")
+        .build()
+        .expect("identity source factory");
+    let observed = Arc::new(AtomicBool::new(false));
+    let observed_in_probe = Arc::clone(&observed);
+    source
+        .static_pad("src")
+        .expect("identity source pad")
+        .add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(event)) = info.data.as_ref() {
+                if let Ok(force) = gstreamer_video::UpstreamForceKeyUnitEvent::parse(event) {
+                    observed_in_probe.store(force.all_headers, Ordering::SeqCst);
+                    return gst::PadProbeReturn::Handled;
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    let mut session = Session::fake(Arc::new(StubTransport));
+    session
+        .pipeline
+        .add_many([&source, &encoder])
+        .expect("test encoder chain added");
+    source.link(&encoder).expect("source linked to encoder");
+    session
+        .pipeline
+        .set_state(gst::State::Playing)
+        .expect("test encoder chain playing");
+    session.encoder = Some(encoder);
+    engine.inner.lock().session = Some(session);
+
+    let result = engine.request_keyframe().await.expect("force key unit");
+
+    assert!(result.applied);
+    assert!(
+        observed.load(Ordering::SeqCst),
+        "all-headers force event reached encoder sink"
+    );
     engine.shutdown().await;
 }
 

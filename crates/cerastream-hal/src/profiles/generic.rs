@@ -21,6 +21,7 @@ impl PlatformProfile for Generic {
             codec: Codec::H265,
             bitrate: VENC_KBPS,
             static_properties: &[("speed-preset", "2"), ("key-int-max", "60")],
+            input_formats: &["I420"],
         }
     }
     fn h264_encoder(&self) -> EncoderSpec {
@@ -29,6 +30,7 @@ impl PlatformProfile for Generic {
             codec: Codec::H264,
             bitrate: VENC_KBPS,
             static_properties: &[("speed-preset", "2"), ("key-int-max", "60")],
+            input_formats: &["I420"],
         }
     }
     fn default_encoder(&self) -> EncoderSpec {
@@ -47,6 +49,7 @@ impl PlatformProfile for Generic {
             supports_h265: true,
             hardware_accelerated: false,
             max_resolution: Resolution::HD_1080P,
+            max_framerate: 60,
             bitrate_range: BitrateRange {
                 min: 500,
                 max: 15_000,

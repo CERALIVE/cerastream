@@ -46,7 +46,7 @@ pub(crate) enum IdleBuildOutcome {
 /// closed rather than racing into a probable V4L2 `EBUSY` (Todo 10 item 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureLeaseError {
-    SuspendTimeout,
+    PreviewEncoderBusy,
 }
 
 /// The bounded join the idle pipeline is given to reach NULL when a stream session
@@ -171,7 +171,7 @@ impl SharedPreviewLeg {
         };
         if let Some(idle) = idle {
             if !idle.stop_bounded(IDLE_SUSPEND_TIMEOUT) {
-                return Err(CaptureLeaseError::SuspendTimeout);
+                return Err(CaptureLeaseError::PreviewEncoderBusy);
             }
         }
         Ok(())

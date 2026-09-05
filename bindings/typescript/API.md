@@ -24,7 +24,7 @@ file is the F1 audit reference.
 | Export | Kind | Value / Type |
 |--------|------|--------------|
 | `PROTOCOL_VERSION` | const | `"cerastream-ipc/1"` |
-| `SCHEMA_VERSION` | const | `"0.14.0"` |
+| `SCHEMA_VERSION` | const | `"0.16.0"` |
 | `COMPOSITION_FEATURE` | const | `"composition"` (catalog token; gate on the engine response) |
 | `DEFAULT_IPC_DIR` | const | `"/run/cerastream"` |
 | `IPC_DIR_ENV` | const | `"CERASTREAM_IPC_DIR"` |
@@ -103,6 +103,7 @@ Each method exports `<name>ParamsSchema` + `<name>Params` and
 | `stop` | `stopParamsSchema` | `stopResultSchema` |
 | `reload-config` | `reloadConfigParamsSchema` | `reloadConfigResultSchema` |
 | `set-bitrate` | `setBitrateParamsSchema` | `setBitrateResultSchema` |
+| `request-keyframe` | `requestKeyframeParamsSchema` | `requestKeyframeResultSchema` |
 | `switch-input` | `switchInputParamsSchema` | `switchInputResultSchema` |
 | `list-devices` | `listDevicesParamsSchema` | `listDevicesResultSchema` |
 | `subscribe-events` | `subscribeEventsParamsSchema` | `subscribeEventsResultSchema` |
@@ -115,6 +116,10 @@ Additive (outside the frozen eight, like `get-capabilities`):
 `switchAudioParamsSchema` / `SwitchAudioParams` + `switchAudioResultSchema` /
 `SwitchAudioResult` for the `switch-audio` method (drives the live audio
 `fallbackswitch`). Deliberately kept out of `V1_METHODS` / `requestSchemas`.
+
+`requestKeyframeParamsSchema` / `RequestKeyframeParams` and
+`requestKeyframeResultSchema` / `RequestKeyframeResult` describe the additive
+`request-keyframe` method. `client.requestKeyframe()` sends the empty params object.
 
 Also additive: `changeConfigParamsSchema` / `ChangeConfigParams` +
 `changeConfigResultSchema` / `ChangeConfigResult` for `change-config`, the
@@ -180,9 +185,9 @@ what `client.start()` accepts.
 | `ConnectOptions` | interface | all fields optional (`connect({})` is valid): `socketPath`, `client`, `requestTimeoutMs`, `autoReconnect`, `reconnectInitialDelayMs`, `reconnectMaxDelayMs` |
 | `EventHandler` | type | `(event: EventParams) => void` |
 | `Subscription` | interface | `{ result, close() }` |
-| `CerastreamClient` | interface | the settled method surface (10 members) |
+| `CerastreamClient` | interface | the settled method surface |
 | `connect` | function | `(options?: ConnectOptions) => Promise<CerastreamClient>` — opens the UDS, runs `hello`, returns a live client |
 
 `CerastreamClient` members: `hello` (readonly), `start`, `stop`, `reloadConfig`,
-`setBitrate`, `switchInput`, `listDevices`, `subscribeEvents`, `previewSession`,
-`close`.
+`setBitrate`, `requestKeyframe`, `switchInput`, `listDevices`, `getCapabilities`,
+`changeConfig`, `subscribeEvents`, `previewSession`, `close`.

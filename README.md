@@ -115,6 +115,14 @@ stay untouched until the next session. `get-capabilities.audio_backends` reports
 factory-supported values and effective active backend. An unavailable PipeWire
 selection still fails typed; no ALSA fallback is attempted.
 
+`get-capabilities.encoders[]` is the engine-owned per-codec encode ladder. Each
+entry states its maximum resolution/framerate, accepted normalized pixel formats,
+and the `4k60` qualification gate. Until the board drill runs, every gate is
+`untested` with `board drill todo 36 pending`; the engine never promotes an
+unmeasured mode. Unsupported codec and selected capture-format requests are
+ParamsInvalid refusals prefixed `codec-unsupported` or
+`input-format-unsupported` and name the rejected value.
+
 ## Versioning
 
 CalVer (`YYYY.MINOR.PATCH`), mirroring the CeraUI Debian package convention
@@ -496,6 +504,21 @@ the program encoder is untouched (byte-frozen fixture). Two delivery tiers (ADR-
   public IP. The `webrtc` feature ships **on** in the release `.deb`. See
   [`docs/adr/ADR-0006-webrtc-preview.md`](docs/adr/ADR-0006-webrtc-preview.md) and
   [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md).
+
+RK3588 runs a silicon-only video policy. Planned graphs and elements added later
+by GStreamer bins are checked against the RK3588 factory allow-list; software
+pixel paths fail as `software-pixel-path-rejected` unless the debug-only
+`CERASTREAM_ALLOW_SOFTWARE_PIXEL=1` override is set. Its decoder ladder contains
+only `mppvideodec` / `mppjpegdec`, and `get-capabilities.pixel_paths` reports
+`silicon-only`.
+
+Preview encode now defaults to the RK3588 `mpph264enc` descriptor for both live
+and idle preview. The idle director synchronously releases that encoder before a
+stream graph is built and returns `preview-encoder-busy` if the bounded release
+cannot be acknowledged. `preview_hw_capability` remains the same platform fact.
+The additive `request-keyframe` RPC sends an all-headers upstream force-key-unit
+event to the live program encoder; passthrough sessions refuse it with the stable
+`passthrough-restart-required` prefix because they have no encoder.
 
 ## Egress spool ring (Task 29)
 

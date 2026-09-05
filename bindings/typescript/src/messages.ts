@@ -105,6 +105,11 @@ export const setBitrateResultSchema = z.object({
 });
 export type SetBitrateResult = z.infer<typeof setBitrateResultSchema>;
 
+export const requestKeyframeParamsSchema = z.object({});
+export type RequestKeyframeParams = z.infer<typeof requestKeyframeParamsSchema>;
+export const requestKeyframeResultSchema = z.object({ applied: z.literal(true) });
+export type RequestKeyframeResult = z.infer<typeof requestKeyframeResultSchema>;
+
 // ---- 5. switch-input ----
 export const switchInputParamsSchema = z.object({
 	input_id: z.string(), // device/input identifier from list-devices
@@ -235,6 +240,21 @@ export const encoderCapsSchema = z.object({
 });
 export type EncoderCaps = z.infer<typeof encoderCapsSchema>;
 
+export const encoderGateStatusSchema = z.enum(['measured', 'kept', 'untested']);
+export type EncoderGateStatus = z.infer<typeof encoderGateStatusSchema>;
+
+export const encoderCapabilitySchema = z.object({
+	codec: z.string(),
+	max_resolution: z.string(),
+	max_framerate: z.number().int().positive(),
+	formats: z.array(z.string()),
+	gates: z.object({
+		'4k60': encoderGateStatusSchema,
+		reason: z.string().optional(),
+	}),
+});
+export type EncoderCapability = z.infer<typeof encoderCapabilitySchema>;
+
 export const platformConverterSchema = z.enum(['librga', 'v4l2-rga2', 'none']);
 export type PlatformConverter = z.infer<typeof platformConverterSchema>;
 
@@ -271,6 +291,7 @@ export type PreviewAvailability = z.infer<typeof previewAvailabilitySchema>;
 export const getCapabilitiesResultSchema = z.object({
 	platform: platformCapsSchema,
 	encoder: encoderCapsSchema,
+	encoders: z.array(encoderCapabilitySchema).optional(),
 	sources: z.array(videoSourceCapSchema),
 	audio_live_switch: z.boolean().optional(),
 	audio_backends: z
@@ -286,6 +307,7 @@ export const getCapabilitiesResultSchema = z.object({
 	preview: previewAvailabilitySchema.optional(), // preview-server availability (unbound vs down)
 	network_embedded_audio: z.boolean().optional(), // engine routes network-ingest embedded audio to the mux
 	features: z.array(z.string()).optional(), // named engine features (e.g. "video-passthrough") for fail-closed negotiation
+	pixel_paths: z.literal('silicon-only').optional(),
 });
 export type GetCapabilitiesResult = z.infer<typeof getCapabilitiesResultSchema>;
 

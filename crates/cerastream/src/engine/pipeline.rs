@@ -17,6 +17,7 @@ use cerastream_bitrate::{
 };
 use cerastream_core::config::Config;
 use cerastream_core::preview::AudioLevel;
+use cerastream_hal::HardwareKind;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{BalancerAlgorithm, StreamState};
@@ -38,26 +39,39 @@ pub(crate) fn build_leg(
     caps: &gst::Caps,
     index: usize,
     pattern: &str,
+    platform: HardwareKind,
 ) -> Result<gst::Pad, EngineError> {
     let src = make("videotestsrc")?;
     src.set_property("is-live", true);
     src.set_property_from_str("pattern", pattern);
-    let convert = make("videoconvert")?;
-    let scale = make("videoscale")?;
+    let convert = make(if platform == HardwareKind::Rk3588 {
+        "rgaconvert"
+    } else {
+        "videoconvert"
+    })?;
+    let scale = (platform != HardwareKind::Rk3588)
+        .then(|| make("videoscale"))
+        .transpose()?;
     let rate = make("videorate")?;
     let capsfilter = make("capsfilter")?;
     capsfilter.set_property("caps", caps);
     let queue = make("queue")?;
 
-    let chain = [&src, &convert, &scale, &rate, &capsfilter, &queue];
+    let mut chain = vec![&src, &convert];
+    chain.extend(scale.iter());
+    chain.extend([&rate, &capsfilter, &queue]);
     for e in chain {
         pipeline
             .add(e)
             .map_err(|err| EngineError::Internal(format!("add leg element: {err}")))?;
     }
     link(&src, &convert)?;
-    link(&convert, &scale)?;
-    link(&scale, &rate)?;
+    if let Some(scale) = &scale {
+        link(&convert, scale)?;
+        link(scale, &rate)?;
+    } else {
+        link(&convert, &rate)?;
+    }
     link(&rate, &capsfilter)?;
     link(&capsfilter, &queue)?;
 

@@ -28,6 +28,7 @@ use cerastream_hal::HardwareKind;
 use super::capture::{resolve_input_kind, CaptureIntent};
 use super::devices::capture_video_devices;
 use super::held_devices::releases_v4l2_node;
+use super::preview_encode::{preview_capability, resolve_preview_encode};
 use super::preview_leg::{describe_geometry, IdleBuildOutcome};
 use super::probe::resolve_leg_decoder;
 
@@ -327,10 +328,21 @@ fn plan_idle_preview(
         describe_geometry(geometry)
     );
     let source = SourceSpec::build(kind.clone());
-    Ok((
-        build_idle_preview_spec(&source, decoder.as_deref(), &IdlePreviewSpec::default()),
-        kind,
-    ))
+    let resolution = resolve_preview_encode(
+        preview_capability(platform),
+        cerastream_ipc::messages::PreviewEncodeMode::Hardware,
+        IdlePreviewSpec::default().key_int_max,
+    );
+    let options = IdlePreviewSpec {
+        encode: resolution.encode,
+        ..IdlePreviewSpec::default()
+    };
+    let graph = build_idle_preview_spec(&source, decoder.as_deref(), &options);
+    if platform == HardwareKind::Rk3588 {
+        cerastream_core::graph::audit_rk3588_graph(&graph)
+            .map_err(|_| PreviewSourceFailure::PipelineFailed)?;
+    }
+    Ok((graph, kind))
 }
 
 /// Classify a pipeline bus error into the typed preview failure CeraUI switches

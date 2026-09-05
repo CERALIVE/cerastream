@@ -160,6 +160,10 @@ pub enum CaptureCause {
     NoSignal,
     DeviceBusy,
     NoSiliconConverter,
+    #[serde(rename = "decoder-unavailable")]
+    DecoderUnavailable,
+    #[serde(rename = "software-pixel-path-rejected")]
+    SoftwarePixelPathRejected,
     #[serde(rename = "composition-unsupported")]
     CompositionUnsupported,
     #[serde(rename = "secondary-unavailable")]

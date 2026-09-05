@@ -20,6 +20,7 @@
           "h264"
         ]
       },
+      "pixel_paths": "silicon-only",
       "platform": {
         "converter": "librga",
         "hardware_accelerated": true,

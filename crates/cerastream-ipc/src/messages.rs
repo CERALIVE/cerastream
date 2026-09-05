@@ -258,6 +258,9 @@ pub enum VideoCodec {
     H264,
     /// H.265 / HEVC.
     H265,
+    /// AV1 is recognized at the boundary so the engine can return the stable
+    /// `codec-unsupported` ParamsInvalid refusal instead of a generic parse error.
+    Av1,
 }
 
 /// How the program's audio track is sourced (`audioModeSchema`). Additive
@@ -447,6 +450,13 @@ pub struct SetBitrateResult {
     pub reason: Option<String>,
 }
 
+/// Result of `request-keyframe`. The method has no parameters: success means the
+/// force-key-unit event was accepted by the running encoder's sink pad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestKeyframeResult {
+    pub applied: bool,
+}
+
 // ---- 5. switch-input ----
 
 /// `switch-input` params (`switchInputParamsSchema`). `mode` defaults to manual.
@@ -606,8 +616,9 @@ pub struct PreviewSessionResult {
 
 mod capabilities;
 pub use capabilities::{
-    AudioBackendsCaps, BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps,
-    PlatformCaps, PlatformConverter, PreviewAvailability, VideoSourceCap,
+    AudioBackendsCaps, BitrateRangeCaps, EncoderCapability, EncoderCaps, EncoderGateStatus,
+    EncoderGates, GetCapabilitiesResult, LatencyRangeCaps, PixelPaths, PlatformCaps,
+    PlatformConverter, PreviewAvailability, VideoSourceCap,
 };
 
 mod preview_encode;
@@ -1010,6 +1021,7 @@ mod tests {
                     unit: "bps".into(),
                 },
             },
+            encoders: vec![],
             sources: vec![
                 VideoSourceCap {
                     id: "hdmi".into(),
@@ -1050,6 +1062,7 @@ mod tests {
             preview: None,
             network_embedded_audio: Some(true),
             features: Some(vec!["video-passthrough".into()]),
+            pixel_paths: Some(PixelPaths::SiliconOnly),
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -1114,6 +1127,7 @@ mod tests {
                     unit: "kbps".into(),
                 },
             },
+            encoders: vec![],
             sources: vec![VideoSourceCap {
                 id: "test".into(),
                 supports_audio: false,
@@ -1131,6 +1145,7 @@ mod tests {
             preview: None,
             network_embedded_audio: None,
             features: None,
+            pixel_paths: None,
         };
 
         let v = serde_json::to_value(&r).unwrap();
@@ -1172,6 +1187,7 @@ mod tests {
                     unit: "kbps".into(),
                 },
             },
+            encoders: vec![],
             sources: vec![],
             audio_live_switch: Some(true),
             audio_backends: None,
@@ -1182,6 +1198,7 @@ mod tests {
             preview: None,
             network_embedded_audio: None,
             features: None,
+            pixel_paths: None,
         };
 
         let wire = serde_json::to_string(&r).unwrap();
@@ -1231,6 +1248,7 @@ mod tests {
                     unit: "kbps".into(),
                 },
             },
+            encoders: vec![],
             sources: vec![],
             audio_live_switch: Some(true),
             audio_backends: None,
@@ -1241,6 +1259,7 @@ mod tests {
             preview: None,
             network_embedded_audio: Some(true),
             features: None,
+            pixel_paths: None,
         };
 
         let wire = serde_json::to_string(&r).unwrap();

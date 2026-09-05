@@ -18,6 +18,12 @@ pub enum PlatformConverter {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PixelPaths {
+    #[serde(rename = "silicon-only")]
+    SiliconOnly,
+}
+
 /// Audio-capture backends this image can realize and the backend the effective
 /// configuration currently selects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +99,35 @@ pub struct EncoderCaps {
     pub bitrate_range: BitrateRangeCaps,
 }
 
+/// Validation state of a measured encoder gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EncoderGateStatus {
+    Measured,
+    Kept,
+    Untested,
+}
+
+/// Named encoder qualification gates. The JSON key is the operator-facing
+/// capability label, while the Rust field remains a legal identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncoderGates {
+    #[serde(rename = "4k60")]
+    pub four_k_60: EncoderGateStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One concrete codec path in the engine-owned encoder ladder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncoderCapability {
+    pub codec: String,
+    pub max_resolution: String,
+    pub max_framerate: u32,
+    pub formats: Vec<String>,
+    pub gates: EncoderGates,
+}
+
 /// One supported video source in VideoSource-id string space
 /// (`videoSourceCapSchema`). Mirrors HAL's `VideoSourceDescriptor` — `id` is the
 /// persisted CeraUI pipeline id (e.g. `usb_mjpeg`, `hdmi`, `libuvch264`).
@@ -163,6 +198,10 @@ pub struct GetCapabilitiesResult {
     pub platform: PlatformCaps,
     /// Tier-3 encoder capabilities.
     pub encoder: EncoderCaps,
+    /// Additive per-codec encoder ladder. Empty only when decoding a legacy
+    /// producer payload that predates this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encoders: Vec<EncoderCapability>,
     /// Supported video sources in VideoSource-id string space.
     pub sources: Vec<VideoSourceCap>,
     /// Additive (Phase 1.5): true if the engine supports live audio switching.
@@ -210,6 +249,8 @@ pub struct GetCapabilitiesResult {
     /// treat as "no new features" and keep the exact legacy payload behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_paths: Option<PixelPaths>,
 }
 
 #[cfg(test)]
@@ -232,5 +273,25 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn encoder_gate_uses_the_exact_4k60_wire_key() {
+        let capability = EncoderCapability {
+            codec: "h265".to_string(),
+            max_resolution: "3840x2160".to_string(),
+            max_framerate: 60,
+            formats: vec!["NV12".to_string()],
+            gates: EncoderGates {
+                four_k_60: EncoderGateStatus::Untested,
+                reason: Some("board drill todo 36 pending".to_string()),
+            },
+        };
+
+        let value = serde_json::to_value(capability).expect("serialize encoder capability");
+
+        assert_eq!(value["gates"]["4k60"], "untested");
+        assert_eq!(value["gates"]["reason"], "board drill todo 36 pending");
+        assert!(value["gates"].get("four_k_60").is_none());
     }
 }

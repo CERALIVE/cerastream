@@ -10,6 +10,7 @@ use gstreamer::prelude::*;
 use cerastream_core::graph::{self, AudioCodec};
 use cerastream_core::sources::{srt_ingest_uri, InputKind};
 use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
+use cerastream_hal::HardwareKind;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::AudioConfig;
 
@@ -129,21 +130,35 @@ pub(crate) fn build_network_video_branch(
     switch: &gst::Element,
     caps: &gst::Caps,
     index: usize,
+    platform: HardwareKind,
 ) -> Result<(gst::Pad, gst::Pad), EngineError> {
-    let convert = make("videoconvert")?;
-    let scale = make("videoscale")?;
+    let convert = make(if platform == HardwareKind::Rk3588 {
+        "rgaconvert"
+    } else {
+        "videoconvert"
+    })?;
+    let scale = (platform != HardwareKind::Rk3588)
+        .then(|| make("videoscale"))
+        .transpose()?;
     let rate = make("videorate")?;
     let capsfilter = make("capsfilter")?;
     capsfilter.set_property("caps", caps);
     let queue = make("queue")?;
 
-    for e in [&convert, &scale, &rate, &capsfilter, &queue] {
+    let mut chain = vec![&convert];
+    chain.extend(scale.iter());
+    chain.extend([&rate, &capsfilter, &queue]);
+    for e in chain {
         pipeline
             .add(e)
             .map_err(|err| EngineError::Internal(format!("add network video element: {err}")))?;
     }
-    link(&convert, &scale)?;
-    link(&scale, &rate)?;
+    if let Some(scale) = &scale {
+        link(&convert, scale)?;
+        link(scale, &rate)?;
+    } else {
+        link(&convert, &rate)?;
+    }
     link(&rate, &capsfilter)?;
     link(&capsfilter, &queue)?;
 
@@ -273,6 +288,7 @@ pub(crate) fn splice_network_leg(
     index: usize,
     audio: Option<NetworkAudioBranch>,
     codec_cell: Option<Arc<NetworkCodecCell>>,
+    platform: HardwareKind,
 ) -> Result<gst::Pad, EngineError> {
     let (source, demux) = network_source_elements(kind)?;
     for e in [&source, &demux] {
@@ -291,7 +307,8 @@ pub(crate) fn splice_network_leg(
         }
     }
 
-    let (video_head, switch_pad) = build_network_video_branch(pipeline, switch, caps, index)?;
+    let (video_head, switch_pad) =
+        build_network_video_branch(pipeline, switch, caps, index, platform)?;
 
     let pipeline_weak = pipeline.downgrade();
     let mux = mux.clone();

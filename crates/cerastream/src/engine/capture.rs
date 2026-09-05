@@ -107,7 +107,13 @@ fn build_capture_leg_spec_with(
     >,
 ) -> Result<GraphSpec, CaptureLegSpecError> {
     let source = SourceSpec::build(kind.clone());
-    let decoder = resolve_leg_decoder(kind, platform)?;
+    let decoder = resolve_leg_decoder(kind, platform).map_err(|error| {
+        if platform == HardwareKind::Rk3588 && input_kind_decoder_codec(kind).is_some() {
+            CaptureLegSpecError::Unavailable(CaptureCause::DecoderUnavailable)
+        } else {
+            CaptureLegSpecError::Engine(error)
+        }
+    })?;
     let profile = cerastream_hal::profile(platform);
     let normalization = resolve_converter(
         profile.capture_normalization(),
@@ -121,7 +127,7 @@ fn build_capture_leg_spec_with(
         };
         CaptureLegSpecError::Unavailable(classified)
     })?;
-    Ok(graph::build_capture_leg(
+    let graph = graph::build_capture_leg(
         &source,
         decoder.as_deref(),
         &LegNormalization {
@@ -130,7 +136,16 @@ fn build_capture_leg_spec_with(
             source_io_mode: normalization.source_io_mode,
             out_caps,
         },
-    ))
+    );
+    if platform == HardwareKind::Rk3588 {
+        graph::audit_rk3588_graph(&graph).map_err(|error| match error {
+            GraphError::SoftwarePixelPathRejected { .. } => {
+                CaptureLegSpecError::Unavailable(CaptureCause::SoftwarePixelPathRejected)
+            }
+            other => CaptureLegSpecError::Engine(capture_property_error(other)),
+        })?;
+    }
+    Ok(graph)
 }
 
 #[cfg(test)]

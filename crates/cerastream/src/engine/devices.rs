@@ -13,8 +13,8 @@ use cerastream_ipc::constants::{COMPOSITION_FEATURE, ENGINE_FEATURES, PIPEWIRE_C
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
     AudioBackendsCaps, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, CaptureMode,
-    DeviceTransport, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps, MediaClass,
-    PlatformCaps, VideoSourceCap,
+    DeviceTransport, EncoderCapability, EncoderCaps, EncoderGateStatus, EncoderGates,
+    GetCapabilitiesResult, LatencyRangeCaps, MediaClass, PixelPaths, PlatformCaps, VideoSourceCap,
 };
 
 /// Per-`list-devices` mode resolution: the DV-timings current-signal probe and
@@ -368,6 +368,26 @@ impl Engine {
                     unit: bitrate_unit_str(caps.bitrate_range.unit).to_owned(),
                 },
             },
+            encoders: [profile.h265_encoder(), profile.h264_encoder()]
+                .into_iter()
+                .map(|encoder| EncoderCapability {
+                    codec: codec_str(encoder.codec).to_owned(),
+                    max_resolution: format!(
+                        "{}x{}",
+                        caps.max_resolution.width, caps.max_resolution.height
+                    ),
+                    max_framerate: caps.max_framerate,
+                    formats: encoder
+                        .input_formats
+                        .iter()
+                        .map(|format| (*format).to_owned())
+                        .collect(),
+                    gates: EncoderGates {
+                        four_k_60: EncoderGateStatus::Untested,
+                        reason: Some("board drill todo 36 pending".to_owned()),
+                    },
+                })
+                .collect(),
             sources: profile
                 .supported_source_kinds()
                 .iter()
@@ -406,6 +426,8 @@ impl Engine {
                 self.pipewire_capture_available(),
                 composition,
             )),
+            pixel_paths: (self.platform == cerastream_hal::HardwareKind::Rk3588)
+                .then_some(PixelPaths::SiliconOnly),
         })
     }
 

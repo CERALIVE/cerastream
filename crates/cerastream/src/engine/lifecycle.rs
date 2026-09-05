@@ -29,6 +29,16 @@ use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
 use super::preview_leg::CaptureLeaseError;
 use super::{teardown_off_worker, Engine, Session};
 
+pub(super) fn preview_lease_error(error: CaptureLeaseError) -> EngineError {
+    match error {
+        CaptureLeaseError::PreviewEncoderBusy => EngineError::ParamsInvalid(
+            "preview-encoder-busy: idle preview did not release the hardware encoder \
+             within the bounded stream-start handoff"
+                .to_string(),
+        ),
+    }
+}
+
 impl Engine {
     pub(crate) async fn start_impl(&self, params: StartParams) -> Result<StartResult, EngineError> {
         // Serialize against stop()/shutdown() for this whole call so neither the
@@ -81,13 +91,8 @@ impl Engine {
         // the idle pipeline does not release the device in time we fail the start
         // closed rather than racing into a probable V4L2 EBUSY (Todo 10 items 2+6).
         // Symmetric with the leave_session on stop/shutdown/failure.
-        if let Err(CaptureLeaseError::SuspendTimeout) = self.preview_leg.enter_session() {
-            return Err(fail_idle(
-                self,
-                EngineError::Internal(
-                    "idle preview did not release the capture device within the bound".to_string(),
-                ),
-            ));
+        if let Err(error) = self.preview_leg.enter_session() {
+            return Err(fail_idle(self, preview_lease_error(error)));
         }
         let audio_backend = match self.prepare_audio_backend(params.audio.as_ref()) {
             Ok(backend) => backend,
@@ -147,6 +152,21 @@ impl Engine {
             })
             .await;
             return Err(fail_idle(self, e));
+        }
+        if let Some(audit) = session.pixel_audit.as_ref() {
+            if let Err(error) = audit.violation() {
+                let null_pipeline = session.pipeline.clone();
+                let null_transport = Arc::clone(&session.transport);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = null_pipeline.set_state(gst::State::Null);
+                    null_transport.stop();
+                })
+                .await;
+                return Err(fail_idle(
+                    self,
+                    EngineError::ParamsInvalid(error.to_string()),
+                ));
+            }
         }
 
         // The program reached PLAYING. ALSA confirms its ownership handoff;
@@ -210,6 +230,12 @@ impl Engine {
                 Some(cerastream_ipc::error::CaptureCause::DeviceBusy) => "device_busy at start",
                 Some(cerastream_ipc::error::CaptureCause::NoSiliconConverter) => {
                     "no_silicon_converter at start"
+                }
+                Some(cerastream_ipc::error::CaptureCause::DecoderUnavailable) => {
+                    "decoder-unavailable at start"
+                }
+                Some(cerastream_ipc::error::CaptureCause::SoftwarePixelPathRejected) => {
+                    "software-pixel-path-rejected at start"
                 }
                 Some(cerastream_ipc::error::CaptureCause::CompositionUnsupported) => {
                     "composition-unsupported at start"

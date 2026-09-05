@@ -416,7 +416,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Control-socket bind + connect-error observability | `crates/cerastream-ipc/src/server.rs` (`bind_at`/`clear_stale_socket` classify+log a stale-socket replacement at `warn`, bind failures at `error`); bindings surface a machine-readable connect classification `CerastreamConnectionError.code` (`absent`/`refused`/`unreachable`/`lost`/`closed`, `bindings/typescript/src/errors.ts` `CERASTREAM_CONNECT_ERROR_CODES`) — a handshake rejection stays a `CerastreamRpcError`. Feeds CeraUI's start-failure taxonomy (see `docs/systemd-interplay.md`) |
 | Frame liveness / zombie-encode detector | `crates/cerastream-core/src/liveness.rs` (port of `ceracoder/src/gst/frame_liveness.c`) |
 | On-demand local preview (WebCodecs WS leg + audio levels) | `crates/cerastream-core/src/preview/` (`leg`/`server`/`framing`/`levels`, Task 27, ADR-0002 §5) |
-| Hardware preview encode — LIVE branch only, **off by default** (Todo 8) | `[preview] preview_encode = "software"\|"hardware"` (`crates/cerastream-core/src/config/preview.rs`), mutated by the additive `reload-config` `preview_encode` field (`crates/cerastream-ipc/src/messages/reload_config.rs`) and WRITTEN — not echoed — by `crates/cerastream/src/engine/reload.rs`. The encoder is fixed when the session graph is built, so a change applies to the **next stream session**; that is why it rides the idle-safe `reload-config` and never `change-config`. Selection is the single site `crates/cerastream/src/engine/preview_encode.rs`, which flattens the HAL `PreviewEncoderSpec` (`preview_encoder_for`) into the element's own property writes — static properties, keyframe unit, descriptor-scaled bitrate — because `PreviewEncode::Hardware` otherwise realizes a BARE element that inherits the plugin package's rate-control default. Four-way fallback taxonomy: no capability ⇒ software and **not** a fallback (the toggle is never offered); factory absent ⇒ `{code:"factory-missing"}`; property refused ⇒ `{code:"property-failure",property:<name>}`; post-build state failure ⇒ the existing preview error path. The property check is real: `crates/cerastream-core/src/graph/properties.rs` replaces `realize`'s panicking `set_property_from_str` with `find_property` + `ParamSpec` deserialization, applies properties BEFORE `pipeline.add()`, tears down partial builds, and exposes `preflight_element` for the pre-splice decision. IDLE preview stays software (contention, see the note §6). Note [`docs/notes/hardware-preview-encode.md`](docs/notes/hardware-preview-encode.md); **unvalidated on real hardware** |
+| Hardware preview encode — RK3588 live + idle default with lease | `[preview] preview_encode = "software"\|"hardware"` defaults to hardware. `engine/preview_encode.rs` flattens the HAL descriptor for both preview builders. The idle pipeline owns `mpph264enc` only while idle; `SharedPreviewLeg::enter_session` drives it to NULL and waits for the bounded release acknowledgement before the stream graph is built. Timeout returns typed `preview-encoder-busy`; stop/failure reacquires only after stream teardown. `preview_hw_capability` semantics are unchanged. Note [`docs/notes/hardware-preview-encode.md`](docs/notes/hardware-preview-encode.md). |
 | Preview-encode IPC triple — capability / realized / requested (Todo 9) | Three facts, three homes, all additive-optional (schema version unchanged). **Capability** is idle-safe: `get-capabilities` → `preview.preview_hw_capability` (`crates/cerastream-ipc/src/messages/capabilities.rs`), stamped from the HAL descriptor by `Engine::preview_capability_report`, true whether or not a session exists — a consumer gates its toggle on `=== true` and nothing else. **Realized** is session-scoped: `status` → `preview_encoder_realized` (`crates/cerastream-ipc/src/events/preview_realized.rs`) carrying `{selected_element?, realized_element, mode, fallback_reason?}`, a sibling of `active_encode` (not nested), absent when no preview branch is spliced; live status reads the recorded `session.preview_encode`, never a recomputation (`Engine::preview_encode_resolution()` answers for the NEXT session). **Requested** is an INPUT only — `reload-config.preview_encode` plus CeraUI's own persisted config; there is no requested field on any report. The load-bearing rule: absent ≠ `"software"` ≠ `preview_hw_capability: false` ≠ `preview_hw_capability` absent — four readings, four meanings, never normalized into one boolean. See the dated section "PREVIEW ENCODE: THE HARDWARE OPTION IS LIVE-BRANCH ONLY" |
 | WebRTC remote preview (attach-on-demand: signaling FSM, session cap, host-ICE, `webrtcbin` consumer, WS driver) | `crates/cerastream-core/src/preview/webrtc/` (`signaling` FSM · `session` cap/lifecycle · `ice` host-only STUN + gated `webrtcbin` consumer + signal wiring · `ws` the WS `webrtcbin`↔FSM↔frame driver, feature `webrtc`; `mod.rs` re-exports the surface) (Task 30 + Todo 15, ADR-0006). Active signaling rides the preview WS (`preview/server.rs` dispatch → `webrtc::ws::run_session`); the JSON-RPC `preview_session`/`sweep_preview_timeouts` path in `crates/cerastream/src/engine/preview.rs` is retained frozen but superseded. Leg-activation contract in `preview/leg_control.rs`, connection-timing/teardown in `preview/teardown.rs`. Decision record [`docs/adr/ADR-0006-webrtc-preview.md`](docs/adr/ADR-0006-webrtc-preview.md), note [`docs/notes/webrtc-remote-preview.md`](docs/notes/webrtc-remote-preview.md) |
 | PipeWire audio-capture migration — SHIPPED DEFAULT since the trixie release (board drill PASSED) [EXISTS] | [`docs/adr/ADR-0010-pipewire-capture.md`](docs/adr/ADR-0010-pipewire-capture.md). `[audio] backend = "alsa" | "pipewire"` defaults to `pipewire`; graph, program preflight/attach/rebuild, and the meter sidecar share `audio_capture_source`. `pw_identity` translates the unchanged persisted card vocabulary to a live PipeWire node. Both the program preflight and the idle sidecar negotiate `audioconvert -> audioresample -> DEFAULT_AUDIO_CAPS`; the bare sidecar graph was the same PAUSED-with-no-level failure PR #130 had already removed from preflight. The monitor accepts only PipeWire-provider audio devices, and the engine registry sink publishes committed add/remove transitions on the IPC `device` topic (production must never install `NullSink` there); ALSA retains its procfs reconciler. PipeWire program capture is a separate `pipewiresrc → normalize → interaudiosink` bridge feeding one stable session-lifetime `interaudiosrc` switch leg; recovery rebuilds only that bridge, waits for a captured buffer, and requires fresh delivery before cached pad health can leave sticky silence, so the program graph is never dynamically mutated. ALSA preserves its direct single-handle rebuild and blocks its stable leg during replacement. The full board drill PASSED on `2026.8.3` (todo 31): concurrent idle-meter + program capture from one DJI mic, HDMI-RX audio through `pipewiresrc`, A/V deltas p95 15.355 ms against the 80 ms bound, a physical 20 s USB power-cut recovering real levels 5.75 s after the add event with the session never leaving `streaming`, a 20-minute soak publishing 5,994 sidecar events with zero restarts, and a rebooted `backend = "alsa"` rollback cycle. Bluetooth remains the accepted B4 missing-hardware gap. An INGEST (RTMP/SRT) source's meter was dark for a whole session because `attach_embedded_audio` (`engine/network.rs`) wired no `level` element, leaving `StreamingLevelTap` nothing to report; PR #134 splices one into the embedded chain (`capsfilter → level → encoder`) and `2026.8.4` is the first release carrying it. The tap is not optional on either the device or the ingest path — a program branch with no `level` reads as silence rather than as an absent meter. |
@@ -462,11 +462,11 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
 - **A/V-sync harness** (`crates/cerastream-core/tests/avsync_audio_switch.rs`): three tests
   (happy-path pipeline, desync-detection, synthetic unit). Thresholds: `AUDIO_GAP_MAX_MS=40`,
   `AV_PTS_DELTA_MAX_MS=80`, `VIDEO_GAP_MAX_MS=67`. Skips gracefully without ffprobe.
-- **Schema version**: `SCHEMA_VERSION = "0.14.0"`, synced in both `constants.rs` and
+- **Schema version**: `SCHEMA_VERSION = "0.16.0"`, synced in both `constants.rs` and
   `constants.ts` and NEVER moved on one side alone — a Rust-only stamp makes `hello`
   advertise a version whose TS counterpart does not exist. Last published as npm
-  `2026.9.2` (schema `0.13.0`); schema `0.14.0` and package `2026.9.3` are prepared
-  for the composition binding publish. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
+  `2026.9.3` (schema `0.15.0`); schema `0.16.0` and package `2026.9.4` are prepared
+  for the engine-owned encoder capability ladder. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
   "Schema version history".
 
 Where to look:
@@ -499,6 +499,14 @@ post-hello JSON-RPC method (one new dispatch arm — additive only; `hello` and
   `srt`, `test`). `usb_mjpeg` and `v4l_mjpeg` both map to `InputKind::Mjpeg`
   (many-to-one). Generic H.265 is offered with a "software encode — high CPU"
   warning badge.
+
+The additive `encoders[]` block is the per-codec engine truth consumed by CeraUI:
+`codec`, maximum pixel resolution, maximum whole framerate, normalized raw input
+`formats`, and `gates."4k60"`. Every current 4K60 gate is `untested` with reason
+`board drill todo 36 pending`; only that board drill may promote it to `measured`
+or `kept`. Unsupported requested codecs use the ParamsInvalid prefix
+`codec-unsupported`; an explicit capture mode absent from the selected device's
+media-type ladder uses `input-format-unsupported` and names the format.
 
 ### SOURCE-ID VOCABULARY (advertise ⇒ accept) [EXISTS]
 
@@ -1763,12 +1771,11 @@ read the caps string on the element directly downstream of `libuvch264src`. A
 prior fix attempt shipped a green test that asserted only the `InputKind` — which
 was already correct — while the board still negotiated 4K.
 
-## PREVIEW ENCODE: THE HARDWARE OPTION IS LIVE-BRANCH ONLY (2026-08-09) [PARTIAL]
+## PREVIEW ENCODE: RK3588 HARDWARE DEFAULT WITH IDLE LEASE (2026-09-04) [EXISTS]
 
-The preview branch's downscaled 640×360 encode was always software `x264enc`: cheap,
-portable, correct on every board. A board that publishes a preview-encoder capability
-can now be told to use hardware instead — `[preview] preview_encode = "hardware"`,
-default `"software"`. Full design:
+The preview branch's downscaled 640×360 encode defaults to the HAL-published RK3588
+`mpph264enc` descriptor for both live and idle preview. Portable profiles still resolve
+to software because they publish no hardware capability. Full design:
 [`docs/notes/hardware-preview-encode.md`](docs/notes/hardware-preview-encode.md).
 
 Four facts answer almost every question about this feature.
@@ -1801,21 +1808,14 @@ factory. That scan strips comments but **keeps string literals**, so a realistic
 factory name in a `#[cfg(test)]` fixture inside those trees is a violation too; use a
 neutral placeholder there.
 
-### 2. LIVE branch only — the idle preview stays software, deliberately
+### 2. Idle preview releases its hardware encoder before stream construction
 
-`preview_encode` reaches the session graph (`engine/build.rs` → `splice_preview`) and
-nothing else. `crates/cerastream-core/src/preview/idle.rs` keeps its own `x264enc`.
-
-The reason is contention, not effort. The idle pipeline runs while the engine is NOT
-streaming, and a board with exactly one spare encode session must not have the idle
-path holding it at the moment a stream starts. Wiring idle needs a
-release-on-stream-start handshake with the same lease discipline the audio meter
-already uses (ADR-0007) — that is the follow-up, and it is not a config change.
-**Not implemented this iteration: do not assume a hardware idle preview exists.**
-(Whoever picks it up will find room: `preview/idle.rs` had crossed the LOC gate's
-then-400 hard bound while unregistered, so its GStreamer-backed halves —
-`IdlePreviewPipeline`, `IdleMseMuxer`, `PlayOutcome` — now live in
-`preview/idle/live.rs`, leaving the pure `GraphSpec` surgery at 181.)
+`preview_encode` reaches the session graph and the idle builder. The idle pipeline owns
+the hardware encoder until `SharedPreviewLeg::enter_session` claims session mode,
+drives the pipeline to NULL, and receives the bounded release acknowledgement. Only
+then may `build_session` open the stream graph. An unacknowledged release fails start
+typed `preview-encoder-busy`; `leave_session` reacquires after teardown. This follows
+ADR-0007's positive-ack ownership discipline without changing the capability flag.
 
 Because the encoder is fixed when the session graph is built, there is no such thing
 as swapping it mid-session. The setting therefore rides the idle-safe
@@ -2252,9 +2252,9 @@ and the standing board drills are unaffected and still owed.
   on short `inner` critical sections — `list-devices`, the watchdog read and every IPC
   control take the same lock. Snapshot under it, probe outside it, and commit only if
   the session generation still matches (F6).
-- **Never assume `preview_encode` reaches the idle preview.** It is live-branch only,
-  on purpose (encode-session contention); `preview/idle.rs` stays software until the
-  release-on-stream-start lease follow-up lands.
+- **Never open the stream graph before the idle preview's bounded NULL acknowledgement.**
+  The idle path owns the RK3588 preview encoder; bypassing `enter_session` races two
+  owners. A timeout is `preview-encoder-busy`, never permission to continue.
 - **Don't edit `tests/fixtures/pipelines/`** — they are read-only copies of ceracoder.
   Any refresh re-copies from a named SHA + regenerates `fixtures.sha256`.
 - **Don't symlink fixtures** to `ceracoder/` — copies only (Rule D: the repo builds

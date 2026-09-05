@@ -12,8 +12,8 @@ use crate::graph::spec::{ElementSpec, Framerate, GraphSpec, Resolution, Role};
 
 use super::encoders::{platform_video_encoder, video_parser};
 use super::{
-    alsa_audio, drop_identity, framerate_caps, h264_caps, h265_caps, identity_named, jpeg_caps,
-    pqueue, push_overlay, test_audio, vqueue,
+    aac_decoder, alsa_audio, drop_identity, framerate_caps, h264_caps, h265_caps, identity_named,
+    jpeg_caps, pqueue, push_overlay, test_audio, vqueue,
 };
 
 fn rk_audio(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
@@ -172,7 +172,7 @@ pub(crate) fn rk_rtmp(ctx: &Ctx, g: &mut GraphSpec, mux: usize) {
         s.branch(demux, Some("audio"));
         s.push(vqueue());
         s.push(ElementSpec::new("aacparse"));
-        s.push(ElementSpec::new("avdec_aac"));
+        s.push(aac_decoder());
         s.push(identity_named("a_delay", Role::AudioDelay));
         s.push(ElementSpec::new("audioconvert"));
         s.push(

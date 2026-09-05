@@ -16,8 +16,9 @@ use crate::error::EngineError;
 use crate::messages::{
     ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult, ListDevicesParams,
     ListDevicesResult, PreviewSessionParams, PreviewSessionResult, ReloadConfigParams,
-    ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams,
-    StopResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult,
+    ReloadConfigResult, RequestKeyframeResult, SetBitrateParams, SetBitrateResult, StartParams,
+    StartResult, StopParams, StopResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    SwitchInputResult,
 };
 
 /// The control surface the IPC server drives. Implementations carry the real
@@ -41,6 +42,13 @@ pub trait EngineControl: Send + Sync + 'static {
 
     /// Hot-adjust max bitrate while streaming; returns the post-clamp applied value.
     async fn set_bitrate(&self, params: SetBitrateParams) -> Result<SetBitrateResult, EngineError>;
+
+    /// Ask the running encoder to emit a keyframe with fresh codec headers.
+    async fn request_keyframe(&self) -> Result<RequestKeyframeResult, EngineError> {
+        Err(EngineError::Internal(
+            "request-keyframe is not supported by this engine".to_string(),
+        ))
+    }
 
     /// Switch the active capture source (manual) or hand selection to failover (auto).
     async fn switch_input(

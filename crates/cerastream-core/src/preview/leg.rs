@@ -192,21 +192,32 @@ pub fn splice_preview(spec: &mut GraphSpec, opts: &PreviewLegSpec) -> Result<(),
     spec.link(tee, valve);
     let queue = spec.push(leaky_queue(names::QUEUE));
     spec.link(valve, queue);
-    let scale = spec.push(named("videoscale", names::SCALE));
+    let transform_factory = match &opts.encode {
+        PreviewEncode::Hardware { .. } => "rgaconvert",
+        PreviewEncode::X264 { .. } => "videoscale",
+    };
+    let scale = spec.push(named(transform_factory, names::SCALE));
     spec.link(queue, scale);
     let caps = spec.push({
+        let format = matches!(&opts.encode, PreviewEncode::Hardware { .. })
+            .then_some(",format=NV12")
+            .unwrap_or_default();
         let mut c = ElementSpec::caps(&format!(
-            "video/x-raw,width={},height={}",
-            opts.width, opts.height
+            "video/x-raw,width={},height={}{}",
+            opts.width, opts.height, format
         ));
         c.name = Some(names::CAPS.to_string());
         c
     });
     spec.link(scale, caps);
-    let convert = spec.push(named("videoconvert", names::CONVERT));
-    spec.link(caps, convert);
     let encoder = spec.push(preview_encoder(opts));
-    spec.link(convert, encoder);
+    if matches!(&opts.encode, PreviewEncode::Hardware { .. }) {
+        spec.link(caps, encoder);
+    } else {
+        let convert = spec.push(named("videoconvert", names::CONVERT));
+        spec.link(caps, convert);
+        spec.link(convert, encoder);
+    }
     let parse = spec.push(named("h264parse", names::PARSE).prop("config-interval", "-1"));
     spec.link(encoder, parse);
     // Force Annex-B byte-stream with in-band SPS/PPS so the appsink carries
