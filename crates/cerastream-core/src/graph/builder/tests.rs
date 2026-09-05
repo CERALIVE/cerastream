@@ -1,0 +1,503 @@
+use super::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AudioBackend;
+    use crate::graph::spec::{EncodeSpec, Overrides};
+
+    fn audio_backend_graph(backend: AudioBackend) -> GraphSpec {
+        build_with_audio_backend_probe(
+            PlatformProfile::Rk3588,
+            SourceKind::Hdmi,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &capture_overrides(),
+            backend,
+            |_| true,
+        )
+        .expect("audio backend graph builds")
+    }
+
+    #[test]
+    fn the_no_config_entry_points_stay_on_alsa_when_the_config_default_moves() {
+        assert_eq!(HISTORICAL_NO_CONFIG_AUDIO_BACKEND, AudioBackend::Alsa);
+        assert_ne!(
+            HISTORICAL_NO_CONFIG_AUDIO_BACKEND,
+            AudioBackend::default(),
+            "the characterization corpus must not track the config default; \
+             re-spelling this as AudioBackend::default() rewrites all 126 fixtures"
+        );
+
+        let graph = build(
+            PlatformProfile::Rk3588,
+            SourceKind::Hdmi,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &capture_overrides(),
+        )
+        .expect("no-config build");
+        let source = graph
+            .elements
+            .iter()
+            .find(|element| element.role == Some(Role::AudioSource))
+            .expect("audio source");
+        assert_eq!(source.factory, "alsasrc");
+    }
+
+    #[test]
+    fn alsa_and_pipewire_change_only_the_capture_source() {
+        let alsa = audio_backend_graph(AudioBackend::Alsa);
+        let pipewire = audio_backend_graph(AudioBackend::Pipewire);
+        let alsa_source = alsa
+            .elements
+            .iter()
+            .position(|element| element.role == Some(Role::AudioSource))
+            .expect("ALSA audio source");
+        let pipewire_source = pipewire
+            .elements
+            .iter()
+            .position(|element| element.role == Some(Role::AudioSource))
+            .expect("PipeWire audio source");
+
+        assert_eq!(alsa_source, pipewire_source);
+        assert_eq!(alsa.elements[alsa_source].factory, "alsasrc");
+        assert_eq!(
+            alsa.elements[alsa_source].prop_value("device"),
+            Some("hw:CARD=rockchiphdmiin")
+        );
+        assert_eq!(pipewire.elements[pipewire_source].factory, "pipewiresrc");
+        assert_eq!(
+            pipewire.elements[pipewire_source].prop_value("target-object"),
+            Some("hw:CARD=rockchiphdmiin")
+        );
+        assert_eq!(
+            &alsa.elements[alsa_source + 1..],
+            &pipewire.elements[pipewire_source + 1..],
+            "the downstream audio chain must stay byte-identical"
+        );
+        println!("{}", crate::graph::render_launch_string(&pipewire));
+    }
+
+    #[test]
+    fn missing_pipewiresrc_is_a_typed_audio_backend_error() {
+        let error = build_with_audio_backend_probe(
+            PlatformProfile::Rk3588,
+            SourceKind::Hdmi,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &capture_overrides(),
+            AudioBackend::Pipewire,
+            |_| false,
+        )
+        .expect_err("a configured PipeWire backend must fail closed");
+
+        assert!(matches!(
+            error,
+            GraphError::AudioBackendUnavailable {
+                backend: AudioBackend::Pipewire,
+                factory: "pipewiresrc",
+            }
+        ));
+        println!("{error}");
+    }
+
+    fn build_uvc_h265(platform: PlatformProfile) -> GraphSpec {
+        build(
+            platform,
+            SourceKind::UvcH265,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &capture_overrides(),
+        )
+        .expect("uvc_h265 graph builds")
+    }
+
+    fn capture_overrides() -> Overrides {
+        Overrides {
+            video_device: Some("/dev/test-capture".into()),
+            audio_device: Some("hw:CARD=rockchiphdmiin".into()),
+            ..Overrides::default()
+        }
+    }
+
+    #[test]
+    fn uvc_h265_graph_per_platform() {
+        for platform in [
+            PlatformProfile::Jetson,
+            PlatformProfile::N100,
+            PlatformProfile::Rk3588,
+        ] {
+            let g = build_uvc_h265(platform);
+            assert!(
+                g.role_index(Role::ProgramSink).is_some(),
+                "{platform:?} uvc_h265 ends in a program appsink"
+            );
+            assert!(
+                g.role_index(Role::Mux).is_some(),
+                "{platform:?} uvc_h265 ends in a mux"
+            );
+            let factories = g.factories();
+            assert!(
+                factories.contains_key("libuvch264src"),
+                "{platform:?} uvc_h265 reuses the dual-codec libuvch264src source"
+            );
+            assert!(
+                factories.contains_key("h265parse"),
+                "{platform:?} uvc_h265 parses the H.265 stream"
+            );
+            assert!(
+                !factories.contains_key("h264parse"),
+                "{platform:?} uvc_h265 carries no H.264 parser"
+            );
+        }
+    }
+
+    #[test]
+    fn uvc_h265_input_caps_are_h265_not_h264() {
+        let g = build(
+            PlatformProfile::N100,
+            SourceKind::UvcH265,
+            EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+            &Overrides {
+                resolution: Some(Resolution::P1080),
+                framerate: Some(Framerate::F30),
+                ..Default::default()
+            },
+        )
+        .expect("n100 uvc_h265 builds");
+        assert!(
+            g.elements.iter().any(|e| e
+                .prop_value("caps")
+                .is_some_and(|c| c == "video/x-h265,width=1920,height=1080,framerate=30/1")),
+            "input negotiates video/x-h265 caps"
+        );
+        assert!(
+            !g.elements
+                .iter()
+                .any(|e| e.prop_value("caps").is_some_and(|c| c.contains("x-h264"))),
+            "the H.265 path negotiates no H.264 caps"
+        );
+    }
+
+    fn leg_factories(g: &GraphSpec) -> Vec<&str> {
+        g.elements.iter().map(|e| e.factory.as_str()).collect()
+    }
+
+    #[test]
+    fn uvc_h264_capture_leg_is_source_parse_ladder_normalize() {
+        let source = SourceSpec::build(InputKind::UvcH264 {
+            index: Some("0".to_string()),
+            resolution: Some(Resolution::P1080),
+            framerate: Some(Framerate::F30),
+            profile_high: false,
+        });
+        let g = build_capture_leg(&source, Some("mppvideodec"), &software());
+        let f = leg_factories(&g);
+
+        let src = f
+            .iter()
+            .position(|&e| e == "libuvch264src")
+            .expect("source");
+        let dec = f
+            .iter()
+            .position(|&e| e == "mppvideodec")
+            .expect("ladder decoder");
+        let conv = f
+            .iter()
+            .position(|&e| e == "videoconvert")
+            .expect("normalize");
+        assert!(
+            f.contains(&"h264parse"),
+            "H.264 leg parses the stream: {f:?}"
+        );
+        assert!(
+            src < dec && dec < conv,
+            "source -> decode(ladder) -> normalize order: {f:?}"
+        );
+        assert_eq!(
+            f.last(),
+            Some(&"queue"),
+            "leg ends in a queue to feed the switch"
+        );
+        assert!(
+            g.elements
+                .iter()
+                .any(|e| e.prop_value("caps") == Some(OUT_CAPS)),
+            "leg is reconciled to the switch-normalized caps"
+        );
+    }
+
+    #[test]
+    fn uvc_h265_capture_leg_uses_h265parse_and_injected_decoder() {
+        let source = SourceSpec::build(InputKind::UvcH265 {
+            index: None,
+            resolution: Some(Resolution::P1080),
+            framerate: Some(Framerate::F30),
+        });
+        let g = build_capture_leg(&source, Some("nvv4l2decoder"), &software());
+        let f = leg_factories(&g);
+        assert!(
+            f.contains(&"libuvch264src"),
+            "H.265 reuses the dual-codec source: {f:?}"
+        );
+        assert!(f.contains(&"h265parse"), "H.265 leg parses HEVC: {f:?}");
+        assert!(!f.contains(&"h264parse"), "no stray H.264 parser: {f:?}");
+        let dec = f
+            .iter()
+            .position(|&e| e == "nvv4l2decoder")
+            .expect("ladder decoder");
+        let conv = f
+            .iter()
+            .position(|&e| e == "videoconvert")
+            .expect("normalize");
+        assert!(dec < conv, "decode precedes normalize: {f:?}");
+    }
+
+    #[test]
+    fn mjpeg_capture_leg_jpegparses_and_decodes() {
+        let source = SourceSpec::build(InputKind::Mjpeg {
+            device: Some("/dev/video0".into()),
+            resolution: None,
+            framerate: None,
+        });
+        let g = build_capture_leg(&source, Some("jpegdec"), &software());
+        let f = leg_factories(&g);
+        assert!(f.contains(&"jpegparse") && f.contains(&"jpegdec"), "{f:?}");
+    }
+
+    #[test]
+    fn raw_capture_leg_has_no_parser_or_decoder() {
+        let source = SourceSpec::build(InputKind::Camlink { device: None });
+        let g = build_capture_leg(&source, None, &software());
+        let f = leg_factories(&g);
+        assert_eq!(
+            f.first(),
+            Some(&"v4l2src"),
+            "raw leg keeps the bare v4l2 source: {f:?}"
+        );
+        assert!(
+            !f.iter()
+                .any(|&e| e.ends_with("parse") || e.ends_with("dec")),
+            "a raw family carries no parse/decode stage: {f:?}"
+        );
+        assert!(f.contains(&"videoconvert"), "{f:?}");
+    }
+
+    const OUT_CAPS: &str = "video/x-raw,format=I420,width=640,height=480,framerate=30/1";
+
+    fn software() -> LegNormalization<'static> {
+        LegNormalization::software(OUT_CAPS)
+    }
+
+    const HARDWARE: LegNormalization<'static> = LegNormalization {
+        converter: "v4l2convert",
+        converter_properties: &[("output-io-mode", "dmabuf-import")],
+        source_io_mode: Some("dmabuf"),
+        out_caps: "video/x-raw,format=NV12,width=3840,height=2160,framerate=60000/1001",
+    };
+
+    #[test]
+    fn a_hardware_normalization_replaces_the_software_converter_and_carries_its_properties() {
+        // Given a raw v4l2 capture and a platform declaring a hardware converter,
+        // When the leg is built,
+        // Then the leg normalizes through that converter with its properties and
+        // no software `videoconvert` is left in the chain.
+        let source = SourceSpec::build(InputKind::HdmiV4l2 {
+            device: "/dev/video0".to_string(),
+        });
+        let g = build_capture_leg(&source, None, &HARDWARE);
+        let f = leg_factories(&g);
+        assert!(f.contains(&"v4l2convert"), "{f:?}");
+        assert!(
+            !f.contains(&"videoconvert"),
+            "the software converter is replaced, not supplemented: {f:?}"
+        );
+        let converter = g
+            .elements
+            .iter()
+            .find(|e| e.factory == "v4l2convert")
+            .expect("converter");
+        assert_eq!(
+            converter.prop_value("output-io-mode"),
+            Some("dmabuf-import"),
+            "a converter without its memory contract copies through system memory"
+        );
+    }
+
+    #[test]
+    fn a_hardware_normalization_stamps_the_source_io_mode_that_feeds_it() {
+        // Given a hardware normalization that imports dmabuf,
+        // When the leg is built,
+        // Then the v4l2 capture source is told to export dmabuf — without it the
+        // converter has nothing to import and falls back to a per-frame copy.
+        let source = SourceSpec::build(InputKind::HdmiV4l2 {
+            device: "/dev/video0".to_string(),
+        });
+        let g = build_capture_leg(&source, None, &HARDWARE);
+        let src = g
+            .elements
+            .iter()
+            .find(|e| e.factory == "v4l2src")
+            .expect("v4l2 source");
+        assert_eq!(src.prop_value("io-mode"), Some("dmabuf"));
+    }
+
+    #[test]
+    fn a_software_normalization_leaves_the_source_io_mode_alone() {
+        // Given the portable software normalization,
+        // When the leg is built,
+        // Then no io-mode is stamped — the historical shape is unchanged.
+        let source = SourceSpec::build(InputKind::HdmiV4l2 {
+            device: "/dev/video0".to_string(),
+        });
+        let g = build_capture_leg(&source, None, &software());
+        let src = g
+            .elements
+            .iter()
+            .find(|e| e.factory == "v4l2src")
+            .expect("v4l2 source");
+        assert_eq!(src.prop_value("io-mode"), None);
+        assert!(leg_factories(&g).contains(&"videoconvert"));
+    }
+
+    #[test]
+    fn h264_passthrough_has_parser_mux_sink_and_no_decode_or_encode() {
+        let source = SourceSpec::build(InputKind::UvcH264 {
+            index: Some("0".to_string()),
+            resolution: Some(Resolution::P1080),
+            framerate: Some(Framerate::F30),
+            profile_high: false,
+        });
+        let g = build_passthrough(&source).expect("uvc h264 is a passthrough source");
+        let f = leg_factories(&g);
+        assert!(
+            f.contains(&"libuvch264src"),
+            "keeps the compressed source: {f:?}"
+        );
+        assert!(f.contains(&"h264parse"), "parses the H.264 stream: {f:?}");
+        assert!(f.contains(&"mpegtsmux"), "muxes to MPEG-TS: {f:?}");
+        assert!(f.contains(&"appsink"), "ends in the program sink: {f:?}");
+        assert!(
+            !f.iter().any(|&e| e.ends_with("enc")),
+            "passthrough carries NO encoder: {f:?}"
+        );
+        assert!(
+            !f.iter().any(|&e| e.ends_with("dec") || e == "decodebin"),
+            "passthrough carries NO decoder: {f:?}"
+        );
+        assert!(
+            g.role_index(Role::Encoder).is_none(),
+            "no Role::Encoder in a passthrough graph"
+        );
+        assert!(g.role_index(Role::Mux).is_some());
+        assert!(g.role_index(Role::ProgramSink).is_some());
+        let parse = g
+            .elements
+            .iter()
+            .find(|e| e.factory == "h264parse")
+            .expect("parser present");
+        assert_eq!(
+            parse.prop_value("config-interval"),
+            Some("-1"),
+            "config-interval=-1 re-inserts in-band parameter sets"
+        );
+    }
+
+    #[test]
+    fn h265_passthrough_uses_h265parse_and_no_transcode_elements() {
+        let source = SourceSpec::build(InputKind::UvcH265 {
+            index: Some("0".to_string()),
+            resolution: Some(Resolution::P1080),
+            framerate: Some(Framerate::F30),
+        });
+        let g = build_passthrough(&source).expect("uvc h265 is a passthrough source");
+        let f = leg_factories(&g);
+        assert!(f.contains(&"h265parse"), "parses HEVC: {f:?}");
+        assert!(!f.contains(&"h264parse"), "no stray H.264 parser: {f:?}");
+        assert!(
+            !f.iter().any(|&e| e.ends_with("enc") || e.ends_with("dec")),
+            "no encode/decode in passthrough: {f:?}"
+        );
+    }
+
+    #[test]
+    fn passthrough_rejects_non_compressed_sources() {
+        let raw = SourceSpec::build(InputKind::Camlink { device: None });
+        assert!(
+            build_passthrough(&raw).is_none(),
+            "raw is not passthrough-able"
+        );
+        let mjpeg = SourceSpec::build(InputKind::Mjpeg {
+            device: None,
+            resolution: None,
+            framerate: None,
+        });
+        assert!(build_passthrough(&mjpeg).is_none(), "MJPEG must decode");
+        let net = SourceSpec::build(InputKind::RtmpLocalhost);
+        assert!(
+            build_passthrough(&net).is_none(),
+            "network must demux/decode"
+        );
+    }
+
+    #[cfg(feature = "gst")]
+    #[test]
+    fn passthrough_graph_realizes_with_zero_encoder_elements() {
+        gstreamer::init().expect("gst init");
+        let source = SourceSpec::build(InputKind::UvcH264 {
+            index: Some("0".to_string()),
+            resolution: Some(Resolution::P1080),
+            framerate: Some(Framerate::F30),
+            profile_high: false,
+        });
+        let g = build_passthrough(&source).expect("passthrough graph");
+
+        // Realize-level check (mirrors `realize.rs`'s `ElementFactory::find`): every
+        // non-source element must be an installed factory, and NONE may be an
+        // encoder/decoder — so the muxed program carries the capture stream
+        // untouched. Runs in CI without the custom `libuvch264src` plugin present.
+        for e in &g.elements {
+            if e.factory == "libuvch264src" {
+                continue;
+            }
+            let factory = gstreamer::ElementFactory::find(&e.factory).unwrap_or_else(|| {
+                panic!(
+                    "passthrough element '{}' must be an installed GStreamer factory",
+                    e.factory
+                )
+            });
+            let klass = factory.klass();
+            assert!(
+                !klass.contains("Encoder") && !klass.contains("Decoder"),
+                "passthrough element '{}' ({klass}) is an encoder/decoder — forbidden",
+                e.factory
+            );
+        }
+
+        // Full realize only when the custom source plugin is installed (the board);
+        // it proves the realized pipeline exposes no encoder handle at all.
+        if gstreamer::ElementFactory::find("libuvch264src").is_some() {
+            let realized = crate::graph::RealizedGraph::realize(&g)
+                .expect("passthrough graph realizes element-by-element");
+            assert!(
+                realized.encoder().is_none(),
+                "a realized passthrough pipeline exposes no encoder handle"
+            );
+            assert!(realized.program_sink().is_some());
+        }
+    }
+
+    #[cfg(feature = "gst")]
+    #[test]
+    #[ignore] // hardware-gated: requires a UVC H.265 camera + platform H.265 encoder
+    fn uvc_h265_realizes_on_hardware() {
+        gstreamer::init().expect("gst init");
+        for platform in [
+            PlatformProfile::Jetson,
+            PlatformProfile::N100,
+            PlatformProfile::Rk3588,
+        ] {
+            let g = build_uvc_h265(platform);
+            crate::graph::RealizedGraph::realize(&g).unwrap_or_else(|e| {
+                panic!("{platform:?} uvc_h265 pipeline must realize on its board: {e}")
+            });
+        }
+    }
+}

@@ -1,11 +1,8 @@
 //! Capability-probe-driven capture-device selection.
 //!
-//! This module is the SINGLE SITE for every per-platform capture device node and
-//! ALSA card the pipeline templates emit. The literal strings that used to be
-//! scattered across `templates/rk3588.rs` and `templates/n100.rs`
-//! (`/dev/hdmirx`, `/dev/usb_capture`, `hw:CARD=rockchiphdmiin`, `hw:5`,
-//! `hw:CARD=usbaudio`, `hw:1`, and the `hw:2` neighbours) now live ONLY in
-//! [`device_defaults`] — the per-`(PlatformProfile, SourceKind)` default profile.
+//! [`device_defaults`] declares capture requirements separately from legacy
+//! defaults. Island capture has no fixed device literals: an override or a
+//! stable-identity probe must supply the required devices.
 //! The templates read the RESOLVED string from [`crate::graph::builder::Ctx`];
 //! they carry no device literals.
 //!
@@ -16,7 +13,9 @@
 //! This module never touches udev, `/dev`, ALSA, or the GStreamer registry; the
 //! caller (the engine) enumerates real devices from the
 //! [`crate::sources::DeviceRegistry`] into [`ProbedDevice`] records, and unit
-//! tests inject fakes. Resolution precedence:
+//! tests inject fakes. Historical precedence below remains unchanged for legacy
+//! profiles. On [`DevicePolicy::ProbedCapture`], step 3 is instead a typed refusal:
+//! an absent default never means that the capture shape has no audio leg.
 //!
 //! 1. **Operator override** ([`Overrides::video_device`] / [`audio_device`]) — an
 //!    explicit device the operator pinned always wins.
@@ -54,25 +53,30 @@ pub struct DeviceDefaults {
     /// Default ALSA capture device (`alsasrc device=`), when the source has an
     /// ALSA audio leg.
     pub audio: Option<&'static str>,
+    /// Whether this shape requires capture devices even without legacy defaults.
+    pub policy: DevicePolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePolicy {
+    /// No audio default means no audio capture leg; optional defaults are frozen.
+    LegacyDefaults,
+    /// An audio capture leg exists and must resolve; no fixed defaults are used.
+    ProbedCapture,
 }
 
 impl DeviceDefaults {
     const NONE: Self = Self {
         video: None,
         audio: None,
+        policy: DevicePolicy::LegacyDefaults,
     };
 
     const fn audio(device: &'static str) -> Self {
         Self {
             video: None,
             audio: Some(device),
-        }
-    }
-
-    const fn video_audio(video: &'static str, audio: &'static str) -> Self {
-        Self {
-            video: Some(video),
-            audio: Some(audio),
+            policy: DevicePolicy::LegacyDefaults,
         }
     }
 }
@@ -80,9 +84,8 @@ impl DeviceDefaults {
 /// The per-platform default capture-device profile: the ONE place every device
 /// node / ALSA card string lives.
 ///
-/// Behaviour-frozen: the returned strings equal the historic template hardcodes,
-/// so the spec build path (`probe: None`) reproduces every golden fixture
-/// byte-for-byte. Adding a platform means adding its rows here (the
+/// Legacy defaults equal the historic template hardcodes. Island capture instead
+/// requires explicit or probed devices. Adding a platform means adding its rows here (the
 /// `adding-a-platform.md` runbook step), not re-scattering literals into
 /// templates.
 #[must_use]
@@ -90,18 +93,10 @@ pub fn device_defaults(platform: PlatformProfile, source: SourceKind) -> DeviceD
     use PlatformProfile as P;
     use SourceKind as S;
     match (platform, source) {
-        // --- RK3588 (the shipping SBC) -------------------------------------
-        // Raw HDMI capture on the Rockchip HDMI-RX node + its on-chip ALSA card.
-        (P::Rk3588, S::Hdmi) => {
-            DeviceDefaults::video_audio("/dev/hdmirx", "hw:CARD=rockchiphdmiin")
-        }
-        // USB MJPEG capture on the fixed USB node + the USB audio gadget card.
-        (P::Rk3588, S::UsbMjpeg) => {
-            DeviceDefaults::video_audio("/dev/usb_capture", "hw:CARD=usbaudio")
-        }
-        // UVC (H.264 / H.265) compressed capture: no fixed video node
-        // (`libuvch264src index=0`), audio on the fifth ALSA card.
-        (P::Rk3588, S::LibuvcH264 | S::UvcH265) => DeviceDefaults::audio("hw:5"),
+        (P::Rk3588, S::Hdmi | S::UsbMjpeg | S::LibuvcH264 | S::UvcH265) => DeviceDefaults {
+            policy: DevicePolicy::ProbedCapture,
+            ..DeviceDefaults::NONE
+        },
 
         // --- N100 (QuickSync) ----------------------------------------------
         // Every N100 ALSA capture leg shares the first card; video legs use an
@@ -163,30 +158,6 @@ pub struct ProbedDevice {
     pub is_usb_video: bool,
     /// `true` when this is an audio capture device.
     pub is_audio: bool,
-}
-
-/// One GStreamer V4L2 converter factory projected onto the kernel identity of
-/// the M2M endpoint it opens.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProbedConverter {
-    pub factory: String,
-    pub node: String,
-    pub driver: String,
-    pub card: String,
-}
-
-/// Resolve the factory bound to one V4L2 M2M endpoint by kernel identity.
-/// Discovery order and `/dev/videoN` numbering are deliberately irrelevant.
-#[must_use]
-pub fn resolve_converter_factory<'a>(
-    driver: &str,
-    card: &str,
-    probe: &'a [ProbedConverter],
-) -> Option<&'a str> {
-    probe
-        .iter()
-        .find(|endpoint| endpoint.driver == driver && endpoint.card == card)
-        .map(|endpoint| endpoint.factory.as_str())
 }
 
 impl ProbedDevice {
@@ -302,7 +273,14 @@ pub fn resolve_video_device(
                 })
         }
         // (3) No probe: the behaviour-frozen profile default.
-        None => Ok(defaults.video.map(str::to_string)),
+        None => match defaults.policy {
+            DevicePolicy::LegacyDefaults => Ok(defaults.video.map(str::to_string)),
+            DevicePolicy::ProbedCapture => Err(DeviceSelectionError::VideoNotFound {
+                platform,
+                kind: source,
+                role,
+            }),
+        },
     }
 }
 
@@ -326,9 +304,8 @@ pub fn resolve_audio_device(
     }
 
     let defaults = device_defaults(platform, source);
-    // A source with no ALSA leg (test/rtmp/srt) has no default audio device;
-    // nothing to resolve regardless of probe.
-    if defaults.audio.is_none() {
+    // Missing defaults signify no audio leg only on the legacy policy.
+    if defaults.audio.is_none() && defaults.policy == DevicePolicy::LegacyDefaults {
         return Ok(None);
     }
 
@@ -344,7 +321,13 @@ pub fn resolve_audio_device(
                 })
         }
         // (3) No probe: the behaviour-frozen profile default.
-        None => Ok(defaults.audio.map(str::to_string)),
+        None => match defaults.policy {
+            DevicePolicy::LegacyDefaults => Ok(defaults.audio.map(str::to_string)),
+            DevicePolicy::ProbedCapture => Err(DeviceSelectionError::AudioNotFound {
+                platform,
+                kind: source,
+            }),
+        },
     }
 }
 
@@ -381,58 +364,43 @@ fn probe_audio(devices: &[ProbedDevice]) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn converter(factory: &str, node: &str, card: &str) -> ProbedConverter {
-        ProbedConverter {
-            factory: factory.to_string(),
-            node: node.to_string(),
-            driver: "rockchip-rga".to_string(),
-            card: card.to_string(),
+    #[test]
+    fn capture_resolution_uses_identity_not_discovery_order() {
+        let hdmi = ProbedDevice::hdmi_video("receiver", "/dev/video7");
+        let usb = ProbedDevice::usb_video("camera", "/dev/video0");
+        for probe in [[usb.clone(), hdmi.clone()], [hdmi, usb]] {
+            assert_eq!(
+                resolve_video_device(
+                    PlatformProfile::Rk3588,
+                    SourceKind::Hdmi,
+                    &Overrides::default(),
+                    Some(&probe)
+                )
+                .unwrap(),
+                Some("/dev/video7".into())
+            );
         }
     }
 
-    fn post_v72_rga_converters() -> [ProbedConverter; 3] {
-        [
-            converter("v4l2convert", "/dev/video0", "rga3-core0"),
-            converter("v4l2video1convert", "/dev/video1", "rga2"),
-            converter("v4l2video3convert", "/dev/video3", "rga3-core1"),
-        ]
-    }
-
     #[test]
-    fn rga2_converter_resolution_uses_driver_and_card_identity_not_discovery_order() {
-        // Given the post-v7.2 converter order where RGA3 owns the generic factory,
-        let probe = post_v72_rga_converters();
-
-        // When the RGA2 endpoint is resolved by its kernel identity,
-        let factory = resolve_converter_factory("rockchip-rga", "rga2", &probe)
-            .expect("the RGA2 endpoint is present");
-
-        // Then graph construction receives RGA2's factory, not the first factory.
-        assert_eq!(factory, "v4l2video1convert");
+    fn usb_video_cannot_stand_in_for_a_receiver() {
+        let probe = [ProbedDevice::usb_video("camera", "/dev/video0")];
+        assert!(matches!(
+            resolve_video_device(
+                PlatformProfile::Rk3588,
+                SourceKind::Hdmi,
+                &Overrides::default(),
+                Some(&probe)
+            ),
+            Err(DeviceSelectionError::VideoNotFound {
+                role: DeviceRole::HdmiVideo,
+                ..
+            })
+        ));
     }
 
-    #[test]
-    fn blind_generic_converter_selection_picks_rga3_in_the_regression_fixture() {
-        // Given the same post-v7.2 converter order,
-        let probe = post_v72_rga_converters();
-
-        // When the old behavior blindly asks for the generic factory,
-        let generic = probe
-            .iter()
-            .find(|endpoint| endpoint.factory == "v4l2convert")
-            .expect("the generic factory is registered");
-
-        // Then it selects RGA3-core0, proving generic-name selection is unsafe.
-        assert_eq!(generic.card, "rga3-core0");
-        assert_ne!(generic.card, "rga2");
-    }
-
-    // The historic hardcodes the golden `pipeline-matrix` fixtures pin. Kept
-    // here as the behaviour-freeze reference: the default profile MUST equal
-    // these byte-for-byte, or the fixtures diff and CI fails.
+    // Historical fixture identities are probe inputs, no longer profile defaults.
     const HDMIRX_NODE: &str = "/dev/hdmirx";
-    const HDMIRX_CARD: &str = "hw:CARD=rockchiphdmiin";
-    const USB_NODE: &str = "/dev/usb_capture";
     const USB_CARD: &str = "hw:CARD=usbaudio";
 
     fn no_overrides() -> Overrides {
@@ -442,12 +410,12 @@ mod tests {
     // === (3) No-probe default path is the behaviour-frozen hardcode ==========
 
     #[test]
-    fn rk3588_hdmi_default_profile_is_the_frozen_hardcode() {
+    fn rk3588_hdmi_requires_probed_devices_without_fixed_defaults() {
         let d = device_defaults(PlatformProfile::Rk3588, SourceKind::Hdmi);
-        assert_eq!(d.video, Some(HDMIRX_NODE));
-        assert_eq!(d.audio, Some(HDMIRX_CARD));
+        assert_eq!(d.video, None);
+        assert_eq!(d.audio, None);
+        assert_eq!(d.policy, DevicePolicy::ProbedCapture);
 
-        // The spec build path (probe: None) reproduces the frozen strings.
         assert_eq!(
             resolve_video_device(
                 PlatformProfile::Rk3588,
@@ -455,8 +423,12 @@ mod tests {
                 &no_overrides(),
                 None
             )
-            .unwrap(),
-            Some(HDMIRX_NODE.to_string())
+            .unwrap_err(),
+            DeviceSelectionError::VideoNotFound {
+                platform: PlatformProfile::Rk3588,
+                kind: SourceKind::Hdmi,
+                role: DeviceRole::HdmiVideo,
+            }
         );
         assert_eq!(
             resolve_audio_device(
@@ -465,21 +437,39 @@ mod tests {
                 &no_overrides(),
                 None
             )
-            .unwrap(),
-            Some(HDMIRX_CARD.to_string())
+            .unwrap_err(),
+            DeviceSelectionError::AudioNotFound {
+                platform: PlatformProfile::Rk3588,
+                kind: SourceKind::Hdmi,
+            }
         );
     }
 
     #[test]
-    fn rk3588_usb_and_libuvc_defaults_are_frozen() {
+    fn rk3588_usb_and_libuvc_require_audio_even_without_a_default() {
         let usb = device_defaults(PlatformProfile::Rk3588, SourceKind::UsbMjpeg);
-        assert_eq!(usb.video, Some(USB_NODE));
-        assert_eq!(usb.audio, Some(USB_CARD));
+        assert_eq!(usb.video, None);
+        assert_eq!(usb.audio, None);
+        assert_eq!(usb.policy, DevicePolicy::ProbedCapture);
 
-        for source in [SourceKind::LibuvcH264, SourceKind::UvcH265] {
+        for source in [
+            SourceKind::UsbMjpeg,
+            SourceKind::LibuvcH264,
+            SourceKind::UvcH265,
+        ] {
             let d = device_defaults(PlatformProfile::Rk3588, source);
-            assert_eq!(d.video, None, "libuvc carries no fixed video node");
-            assert_eq!(d.audio, Some("hw:5"), "rk3588 libuvc audio is hw:5");
+            assert_eq!(d.video, None);
+            assert_eq!(d.audio, None);
+            assert_eq!(d.policy, DevicePolicy::ProbedCapture);
+            for probe in [None, Some(&[][..])] {
+                assert_eq!(
+                    resolve_audio_device(PlatformProfile::Rk3588, source, &no_overrides(), probe),
+                    Err(DeviceSelectionError::AudioNotFound {
+                        platform: PlatformProfile::Rk3588,
+                        kind: source,
+                    })
+                );
+            }
         }
     }
 
@@ -755,7 +745,7 @@ mod tests {
 
     /// The whole point of this module is to resolve audio by STABLE identity.
     /// A bare `hw:<digit>` default is legitimate ONLY as a per-platform profile
-    /// fallback string (hw:1/hw:2/hw:5) — but a hw:<index> must NEVER appear in
+    /// fallback string (hw:1/hw:2) — but a hw:<index> must NEVER appear in
     /// the probe-resolution path. This locks the resolver against regressing to
     /// index selection.
     #[test]
