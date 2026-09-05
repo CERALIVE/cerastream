@@ -1,9 +1,10 @@
 # Note: RK3588 HDMI-RX capture negotiation — what the receiver offers, and which converter may take it
 
 **Status:** historical mainline-RGA3 diagnosis retained; converter policy superseded
-by the media-island seam. The engine now prefers READY-verified `rgaconvert`, falls
-back to the exact V4L2 RGA2 identity on a pre-flip image, and fails typed when neither
-silicon path exists. Board evidence below remains the reason that fallback is exact.
+by the media island. The engine requires READY-verified `rgaconvert` and fails
+typed if it cannot activate. The V4L2 RGA2 compatibility path is retired on
+[P7-CONVERTER](../media-island/ledger/phase7.md). Board evidence below is historical,
+not evidence for a new island hardware pass.
 
 ## Current-format negotiation (2026-09-05) [EXISTS — board validation pending]
 
@@ -16,7 +17,7 @@ USB raw capture is unchanged; enumeration ranges never authorize a direct import
 |---|---|
 | Progressive NV12, exact target geometry/rate, no transform | DMA-BUF direct import; no converter or rate element |
 | NV12 needing scale/rate adaptation, crop or rotation | Keep RGA and the existing rate adapter |
-| NV16 / BGR24 (`BGR3` fourcc, GStreamer `BGR`) | READY-verified RGA, retaining the pre-island RGA2 fallback |
+| NV16 / BGR24 (`BGR3` fourcc, GStreamer `BGR`) | READY-verified `rgaconvert`; no pre-island fallback |
 | NV24 / unsupported depth or color encoding | Typed `unsupported-format`: degraded with a playable peer, otherwise typed start refusal |
 | Interlaced / sequential / alternate / single-field input | Typed `interlaced-unsupported` before converter activation |
 | Unknown/ANY field mode | `negotiation_failed`, never assumed progressive |
@@ -115,7 +116,7 @@ were measured:
 So the FX30 "workaround" is that there is none to apply at the camera. The whole fix is
 engine-side: pick a converter that can accept ONE contiguous NV16 dma-buf.
 
-## Why RGA3 cannot take it, and RGA2 can
+## Historical V4L2 path: why RGA3 could not take it, and RGA2 could
 
 1. The upstream RGA3 driver advertises BOTH contiguous one-plane `NV16` and
    non-contiguous two-plane `NV16M` on its M2M input side. That is upstream code and
@@ -144,22 +145,20 @@ The former selector enumerated RGA3's M2M input formats and rejected an endpoint
 advertised NV16M. That guard is now deleted: it protected the mainline RGA3 driver,
 while the island target is `multi_rga` behind librga and does not carry that bug.
 
-Current selection first runs `preflight_element` on `rgaconvert`; the NULL→READY
-transition executes the plugin's `/dev/rga` version trial. On failure, the engine
-enumerates V4L2 factories and resolves exactly `driver=rockchip-rga, card=rga2` via
-`VIDIOC_QUERYCAP`, preserving the pre-flip image path. With neither converter, it
+Current selection runs `preflight_element` on `rgaconvert`; the NULL→READY
+transition executes the plugin's `/dev/rga` version trial. On failure, it
 reports `no_silicon_converter` and never emits a software `videoconvert` graph.
+V4L2 converter factory enumeration and identity ioctls are deleted, not relocated.
 
 ### Fixture impact
 
-The 64-cell `pipeline-matrix` changed **zero cells**. Its two present RK3588 capture
-cells (`rk3588__hdmirx__alsa_named` and `rk3588__usb_capture__alsa_named`) snapshot
-the legacy whole-program `graph::build` characterization path; neither contains the
-runtime capture-normalization tail. The changed seam is `build_capture_leg`, locked
-instead by `rk3588_prefers_rgaconvert_when_trial_passes`,
-`falls_back_to_v4l2_rga2_when_dev_rga_absent`, and
-`refuses_software_converter_on_rk3588`. A normal matrix run passed all 64 committed
-bytes, so no unrelated fixture was rewritten under the guise of regeneration.
+Phase 7 brings whole-program RK3588 templates onto the same declared converter
+path. Only RK3588 snapshots are refreshed; their old device identities are now
+explicit test inputs rather than production defaults. The SRT refresh separately
+replaces `decodebin` with demux/video/AAC decoding, as authorized in P7-SHAPES.
+The [shape catalog](../PIPELINES.md) is generated and drift-tested. Runtime refusal
+is locked by `refuses_capture_when_island_converter_is_absent` and
+`refuses_software_converter_on_rk3588`; other-platform fixtures remain byte-frozen.
 
 The historical guard depended on three details:
 
@@ -181,8 +180,8 @@ capture converter selected: factory=v4l2video1convert node=/dev/video1 \
   driver=rockchip-rga card=rga2
 ```
 
-That direct-RGA3 promotion arm no longer exists. `rgaconvert` is the preferred island
-path and RGA2 remains only the pre-flip compatibility path.
+Neither that direct-RGA3 promotion arm nor the pre-flip RGA2 compatibility path
+exists in the island-only engine. `multi_rga` owns the cores behind `rgaconvert`.
 
 ## Alternatives investigated and ruled out
 
@@ -206,7 +205,7 @@ Do not promote these results to production-proven until that drill runs.
 
 ## Related
 
-- `AGENTS.md` "RK3588 CAPTURE NORMALIZATION PREFERS LIBRGA, FALLS BACK TO V4L2-RGA2" — the
+- `AGENTS.md` "RK3588 CAPTURE NORMALIZATION REQUIRES THE ISLAND" — the
   implementation contract.
 - `AGENTS.md` "PREVIEW TEE vs. MPP ENCODER POOL" — a DIFFERENT RGA concern on the
   encoder side (it prevents the MPP encoder's fallback librga blit). Unchanged by this

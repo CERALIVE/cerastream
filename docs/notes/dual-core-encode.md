@@ -672,6 +672,9 @@ ships from this repo, in its own release, before the pin moves.
 
 ## Cross-references
 
+Current builder shapes are generated in [PIPELINES.md](../PIPELINES.md).
+The island builder simplification does not change this note's `auto_tile` verdict.
+
 | Topic | Where |
 |---|---|
 | RK3588 encoder selection + the `static_properties` seam a patch would touch | `crates/cerastream-hal/src/profiles/rk3588.rs` |

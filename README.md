@@ -291,12 +291,18 @@ program-sink/delay), not the ceracoder magic element names. The builder covers e
 source the TS `PipelineBuilder` lists; audio codec support is recorded in
 [`docs/CRATES.md`](docs/CRATES.md) ("Audio codec support (v1)").
 
-On RK3588, capture normalization first performs a NULL→READY trial of the
+On RK3588, capture normalization performs a NULL→READY trial of the
 first-party `rgaconvert` element. A passing trial selects the librga DMA-BUF path;
-otherwise the same binary resolves the pre-island `rockchip-rga`/`rga2` V4L2 M2M
-endpoint by live driver/card identity and keeps its established DMA-BUF properties.
-If neither silicon path exists, start fails with `no_silicon_converter`; RK3588
+the pre-island V4L2 compatibility path is retired. If the trial fails, capture
+is refused with `no_silicon_converter`; RK3588
 never falls back to `videoconvert`. Other platforms retain software I420.
+
+The [generated shape catalog](docs/PIPELINES.md) shows every supported
+platform/source/video-codec builder combination. Its one-liners and lossless graph
+dumps are byte-locked by `pipelines_doc`. Island capture requires explicit or
+probed devices, uses declared MPP decoders, and demuxes SRT explicitly with AAC
+audio decode. The preview pool workaround and child encoder preflight remain:
+their [retirement gates are deferred](docs/media-island/ledger/phase7.md).
 
 RK3588 also supports an optional two-source composition session. Supplying
 `start.composition` builds a primary NV12 DMA-BUF leg and a secondary BGRA
@@ -581,8 +587,9 @@ the 2048 MiB `/data` floor — see `image-building-pipeline/docs/partition-contr
 
 ## Golden fixtures
 
-`tests/fixtures/pipelines/` holds 126 **read-only** GStreamer pipeline files copied
-from `ceracoder@67c80fe`. They are the boot-parity reference corpus; integrity is
+`tests/fixtures/pipelines/` holds 126 GStreamer pipeline fixtures, originally copied
+from `ceracoder@67c80fe`. Non-RK3588 files remain byte-frozen; the authorized island
+refresh regenerates changed RK3588 shapes from the builder. Integrity is
 enforced by `cargo test` via `crates/cerastream/tests/fixtures_guard.rs`. See
 [`tests/fixtures/pipelines/README.md`](tests/fixtures/pipelines/README.md).
 
