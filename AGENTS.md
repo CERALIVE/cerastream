@@ -462,11 +462,11 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
 - **A/V-sync harness** (`crates/cerastream-core/tests/avsync_audio_switch.rs`): three tests
   (happy-path pipeline, desync-detection, synthetic unit). Thresholds: `AUDIO_GAP_MAX_MS=40`,
   `AV_PTS_DELTA_MAX_MS=80`, `VIDEO_GAP_MAX_MS=67`. Skips gracefully without ffprobe.
-- **Schema version**: `SCHEMA_VERSION = "0.15.0"`, synced in both `constants.rs` and
+- **Schema version**: `SCHEMA_VERSION = "0.16.0"`, synced in both `constants.rs` and
   `constants.ts` and NEVER moved on one side alone — a Rust-only stamp makes `hello`
   advertise a version whose TS counterpart does not exist. Last published as npm
-  `2026.9.2` (schema `0.13.0`); schema `0.15.0` and package `2026.9.3` are prepared
-  for the composition plus silicon-policy binding publish. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
+  `2026.9.3` (schema `0.15.0`); schema `0.16.0` and package `2026.9.4` are prepared
+  for the engine-owned encoder capability ladder. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
   "Schema version history".
 
 Where to look:
@@ -499,6 +499,14 @@ post-hello JSON-RPC method (one new dispatch arm — additive only; `hello` and
   `srt`, `test`). `usb_mjpeg` and `v4l_mjpeg` both map to `InputKind::Mjpeg`
   (many-to-one). Generic H.265 is offered with a "software encode — high CPU"
   warning badge.
+
+The additive `encoders[]` block is the per-codec engine truth consumed by CeraUI:
+`codec`, maximum pixel resolution, maximum whole framerate, normalized raw input
+`formats`, and `gates."4k60"`. Every current 4K60 gate is `untested` with reason
+`board drill todo 36 pending`; only that board drill may promote it to `measured`
+or `kept`. Unsupported requested codecs use the ParamsInvalid prefix
+`codec-unsupported`; an explicit capture mode absent from the selected device's
+media-type ladder uses `input-format-unsupported` and names the format.
 
 ### SOURCE-ID VOCABULARY (advertise ⇒ accept) [EXISTS]
 
