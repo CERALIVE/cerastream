@@ -16,9 +16,9 @@ use crate::error::EngineError;
 use crate::messages::{
     ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult, ListDevicesParams,
     ListDevicesResult, PreviewSessionParams, PreviewSessionResult, ReloadConfigParams,
-    ReloadConfigResult, RequestKeyframeResult, SetBitrateParams, SetBitrateResult, StartParams,
-    StartResult, StopParams, StopResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
-    SwitchInputResult,
+    ReloadConfigResult, RequestKeyframeResult, SetBitrateParams, SetBitrateResult,
+    SetEdidProfileParams, SetEdidProfileResult, StartParams, StartResult, StopParams, StopResult,
+    SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult,
 };
 
 /// The control surface the IPC server drives. Implementations carry the real
@@ -47,6 +47,20 @@ pub trait EngineControl: Send + Sync + 'static {
     async fn request_keyframe(&self) -> Result<RequestKeyframeResult, EngineError> {
         Err(EngineError::Internal(
             "request-keyframe is not supported by this engine".to_string(),
+        ))
+    }
+
+    /// Write, verify and persist the HDMI-RX EDID profile transactionally.
+    ///
+    /// Refuses while any capture leg is live: rewriting the EDID retrains the
+    /// link, so it is a teardown of whatever is currently being captured.
+    async fn set_edid_profile(
+        &self,
+        params: SetEdidProfileParams,
+    ) -> Result<SetEdidProfileResult, EngineError> {
+        let _ = params;
+        Err(EngineError::Internal(
+            "hdmirx.setEdidProfile is not supported by this engine".to_string(),
         ))
     }
 

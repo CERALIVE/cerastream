@@ -23,6 +23,11 @@ cross-language-pinned axis — see `CHANGELOG.md` "Versioning".
 
 ## PUBLIC API SURFACE
 
+Unpublished schema 0.17.0 / package 2026.9.5 includes HDMI-RX capture causes
+`unsupported-format`, `interlaced-unsupported`, and `source-changed` in
+`captureCauseSchema`. No new process-error code or event topic was introduced.
+The last value identifies a source-event-triggered bounded capture renegotiation.
+
 Full enumeration: [`API.md`](./API.md) (the F1 audit reference). Summary:
 
 | Module | Exports |

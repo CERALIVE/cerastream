@@ -308,6 +308,9 @@ impl CaptureRebindCtx {
                 .iter()
                 .map(|device| (device.id.clone(), build.clone()))
                 .collect(),
+            source_changes: CaptureRebindCtx::watch_sources(
+                devices.iter().map(|device| (device, &build)),
+            ),
             attempts: BTreeMap::new(),
             operator_active,
             identities: ordered.into_iter().collect(),
@@ -327,6 +330,8 @@ impl CaptureRebindCtx {
         routes: Vec<(DiscoveredDevice, OwnedCaptureLegBuild)>,
         capture_causes: BTreeMap<String, CaptureCause>,
     ) -> Self {
+        let source_changes =
+            Self::watch_sources(routes.iter().map(|(device, build)| (device, build)));
         let identities = routes
             .iter()
             .map(|(device, _)| (device.id.clone(), stable_identity(device)))
@@ -337,6 +342,7 @@ impl CaptureRebindCtx {
             .collect();
         Self {
             builds,
+            source_changes,
             attempts: BTreeMap::new(),
             operator_active: None,
             identities,

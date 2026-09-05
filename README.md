@@ -321,6 +321,15 @@ PASSTHROUGH`.
 
 ## Sources & device discovery
 
+RK3588 HDMI-RX negotiates from the **current** node format: exact-match progressive
+NV12 imports directly; scaled/rate-adapted NV12, NV16 and BGR24 use RGA. NV24 is
+`unsupported-format`; interlaced input is `interlaced-unsupported`, never software
+deinterlaced. Source changes reuse bounded capture-leg recovery. Capture is
+**8-bit SDR only**; mainline has no HDCP support, so protected sources report
+generic no-signal. Input/output colorimetry is explicit, with RGB/full-range DVI
+defaults. The fork still needs caps-to-im2d CSC wiring before BGR color correctness
+can be claimed. See [`HDMI-RX negotiation`](docs/notes/hdmirx-negotiation.md).
+
 `cerastream-core::sources` pairs the ingest source builders with hotplug device
 discovery. `SourceSpec::build(InputKind)` produces a source leg — v4l2 HDMI/camlink/
 MJPEG, UVC-H.264, RTMP/SRT ingest, test pattern, or backend-selected audio — in the same
@@ -519,6 +528,19 @@ cannot be acknowledged. `preview_hw_capability` remains the same platform fact.
 The additive `request-keyframe` RPC sends an all-headers upstream force-key-unit
 event to the live program encoder; passthrough sessions refuse it with the stable
 `passthrough-restart-required` prefix because they have no encoder.
+
+The additive `hdmirx.setEdidProfile` RPC switches what the HDMI-RX receiver
+advertises between two named profiles, `full` and `robust-4k60`. Rewriting an EDID
+retrains the link, so it is a transaction rather than a property write: the engine
+refuses while any capture leg is live, maps the driver's own `-EBUSY` onto that
+same `capture-active` refusal so no errno reaches the caller, writes and then reads
+the bytes back for a byte-for-byte compare, persists the choice atomically to
+`/data/ceralive/hdmirx.conf` only once that compare passes, and restores the
+previous profile without persisting anything when it does not. The refreshed
+`list-devices` projection is returned on the result and is re-read only after HPD
+relock or a bounded wait, so a client never receives the pre-switch mode list. A
+corrupt, oversized or absent persisted document degrades to `full` rather than
+failing a boot. See `AGENTS.md §HDMI-RX EDID PROFILES ARE A TRANSACTION`.
 
 ## Egress spool ring (Task 29)
 

@@ -198,6 +198,12 @@ impl CaptureErrorRouter {
         if leg.is_none() && (egress_origin || session.egress.down.load(atomic::Ordering::Acquire)) {
             return Some(egress_transport_error(reason));
         }
+        if let Some(event) = leg
+            .as_deref()
+            .and_then(|id| session.source_change_before_bus_error(id))
+        {
+            return Some(event);
+        }
         let live = session.live_capture_ids();
         match plan_session_bus_error(
             session.mode,

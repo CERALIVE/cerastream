@@ -26,6 +26,8 @@ import {
 	requestKeyframeParamsSchema,
 	requestKeyframeResultSchema,
 	requestSchemas,
+	setEdidProfileParamsSchema,
+	setEdidProfileResultSchema,
 	switchAudioParamsSchema,
 	switchAudioResultSchema,
 	V1_METHODS,
@@ -49,6 +51,10 @@ const additiveMethodSchemas: Record<string, { params: z.ZodTypeAny; result: z.Zo
 	'request-keyframe': {
 		params: requestKeyframeParamsSchema,
 		result: requestKeyframeResultSchema,
+	},
+	'hdmirx.setEdidProfile': {
+		params: setEdidProfileParamsSchema,
+		result: setEdidProfileResultSchema,
 	},
 };
 
@@ -110,8 +116,8 @@ describe('Rust IPC fixtures conform to the TS Zod contract', () => {
 	test('manifest is well-formed and protocol-pinned', () => {
 		expect(manifest.protocol).toBe('cerastream-ipc/1');
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
-		// 2 hello + 23 method (11×2 + 1 get-capabilities result) + 9 events + 3 envelopes.
-		expect(manifest.fixtures.length).toBe(37);
+		// 2 hello + 25 method (12×2 + 1 get-capabilities result) + 9 events + 3 envelopes.
+		expect(manifest.fixtures.length).toBe(39);
 	});
 
 	test('every fixture parses against its schema and re-encodes stably', () => {

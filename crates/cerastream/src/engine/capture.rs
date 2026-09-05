@@ -19,6 +19,7 @@ use super::encode::{link, make, make_from_spec};
 use super::hardware::{source_kind_from_pipeline, TEST_PATTERN_ALIASES};
 use super::probe::resolve_leg_decoder;
 
+pub(crate) mod hdmirx;
 /// Which concrete ingest [`InputKind`] a device resolves to under an intent, an
 /// output codec and an explicit capture-MODE family.
 pub(crate) mod resolve;
@@ -91,6 +92,17 @@ pub(crate) fn build_capture_leg_spec(
     out_caps: &str,
     platform: HardwareKind,
 ) -> Result<GraphSpec, CaptureLegSpecError> {
+    if let (HardwareKind::Rk3588, InputKind::HdmiV4l2 { device }) = (platform, kind) {
+        let current = hdmirx::node::probe(device).map_err(CaptureLegSpecError::Unavailable)?;
+        let profile = cerastream_hal::profile(platform);
+        return hdmirx::build(device, out_caps, &current, || {
+            super::capture_converter::resolve(
+                profile.capture_normalization(),
+                profile.capture_normalization_fallback(),
+            )
+        })
+        .map_err(CaptureLegSpecError::Unavailable);
+    }
     build_capture_leg_spec_with(platform, kind, out_caps, super::capture_converter::resolve)
 }
 

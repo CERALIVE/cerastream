@@ -137,9 +137,7 @@ pub(crate) fn mode_input_kind(
             resolution: overrides.resolution,
             framerate: overrides.framerate,
         },
-        CaptureFamily::Raw => InputKind::Camlink {
-            device: device.path.clone(),
-        },
+        CaptureFamily::Raw => raw_input_kind(device),
     })
 }
 
@@ -191,7 +189,7 @@ pub(crate) fn explicit_input_kind(
         SourceKind::Hdmi => InputKind::HdmiV4l2 {
             device: path.unwrap_or_else(|| device.id.clone()),
         },
-        SourceKind::Camlink => InputKind::Camlink { device: path },
+        SourceKind::Camlink => raw_input_kind(device),
         SourceKind::UsbMjpeg | SourceKind::V4lMjpeg => InputKind::Mjpeg {
             device: path,
             resolution,
@@ -219,6 +217,18 @@ pub(crate) fn explicit_input_kind(
     Ok(kind)
 }
 
+fn raw_input_kind(device: &DiscoveredDevice) -> InputKind {
+    if super::super::devices::driver_is_hdmi_rx(device) {
+        InputKind::HdmiV4l2 {
+            device: device.path.clone().unwrap_or_else(|| device.id.clone()),
+        }
+    } else {
+        InputKind::Camlink {
+            device: device.path.clone(),
+        }
+    }
+}
+
 pub(crate) fn auto_input_kind(
     device: &DiscoveredDevice,
     overrides: &Overrides,
@@ -237,7 +247,7 @@ pub(crate) fn auto_input_kind(
             resolution,
             framerate,
         },
-        Some(CaptureFamily::Raw) => InputKind::Camlink { device: path },
+        Some(CaptureFamily::Raw) => raw_input_kind(device),
         None => {
             return Err(EngineError::ParamsInvalid(format!(
                 "device '{}' advertises no usable video capture format",

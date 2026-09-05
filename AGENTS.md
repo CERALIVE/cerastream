@@ -370,6 +370,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | The `[audio] backend` config key itself (the one switch every row below reads) | `crates/cerastream-core/src/config/audio.rs` (`AudioConfig { backend: AudioBackend }`, `#[serde(rename_all = "lowercase")]` ⇒ `alsa` \| `pipewire`, absent ⇒ `Pipewire` via `#[default]` since the trixie release; `AudioConfig::is_default` keeps the section OFF the serialized output so a config that never spelled the key stays byte-stable — the flip changed which backend that silence MEANS, not whether it serializes) + the legacy-INI parity arm in `config/ini.rs`. Operator-facing reference: `packaging/cerastream.toml.example`. Backend-aware graph entry points are `graph::build_with_audio_backend` / `build_probed_with_audio_backend`; `graph::build`/`build_probed` keep the historical ALSA default for callers that have loaded no config, spelled as the explicit `HISTORICAL_NO_CONFIG_AUDIO_BACKEND` constant — it is a frozen property of the 126-fixture ALSA corpus, NOT a restatement of the config default, and re-spelling it `AudioBackend::default()` rewrites every fixture. Availability is answered ONCE by `graph::audio_backend_available` — never re-probe `pipewiresrc` at a call site. **The enum default is now `pipewire`** (flipped at the trixie release on the todo-31 board PASS); `alsa` remains fully supported as the rollback hatch. Validate a candidate config with `cerastream check-config <path.toml>` — note the loader detects `.toml` and `.toml.example` filenames as TOML directly (`config/error.rs::ConfigFormat::detect`), so the `.example` file needs no copy or rename. |
 | Audio capture-card hotplug by backend | `crates/cerastream-core/src/sources/{monitor,alsa_hotplug}.rs`. PipeWire uses `pipewiredeviceprovider`'s real `DeviceAdded`/`DeviceRemoved` bus messages through the existing monitor→registry path; audio projection accepts only `pipewire-proplist` devices on that arm, preventing ALSA+PipeWire double projection. ALSA keeps the existing `/proc/asound/cards` + `/proc/asound/pcm` reconciler because `alsadeviceprovider` implements only `probe` and posts no bus messages; that poll is gated to `backend=alsa` and remains the rollback hatch. Removal is the kernel's call alone, and a fresh ALSA rescan must instantiate the factory `GType`, never reuse `factory.get()`'s started singleton. See ADR-0007 §12 and ADR-0010 §1.1. |
 | `GstDevice` property lookup + PipeWire node identity | `crates/cerastream-core/src/sources/{props,pw_identity}.rs` — every lookup is a candidate list across GStreamer and SPA namespaces. `device_address` is the third sibling of `device_path`/`device_serial`: an opaque provider-advertised address (sole candidate today `api.bluez5.address`) carried verbatim onto `list-devices.device.device_address` for a consumer that owns the address space. PipeWire's GStreamer provider exposes the Node proplist, not its parent Device: Node `alsa.id` is the PCM id, while Node `alsa.card` / `api.alsa.pcm.card` is the numeric link to the parent card. `props` resolves that number through `/proc/asound/cards` to recover the true ALSA card id; `api.alsa.card.id` is not a published property and is never read. `resolve_target` matches true card ids across the WHOLE node list first, then legacy name/index aliases, then a node's own address, so a USB card id cannot be intercepted by another card's descriptive name and a card-less node still resolves under `node.name`/`object.serial`. Regression tests include divergent USB name/id and name-collision fixtures plus the existing platform-card cases. |
+| HDMI-RX EDID profile switch (`hdmirx.setEdidProfile`) | `crates/cerastream/src/engine/hdmirx.rs` (the transaction + the bounded settle) + `hdmirx/writer.rs` (the `EdidWriter` seam, the real `VIDIOC_S_EDID`/`VIDIOC_G_EDID` ioctl, the per-profile blobs) + `hdmirx/config.rs` (the persisted `key = value` document). Wire types in `crates/cerastream-ipc/src/messages.rs`; tests `engine/tests/hdmirx.rs`. See "HDMI-RX EDID PROFILES ARE A TRANSACTION" below. |
 | Current-signal recovery for DV-timings receivers (v4l2 RANGE caps → the real mode) | `crates/cerastream-core/src/sources/dv_timings.rs` — `probe_dv_timings` is the thin `VIDIOC_QUERY_DV_TIMINGS` ioctl (libc, Linux); `any_degenerate` / `mode_from_bt` / `refine_entries` are pure. Wired at wire-projection time in `crates/cerastream/src/engine/devices.rs::current_modes` (per `list-devices`, so a signal change is picked up on the next enumeration). See "DV-TIMINGS RECEIVERS" below. |
 | Input switching + failover state machine | `crates/cerastream-core/src/switching/` (`state` FSM · `engine` policy · `policy` · `graph` live video `fallbackswitch` · `audio_graph` live audio `fallbackswitch`, gated ≥2 audio sources); spec = [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 Diagram 3. Soak/failover evidence: `cargo run --example switch-soak [-- --failover]` |
 | Graph equivalence vs the 126 golden fixtures | `crates/cerastream-core/tests/golden_fixtures.rs` + [`tests/fixtures/WAIVERS.md`](tests/fixtures/WAIVERS.md) |
@@ -462,11 +463,11 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
 - **A/V-sync harness** (`crates/cerastream-core/tests/avsync_audio_switch.rs`): three tests
   (happy-path pipeline, desync-detection, synthetic unit). Thresholds: `AUDIO_GAP_MAX_MS=40`,
   `AV_PTS_DELTA_MAX_MS=80`, `VIDEO_GAP_MAX_MS=67`. Skips gracefully without ffprobe.
-- **Schema version**: `SCHEMA_VERSION = "0.16.0"`, synced in both `constants.rs` and
+- **Schema version**: `SCHEMA_VERSION = "0.17.0"`, synced in both `constants.rs` and
   `constants.ts` and NEVER moved on one side alone — a Rust-only stamp makes `hello`
   advertise a version whose TS counterpart does not exist. Last published as npm
-  `2026.9.3` (schema `0.15.0`); schema `0.16.0` and package `2026.9.4` are prepared
-  for the engine-owned encoder capability ladder. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
+  `2026.9.4` (schema `0.16.0`); schema `0.17.0` and package `2026.9.5` are prepared
+  for the transactional HDMI-RX EDID profile switch. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
   "Schema version history".
 
 Where to look:
@@ -582,6 +583,66 @@ them as such.
 The probe is gated on `any_degenerate` — a device with honest discrete caps is never
 opened. Entries that are already real modes are always preserved, so a device mixing
 discrete and range caps keeps everything it can legitimately report.
+
+## HDMI-RX EDID PROFILES ARE A TRANSACTION (2026-09-05) [EXISTS — code only, unrun on a board]
+
+A receiver's EDID is what it *advertises*, so rewriting it is how an operator tells
+a marginal source to stop offering a mode the cable cannot carry. Two named
+profiles are offered — `full` (everything the receiver can take) and
+`robust-4k60` (the trimmed, link-margin-friendly list) — through the additive
+`hdmirx.setEdidProfile` method.
+
+**The operator picks a POLICY, never a blob.** An EDID is a checksummed 256-byte
+structure whose contents belong to the device, so a free-form `edid` field on the
+wire could only ever be a way to brick a receiver. The engine owns the bytes;
+`writer::profile_blob` is the single place they are spelled.
+
+**Writing it retrains the link, which is why it is a transaction and not a
+property write.** Six steps, and the ORDER is the contract:
+
+1. **Refuse while any capture leg is live.** `Engine::capture_active` is a session
+   in any non-idle state OR the idle preview leg holding a device — the same union
+   `list-devices` uses, because the idle preview opens capture hardware exactly as
+   a streaming leg does.
+2. **Map the driver's own `-EBUSY` onto the SAME typed refusal.** A parallel kernel
+   change makes `VIDIOC_S_EDID` answer `-EBUSY` while the vb2 queue is streaming.
+   That is a belt-and-braces net under step 1, and it must be INDISTINGUISHABLE
+   from it on the wire: both are `cerastream.params.invalid` prefixed
+   `capture-active`, because the operator's remedy is identical either way. A raw
+   errno never reaches a caller.
+3. **Write, then read back and compare BYTE-FOR-BYTE.** A driver that accepts the
+   ioctl and stores something else is the failure this exists to catch.
+4. **Persist atomically only after that compare passes** — temp file + `rename` at
+   `/data/ceralive/hdmirx.conf`, key `hdmirx.edid_profile`.
+5. **Restore the previous profile and persist nothing when it fails.** A persist
+   failure ALSO rolls back: hardware and persisted state disagreeing is worse than
+   not switching, because the next boot re-asserts the old profile over a receiver
+   already carrying the new one.
+6. **Re-enumerate the projection only after the link settles.** `settle` polls
+   `probe_dv_timings` on the receiver's node until `Locked` (HPD relock) or the
+   3 000 ms bound elapses, then reports `relocked` / `no-signal` / `unknown` and
+   the caller reads `list_devices_result()`. The pre-switch mode list is stale by
+   construction, so it is never what a client receives.
+
+**Two rules a change here must not break.** The hardware write goes through the
+`EdidWriter` trait — production is the libc `VIDIOC_S_EDID`/`VIDIOC_G_EDID` leaf,
+tests are a fake, and no test may ever open a real node. And the refreshed device
+list rides the RESULT, not a `device` event: `DeviceChange` has only
+`Added`/`Removed`, an older binding validates that enum as CLOSED, and adding a
+member to push a refresh would make such a consumer drop the whole event — the
+same closed-enum hazard schema `0.12.0` recorded for `ProcessErrorCode`.
+
+**The persisted document is read FAIL-SOFT.** Absent, oversized (past a 64 KiB
+cap), unparseable, or naming an unknown value all degrade to `full`. A device must
+boot with a working receiver, not refuse to start over a corrupt state file.
+
+Schema `0.17.0`; bindings package prepared as `2026.9.5`, **no tag and no publish
+performed**. Board status: the transaction, both refusal mechanisms, the restore
+path and the config parser are covered by nine tests against a fake writer
+(`engine/tests/hdmirx.rs`) plus a dispatch snapshot pair — but **no real receiver
+has executed a profile switch**, and the two blobs in `writer::profile_blob` are
+deterministic PLACEHOLDERS, not the real mode advertisements. Swapping in the real
+bytes changes that one function and nothing else.
 
 ## DELIVERABLE MODES (UVC cameras)
 
@@ -916,6 +977,28 @@ Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-r
 §1 amendment (2026-09-01).
 
 ## RK3588 CAPTURE NORMALIZATION PREFERS LIBRGA, FALLS BACK TO V4L2-RGA2 [EXISTS]
+
+HDMI-RX first uses `engine/capture/hdmirx.rs` and its `node`/`color` modules to
+negotiate CURRENT G_FMT, gated by QUERY_DV_TIMINGS lock. Exact-target progressive
+NV12 bypasses conversion; geometry/rate mismatch or requested transforms keep
+RGA, as do NV16 and BGR24. NV24 is `unsupported-format`; field-bearing input is
+`interlaced-unsupported` before activation. Auto and explicit raw selection retain
+the physical receiver identity rather than bypassing this policy as Camlink.
+
+All four V4L2 color fields reach input/output caps property writes and the existing
+MPP caps-to-VUI contract; DVI defaults RGB/full range. The fork's missing
+caps-to-im2d CSC wiring remains a separate follow-up, so metadata transport does
+not prove converted-pixel correctness. Capture is 8-bit SDR only; mainline has no
+HDCP support and a protected source reports generic no-signal.
+
+`capture_rebind/source_change.rs` retains nonblocking source-event subscriptions
+in the existing rebind context. SOURCE_CHANGE, including color-only changes,
+resets the receiver's attempt budget and uses the same teardown/rejoin contract.
+The bus-error router checks pending source events too; refused rebuilds preserve
+their typed causes. Unpublished schema 0.17.0 gains `unsupported-format`,
+`interlaced-unsupported`, `source-changed` on existing capture-cause surfaces.
+Tests: `engine/tests/hdmirx_formats.rs`. Full limits and follow-up:
+`docs/notes/hdmirx-negotiation.md`.
 
 The island's first-party `rgaconvert` is the preferred capture converter. Selection
 uses `graph::properties::preflight_element`, including its NULL→READY transition, so
@@ -2027,6 +2110,21 @@ and the standing board drills are unaffected and still owed.
   forever, with no `unavailable` frame and no way back short of a service restart.
   Judge on the rolling `last_sidecar_delivery` clock (see "THE IDLE METER'S DELIVERY
   CONFIRMATION IS ROLLING").
+- **Never let an EDID write's errno reach the RPC caller, and never publish the
+  device projection before the link settles.** `VIDIOC_S_EDID`'s `-EBUSY` is the
+  kernel half of the same capture-liveness rule the engine's own pre-check
+  enforces, so it maps to the identical `capture-active` refusal — a caller that
+  raced its own `stop` must not get a different error class for the same remedy.
+  And an EDID write retrains the link, so a `list-devices` projection read before
+  `settle` returns is the PRE-switch mode list: correct-looking, stale, and exactly
+  what the bounded wait exists to prevent (see "HDMI-RX EDID PROFILES ARE A
+  TRANSACTION").
+- **Never persist an EDID choice that was not byte-verified, and never leave a
+  verified write unpersisted.** Both halves are one invariant: the persisted file
+  is what the next boot re-asserts, so a persisted-but-unwritten profile silently
+  reverts the operator's change and a written-but-unpersisted one silently
+  re-applies the old advertisement. Verify failure AND persist failure both restore
+  the previous profile.
 - **Never report a capture leg that failed NEGOTIATION as "no signal".** They are
   different faults with different operator actions — check the cable versus check the
   converter/format path — and collapsing them cost a full investigation on the RK3588

@@ -45,9 +45,9 @@ use cerastream_ipc::messages::{
     AppliedBitrate, BitrateControl, ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult,
     ListDevicesParams, ListDevicesResult, MediaClass, PreviewAvailability, PreviewSessionParams,
     PreviewSessionResult, ReloadConfigParams, ReloadConfigResult, RequestKeyframeResult,
-    SetBitrateParams, SetBitrateResult, StartParams, StartResult, StopParams, StopResult,
-    StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult,
-    VideoPassthrough,
+    SetBitrateParams, SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult, StartParams,
+    StartResult, StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult,
+    SwitchInputParams, SwitchInputResult, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::ReconnectEpisode;
@@ -84,6 +84,10 @@ mod egress;
 mod egress_signals;
 mod encode;
 mod hardware;
+mod hdmirx;
+#[cfg(test)]
+#[path = "engine/tests/hdmirx_formats.rs"]
+mod hdmirx_formats_tests;
 mod held_devices;
 mod lifecycle;
 mod meter_bridge;
@@ -971,6 +975,13 @@ impl EngineControl for Engine {
         Ok(self.list_devices_result())
     }
 
+    async fn set_edid_profile(
+        &self,
+        params: SetEdidProfileParams,
+    ) -> Result<SetEdidProfileResult, EngineError> {
+        self.set_edid_profile_impl(params).await
+    }
+
     async fn preview_session(
         &self,
         params: PreviewSessionParams,
@@ -1052,6 +1063,13 @@ mod config_change_tests;
 #[cfg(test)]
 #[path = "engine/tests/composition.rs"]
 mod composition_tests;
+
+/// `hdmirx.setEdidProfile` — the write/verify/persist transaction over a fake
+/// receiver, both independent capture-active refusals, restore-on-verify-failure,
+/// and the fail-soft persisted config.
+#[cfg(test)]
+#[path = "engine/tests/hdmirx.rs"]
+mod hdmirx_tests;
 
 /// Todo 21 (device-quality wave 3) — ADR-0009 transport survivability: the RAM
 /// catch-up ring's sizing/overflow/skip-to-live/discontinuity contract, the

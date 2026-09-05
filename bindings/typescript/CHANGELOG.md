@@ -30,6 +30,25 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
+## Unreleased — schema 0.17.0 (package staged at 2026.9.5; no tag, no publish)
+
+- HDMI-RX capture causes: `unsupported-format` (including NV24),
+  `interlaced-unsupported`, and `source-changed` on the existing start-error and
+  runtime capture-error surfaces. The latter signals bounded renegotiation.
+
+- Added the additive `hdmirx.setEdidProfile` method (`edidProfileSchema`,
+  `setEdidProfileParamsSchema`, `edidSettleOutcomeSchema`,
+  `setEdidProfileResultSchema`) and `client.setEdidProfile()`.
+- The result carries the committed `profile`, the `previous` one it replaced, the
+  `settle` outcome, and the `list-devices` projection re-read only after the link
+  settles — never the pre-switch mode list.
+- `applied` is `z.literal(true)`: a refused or rolled-back attempt is an RPC error,
+  not a negative result. Both liveness refusals — the engine's own pre-check and the
+  driver's `-EBUSY` — arrive as one `cerastream.params.invalid` prefixed
+  `capture-active`, so a client branches on one class rather than two.
+
+Kept out of `V1_METHODS` / `requestSchemas`, like `get-capabilities` before it.
+
 ## Unreleased — schema 0.16.0
 
 - Added `request-keyframe` schemas and `client.requestKeyframe()`.

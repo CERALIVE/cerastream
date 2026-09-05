@@ -31,11 +31,12 @@ use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
     AppliedBitrate, BitrateRangeCaps, ChangeConfigParams, ChangeConfigResult, ConfigChangePhase,
-    EncoderCaps, GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, PlatformCaps,
-    PlatformConverter, PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport,
-    ReloadConfigParams, ReloadConfigResult, SetBitrateParams, SetBitrateResult, StartParams,
-    StartResult, StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult,
-    SwitchInputParams, SwitchInputResult, VideoSourceCap,
+    EdidProfile, EdidSettleOutcome, EncoderCaps, GetCapabilitiesResult, ListDevicesParams,
+    ListDevicesResult, PlatformCaps, PlatformConverter, PreviewSessionParams, PreviewSessionResult,
+    PreviewTier, PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
+    SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult, StartParams, StartResult,
+    StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, RequestId, Response};
 
@@ -57,6 +58,7 @@ struct ScriptedEngine {
     list_devices_err: Option<EngineError>,
     preview_err: Option<EngineError>,
     get_caps_err: Option<EngineError>,
+    set_edid_profile_err: Option<EngineError>,
 }
 
 #[async_trait]
@@ -111,6 +113,21 @@ impl EngineControl for ScriptedEngine {
         Ok(SwitchInputResult {
             active_input: p.input_id,
             mode: p.mode,
+        })
+    }
+    async fn set_edid_profile(
+        &self,
+        p: SetEdidProfileParams,
+    ) -> Result<SetEdidProfileResult, EngineError> {
+        if let Some(e) = self.set_edid_profile_err.clone() {
+            return Err(e);
+        }
+        Ok(SetEdidProfileResult {
+            profile: p.profile,
+            previous: EdidProfile::Full,
+            applied: true,
+            settle: EdidSettleOutcome::Relocked,
+            devices: Vec::new(),
         })
     }
     async fn switch_audio(&self, p: SwitchAudioParams) -> Result<SwitchAudioResult, EngineError> {
@@ -551,6 +568,24 @@ fn cases() -> Vec<Case> {
                 "webcodecs preview is bridged by CeraUI over the preview UDS".to_string(),
             ))
         }),
+        // ---- hdmirx.setEdidProfile ----
+        Case::ok(
+            "hdmirx.setEdidProfile.success",
+            "hdmirx.setEdidProfile",
+            json!({ "profile": "robust-4k60" }),
+        ),
+        Case::ok(
+            "hdmirx.setEdidProfile.error.capture_active",
+            "hdmirx.setEdidProfile",
+            json!({ "profile": "robust-4k60" }),
+        )
+        .with_engine(|e| {
+            e.set_edid_profile_err = Some(EngineError::ParamsInvalid(
+                "capture-active: the HDMI-RX EDID cannot be switched while a capture leg is \
+                 live; stop the stream and any preview, then retry"
+                    .to_string(),
+            ))
+        }),
         // ---- get-capabilities ----
         Case::ok_no_params("get-capabilities.success", "get-capabilities"),
         Case::ok_no_params("get-capabilities.error.engine_internal", "get-capabilities")
@@ -591,6 +626,7 @@ fn dispatch_case_set_covers_every_method_and_error_code() {
         "subscribe-events",
         "preview-session",
         "get-capabilities",
+        "hdmirx.setEdidProfile",
     ] {
         assert!(
             names
@@ -641,7 +677,7 @@ fn dispatch_case_set_covers_every_method_and_error_code() {
     // The corpus size is asserted so a dropped snapshot is caught, not silently lost.
     assert_eq!(
         cases.len(),
-        35,
+        37,
         "dispatch characterization corpus size drifted"
     );
 }

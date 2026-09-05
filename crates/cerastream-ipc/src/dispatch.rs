@@ -16,8 +16,8 @@ use crate::error::{
 };
 use crate::messages::{
     ChangeConfigParams, EventTopic, HelloParams, HelloResult, ListDevicesParams,
-    PreviewSessionParams, ReloadConfigParams, SetBitrateParams, StartParams, StopParams,
-    SubscribeEventsParams, SwitchAudioParams, SwitchInputParams,
+    PreviewSessionParams, ReloadConfigParams, SetBitrateParams, SetEdidProfileParams, StartParams,
+    StopParams, SubscribeEventsParams, SwitchAudioParams, SwitchInputParams,
 };
 use crate::protocol::{ErrorResponse, RequestId};
 
@@ -262,6 +262,15 @@ pub async fn handle_method(
             let _: Option<serde_json::Map<String, Value>> = optional(params)?;
             engine
                 .request_keyframe()
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        "hdmirx.setEdidProfile" => {
+            let p: SetEdidProfileParams = required(params)?;
+            engine
+                .set_edid_profile(p)
                 .await
                 .map_err(engine_fail)
                 .and_then(to_value)

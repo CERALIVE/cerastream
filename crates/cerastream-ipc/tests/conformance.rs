@@ -31,13 +31,14 @@ use cerastream_ipc::messages::{
     AppliedBitrate, AudioBackendWire, AudioBackendsCaps, AudioConfig, AudioMode, BalancerAlgorithm,
     BitrateConfig, BitrateControl, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind,
     ChangeConfigParams, ChangeConfigResult, CompositionConfig, CompositionLayout,
-    ConfigChangePhase, EncoderCapability, EncoderCaps, EncoderGateStatus, EncoderGates, EventTopic,
-    GetCapabilitiesResult, HelloParams, HelloResult, InputMode, LatencyRangeCaps,
-    ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps, PlatformConverter,
-    PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode, PreviewSessionParams,
-    PreviewSessionResult, PreviewTier, PreviewTransport, ReloadApplies, ReloadAudioConfig,
-    ReloadBitrate, ReloadConfigParams, ReloadConfigResult, RequestKeyframeResult, SetBitrateParams,
-    SetBitrateResult, SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
+    ConfigChangePhase, EdidProfile, EdidSettleOutcome, EncoderCapability, EncoderCaps,
+    EncoderGateStatus, EncoderGates, EventTopic, GetCapabilitiesResult, HelloParams, HelloResult,
+    InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
+    PlatformConverter, PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode,
+    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadApplies,
+    ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult,
+    RequestKeyframeResult, SetBitrateParams, SetBitrateResult, SetEdidProfileParams,
+    SetEdidProfileResult, SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
     SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult,
     SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
 };
@@ -435,6 +436,24 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     e.method_params("request-keyframe", &serde_json::json!({}));
     e.method_result("request-keyframe", &RequestKeyframeResult { applied: true });
 
+    // ---- 4b. hdmirx.setEdidProfile (additive) ----
+    e.method_params(
+        "hdmirx.setEdidProfile",
+        &SetEdidProfileParams {
+            profile: EdidProfile::Robust4k60,
+        },
+    );
+    e.method_result(
+        "hdmirx.setEdidProfile",
+        &SetEdidProfileResult {
+            profile: EdidProfile::Robust4k60,
+            previous: EdidProfile::Full,
+            applied: true,
+            settle: EdidSettleOutcome::Relocked,
+            devices: vec![sample_device()],
+        },
+    );
+
     // ---- 5. switch-input ----
     e.method_params(
         "switch-input",
@@ -640,8 +659,8 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
 
     let count = e.finish();
 
-    // 2 hello + 23 method (11×2 + 1 get-capabilities result) + 9 events + 3 envelopes = 37.
-    assert_eq!(count, 37, "fixture corpus count drifted");
+    // 2 hello + 25 method (12×2 + 1 get-capabilities result) + 9 events + 3 envelopes = 39.
+    assert_eq!(count, 39, "fixture corpus count drifted");
 }
 
 #[test]

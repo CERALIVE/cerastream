@@ -362,6 +362,15 @@ one new realization after its two-second delivery probe before demoting the targ
 
 ## Consequence
 
+HDMI-RX SOURCE_CHANGE uses the same rebind context and teardown/probe/rejoin
+machinery (2026-09-05). A nonblocking receiver subscription supplies the trigger,
+including color-only changes, and emits `capture_video_error` with the typed
+`source-changed` cause. The bus-error router checks pending source events too, so
+the source's negotiation error cannot win the race and surface raw. A new signal
+resets only that receiver's attempt budget; rebuild queries current G_FMT instead
+of retaining the old format. Refused rebuilds publish their new typed cause.
+See [HDMI-RX negotiation](hdmirx-negotiation.md) for format and color limits.
+
 - Starting a stream on a board with a signal-less HDMI-RX input alongside a live
   USB capture succeeds DEGRADED instead of failing — the RØDE path is no longer
   blocked by the `/dev/video0` leg.
