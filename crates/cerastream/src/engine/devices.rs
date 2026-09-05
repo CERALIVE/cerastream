@@ -352,9 +352,8 @@ impl Engine {
                 ),
                 hardware_kind: Some(self.platform.as_str().to_owned()),
                 source: Some(source.to_owned()),
-                converter: Some(super::capture_converter::capability(
+                converter: Some(super::converter_preflight::capability(
                     profile.capture_normalization(),
-                    profile.capture_normalization_fallback(),
                 )),
             },
             encoder: EncoderCaps {

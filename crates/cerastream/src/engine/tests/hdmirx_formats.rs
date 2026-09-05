@@ -63,12 +63,7 @@ fn node(fourcc: &[u8; 4]) -> CurrentFormat {
 fn graph(current: &CurrentFormat, target: &str) -> Result<GraphSpec, CaptureCause> {
     build("/dev/mock-hdmirx", target, current, || {
         let profile = cerastream_hal::profile(HardwareKind::Rk3588);
-        super::capture_converter::resolve_from_probe(
-            profile.capture_normalization(),
-            profile.capture_normalization_fallback(),
-            true,
-            &[],
-        )
+        super::converter_preflight::resolve_from_probe(profile.capture_normalization(), true)
     })
 }
 
@@ -264,12 +259,7 @@ fn nv12_requested_crop_or_rotation_never_bypasses_rga() {
         };
         let result = build("/dev/mock-hdmirx", target, &current, || {
             let profile = cerastream_hal::profile(HardwareKind::Rk3588);
-            super::capture_converter::resolve_from_probe(
-                profile.capture_normalization(),
-                profile.capture_normalization_fallback(),
-                true,
-                &[],
-            )
+            super::converter_preflight::resolve_from_probe(profile.capture_normalization(), true)
         })
         .expect("transformed native input");
         let converter = result

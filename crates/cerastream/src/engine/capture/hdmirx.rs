@@ -4,7 +4,7 @@ use cerastream_core::graph::{audit_rk3588_graph, ElementSpec, GraphSpec};
 use cerastream_ipc::error::CaptureCause;
 use gstreamer as gst;
 
-use super::super::capture_converter::ResolvedCaptureNormalization;
+use super::super::converter_preflight::ResolvedCaptureNormalization;
 
 mod color;
 pub(crate) mod node;
