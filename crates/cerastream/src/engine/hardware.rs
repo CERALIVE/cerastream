@@ -170,11 +170,15 @@ pub(crate) fn default_video_codec(profile: PlatformProfile) -> VideoCodec {
 pub(crate) fn resolve_video_codec(
     wire: Option<WireVideoCodec>,
     profile: PlatformProfile,
-) -> VideoCodec {
+) -> Result<VideoCodec, EngineError> {
     match wire {
-        Some(WireVideoCodec::H264) => VideoCodec::H264,
-        Some(WireVideoCodec::H265) => VideoCodec::H265,
-        None => default_video_codec(profile),
+        Some(WireVideoCodec::H264) => Ok(VideoCodec::H264),
+        Some(WireVideoCodec::H265) => Ok(VideoCodec::H265),
+        Some(WireVideoCodec::Av1) => Err(EngineError::ParamsInvalid(format!(
+            "codec-unsupported: codec 'av1' is not available on platform '{}'",
+            profile.as_str()
+        ))),
+        None => Ok(default_video_codec(profile)),
     }
 }
 

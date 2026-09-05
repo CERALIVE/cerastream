@@ -907,6 +907,30 @@ async fn unrealizable_change_is_refused_without_touching_the_live_session() {
     engine.stop(None).await.expect("stop ok");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsupported_codec_is_rejected_before_change_config_touches_the_live_session() {
+    let Some((engine, counts, mut rx)) = streaming_engine(vec![SessionPlan::healthy()]).await
+    else {
+        eprintln!("SKIP unsupported_codec_change: gstreamer init failed");
+        return;
+    };
+
+    let rejected = engine
+        .change_config(ChangeConfigParams {
+            codec: Some(WireVideoCodec::Av1),
+            ..Default::default()
+        })
+        .await;
+
+    assert!(
+        matches!(rejected, Err(EngineError::ParamsInvalid(ref message)) if message.starts_with("codec-unsupported:") && message.contains("av1")),
+        "the transaction refusal must name AV1: {rejected:?}"
+    );
+    assert_eq!(counts.sessions.load(Ordering::SeqCst), 1);
+    assert!(drain_phases(&mut rx).is_empty());
+    engine.stop(None).await.expect("stop ok");
+}
+
 /// An empty delta is a no-op request, and a no-op that restarts the pipeline
 /// would be the worst possible outcome — reject it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

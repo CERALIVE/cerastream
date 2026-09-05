@@ -104,7 +104,7 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
 ) -> Result<ResolvedEncode, EngineError> {
     let profile = platform_profile(platform);
     let intent = capture_intent_from_pipeline(&params.pipeline)?;
-    let video = resolve_video_codec(params.codec, profile);
+    let video = resolve_video_codec(params.codec, profile)?;
     let overrides = resolve_overrides(params)?;
     let base = graph::build_with_audio_backend(
         profile,
