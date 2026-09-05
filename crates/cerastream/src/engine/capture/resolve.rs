@@ -116,7 +116,7 @@ pub(crate) fn mode_input_kind(
         .any(|m| m == media_type)
     {
         return Err(EngineError::ParamsInvalid(format!(
-            "device '{}' does not offer capture mode '{media_type}'",
+            "input-format-unsupported: device '{}' does not offer format '{media_type}'",
             device.id
         )));
     }

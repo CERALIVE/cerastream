@@ -1027,8 +1027,8 @@ fn a_mode_the_device_does_not_offer_is_a_typed_reject_not_a_fallback() {
     .expect_err("a device without image/jpeg cannot serve the mjpeg mode");
 
     assert!(
-        matches!(err, EngineError::ParamsInvalid(ref m) if m.contains("image/jpeg")),
-        "the reject must name the mode that could not be served: {err:?}"
+        matches!(err, EngineError::ParamsInvalid(ref m) if m.starts_with("input-format-unsupported:") && m.contains("image/jpeg")),
+        "the typed reject must name the format that could not be served: {err:?}"
     );
 }
 
