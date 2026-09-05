@@ -49,7 +49,7 @@ export type PreviewEncodeFallback = z.infer<typeof previewEncodeFallbackSchema>;
 // Requested egress video codec (0.4.0, additive). Absent ⇒ the engine picks its
 // platform default. Wire values are the codec id strings the encoder caps also
 // advertise ("h264"/"h265") — never an encoder element name.
-export const videoCodecSchema = z.enum(['h264', 'h265']);
+export const videoCodecSchema = z.enum(['h264', 'h265', 'av1']);
 export type VideoCodec = z.infer<typeof videoCodecSchema>;
 
 // Same-codec passthrough policy (0.5.0, additive). Absent ⇒ "auto". "auto" =

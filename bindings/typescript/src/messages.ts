@@ -240,6 +240,21 @@ export const encoderCapsSchema = z.object({
 });
 export type EncoderCaps = z.infer<typeof encoderCapsSchema>;
 
+export const encoderGateStatusSchema = z.enum(['measured', 'kept', 'untested']);
+export type EncoderGateStatus = z.infer<typeof encoderGateStatusSchema>;
+
+export const encoderCapabilitySchema = z.object({
+	codec: z.string(),
+	max_resolution: z.string(),
+	max_framerate: z.number().int().positive(),
+	formats: z.array(z.string()),
+	gates: z.object({
+		'4k60': encoderGateStatusSchema,
+		reason: z.string().optional(),
+	}),
+});
+export type EncoderCapability = z.infer<typeof encoderCapabilitySchema>;
+
 export const platformConverterSchema = z.enum(['librga', 'v4l2-rga2', 'none']);
 export type PlatformConverter = z.infer<typeof platformConverterSchema>;
 
@@ -276,6 +291,7 @@ export type PreviewAvailability = z.infer<typeof previewAvailabilitySchema>;
 export const getCapabilitiesResultSchema = z.object({
 	platform: platformCapsSchema,
 	encoder: encoderCapsSchema,
+	encoders: z.array(encoderCapabilitySchema).optional(),
 	sources: z.array(videoSourceCapSchema),
 	audio_live_switch: z.boolean().optional(),
 	audio_backends: z
