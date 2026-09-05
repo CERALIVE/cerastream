@@ -3,7 +3,7 @@
 //! Runtime decoder selection is a HAL responsibility distinct from encoder
 //! selection ([`crate::PlatformProfile::h265_encoder`] and friends). Encoder
 //! selection is a static per-platform match — cerastream knows which encoder
-//! belongs on each board. Decoder selection is DYNAMIC because the set of
+//! belongs on each board. Decoder availability is DYNAMIC because the set of
 //! decoder factories the GStreamer registry advertises varies with kernel,
 //! driver, and installed plugin package — and hardware plugins (`mppvideodec`,
 //! `v4l2slh264dec`, `v4l2slh265dec`) may COEXIST on the same board.
@@ -22,10 +22,9 @@
 //!   NOT present is silently skipped so the hint can never phantom-select an
 //!   undetected factory; (2) fall through to (Hardware > Software), then higher
 //!   rank, then lexicographic factory-name for a fully deterministic tiebreak.
-//! - The `mpp` + `v4l2sl` coexistence is handled deterministically: both are in
-//!   the RK3588 hint and `mppvideodec` is declared first, so the tie resolves to
-//!   `mppvideodec` — preserving golden parity with the legacy hardcode in
-//!   `cerastream-core/src/graph/builder.rs`.
+//! - RK3588 bypasses ranking entirely: its declaration is `mppvideodec` for
+//!   H.264/H.265 and `mppjpegdec` for MJPEG. Missing declarations return
+//!   `NoCandidates`, even when another hardware or software decoder is installed.
 //! - Kernel version is NEVER read by this module. The GStreamer registry is the
 //!   source of truth for what CAN decode on this host; the kernel just
 //!   determines the population of that registry, which is an upstream concern.
@@ -111,9 +110,7 @@ impl DetectedDecoder {
 ///
 /// The `element` string is what the consumer feeds to
 /// `gst::ElementFactory::make(...)` or `cerastream_core::graph::spec::ElementSpec::new(...)`.
-/// No static properties are attached — property assignment (e.g.
-/// `mppvideodec format=11`, split-mode dimensions) belongs at the pipeline call
-/// site.
+/// No static properties are attached; caps negotiation supplies decoder geometry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecoderSpec {
     /// GStreamer factory name of the chosen decoder.
@@ -162,13 +159,8 @@ impl std::error::Error for DecoderSelectionError {}
 /// the detected set is silently skipped, so the hint can never phantom-select
 /// an undetected factory.
 ///
-/// The lists intentionally lead with the hardware factory each platform ships
-/// with, then the platform's secondary hardware option (where one exists), then
-/// the universal software floor for that codec. RK3588 kernel 6.1 ships both
-/// `mppvideodec` and `v4l2slh26xdec` simultaneously — declaring `mppvideodec`
-/// first is what preserves golden-parity with the legacy hardcode in
-/// `cerastream-core/src/graph/builder.rs` (where every RK3588 decode leg
-/// instantiated `mppvideodec`).
+/// Portable profiles retain their preference ladders. RK3588 lists exactly one
+/// required factory per codec; that declaration is not a ranking or fallback list.
 ///
 /// `decodebin` is intentionally NOT in the hint list — a "just pick any
 /// autoplugger" fallback is a consumer-side decision, not a preference the
@@ -206,16 +198,14 @@ pub fn select_decoder(
     detected: &[DetectedDecoder],
     platform: HardwareKind,
 ) -> Result<DecoderSpec, DecoderSelectionError> {
-    let detected = if platform == HardwareKind::Rk3588 {
-        let permitted = preference_hint(codec, platform);
-        detected
+    if platform == HardwareKind::Rk3588 {
+        let declared = preference_hint(codec, platform);
+        return detected
             .iter()
-            .filter(|candidate| permitted.contains(&candidate.factory.as_str()))
-            .cloned()
-            .collect::<Vec<_>>()
-    } else {
-        detected.to_vec()
-    };
+            .find(|candidate| declared.contains(&candidate.factory.as_str()))
+            .map(|candidate| spec_from(candidate, codec, candidate.class == DecoderClass::Hardware))
+            .ok_or(DecoderSelectionError::NoCandidates { codec });
+    }
     if detected.is_empty() {
         return Err(DecoderSelectionError::NoCandidates { codec });
     }

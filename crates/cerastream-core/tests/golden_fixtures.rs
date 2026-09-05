@@ -18,6 +18,7 @@ use cerastream_core::graph::{
 
 mod launch;
 use launch::parse_launch;
+mod catalog;
 
 /// Fixtures deliberately not reproduced. Each MUST have a `tests/fixtures/WAIVERS.md`
 /// entry. Capped at 12 by `waivers_within_budget`.
@@ -90,7 +91,7 @@ fn decode(rel: &str) -> Decoded {
 
     let (resolution, framerate) = parse_res_fps(suffix);
 
-    let overrides = Overrides {
+    let mut overrides = Overrides {
         resolution,
         framerate,
         x264_speed_preset: if video == VideoCodec::X264 {
@@ -100,6 +101,9 @@ fn decode(rel: &str) -> Decoded {
         },
         ..Default::default()
     };
+    if platform == PlatformProfile::Rk3588 {
+        catalog::historic_devices(source, &mut overrides);
+    }
 
     Decoded {
         platform,
@@ -183,6 +187,7 @@ fn builder_matches_126_golden_fixtures() {
     let mut pass = 0usize;
     let mut waived_seen = 0usize;
     let mut failures: Vec<String> = Vec::new();
+    let mut regenerated = Vec::new();
 
     for (rel, path) in &fixtures {
         if waived.contains(rel.as_str()) {
@@ -202,6 +207,21 @@ fn builder_matches_126_golden_fixtures() {
             }
         };
         let built_sig = built.signature();
+
+        if std::env::var("REGENERATE").as_deref() == Ok("1")
+            && d.platform == PlatformProfile::Rk3588
+            && built_sig.diff(&fixture_sig).is_some()
+        {
+            let line = catalog::launch_line(&built);
+            assert_eq!(
+                parse_launch(&line).signature(),
+                built_sig,
+                "regenerated launch must preserve graph identity: {rel}"
+            );
+            regenerated.push((path, format!("{line}\n")));
+            pass += 1;
+            continue;
+        }
 
         match built_sig.diff(&fixture_sig) {
             None => pass += 1,
@@ -230,6 +250,58 @@ fn builder_matches_126_golden_fixtures() {
         126,
         "every fixture must be equivalent or waived"
     );
+    if !regenerated.is_empty() {
+        let baseline = fixtures_dir().join("../pre-island.sha256");
+        if !baseline.exists() {
+            std::fs::copy(fixtures_dir().join("fixtures.sha256"), baseline)
+                .expect("freeze pre-island hashes");
+        }
+        for (path, text) in regenerated {
+            std::fs::write(path, text).expect("write island fixture");
+        }
+        let checksums = std::process::Command::new("sha256sum")
+            .args(fixtures.iter().map(|(rel, _)| format!("./{rel}")))
+            .current_dir(fixtures_dir())
+            .output()
+            .expect("sha256sum");
+        assert!(checksums.status.success());
+        std::fs::write(fixtures_dir().join("fixtures.sha256"), checksums.stdout)
+            .expect("refresh fixture checksums");
+    }
+}
+
+#[test]
+fn island_fixture_diff_set_is_exact_and_other_platforms_are_byte_frozen() {
+    let baseline = std::fs::read_to_string(fixtures_dir().join("../pre-island.sha256"))
+        .expect("pre-island fixture manifest");
+    let entries: Vec<_> = baseline
+        .lines()
+        .map(|line| line.split_once("  ").expect("sha256sum row"))
+        .collect();
+    assert_eq!(entries.len(), 126);
+    let output = std::process::Command::new("sha256sum")
+        .args(entries.iter().map(|(_, name)| name))
+        .current_dir(fixtures_dir())
+        .output()
+        .expect("sha256sum");
+    assert!(output.status.success());
+    let actual = String::from_utf8(output.stdout).expect("checksum output");
+    let changed: BTreeSet<_> = entries
+        .iter()
+        .zip(actual.lines())
+        .filter_map(|((hash, name), row)| {
+            let (current, path) = row.split_once("  ").expect("checksum row");
+            assert_eq!(path, *name);
+            (current != *hash).then_some(*name)
+        })
+        .collect();
+    let expected: BTreeSet<_> = entries
+        .iter()
+        .filter_map(|(_, name)| {
+            (name.starts_with("./rk3588/") && *name != "./rk3588/audio_only").then_some(*name)
+        })
+        .collect();
+    assert_eq!(changed, expected, "only the RK3588 video shapes may change");
 }
 
 #[test]
@@ -281,11 +353,15 @@ fn every_ts_source_kind_is_buildable() {
         } else {
             VideoCodec::H265
         };
+        let mut overrides = Overrides::default();
+        if platform == PlatformProfile::Rk3588 {
+            catalog::historic_devices(source, &mut overrides);
+        }
         let spec = graph::build(
             platform,
             source,
             EncodeSpec::new(video, AudioCodec::Aac),
-            &Overrides::default(),
+            &overrides,
         )
         .unwrap_or_else(|e| panic!("{platform:?}/{source:?} must build: {e}"));
         // Every program ends in a named appsink and a mux.
@@ -386,6 +462,8 @@ fn equivalence_rejects_wrong_inputs() {
         EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
         &Overrides {
             resolution: Some(Resolution::P720),
+            video_device: Some("/dev/hdmirx".into()),
+            audio_device: Some("hw:CARD=rockchiphdmiin".into()),
             ..Default::default()
         },
     )

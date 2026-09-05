@@ -96,14 +96,16 @@ pub(crate) fn build_capture_leg_spec(
         let current = hdmirx::node::probe(device).map_err(CaptureLegSpecError::Unavailable)?;
         let profile = cerastream_hal::profile(platform);
         return hdmirx::build(device, out_caps, &current, || {
-            super::capture_converter::resolve(
-                profile.capture_normalization(),
-                profile.capture_normalization_fallback(),
-            )
+            super::converter_preflight::resolve(profile.capture_normalization())
         })
         .map_err(CaptureLegSpecError::Unavailable);
     }
-    build_capture_leg_spec_with(platform, kind, out_caps, super::capture_converter::resolve)
+    build_capture_leg_spec_with(
+        platform,
+        kind,
+        out_caps,
+        super::converter_preflight::resolve,
+    )
 }
 
 fn build_capture_leg_spec_with(
@@ -112,9 +114,8 @@ fn build_capture_leg_spec_with(
     out_caps: &str,
     resolve_converter: impl FnOnce(
         cerastream_hal::CaptureNormalization,
-        Option<cerastream_hal::CaptureNormalization>,
     ) -> Result<
-        super::capture_converter::ResolvedCaptureNormalization,
+        super::converter_preflight::ResolvedCaptureNormalization,
         CaptureCause,
     >,
 ) -> Result<GraphSpec, CaptureLegSpecError> {
@@ -127,11 +128,7 @@ fn build_capture_leg_spec_with(
         }
     })?;
     let profile = cerastream_hal::profile(platform);
-    let normalization = resolve_converter(
-        profile.capture_normalization(),
-        profile.capture_normalization_fallback(),
-    )
-    .map_err(|cause| {
+    let normalization = resolve_converter(profile.capture_normalization()).map_err(|cause| {
         let readiness = classify_capture_probe_outcome(CaptureProbeOutcome::NoSiliconConverter);
         let classified = match readiness {
             LegReadiness::Unavailable(classified) => classified,
@@ -166,10 +163,9 @@ pub(crate) fn build_capture_leg_spec_with_converter_probe(
     out_caps: &str,
     platform: HardwareKind,
     rgaconvert_ready: bool,
-    probe: &[graph::ProbedConverter],
 ) -> Result<GraphSpec, CaptureCause> {
-    build_capture_leg_spec_with(platform, kind, out_caps, |preferred, fallback| {
-        super::capture_converter::resolve_from_probe(preferred, fallback, rgaconvert_ready, probe)
+    build_capture_leg_spec_with(platform, kind, out_caps, |preferred| {
+        super::converter_preflight::resolve_from_probe(preferred, rgaconvert_ready)
     })
     .map_err(|error| match error {
         CaptureLegSpecError::Unavailable(cause) => cause,

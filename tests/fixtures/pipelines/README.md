@@ -1,7 +1,8 @@
-# Golden pipeline fixtures — READ ONLY
+# Golden pipeline fixtures
 
-These **126** GStreamer pipeline files are verbatim copies of `ceracoder/pipeline/`,
-captured as a frozen parity corpus for cerastream.
+These **126** GStreamer pipeline files originated as copies of `ceracoder/pipeline/`.
+The 83 non-RK3588 files remain verbatim. Phase 7 intentionally regenerates changed
+RK3588 shapes from the island builder, retaining the original files in git history.
 
 | Field | Value |
 |-------|-------|
@@ -9,7 +10,18 @@ captured as a frozen parity corpus for cerastream.
 | Origin path | `ceracoder/pipeline/` |
 | Origin commit | `ceracoder@67c80fe738186f6a4a5dd79bc502894f2b05e56d` |
 | File count | 126 (`generic` 11, `jetson` 47, `n100` 25, `rk3588` 43) |
-| Status | **READ-ONLY** — never edit, never symlink |
+| Status | **Generated/frozen** — never hand-edit, never symlink |
+
+## Island refresh (P7-SHAPES)
+
+Base: cerastream `93a9e5f930d11c7cbda9c53d61c4f413cfaadca5`.
+`REGENERATE=1 cargo test -p cerastream-core --test golden_fixtures` validates all
+graphs before writing changed RK3588 launch strings and the checksum manifest.
+It cannot rewrite non-RK3588 files. Historical node/card identities are supplied
+explicitly by the test, never restored as engine defaults. Changes are converter
+normalization, UVC parser/split-mode retirement, and the separately authorized
+explicit SRT demux/video/AAC topology; see
+[phase7.md](../../../docs/media-island/ledger/phase7.md).
 
 ## Why these exist
 

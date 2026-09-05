@@ -576,12 +576,6 @@ fn uvc_input_kind_omits_the_selector_when_the_device_has_no_vendor_product() {
 fn rk3588_prefers_rgaconvert_when_trial_passes() {
     // Given the island converter passes its READY-state trial,
     let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
-    let fallback_probe = [graph::ProbedConverter {
-        factory: "v4l2video1convert".to_string(),
-        node: "/dev/video1".to_string(),
-        driver: "rockchip-rga".to_string(),
-        card: "rga2".to_string(),
-    }];
 
     // When the production RK3588 normalization is selected,
     let leg = crate::engine::capture::build_capture_leg_spec_with_converter_probe(
@@ -591,11 +585,10 @@ fn rk3588_prefers_rgaconvert_when_trial_passes() {
         &out,
         HardwareKind::Rk3588,
         true,
-        &fallback_probe,
     )
     .expect("rk3588 hdmi leg builds");
 
-    // Then librga is preferred even though the legacy RGA2 endpoint is present.
+    // Then the declared converter and its source memory contract reach the graph.
     let factories: Vec<&str> = leg.elements.iter().map(|e| e.factory.as_str()).collect();
     assert!(factories.contains(&"rgaconvert"), "{factories:?}");
     assert!(
@@ -611,49 +604,27 @@ fn rk3588_prefers_rgaconvert_when_trial_passes() {
 }
 
 #[test]
-fn falls_back_to_v4l2_rga2_when_dev_rga_absent() {
-    // Given `/dev/rga` made the rgaconvert READY trial fail while the pre-flip
-    // image still exposes its exact RGA2 V4L2 endpoint,
-    let probe = [graph::ProbedConverter {
-        factory: "v4l2video1convert".to_string(),
-        node: "/dev/video1".to_string(),
-        driver: "rockchip-rga".to_string(),
-        card: "rga2".to_string(),
-    }];
+fn refuses_capture_when_island_converter_is_absent() {
+    // Given the declared converter cannot reach READY,
     let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
 
     // When the same engine builds the capture leg,
-    let leg = crate::engine::capture::build_capture_leg_spec_with_converter_probe(
+    let result = crate::engine::capture::build_capture_leg_spec_with_converter_probe(
         &InputKind::HdmiV4l2 {
             device: "/dev/video2".to_string(),
         },
         &out,
         HardwareKind::Rk3588,
         false,
-        &probe,
-    )
-    .expect("rk3588 hdmi leg builds");
-
-    // Then today's V4L2-RGA2 element and its dmabuf properties are unchanged.
-    assert!(leg
-        .elements
-        .iter()
-        .any(|element| element.factory == "v4l2video1convert"));
-    let converter = leg
-        .elements
-        .iter()
-        .find(|element| element.factory == "v4l2video1convert")
-        .expect("RGA2 converter");
-    assert_eq!(
-        converter.prop_value("output-io-mode"),
-        Some("dmabuf-import")
     );
-    assert_eq!(converter.prop_value("capture-io-mode"), Some("dmabuf"));
+
+    // Then legacy endpoints cannot authorize a capture on an island-only engine.
+    assert_eq!(result, Err(CaptureCause::NoSiliconConverter));
 }
 
 #[test]
 fn refuses_software_converter_on_rk3588() {
-    // Given neither the librga trial nor the exact RGA2 endpoint is available,
+    // Given the librga trial fails,
     let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
 
     // When RK3588 capture normalization is selected,
@@ -664,7 +635,6 @@ fn refuses_software_converter_on_rk3588() {
         &out,
         HardwareKind::Rk3588,
         false,
-        &[],
     );
 
     // Then selection fails with the typed cause; no graph containing a software

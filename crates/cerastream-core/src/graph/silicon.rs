@@ -8,7 +8,6 @@ pub const RK3588_PIXEL_FACTORIES: &[&str] = &[
     "videotestsrc",
     "textoverlay",
     "rgaconvert",
-    "v4l2convert",
     "rgacompositor",
     "mppvideodec",
     "mppjpegdec",
@@ -82,10 +81,7 @@ fn audit_rk3588_factory_with_override(
     factory: &str,
     allow_software_pixel: bool,
 ) -> Result<(), GraphError> {
-    if allow_software_pixel
-        || RK3588_PIXEL_FACTORIES.contains(&factory)
-        || (factory.starts_with("v4l2") && factory.ends_with("convert"))
-    {
+    if allow_software_pixel || RK3588_PIXEL_FACTORIES.contains(&factory) {
         Ok(())
     } else {
         Err(GraphError::SoftwarePixelPathRejected {
@@ -181,6 +177,8 @@ mod tests {
                 EncodeSpec::new(VideoCodec::H264, AudioCodec::Aac),
                 &Overrides {
                     bitrate_overlay: Some(false),
+                    video_device: Some("/dev/test-capture".into()),
+                    audio_device: Some("hw:CARD=test-capture".into()),
                     ..Overrides::default()
                 },
             )

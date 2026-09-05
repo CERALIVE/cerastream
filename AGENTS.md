@@ -204,11 +204,16 @@ The `cerastream-core` graph builder split the same way (Todos 10-11, behavior-fr
 enum into `graph/templates/{generic,jetson,n100,rk3588}.rs` (+ `templates/mod.rs` shared
 vocabulary and `templates/encoders.rs` codec-encoder factories). The formerly-hardcoded
 device nodes and ALSA card strings now resolve through the pure `graph/device_selection.rs`
-probe seam (override > probe-identity > per-platform default), and `graph/render.rs`
+probe seam (override > probe-identity > typed refusal for island capture;
+legacy platforms retain their defaults), and `graph/render.rs`
 (`render_launch_string`) is the single production renderer the `dump-pipeline` diagnostic
 and the fixture matrix both go through. All template + selection modules sit well inside
 the default gate (unregistered); the 64-cell `tests/fixtures/pipeline-matrix/` corpus is
-the byte-freeze tripwire.
+the byte-freeze tripwire. Builder unit tests live in `graph/builder/tests.rs`.
+[`docs/PIPELINES.md`](docs/PIPELINES.md) is generated from real builder graphs,
+with one-line shapes plus the lossless renderer output; `pipelines_doc` fails on
+byte drift. Phase-7 retirement decisions and scope are in
+[`docs/media-island/ledger/phase7.md`](docs/media-island/ledger/phase7.md).
 
 There is intentionally **no `clippy::file_length` lint** (it does not exist) — the
 script IS the per-file gate. Two complementary complexity lints are enabled in the
@@ -976,7 +981,7 @@ serde/Zod change from landing with stale conformance bytes.
 Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md)
 §1 amendment (2026-09-01).
 
-## RK3588 CAPTURE NORMALIZATION PREFERS LIBRGA, FALLS BACK TO V4L2-RGA2 [EXISTS]
+## RK3588 CAPTURE NORMALIZATION REQUIRES THE ISLAND [EXISTS]
 
 HDMI-RX first uses `engine/capture/hdmirx.rs` and its `node`/`color` modules to
 negotiate CURRENT G_FMT, gated by QUERY_DV_TIMINGS lock. Exact-target progressive
@@ -1000,19 +1005,15 @@ their typed causes. Unpublished schema 0.17.0 gains `unsupported-format`,
 Tests: `engine/tests/hdmirx_formats.rs`. Full limits and follow-up:
 `docs/notes/hdmirx-negotiation.md`.
 
-The island's first-party `rgaconvert` is the preferred capture converter. Selection
+The island's first-party `rgaconvert` is the sole capture converter. Selection
 uses `graph::properties::preflight_element`, including its NULL→READY transition, so
 factory registration alone never claims librga availability: the element's own
 `/dev/rga` driver/version trial must pass.
 
-One engine binary remains valid across the image handover. If the librga trial fails,
-it enumerates registered V4L2 converter factories once, reads each factory's actual
-`device`, and resolves the exact `VIDIOC_QUERYCAP` identity
-`driver=rockchip-rga, card=rga2`. The factory name and `/dev/videoN` suffix remain
-probe outputs, never assumptions. Its existing `output-io-mode=dmabuf-import`,
-`capture-io-mode=dmabuf`, source `io-mode=dmabuf`, and NV12 output are unchanged.
-
-If both silicon paths are absent, capture-leg readiness is
+The image handover compatibility path is retired (P7-CONVERTER). The READY trial
+lives in `engine/converter_preflight.rs`; V4L2 M2M enumeration, converter identity
+selection and the RGA2 fallback are deleted. Source `io-mode=dmabuf` and NV12
+normalization remain. If the declared converter cannot activate, capture-leg readiness is
 `Unavailable(NoSiliconConverter)`. The ordinary degrade/fatal policy then carries
 `capture_causes[].cause = "no_silicon_converter"` through the existing typed
 `cerastream.params.invalid` start failure. No RK3588 branch selects `videoconvert`.
@@ -1023,9 +1024,17 @@ and receiver format facts remain in
 [`docs/notes/hdmirx-negotiation.md`](docs/notes/hdmirx-negotiation.md). The separate
 program `mpp_tap` is unchanged.
 
-`get-capabilities.platform.converter` reports `librga`, `v4l2-rga2`, or `none`.
-The field is additive in schema 0.13.0; absence still means a legacy emitter.
+`get-capabilities.platform.converter` now reports `librga` or `none`.
+The wire enum retains `v4l2-rga2` for compatibility with older producers;
+no schema or binding version changes. Absence still means a legacy emitter.
 `SOFTWARE_I420` remains the unchanged default for every other platform.
+
+The builder uses declared `mppvideodec` / `mppjpegdec` without decoder size/format
+heuristics. Missing installed MPP factories return `NoCandidates`, never another
+decoder. Static SRT uses `tsdemux` and explicit AAC decode (`aacparse → avdec_aac`);
+runtime RTMP/SRT use caps-selected parsers and the same required video declarations.
+Runtime SRT retains its existing `srtsrc` URI; the historical whole-program
+builder retains its UDP endpoint. Neither path uses an RK3588 `decodebin` fallback.
 
 The RK3588 profile's encoder bitrate writes also require the image's
 `gstreamer1.0-rockchip-ceralive` fork: its `mpp*` encoder exposes the GObject
@@ -2095,6 +2104,22 @@ None of these was closed on hardware. All seven are proven against fakes and
 injected seams on a dev host — the same basis the findings were derived from —
 and the standing board drills are unaffected and still owed.
 
+## RETIRED WITH THE ISLAND (2026-09)
+
+- **Keep one binary valid across the RGA handover by falling back to the exact
+  V4L2 RGA2 driver/card identity.** Retired on P7-CONVERTER: the first-party
+  `rgaconvert` READY trial is now the only converter admission path.
+- **Pin the legacy RK3588 node/card defaults in characterization builds.**
+  Retired on P7-DEVICES: fixtures pass those historical identities explicitly;
+  production capture requires overrides or a stable-identity probe.
+- **Retain high-frame-rate decoder split caps, forced format and injected decoder
+  dimensions; retain SRT autodecode.** Retired on P7-SHAPES: caps and declared MPP
+  decoders replace those compatibility branches.
+
+Rows: [`phase7.md`](docs/media-island/ledger/phase7.md). The preview pool tap and
+all three encoder-preflight anti-patterns below are **not retired**: P7-TEE and
+P7-PREFLIGHT are both DEFERRED, with the missing evidence named in the ledger.
+
 ## ANTI-PATTERNS
 
 - **Never add a program-audio branch without the `level` tap, and never assume the
@@ -2353,8 +2378,9 @@ and the standing board drills are unaffected and still owed.
 - **Never open the stream graph before the idle preview's bounded NULL acknowledgement.**
   The idle path owns the RK3588 preview encoder; bypassing `enter_session` races two
   owners. A timeout is `preview-encoder-busy`, never permission to continue.
-- **Don't edit `tests/fixtures/pipelines/`** — they are read-only copies of ceracoder.
-  Any refresh re-copies from a named SHA + regenerates `fixtures.sha256`.
+- **Don't hand-edit `tests/fixtures/pipelines/`.** Non-RK3588 files remain frozen
+  ceracoder copies. The explicitly authorized P7-SHAPES refresh regenerates only
+  changed RK3588 graphs and `fixtures.sha256`; its base-relative diff is reviewable.
 - **Don't symlink fixtures** to `ceracoder/` — copies only (Rule D: the repo builds
   standalone in CI with no sibling checkout).
 - **Don't wire `@ceralive/cerastream` as a sibling `link:`** in CeraUI — it is a

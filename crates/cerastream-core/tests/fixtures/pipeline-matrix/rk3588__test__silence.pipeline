@@ -6,16 +6,18 @@
 #2 videotestsrc role=video_source
 #3 capsfilter caps=video/x-raw,width=1920,height=1080,framerate=30/1,format=NV12
 #4 queue
-#5 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
-#6 queue
-#7 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=60
-#8 h265parse config-interval=-1
-#9 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
-#10 audiotestsrc role=audio_source
-#11 capsfilter caps=audio/x-raw,channels=2,rate=48000
-#12 voaacenc role=audio_encoder bitrate=128000
-#13 aacparse
-#14 queue max-size-time=10000000000 max-size-buffers=1000
+#5 rgaconvert
+#6 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
+#7 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
+#8 queue
+#9 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=60
+#10 h265parse config-interval=-1
+#11 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
+#12 audiotestsrc role=audio_source
+#13 capsfilter caps=audio/x-raw,channels=2,rate=48000
+#14 voaacenc role=audio_encoder bitrate=128000
+#15 aacparse
+#16 queue max-size-time=10000000000 max-size-buffers=1000
 # links (from[:pad] -> to[:pad])
 0 -> 1
 2 -> 3
@@ -25,9 +27,11 @@
 6 -> 7
 7 -> 8
 8 -> 9
-9 -> 0
+9 -> 10
 10 -> 11
-11 -> 12
+11 -> 0
 12 -> 13
 13 -> 14
-14 -> 0
+14 -> 15
+15 -> 16
+16 -> 0

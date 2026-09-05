@@ -35,13 +35,6 @@ pub enum CaptureNormalization {
         input_memory: CaptureInputMemory,
         output: CaptureOutput,
     },
-    /// The pre-island mainline RGA2 V4L2 M2M path.
-    V4l2Rga2 {
-        driver: &'static str,
-        card: &'static str,
-        input_memory: CaptureInputMemory,
-        output: CaptureOutput,
-    },
 }
 
 impl CaptureNormalization {
@@ -51,28 +44,17 @@ impl CaptureNormalization {
         output: CaptureOutput::I420SystemMemory,
     };
 
-    pub const RK3588_RGA2: Self = Self::V4l2Rga2 {
-        driver: "rockchip-rga",
-        card: "rga2",
-        input_memory: CaptureInputMemory::DmaBuf,
-        output: CaptureOutput::Nv12DmaBuf,
-    };
-
     #[must_use]
     pub const fn input_memory(self) -> CaptureInputMemory {
         match self {
-            Self::Software { input_memory, .. }
-            | Self::Rga { input_memory, .. }
-            | Self::V4l2Rga2 { input_memory, .. } => input_memory,
+            Self::Software { input_memory, .. } | Self::Rga { input_memory, .. } => input_memory,
         }
     }
 
     #[must_use]
     pub const fn output(self) -> CaptureOutput {
         match self {
-            Self::Software { output, .. }
-            | Self::Rga { output, .. }
-            | Self::V4l2Rga2 { output, .. } => output,
+            Self::Software { output, .. } | Self::Rga { output, .. } => output,
         }
     }
 
@@ -80,10 +62,6 @@ impl CaptureNormalization {
     pub const fn converter_properties(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Software { .. } | Self::Rga { .. } => &[],
-            Self::V4l2Rga2 { .. } => &[
-                ("output-io-mode", "dmabuf-import"),
-                ("capture-io-mode", "dmabuf"),
-            ],
         }
     }
 
@@ -122,18 +100,14 @@ mod tests {
     }
 
     #[test]
-    fn rk3588_paths_are_both_dmabuf_to_nv12() {
-        for normalization in [
-            CaptureNormalization::Rga {
-                element: "rgaconvert",
-                input_memory: CaptureInputMemory::DmaBuf,
-                output: CaptureOutput::Nv12DmaBuf,
-            },
-            CaptureNormalization::RK3588_RGA2,
-        ] {
-            assert_eq!(normalization.source_io_mode(), Some("dmabuf"));
-            assert_eq!(normalization.format(), "NV12");
-            assert!(normalization.feeds_encoder_natively());
-        }
+    fn island_path_is_dmabuf_to_nv12() {
+        let normalization = CaptureNormalization::Rga {
+            element: "rgaconvert",
+            input_memory: CaptureInputMemory::DmaBuf,
+            output: CaptureOutput::Nv12DmaBuf,
+        };
+        assert_eq!(normalization.source_io_mode(), Some("dmabuf"));
+        assert_eq!(normalization.format(), "NV12");
+        assert!(normalization.feeds_encoder_natively());
     }
 }

@@ -41,6 +41,8 @@ use cerastream_core::graph::{
     SourceKind, VideoCodec,
 };
 use cerastream_core::sources::spec::{InputKind, SourceSpec};
+mod catalog;
+mod launch;
 
 // --- matrix axes ------------------------------------------------------------
 
@@ -120,6 +122,10 @@ fn fixtures_dir() -> PathBuf {
 /// renderer verbatim — the SAME code path the board byte-comparison echoes, so a
 /// fixture proven here is proven for the on-device capture too.
 fn render_graph(g: &GraphSpec) -> String {
+    assert_eq!(
+        launch::parse_launch(&catalog::launch_line(g)).signature(),
+        g.signature()
+    );
     graph::render_launch_string(g)
 }
 
@@ -143,21 +149,29 @@ fn build_cell(
 ) -> Result<(AudioMode, String), String> {
     match source {
         MatrixSource::Hdmirx => {
+            let mut overrides = Overrides::default();
+            if platform == PlatformProfile::Rk3588 {
+                catalog::historic_devices(SourceKind::Hdmi, &mut overrides);
+            }
             let g = graph::build(
                 platform,
                 SourceKind::Hdmi,
                 EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
-                &Overrides::default(),
+                &overrides,
             )
             .map_err(|e| format!("builder rejects {}+hdmi: {e}", platform.as_str()))?;
             Ok((AudioMode::AlsaNamed, render_graph(&g)))
         }
         MatrixSource::UsbCapture => {
+            let mut overrides = Overrides::default();
+            if platform == PlatformProfile::Rk3588 {
+                catalog::historic_devices(SourceKind::UsbMjpeg, &mut overrides);
+            }
             let g = graph::build(
                 platform,
                 SourceKind::UsbMjpeg,
                 EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
-                &Overrides::default(),
+                &overrides,
             )
             .map_err(|e| format!("builder rejects {}+usb_mjpeg: {e}", platform.as_str()))?;
             Ok((AudioMode::AlsaNamed, render_graph(&g)))
@@ -238,7 +252,7 @@ fn cell_name(platform: PlatformProfile, source: MatrixSource, audio: AudioMode) 
 
 fn assert_snapshot(name: &str, actual: &str) {
     let path = fixtures_dir().join(format!("{name}.pipeline"));
-    if std::env::var_os("UPDATE_FIXTURES").is_some() {
+    if std::env::var_os("UPDATE_FIXTURES").is_some() && name.starts_with("rk3588__") {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, actual).unwrap();
         return;

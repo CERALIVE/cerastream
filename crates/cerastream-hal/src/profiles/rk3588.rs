@@ -59,9 +59,6 @@ impl PlatformProfile for Rk3588 {
             output: CaptureOutput::Nv12DmaBuf,
         }
     }
-    fn capture_normalization_fallback(&self) -> Option<CaptureNormalization> {
-        Some(CaptureNormalization::RK3588_RGA2)
-    }
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             supports_h265: true,
