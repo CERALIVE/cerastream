@@ -321,6 +321,15 @@ PASSTHROUGH`.
 
 ## Sources & device discovery
 
+RK3588 HDMI-RX negotiates from the **current** node format: exact-match progressive
+NV12 imports directly; scaled/rate-adapted NV12, NV16 and BGR24 use RGA. NV24 is
+`unsupported-format`; interlaced input is `interlaced-unsupported`, never software
+deinterlaced. Source changes reuse bounded capture-leg recovery. Capture is
+**8-bit SDR only**; mainline has no HDCP support, so protected sources report
+generic no-signal. Input/output colorimetry is explicit, with RGB/full-range DVI
+defaults. The fork still needs caps-to-im2d CSC wiring before BGR color correctness
+can be claimed. See [`HDMI-RX negotiation`](docs/notes/hdmirx-negotiation.md).
+
 `cerastream-core::sources` pairs the ingest source builders with hotplug device
 discovery. `SourceSpec::build(InputKind)` produces a source leg — v4l2 HDMI/camlink/
 MJPEG, UVC-H.264, RTMP/SRT ingest, test pattern, or backend-selected audio — in the same

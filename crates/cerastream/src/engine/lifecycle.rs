@@ -223,6 +223,15 @@ impl Engine {
         for input in &degraded {
             let capture_cause = capture_causes.get(input).copied();
             let why = match capture_cause {
+                Some(cerastream_ipc::error::CaptureCause::UnsupportedFormat) => {
+                    "unsupported-format at start"
+                }
+                Some(cerastream_ipc::error::CaptureCause::InterlacedUnsupported) => {
+                    "interlaced-unsupported at start"
+                }
+                Some(cerastream_ipc::error::CaptureCause::SourceChanged) => {
+                    "source-changed at start"
+                }
                 Some(cerastream_ipc::error::CaptureCause::NegotiationFailed) => {
                     "negotiation_failed at start"
                 }

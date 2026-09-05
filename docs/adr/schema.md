@@ -162,7 +162,7 @@ error.data = {
   code: "cerastream.params.invalid",
   capture_causes: [{
     device: z.string(),
-    cause: z.enum(["negotiation_failed", "no_signal", "device_busy", "no_silicon_converter", "composition-unsupported", "secondary-unavailable"]),
+    cause: z.enum(["negotiation_failed", "no_signal", "device_busy", "no_silicon_converter", "composition-unsupported", "secondary-unavailable", "decoder-unavailable", "software-pixel-path-rejected", "unsupported-format", "interlaced-unsupported", "source-changed"]),
   }],
 };
 ```

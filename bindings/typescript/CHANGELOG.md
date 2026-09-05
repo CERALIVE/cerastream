@@ -32,6 +32,10 @@ change once the org + token land.
 
 ## Unreleased — schema 0.17.0 (package staged at 2026.9.5; no tag, no publish)
 
+- HDMI-RX capture causes: `unsupported-format` (including NV24),
+  `interlaced-unsupported`, and `source-changed` on the existing start-error and
+  runtime capture-error surfaces. The latter signals bounded renegotiation.
+
 - Added the additive `hdmirx.setEdidProfile` method (`edidProfileSchema`,
   `setEdidProfileParamsSchema`, `edidSettleOutcomeSchema`,
   `setEdidProfileResultSchema`) and `client.setEdidProfile()`.

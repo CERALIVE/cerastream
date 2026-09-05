@@ -31,6 +31,7 @@ use super::{Engine, Leg, Session};
 /// Post-splice bus-error attribution + degrade: the same reconciliation this tick
 /// performs, driven by a leg's own GStreamer failure instead of a hotplug vanish.
 pub(super) mod bus_error;
+mod source_change;
 
 /// The pre-flight probe bound at start (the full negotiation budget, matching the
 /// audio `probe_alsa_open`); the mid-stream rebind uses a shorter bound so the
@@ -47,6 +48,7 @@ pub(super) enum ProbedCaptureLeg {
 /// re-splice a returned device's leg with the same parameters the start used, plus
 /// the per-device attempt counter that bounds the rebind loop.
 pub(crate) struct CaptureRebindCtx {
+    pub source_changes: BTreeMap<String, super::capture::hdmirx::node::SourceChanges>,
     pub builds: BTreeMap<String, OwnedCaptureLegBuild>,
     pub attempts: BTreeMap<String, u32>,
     /// The operator's intended active source (Todo 36), distinct from the CURRENT
@@ -69,6 +71,7 @@ impl CaptureRebindCtx {
         let mut capture_causes = BTreeMap::new();
         capture_causes.insert(id.to_string(), CaptureCause::NoSignal);
         Self {
+            source_changes: BTreeMap::new(),
             builds: BTreeMap::new(),
             attempts: BTreeMap::new(),
             operator_active: None,
@@ -197,6 +200,9 @@ impl Engine {
                     | CaptureCause::CompositionUnsupported
                     | CaptureCause::SecondaryUnavailable
                     | CaptureCause::DecoderUnavailable
+                    | CaptureCause::UnsupportedFormat
+                    | CaptureCause::InterlacedUnsupported
+                    | CaptureCause::SourceChanged
                     | CaptureCause::SoftwarePixelPathRejected => {
                         CaptureLegOutcome::unavailable(device.id.clone(), cause)
                     }
@@ -329,6 +335,7 @@ impl Engine {
             if session.rebind.is_none() {
                 return (notices, work);
             }
+            notices.extend(session.reconcile_source_changes());
 
             // A libuvc-driven leg detaches the kernel driver, so its device is
             // absent from the v4l2 registry for as long as the leg holds it.
@@ -420,7 +427,30 @@ impl Engine {
     fn realize_rebind_job(&self, job: &RebindJob) -> Option<RealizedCaptureLeg> {
         match self.realize_rebind_job_result(job).ok()? {
             ProbedCaptureLeg::Playable(leg) => Some(leg),
-            ProbedCaptureLeg::Unavailable(_) => None,
+            ProbedCaptureLeg::Unavailable(cause) => {
+                let notice = {
+                    let mut inner = self.inner.lock();
+                    inner
+                        .session
+                        .as_mut()
+                        .filter(|session| session.session_id == job.session_id)
+                        .and_then(|session| session.rebind.as_mut())
+                        .and_then(|ctx| {
+                            let previous = ctx.capture_causes.insert(job.route_id.clone(), cause);
+                            (previous != Some(cause)).then(|| {
+                                capture_degraded_notice(
+                                    &job.device.id,
+                                    "capture renegotiation refused",
+                                    Some(cause),
+                                )
+                            })
+                        })
+                };
+                if let Some(notice) = notice {
+                    self.publish(notice);
+                }
+                None
+            }
         }
     }
 
@@ -492,6 +522,7 @@ impl Engine {
         if let Some(ctx) = session.rebind.as_mut() {
             if job.route_id == job.device.id {
                 ctx.attempts.remove(&job.device.id);
+                ctx.capture_causes.remove(&job.device.id);
                 ctx.identities
                     .insert(job.device.id.clone(), stable_identity(&job.device));
             } else {

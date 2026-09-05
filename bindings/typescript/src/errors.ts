@@ -166,6 +166,9 @@ export const captureCauseSchema = z.enum([
 	'software-pixel-path-rejected',
 	'composition-unsupported',
 	'secondary-unavailable',
+	'unsupported-format',
+	'interlaced-unsupported',
+	'source-changed',
 ]);
 export type CaptureCause = z.infer<typeof captureCauseSchema>;
 

@@ -85,6 +85,9 @@ mod egress_signals;
 mod encode;
 mod hardware;
 mod hdmirx;
+#[cfg(test)]
+#[path = "engine/tests/hdmirx_formats.rs"]
+mod hdmirx_formats_tests;
 mod held_devices;
 mod lifecycle;
 mod meter_bridge;

@@ -168,6 +168,12 @@ pub enum CaptureCause {
     CompositionUnsupported,
     #[serde(rename = "secondary-unavailable")]
     SecondaryUnavailable,
+    #[serde(rename = "unsupported-format")]
+    UnsupportedFormat,
+    #[serde(rename = "interlaced-unsupported")]
+    InterlacedUnsupported,
+    #[serde(rename = "source-changed")]
+    SourceChanged,
 }
 
 /// One capture device and the typed reason its start probe rejected it.

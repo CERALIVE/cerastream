@@ -9,6 +9,7 @@ engine's JSON-RPC 2.0 / NDJSON control plane over a Unix domain socket.
 - The nine server-push event payloads (discriminated union)
 - Two-tier error codes (RPC + runtime)
 - Typed capture-probe causes retained on runtime events and rejected-start exceptions
+  (including HDMI `unsupported-format`, `interlaced-unsupported`, `source-changed`)
 - Typed platform capture-converter reporting (`librga`, `v4l2-rga2`, or `none`)
 - Typed RK3588 composition config (secondary input, six PiP/PbP layouts, alpha),
   gated by the READY-trialled `composition` capability token

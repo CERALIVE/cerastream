@@ -5,7 +5,63 @@ by the media-island seam. The engine now prefers READY-verified `rgaconvert`, fa
 back to the exact V4L2 RGA2 identity on a pre-flip image, and fails typed when neither
 silicon path exists. Board evidence below remains the reason that fallback is exact.
 
-## Verdict: this was a REGRESSION, not an uncovered path
+## Current-format negotiation (2026-09-05) [EXISTS — board validation pending]
+
+The shared runtime capture builder reads `VIDIOC_QUERY_DV_TIMINGS` for a current
+lock and `VIDIOC_G_FMT` for current format, field mode and color metadata. Auto,
+explicit raw and HDMI selection preserve the driver-derived receiver identity.
+USB raw capture is unchanged; enumeration ranges never authorize a direct import.
+
+| Current source | Decision |
+|---|---|
+| Progressive NV12, exact target geometry/rate, no transform | DMA-BUF direct import; no converter or rate element |
+| NV12 needing scale/rate adaptation, crop or rotation | Keep RGA and the existing rate adapter |
+| NV16 / BGR24 (`BGR3` fourcc, GStreamer `BGR`) | READY-verified RGA, retaining the pre-island RGA2 fallback |
+| NV24 / unsupported depth or color encoding | Typed `unsupported-format`: degraded with a playable peer, otherwise typed start refusal |
+| Interlaced / sequential / alternate / single-field input | Typed `interlaced-unsupported` before converter activation |
+| Unknown/ANY field mode | `negotiation_failed`, never assumed progressive |
+
+The internal target explicitly carries transform properties, so a crop/rotation
+request cannot take the native bypass. Current RPC Overrides exposes only
+resolution/rate; this does not add crop/rotation controls to the wire.
+
+All four V4L2 color fields (`colorspace`, `ycbcr_enc`, `xfer_func`, `quantization`)
+are decoded for both G_FMT layouts and DEFAULT values resolved into explicit input
+and output caps. BGR input uses the RGB matrix; NV12 output uses the selected YUV
+matrix with matching primaries/transfer/range. DVI without color information
+defaults to RGB/full-range. The ordinary checked property application sets these
+caps. Output caps travel through the switch to the MPP encoder, whose existing
+caps-to-VUI contract writes `prep:colorspace`, `prep:colorprim`, `prep:colortrc`,
+`prep:range` (the fork's `docs/ENCODER-RUNTIME-CONTRACT.md`).
+
+**Known fork follow-up, not an engine implementation blocker:** `rgaconvert` has
+no CSC property and its backend does not set `rga_buffer_t.color_space_mode` before
+`improcess()`. Explicit caps are the actual negotiation interface, not proof the
+fork applies the matrix. The fork must map both negotiated colorimetries into its
+im2d request. No fictional GObject property is set and no end-to-end BGR pixel
+correctness or hardware SPS/VUI result is claimed here. NV24 refusal is temporary
+by design pending a separate vendor-librga effort; EDID advertisement cannot
+enable the missing converter capability.
+
+SOURCE_CHANGE subscriptions are retained per receiver in the existing rebind
+context. The reconcile tick emits the typed `source-changed` capture cause,
+tears down via `degrade_capture_leg`, and reuses the existing generation-checked,
+unlocked probe/rejoin path. A new source event resets that receiver's retry budget.
+The bus-error router checks pending source events before surfacing raw errors.
+Rebuild reads fresh G_FMT, including color-only changes, and publishes the actual
+typed refusal if the new mode is unsupported. Subscription/read failures are
+logged; explicit event recovery requires a driver providing the event interface.
+
+**Limits: 8-bit depth only; SDR only; no HDCP support on mainline.** A protected
+source never locks and reports generic no-signal; the driver exposes no distinct
+`hdcp-protected` reason. No software `deinterlace` path exists, even under the debug
+pixel-policy override. IEP2 or any other hardware deinterlacer is a separate owner
+decision. Tests in `engine/tests/hdmirx_formats.rs` prove mock-node negotiation,
+graph topology, real caps property writes and switch-to-encoder-sink delivery,
+plus source-event rebind without changing the registry; physical pixels remain
+board-gated.
+
+## Historical verdict: this was a REGRESSION, not an uncovered path
 
 PR #116's RK3588 capture leg was correct and board-proven at full-rate 4K59.94 H.264
 from an NV16 source on kernel **v7.1.7** (Sony FX3, 2026-08-14). The later **v7.2**

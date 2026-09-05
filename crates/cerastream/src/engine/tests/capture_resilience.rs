@@ -245,7 +245,7 @@ fn characterization_signal_less_leg_is_fatal_to_whole_pipeline_current_behavior(
 /// Its elements carry the SAME leg-scoped names `realize_capture_leg` applies in
 /// production, so a bus error posted against one of them is attributed by the real
 /// `capture_bus_error` path rather than a test-only shortcut.
-fn realize_fake_playable(
+pub(super) fn realize_fake_playable(
     pipeline: &gst::Pipeline,
     switch: &gst::Element,
     leg_id: &str,
@@ -1067,7 +1067,7 @@ fn the_probed_leg_spec_seam_always_stamps_the_names() {
 
 /// Build a capture session over `devices` (all playable, so each leg passes
 /// pre-flight and IS spliced) and commit it as the live streaming session.
-fn streaming_engine(
+pub(super) fn streaming_engine(
     devices: Vec<DiscoveredDevice>,
 ) -> (Engine, tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>) {
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -1174,7 +1174,7 @@ fn route_bus_error(
     reasons
 }
 
-fn teardown_live_session(engine: &Engine) {
+pub(super) fn teardown_live_session(engine: &Engine) {
     let session = engine.inner.lock().session.take();
     if let Some(mut session) = session {
         let _ = session.pipeline.set_state(gst::State::Null);

@@ -978,6 +978,28 @@ Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-r
 
 ## RK3588 CAPTURE NORMALIZATION PREFERS LIBRGA, FALLS BACK TO V4L2-RGA2 [EXISTS]
 
+HDMI-RX first uses `engine/capture/hdmirx.rs` and its `node`/`color` modules to
+negotiate CURRENT G_FMT, gated by QUERY_DV_TIMINGS lock. Exact-target progressive
+NV12 bypasses conversion; geometry/rate mismatch or requested transforms keep
+RGA, as do NV16 and BGR24. NV24 is `unsupported-format`; field-bearing input is
+`interlaced-unsupported` before activation. Auto and explicit raw selection retain
+the physical receiver identity rather than bypassing this policy as Camlink.
+
+All four V4L2 color fields reach input/output caps property writes and the existing
+MPP caps-to-VUI contract; DVI defaults RGB/full range. The fork's missing
+caps-to-im2d CSC wiring remains a separate follow-up, so metadata transport does
+not prove converted-pixel correctness. Capture is 8-bit SDR only; mainline has no
+HDCP support and a protected source reports generic no-signal.
+
+`capture_rebind/source_change.rs` retains nonblocking source-event subscriptions
+in the existing rebind context. SOURCE_CHANGE, including color-only changes,
+resets the receiver's attempt budget and uses the same teardown/rejoin contract.
+The bus-error router checks pending source events too; refused rebuilds preserve
+their typed causes. Unpublished schema 0.17.0 gains `unsupported-format`,
+`interlaced-unsupported`, `source-changed` on existing capture-cause surfaces.
+Tests: `engine/tests/hdmirx_formats.rs`. Full limits and follow-up:
+`docs/notes/hdmirx-negotiation.md`.
+
 The island's first-party `rgaconvert` is the preferred capture converter. Selection
 uses `graph::properties::preflight_element`, including its NULL→READY transition, so
 factory registration alone never claims librga availability: the element's own
