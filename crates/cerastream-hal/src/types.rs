@@ -109,6 +109,9 @@ pub struct EncoderSpec {
     pub bitrate: BitrateProperty,
     /// Characteristic static `(property, value)` pairs set on the element.
     pub static_properties: &'static [(&'static str, &'static str)],
+    /// Raw pixel formats accepted at the encoder boundary after platform
+    /// normalization.
+    pub input_formats: &'static [&'static str],
 }
 
 impl EncoderSpec {
@@ -152,6 +155,8 @@ pub struct Capabilities {
     pub hardware_accelerated: bool,
     /// Highest resolution the platform's golden fixtures exercise.
     pub max_resolution: Resolution,
+    /// Highest whole-frame rate represented by the engine's encode presets.
+    pub max_framerate: u32,
     /// Per-platform bitrate range (min/max in the platform's native unit).
     pub bitrate_range: BitrateRange,
 }

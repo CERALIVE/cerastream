@@ -29,6 +29,7 @@ impl PlatformProfile for Jetson {
                 ("EnableTwopassCBR", "true"),
                 ("insert-sps-pps", "true"),
             ],
+            input_formats: &["NV12"],
         }
     }
     fn h264_encoder(&self) -> EncoderSpec {
@@ -41,6 +42,7 @@ impl PlatformProfile for Jetson {
                 ("maxperf-enable", "true"),
                 ("insert-sps-pps", "true"),
             ],
+            input_formats: &["NV12"],
         }
     }
     fn convert_chain(&self) -> &'static [&'static str] {
@@ -54,6 +56,7 @@ impl PlatformProfile for Jetson {
             supports_h265: true,
             hardware_accelerated: true,
             max_resolution: Resolution::UHD_4K,
+            max_framerate: 60,
             bitrate_range: BitrateRange {
                 min: 500_000,
                 max: 20_000_000,

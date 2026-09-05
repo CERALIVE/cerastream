@@ -32,6 +32,7 @@ impl PlatformProfile for Rk3588 {
                 ("width", "1920"),
                 ("height", "1080"),
             ],
+            input_formats: &["NV12"],
         }
     }
     fn h264_encoder(&self) -> EncoderSpec {
@@ -40,6 +41,7 @@ impl PlatformProfile for Rk3588 {
             codec: Codec::H264,
             bitrate: MPP_BPS,
             static_properties: &[("zero-copy-pkt", "0"), ("qp-max", "51"), ("gop", "120")],
+            input_formats: &["NV12"],
         }
     }
     fn convert_chain(&self) -> &'static [&'static str] {
@@ -65,6 +67,7 @@ impl PlatformProfile for Rk3588 {
             supports_h265: true,
             hardware_accelerated: true,
             max_resolution: Resolution::UHD_4K,
+            max_framerate: 60,
             bitrate_range: BitrateRange {
                 min: 500_000,
                 max: 20_000_000,

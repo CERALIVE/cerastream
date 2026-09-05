@@ -26,6 +26,7 @@ impl PlatformProfile for N100 {
                 ("target-usage", "7"),
                 ("low-latency", "true"),
             ],
+            input_formats: &["NV12"],
         }
     }
     fn h264_encoder(&self) -> EncoderSpec {
@@ -38,6 +39,7 @@ impl PlatformProfile for N100 {
                 ("target-usage", "7"),
                 ("low-latency", "true"),
             ],
+            input_formats: &["NV12"],
         }
     }
     fn convert_chain(&self) -> &'static [&'static str] {
@@ -51,6 +53,7 @@ impl PlatformProfile for N100 {
             supports_h265: true,
             hardware_accelerated: true,
             max_resolution: Resolution::HD_1080P,
+            max_framerate: 60,
             bitrate_range: BitrateRange {
                 min: 500,
                 max: 20_000,
