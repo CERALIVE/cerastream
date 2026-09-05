@@ -30,11 +30,15 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
-## Unreleased — schema 0.15.0
+## Unreleased — schema 0.16.0
 
 - Added `request-keyframe` schemas and `client.requestKeyframe()`.
 - Added optional `get-capabilities.pixel_paths = "silicon-only"` and the
   `decoder-unavailable` / `software-pixel-path-rejected` capture causes.
+- Added the optional per-codec `get-capabilities.encoders[]` ladder with explicit
+  resolution, framerate, raw-format, and 4K60 qualification-gate truth.
+- Added typed `codec-unsupported` and `input-format-unsupported` ParamsInvalid
+  refusals that name the rejected codec or format.
 
 ## [2026.9.3] — 2026-09-04 — schema 0.14.0
 
