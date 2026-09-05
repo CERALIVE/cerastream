@@ -31,15 +31,15 @@ use cerastream_ipc::messages::{
     AppliedBitrate, AudioBackendWire, AudioBackendsCaps, AudioConfig, AudioMode, BalancerAlgorithm,
     BitrateConfig, BitrateControl, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind,
     ChangeConfigParams, ChangeConfigResult, CompositionConfig, CompositionLayout,
-    ConfigChangePhase, EncoderCaps, EventTopic, GetCapabilitiesResult, HelloParams, HelloResult,
-    InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
-    PlatformConverter, PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode,
-    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadApplies,
-    ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult,
-    RequestKeyframeResult, SetBitrateParams, SetBitrateResult, SrtConfig, StartParams, StartResult,
-    StopParams, StopResult, StreamState, SubscribeEventsParams, SubscribeEventsResult,
-    SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough,
-    VideoSourceCap,
+    ConfigChangePhase, EncoderCapability, EncoderCaps, EncoderGateStatus, EncoderGates, EventTopic,
+    GetCapabilitiesResult, HelloParams, HelloResult, InputMode, LatencyRangeCaps,
+    ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps, PlatformConverter,
+    PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode, PreviewSessionParams,
+    PreviewSessionResult, PreviewTier, PreviewTransport, ReloadApplies, ReloadAudioConfig,
+    ReloadBitrate, ReloadConfigParams, ReloadConfigResult, RequestKeyframeResult, SetBitrateParams,
+    SetBitrateResult, SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
+    SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult,
+    SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 
@@ -533,6 +533,16 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                     unit: "kbps".into(),
                 },
             },
+            encoders: vec![EncoderCapability {
+                codec: "h264".into(),
+                max_resolution: "3840x2160".into(),
+                max_framerate: 60,
+                formats: vec!["NV12".into()],
+                gates: EncoderGates {
+                    four_k_60: EncoderGateStatus::Untested,
+                    reason: Some("board drill todo 36 pending".into()),
+                },
+            }],
             sources: vec![VideoSourceCap {
                 id: "hdmi".into(),
                 supports_audio: true,

@@ -258,6 +258,9 @@ pub enum VideoCodec {
     H264,
     /// H.265 / HEVC.
     H265,
+    /// AV1 is recognized at the boundary so the engine can return the stable
+    /// `codec-unsupported` ParamsInvalid refusal instead of a generic parse error.
+    Av1,
 }
 
 /// How the program's audio track is sourced (`audioModeSchema`). Additive
@@ -613,8 +616,9 @@ pub struct PreviewSessionResult {
 
 mod capabilities;
 pub use capabilities::{
-    AudioBackendsCaps, BitrateRangeCaps, EncoderCaps, GetCapabilitiesResult, LatencyRangeCaps,
-    PixelPaths, PlatformCaps, PlatformConverter, PreviewAvailability, VideoSourceCap,
+    AudioBackendsCaps, BitrateRangeCaps, EncoderCapability, EncoderCaps, EncoderGateStatus,
+    EncoderGates, GetCapabilitiesResult, LatencyRangeCaps, PixelPaths, PlatformCaps,
+    PlatformConverter, PreviewAvailability, VideoSourceCap,
 };
 
 mod preview_encode;
@@ -1017,6 +1021,7 @@ mod tests {
                     unit: "bps".into(),
                 },
             },
+            encoders: vec![],
             sources: vec![
                 VideoSourceCap {
                     id: "hdmi".into(),
@@ -1122,6 +1127,7 @@ mod tests {
                     unit: "kbps".into(),
                 },
             },
+            encoders: vec![],
             sources: vec![VideoSourceCap {
                 id: "test".into(),
                 supports_audio: false,
@@ -1181,6 +1187,7 @@ mod tests {
                     unit: "kbps".into(),
                 },
             },
+            encoders: vec![],
             sources: vec![],
             audio_live_switch: Some(true),
             audio_backends: None,
@@ -1241,6 +1248,7 @@ mod tests {
                     unit: "kbps".into(),
                 },
             },
+            encoders: vec![],
             sources: vec![],
             audio_live_switch: Some(true),
             audio_backends: None,

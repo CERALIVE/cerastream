@@ -179,6 +179,7 @@ impl EngineControl for ScriptedEngine {
                     unit: "kbps".into(),
                 },
             },
+            encoders: vec![],
             sources: vec![VideoSourceCap {
                 id: "hdmi".into(),
                 supports_audio: true,

@@ -171,6 +171,7 @@ impl EngineControl for DemoEngine {
                     unit: "kbps".into(),
                 },
             },
+            encoders: vec![],
             sources: vec![VideoSourceCap {
                 id: "test".into(),
                 supports_audio: true,

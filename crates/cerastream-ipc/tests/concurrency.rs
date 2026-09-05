@@ -114,6 +114,7 @@ impl EngineControl for NoopEngine {
                     unit: "kbps".into(),
                 },
             },
+            encoders: vec![],
             sources: vec![],
             audio_live_switch: Some(true),
             audio_backends: None,
