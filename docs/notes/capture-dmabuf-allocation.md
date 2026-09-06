@@ -4,7 +4,8 @@ Status: **PARTIAL overall — probe/router/preview/start fixes implemented; both
 real UI codec trials now pass continuous 60-second receiver delivery. The earlier
 intermittent SRT/receiver cutoff remains unexplained, not a confirmed product or
 harness bug. The owner accepts that observation as non-blocking for release
-preparation. SMPTE switching remains a separate untouched failure.**
+preparation. SMPTE switching has a separate local timing fix, still awaiting
+hardware confirmation; see [the timing investigation](synthetic-fallback-timing.md).**
 
 `engine/encode.rs::leg_output_caps` supplies normalization caps to the initial
 capture probe, live capture legs and rebinds. It emits bare
@@ -677,3 +678,10 @@ older `5cfa1ba8` source and must not be reused or moved. Publication is through
 `publish-release.yml` on merged canonical `main`, with `release_type=stable` and
 `publish=true` (the workflow has no `dry_run` input). Preparing the version does
 not claim that a release or image re-pin already exists.
+## Separate synthetic-switch timing follow-up
+
+The SMPTE selection failure recorded below has a board-independent reproduction
+and a local production-builder fix, documented in
+[synthetic fallback timing](synthetic-fallback-timing.md). It is a raw-buffer
+timestamp/output-floor failure, not a change to ALLOCATION routing. Hardware
+confirmation remains outstanding; historical board results below are preserved.
