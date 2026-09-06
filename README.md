@@ -317,7 +317,11 @@ H.265 media before an SRT/receiver failure. A subsequent unchanged-candidate run
 passed both 60-second receiver gates: H.265 3.663 Mbit/s over 64.118 seconds and
 H.264 3.730 Mbit/s over 64.100 seconds. Receiver library selection is now explicit,
 but the earlier intermittent cutoff has not been causally attributed or fixed.
-SMPTE switching is separately unqualified.
+SMPTE switching remains hardware-unqualified, but its silent starvation now
+reproduces and is fixed locally: synthetic frames are timestamped from the
+pipeline clock before rate normalization rather than retaining a lagging
+frame-count timeline. Both fallback patterns and shared pixel memory are covered
+by portable tests. See the [timing investigation](docs/notes/synthetic-fallback-timing.md).
 This is not an end-to-end streaming fix yet. The same note records the regression
 tests, evidence limits and restoration of the original board engine/config.
 
