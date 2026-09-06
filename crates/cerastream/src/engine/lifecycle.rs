@@ -146,7 +146,11 @@ impl Engine {
             // ONE closure so the half-started session is unwound off the worker.
             let null_pipeline = session.pipeline.clone();
             let null_transport = Arc::clone(&session.transport);
+            let router = session.allocation_router.take();
             let _ = tokio::task::spawn_blocking(move || {
+                if let Some(router) = router.as_ref() {
+                    router.close();
+                }
                 let _ = null_pipeline.set_state(gst::State::Null);
                 null_transport.stop();
             })
@@ -157,7 +161,11 @@ impl Engine {
             if let Err(error) = audit.violation() {
                 let null_pipeline = session.pipeline.clone();
                 let null_transport = Arc::clone(&session.transport);
+                let router = session.allocation_router.take();
                 let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(router) = router.as_ref() {
+                        router.close();
+                    }
                     let _ = null_pipeline.set_state(gst::State::Null);
                     null_transport.stop();
                 })

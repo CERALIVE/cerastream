@@ -65,6 +65,7 @@ mod transport;
 pub(crate) use self::session::{resolve_overrides, resolve_session_encode, ResolvedEncode};
 #[cfg(test)]
 pub(crate) use self::transport::{map_protocol, ReconnectArm};
+mod allocation_router;
 mod audio;
 mod audio_backend;
 mod audio_meter;
@@ -276,6 +277,7 @@ pub(crate) struct Leg {
 /// A live, streaming session: pipeline + transport + control threads.
 pub(crate) struct Session {
     pipeline: gst::Pipeline,
+    allocation_router: Option<allocation_router::AllocationRouter>,
     /// Which graph shape is live. `Passthrough` sessions carry no [`Self::switch`]
     /// or [`Self::encoder`], start no bitrate thread, and report
     /// `active_encode.passthrough = true`.
@@ -420,6 +422,7 @@ impl Session {
             .build()
             .expect("identity is a core GStreamer element");
         Session {
+            allocation_router: None,
             pipeline,
             mode: SessionMode::Transcode,
             switch: Some(switch),

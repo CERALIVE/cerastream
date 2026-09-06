@@ -372,6 +372,7 @@ impl Engine {
         )?;
 
         Ok(Session {
+            allocation_router: None,
             pipeline,
             mode: SessionMode::Passthrough,
             switch: None,

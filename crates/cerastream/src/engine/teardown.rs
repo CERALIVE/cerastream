@@ -35,6 +35,9 @@ impl Session {
     /// the pipeline to NULL (which ends the appsink → transport sends), then close
     /// the transport, then stop the bus reader.
     pub(crate) fn teardown(&mut self) {
+        if let Some(router) = self.allocation_router.as_ref() {
+            router.close();
+        }
         self.audio_stop.store(true, Ordering::Release);
         if let Some(h) = self.audio_thread.take() {
             let _ = h.join();
