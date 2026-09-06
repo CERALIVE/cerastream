@@ -983,6 +983,46 @@ Policy record: [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-r
 
 ## RK3588 CAPTURE NORMALIZATION REQUIRES THE ISLAND [EXISTS]
 
+The appsink-terminated capture probe has no downstream encoder pool. Its
+`capture/probe_caps.rs` adapter requests explicit DMA-BUF output after RGA in a
+cloned graph, so the converter creates its own pool. Source caps, software legs
+and the original live graph remain unchanged; the installed MPP importer uses
+plain caps for mappable DMA-BUFs. Probe success does not resolve the separate
+live switch/tee allocation boundary. Mechanism and failing-first board regression:
+[`docs/notes/capture-dmabuf-allocation.md`](docs/notes/capture-dmabuf-allocation.md).
+
+The hardware-only `allocation_characterization` integration test separately
+records direct-encoder, active/inactive switch and tee query proposals. The
+closed preview valve adds a serialized-query refusal to the switch/tee barriers.
+The session-owned `engine/allocation_router` now intercepts downstream ALLOCATION
+on initial and newly requested switch sink pads, obtains a fresh program-encoder
+proposal, and validates its complete pool/allocator/layout contract against a
+fixed supported topology. It neither gates on valve state nor changes preview's
+own allocation path. Teardown closes and drains the router before pipeline NULL.
+Portable regressions and a short real-HDMI harness pass for both codecs with
+preview valve toggles, but product qualification remains **PARTIAL**: the H.265
+UI trial stalled after initial imported buffers and ended in watchdog termination.
+Targeted tracing located that stall in program-appsink preroll. The authorized
+follow-up fixes both causes: `PreviewLeg::from_pipeline` accepts a missing
+`preview_convert` only in a linked direct caps→encoder shape, while preserving
+the software converter in the idle gate; `engine/play_state.rs` requires actual
+PLAYING with no pending transition within the existing five-second state wait.
+An unfinished `Ok(Async)` fails through the normal start rollback instead of
+reporting streaming. Seven new regressions pass. The next real H.265 trial
+reached completed PLAYING and delivered 13.947256 seconds of receiver media,
+then failed on the SRT/receiver path. The follow-up ran the unchanged candidate
+through both real UI codec trials with a receiver explicitly using the packaged
+host libsrt: H.265 delivered 3.663 Mbit/s over 64.118 seconds and H.264 delivered
+3.730 Mbit/s over 64.100 seconds, with continuous receiver byte growth. Both
+bounded receiver gates now pass. The earlier cutoff remains unexplained: the
+old-library negative control also delivered 37.82 seconds, so neither a product
+fix nor a proven receiver-library root cause is claimed. The owner explicitly
+accepts that cutoff observation as non-blocking for release preparation; it
+remains flagged rather than attributed to a proven cause. Cargo version
+`2026.9.2` is prepared, not yet a publication claim.
+SMPTE switching is a separate untouched failing hardware case. See the allocation
+note for the fixes, exact media measurements and restoration details.
+
 HDMI-RX first uses `engine/capture/hdmirx.rs` and its `node`/`color` modules to
 negotiate CURRENT G_FMT, gated by QUERY_DV_TIMINGS lock. Exact-target progressive
 NV12 bypasses conversion; geometry/rate mismatch or requested transforms keep
