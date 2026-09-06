@@ -130,11 +130,7 @@ impl Engine {
         // Offload the PLAYING transition + its up-to-5 s state wait the same way.
         let play_pipeline = session.pipeline.clone();
         let played = match tokio::task::spawn_blocking(move || {
-            play_pipeline
-                .set_state(gst::State::Playing)
-                .map_err(|e| EngineError::Internal(format!("set PLAYING: {e}")))?;
-            let (res, _, _) = play_pipeline.state(gst::ClockTime::from_seconds(5));
-            res.map_err(|e| EngineError::Internal(format!("pipeline did not reach PLAYING: {e}")))
+            super::play_state::start(&play_pipeline, gst::ClockTime::from_seconds(5))
         })
         .await
         {
@@ -146,7 +142,11 @@ impl Engine {
             // ONE closure so the half-started session is unwound off the worker.
             let null_pipeline = session.pipeline.clone();
             let null_transport = Arc::clone(&session.transport);
+            let router = session.allocation_router.take();
             let _ = tokio::task::spawn_blocking(move || {
+                if let Some(router) = router.as_ref() {
+                    router.close();
+                }
                 let _ = null_pipeline.set_state(gst::State::Null);
                 null_transport.stop();
             })
@@ -157,7 +157,11 @@ impl Engine {
             if let Err(error) = audit.violation() {
                 let null_pipeline = session.pipeline.clone();
                 let null_transport = Arc::clone(&session.transport);
+                let router = session.allocation_router.take();
                 let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(router) = router.as_ref() {
+                        router.close();
+                    }
                     let _ = null_pipeline.set_state(gst::State::Null);
                     null_transport.stop();
                 })

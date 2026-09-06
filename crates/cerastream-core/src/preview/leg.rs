@@ -312,17 +312,33 @@ mod live {
                 names::QUEUE,
                 names::SCALE,
                 names::CAPS,
-                names::CONVERT,
                 names::ENCODER,
                 names::PARSE,
                 names::ANNEXB,
                 names::SINK,
             ];
-            let gated: Vec<gst::Element> = gated_names
+            let mut gated: Vec<gst::Element> = gated_names
                 .iter()
                 .filter_map(|n| pipeline.by_name(n))
                 .collect();
             if gated.len() != gated_names.len() {
+                return None;
+            }
+            if let Some(convert) = pipeline.by_name(names::CONVERT) {
+                gated.insert(3, convert);
+            }
+            // A converter is optional only when caps link straight to the encoder.
+            // Missing or detached required elements must not look like a valid idle leg.
+            if std::iter::once(&valve)
+                .chain(gated.iter())
+                .zip(gated.iter())
+                .any(|(upstream, downstream)| {
+                    upstream
+                        .static_pad("src")
+                        .and_then(|pad| pad.peer())
+                        .is_none_or(|peer| Some(peer) != downstream.static_pad("sink"))
+                })
+            {
                 return None;
             }
             let encoder = pipeline.by_name(names::ENCODER)?;

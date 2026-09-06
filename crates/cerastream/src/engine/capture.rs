@@ -19,7 +19,11 @@ use super::encode::{link, make, make_from_spec};
 use super::hardware::{source_kind_from_pipeline, TEST_PATTERN_ALIASES};
 use super::probe::resolve_leg_decoder;
 
+#[cfg(test)]
+#[path = "capture/tests/allocation_tests.rs"]
+mod allocation_tests;
 pub(crate) mod hdmirx;
+mod probe_caps;
 /// Which concrete ingest [`InputKind`] a device resolves to under an intent, an
 /// output codec and an explicit capture-MODE family.
 pub(crate) mod resolve;
@@ -319,6 +323,7 @@ pub(crate) fn probe_capture_leg_spec(
     leg: &GraphSpec,
     timeout: std::time::Duration,
 ) -> Result<LegReadiness, EngineError> {
+    let leg = probe_caps::for_sink(leg)?;
     let pipeline = gst::Pipeline::new();
     let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len() + 1);
     for spec in &leg.elements {

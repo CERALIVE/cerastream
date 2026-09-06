@@ -297,6 +297,30 @@ the pre-island V4L2 compatibility path is retired. If the trial fails, capture
 is refused with `no_silicon_converter`; RK3588
 never falls back to `videoconvert`. Other platforms retain software I420.
 
+The appsink-terminated readiness probe requests RGA-owned DMA-BUF output in a
+cloned graph, without changing live caps negotiation with the MPP importer.
+This fixes the encoder-less probe's system-memory allocation refusal. The
+[allocation regression note](docs/notes/capture-dmabuf-allocation.md) records
+the failing-first hardware test and the separate live switch/tee contract.
+
+A separate query-only board characterization confirms inactive-switch refusal,
+the tee's NULL-pool response and the closed preview valve's serialized-query
+refusal. A session-owned router now obtains fresh, validated program-encoder
+proposals for initial and future switch inputs without depending on preview valve
+state. Both codecs pass a short real-HDMI/preview-toggle harness, but the H.265
+UI trial stalled and hit the watchdog. The stall is now traced to program-appsink
+preroll blocked by the unrecovered idle hardware-preview branch, not repeated
+allocation queries. Recovery now accepts the linked hardware shape without its
+optional converter, and startup requires completed PLAYING rather than an
+unfinished async transition. The next board trial delivered 13.947256 seconds of
+H.265 media before an SRT/receiver failure. A subsequent unchanged-candidate run
+passed both 60-second receiver gates: H.265 3.663 Mbit/s over 64.118 seconds and
+H.264 3.730 Mbit/s over 64.100 seconds. Receiver library selection is now explicit,
+but the earlier intermittent cutoff has not been causally attributed or fixed.
+SMPTE switching is separately unqualified.
+This is not an end-to-end streaming fix yet. The same note records the regression
+tests, evidence limits and restoration of the original board engine/config.
+
 The [generated shape catalog](docs/PIPELINES.md) shows every supported
 platform/source/video-codec builder combination. Its one-liners and lossless graph
 dumps are byte-locked by `pipelines_doc`. Island capture requires explicit or

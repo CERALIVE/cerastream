@@ -373,13 +373,7 @@ impl Engine {
         // served fMP4 mid-stream too — not only while idle), and install it into
         // the shared activation handle. It stays idle (encoder below PLAYING, zero
         // cost) until a WS consumer connects — the server flips `LegControl` then.
-        if let Some(publisher) = preview_publisher {
-            if let Some(mut leg) = PreviewLeg::from_pipeline(&pipeline) {
-                let init = self.preview_leg.session_mse_init();
-                attach_session_preview_publisher(&mut leg, publisher, init);
-                self.preview_leg.install(leg);
-            }
-        }
+        self.attach_built_preview(&pipeline, preview_publisher);
 
         let is_network = network_leg(intent).is_some();
         let (audio, active_audio) = self.build_program_audio(
@@ -391,8 +385,10 @@ impl Engine {
         )?;
 
         preview_encode.report();
+        let allocation_router = self.build_allocation_router(&pipeline, &encoder, &out_caps)?;
         Ok(Session {
             pipeline,
+            allocation_router,
             mode: SessionMode::transcode(composition.is_some()),
             switch,
             composition,
@@ -442,6 +438,39 @@ impl Engine {
             preview_encode,
             pixel_audit,
         })
+    }
+
+    fn attach_built_preview(
+        &self,
+        pipeline: &gst::Pipeline,
+        publisher: Option<tokio::sync::broadcast::Sender<cerastream_core::preview::PreviewEvent>>,
+    ) {
+        if let Some(publisher) = publisher {
+            if let Some(mut leg) = PreviewLeg::from_pipeline(pipeline) {
+                let init = self.preview_leg.session_mse_init();
+                attach_session_preview_publisher(&mut leg, publisher, init);
+                self.preview_leg.install(leg);
+            }
+        }
+    }
+
+    fn build_allocation_router(
+        &self,
+        pipeline: &gst::Pipeline,
+        encoder: &gst::Element,
+        caps: &str,
+    ) -> Result<Option<super::allocation_router::AllocationRouter>, EngineError> {
+        if self.platform != cerastream_hal::HardwareKind::Rk3588
+            || pipeline.by_name(VIDEO_SWITCH_NAME).is_none()
+        {
+            return Ok(None);
+        }
+        let caps = caps
+            .parse()
+            .map_err(|error| EngineError::Internal(format!("allocation route caps: {error}")))?;
+        super::allocation_router::AllocationRouter::install(pipeline, encoder, &caps)
+            .map(Some)
+            .map_err(|error| EngineError::Internal(error.to_string()))
     }
 
     /// Resolve and attach the program audio branch into `mux` per the wire
