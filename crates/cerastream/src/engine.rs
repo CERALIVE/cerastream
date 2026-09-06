@@ -95,6 +95,7 @@ mod meter_bridge;
 mod meter_select;
 mod network;
 mod pipeline;
+mod play_state;
 mod preview_encode;
 mod probe;
 mod reload;

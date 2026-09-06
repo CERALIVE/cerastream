@@ -11,6 +11,18 @@ instead, through one config knob.
 Nothing about this changes the program encode path, its bitrate control, or the
 WebRTC tier's no-re-encode contract.
 
+**Live-leg recovery (2026-09-06).** Hardware preview has no separate
+`preview_convert`. `PreviewLeg::from_pipeline` recovers both linked shapes:
+caps→encoder, or caps→converter→encoder. All other gated elements and their
+links remain required; the converter, when present, remains part of the NULL
+idle gate. This allows session installation to deactivate the hardware subtree
+before the parent starts, instead of leaving an asynchronous preview sink
+waiting behind a closed valve and blocking program preroll. Startup separately
+requires completed PLAYING with no pending transition within its five-second
+state wait. Tests and the board results (both subsequent sustained codec trials
+pass; the earlier intermittent receiver cutoff remains unattributed) are in
+[`capture-dmabuf-allocation.md`](capture-dmabuf-allocation.md).
+
 ---
 
 ## 1. The knob
