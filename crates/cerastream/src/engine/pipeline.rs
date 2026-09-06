@@ -33,6 +33,10 @@ use super::encode::{floor_bitrate_kbps, link, make};
 use super::meter_bridge::StreamingLevelTap;
 use super::SwitchMetrics;
 
+#[cfg(test)]
+#[path = "tests/fallback_timing.rs"]
+mod fallback_timing;
+
 pub(crate) fn build_leg(
     pipeline: &gst::Pipeline,
     switch: &gst::Element,
@@ -53,6 +57,28 @@ pub(crate) fn build_leg(
         .then(|| make("videoscale"))
         .transpose()?;
     let rate = make("videorate")?;
+    let clock = pipeline.downgrade();
+    rate.static_pad("sink")
+        .ok_or_else(|| EngineError::Internal("videorate has no sink pad".to_string()))?
+        .add_probe(gst::PadProbeType::BUFFER, move |pad, probe| {
+            let timestamp = clock.upgrade().and_then(|pipeline| {
+                let now = pipeline.current_running_time()?;
+                let event = pad.sticky_event::<gst::event::Segment>(0)?;
+                event
+                    .segment()
+                    .downcast_ref::<gst::ClockTime>()?
+                    .position_from_running_time(now)
+            });
+            if let (Some(timestamp), Some(buffer)) = (timestamp, probe.buffer_mut()) {
+                // Synthetic frame-count PTS falls behind after backpressure or slow
+                // rendering. Stamp ready time before videorate restores cadence;
+                // changing the buffer header retains the converter's pixel memory.
+                let buffer = buffer.make_mut();
+                buffer.set_pts(timestamp);
+                buffer.set_dts(gst::ClockTime::NONE);
+            }
+            gst::PadProbeReturn::Ok
+        });
     let capsfilter = make("capsfilter")?;
     capsfilter.set_property("caps", caps);
     let queue = make("queue")?;

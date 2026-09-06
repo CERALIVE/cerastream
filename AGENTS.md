@@ -1020,8 +1020,16 @@ fix nor a proven receiver-library root cause is claimed. The owner explicitly
 accepts that cutoff observation as non-blocking for release preparation; it
 remains flagged rather than attributed to a proven cause. Cargo version
 `2026.9.2` is prepared, not yet a publication claim.
-SMPTE switching is a separate untouched failing hardware case. See the allocation
-note for the fixes, exact media measurements and restoration details.
+SMPTE starvation now reproduces locally with synthetic sources: frame-count PTS
+lags the switch's output floor under slow generation. `pipeline::build_leg`
+timestamps completed synthetic frames from the pipeline clock before videorate;
+capture timestamps and allocation routing remain unchanged. Four portable
+regressions cover both patterns, round-trip switching and shared pixel memory.
+Hardware confirmation is still outstanding; the original ignored hand-built
+hardware fixture does not consume this production-builder fix. See
+[`docs/notes/synthetic-fallback-timing.md`](docs/notes/synthetic-fallback-timing.md)
+for pinned-source mechanics and reproduction, and the allocation note for the
+earlier independent fixes and board evidence.
 
 HDMI-RX first uses `engine/capture/hdmirx.rs` and its `node`/`color` modules to
 negotiate CURRENT G_FMT, gated by QUERY_DV_TIMINGS lock. Exact-target progressive
