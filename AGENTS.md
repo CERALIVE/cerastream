@@ -1032,7 +1032,17 @@ for pinned-source mechanics and reproduction, and the allocation note for the
 earlier independent fixes and board evidence.
 
 HDMI-RX first uses `engine/capture/hdmirx.rs` and its `node`/`color` modules to
-negotiate CURRENT G_FMT, gated by QUERY_DV_TIMINGS lock. Exact-target progressive
+build capture caps from QUERY_DV_TIMINGS dimensions/rate and G_FMT pixel format,
+field mode and color metadata. This read-only preflight runs BEFORE graph
+construction: applied G_FMT dimensions may still be the boot-time 640×480 default
+and MUST NOT be required to match the queried mode. Stock `v4l2src` owns applying
+the timings during negotiation; the engine must not duplicate that with a timing
+SET ioctl or a writable probe open. The later appsink-terminated PLAYING probe
+still decides actual frame readiness. `DvProbe::Unsupported`, unsupported format
+layouts and ordinary I/O failures retain `NegotiationFailed`; no signal and busy
+retain their distinct causes. Node tests exercise stale VGA versus queried 4K59.94
+through the actual capture-caps builder without opening hardware.
+Exact-target progressive
 NV12 bypasses conversion; geometry/rate mismatch or requested transforms keep
 RGA, as do NV16 and BGR24. NV24 is `unsupported-format`; field-bearing input is
 `interlaced-unsupported` before activation. Auto and explicit raw selection retain

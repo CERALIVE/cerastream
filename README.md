@@ -355,7 +355,11 @@ PASSTHROUGH`.
 
 ## Sources & device discovery
 
-RK3588 HDMI-RX negotiates from the **current** node format: exact-match progressive
+RK3588 HDMI-RX builds capture caps from **queried source dimensions and rate**,
+with pixel format, field mode and color metadata read from the node. The read-only
+preflight accepts stale applied dimensions (including the boot-time VGA default);
+stock `v4l2src` applies timings during negotiation, and the later PLAYING probe
+still requires a real frame. Exact-match progressive
 NV12 imports directly; scaled/rate-adapted NV12, NV16 and BGR24 use RGA. NV24 is
 `unsupported-format`; interlaced input is `interlaced-unsupported`, never software
 deinterlaced. Source changes reuse bounded capture-leg recovery. Capture is

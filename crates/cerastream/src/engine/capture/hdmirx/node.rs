@@ -26,27 +26,39 @@ const fn request(direction: libc::c_ulong, size: usize, number: libc::c_ulong) -
 }
 
 pub(crate) fn probe(path: &str) -> Result<CurrentFormat, CaptureCause> {
-    let mode = match probe_dv_timings(path) {
+    probe_with(probe_dv_timings(path), || {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|error| classify_io(&error))?;
+        get_format(&file, 9)
+            .or_else(|error| match error.raw_os_error() {
+                Some(libc::EINVAL | libc::ENOTTY) => get_format(&file, 1),
+                _ => Err(error),
+            })
+            .map_err(|error| classify_io(&error))
+    })
+}
+
+fn probe_with(
+    timings: DvProbe,
+    read_format: impl FnOnce() -> Result<Format, CaptureCause>,
+) -> Result<CurrentFormat, CaptureCause> {
+    let mode = match timings {
         DvProbe::Locked(mode) => mode,
         DvProbe::NoSignal => return Err(CaptureCause::NoSignal),
         DvProbe::Unsupported => return Err(CaptureCause::NegotiationFailed),
     };
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|error| classify_io(&error))?;
-    let raw = get_format(&file, 9)
-        .or_else(|error| match error.raw_os_error() {
-            Some(libc::EINVAL | libc::ENOTTY) => get_format(&file, 1),
-            _ => Err(error),
-        })
-        .map_err(|error| classify_io(&error))?;
+    let raw = read_format()?;
     let current = decode_format(raw.kind, &raw.payload.bytes, mode.framerate)?;
-    if current.width != mode.width || current.height != mode.height {
-        return Err(CaptureCause::NegotiationFailed);
-    }
-    Ok(current)
+    // G_FMT dimensions can still be the boot default: v4l2src owns applying
+    // queried timings during negotiation, after this preflight builds its caps.
+    Ok(CurrentFormat {
+        width: mode.width,
+        height: mode.height,
+        ..current
+    })
 }
 
 fn get_format(file: &File, kind: u32) -> std::io::Result<Format> {
@@ -224,6 +236,136 @@ impl SourceChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cerastream_core::sources::dv_timings::DvMode;
+
+    fn queried_4k() -> DvProbe {
+        DvProbe::Locked(DvMode {
+            width: 3840,
+            height: 2160,
+            framerate: "60000/1001".into(),
+        })
+    }
+
+    fn applied_vga() -> Format {
+        let mut bytes = [0; 200];
+        for (offset, value) in [
+            (0, 640u32),
+            (4, 480),
+            (8, u32::from_le_bytes(*b"NV16")),
+            (12, 1),
+            (16, 3),
+        ] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        bytes[182] = 2;
+        bytes[183] = 2;
+        bytes[184] = 1;
+        Format {
+            kind: 9,
+            payload: FormatPayload {
+                alignment: [],
+                bytes,
+            },
+        }
+    }
+
+    #[test]
+    fn queried_mode_drives_capture_caps_when_applied_format_is_stale() {
+        // Given a locked 4K59.94 source and the receiver's unapplied VGA format.
+        let timings = queried_4k();
+        // When the read-only preflight feeds the production capture builder.
+        let current = probe_with(timings, || Ok(applied_vga()))
+            .expect("stale applied dimensions must not refuse a locked source");
+        let graph = super::super::build(
+            "/dev/mock-hdmirx",
+            "video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1",
+            &current,
+            || {
+                let profile = cerastream_hal::profile(cerastream_hal::HardwareKind::Rk3588);
+                crate::engine::converter_preflight::resolve_from_probe(
+                    profile.capture_normalization(),
+                    true,
+                )
+            },
+        )
+        .expect("queried mode can negotiate through RGA");
+        // Then the source caps request the queried mode, preserving G_FMT metadata.
+        use std::str::FromStr;
+        let caps =
+            gstreamer::Caps::from_str(graph.elements[1].prop_value("caps").unwrap()).unwrap();
+        let input = caps.structure(0).unwrap();
+        assert_eq!(input.get::<i32>("width"), Ok(3840));
+        assert_eq!(input.get::<i32>("height"), Ok(2160));
+        assert_eq!(input.get::<String>("format").unwrap(), "NV16");
+        assert_eq!(
+            input.get::<gstreamer::Fraction>("framerate"),
+            Ok(gstreamer::Fraction::new(60000, 1001))
+        );
+        assert_eq!(current.field, 1);
+        assert_eq!(
+            current.colorimetry,
+            Colorimetry {
+                colorspace: 3,
+                ycbcr_enc: 2,
+                quantization: 2,
+                xfer_func: 1,
+            }
+        );
+        assert_eq!(graph.elements[0].factory, "v4l2src");
+        assert_eq!(graph.elements[2].factory, "rgaconvert");
+    }
+
+    #[test]
+    fn unsupported_timings_still_fail_negotiation_before_reading_format() {
+        // Given a receiver that cannot report supported timings.
+        let timings = DvProbe::Unsupported;
+        // When preflight classifies the query outcome.
+        let result = probe_with(timings, || panic!("unsupported timings need no G_FMT"));
+        // Then the typed negotiation failure is preserved.
+        assert_eq!(result, Err(CaptureCause::NegotiationFailed));
+    }
+
+    #[test]
+    fn missing_signal_still_fails_before_reading_format() {
+        // Given an unlocked receiver.
+        let timings = DvProbe::NoSignal;
+        // When preflight classifies the query outcome.
+        let result = probe_with(timings, || panic!("no signal needs no G_FMT"));
+        // Then lack of signal is not collapsed into negotiation failure.
+        assert_eq!(result, Err(CaptureCause::NoSignal));
+    }
+
+    #[test]
+    fn unsupported_format_layout_still_fails_negotiation_with_locked_timings() {
+        // Given a locked mode but neither supported G_FMT layout.
+        let raw = Format {
+            kind: 0,
+            ..applied_vga()
+        };
+        // When the probe decodes the response.
+        let result = probe_with(queried_4k(), || Ok(raw));
+        // Then decode_format's typed fallback still rejects it.
+        assert_eq!(result, Err(CaptureCause::NegotiationFailed));
+    }
+
+    #[test]
+    fn format_read_errors_keep_their_typed_causes() {
+        // Given each relevant kernel failure while a source is locked.
+        for (errno, cause) in [
+            (libc::EBUSY, CaptureCause::DeviceBusy),
+            (libc::ENOLINK, CaptureCause::NoSignal),
+            (libc::ENOLCK, CaptureCause::NoSignal),
+            (libc::EINVAL, CaptureCause::NegotiationFailed),
+            (libc::EIO, CaptureCause::NegotiationFailed),
+        ] {
+            // When the read failure passes through the production classifier.
+            let result = probe_with(queried_4k(), || {
+                Err(classify_io(&std::io::Error::from_raw_os_error(errno)))
+            });
+            // Then the mismatch fix has not bypassed the I/O failure contract.
+            assert_eq!(result, Err(cause));
+        }
+    }
 
     #[test]
     fn v4l2_native_layout_matches_linux_uapi() {
