@@ -79,6 +79,19 @@ cerastream/
 
 ## BUILD
 
+**Transport-driven bitrate is already wired [EXISTS].** For transcode sessions,
+`engine/lifecycle.rs::spawn_threads` starts `engine/pipeline.rs::bitrate_loop`:
+the 20 ms thread reads its local `Transport::stats()`, maps `TransportStats` to
+`LinkStats`, calls `BalancerRunner::step`, and writes the HAL-resolved encoder
+property. Egress's separate detector poll is NOT the only stats consumer. Do not
+add a second controller or an srtla telemetry consumer to connect this path.
+`LiveBitrateBounds` remains the single atomic floor/ceiling pair. ACK-only totals
+are not exposed by `TransportStats`; its peer-feedback field combines ACKs and
+NAKs. `LinkStats.ack_total` stays explicitly unused/zero, not that aggregate.
+Host seam tests cover pressure, upward recovery and live bounds against the real
+x264 encoder property. They do not establish hardware throughput or SRTLA tuning:
+see [`docs/notes/transport-bitrate-feedback.md`](docs/notes/transport-bitrate-feedback.md).
+
 ```bash
 cargo build
 cargo nextest run --all          # PRIMARY runner — unit tests + fixture integrity guard

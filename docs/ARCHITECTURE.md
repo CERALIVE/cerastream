@@ -171,9 +171,16 @@ flowchart LR
     TEE --> PREV_Q --> PREV_SINK --> PREV_SOCK --> BRIDGE
 ```
 
-The `stats()` call on `dyn Transport` is strictly non-blocking (ADR-0001 Oracle
-caution 1): a slow tick skips the balancer update rather than stalling the appsink
-send thread that shares the libsrt socket.
+`engine/lifecycle.rs::spawn_threads` starts this control thread only when the
+session has an encoder. `engine/pipeline.rs::bitrate_loop` polls `Transport::stats`
+directly, converts `TransportStats` to `LinkStats`, and calls `BalancerRunner::step`
+before writing the HAL-resolved encoder property. Both bitrate bounds come from
+one `LiveBitrateBounds` atomic load. A failed stats read skips that update; the
+loop does not read srtla files or control RPCs. Egress separately polls the same
+transport for its outage detector and owns all sends/reconnects; appsink only
+queues into the catch-up ring. Throttling emits no failure or retry event.
+Host pressure/recovery coverage and the ACK-only counter limitation are recorded
+in [`transport-bitrate-feedback.md`](notes/transport-bitrate-feedback.md).
 
 When `start.composition` is present on RK3588, the source side of Diagram 3 is
 replaced without forking the encode tail:

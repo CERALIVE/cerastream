@@ -37,6 +37,10 @@ use super::SwitchMetrics;
 #[path = "tests/fallback_timing.rs"]
 mod fallback_timing;
 
+#[cfg(test)]
+#[path = "tests/transport_bitrate.rs"]
+mod transport_bitrate;
+
 pub(crate) fn build_leg(
     pipeline: &gst::Pipeline,
     switch: &gst::Element,
@@ -318,6 +322,8 @@ pub(crate) fn bitrate_loop(
             snd_buf: ts.send_buf_pkts.unwrap_or(0).max(0) as u64,
             send_rate_mbps: ts.send_rate_mbps,
             loss: ts.pkt_send_loss,
+            // ACK-only totals are unavailable: peer_feedback_packets includes NAKs.
+            // This reserved LinkStats field is not consumed by the parity controller.
             ack_total: 0,
         };
         let (input, _warnings) = stats.into_balancer_input(origin.elapsed().as_millis() as u64);

@@ -46,6 +46,15 @@ RK3588's first-party `mpph264enc`/`mpph265enc` expose `bitrate` in bits/second;
 the HAL keeps that property name separate from the `venc_bps` lookup handle so
 runtime writes retain raw-bps scaling.
 
+Transport feedback already drives that write: the engine's 20 ms loop reads the
+local SRT socket through `Transport::stats()`, converts it to `LinkStats`, and
+steps the existing adaptive controller. Host seam tests verify that simulated
+send-buffer/RTT pressure lowers the real x264 encoder property and that it rises
+again after pressure clears, within the live atomic bitrate bounds. This is
+property-level host evidence, not board validation or measured network throughput.
+The [feedback verification note](docs/notes/transport-bitrate-feedback.md) records
+the existing wiring, ACK limitation, and mutation-RED evidence.
+
 The primary test runner is [cargo-nextest](https://nexte.st) (`cargo install
 cargo-nextest --locked`): it runs test binaries in parallel and is configured in
 [`.config/nextest.toml`](.config/nextest.toml). Timing-sensitive engine soaks and
