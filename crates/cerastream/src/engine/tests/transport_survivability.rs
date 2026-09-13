@@ -65,6 +65,8 @@ struct LinkTransport {
     snd_buf_pkts: AtomicI32,
     rtt_ms: Mutex<f64>,
     connect_reason: AtomicI32,
+    feedback_active: AtomicBool,
+    feedback_counter: AtomicU64,
 }
 
 impl LinkTransport {
@@ -78,6 +80,8 @@ impl LinkTransport {
             snd_buf_pkts: AtomicI32::new(0),
             rtt_ms: Mutex::new(5.0),
             connect_reason: AtomicI32::new(-1),
+            feedback_active: AtomicBool::new(false),
+            feedback_counter: AtomicU64::new(0),
         }
     }
     fn set_up(&self, up: bool) {
@@ -135,6 +139,10 @@ impl Transport for LinkTransport {
             send_rate_mbps: 0.0,
             send_buf_pkts: Some(self.snd_buf_pkts.load(Ordering::Relaxed)),
             pkt_send_loss: Some(0),
+            peer_feedback_packets: self
+                .feedback_active
+                .load(Ordering::Relaxed)
+                .then(|| self.feedback_counter.fetch_add(1, Ordering::Relaxed)),
         })
     }
     fn stop(&self) {

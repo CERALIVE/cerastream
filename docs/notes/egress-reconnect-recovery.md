@@ -121,10 +121,115 @@ unusable CUDA decoder from autoplugging; it does not change a test, device confi
 plugin installation or production decoder policy. The normal soak duration is
 unchanged (`CERASTREAM_E2E_SECS` unset).
 
-## Outstanding item-28 measurement
+## Remaining scope
 
-Capture synchronously: SRT packets on board loopback/uplink and host uplink/relay
-loopback; the first SHUTDOWN direction; detector inputs and socket state at both
-the alarm and reconnect deadline; and continuous timestamped sender telemetry.
-That evidence must identify the **initial interruption**, not merely reconfirm the
-engine's downstream close policy. It is a later board-validation step.
+The synchronized capture below settles first-close direction, and the final rows
+meet the one-hour criterion. The initial network packet-loss trigger and the separate
+late-drop observation remain distinct from the engine's premature close; neither is
+claimed fixed merely because a subsequent bounded row passes.
+
+## Peer feedback during loss recovery (2026-09-13)
+
+The subsequent Orange Pi HDMI H.265 drill settled close ordering with captures on
+engine loopback, the board uplink and the receiver host, all with zero kernel capture
+drops. The engine alarm at 08:45:42.312471 UTC preceded its loopback SHUTDOWN at
+08:45:43.317236. The same packet left the uplink at .321587 and reached the receiver
+at .322754; receiver input I/O error followed at .422355. Measured board-minus-host
+clock bounds before/after the row fit inside [-1.733, +0.227] ms. The sender's
+reconnect decision, not receiver termination, closed this session.
+
+During that terminal interval, cumulative ACK progress stopped at a missing data
+sequence, but repeated NAKs reached the engine. A frozen RTT is therefore not
+equivalent to a silent peer. The initial alarm's pause was followed by catch-up and
+another alarm. The follow-up feeds cumulative received ACK + NAK counts from the
+existing SRT stats read into the detector; an advancing count resets its stale
+window. No new socket operation, retry delay, queue threshold or wire field is added.
+Missing/unchanged/regressed counters do not reset that window. This is evidence of
+peer activity only, not a claim that outstanding media was delivered. Hard send
+failures and the original reconnect-deadline fallback remain intact.
+
+The detector regression first failed at tick 10 under a 60 ms peer-loss-report
+cadence with depth 450 and RTT 22.641 ms. A separate production-worker regression
+fails when the feedback-consumption line is removed. Existing deadline tests stay
+unchanged. The one-hour H.265/H.264 acceptance rows are recorded below.
+
+Encoded-frame comparison, not an average-rate inference: the failing H.265 row had
+79 I-frames (median 188,358 B, maximum 296,792 B), while the retained prior H.264 row
+had 930 (median 51,007 B, maximum 162,894 B). Both had exactly 120-frame GOP spacing.
+The H.264 comparison is historical, not a simultaneous identical-scene control;
+larger HEVC bursts are measured, but are not by themselves proof of the initial
+packet-loss cause. The fixture has one active Ethernet uplink and establishes no
+multi-link bonding result.
+
+## One-hour board acceptance
+
+Orange Pi 5+, sole HDMI capture `/dev/video0`, 3840×2160 at 60000/1001 fps,
+one active board Ethernet uplink, SRTLA receiver followed by ffmpeg/ffprobe.
+The receiver host's route is Wi-Fi: this is not an end-to-end wired fixture.
+Receiver latency remained pinned at 1500 ms. No SRT buffer threshold, latency,
+late-drop, retransmission setting, encoder GOP or driver setting was changed.
+
+Candidate: `2026.9.2+30f2299`, running-executable SHA-256
+`fcc13dfd76a832129d4777987434c7312ef4bccee8e5c6169bfab7bda03160ac`.
+Built from the isolated branch based on `d3b80da`, deployed through the documented
+staging route, explicitly restarted, and `/proc/<MainPID>/exe` hash-matched before
+each Start. The following are separate complete rows, not stitched windows:
+
+| Row (UTC Start click → receiver process exit) | Decoded span | Frames | RX loss / drop / NAK | Sender retransmissions |
+|---|---:|---:|---|---:|
+| H.264, 10:24:24 → 11:24:35 | 3604.984711 s | 216,084 | 891 / 0 / 250 | 1,254 |
+| H.265, 11:25:36 → 12:25:46 | 3604.984711 s | 216,084 | 1,249 / 0 / 472 | 1,881 |
+
+Both rows have the same complete-media-second FPS histogram: 216 seconds at
+59 frames and 3,388 seconds at 60 frames. Maximum decoded PTS gap is 16.689 ms;
+non-monotonic PTS and gaps over 25 ms are both zero. There are no steady-state
+demux or decoder errors. ffmpeg logged parameter-set acquisition errors before
+opening its output; those startup messages are retained and are not counted as
+steady-state decode success. Every captured packet stream reported zero kernel
+capture drops.
+
+Both rows stopped **by design** at ffmpeg's 3605-second media limit. Packet evidence
+shows receiver-origin SHUTDOWN at 11:24:34.156674 and 12:25:45.623420 respectively;
+the engine's later send failure is the consequence of that planned close. No natural
+termination beyond the limit is claimed. The actual ffmpeg/tee/ffprobe pipeline
+statuses were `0 0 0`, captured immediately after that pipeline.
+
+The same-candidate frame-size comparison retains 1,801 I-frames per row and exactly
+120-frame GOP spacing: H.265 median/max 142,948/307,584 B versus H.264
+64,116/155,872 B. Engine-to-proxy UDP traffic, including protocol headers and
+retransmissions, averaged 3.264 versus 3.538 Mbit/s over the captures; its 10 ms
+window p99/max was 7.504/72.896 versus 6.477/53.645 Mbit/s. These are wall-clock
+transport bursts, not measurements at the MPP encoder's output pad.
+
+### Failed runs remain failures
+
+Before the follow-up, H.265 failed at 241.391 and 156.289 progress seconds; H.264
+also failed naturally at 1629.111 decoded seconds. H.264 is therefore not immune;
+the earlier 30-minute planned stops did not prove a codec-specific boundary.
+
+The first full H.265 hour on `30f2299` stayed connected without a detector alarm or
+reconnect but lost 17 packets, causing a 1.434778-second decoded gap. That row is a
+media failure. The originals were present at board loopback and uplink, absent at
+receiver ingress; repeated NAKs reached the engine but no corresponding retransmit
+preceded sender DROPREQ. Stock libsrt 1.5.6's pending-original priority is consistent
+with starvation, but continuous pending-original state was not instrumented, so
+that library mechanism is **not a confirmed cause**. No tuning was used to hide it.
+The unchanged-candidate H.265 repeat above passed despite 1,249 reported losses.
+
+### Instrument resolution and restoration
+
+Engine observation interposed only its existing stats calls; receiver stats used a
+20 ms sampler, and both logged `srt_close` as an event. IPC subscriptions were
+event-driven; sender telemetry retained its native one-second publication cadence,
+with its stats file observed every 20 ms. Packet captures, not sample proximity,
+settled first-close direction. Receiver sample p99 was below 21 ms in both final
+rows, but isolated host scheduling gaps reached 55/136 ms; a strict maximum 50 ms
+sampling guarantee is not claimed. Engine merged-sample maximum stayed below 23 ms.
+The failed ordering row's measured clock bounds are above; final post-row
+board-minus-host offsets were -1.324 ±0.579 ms and -1.791 ±0.540 ms.
+
+After the drill, the candidate extension and instrumentation drop-in were removed,
+and original config, capture state and authorized keys were byte-restored. Both
+services were running on original `2026.9.2+5261ecc`; its running-executable SHA-256
+again matched `01f48e13a53279179310ed8bfe2d4d947480c914c35cbc5be4fdeb6cdf00b096`.
+This is validation evidence, not a release or device-image publication claim.

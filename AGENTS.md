@@ -2503,7 +2503,20 @@ P7-PREFLIGHT are both DEFERRED, with the missing evidence named in the ledger.
 
 ## ROBUSTNESS FIXES (2026-06-19)
 
-### Detector-driven reconnect rechecks the original socket [EXISTS — host-tested]
+### Detector-driven reconnect rechecks the original socket [EXISTS — host and OPi tested]
+
+The early detector now observes cumulative peer ACK + NAK counts in addition to
+RTT and backlog. Advancing feedback resets its stale window: repeated NAKs prove
+the peer is requesting repair even when cumulative ACK progress and RTT are frozen.
+This is internal `TransportStats` metadata, not a wire-schema addition and not proof
+of media delivery. Missing, unchanged or regressed counters retain the existing
+depth/RTT detector; hard send failures retain the reconnect path. The 200-packet
+threshold and one-second deadline are unchanged. An Orange Pi H.265 reproduction
+proved the engine originated SHUTDOWN while NAKs still arrived. The follow-up then
+passed one-hour HDMI 4K59.94 rows for both codecs on `30f2299`, with zero decoded
+PTS gaps over 25 ms and zero dropped packets in those acceptance rows. An earlier
+H.265 hour on that same candidate had a separate 17-packet late-drop/decoder gap;
+it remains recorded, not relabelled as a pass. The original board build was restored.
 
 The egress detector is a suspicion, not permission to close a socket later without
 checking it. `engine/transport.rs::ReconnectArm::poll` checks fresh SRT stats at
@@ -2516,9 +2529,9 @@ stats and stalled/growing backlog keep the existing bounded reconnect path.
 No start-RPC phase, typed failure, retry budget, IPC schema or wire protocol changes.
 
 The 200-packet threshold is unchanged and is NOT allocated-buffer saturation.
-This fixes amplification of a transient interruption, not the initial Orange Pi
-interruption. Item 28 remains blocked on that unmeasured trigger; no board validation
-is claimed. Tests, signal limits and outstanding measurements:
+This fixes amplification of a transient interruption, not the initial network loss.
+Item 28's bounded one-hour rows are now measured; the separate residual loss-recovery
+observation is not claimed fixed. Tests, signal limits and board evidence:
 [`docs/notes/egress-reconnect-recovery.md`](docs/notes/egress-reconnect-recovery.md).
 
 Five behavior changes landed in the robustness pass. Each is documented here and in the

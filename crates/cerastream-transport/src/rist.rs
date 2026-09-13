@@ -434,6 +434,7 @@ mod imp {
                 send_rate_mbps,
                 send_buf_pkts: None,
                 pkt_send_loss: None,
+                peer_feedback_packets: None,
             })
         }
 
