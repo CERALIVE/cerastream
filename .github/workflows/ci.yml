@@ -115,7 +115,7 @@ jobs:
             gstreamer1.0-alsa srt-tools ffmpeg \
             v4l2loopback-dkms "linux-headers-$(uname -r)"
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
           components: clippy,rustfmt
@@ -293,7 +293,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
           cache: false
@@ -387,7 +387,7 @@ jobs:
             gstreamer1.0-alsa \
             srt-tools ffmpeg
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
           cache: false
@@ -479,7 +479,7 @@ jobs:
       - name: Assert the gst-plugins-rs pin has one suite-coupled source
         run: bash ci/check-gst-rev.sh
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
           # No project build here — only Cargo.lock is scanned. Skip the cache.
