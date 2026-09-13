@@ -108,6 +108,9 @@ generated bindings live in the private `ffi` module; only `src/srt.rs` wraps the
 `SRTO_RETRANSMITALGO=1`, then `srt_connect`. `send` segments the payload into
 `srt_send` chunks (1316 full / 1128 reduced — ceracoder's `-r`). `stats` reads
 `srt_bstats(clear=1)` + the `SRTO_SNDDATA` send-buffer depth into [`TransportStats`].
+It also carries cumulative received ACK + NAK packets as internal peer-feedback
+metadata. Advancing feedback distinguishes active loss recovery from a silent peer;
+it does not prove media delivery and does not change the IPC schema.
 
 **The connect timeout is a per-role budget** (`SrtRole::connect_timeout_ms`), never
 libsrt's default. `srt::connect` applies whatever it is handed; the ROLE decides,
