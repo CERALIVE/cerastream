@@ -37,7 +37,7 @@ use super::egress_signals::{
 };
 use super::encode::streaming_status;
 use super::pipeline::{egress_chunk, EgressOutcome};
-use super::transport::reconnect_step;
+use super::transport::{reconnect_step, EgressReconnectOutcome};
 use super::{mark_chunk_discontinuous, Engine, Inner};
 
 /// Upper bound on the shutdown join of the egress worker. It must clear ONE
@@ -181,6 +181,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
     // one-shot edge that `reconnect_step` consumes, so the worker — not the flag —
     // is what remembers the episode still needs pumping.
     let mut reconnecting = false;
+    let mut alarm_depth = None;
     // Distinct from `down`: `down` is the reported FACT that nothing is reaching
     // the receiver; `blocked` is the decision to stop offering the socket bytes.
     // With a disk spool behind the ring the egress is down yet the worker must
@@ -224,8 +225,19 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         }
         if reconnecting && (blocked || last_reconnect_poll.elapsed() >= reconnect_poll) {
             last_reconnect_poll = Instant::now();
-            match reconnect_step(&worker.ctx) {
-                Some(ReconnectOutcome::Reconnected { .. }) => {
+            match reconnect_step(&worker.ctx, &mut alarm_depth) {
+                Some(EgressReconnectOutcome::Recovered) => {
+                    // The original socket kept its queued data: only send the
+                    // unsent tail, never rewind already-accepted media into it.
+                    detector.rearm();
+                    reconnecting = false;
+                    blocked = false;
+                    resume_pending = true;
+                    drain_spool(&worker, &mut buf);
+                }
+                Some(EgressReconnectOutcome::Finished(ReconnectOutcome::Reconnected {
+                    ..
+                })) => {
                     let rewind = resume_rewind_chunks(
                         worker.handles.snd_buf_pkts.load(Ordering::Relaxed),
                         worker.latency_ms,
@@ -245,7 +257,9 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 }
                 // Exhausted / Permanent already latched `terminal` and published
                 // the honest terminal event inside `reconnect_step`.
-                Some(_) => {
+                Some(EgressReconnectOutcome::Finished(
+                    ReconnectOutcome::Exhausted { .. } | ReconnectOutcome::Permanent { .. },
+                )) => {
                     reconnecting = false;
                     blocked = false;
                     continue;
@@ -263,10 +277,10 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             if let Ok(stats) = worker.transport.stats() {
                 let depth = stats.send_buf_pkts.unwrap_or(0);
                 worker.handles.snd_buf_pkts.store(depth, Ordering::Relaxed);
-                if detector.observe(depth, stats.rtt_ms) {
+                if !reconnecting && detector.observe(depth, stats.rtt_ms) {
                     log.note_down(
                         now_ms,
-                        "send buffer saturating (SRTO_SNDDATA) with a stale RTT",
+                        "send backlog elevated (SRTO_SNDDATA) with a stale RTT",
                     );
                     worker.handles.down.store(true, Ordering::Release);
                     // The detector is a SIGNAL, not a send failure, so nothing has
@@ -276,8 +290,9 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                     // nobody opened — measured on the board as a 30 s outage that
                     // never recovered and died to the watchdog 73 s later.
                     worker.reconnect_request.store(true, Ordering::Release);
+                    alarm_depth = Some(depth);
                     reconnecting = true;
-                    blocked = blocks_on_failure;
+                    blocked = true;
                     continue;
                 }
             }

@@ -178,6 +178,16 @@ and the encoder bitrate is clamped to `max(target, min_kbps, 1)` at all three wr
 sites so it can never be set to 0. See `AGENTS.md §ROBUSTNESS FIXES` and
 `docs/adr/ADR-0001-transport-boundary.md §Transport lifecycle` for details.
 
+**Egress reconnect recovery (host-tested):** a detector alarm now rechecks the
+original socket at the existing 1000 ms reconnect deadline. If fresh SRT stats
+succeed and the send backlog has reduced, streaming resumes on that socket without
+closing it or replaying already-sent media. Dead links retain bounded reconnection.
+The 200-packet alarm threshold is unchanged; it is a backlog heuristic, not proof
+that libsrt's allocated buffer is full. This fixes the engine amplifying a transient
+interruption into a fatal disconnect, not the unmeasured initial Orange Pi
+interruption. Item 28 remains blocked. See the
+[recovery policy and regression evidence](docs/notes/egress-reconnect-recovery.md).
+
 **SRT connect timeout (2026-07-27):** `srt::connect` now sets `SRTO_CONNTIMEO`
 explicitly instead of inheriting libsrt's 3000 ms caller default, as a **per-role**
 budget (`SrtRole::connect_timeout_ms`: `Direct` 3000 ms, `SrtlaFeed` 6000 ms). The

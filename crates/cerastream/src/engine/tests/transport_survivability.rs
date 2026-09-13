@@ -46,6 +46,9 @@ use crate::spool::{DiskSpool, FreeSpaceProbe, SpoolBudget};
 const TS_DISCONTINUITY_BIT: u8 = 0x80;
 const TS_PACKET_LEN: usize = 188;
 
+#[path = "reconnect_deadline.rs"]
+mod reconnect_deadline;
+
 // --------------------------------------------------------------------------
 // Test doubles
 // --------------------------------------------------------------------------
@@ -743,6 +746,106 @@ fn the_early_detector_alone_arms_a_reconnect_and_the_stream_returns() {
 // --------------------------------------------------------------------------
 // §5 — egress_chunk's three decoupled concerns
 // --------------------------------------------------------------------------
+
+#[test]
+fn recovered_during_detector_backoff_keeps_the_original_socket() {
+    check_recovered_during_detector_backoff(None);
+}
+
+#[test]
+fn recovered_during_detector_backoff_with_spool_keeps_the_original_socket() {
+    let dir = temp_dir("recovered-backoff");
+    check_recovered_during_detector_backoff(Some(Arc::new(open_spool(dir.clone(), 1 << 20))));
+    std::fs::remove_dir_all(dir).expect("remove test spool");
+}
+
+fn check_recovered_during_detector_backoff(spool: Option<Arc<DiskSpool>>) {
+    // Given: the production worker trips the production detector while sends
+    // still succeed, then the original socket drains during its backoff.
+    gst::init().expect("host GStreamer initialization");
+    let h = Harness::new(true, spool, None);
+    h.link.set_snd_buf_pkts(SND_BUF_ALARM_PKTS + 64);
+    h.ring.push(&ts_chunk(1), 0);
+    let handle = h.spawn_worker();
+    let alarm = wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
+    let sent_before_recovery = h.link.sent_len();
+    h.link.set_snd_buf_pkts(0);
+    h.ring.push(&ts_chunk(2), h.engine.now_ms());
+
+    // When: the existing reconnect deadline is processed by the real worker.
+    let resumed = wait_until(Duration::from_secs(5), || {
+        !h.down.load(Ordering::Acquire)
+            && h.link.sent_len() > sent_before_recovery
+            && !h
+                .engine
+                .inner
+                .lock()
+                .session
+                .as_ref()
+                .expect("session")
+                .reconnect
+                .is_active()
+    });
+    let joined = h.shutdown(handle);
+
+    // Then: resume the unsent tail without retiring or replaying the live socket.
+    assert!(alarm, "the detector must actually arm the reconnect");
+    assert!(resumed, "the backoff must end and streaming must resume");
+    assert!(joined, "bounded worker shutdown");
+    assert_eq!(h.link.stops(), 0, "a recovered socket must not be closed");
+    assert_eq!(h.link.starts(), 0, "no replacement socket is needed");
+    assert_eq!(h.link.sent(), vec![ts_chunk(1), ts_chunk(2)]);
+    assert!(!h.terminal.load(Ordering::Acquire));
+    assert!(!h
+        .engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .expect("session")
+        .reconnect
+        .is_active());
+}
+
+#[test]
+fn dead_during_detector_backoff_still_reconnects() {
+    // Given: an alarm whose original socket cannot recover at the deadline.
+    gst::init().expect("host GStreamer initialization");
+    let h = Harness::new(true, None, None);
+    h.link.set_snd_buf_pkts(SND_BUF_ALARM_PKTS + 64);
+    let handle = h.spawn_worker();
+    let alarm = wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
+    h.link.set_up(false);
+    h.ring.push(&ts_chunk(3), h.engine.now_ms());
+
+    // When: the first replacement fails, then the endpoint becomes reachable.
+    let attempted = wait_until(Duration::from_secs(5), || {
+        h.engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .expect("session")
+            .reconnect
+            .attempt_count()
+            >= 2
+    });
+    h.link.set_up(true);
+    h.link.set_snd_buf_pkts(0);
+    let reconnected = wait_until(Duration::from_secs(5), || h.link.starts() >= 2);
+    h.ring.push(&ts_chunk(4), h.engine.now_ms());
+    let resumed = wait_until(Duration::from_secs(5), || h.link.sent_len() > 0);
+    let joined = h.shutdown(handle);
+
+    // Then: a failed first attempt cannot cancel the remaining reconnect budget.
+    assert!(alarm, "the detector armed the episode");
+    assert!(attempted, "the dead socket spent its first attempt");
+    assert!(reconnected && resumed, "a later attempt restored egress");
+    assert!(joined, "bounded worker shutdown");
+    assert!(h.link.stops() >= 2);
+    assert_eq!(h.link.stops(), h.link.starts());
+    assert!(!h.terminal.load(Ordering::Acquire));
+}
 
 #[test]
 fn a_send_failure_with_no_spool_retains_the_chunk_and_asks_for_a_reconnect() {

@@ -43,7 +43,52 @@ pub(crate) struct ReconnectArm<'a> {
     pub(crate) episode: &'a mut ReconnectEpisode,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EgressReconnectOutcome {
+    Recovered,
+    Finished(ReconnectOutcome),
+}
+
 impl ReconnectArm<'_> {
+    pub(crate) fn poll(
+        self,
+        now_ms: u64,
+        alarm_depth: &mut Option<i32>,
+    ) -> Option<EgressReconnectOutcome> {
+        match self.episode.poll(now_ms) {
+            ReconnectStep::Wait => None,
+            ReconnectStep::Exhausted { attempts } => {
+                alarm_depth.take();
+                Some(EgressReconnectOutcome::Finished(
+                    ReconnectOutcome::Exhausted { attempts },
+                ))
+            }
+            ReconnectStep::Attempt => {
+                // Only the detector's original socket gets this one deadline check.
+                // SRT bstats rejects disconnected/broken sockets; an absent depth
+                // is unknown, never an empty buffer. Reduction is not proof of ACKs.
+                if let Some(depth_at_alarm) = alarm_depth.take() {
+                    if let Ok(stats) = self.transport.stats() {
+                        if stats
+                            .send_buf_pkts
+                            .is_some_and(|depth| depth >= 0 && depth < depth_at_alarm)
+                        {
+                            self.episode.succeeded();
+                            eprintln!(
+                                "egress reconnect cancelled: original socket connected and \
+                                 backlog reduced; alarm_depth={depth_at_alarm} \
+                                 deadline_depth={:?}",
+                                stats.send_buf_pkts
+                            );
+                            return Some(EgressReconnectOutcome::Recovered);
+                        }
+                    }
+                }
+                self.attempt().map(EgressReconnectOutcome::Finished)
+            }
+        }
+    }
+
     /// Run exactly ONE `stop`→`start` connect attempt. Returns `Some` when the
     /// episode ended, `None` to retry on a later worker iteration.
     ///
@@ -94,7 +139,10 @@ impl ReconnectArm<'_> {
 ///   escalation is added BESIDE it, and it is what stops the zombie: with the
 ///   worker no longer sending and no longer recording liveness, the stall window
 ///   runs out and the watchdog/systemd backstop fires for real.
-pub(crate) fn reconnect_step(ctx: &EgressCtx) -> Option<ReconnectOutcome> {
+pub(crate) fn reconnect_step(
+    ctx: &EgressCtx,
+    alarm_depth: &mut Option<i32>,
+) -> Option<EgressReconnectOutcome> {
     let now_ms = ctx.now_ms();
     let (transport, cfg, mut episode, spool, terminal) = {
         let mut inner = ctx.inner.lock();
@@ -121,23 +169,24 @@ pub(crate) fn reconnect_step(ctx: &EgressCtx) -> Option<ReconnectOutcome> {
         )
     };
 
-    let outcome = match episode.poll(now_ms) {
-        ReconnectStep::Wait => None,
-        ReconnectStep::Exhausted { attempts } => Some(ReconnectOutcome::Exhausted { attempts }),
-        ReconnectStep::Attempt => ReconnectArm {
-            transport: &transport,
-            cfg: &cfg,
-            episode: &mut episode,
-        }
-        .attempt(),
-    };
+    let outcome = ReconnectArm {
+        transport: &transport,
+        cfg: &cfg,
+        episode: &mut episode,
+    }
+    .poll(now_ms, alarm_depth);
 
     // A successful reconnect with a disk spool that engaged BEHIND the ring opens
     // a drain session: that tier holds the older content, so the worker replays it
     // before the ring's. The spool stays engaged until it catches up, preserving
     // FIFO order against anything still arriving.
-    let start_drain = matches!(outcome, Some(ReconnectOutcome::Reconnected { .. }))
-        && spool.as_ref().is_some_and(|s| s.is_engaged());
+    let start_drain = matches!(
+        outcome,
+        Some(EgressReconnectOutcome::Recovered)
+            | Some(EgressReconnectOutcome::Finished(
+                ReconnectOutcome::Reconnected { .. }
+            ))
+    ) && spool.as_ref().is_some_and(|s| s.is_engaged());
     {
         let mut inner = ctx.inner.lock();
         if let Some(session) = inner.session.as_mut() {
@@ -152,7 +201,9 @@ pub(crate) fn reconnect_step(ctx: &EgressCtx) -> Option<ReconnectOutcome> {
     let outcome = outcome?;
     if matches!(
         outcome,
-        ReconnectOutcome::Exhausted { .. } | ReconnectOutcome::Permanent { .. }
+        EgressReconnectOutcome::Finished(
+            ReconnectOutcome::Exhausted { .. } | ReconnectOutcome::Permanent { .. }
+        )
     ) {
         terminal.store(true, Ordering::Release);
         ctx.publish(Event::Error {
@@ -217,6 +268,9 @@ impl Engine {
     /// `Engine` — the coordination tests — drives byte-for-byte the same code.
     #[cfg(test)]
     pub fn reconnect_tick(&self) -> Option<ReconnectOutcome> {
-        reconnect_step(&self.egress_ctx())
+        match reconnect_step(&self.egress_ctx(), &mut None) {
+            Some(EgressReconnectOutcome::Finished(outcome)) => Some(outcome),
+            Some(EgressReconnectOutcome::Recovered) | None => None,
+        }
     }
 }

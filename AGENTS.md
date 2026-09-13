@@ -2503,6 +2503,24 @@ P7-PREFLIGHT are both DEFERRED, with the missing evidence named in the ledger.
 
 ## ROBUSTNESS FIXES (2026-06-19)
 
+### Detector-driven reconnect rechecks the original socket [EXISTS — host-tested]
+
+The egress detector is a suspicion, not permission to close a socket later without
+checking it. `engine/transport.rs::ReconnectArm::poll` checks fresh SRT stats at
+the existing first reconnect deadline (1000 ms). Successful stats plus a known,
+non-negative `send_buf_pkts` below the alarm depth cancels the episode. The worker
+resumes only its unsent tail, without stop/start or the replacement-socket rewind.
+It pauses socket feeding during that backoff even when a disk spool is configured;
+an already-engaged spool can still absorb the ring. Hard send failures, unreadable
+stats and stalled/growing backlog keep the existing bounded reconnect path.
+No start-RPC phase, typed failure, retry budget, IPC schema or wire protocol changes.
+
+The 200-packet threshold is unchanged and is NOT allocated-buffer saturation.
+This fixes amplification of a transient interruption, not the initial Orange Pi
+interruption. Item 28 remains blocked on that unmeasured trigger; no board validation
+is claimed. Tests, signal limits and outstanding measurements:
+[`docs/notes/egress-reconnect-recovery.md`](docs/notes/egress-reconnect-recovery.md).
+
 Five behavior changes landed in the robustness pass. Each is documented here and in the
 affected ADR. The code lives on separate `robustness/c*` branches; this docs branch
 (`robustness/c-docs`) rides the same PR batch.
