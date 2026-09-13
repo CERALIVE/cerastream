@@ -129,7 +129,7 @@ impl LinkEdgeLog {
         if !self.down {
             return false;
         }
-        eprintln!("egress link up: transport resumed, replaying the catch-up window");
+        eprintln!("egress link up: transport resumed");
         self.down = false;
         self.last_ms = now_ms;
         true

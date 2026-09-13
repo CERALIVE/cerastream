@@ -9,9 +9,38 @@ not evidence for a new island hardware pass.
 ## Current-format negotiation (2026-09-05) [EXISTS — board validation pending]
 
 The shared runtime capture builder reads `VIDIOC_QUERY_DV_TIMINGS` for a current
-lock and `VIDIOC_G_FMT` for current format, field mode and color metadata. Auto,
+lock, source dimensions and frame rate, and `VIDIOC_G_FMT` for pixel format,
+field mode and color metadata. Auto,
 explicit raw and HDMI selection preserve the driver-derived receiver identity.
 USB raw capture is unchanged; enumeration ranges never authorize a direct import.
+
+### Queried timings precede applied dimensions [EXISTS — portable regression tested]
+
+`engine/capture.rs::build_capture_leg_spec` calls the node preflight before the
+capture graph exists. At that point G_FMT describes the applied format, not the
+detected source geometry. Requiring its dimensions to equal QUERY_DV_TIMINGS
+prevented `v4l2src` from ever running the negotiation that applies those timings.
+The reported Orange Pi 5+ observation was a locked 3840×2160p59.94 source while
+G_DV_TIMINGS and G_FMT both retained the 640×480 default.
+
+The preflight now uses queried width, height and rate for input caps. Merely
+removing the mismatch refusal while returning G_FMT dimensions would still ask
+the source for stale VGA caps. G_FMT remains the source of pixel format, field
+mode and all four color fields; this change does not infer them from dimensions
+or claim that their freshness across source changes has been hardware-validated.
+The probe keeps its read-only, nonblocking open and existing format-layout
+fallback. Stock `v4l2src` owns timing application during negotiation; cerastream
+adds no timing SET ioctl. The subsequent bounded capture pipeline still must
+deliver a sample to be considered playable.
+
+Tests in `engine/capture/hdmirx/node.rs` inject only the query result and the
+format-read closure. The stale-VGA/queried-4K59.94 test failed with
+`NegotiationFailed` while the old equality gate was intact, then passed with the
+fix and verified the actual builder's source caps. Negative controls preserve
+`DvProbe::Unsupported` → `NegotiationFailed`, `DvProbe::NoSignal` → `NoSignal`,
+unknown format-layout refusal, and the busy/no-signal/negotiation I/O mappings.
+No receiver was opened for these tests; a physical start and 4K60 throughput
+measurement remain hardware validation, not outcomes claimed by this fix.
 
 | Current source | Decision |
 |---|---|

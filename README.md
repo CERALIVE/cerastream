@@ -178,6 +178,16 @@ and the encoder bitrate is clamped to `max(target, min_kbps, 1)` at all three wr
 sites so it can never be set to 0. See `AGENTS.md §ROBUSTNESS FIXES` and
 `docs/adr/ADR-0001-transport-boundary.md §Transport lifecycle` for details.
 
+**Egress reconnect recovery (host-tested):** a detector alarm now rechecks the
+original socket at the existing 1000 ms reconnect deadline. If fresh SRT stats
+succeed and the send backlog has reduced, streaming resumes on that socket without
+closing it or replaying already-sent media. Dead links retain bounded reconnection.
+The 200-packet alarm threshold is unchanged; it is a backlog heuristic, not proof
+that libsrt's allocated buffer is full. This fixes the engine amplifying a transient
+interruption into a fatal disconnect, not the unmeasured initial Orange Pi
+interruption. Item 28 remains blocked. See the
+[recovery policy and regression evidence](docs/notes/egress-reconnect-recovery.md).
+
 **SRT connect timeout (2026-07-27):** `srt::connect` now sets `SRTO_CONNTIMEO`
 explicitly instead of inheriting libsrt's 3000 ms caller default, as a **per-role**
 budget (`SrtRole::connect_timeout_ms`: `Direct` 3000 ms, `SrtlaFeed` 6000 ms). The
@@ -355,7 +365,11 @@ PASSTHROUGH`.
 
 ## Sources & device discovery
 
-RK3588 HDMI-RX negotiates from the **current** node format: exact-match progressive
+RK3588 HDMI-RX builds capture caps from **queried source dimensions and rate**,
+with pixel format, field mode and color metadata read from the node. The read-only
+preflight accepts stale applied dimensions (including the boot-time VGA default);
+stock `v4l2src` applies timings during negotiation, and the later PLAYING probe
+still requires a real frame. Exact-match progressive
 NV12 imports directly; scaled/rate-adapted NV12, NV16 and BGR24 use RGA. NV24 is
 `unsupported-format`; interlaced input is `interlaced-unsupported`, never software
 deinterlaced. Source changes reuse bounded capture-leg recovery. Capture is
