@@ -661,8 +661,15 @@ engine's own `features` array, never on membership in the constant.
 
 `"composition"` follows the same conditional-token rule. It is emitted only on
 RK3588 when a real `rgacompositor` instance passes its NULL→READY backend trial;
-factory registration alone is insufficient. A caller sends `start.composition`
-only when that token appears in the response.
+factory registration alone is insufficient. It additionally requires two distinct
+present video ids whose capture formats resolve through Auto, using the same
+registry plus session/idle-preview-held inventory as `list-devices`. Audio and
+unresolvable-format rows do not count. A caller sends `start.composition` only
+when that token appears in a fresh response; inventory changes require a refresh.
+This is presence eligibility, not a current-signal or PLAYING guarantee. An active
+composition retains the token while its secondary is degraded/absent; the existing
+capture notices describe health and the bounded rejoin path remains unchanged.
+The admission checks and wire schema are unchanged.
 
 The additive (0.4.0) `preview` reports the preview-server availability
 (`enabled` / `port` / `bound`) so the UI can distinguish "engine up but preview

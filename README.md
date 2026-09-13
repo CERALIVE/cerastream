@@ -363,7 +363,13 @@ PiP/PbP presets and optional secondary alpha mirror the element's real property
 contract. `change-config.composition` changes layout/alpha directly on the live
 element and rebinds a changed secondary through the existing capture recovery
 path. Clients offer this only when `get-capabilities.features` contains
-`composition`, which is withheld unless `rgacompositor` passes a real READY trial.
+`composition`, which requires a real `rgacompositor` READY trial plus two distinct
+present video devices with Auto-resolvable capture formats. The inventory includes
+devices held by a stream or idle preview, just like `list-devices`; audio and
+unsupported-format rows do not count. Presence is not signal readiness. An already
+active composition keeps the token during secondary degradation and continues on
+the primary through the existing recovery path. Re-read the capability snapshot
+after inventory changes; admission and typed capture failures are unchanged.
 
 **Same-codec passthrough (Todo 16).** A compressed UVC capture whose codec matches
 the requested output can be muxed straight through with **no decoder and no encoder**

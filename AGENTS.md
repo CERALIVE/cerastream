@@ -1129,7 +1129,20 @@ NV12 DMA-BUF.
 
 The mode is RK3588-only and fail-closed. `get-capabilities.features` includes
 `"composition"` only when `graph::properties::preflight_element` drives a real
-`rgacompositor` through NULL→READY successfully; registration alone is not support.
+`rgacompositor` through NULL→READY successfully AND two distinct eligible video
+device ids are present (or a composition session is already active). Eligibility
+uses `capture_family_from_caps`, the same family resolver as `CaptureIntent::Auto`:
+audio, capless metadata nodes and unsupported media types do not count. Presence
+uses `Engine::present_devices`, shared with `list-devices`, including session-held
+and idle-preview-held libuvc devices with their retained mode ladders.
+
+The token is an offering snapshot, not a readiness or session-health verdict.
+A present receiver may have no current signal; only the capture probe establishes
+PLAYING with samples. An active composition retains the token when its secondary
+degrades or disappears, so consumers do not clear a running configuration as
+unsupported residue. Its existing degraded-input notices and bounded recovery
+remain authoritative. Re-read capabilities after inventory changes; do not cache
+the token as a permanent platform fact. No device is opened to test pair eligibility.
 A requested session without that trial returns `cerastream.params.invalid` with
 `capture_causes[].cause = "composition-unsupported"`. An unknown or duplicate
 secondary id returns `"secondary-unavailable"`.

@@ -1,12 +1,15 @@
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cerastream_core::config::Config;
 use cerastream_core::graph::{
     self, AudioCodec, EncodeSpec, LegNormalization, Overrides, PlatformProfile, SourceKind,
     VideoCodec,
 };
-use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec};
+use cerastream_core::sources::{
+    CapsSummary, DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec,
+};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::constants::COMPOSITION_FEATURE;
 use cerastream_ipc::error::{CaptureCause, EngineError};
@@ -348,6 +351,13 @@ fn composition_feature_is_emitted_only_for_an_rk3588_ready_trial() {
     assert!(!advertised_features(false, wrong_platform).contains(&COMPOSITION_FEATURE.to_string()));
 
     let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    seed_inventory(
+        &engine,
+        vec![
+            video("/dev/video0", "video/x-raw"),
+            video("/dev/video1", "image/jpeg"),
+        ],
+    );
     let capable = engine
         .capabilities_with_composition_for_test(true)
         .expect("capabilities with fake READY backend");
@@ -362,6 +372,193 @@ fn composition_feature_is_emitted_only_for_an_rk3588_ready_trial() {
         .features
         .expect("features")
         .contains(&COMPOSITION_FEATURE.to_string()));
+}
+
+fn video(id: &str, media_type: &str) -> DiscoveredDevice {
+    DiscoveredDevice::video("Capture", id).with_caps(CapsSummary {
+        media_types: vec![media_type.to_string()],
+        ..CapsSummary::default()
+    })
+}
+
+fn seed_inventory(engine: &Engine, devices: Vec<DiscoveredDevice>) {
+    let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+    let now = Instant::now();
+    for device in devices {
+        registry.observe_added(device, now);
+    }
+    registry.flush(now);
+    *engine.device_registry.lock().expect("registry lock") = registry;
+}
+
+fn composition_offered(engine: &Engine) -> bool {
+    engine
+        .capabilities_with_composition_for_test(true)
+        .expect("capabilities with successful backend trial")
+        .features
+        .expect("features")
+        .iter()
+        .any(|feature| feature == COMPOSITION_FEATURE)
+}
+
+#[test]
+fn composition_is_withheld_when_inventory_has_no_eligible_pair() {
+    // Given a working RK3588 backend but no two resolvable video IDs,
+    for inventory in [
+        vec![],
+        vec![video("/dev/video0", "video/x-raw")],
+        vec![
+            video("/dev/video0", "video/x-raw"),
+            DiscoveredDevice::audio("Onboard", "hw:0"),
+        ],
+        vec![
+            video("/dev/video0", "video/x-raw"),
+            video("/dev/video1", "video/x-vp9"),
+        ],
+        vec![
+            video("/dev/video0", "video/x-raw"),
+            DiscoveredDevice::video("Metadata", "/dev/video1"),
+        ],
+        vec![
+            video("/dev/video0", "video/x-raw"),
+            video("/dev/video0", "image/jpeg"),
+        ],
+    ] {
+        let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+        seed_inventory(&engine, inventory);
+        // When the capability report is requested, then no composition is offered.
+        assert!(
+            !composition_offered(&engine),
+            "ineligible inventory must not offer composition: {:?}",
+            engine.list_devices_result()
+        );
+    }
+}
+
+#[test]
+fn composition_is_offered_when_two_eligible_devices_are_present_without_ready_samples() {
+    // Given each Auto-resolvable family, with no current mode/sample evidence,
+    for media_type in ["video/x-raw", "image/jpeg", "video/x-h264", "video/x-h265"] {
+        let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+        seed_inventory(
+            &engine,
+            vec![
+                video("/dev/video0", "video/x-raw"),
+                video("/dev/video1", media_type),
+            ],
+        );
+        // When capabilities are read, then presence is sufficient; readiness is a later probe.
+        assert!(
+            composition_offered(&engine),
+            "resolvable family {media_type}"
+        );
+    }
+}
+
+#[test]
+fn composition_counts_session_held_devices_like_list_devices() {
+    // Given a libuvc-held camera absent from the registry and a raw peer,
+    gstreamer::init().expect("GStreamer initializes");
+    let camera = video("/dev/video1", "video/x-h264");
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    seed_inventory(&engine, vec![video("/dev/video0", "video/x-raw")]);
+    let mut session = super::Session::fake(Arc::new(StubTransport));
+    session.legs.push(super::Leg {
+        id: camera.id.clone(),
+        sink_pad: gstreamer::Pad::builder(gstreamer::PadDirection::Sink).build(),
+        elements: vec![],
+        is_capture: true,
+        held_device: Some(Box::new(camera)),
+    });
+    engine.inner.lock().session = Some(session);
+    // When both reports read presence, then the held camera counts in both.
+    assert_eq!(engine.list_devices_result().devices.len(), 2);
+    assert!(composition_offered(&engine));
+}
+
+#[test]
+fn composition_counts_idle_preview_held_devices_like_list_devices() {
+    use crate::engine::preview_leg::IdleBuildOutcome;
+    use cerastream_core::preview::{IdlePreviewPipeline, LegControl as _};
+
+    // Given an idle preview holding the second camera through the real director,
+    gstreamer::init().expect("GStreamer initializes");
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    seed_inventory(&engine, vec![video("/dev/video0", "video/x-raw")]);
+    let mut spec = graph::GraphSpec::new();
+    let source = spec.push(graph::ElementSpec::new("videotestsrc").prop("is-live", "true"));
+    let sink =
+        spec.push(graph::ElementSpec::new("appsink").named("appsink", graph::Role::ProgramSink));
+    spec.link(source, sink);
+    let pipeline = IdlePreviewPipeline::realize(&spec).expect("idle fixture");
+    let slot = std::sync::Mutex::new(Some(pipeline));
+    engine.preview_leg.set_idle_builder(Box::new(move |_| {
+        IdleBuildOutcome::Built(
+            slot.lock().expect("slot").take().expect("built once"),
+            Some(Box::new(video("/dev/video1", "video/x-h264"))),
+        )
+    }));
+    engine.preview_leg.activate(Some("/dev/video1"));
+    // When both reports read presence, then the preview-held camera counts in both.
+    assert_eq!(engine.list_devices_result().devices.len(), 2);
+    assert!(composition_offered(&engine));
+    engine.preview_leg.deactivate();
+    assert!(
+        !composition_offered(&engine),
+        "released and absent is no longer present"
+    );
+}
+
+#[test]
+fn composition_does_not_count_a_registry_and_held_duplicate_as_a_pair() {
+    // Given one eligible device reported both by discovery and a session hold,
+    gstreamer::init().expect("GStreamer initializes");
+    let camera = video("/dev/video1", "video/x-h264");
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    seed_inventory(&engine, vec![camera.clone()]);
+    let mut session = super::Session::fake(Arc::new(StubTransport));
+    session.legs.push(super::Leg {
+        id: camera.id.clone(),
+        sink_pad: gstreamer::Pad::builder(gstreamer::PadDirection::Sink).build(),
+        elements: vec![],
+        is_capture: true,
+        held_device: Some(Box::new(camera)),
+    });
+    engine.inner.lock().session = Some(session);
+    // When capabilities are read, then one ID is still only one input.
+    assert_eq!(engine.list_devices_result().devices.len(), 1);
+    assert!(!composition_offered(&engine));
+}
+
+#[test]
+fn composition_stays_offered_while_an_active_session_has_a_degraded_secondary() {
+    // Given a running composition whose secondary has physically disappeared,
+    gstreamer::init().expect("GStreamer initializes");
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    seed_inventory(&engine, vec![video("/dev/video0", "video/x-raw")]);
+    let mut session = super::Session::fake(Arc::new(StubTransport));
+    session.mode = super::SessionMode::Composition;
+    session.composition = Some(super::composition::CompositionSession::new(
+        gstreamer::ElementFactory::make("identity")
+            .build()
+            .expect("stand-in compositor"),
+        "/dev/video0".to_string(),
+        composition("/dev/video1", CompositionLayout::PipTopRight),
+    ));
+    session.degraded_inputs.push("/dev/video1".to_string());
+    engine.inner.lock().session = Some(session);
+    // When capabilities are read, then degradation does not withdraw support or clear health.
+    assert!(composition_offered(&engine));
+    assert_eq!(
+        engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .expect("active session")
+            .degraded_inputs,
+        ["/dev/video1"]
+    );
 }
 
 #[test]

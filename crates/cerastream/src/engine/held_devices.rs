@@ -98,6 +98,13 @@ impl Engine {
     /// therefore cannot see. Dropping the held ones is what made CeraUI badge a
     /// camera `Lost` while the engine was streaming from it.
     pub(crate) fn list_devices_result(&self) -> ListDevicesResult {
+        ListDevicesResult {
+            devices: map_devices(&self.present_devices()),
+        }
+    }
+
+    /// Shared presence snapshot, before current-signal/capability projection.
+    pub(super) fn present_devices(&self) -> Vec<DiscoveredDevice> {
         let present: Vec<DiscoveredDevice> = {
             let registry = self.device_registry_guard();
             registry.list().into_iter().cloned().collect()
@@ -115,9 +122,7 @@ impl Engine {
         // the camera vanished from `list-devices` for as long as its own preview
         // was on screen, and CeraUI dropped the row.
         held.extend(self.preview_leg.held_device());
-        ListDevicesResult {
-            devices: map_devices(&merge_held(present, &held)),
-        }
+        merge_held(present, &held)
     }
 }
 
