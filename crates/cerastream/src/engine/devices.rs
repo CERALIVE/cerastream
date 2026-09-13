@@ -316,8 +316,9 @@ impl Engine {
 
     fn capabilities_impl_with_composition(
         &self,
-        composition: bool,
+        composition_backend_ready: bool,
     ) -> Result<GetCapabilitiesResult, EngineError> {
+        let composition = self.composition_available(composition_backend_ready);
         let profile = cerastream_hal::profile(self.platform);
         let caps = profile.capabilities();
         let source = if self.cfg.lock().platform.hardware.is_some() {
@@ -437,6 +438,34 @@ impl Engine {
     fn pipewire_capture_available(&self) -> bool {
         let backend = self.cfg.lock().audio.backend;
         backend == AudioBackend::Pipewire && graph::audio_backend_available(backend)
+    }
+
+    fn composition_available(&self, backend_ready: bool) -> bool {
+        if self.platform != cerastream_hal::HardwareKind::Rk3588 || !backend_ready {
+            return false;
+        }
+        // A lost secondary degrades a running composition, not its support.
+        // Withdrawing the token here would invite clients to clear its config.
+        if self
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .is_some_and(|session| session.composition.is_some())
+        {
+            return true;
+        }
+        let present = self.present_devices();
+        let mut eligible = present.iter().filter(|device| {
+            device.kind == DeviceKind::Video
+                && capture_family_from_caps(&device.caps_summary).is_some()
+        });
+        // Reuse Auto's family resolver, not the wire kind's capless Camlink fallback.
+        // Presence does not assert PLAYING: no-signal/busy remain probe outcomes.
+        let Some(first) = eligible.next() else {
+            return false;
+        };
+        eligible.any(|device| device.id != first.id)
     }
 
     #[cfg(test)]
