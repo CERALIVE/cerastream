@@ -2505,6 +2505,16 @@ P7-PREFLIGHT are both DEFERRED, with the missing evidence named in the ledger.
 
 ### Detector-driven reconnect rechecks the original socket [EXISTS — host-tested]
 
+The early detector now observes cumulative peer ACK + NAK counts in addition to
+RTT and backlog. Advancing feedback resets its stale window: repeated NAKs prove
+the peer is requesting repair even when cumulative ACK progress and RTT are frozen.
+This is internal `TransportStats` metadata, not a wire-schema addition and not proof
+of media delivery. Missing, unchanged or regressed counters retain the existing
+depth/RTT detector; hard send failures retain the reconnect path. The 200-packet
+threshold and one-second deadline are unchanged. An Orange Pi H.265 reproduction
+proved the engine originated SHUTDOWN while NAKs still arrived; qualification of
+this follow-up remains pending the one-hour codec rows.
+
 The egress detector is a suspicion, not permission to close a socket later without
 checking it. `engine/transport.rs::ReconnectArm::poll` checks fresh SRT stats at
 the existing first reconnect deadline (1000 ms). Successful stats plus a known,

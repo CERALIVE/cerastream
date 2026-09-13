@@ -37,6 +37,7 @@ const LINK_DOWN_LOG_REPEAT_MS: u64 = 5_000;
 #[derive(Debug, Default)]
 pub(crate) struct SendBufferDetector {
     last_rtt_ms: f64,
+    last_peer_feedback: Option<u64>,
     stale_samples: u32,
     latched: bool,
     /// Deepest the buffer has been during the current stale-RTT run. A dead peer
@@ -46,6 +47,18 @@ pub(crate) struct SendBufferDetector {
 }
 
 impl SendBufferDetector {
+    pub(crate) fn observe_peer_feedback(&mut self, feedback: Option<u64>) {
+        if self
+            .last_peer_feedback
+            .zip(feedback)
+            .is_some_and(|(previous, current)| current > previous)
+        {
+            self.stale_samples = 0;
+            self.latched = false;
+        }
+        self.last_peer_feedback = feedback;
+    }
+
     /// Feed one 20 ms sample; `true` exactly on the sample that declares the
     /// egress down.
     pub(crate) fn observe(&mut self, snd_buf_pkts: i32, rtt_ms: f64) -> bool {
@@ -83,6 +96,7 @@ impl SendBufferDetector {
         self.latched = false;
         self.stale_samples = 0;
         self.run_peak_pkts = 0;
+        self.last_peer_feedback = None;
     }
 }
 

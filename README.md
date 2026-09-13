@@ -178,7 +178,9 @@ and the encoder bitrate is clamped to `max(target, min_kbps, 1)` at all three wr
 sites so it can never be set to 0. See `AGENTS.md §ROBUSTNESS FIXES` and
 `docs/adr/ADR-0001-transport-boundary.md §Transport lifecycle` for details.
 
-**Egress reconnect recovery (host-tested):** a detector alarm now rechecks the
+**Egress reconnect recovery (host-tested):** the early detector treats advancing
+peer ACK/NAK counters as live feedback, even when loss recovery freezes RTT and
+cumulative ACK progress. The queue threshold remains unchanged. A detector alarm rechecks the
 original socket at the existing 1000 ms reconnect deadline. If fresh SRT stats
 succeed and the send backlog has reduced, streaming resumes on that socket without
 closing it or replaying already-sent media. Dead links retain bounded reconnection.

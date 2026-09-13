@@ -75,6 +75,7 @@ fn mock_drives_through_the_transport_seam() {
         send_rate_mbps: 5.0,
         send_buf_pkts: Some(3),
         pkt_send_loss: Some(0),
+        peer_feedback_packets: None,
     });
     let cfg = TransportConfig::loopback(9000);
 

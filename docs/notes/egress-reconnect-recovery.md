@@ -123,8 +123,39 @@ unchanged (`CERASTREAM_E2E_SECS` unset).
 
 ## Outstanding item-28 measurement
 
-Capture synchronously: SRT packets on board loopback/uplink and host uplink/relay
-loopback; the first SHUTDOWN direction; detector inputs and socket state at both
-the alarm and reconnect deadline; and continuous timestamped sender telemetry.
-That evidence must identify the **initial interruption**, not merely reconfirm the
-engine's downstream close policy. It is a later board-validation step.
+The synchronized capture below settles first-close direction. The initial uplink
+packet-loss trigger and the candidate's one-hour stability remain separate questions;
+neither follows from identifying the engine as the first closer.
+
+## Peer feedback during loss recovery (2026-09-13)
+
+The subsequent Orange Pi HDMI H.265 drill settled close ordering with captures on
+engine loopback, the board uplink and the receiver host, all with zero kernel capture
+drops. The engine alarm at 08:45:42.312471 UTC preceded its loopback SHUTDOWN at
+08:45:43.317236. The same packet left the uplink at .321587 and reached the receiver
+at .322754; receiver input I/O error followed at .422355. Measured board-minus-host
+clock bounds before/after the row fit inside [-1.733, +0.227] ms. The sender's
+reconnect decision, not receiver termination, closed this session.
+
+During that terminal interval, cumulative ACK progress stopped at a missing data
+sequence, but repeated NAKs reached the engine. A frozen RTT is therefore not
+equivalent to a silent peer. The initial alarm's pause was followed by catch-up and
+another alarm. The follow-up feeds cumulative received ACK + NAK counts from the
+existing SRT stats read into the detector; an advancing count resets its stale
+window. No new socket operation, retry delay, queue threshold or wire field is added.
+Missing/unchanged/regressed counters do not reset that window. This is evidence of
+peer activity only, not a claim that outstanding media was delivered. Hard send
+failures and the original reconnect-deadline fallback remain intact.
+
+The detector regression first failed at tick 10 under a 60 ms peer-loss-report
+cadence with depth 450 and RTT 22.641 ms. A separate production-worker regression
+fails when the feedback-consumption line is removed. Existing deadline tests stay
+unchanged. The one-hour H.265/H.264 acceptance rows for this candidate are pending.
+
+Encoded-frame comparison, not an average-rate inference: the failing H.265 row had
+79 I-frames (median 188,358 B, maximum 296,792 B), while the retained prior H.264 row
+had 930 (median 51,007 B, maximum 162,894 B). Both had exactly 120-frame GOP spacing.
+The H.264 comparison is historical, not a simultaneous identical-scene control;
+larger HEVC bursts are measured, but are not by themselves proof of the initial
+packet-loss cause. The fixture has one active Ethernet uplink and establishes no
+multi-link bonding result.

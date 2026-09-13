@@ -174,6 +174,10 @@ impl SrtHandle {
                     send_rate_mbps: perf.mbpsSendRate,
                     send_buf_pkts: snd,
                     pkt_send_loss: Some(i64::from(perf.pktSndLossTotal)),
+                    peer_feedback_packets: u64::try_from(perf.pktRecvACKTotal)
+                        .ok()
+                        .zip(u64::try_from(perf.pktRecvNAKTotal).ok())
+                        .map(|(acks, naks)| acks + naks),
                 })
             }
             #[cfg(test)]
@@ -182,6 +186,7 @@ impl SrtHandle {
                 send_rate_mbps: 0.0,
                 send_buf_pkts: Some(0),
                 pkt_send_loss: Some(0),
+                peer_feedback_packets: None,
             }),
         }
     }
@@ -767,6 +772,7 @@ mod loopback_tests {
 
         let mut intervals = Vec::with_capacity(ticks);
         let mut populated = 0usize;
+        let mut peer_feedback = 0;
         let mut last = Instant::now();
         let mut next = last + Duration::from_millis(20);
         for _ in 0..ticks {
@@ -778,6 +784,7 @@ mod loopback_tests {
             intervals.push((wake - last).as_secs_f64() * 1000.0);
             last = wake;
             if let Ok(s) = tx.stats() {
+                peer_feedback = peer_feedback.max(s.peer_feedback_packets.unwrap_or(0));
                 if s.send_buf_pkts.is_some() && s.rtt_ms.is_finite() {
                     populated += 1;
                 }
@@ -789,6 +796,8 @@ mod loopback_tests {
         let sent = sender.join().unwrap();
         tx.stop();
         drop(listener);
+
+        assert!(peer_feedback > 0, "real SRT ACK feedback was not projected");
 
         if !intervals.is_empty() {
             intervals.remove(0); // drop the startup transient, like the PoC

@@ -277,6 +277,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             if let Ok(stats) = worker.transport.stats() {
                 let depth = stats.send_buf_pkts.unwrap_or(0);
                 worker.handles.snd_buf_pkts.store(depth, Ordering::Relaxed);
+                detector.observe_peer_feedback(stats.peer_feedback_packets);
                 if !reconnecting && detector.observe(depth, stats.rtt_ms) {
                     log.note_down(
                         now_ms,

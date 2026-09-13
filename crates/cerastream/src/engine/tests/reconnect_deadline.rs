@@ -6,6 +6,75 @@ use crate::engine::transport::{EgressReconnectOutcome, ReconnectArm};
 use cerastream_transport::reconnect::{ReconnectEpisode, ReconnectOutcome, ReconnectStep};
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
+#[test]
+fn peer_loss_reports_keep_a_live_recovery_from_becoming_a_backlog_alarm() {
+    // Given: the board trace's elevated, non-draining queue and frozen RTT.
+    let mut detector = SendBufferDetector::default();
+    let mut feedback = 14;
+    // When: the peer keeps requesting retransmissions at 60 ms intervals.
+    for tick in 0..60 {
+        if tick % 3 == 0 {
+            feedback += 1;
+        }
+        detector.observe_peer_feedback(Some(feedback));
+        // Then: live feedback is not an unresponsive transport, even past 1 s.
+        assert!(!detector.observe(450, 22.641), "false alarm at tick {tick}");
+    }
+}
+
+#[test]
+fn feedback_that_stops_does_not_hide_a_later_real_outage() {
+    // Given: a live peer's last known feedback counter.
+    let mut detector = SendBufferDetector::default();
+    detector.observe_peer_feedback(Some(37));
+    assert!(!detector.observe(450, 22.641));
+    // When: feedback and RTT both stop changing while backlog stays elevated.
+    let mut alarms = 0;
+    for _ in 0..=RTT_STALE_SAMPLES {
+        detector.observe_peer_feedback(Some(37));
+        alarms += usize::from(detector.observe(450, 22.641));
+    }
+    // Then: the unchanged early-outage detector still fires exactly once.
+    assert_eq!(alarms, 1);
+}
+
+#[test]
+fn the_worker_consumes_peer_feedback_before_judging_a_stale_rtt() {
+    // Given: the production worker and a deep queue with continuing peer feedback.
+    gstreamer::init().expect("host GStreamer initialization");
+    let h = super::Harness::new(true, None, None);
+    h.link.set_snd_buf_pkts(450);
+    h.link.feedback_active.store(true, Ordering::Relaxed);
+    let handle = h.spawn_worker();
+    // When: it processes more than two full stale-RTT windows.
+    let observed = super::wait_until(std::time::Duration::from_secs(3), || {
+        h.link.feedback_counter.load(Ordering::Relaxed) >= 25
+    });
+    let down = h.down.load(Ordering::Acquire);
+    let joined = h.shutdown(handle);
+    // Then: the engine neither pauses the live transport nor replaces its socket.
+    assert!(observed, "worker stopped polling during live loss recovery");
+    assert!(joined);
+    assert!(!down);
+    assert_eq!(h.link.stops(), 0);
+    assert_eq!(h.link.starts(), 0);
+}
+
+#[test]
+fn missing_or_reset_feedback_does_not_count_as_peer_progress() {
+    for feedback in [None, Some(0)] {
+        let mut detector = SendBufferDetector::default();
+        detector.observe_peer_feedback(Some(37));
+        assert!(!detector.observe(450, 22.641));
+        let mut alarms = 0;
+        for _ in 0..=RTT_STALE_SAMPLES {
+            detector.observe_peer_feedback(feedback);
+            alarms += usize::from(detector.observe(450, 22.641));
+        }
+        assert_eq!(alarms, 1);
+    }
+}
+
 struct DeadlineTransport {
     snapshot: Result<TransportStats, TransportError>,
     reads: AtomicUsize,
