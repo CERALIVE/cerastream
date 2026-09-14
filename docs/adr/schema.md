@@ -1144,7 +1144,7 @@ pinned by the bindings impl (Task 31).
 
 ## Schema version history
 
-### 0.18.0 — current-session switch targets (unpublished)
+### 0.18.0 — current-session switch targets
 
 `list-switch-targets` is an additive, post-handshake query with no required params
 (omitted, `null`, or `{}`). It does not enumerate devices or open capture hardware.
@@ -1190,12 +1190,12 @@ Bindings export the schemas and inferred `SessionSwitchTargetKind`,
 `SessionSwitchTarget`, `ListSwitchTargetsParams`, `ListSwitchTargetsResult` through
 the package root and `dist/session-switch.js`; `client.listSwitchTargets()` parses
 the response. Schema constants advance together from `0.17.0` to `0.18.0`.
-The local package is staged as **`2026.9.6-rc.0`**, not published `2026.9.5`:
-release/publish must precede any consumer pin. No local link is a valid substitute.
+Package **`2026.9.6`** carries this schema; `2026.9.5` carries `0.17.0`.
+Release/publish must precede any consumer pin. No local link is a valid substitute.
 
 | Version | Change |
 |---------|--------|
-| `0.18.0` (unpublished) | Authoritative `list-switch-targets` query and optional `active_encode.switch_targets`; producer-owned session target types and `client.listSwitchTargets()`. Existing fields/protocol unchanged. |
+| `0.18.0` (package `2026.9.6`) | Authoritative `list-switch-targets` query and optional `active_encode.switch_targets`; producer-owned session target types and `client.listSwitchTargets()`. Existing fields/protocol unchanged. |
 | `0.1.0` | Initial v1 schema: 8 methods, 7 events, 2-tier error codes, binary preview format. |
 | `0.2.0` | `get-capabilities` method (additive, not in `V1_METHODS`). |
 | `0.3.0` | `switch-audio` method + `switch.media_class` on switch event + `reload-config.audio.delay_ms` + `get-capabilities.audio_live_switch` flag + `cerastream.audio.device_not_found` Tier-1 error code. All additive; `V1_METHODS` count stays at 8. npm package `@ceralive/cerastream` bumped to `2026.6.2`. |

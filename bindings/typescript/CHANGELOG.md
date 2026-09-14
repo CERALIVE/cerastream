@@ -23,14 +23,15 @@ This package carries **two distinct version axes**; do not conflate them:
    Release candidates use a `-rc.N` pre-release suffix and publish to the npm
    `next` dist-tag; stable releases publish to `latest`.
 
-Publishing is tag-driven (`.github/workflows/publish-bindings.yml`): a
+Publishing uses `.github/workflows/publish-bindings.yml`: a
 `bindings-vYYYY.M.P[-rc.N]` tag builds, tests (incl. the live engine), guards the
-tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
-(the `@ceralive` org is not yet provisioned) the workflow performs a registry
-**dry-run** instead — the pipeline stays green and the publish becomes a one-line
-change once the org + token land.
+tarball, and runs `npm publish` through GitHub Actions OIDC trusted publishing.
+Node/npm are required for that exchange; no `NPM_TOKEN` is used. Provenance is
+disabled while the source repository is private. Manual `workflow_dispatch`
+defaults to `dry_run=true`; explicitly setting it to `false` publishes through
+the same gates without the tag-push-only CeraUI refresh notification.
 
-## Unreleased — schema 0.18.0 (candidate 2026.9.6-rc.0; no tag, no publish)
+## [2026.9.6] — 2026-09-14 — schema 0.18.0
 
 - Added `list-switch-targets` and `client.listSwitchTargets()` returning
   `{session_id?, active_input?, switch_targets: [{input_id, kind}]}`. Kind is
@@ -40,8 +41,10 @@ change once the org + token land.
   denial; passthrough/composition do not offer synthetic targets.
 - Exported the complete `session-switch` schema/type module. Rust/TS constants and
   generated conformance fixtures advance together. No existing field changed.
-- Candidate version is distinct from published 2026.9.5 to prevent an unpublished
-  local schema from impersonating the released package. Do not consume via links.
+- Promoted the unpublished `2026.9.6-rc.0` staging marker to a distinct stable
+  version. Package `2026.9.5` remains schema `0.17.0`; do not consume via links.
+- Paired with engine `2026.9.3`. This is not U6 qualification: the muxed-VUI
+  assertion for synthetic B's `2:4:7:1` is unproven and U6 remains **0/10**.
 
 ## Schema 0.17.0 (package 2026.9.5)
 

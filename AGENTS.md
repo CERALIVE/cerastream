@@ -483,9 +483,10 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
   `AV_PTS_DELTA_MAX_MS=80`, `VIDEO_GAP_MAX_MS=67`. Skips gracefully without ffprobe.
 - **Schema version**: `SCHEMA_VERSION = "0.18.0"`, synced in both `constants.rs` and
   `constants.ts` and NEVER moved on one side alone — a Rust-only stamp makes `hello`
-  advertise a version whose TS counterpart does not exist. Last published as npm
-  `2026.9.5` (schema `0.17.0`); schema `0.18.0` and candidate `2026.9.6-rc.0` are
-  unpublished session-switch additions. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
+  advertise a version whose TS counterpart does not exist. The release pair is engine
+  `2026.9.3` / npm `2026.9.6` (schema `0.18.0`), replacing npm `2026.9.5`
+  (schema `0.17.0`). Verify registry publication before consumption; a prepared
+  version is not a published artifact. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
   "Schema version history".
 
 Where to look:
@@ -501,7 +502,7 @@ Where to look:
 
 ## CAPABILITY CONTRACT [PARTIAL]
 
-**Live switchability is session truth (schema 0.18.0, unpublished).**
+**Live switchability is session truth (schema 0.18.0).**
 `engine/session_switch.rs` shares one built/linked/program-switch/state predicate
 between `list-switch-targets`, session-derived `active_encode.switch_targets`, and
 manual `switch-input` admission. Never infer this roster from `sources[]` or capture
@@ -510,8 +511,8 @@ Capture rebind completes known-ID `Lost → Probing → Standby` under the commi
 before clearing degradation or reporting recovery. Automatic selection requires
 both an existing pad and an accepted FSM transition before changing the pad or
 `Session.active`; a refused transition must never produce a promotion notice.
-Bindings are staged as `2026.9.6-rc.0`, deliberately distinct from published
-`2026.9.5`; no consumer may link this checkout to cross the publication boundary.
+Bindings version `2026.9.6` replaces the unpublished `2026.9.6-rc.0` staging marker;
+no consumer may link this checkout to cross the publication boundary.
 Synthetic A/ball is explicitly `bt709`; B/SMPTE is explicitly `2:4:7:1`. The latter
 reaches the raw encoder boundary locally, but the Rockchip plugin's missing sRGB
 transfer case still blocks muxed-VUI U6 (todo 33). No hardware qualification is
