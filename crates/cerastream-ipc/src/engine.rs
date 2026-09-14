@@ -70,6 +70,15 @@ pub trait EngineControl: Send + Sync + 'static {
         params: SwitchInputParams,
     ) -> Result<SwitchInputResult, EngineError>;
 
+    /// List built, switchable legs of the current session, never idle capabilities.
+    async fn list_switch_targets(
+        &self,
+    ) -> Result<crate::session_switch::ListSwitchTargetsResult, EngineError> {
+        Err(EngineError::Internal(
+            "list-switch-targets is not supported by this engine".to_string(),
+        ))
+    }
+
     /// Switch the active audio source by driving the live audio `fallbackswitch`
     /// `active-pad` (the Task-17 `AudioSwitchGraph`). An unknown audio id returns
     /// [`EngineError::AudioDeviceNotFound`], never the video `DeviceNotFound`.

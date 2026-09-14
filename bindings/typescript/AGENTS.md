@@ -18,12 +18,22 @@ on the wire is the contract, not any Rust type.
 and **frozen**. `connect()` + the path/exec/config helpers now drive that contract
 over a Bun-native NDJSON/UDS transport (no native deps). `NotImplementedError`
 stays exported (frozen surface) but guards nothing. npm version is CalVer
-(`2026.9.4`); the wire-schema version (`SCHEMA_VERSION`) is a separate,
+(`2026.9.6-rc.0`, unpublished); the wire-schema version (`SCHEMA_VERSION`) is a separate,
 cross-language-pinned axis — see `CHANGELOG.md` "Versioning".
 
 ## PUBLIC API SURFACE
 
-Unpublished schema 0.17.0 / package 2026.9.5 includes HDMI-RX capture causes
+Schema **0.18.0** is staged, **unpublished**, as package **2026.9.6-rc.0**.
+`session-switch.ts` exports `sessionSwitchTargetKindSchema`,
+`sessionSwitchTargetSchema`, `listSwitchTargetsParamsSchema`,
+`listSwitchTargetsResultSchema` and their inferred types through the package root
+and generated `dist/session-switch.js`. `client.listSwitchTargets()` queries the
+current graph; `activeEncodeSchema.switch_targets` preserves its optional roster.
+Missing means unknown/legacy, `[]` means no targets. Passthrough/composition must
+never derive synthetic targets from the idle catalog. Publish before consumption;
+matching package-version text is not evidence of matching installed schemas.
+
+Schema 0.17.0 / package 2026.9.5 introduced HDMI-RX capture causes
 `unsupported-format`, `interlaced-unsupported`, and `source-changed` in
 `captureCauseSchema`. No new process-error code or event topic was introduced.
 The last value identifies a source-event-triggered bounded capture renegotiation.

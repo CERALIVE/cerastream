@@ -28,6 +28,9 @@ pub struct ActiveEncode {
     /// The active input id feeding the encode, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_input: Option<String>,
+    /// Schema 0.18.0: absent means unknown/legacy; empty means no switch targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_targets: Option<Vec<crate::session_switch::SessionSwitchTarget>>,
     /// The runtime-selected decode element for a compressed capture, when transcoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoder: Option<String>,
@@ -86,6 +89,7 @@ mod tests {
             resolution: "1280x720".into(),
             framerate: 30.0,
             active_input: None,
+            switch_targets: None,
             decoder: None,
             input_codec: None,
             passthrough: None,
@@ -114,6 +118,7 @@ mod tests {
             resolution: "1920x1080".into(),
             framerate: 30.0,
             active_input: Some("video1".into()),
+            switch_targets: None,
             decoder: None,
             input_codec: Some("h265".into()),
             passthrough: Some(true),
@@ -151,6 +156,7 @@ mod tests {
             resolution: "1920x1080".into(),
             framerate: 30.0,
             active_input: Some("video0".into()),
+            switch_targets: None,
             decoder: None,
             input_codec: None,
             passthrough: Some(false),

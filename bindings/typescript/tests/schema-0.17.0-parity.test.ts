@@ -61,9 +61,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, '..', 'fixtures', 'ipc');
 
-describe('schema version is 0.17.0 in lockstep across languages', () => {
-	test('the TS constant is 0.17.0', () => {
-		expect(SCHEMA_VERSION).toBe('0.17.0');
+describe('schema version is 0.18.0 in lockstep across languages', () => {
+	test('the TS constant is 0.18.0', () => {
+		expect(SCHEMA_VERSION).toBe('0.18.0');
 	});
 
 	test('the Rust-emitted conformance manifest agrees', () => {
@@ -231,7 +231,7 @@ describe('TS Zod field set matches the Rust serde field set (0.4.0 additions)', 
 
 	test('ActiveEncode carries codec, resolution, framerate, active_input, decoder, input_codec', () => {
 		expect(Object.keys(activeEncodeSchema.shape).sort()).toEqual(
-			[...ADDED_0_4_0_FIELDS.activeEncode].sort(),
+			[...ADDED_0_4_0_FIELDS.activeEncode, 'switch_targets'].sort(),
 		);
 		expect(Object.keys(statusEventSchema.shape)).toContain('active_encode');
 	});

@@ -86,6 +86,15 @@ systemd-owned service — the client connects to it and never spawns it.
 
 ## Versioning
 
+Unpublished candidate **2026.9.6-rc.0 / schema 0.18.0** adds
+`client.listSwitchTargets()` and optional `active_encode.switch_targets`.
+Targets are `{input_id, kind: "capture"|"synthetic"|"network"}`; the query returns
+`{session_id?, active_input?, switch_targets: [...]}`. They describe built live
+legs, not idle capabilities; passthrough/composition explicitly return `[]`.
+Import `SessionSwitchTarget` and `ListSwitchTargetsResult` from this package,
+never shadow the wire types. Re-query before switching and handle refusal; the
+snapshot does not reserve a leg. Release/publish must happen before consumption.
+
 Two independent version axes. The **wire-schema version** (`PROTOCOL_VERSION` +
 `SCHEMA_VERSION`) is pinned cross-language with the engine and is additive-only
 within `cerastream-ipc/1`. The **npm package version** is CalVer

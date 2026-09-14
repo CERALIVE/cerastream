@@ -35,6 +35,7 @@ impl Session {
             resolution: self.encode_resolution.clone(),
             framerate: self.encode_framerate,
             active_input: Some(self.active.clone()),
+            switch_targets: Some(self.switch_targets()),
             decoder: self.encode_decoder.clone(),
             input_codec: self.input_codec.lock().clone(),
             passthrough: Some(self.is_passthrough()),

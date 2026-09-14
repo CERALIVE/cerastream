@@ -904,6 +904,7 @@ export const activeEncodeSchema = z.object({
   resolution: z.string(),                 // "WxH" pixels in effect, e.g. "1920x1080"
   framerate: z.number(),                  // fps in effect, e.g. 29.97
   active_input: z.string().optional(),    // active input id feeding the encode
+  switch_targets: z.array(sessionSwitchTargetSchema).optional(),
   decoder: z.string().optional(),         // runtime-selected decode element when transcoding
   input_codec: z.string().optional(),     // incoming pre-decode codec token: "h264"/"h265"/"mjpeg"
   passthrough: z.boolean().optional(),    // additive (0.5.0): true when a same-codec passthrough graph is live (no decode/re-encode)
@@ -1143,8 +1144,58 @@ pinned by the bindings impl (Task 31).
 
 ## Schema version history
 
+### 0.18.0 — current-session switch targets (unpublished)
+
+`list-switch-targets` is an additive, post-handshake query with no required params
+(omitted, `null`, or `{}`). It does not enumerate devices or open capture hardware.
+The result is:
+
+```ts
+export const sessionSwitchTargetKindSchema = z.enum(["capture", "synthetic", "network"]);
+export const sessionSwitchTargetSchema = z.object({
+  input_id: z.string(),
+  kind: sessionSwitchTargetKindSchema,
+});
+export const listSwitchTargetsResultSchema = z.object({
+  session_id: z.string().optional(),
+  active_input: z.string().optional(),
+  switch_targets: z.array(sessionSwitchTargetSchema),
+});
+```
+
+`input_id` is the exact `switch-input.input_id`, not a pipeline id or a persisted
+device identity. Targets include the active leg. They are built session legs with
+a linked sink pad owned by the session's program switch and accepted by its switch
+state machine. Degraded/unbuilt/disconnected legs are excluded; successful rebind
+restores them. Capture discovery and the idle `sources[]` catalog confer no live
+switchability. Passthrough and composition have no program switch and return `[]`,
+even when idle capabilities contain `test`. Idle returns only `{"switch_targets":[]}`;
+a session also returns its existing identity and active-input report.
+
+Session-derived `active_encode` reports gain optional `switch_targets` with the
+same item schema. Absence means legacy/unknown, **not** an empty roster; current
+session reports explicitly emit `[]` for non-switching topologies. A provisional
+network-codec announcement may omit the roster; the fresh query remains authoritative.
+No existing field is changed, no event topic is added, and `V1_METHODS` remains eight.
+
+The query is a snapshot, not a reservation: a target can disappear between query
+and mutation, so the actuator applies the same admission predicate under the engine
+mutex and refuses stale targets with `cerastream.device.not_found`. The unchanged
+`switch-input` request has no session-generation guard; a consumer must discard a
+cached roster on session change and handle refusal. Neither roster nor switch ACK
+is proof of frame delivery or encoded VUI. See
+[`session switching and synthetic colour`](../notes/session-switch-targets.md).
+
+Bindings export the schemas and inferred `SessionSwitchTargetKind`,
+`SessionSwitchTarget`, `ListSwitchTargetsParams`, `ListSwitchTargetsResult` through
+the package root and `dist/session-switch.js`; `client.listSwitchTargets()` parses
+the response. Schema constants advance together from `0.17.0` to `0.18.0`.
+The local package is staged as **`2026.9.6-rc.0`**, not published `2026.9.5`:
+release/publish must precede any consumer pin. No local link is a valid substitute.
+
 | Version | Change |
 |---------|--------|
+| `0.18.0` (unpublished) | Authoritative `list-switch-targets` query and optional `active_encode.switch_targets`; producer-owned session target types and `client.listSwitchTargets()`. Existing fields/protocol unchanged. |
 | `0.1.0` | Initial v1 schema: 8 methods, 7 events, 2-tier error codes, binary preview format. |
 | `0.2.0` | `get-capabilities` method (additive, not in `V1_METHODS`). |
 | `0.3.0` | `switch-audio` method + `switch.media_class` on switch event + `reload-config.audio.delay_ms` + `get-capabilities.audio_live_switch` flag + `cerastream.audio.device_not_found` Tier-1 error code. All additive; `V1_METHODS` count stays at 8. npm package `@ceralive/cerastream` bumped to `2026.6.2`. |

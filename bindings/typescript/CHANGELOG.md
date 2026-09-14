@@ -30,7 +30,20 @@ tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
 **dry-run** instead — the pipeline stays green and the publish becomes a one-line
 change once the org + token land.
 
-## Unreleased — schema 0.17.0 (package staged at 2026.9.5; no tag, no publish)
+## Unreleased — schema 0.18.0 (candidate 2026.9.6-rc.0; no tag, no publish)
+
+- Added `list-switch-targets` and `client.listSwitchTargets()` returning
+  `{session_id?, active_input?, switch_targets: [{input_id, kind}]}`. Kind is
+  `capture`, `synthetic`, or `network`; the ids address existing `switch-input`.
+- Added optional `activeEncodeSchema.switch_targets` with the same producer-owned
+  `SessionSwitchTarget` type. Absence is unknown/legacy, empty is an explicit
+  denial; passthrough/composition do not offer synthetic targets.
+- Exported the complete `session-switch` schema/type module. Rust/TS constants and
+  generated conformance fixtures advance together. No existing field changed.
+- Candidate version is distinct from published 2026.9.5 to prevent an unpublished
+  local schema from impersonating the released package. Do not consume via links.
+
+## Schema 0.17.0 (package 2026.9.5)
 
 - HDMI-RX capture causes: `unsupported-format` (including NV24),
   `interlaced-unsupported`, and `source-changed` on the existing start-error and

@@ -32,10 +32,18 @@ import {
 	switchAudioResultSchema,
 	V1_METHODS,
 } from '../src/messages.js';
+import {
+	listSwitchTargetsParamsSchema,
+	listSwitchTargetsResultSchema,
+} from '../src/session-switch.js';
 
 // Additive methods (post-V1, deliberately outside the frozen requestSchemas
 // count — mirrors get-capabilities). Their conformance fixtures resolve here.
 const additiveMethodSchemas: Record<string, { params: z.ZodTypeAny; result: z.ZodTypeAny }> = {
+	'list-switch-targets': {
+		params: listSwitchTargetsParamsSchema,
+		result: listSwitchTargetsResultSchema,
+	},
 	'switch-audio': {
 		params: switchAudioParamsSchema,
 		result: switchAudioResultSchema,
@@ -117,7 +125,7 @@ describe('Rust IPC fixtures conform to the TS Zod contract', () => {
 		expect(manifest.protocol).toBe('cerastream-ipc/1');
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
 		// 2 hello + 25 method (12×2 + 1 get-capabilities result) + 9 events + 3 envelopes.
-		expect(manifest.fixtures.length).toBe(39);
+		expect(manifest.fixtures.length).toBe(41);
 	});
 
 	test('every fixture parses against its schema and re-encodes stably', () => {
