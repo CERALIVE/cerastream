@@ -86,7 +86,7 @@ systemd-owned service — the client connects to it and never spawns it.
 
 ## Versioning
 
-Unpublished candidate **2026.9.6-rc.0 / schema 0.18.0** adds
+Version **2026.9.6 / schema 0.18.0** adds
 `client.listSwitchTargets()` and optional `active_encode.switch_targets`.
 Targets are `{input_id, kind: "capture"|"synthetic"|"network"}`; the query returns
 `{session_id?, active_input?, switch_targets: [...]}`. They describe built live

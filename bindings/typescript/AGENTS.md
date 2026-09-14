@@ -18,12 +18,12 @@ on the wire is the contract, not any Rust type.
 and **frozen**. `connect()` + the path/exec/config helpers now drive that contract
 over a Bun-native NDJSON/UDS transport (no native deps). `NotImplementedError`
 stays exported (frozen surface) but guards nothing. npm version is CalVer
-(`2026.9.6-rc.0`, unpublished); the wire-schema version (`SCHEMA_VERSION`) is a separate,
+(`2026.9.6`); the wire-schema version (`SCHEMA_VERSION`) is a separate,
 cross-language-pinned axis — see `CHANGELOG.md` "Versioning".
 
 ## PUBLIC API SURFACE
 
-Schema **0.18.0** is staged, **unpublished**, as package **2026.9.6-rc.0**.
+Schema **0.18.0** belongs to package **2026.9.6** (engine release **2026.9.3**).
 `session-switch.ts` exports `sessionSwitchTargetKindSchema`,
 `sessionSwitchTargetSchema`, `listSwitchTargetsParamsSchema`,
 `listSwitchTargetsResultSchema` and their inferred types through the package root

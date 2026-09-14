@@ -24,7 +24,7 @@ file is the F1 audit reference.
 | Export | Kind | Value / Type |
 |--------|------|--------------|
 | `PROTOCOL_VERSION` | const | `"cerastream-ipc/1"` |
-| `SCHEMA_VERSION` | const | `"0.18.0"` (unpublished candidate) |
+| `SCHEMA_VERSION` | const | `"0.18.0"` (package `2026.9.6`) |
 | `COMPOSITION_FEATURE` | const | `"composition"` (catalog token; gate on the engine response) |
 | `DEFAULT_IPC_DIR` | const | `"/run/cerastream"` |
 | `IPC_DIR_ENV` | const | `"CERASTREAM_IPC_DIR"` |
