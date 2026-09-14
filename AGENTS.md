@@ -506,6 +506,10 @@ Where to look:
 between `list-switch-targets`, session-derived `active_encode.switch_targets`, and
 manual `switch-input` admission. Never infer this roster from `sources[]` or capture
 discovery. Passthrough/composition return `[]`; absent roster means legacy/unknown.
+Capture rebind completes known-ID `Lost → Probing → Standby` under the commit lock
+before clearing degradation or reporting recovery. Automatic selection requires
+both an existing pad and an accepted FSM transition before changing the pad or
+`Session.active`; a refused transition must never produce a promotion notice.
 Bindings are staged as `2026.9.6-rc.0`, deliberately distinct from published
 `2026.9.5`; no consumer may link this checkout to cross the publication boundary.
 Synthetic A/ball is explicitly `bt709`; B/SMPTE is explicitly `2:4:7:1`. The latter

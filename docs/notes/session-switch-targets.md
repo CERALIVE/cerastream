@@ -19,6 +19,14 @@ removed. Recovery becomes visible only after the existing rebind commits the new
 leg. Querying never probes, realizes or invents a leg. Snapshot freshness does not
 reserve a target or fence a future session; callers still handle switch refusal.
 
+Same-ID capture recovery completes `Lost → Probing → Standby` under the commit
+lock before the leg is recorded recovered or promoted. The earlier implementation
+stopped at `Probing` yet changed the actual active pad, excluding the active capture
+from its own roster. Recovery now checks the transition result before committing
+the leg; refusal discards the attempted leg without clearing degradation or
+announcing success. Automatic selection checks pad existence and FSM acceptance
+before changing the pad or reported active input. The roster gate is unchanged.
+
 The consumer-facing names `switch_targets` and `list-switch-targets` are retained.
 The complete item shape is deliberately small and stated above; an inherited
 consumer expecting other fields must reconcile against these published types,
@@ -103,3 +111,39 @@ Unix-socket path-length error caused by the chosen temporary directory; the next
 run caught the stale `hello` schema-version snapshot. The final run uses a short,
 unique temporary directory, the original test bounds, and a snapshot regenerated
 through `UPDATE_FIXTURES=1`. No existing assertion was removed or weakened.
+
+### Same-ID recovery correction (2026-09-14)
+
+Four added hardware-free regressions failed against the reviewed implementation:
+both active and standby recovery observed `Some(Probing)` with
+`DeviceNotFound("usb")`; automatic selection moved the reported active input
+despite FSM refusal; a rejected recovery transition still cleared degradation.
+After the correction all **37 capture-resilience tests pass**, with no ignores.
+The recovery cases check the query, serialized status roster, active selection,
+FSM state and actual manual-switch admission/pad selection.
+
+Final correction gate (full-duration, completed 2026-09-14):
+
+| Gate | Result |
+|---|---|
+| `cargo test --workspace` | **1,335 passed / 0 failed / 8 ignored**; 70 summaries, cross-checked against individual rows |
+| Full-duration SRT e2e | **61.99 s**, pass |
+| Binding `bun test` | **172 passed / 0 failed**, **638 assertions**, 12 files |
+| Format, workspace all-target Clippy `-D warnings`, production unwrap audit | exit 0 |
+| IPC echo-server build, frozen binding install, binding lint/typecheck/build | exit 0 |
+| Changed Rust files, LSP error diagnostics | none |
+
+This is four additional passing tests against the reviewed 1,331-test baseline,
+with all eight existing ignores unchanged. Earlier attempts are not counted: the
+first caught an unused production helper after changing the automatic pad lookup;
+the next used a delayed detached launch and was terminated by the terminal harness
+during e2e, with no workspace exit result. The final direct-detached run completed every
+gate, with the full soak duration and no assertion changes. Runtime: Cargo 1.97.1,
+Bun 1.4.2; the inherited package-manager pin was not edited.
+
+The separate plugin candidate `fix/srgb-transfer-vui` at `7e2e5f5` reportedly maps
+GStreamer sRGB transfer **7** to H.26x transfer **13**, with independently parsed
+real MPP SPS output showing transfer 13 / matrix 6. This is supplied sibling-lane
+evidence, not a new measurement here, and does not replace the muxed-output/UI
+board gate above. The original blocker record and `2:4:7:1` vector are retained;
+U6 remains **0/10**, with publication and consumer integration still pending.

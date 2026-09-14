@@ -386,7 +386,10 @@ PASSTHROUGH`.
 
 `list-switch-targets` and `active_encode.switch_targets` report already-built
 session legs, independently of capture discovery and idle capabilities. Passthrough
-and composition explicitly report no program-switch targets. Schema **0.18.0** is
+and composition explicitly report no program-switch targets. A rebuilt capture
+completes its recovery FSM transition before returning to the roster; automatic
+promotion never changes the pad or reports a selection the FSM refused.
+Schema **0.18.0** is
 unpublished; bindings are staged as **2026.9.6-rc.0** and must publish before a
 consumer uses them. Synthetic `a`/`b` legs now carry explicit `bt709`/`2:4:7:1`
 colour respectively. The Rockchip encoder's missing sRGB transfer mapping still
