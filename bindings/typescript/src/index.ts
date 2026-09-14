@@ -11,4 +11,5 @@ export * from './errors.js';
 export * from './events.js';
 export * from './messages.js';
 export * from './paths.js';
+export * from './session-switch.js';
 export * from './types.js';

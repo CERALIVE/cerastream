@@ -384,6 +384,18 @@ PASSTHROUGH`.
 
 ## Sources & device discovery
 
+`list-switch-targets` and `active_encode.switch_targets` report already-built
+session legs, independently of capture discovery and idle capabilities. Passthrough
+and composition explicitly report no program-switch targets. A rebuilt capture
+completes its recovery FSM transition before returning to the roster; automatic
+promotion never changes the pad or reports a selection the FSM refused.
+Schema **0.18.0** is
+unpublished; bindings are staged as **2026.9.6-rc.0** and must publish before a
+consumer uses them. Synthetic `a`/`b` legs now carry explicit `bt709`/`2:4:7:1`
+colour respectively. The Rockchip encoder's missing sRGB transfer mapping still
+blocks the muxed-VUI assertion; this is not a U6 pass. See
+[`session switching and colour limits`](docs/notes/session-switch-targets.md).
+
 RK3588 HDMI-RX builds capture caps from **queried source dimensions and rate**,
 with pixel format, field mode and color metadata read from the node. The read-only
 preflight accepts stale applied dimensions (including the boot-time VGA default);

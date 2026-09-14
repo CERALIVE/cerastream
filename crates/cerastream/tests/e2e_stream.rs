@@ -30,6 +30,18 @@ fn is_status(e: &Value, state: &str) -> bool {
         && e.get("state").and_then(Value::as_str) == Some(state)
 }
 
+fn synthetic_roster(client: &mut IpcClient) -> Value {
+    let response = client.call("list-switch-targets", None);
+    assert_eq!(
+        response["result"]["switch_targets"],
+        json!([
+            {"input_id": "a", "kind": "synthetic"},
+            {"input_id": "b", "kind": "synthetic"}
+        ])
+    );
+    response["result"].clone()
+}
+
 #[test]
 fn e2e_lifecycle_stream_bitrate_switch_stop_clean() {
     let secs = soak_secs(SOAK_FULL_SECS);
@@ -68,6 +80,8 @@ fn e2e_lifecycle_stream_bitrate_switch_stop_clean() {
     );
     let sub = client.subscribe();
     assert!(sub["result"]["subscribed"].is_array(), "subscribe: {sub}");
+    let idle_targets = client.call("list-switch-targets", None);
+    assert_eq!(idle_targets["result"], json!({"switch_targets": []}));
 
     let started = client.call(
         "start",
@@ -78,6 +92,13 @@ fn e2e_lifecycle_stream_bitrate_switch_stop_clean() {
         })),
     );
     assert_eq!(started["result"]["state"], "streaming", "start: {started}");
+    let targets = synthetic_roster(&mut client);
+    assert_eq!(targets["session_id"], started["result"]["session_id"]);
+    let rejected = client.call("switch-input", Some(json!({"input_id": "test"})));
+    assert_eq!(
+        rejected["error"]["data"]["code"],
+        "cerastream.device.not_found"
+    );
 
     // The received file must start growing — real SRT egress is flowing.
     let mut grew = false;
@@ -114,6 +135,9 @@ fn e2e_lifecycle_stream_bitrate_switch_stop_clean() {
         switched["result"]["active_input"], FALLBACK_LEG_B_ID,
         "switch-input: {switched}"
     );
+    let after_switch = synthetic_roster(&mut client);
+    assert_eq!(after_switch["active_input"], "b");
+    assert_eq!(after_switch["session_id"], targets["session_id"]);
 
     let elapsed = 2; // seconds consumed above by the set-bitrate settle
     let remaining = secs.saturating_sub(elapsed + 1);
@@ -121,6 +145,10 @@ fn e2e_lifecycle_stream_bitrate_switch_stop_clean() {
 
     let stopped = client.call("stop", None);
     assert_eq!(stopped["result"]["state"], "idle", "stop: {stopped}");
+    assert_eq!(
+        client.call("list-switch-targets", None)["result"],
+        json!({"switch_targets": []})
+    );
     std::thread::sleep(Duration::from_millis(300));
 
     // --- Event ordering ---

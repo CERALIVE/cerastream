@@ -487,6 +487,7 @@ mod tests {
                 resolution: "1920x1080".into(),
                 framerate: 29.97,
                 active_input: Some("video0".into()),
+                switch_targets: None,
                 decoder: Some("mppvideodec".into()),
                 input_codec: Some("h264".into()),
                 passthrough: None,

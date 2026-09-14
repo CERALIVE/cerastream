@@ -30,6 +30,7 @@ use cerastream_core::graph::{
     self, Framerate, LegNormalization, Overrides, Resolution, SourceKind, VideoCodec,
 };
 use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec};
+use cerastream_core::switching::SourceState;
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{CaptureCause, EngineError, ProcessErrorCode};
@@ -710,6 +711,205 @@ fn same_id_rejoin_repromotes_to_active() {
         let _ = session.pipeline.set_state(gst::State::Null);
         session.teardown();
     }
+}
+
+#[tokio::test]
+async fn same_id_recovery_restores_active_roster_status_and_admission() {
+    assert_same_id_recovery("usb", SourceState::Active).await;
+}
+
+#[tokio::test]
+async fn same_id_recovery_restores_standby_roster_status_and_admission() {
+    assert_same_id_recovery("peer", SourceState::Standby).await;
+}
+
+async fn assert_same_id_recovery(initial_active: &str, recovered_state: SourceState) {
+    // Given two built capture legs, with USB either active or on standby.
+    gst::init().expect("GStreamer");
+    let devices = vec![
+        DiscoveredDevice::video("USB Capture", "usb"),
+        DiscoveredDevice::video("Other Capture", "peer"),
+    ];
+    let (engine, _) = streaming_engine(devices.clone());
+    engine
+        .switch_input(SwitchInputParams {
+            input_id: initial_active.into(),
+            mode: InputMode::Manual,
+        })
+        .await
+        .expect("initial operator selection");
+    let before = engine.list_switch_targets().await.unwrap();
+
+    *engine.device_registry.lock().unwrap() = registry(vec![devices[1].clone()]);
+    engine.capture_rebind_tick();
+    let lost = engine.list_switch_targets().await.unwrap();
+    assert!(!lost.switch_targets.iter().any(|t| t.input_id == "usb"));
+    assert!(matches!(
+        engine.switch_input(SwitchInputParams {
+            input_id: "usb".into(), mode: InputMode::Manual,
+        }).await,
+        Err(EngineError::DeviceNotFound(id)) if id == "usb"
+    ));
+
+    // When the same device ID returns through the production rebind tick.
+    *engine.device_registry.lock().unwrap() = registry(devices);
+    engine.capture_rebind_tick();
+    let recovered = engine.list_switch_targets().await.unwrap();
+    let (status, state) = {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert!(session.leg_pad("usb").unwrap().is_linked());
+        assert!(!session.degraded_inputs.iter().any(|id| id == "usb"));
+        assert_eq!(
+            session
+                .switch
+                .as_ref()
+                .unwrap()
+                .property::<Option<gst::Pad>>("active-pad"),
+            session.leg_pad(initial_active).cloned(),
+        );
+        (
+            serde_json::to_value(session.active_encode()).unwrap(),
+            session.switch_engine.state("usb"),
+        )
+    };
+    let admission = engine
+        .switch_input(SwitchInputParams {
+            input_id: "usb".into(),
+            mode: InputMode::Manual,
+        })
+        .await;
+    let (selected, selected_state, selected_pad) = {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        (
+            session.active.clone(),
+            session.switch_engine.state("usb"),
+            session
+                .switch
+                .as_ref()
+                .unwrap()
+                .property::<Option<gst::Pad>>("active-pad")
+                == session.leg_pad("usb").cloned(),
+        )
+    };
+    engine.shutdown().await;
+
+    // Then query, serialized status, FSM and actual admission agree on the rebuilt leg.
+    let expected = serde_json::json!([
+        {"input_id": "peer", "kind": "capture"},
+        {"input_id": "a", "kind": "synthetic"},
+        {"input_id": "b", "kind": "synthetic"},
+        {"input_id": "usb", "kind": "capture"},
+    ]);
+    assert_eq!(
+        serde_json::to_value(&recovered.switch_targets).unwrap(),
+        expected,
+        "recovered FSM={state:?}, admission={admission:?}"
+    );
+    assert_eq!(recovered.session_id, before.session_id);
+    assert_eq!(recovered.active_input.as_deref(), Some(initial_active));
+    assert_eq!(status["active_input"], initial_active);
+    assert_eq!(status["switch_targets"], expected);
+    assert_eq!(state, Some(recovered_state));
+    assert_eq!(
+        admission
+            .expect("recovered target is admitted")
+            .active_input,
+        "usb"
+    );
+    assert_eq!(selected, "usb");
+    assert_eq!(selected_state, Some(SourceState::Active));
+    assert!(selected_pad, "switch-input selects the recovered pad");
+}
+
+#[tokio::test]
+async fn automatic_selection_does_not_move_the_pad_when_fsm_refuses() {
+    // Given a built first leg whose FSM is still probing, and another active leg.
+    gst::init().expect("GStreamer");
+    let (engine, _) = streaming_engine(vec![DiscoveredDevice::video("USB Capture", "usb")]);
+    engine
+        .switch_input(SwitchInputParams {
+            input_id: "b".into(),
+            mode: InputMode::Manual,
+        })
+        .await
+        .unwrap();
+    let (active, fsm_active, pad) = {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.switch_engine.source_lost("usb").unwrap();
+        session.switch_engine.source_reattached("usb").unwrap();
+
+        // When automatic failover tries that ineligible first leg.
+        session.repoint_active_to_first_leg();
+        (
+            session.active.clone(),
+            session.switch_engine.active().map(str::to_owned),
+            session
+                .switch
+                .as_ref()
+                .unwrap()
+                .property::<Option<gst::Pad>>("active-pad")
+                == session.leg_pad("b").cloned(),
+        )
+    };
+    engine.shutdown().await;
+    // Then neither the physical pad nor the reported selection bypasses the FSM.
+    assert_eq!(active, "b");
+    assert_eq!(fsm_active.as_deref(), Some("b"));
+    assert!(pad);
+}
+
+#[test]
+fn rejected_recovery_transition_keeps_the_leg_degraded_without_success_notices() {
+    // Given a returning capture whose FSM changed while its probe was unlocked.
+    gst::init().expect("GStreamer");
+    let device = DiscoveredDevice::video("USB Capture", "usb");
+    let (engine, mut rx) = streaming_engine(vec![device.clone()]);
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    engine.capture_rebind_tick();
+    drain_error_reasons(&mut rx);
+    let inner = Arc::clone(&engine.inner);
+    engine.set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+        let leg = realize_fake_playable(pipeline, switch, id, index)?;
+        inner
+            .lock()
+            .session
+            .as_mut()
+            .unwrap()
+            .switch_engine
+            .source_reattached(id)
+            .unwrap();
+        Ok(Some(leg))
+    }));
+
+    // When commit cannot perform the expected Lost -> Probing transition.
+    *engine.device_registry.lock().unwrap() = registry(vec![device]);
+    engine.capture_rebind_tick();
+    let (degraded, built, attempts) = {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        (
+            session.degraded_inputs.clone(),
+            session.leg_pad("usb").is_some(),
+            session
+                .rebind
+                .as_ref()
+                .unwrap()
+                .attempts
+                .get("usb")
+                .copied(),
+        )
+    };
+    let notices = drain_error_reasons(&mut rx);
+    teardown_live_session(&engine);
+
+    // Then the attempted leg is discarded, not reported as recovered or promoted.
+    assert_eq!(degraded, ["usb"]);
+    assert!(!built);
+    assert_eq!(attempts, Some(1));
+    assert!(notices.is_empty(), "no recovery success: {notices:?}");
 }
 
 /// Todo 36: a renumbered replug — the operator's source returns under a NEW engine

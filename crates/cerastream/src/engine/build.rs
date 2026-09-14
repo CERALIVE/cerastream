@@ -226,6 +226,7 @@ impl Engine {
                         resolution: encode_resolution.clone(),
                         framerate: encode_framerate,
                         active_input: Some(net_active),
+                        switch_targets: None,
                         decoder: None,
                         input_codec: None,
                         passthrough: Some(false),
@@ -300,11 +301,13 @@ impl Engine {
                         .collect(),
                 ));
             }
-            for (id, pattern) in [LEG_A, LEG_B] {
+            for ((id, pattern), colorimetry) in [(LEG_A, "bt709"), (LEG_B, "2:4:7:1")] {
+                let mut synthetic_caps = caps.clone();
+                synthetic_caps.make_mut().set("colorimetry", colorimetry);
                 let pad = build_leg(
                     &pipeline,
                     &switch,
-                    &caps,
+                    &synthetic_caps,
                     legs.len(),
                     pattern,
                     self.platform,

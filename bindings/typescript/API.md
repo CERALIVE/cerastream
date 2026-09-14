@@ -24,7 +24,7 @@ file is the F1 audit reference.
 | Export | Kind | Value / Type |
 |--------|------|--------------|
 | `PROTOCOL_VERSION` | const | `"cerastream-ipc/1"` |
-| `SCHEMA_VERSION` | const | `"0.16.0"` |
+| `SCHEMA_VERSION` | const | `"0.18.0"` (unpublished candidate) |
 | `COMPOSITION_FEATURE` | const | `"composition"` (catalog token; gate on the engine response) |
 | `DEFAULT_IPC_DIR` | const | `"/run/cerastream"` |
 | `IPC_DIR_ENV` | const | `"CERASTREAM_IPC_DIR"` |
@@ -38,6 +38,19 @@ file is the F1 audit reference.
 | `DEFAULT_MAX_BITRATE` | const | `6000` (kbps) |
 | `DEFAULT_SRT_LATENCY` | const | `2000` (ms) |
 | `DEFAULT_BALANCER` | const | `"adaptive"` |
+
+## `session-switch.ts` (0.18.0, additive)
+
+| Export | Kind | Contract |
+|--------|------|----------|
+| `sessionSwitchTargetKindSchema` / `SessionSwitchTargetKind` | schema / inferred type | `capture` / `synthetic` / `network` |
+| `sessionSwitchTargetSchema` / `SessionSwitchTarget` | schema / inferred type | `{input_id, kind}` |
+| `listSwitchTargetsParamsSchema` / `ListSwitchTargetsParams` | schema / inferred type | `{}` |
+| `listSwitchTargetsResultSchema` / `ListSwitchTargetsResult` | schema / inferred type | `{session_id?, active_input?, switch_targets[]}` |
+
+`CerastreamClient.listSwitchTargets()` returns `Promise<ListSwitchTargetsResult>`.
+`ActiveEncode.switch_targets` is optional; absent is unknown, `[]` is explicit.
+Both root exports and `dist/session-switch.js` are generated from this module.
 
 ## `errors.ts`
 

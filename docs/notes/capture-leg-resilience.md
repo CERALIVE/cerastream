@@ -135,6 +135,20 @@ parallel mechanism):
   the live switch, under a bounded per-device attempt budget so a device that
   flaps on the edge of readiness can never spin the loop.
 
+The commit lock also covers the completed recovery transition. A known ID passes
+`Lost → Probing → Standby`; a new ID passes `add_source → pre_rolled` to reach the
+same standby state. Only then is the realized leg committed, degradation cleared,
+and recovery announced. A rejected transition discards the attempted leg, consumes
+one rebind attempt and emits no recovery/promotion success. Automatic selection
+requires an existing program-switch pad and FSM acceptance before either the
+real pad or `Session.active` changes. The session roster predicate stays strict:
+`Probing` is not a recovered standby.
+
+Hardware-free regressions in `engine/tests/capture_resilience.rs` exercise active
+and standby same-ID return through the production tick, query, serialized
+`active_encode`, and actual `switch-input`; two negative tests pin refused
+automatic selection and a rejected recovery commit after an unlocked probe.
+
 ### 4. Degraded state is visible — no silent frame-freeze
 
 The degrade path is never silent:

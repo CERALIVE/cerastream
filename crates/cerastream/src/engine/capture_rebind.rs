@@ -499,6 +499,22 @@ impl Engine {
             }
             return notices;
         };
+        let attached = if session.switch_engine.state(&job.device.id).is_some() {
+            session.switch_engine.source_reattached(&job.device.id)
+        } else {
+            session.switch_engine.add_source(&job.device.id)
+        };
+        // The playable probe authorizes pre-roll for known IDs as well as new ones.
+        if let Err(error) = attached.and_then(|_| session.switch_engine.pre_rolled(&job.device.id))
+        {
+            eprintln!("capture rebind FSM refused '{}': {error}", job.device.id);
+            if let Some(ctx) = session.rebind.as_mut() {
+                *ctx.attempts.entry(job.route_id.clone()).or_insert(0) += 1;
+            }
+            drop(inner);
+            discard_realized_leg(&job.pipeline, &job.target, Some(leg));
+            return notices;
+        }
         session.legs.push(Leg {
             id: job.device.id.clone(),
             sink_pad: leg.sink_pad,
@@ -509,14 +525,6 @@ impl Engine {
         session
             .capture_targets
             .insert(job.device.id.clone(), job.target.clone());
-        if session.switch_engine.state(&job.device.id).is_some() {
-            let _ = session.switch_engine.source_reattached(&job.device.id);
-        } else {
-            let _ = session
-                .switch_engine
-                .add_source(&job.device.id)
-                .and_then(|_| session.switch_engine.pre_rolled(&job.device.id));
-        }
         session.degraded_inputs.retain(|d| d != &job.device.id);
         session.degraded_inputs.retain(|d| d != &job.route_id);
         if let Some(ctx) = session.rebind.as_mut() {
@@ -587,13 +595,18 @@ impl Session {
 
     /// The single active-pad actuator both the degrade fail-over and the
     /// operator-source re-promotion route through.
-    fn set_active_leg(&mut self, id: &str) {
+    fn set_active_leg(&mut self, id: &str) -> bool {
         let pad = self.leg_pad(id).cloned();
-        if let (Some(switch), Some(pad)) = (&self.switch, pad) {
-            switch.set_property("active-pad", &pad);
+        let (Some(switch), Some(pad)) = (&self.switch, pad) else {
+            return false;
+        };
+        if let Err(error) = self.switch_engine.switch_to(id) {
+            eprintln!("capture automatic switch refused '{id}': {error}");
+            return false;
         }
-        let _ = self.switch_engine.switch_to(id);
+        switch.set_property("active-pad", &pad);
         self.active = id.to_string();
+        true
     }
 
     /// Record an operator `switch-input` as the new intended active source (a
@@ -618,7 +631,9 @@ impl Session {
         if self.active == device.id || !intent.matches(&device.id, sid.as_deref()) {
             return false;
         }
-        self.set_active_leg(&device.id);
+        if !self.set_active_leg(&device.id) {
+            return false;
+        }
         if let Some(ctx) = self.rebind.as_mut() {
             ctx.operator_active = Some(ActiveIntent {
                 id: device.id.clone(),

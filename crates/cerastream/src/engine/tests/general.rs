@@ -394,6 +394,7 @@ fn streaming_status_carries_active_encode_payload() {
         resolution: "1920x1080".to_string(),
         framerate: 29.97,
         active_input: Some("b".to_string()),
+        switch_targets: None,
         decoder: Some("mppvideodec".to_string()),
         input_codec: Some("h264".to_string()),
         passthrough: Some(false),

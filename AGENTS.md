@@ -481,11 +481,11 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
 - **A/V-sync harness** (`crates/cerastream-core/tests/avsync_audio_switch.rs`): three tests
   (happy-path pipeline, desync-detection, synthetic unit). Thresholds: `AUDIO_GAP_MAX_MS=40`,
   `AV_PTS_DELTA_MAX_MS=80`, `VIDEO_GAP_MAX_MS=67`. Skips gracefully without ffprobe.
-- **Schema version**: `SCHEMA_VERSION = "0.17.0"`, synced in both `constants.rs` and
+- **Schema version**: `SCHEMA_VERSION = "0.18.0"`, synced in both `constants.rs` and
   `constants.ts` and NEVER moved on one side alone — a Rust-only stamp makes `hello`
   advertise a version whose TS counterpart does not exist. Last published as npm
-  `2026.9.4` (schema `0.16.0`); schema `0.17.0` and package `2026.9.5` are prepared
-  for the transactional HDMI-RX EDID profile switch. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
+  `2026.9.5` (schema `0.17.0`); schema `0.18.0` and candidate `2026.9.6-rc.0` are
+  unpublished session-switch additions. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
   "Schema version history".
 
 Where to look:
@@ -500,6 +500,23 @@ Where to look:
 | Audio delay constant | `crates/cerastream-ipc/src/constants.rs` (`AUDIO_DELAY_MAX_MS`) |
 
 ## CAPABILITY CONTRACT [PARTIAL]
+
+**Live switchability is session truth (schema 0.18.0, unpublished).**
+`engine/session_switch.rs` shares one built/linked/program-switch/state predicate
+between `list-switch-targets`, session-derived `active_encode.switch_targets`, and
+manual `switch-input` admission. Never infer this roster from `sources[]` or capture
+discovery. Passthrough/composition return `[]`; absent roster means legacy/unknown.
+Capture rebind completes known-ID `Lost → Probing → Standby` under the commit lock
+before clearing degradation or reporting recovery. Automatic selection requires
+both an existing pad and an accepted FSM transition before changing the pad or
+`Session.active`; a refused transition must never produce a promotion notice.
+Bindings are staged as `2026.9.6-rc.0`, deliberately distinct from published
+`2026.9.5`; no consumer may link this checkout to cross the publication boundary.
+Synthetic A/ball is explicitly `bt709`; B/SMPTE is explicitly `2:4:7:1`. The latter
+reaches the raw encoder boundary locally, but the Rockchip plugin's missing sRGB
+transfer case still blocks muxed-VUI U6 (todo 33). No hardware qualification is
+implied. Exact shape, regression evidence and limits:
+[`docs/notes/session-switch-targets.md`](docs/notes/session-switch-targets.md).
 
 `cerastream` is the authoritative capability emitter. `get-capabilities` is a distinct
 post-hello JSON-RPC method (one new dispatch arm — additive only; `hello` and
