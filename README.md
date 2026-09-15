@@ -154,9 +154,14 @@ selection still fails typed; no ALSA fallback is attempted.
 
 `get-capabilities.encoders[]` is the engine-owned per-codec encode ladder. Each
 entry states its maximum resolution/framerate, accepted normalized pixel formats,
-and the `4k60` qualification gate. Until the board drill runs, every gate is
-`untested` with `board drill todo 36 pending`; the engine never promotes an
-unmeasured mode. Unsupported codec and selected capture-format requests are
+and the `4k60` qualification gate. On an identified Orange Pi 5 Plus, H.264 High
+and H.265 Main are `measured` for the item-28 31-minute Sony FX30 HDMI recordings:
+3840×2160 at 60000/1001, normalized NV12, 8-bit encode. Exact 60/1, Rock and other
+boards are not qualified; unknown board identities and other platforms remain
+`untested`. These are independent media-decode passes, not harness passes or a
+claim about the currently installed stack. See the
+[qualification evidence and limits](docs/notes/4k60-qualification.md).
+Unsupported codec and selected capture-format requests are
 ParamsInvalid refusals prefixed `codec-unsupported` or
 `input-format-unsupported` and name the rejected value.
 

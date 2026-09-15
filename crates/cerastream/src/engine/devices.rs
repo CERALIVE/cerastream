@@ -20,6 +20,9 @@ use cerastream_ipc::messages::{
 /// Per-`list-devices` mode resolution: the DV-timings current-signal probe and
 /// the capture element's deliverable-mode verdict.
 pub(crate) mod modes;
+#[cfg(test)]
+#[path = "devices/tests/qualification.rs"]
+mod qualification_tests;
 
 #[cfg(test)]
 mod classification_tests;
@@ -338,12 +341,17 @@ pub(crate) fn driver_is_hdmi_rx(device: &DiscoveredDevice) -> bool {
 
 impl Engine {
     pub(crate) fn capabilities_impl(&self) -> Result<GetCapabilitiesResult, EngineError> {
-        self.capabilities_impl_with_composition(super::composition::available(self.platform))
+        let compatible = (super::hardware::HardwareProbes::real().device_tree_compatible)();
+        self.capabilities_impl_with_composition(
+            super::composition::available(self.platform),
+            compatible.as_deref(),
+        )
     }
 
     fn capabilities_impl_with_composition(
         &self,
         composition_backend_ready: bool,
+        compatible: Option<&str>,
     ) -> Result<GetCapabilitiesResult, EngineError> {
         let composition = self.composition_available(composition_backend_ready);
         let profile = cerastream_hal::profile(self.platform);
@@ -409,10 +417,7 @@ impl Engine {
                         .iter()
                         .map(|format| (*format).to_owned())
                         .collect(),
-                    gates: EncoderGates {
-                        four_k_60: EncoderGateStatus::Untested,
-                        reason: Some("board drill todo 36 pending".to_owned()),
-                    },
+                    gates: encoder_4k60_gate(self.platform, encoder.codec, compatible),
                 })
                 .collect(),
             sources: profile
@@ -508,7 +513,35 @@ impl Engine {
         &self,
         composition: bool,
     ) -> Result<GetCapabilitiesResult, EngineError> {
-        self.capabilities_impl_with_composition(composition)
+        self.capabilities_impl_with_composition(composition, None)
+    }
+}
+
+fn encoder_4k60_gate(
+    platform: cerastream_hal::HardwareKind,
+    codec: cerastream_hal::Codec,
+    compatible: Option<&str>,
+) -> EncoderGates {
+    let measured_board = platform == cerastream_hal::HardwareKind::Rk3588
+        && compatible.is_some_and(|ids| ids.split('\0').any(|id| id == "xunlong,orangepi-5-plus"));
+    let profile = match codec {
+        cerastream_hal::Codec::H264 => "H.264 High",
+        cerastream_hal::Codec::H265 => "H.265 Main",
+    };
+    if measured_board {
+        EncoderGates {
+            four_k_60: EncoderGateStatus::Measured,
+            reason: Some(format!(
+                "OPi 5 Plus: Sony FX30/snps_hdmirx NV16 -> NV12, {profile} 8-bit, \
+                 3840x2160@60000/1001; 31-minute independent decode PASS (item 28); \
+                 harness TIMEOUT/124; 60/1 and other boards untested"
+            )),
+        }
+    } else {
+        EncoderGates {
+            four_k_60: EncoderGateStatus::Untested,
+            reason: Some("board drill todo 36 pending".to_owned()),
+        }
     }
 }
 

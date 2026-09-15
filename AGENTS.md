@@ -604,13 +604,16 @@ post-hello JSON-RPC method (one new dispatch arm — additive only; `hello` and
 
 The additive `encoders[]` block is the per-codec engine truth consumed by CeraUI:
 `codec`, maximum pixel resolution, maximum whole framerate, normalized raw input
-`formats`, and `gates."4k60"`. Every current 4K60 gate is `untested` with reason
-`board drill todo 36 pending`; only that board drill may promote it to `measured`
-or `kept`. **The drill has since run and passed** (Orange Pi 5+, 2026-09-14, both
-codecs for 31 minutes at 3840×2160p59.94 —
-[`hardware-validation.md` §3.7](docs/notes/hardware-validation.md)); the wire value
-has NOT been promoted, so the reason string is stale relative to the board fact
-and promoting it is a separate, unmade engine change. Unsupported requested codecs use the ParamsInvalid prefix
+`formats`, and `gates."4k60"`. Item 28 qualifies H.264 High and H.265 Main 8-bit
+on Orange Pi 5 Plus at 3840×2160 / 60000/1001 through Sony FX30 → `snps_hdmirx`
+NV16 → NV12. Those gates are `measured` only when the existing device-tree probe
+finds the exact `xunlong,orangepi-5-plus` compatible on the RK3588 platform.
+Rock, unknown identities and other platforms remain `untested`; a platform
+override alone is not board evidence. `max_framerate=60` remains a ceiling, not
+proof of exact 60/1. The golden and evidence limits live in
+[`docs/notes/4k60-qualification.md`](docs/notes/4k60-qualification.md); see also
+[`hardware-validation.md` §3.7](docs/notes/hardware-validation.md) for the
+underlying board drill. Unsupported requested codecs use the ParamsInvalid prefix
 `codec-unsupported`; an explicit capture mode absent from the selected device's
 media-type ladder uses `input-format-unsupported` and names the format.
 

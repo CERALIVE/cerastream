@@ -1,0 +1,22 @@
+[
+  {
+    "codec": "h265",
+    "max_resolution": "3840x2160",
+    "max_framerate": 60,
+    "formats": ["NV12"],
+    "gates": {
+      "4k60": "measured",
+      "reason": "OPi 5 Plus: Sony FX30/snps_hdmirx NV16 -> NV12, H.265 Main 8-bit, 3840x2160@60000/1001; 31-minute independent decode PASS (item 28); harness TIMEOUT/124; 60/1 and other boards untested"
+    }
+  },
+  {
+    "codec": "h264",
+    "max_resolution": "3840x2160",
+    "max_framerate": 60,
+    "formats": ["NV12"],
+    "gates": {
+      "4k60": "measured",
+      "reason": "OPi 5 Plus: Sony FX30/snps_hdmirx NV16 -> NV12, H.264 High 8-bit, 3840x2160@60000/1001; 31-minute independent decode PASS (item 28); harness TIMEOUT/124; 60/1 and other boards untested"
+    }
+  }
+]
