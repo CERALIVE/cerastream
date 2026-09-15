@@ -54,7 +54,7 @@ fn live_normalization_retains_mpp_compatible_caps() {
     gst::init().expect("GStreamer");
 
     // When preparing the shared live graph rather than the encoder-less probe.
-    let output = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
+    let output = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588, None);
     let caps = gst::Caps::from_str(&output).expect("caps");
 
     // Then a probe-specific memory requirement cannot make the live pads unlinkable.
@@ -65,7 +65,7 @@ fn live_normalization_retains_mpp_compatible_caps() {
 fn encoderless_probe_keeps_software_caps_unchanged() {
     // Given a software graph with no RGA allocation contract.
     gst::init().expect("GStreamer");
-    let output = leg_output_caps(&Overrides::default(), HardwareKind::Generic);
+    let output = leg_output_caps(&Overrides::default(), HardwareKind::Generic, None);
     let graph = build_capture_leg_spec(
         &InputKind::HdmiV4l2 {
             device: "/dev/fixture".into(),
@@ -119,7 +119,7 @@ fn hdmi_capture_probe_produces_a_frame_without_an_encoder_pool() {
         framerate: Some(Framerate::F5994),
         ..Overrides::default()
     };
-    let output = leg_output_caps(&overrides, HardwareKind::Rk3588);
+    let output = leg_output_caps(&overrides, HardwareKind::Rk3588, None);
     let graph = build_capture_leg_spec(
         &InputKind::HdmiV4l2 { device },
         &output,
@@ -135,4 +135,57 @@ fn hdmi_capture_probe_produces_a_frame_without_an_encoder_pool() {
 
     // Then a real frame must arrive; PLAYING alone cannot satisfy readiness.
     assert_eq!(readiness, LegReadiness::Playable);
+}
+
+#[test]
+fn non_hdmi_leg_keeps_resolved_colorimetry_at_normalized_output() {
+    gst::init().expect("GStreamer");
+    let overrides = Overrides {
+        resolution: Some(Resolution::P2160),
+        framerate: Some(Framerate::F5994),
+        ..Overrides::default()
+    };
+    let source = InputKind::Camlink { device: None };
+    for platform in [HardwareKind::Generic, HardwareKind::Rk3588] {
+        for expected in ["bt709", "2:4:7:1", "1:4:7:1"] {
+            let output = leg_output_caps(&overrides, platform, Some(expected));
+            let graph =
+                build_capture_leg_spec_with_converter_probe(&source, &output, platform, true)
+                    .expect("non-HDMI normalization");
+            let terminal = graph
+                .elements
+                .iter()
+                .rev()
+                .find_map(|element| element.prop_value("caps"))
+                .expect("terminal capsfilter");
+            let caps = gst::Caps::from_str(terminal).unwrap();
+            let structure = caps.structure(0).unwrap();
+            assert_eq!(
+                structure.get::<String>("colorimetry").ok().as_deref(),
+                Some(expected)
+            );
+            assert_eq!(structure.get::<i32>("width").unwrap(), 3840);
+            assert_eq!(structure.get::<i32>("height").unwrap(), 2160);
+            assert_eq!(
+                structure.get::<gst::Fraction>("framerate").unwrap(),
+                gst::Fraction::new(60000, 1001)
+            );
+        }
+    }
+}
+
+#[test]
+fn unresolved_leg_colorimetry_is_not_inferred_from_geometry_or_platform() {
+    gst::init().expect("GStreamer");
+    for platform in [HardwareKind::Generic, HardwareKind::Rk3588] {
+        for resolution in [Resolution::P480, Resolution::P2160] {
+            let overrides = Overrides {
+                resolution: Some(resolution),
+                ..Overrides::default()
+            };
+            let output = leg_output_caps(&overrides, platform, None);
+            let caps = gst::Caps::from_str(&output).unwrap();
+            assert!(!caps.structure(0).unwrap().has_field("colorimetry"));
+        }
+    }
 }

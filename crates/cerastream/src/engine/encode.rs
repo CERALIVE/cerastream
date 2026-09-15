@@ -19,21 +19,30 @@ use super::AUDIO_DELAY_ELEMENT;
 
 pub(super) const VIDEO_COMPOSITOR_NAME: &str = "video_compositor";
 
-/// The switch-normalized caps every leg is reconciled to. All legs share one caps
-/// so a switch never renegotiates the encoder (the ≤2-frame switch contract).
+/// The switch-normalized geometry and pixel format shared by every leg.
+/// Colour belongs to the leg: carry its resolved value, or leave it unspecified
+/// for source negotiation. Never infer it from output dimensions or a peer leg.
 /// Resolution/framerate come from the [`config_mapping`] conversion; absent
 /// fields keep the historical `640x480 @ 30/1` defaults.
 ///
 /// The pixel format is the PLATFORM's, not a constant: handing a hardware
 /// encoder anything but its native input makes the encoder convert every frame
 /// internally, which is what held a 4K59.94 RK3588 capture to single-digit fps.
-pub(crate) fn leg_output_caps(overrides: &Overrides, platform: HardwareKind) -> String {
+pub(crate) fn leg_output_caps(
+    overrides: &Overrides,
+    platform: HardwareKind,
+    colorimetry: Option<&str>,
+) -> String {
     let format = cerastream_hal::profile(platform)
         .capture_normalization()
         .format();
     let (w, h) = overrides.resolution.map_or((640, 480), Resolution::dims);
     let fraction = overrides.framerate.map_or("30/1", Framerate::fraction);
-    format!("video/x-raw,format={format},width={w},height={h},framerate={fraction}")
+    let mut caps = format!("video/x-raw,format={format},width={w},height={h},framerate={fraction}");
+    if let Some(color) = colorimetry {
+        caps.push_str(&format!(",colorimetry={color}"));
+    }
+    caps
 }
 
 /// The realized encode resolution/framerate as `active_encode` wire values, using

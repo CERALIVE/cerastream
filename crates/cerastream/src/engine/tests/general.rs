@@ -303,7 +303,7 @@ fn resolution_framerate_overrides_reach_leg_caps_via_config_mapping() {
     params.resolution = Some("1920x1080".to_string());
     params.framerate = Some(29.97);
     let overrides = resolve_overrides(&params).expect("supported res/fps");
-    let caps = leg_output_caps(&overrides, HardwareKind::Generic);
+    let caps = leg_output_caps(&overrides, HardwareKind::Generic, None);
     assert!(caps.contains("width=1920"), "{caps}");
     assert!(caps.contains("height=1080"), "{caps}");
     assert!(
@@ -315,7 +315,7 @@ fn resolution_framerate_overrides_reach_leg_caps_via_config_mapping() {
     params.framerate = Some(59.94);
     let overrides = resolve_overrides(&params).expect("supported fps");
     assert!(
-        leg_output_caps(&overrides, HardwareKind::Generic).contains("framerate=60000/1001"),
+        leg_output_caps(&overrides, HardwareKind::Generic, None).contains("framerate=60000/1001"),
         "59.94 lands as 60000/1001"
     );
 }
@@ -340,7 +340,7 @@ fn unsupported_resolution_or_framerate_is_typed_params_invalid() {
 #[test]
 fn absent_encode_fields_keep_prior_defaults() {
     assert_eq!(
-        leg_output_caps(&Overrides::default(), HardwareKind::Generic),
+        leg_output_caps(&Overrides::default(), HardwareKind::Generic, None),
         OUTPUT_CAPS
     );
     assert_eq!(
@@ -1740,10 +1740,10 @@ fn preview_splice_leaves_a_non_mpp_program_encoder_on_the_tee() {
 fn an_inert_passthrough_mpp_tap_is_never_spliced() {
     for platform in [HardwareKind::Generic, HardwareKind::Rk3588] {
         let mut overrides = Overrides::default();
-        let all_legs = [leg_output_caps(&overrides, platform), {
+        let all_legs = [leg_output_caps(&overrides, platform, None), {
             overrides.resolution = Some(Resolution::P1080);
             overrides.framerate = Some(Framerate::F60);
-            leg_output_caps(&overrides, platform)
+            leg_output_caps(&overrides, platform, None)
         }];
         let taps = cerastream_hal::profile(platform)
             .capture_normalization()

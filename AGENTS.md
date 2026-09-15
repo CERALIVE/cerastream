@@ -514,9 +514,13 @@ both an existing pad and an accepted FSM transition before changing the pad or
 Bindings version `2026.9.6` replaces the unpublished `2026.9.6-rc.0` staging marker;
 no consumer may link this checkout to cross the publication boundary.
 Synthetic A/ball is explicitly `bt709`; B/SMPTE is explicitly `2:4:7:1`. The latter
-reaches the raw encoder boundary locally, but the Rockchip plugin's missing sRGB
-transfer case still blocks muxed-VUI U6 (todo 33). No hardware qualification is
-implied. Exact shape, regression evidence and limits:
+now passes through the shared `encode::leg_output_caps` helper as a resolved
+colour, not a later synthetic-only patch. Unknown colour remains unspecified;
+HDMI retains its own current-source resolver. U7 is host-regression-fixed, not a
+new board qualification and not the cause of U5. The accepted U6 OPi receipt
+records 10/10 cycles with plugin `.4`, using the owner-authorized real BT.709
+HDMI ↔ tagged SMPTE-B deviation; it does not exercise the new U7 code.
+Exact shape, regression evidence and limits:
 [`docs/notes/session-switch-targets.md`](docs/notes/session-switch-targets.md).
 
 `cerastream` is the authoritative capability emitter. `get-capabilities` is a distinct
@@ -1062,8 +1066,9 @@ lags the switch's output floor under slow generation. `pipeline::build_leg`
 timestamps completed synthetic frames from the pipeline clock before videorate;
 capture timestamps and allocation routing remain unchanged. Four portable
 regressions cover both patterns, round-trip switching and shared pixel memory.
-Hardware confirmation is still outstanding; the original ignored hand-built
-hardware fixture does not consume this production-builder fix. See
+The later U6 receipt confirms the bounded OPi HDMI ↔ tagged SMPTE-B path;
+the original ignored hand-built hardware fixture remains separate and does not
+consume this production-builder fix. See
 [`docs/notes/synthetic-fallback-timing.md`](docs/notes/synthetic-fallback-timing.md)
 for pinned-source mechanics and reproduction, and the allocation note for the
 earlier independent fixes and board evidence.

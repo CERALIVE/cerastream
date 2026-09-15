@@ -166,7 +166,7 @@ impl Engine {
             EngineError::Internal("realized graph has no program mux".to_string())
         })?;
 
-        let out_caps = leg_output_caps(overrides, self.platform);
+        let out_caps = leg_output_caps(overrides, self.platform, None);
         let input_mode = requested_capture_mode(params.input_mode)?;
         let (
             switch,
@@ -302,8 +302,9 @@ impl Engine {
                 ));
             }
             for ((id, pattern), colorimetry) in [(LEG_A, "bt709"), (LEG_B, "2:4:7:1")] {
-                let mut synthetic_caps = caps.clone();
-                synthetic_caps.make_mut().set("colorimetry", colorimetry);
+                let output = leg_output_caps(overrides, self.platform, Some(colorimetry));
+                let synthetic_caps = gst::Caps::from_str(&output)
+                    .map_err(|e| EngineError::Internal(format!("synthetic caps: {e}")))?;
                 let pad = build_leg(
                     &pipeline,
                     &switch,

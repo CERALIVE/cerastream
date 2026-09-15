@@ -3,8 +3,10 @@
 The engine-side U6 prerequisite is implemented. Engine **2026.9.3** and bindings
 **2026.9.6** are the release pair for
 [`schema 0.18.0`](../adr/schema.md#0180--current-session-switch-targets).
-Consumer integration and the ten UI-driven board cycles are not claimed.
-Registry publication must be verified before a consumer pins the bindings.
+The later accepted U6 receipt records consumer integration and ten UI-driven OPi
+cycles; see [the bounded result below](#accepted-u6-board-receipt). The historical
+blocked records remain dated evidence, not current U6 status. Item 33 adds the
+host-tested U7 caps repair without changing this published wire contract.
 
 ## Session authority
 
@@ -47,13 +49,32 @@ geometry/format/rate but different explicit colorimetry:
 
 The caps are set before each leg is built; no camera metadata is overridden, no
 global output colour is forced, and no untagged/default vector is substituted.
+`encode::leg_output_caps` now accepts an optional resolved GStreamer colour string and
+carries the resolved value alongside geometry/format/rate. The synthetic builder
+uses that common helper instead of enriching caps afterward. A non-HDMI leg
+therefore need not repair missing colour itself. Unknown capture/network colour
+passes `None` and remains unspecified for source negotiation; HDMI's own current
+source resolver is unchanged. No shared BT.709 default or forced cross-leg CSC
+is introduced.
+
+This fixes **U7**, the latent common-helper asymmetry. It does **not** explain U5:
+HDMI already returned directly from its self-enriching builder. Failing-first
+tests send BT.709, the authorized `2:4:7:1` discriminator and its full-range
+counterpart through a non-HDMI Camlink graph on software and RGA normalization.
+They assert terminal colour, dimensions and fractional rate; a separate test
+keeps unknown colour unknown at SD and 4K sizes. These are host graph tests,
+not a hardware converter/pixel-accuracy qualification.
+
 The production raw-frame test runs A→B→A through the engine actuator into the same
 x264 encoder sink, observing five frames with each expected caps value. This
 proves synthetic generation/negotiation and per-active-leg raw metadata without
 a camera. It does **not** establish 4K60 throughput, CSC pixel accuracy, Rockchip
 codec reset behavior, or muxed VUI.
 
-## Muxed VUI verdict: blocked on Rockchip transfer 7 (todo 33)
+## Historical prerequisite: Rockchip transfer 7 (before plugin .4)
+
+The following was the producer implementation's original blocked verdict,
+superseded by the accepted U6 receipt below. It is not the U7 helper defect.
 
 Source inspection of CERALIVE/gstreamer-rockchip `gst/rockchipmpp/gstmppenc.c`,
 `gst_mpp_enc_apply_colorimetry`, shows transfer cases for BT601, BT709,
@@ -143,9 +164,40 @@ during e2e, with no workspace exit result. The final direct-detached run complet
 gate, with the full soak duration and no assertion changes. Runtime: Cargo 1.97.1,
 Bun 1.4.2; the inherited package-manager pin was not edited.
 
-The separate plugin candidate `fix/srgb-transfer-vui` at `7e2e5f5` reportedly maps
+At that correction's close, the separate plugin candidate `fix/srgb-transfer-vui` at `7e2e5f5` reportedly mapped
 GStreamer sRGB transfer **7** to H.26x transfer **13**, with independently parsed
 real MPP SPS output showing transfer 13 / matrix 6. This is supplied sibling-lane
 evidence, not a new measurement here, and does not replace the muxed-output/UI
 board gate above. The original blocker record and `2:4:7:1` vector are retained;
 U6 remains **0/10**, with publication and consumer integration still pending.
+
+## Accepted U6 board receipt
+
+The retained `u6-TEN-CYCLE-RESULT.md` supersedes the prerequisite's 0/10 status:
+**10/10 OPi cycles PASS**, each leg dwelled at least 32 seconds, through the real
+CeraUI source selector. Engine 2026.9.3 and plugin `.4` were installed. This is
+accepted prior evidence, not a board run of item 33's new U7 code.
+
+The owner-authorized vector is **real HDMI BT.709 (`2:3:5:1`) ↔ synthetic
+SMPTE-B `2:4:7:1`**, not the original literal HDMI-sYCC601 ↔ untagged-SMPTE
+vector. No available camera could supply that original discriminator: Sony has
+no documented selector; the Osmo measured the same `2:3:5:1` as HDMI and its
+MJPEG path produced zero frames. The authorized vector preserves different
+transfer/matrix values; this repair must not normalize both legs to BT.709 or
+silently demand the unavailable camera setting.
+
+Each cycle recorded `negotiation_failed=0` and unchanged `encoder-restarts`.
+Independent inspection found 375 muxed SPS records forming 21 colour runs:
+B primaries/transfer/matrix **1/13/6 TV** → HDMI **1/1/1 TV** on every return.
+This is muxed VUI evidence, stronger than admission or raw-cap observation.
+Recording SHA-256:
+`00edc61202149beae0f22ed808cabcdd5433375f236afa89450b55ce9ee3db33`.
+
+The whole recording is **not clean**: one post-cycle-10 truncated EOF PES
+(7,544/7,921 bytes, starting 1,101,848 bytes after the first post-cycle byte
+observation), twenty equal-PTS boundary pairs, and 239 ffprobe warning lines
+remain open. Zero TS continuity errors and no backwards PTS do not turn those
+into unique-PTS or clean-decoder claims. The separate recurring ~90-second
+provision-service stop timeout also remains open. See the
+[qualification note](4k60-qualification.md#carried-findings--still-open) for
+their relationship to the separately decoded throughput recordings.

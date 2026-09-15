@@ -124,7 +124,7 @@ fn explicit_mjpeg_applies_only_to_selected_device_in_mixed_registry() {
     let raw = video("Onboard Raw", "/dev/video0", &["video/x-raw"]);
     let mjpeg = video("RØDE Capture", selected, &["image/jpeg"]);
     let overrides = Overrides::default();
-    let out_caps = leg_output_caps(&overrides, HardwareKind::Generic);
+    let out_caps = leg_output_caps(&overrides, HardwareKind::Generic, None);
     let build = CaptureLegBuild {
         out_caps: &out_caps,
         intent: CaptureIntent::Explicit(SourceKind::UsbMjpeg),
@@ -576,7 +576,7 @@ fn uvc_input_kind_omits_the_selector_when_the_device_has_no_vendor_product() {
 #[test]
 fn rk3588_prefers_rgaconvert_when_trial_passes() {
     // Given the island converter passes its READY-state trial,
-    let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
+    let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588, None);
 
     // When the production RK3588 normalization is selected,
     let leg = crate::engine::capture::build_capture_leg_spec_with_converter_probe(
@@ -607,7 +607,7 @@ fn rk3588_prefers_rgaconvert_when_trial_passes() {
 #[test]
 fn refuses_capture_when_island_converter_is_absent() {
     // Given the declared converter cannot reach READY,
-    let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
+    let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588, None);
 
     // When the same engine builds the capture leg,
     let result = crate::engine::capture::build_capture_leg_spec_with_converter_probe(
@@ -626,7 +626,7 @@ fn refuses_capture_when_island_converter_is_absent() {
 #[test]
 fn refuses_software_converter_on_rk3588() {
     // Given the librga trial fails,
-    let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588);
+    let out = leg_output_caps(&Overrides::default(), HardwareKind::Rk3588, None);
 
     // When RK3588 capture normalization is selected,
     let result = crate::engine::capture::build_capture_leg_spec_with_converter_probe(
@@ -647,7 +647,7 @@ fn refuses_software_converter_on_rk3588() {
 /// byte-for-byte, so this fix cannot regress generic/jetson/n100 boards.
 #[test]
 fn a_software_platform_keeps_the_historical_leg_shape() {
-    let out = leg_output_caps(&Overrides::default(), HardwareKind::Generic);
+    let out = leg_output_caps(&Overrides::default(), HardwareKind::Generic, None);
     assert_eq!(
         out,
         "video/x-raw,format=I420,width=640,height=480,framerate=30/1"
@@ -673,7 +673,7 @@ fn a_software_platform_keeps_the_historical_leg_shape() {
 
 #[test]
 fn uvc_h264_capture_leg_plus_encode_tail_is_source_decode_ladder_encode() {
-    let out = leg_output_caps(&Overrides::default(), HardwareKind::Generic);
+    let out = leg_output_caps(&Overrides::default(), HardwareKind::Generic, None);
     let leg = graph::build_capture_leg(
         &SourceSpec::build(InputKind::UvcH264 {
             index: Some("0".to_string()),
@@ -1043,7 +1043,7 @@ fn a_wire_kind_that_names_no_capture_mode_is_rejected() {
 fn a_mode_applies_only_to_the_selected_device() {
     let selected = "/dev/video1";
     let overrides = Overrides::default();
-    let out_caps = leg_output_caps(&overrides, HardwareKind::Generic);
+    let out_caps = leg_output_caps(&overrides, HardwareKind::Generic, None);
     let build = CaptureLegBuild {
         out_caps: &out_caps,
         intent: CaptureIntent::Auto,

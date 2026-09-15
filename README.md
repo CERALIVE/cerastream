@@ -345,13 +345,13 @@ H.265 media before an SRT/receiver failure. A subsequent unchanged-candidate run
 passed both 60-second receiver gates: H.265 3.663 Mbit/s over 64.118 seconds and
 H.264 3.730 Mbit/s over 64.100 seconds. Receiver library selection is now explicit,
 but the earlier intermittent cutoff has not been causally attributed or fixed.
-SMPTE switching remains hardware-unqualified, but its silent starvation now
-reproduces and is fixed locally: synthetic frames are timestamped from the
+SMPTE's silent starvation reproduces and is fixed locally: synthetic frames are timestamped from the
 pipeline clock before rate normalization rather than retaining a lagging
 frame-count timeline. Both fallback patterns and shared pixel memory are covered
 by portable tests. See the [timing investigation](docs/notes/synthetic-fallback-timing.md).
-This is not an end-to-end streaming fix yet. The same note records the regression
-tests, evidence limits and restoration of the original board engine/config.
+The later [U6 receipt](docs/notes/session-switch-targets.md#accepted-u6-board-receipt)
+qualifies ten OPi HDMI ↔ tagged SMPTE-B cycles under the authorized colour-vector
+deviation. This does not close the separate tail/PTS/warning findings.
 
 The [generated shape catalog](docs/PIPELINES.md) shows every supported
 platform/source/video-codec builder combination. Its one-liners and lossless graph
@@ -396,9 +396,11 @@ completes its recovery FSM transition before returning to the roster; automatic
 promotion never changes the pad or reports a selection the FSM refused.
 The release pair is engine **2026.9.3** / bindings **2026.9.6**, carrying schema
 **0.18.0**; consumers must install the published registry artifact, never a local
-link. Synthetic `a`/`b` legs now carry explicit `bt709`/`2:4:7:1`
-colour respectively. The Rockchip encoder's missing sRGB transfer mapping still
-blocks the muxed-VUI assertion; this is not a U6 pass. See
+link. Synthetic `a`/`b` legs carry explicit `bt709`/`2:4:7:1`
+colour through the shared normalized-caps helper. Resolved colour is retained on
+non-HDMI legs too; unknown colour is not guessed from geometry. The accepted U6
+OPi receipt passed 10/10 with plugin `.4` and the owner-authorized real BT.709
+HDMI ↔ tagged SMPTE-B vector. The U7 helper repair is host-tested only. See
 [`session switching and colour limits`](docs/notes/session-switch-targets.md).
 
 RK3588 HDMI-RX builds capture caps from **queried source dimensions and rate**,
