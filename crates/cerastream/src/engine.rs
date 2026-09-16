@@ -859,14 +859,14 @@ impl EngineControl for Engine {
                 )
             })?
         };
-        let sink = encoder.static_pad("sink").ok_or_else(|| {
-            EngineError::Internal("program encoder has no static sink pad".to_string())
+        let src = encoder.static_pad("src").ok_or_else(|| {
+            EngineError::Internal("program encoder has no static src pad".to_string())
         })?;
         let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
             .all_headers(true)
             .build();
-        let _ = sink.push_event(event);
-        Ok(RequestKeyframeResult { applied: true })
+        let applied = src.send_event(event);
+        Ok(RequestKeyframeResult { applied })
     }
 
     async fn change_config(

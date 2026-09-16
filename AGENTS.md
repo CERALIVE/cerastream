@@ -2776,6 +2776,14 @@ ring inline in `reconnect_tick` (that would starve the watchdog — use the boun
 
 ## DOCS DISCIPLINE (Rule A)
 
+**Keyframe event routing [EXISTS].** `request-keyframe` must send the upstream
+force-key-unit event **into the encoder src pad**. Pushing it from the encoder
+sink skips the encoder and sends it toward capture instead. Return the actual
+event acceptance boolean, never an unconditional `applied:true`. The result is
+event acceptance, not a synchronous assertion about encoded NALs. The host tests
+observe the encoder-entry boundary and refusal; OPi endpoint-toggle evidence and
+proof limits are in [`docs/notes/keyframe-routing.md`](docs/notes/keyframe-routing.md).
+
 Any behavior/structure change updates this `AGENTS.md`, the `README.md`, and the
 affected `docs/` files in the SAME PR. The ADRs and `docs/ARCHITECTURE.md` are the
 canonical decision record — keep them current.

@@ -605,7 +605,10 @@ and idle preview. The idle director synchronously releases that encoder before a
 stream graph is built and returns `preview-encoder-busy` if the bounded release
 cannot be acknowledged. `preview_hw_capability` remains the same platform fact.
 The additive `request-keyframe` RPC sends an all-headers upstream force-key-unit
-event to the live program encoder; passthrough sessions refuse it with the stable
+event into the live program encoder's source pad, returning `applied:false` if
+the encoder refuses the event. Acceptance is not a synchronous bitstream receipt;
+the [keyframe regression note](docs/notes/keyframe-routing.md) records the
+independent hardware NAL control. Passthrough sessions refuse it with the stable
 `passthrough-restart-required` prefix because they have no encoder.
 
 The additive `hdmirx.setEdidProfile` RPC switches what the HDMI-RX receiver
