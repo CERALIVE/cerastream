@@ -134,6 +134,11 @@ ParamsInvalid refusals prefixed `codec-unsupported` or
 
 ## Versioning
 
+Engine `2026.9.4` combines the canonical `gstreamer1.0-libuvcsrc` dependency
+correction (#168) with honest forced-IDR event delivery and acceptance (#169).
+Bindings `2026.9.7` correct the refusal-result validator; consumers must upgrade
+from `2026.9.6` to parse `applied:false`. Schema `0.18.0` is unchanged.
+
 CalVer (`YYYY.MINOR.PATCH`), mirroring the CeraUI Debian package convention
 ([`CeraUI/docs/APT_VERSION_CONTROL.md`](../CeraUI/docs/APT_VERSION_CONTROL.md)). All
 workspace crates share one version in `[workspace.package]`; the npm bindings package

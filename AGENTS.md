@@ -2776,7 +2776,12 @@ ring inline in `reconnect_tick` (that would starve the watchdog — use the boun
 
 ## DOCS DISCIPLINE (Rule A)
 
-**Keyframe event routing [EXISTS].** `request-keyframe` must send the upstream
+**Keyframe event routing [EXISTS].**
+Engine `2026.9.4` combines this fix (#169) with the canonical libuvcsrc
+dependency (#168). Bindings `2026.9.7` correct `applied` to a boolean; the older
+`2026.9.6` validator rejects `false`. Publish before consumer upgrades.
+
+`request-keyframe` must send the upstream
 force-key-unit event **into the encoder src pad**. Pushing it from the encoder
 sink skips the encoder and sends it toward capture instead. Return the actual
 event acceptance boolean, never an unconditional `applied:true`. The result is
