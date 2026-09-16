@@ -8,8 +8,11 @@ element's src pad, so it proved the wrong route rather than encoder delivery.
 
 `request_keyframe` now sends the event into the program encoder's src pad and
 returns its actual acceptance result. An encoder refusal is `applied:false`.
-Passthrough's typed refusal is unchanged; no schema, binding or version change
-is needed. An accepted event is not a synchronous decoded-IDR acknowledgement:
+Passthrough's typed refusal is unchanged. The Rust result remains a boolean;
+the TypeScript binding's former `z.literal(true)` must be corrected to
+`z.boolean()` and published before consumers can parse refusal replies. The
+contract field set and wire-schema version do not change. An accepted event is
+not a synchronous decoded-IDR acknowledgement:
 encoder/firmware failure after acceptance remains observable through the media
 path and existing errors, not this boolean.
 
