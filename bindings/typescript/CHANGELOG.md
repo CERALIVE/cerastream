@@ -31,6 +31,17 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
+## [2026.9.7] — 2026-09-16 — schema 0.18.0
+
+- Corrected `requestKeyframeResultSchema.applied` from literal `true` to a
+  boolean, matching the Rust result. `client.requestKeyframe()` now preserves
+  encoder refusal (`applied:false`) rather than throwing a validation error.
+- Acceptance reports delivery into the encoder's src pad, not synchronous IDR
+  production. No field, method or protocol version changed. Older bindings
+  reject refusal replies; consumers must upgrade to this published package.
+- Paired with engine `2026.9.4`, which also carries the canonical
+  `gstreamer1.0-libuvcsrc` dependency correction.
+
 ## [2026.9.6] — 2026-09-14 — schema 0.18.0
 
 - Added `list-switch-targets` and `client.listSwitchTargets()` returning

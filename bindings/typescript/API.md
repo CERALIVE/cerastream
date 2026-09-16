@@ -133,6 +133,10 @@ Additive (outside the frozen eight, like `get-capabilities`):
 `requestKeyframeParamsSchema` / `RequestKeyframeParams` and
 `requestKeyframeResultSchema` / `RequestKeyframeResult` describe the additive
 `request-keyframe` method. `client.requestKeyframe()` sends the empty params object.
+The engine delivers the all-headers upstream force-key-unit event into the running
+encoder's src pad. The result preserves both `applied:true` (event accepted) and
+`applied:false` (event refused); acceptance does not synchronously guarantee IDR
+production. Passthrough still returns a `passthrough-restart-required` RPC error.
 
 `edidProfileSchema` / `EdidProfile`, `edidSettleOutcomeSchema` /
 `EdidSettleOutcome`, `setEdidProfileParamsSchema` / `SetEdidProfileParams` and

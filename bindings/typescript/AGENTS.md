@@ -18,10 +18,18 @@ on the wire is the contract, not any Rust type.
 and **frozen**. `connect()` + the path/exec/config helpers now drive that contract
 over a Bun-native NDJSON/UDS transport (no native deps). `NotImplementedError`
 stays exported (frozen surface) but guards nothing. npm version is CalVer
-(`2026.9.6`); the wire-schema version (`SCHEMA_VERSION`) is a separate,
+(`2026.9.7`); the wire-schema version (`SCHEMA_VERSION`) is a separate,
 cross-language-pinned axis — see `CHANGELOG.md` "Versioning".
 
 ## PUBLIC API SURFACE
+
+`requestKeyframeResultSchema.applied` is a boolean: `true` means the upstream
+force-key-unit event sent into the encoder's src pad was accepted, `false` means
+refused. Neither is an IDR-production acknowledgement. The former `z.literal(true)`
+rejected honest refusal replies; `tests/request-keyframe.test.ts` covers both
+outcomes and rejects missing/non-boolean values. Publish the corrected bindings
+before a consumer relies on refusal results; package 2026.9.6 rejects them.
+Package 2026.9.7 carries this correction without changing schema 0.18.0.
 
 Schema **0.18.0** belongs to package **2026.9.6** (engine release **2026.9.3**).
 `session-switch.ts` exports `sessionSwitchTargetKindSchema`,

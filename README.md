@@ -134,6 +134,11 @@ ParamsInvalid refusals prefixed `codec-unsupported` or
 
 ## Versioning
 
+Engine `2026.9.4` combines the canonical `gstreamer1.0-libuvcsrc` dependency
+correction (#168) with honest forced-IDR event delivery and acceptance (#169).
+Bindings `2026.9.7` correct the refusal-result validator; consumers must upgrade
+from `2026.9.6` to parse `applied:false`. Schema `0.18.0` is unchanged.
+
 CalVer (`YYYY.MINOR.PATCH`), mirroring the CeraUI Debian package convention
 ([`CeraUI/docs/APT_VERSION_CONTROL.md`](../CeraUI/docs/APT_VERSION_CONTROL.md)). All
 workspace crates share one version in `[workspace.package]`; the npm bindings package
@@ -605,7 +610,10 @@ and idle preview. The idle director synchronously releases that encoder before a
 stream graph is built and returns `preview-encoder-busy` if the bounded release
 cannot be acknowledged. `preview_hw_capability` remains the same platform fact.
 The additive `request-keyframe` RPC sends an all-headers upstream force-key-unit
-event to the live program encoder; passthrough sessions refuse it with the stable
+event into the live program encoder's source pad, returning `applied:false` if
+the encoder refuses the event. Acceptance is not a synchronous bitstream receipt;
+the [keyframe regression note](docs/notes/keyframe-routing.md) records the
+independent hardware NAL control. Passthrough sessions refuse it with the stable
 `passthrough-restart-required` prefix because they have no encoder.
 
 The additive `hdmirx.setEdidProfile` RPC switches what the HDMI-RX receiver
