@@ -374,8 +374,8 @@ jobs:
           # surface as a service crash-loop instead of a refused install. The bonding
           # sender is separate and is not a Debian package dependency. The UVC/DJI
           # source element is named by its published Debian package name
-          # `gstreamer1.0-libuvch264src` (the GStreamer-plugin convention emitted by
-          # gstlibuvch264src's publish-release.yml — NOT the repo name, which no
+          # `gstreamer1.0-libuvcsrc` (the GStreamer-plugin convention emitted by
+          # gstlibuvcsrc's publish-release.yml — NOT the repo name, which no
           # package provides) + the GStreamer runtime the live graph needs: -bad
           # (rtmp2sink, mpegtsmux), -ugly (x264enc generic path). NOT
           # gstreamer1.0-plugins-rs (absent in the target suite; the fallbackswitch .so is
@@ -392,7 +392,7 @@ jobs:
             --url "https://github.com/CERALIVE/cerastream" \
             --license "LicenseRef-Proprietary" \
             --depends "libc6 (>= ${GLIBC_FLOOR})" \
-            --depends "gstreamer1.0-libuvch264src" \
+            --depends "gstreamer1.0-libuvcsrc" \
             --depends "libsrt1.5-ceralive" \
             --depends "libgstreamer1.0-0" \
             --depends "libgstreamer-plugins-base1.0-0" \
