@@ -698,3 +698,10 @@ part of graph identity (see `crates/cerastream-core/src/graph/signature.rs`).
 | [`docs/notes/gst-plugins-packaging.md`](docs/notes/gst-plugins-packaging.md) | `fallbackswitch`/gst-plugins-rs packaging decision (ship the `.so` in the cerastream `.deb`) |
 | [`docs/notes/ci-cache-contract.md`](docs/notes/ci-cache-contract.md) | CI dependency-store and build-cache contract |
 | [`ci/cross/README.md`](ci/cross/README.md) | aarch64 cross-compile sysroot (Docker-reproducible: gcc-aarch64 + GStreamer + libsrt) |
+## UVC capture dependency
+
+Portable H.264/H.265 capture uses `gstlibuvcsrc`, packaged as
+`gstreamer1.0-libuvcsrc`. `libuvcsrc` is the canonical element; the engine's
+`libuvch264src` factory remains an alias of that same implementation. See
+[the integration contract](docs/notes/uvc-h264.md). No discovery or source-ID
+change accompanies this package rename.
