@@ -26,6 +26,10 @@ engine's JSON-RPC 2.0 / NDJSON control plane over a Unix domain socket.
   framerate, codec, pipeline, source) as one transaction with typed rollback;
   composition-only changes use live layout/alpha writes and secondary rebind
 
+The unreleased nullable correction permits `changeConfig({composition: null})`
+to disable composition through a full graph transaction. Omission preserves the
+live mode. This source change is not a registry-publication claim.
+
 The Zod schemas, types, and constants are the frozen wire contract; `connect()`
 drives that contract over an NDJSON/UDS transport with no native dependencies.
 

@@ -376,6 +376,12 @@ active composition keeps the token during secondary degradation and continues on
 the primary through the existing recovery path. Re-read the capability snapshot
 after inventory changes; admission and typed capture failures are unchanged.
 
+Explicit `change-config.composition: null` transactionally returns to switching;
+an omitted field leaves composition unchanged. This unreleased correction also
+keeps the DMA-BUF proposal reachable when capture cadence before `videorate`
+differs from encode cadence. The memory-layout contract remains strict. See the
+[lifecycle repair evidence](docs/notes/composition-lifecycle.md).
+
 **Same-codec passthrough (Todo 16).** A compressed UVC capture whose codec matches
 the requested output can be muxed straight through with **no decoder and no encoder**
 (`graph::build_passthrough`: `source → h26xparse(config-interval=-1) → queue →
