@@ -1138,8 +1138,10 @@ Graceful mismatch handling is a separate follow-up.
 `change-config.composition: null` now represents an explicit disable; omission
 still preserves the mode. Disable uses the existing bounded replacement and
 rollback transaction, never a property write. The nullable Zod/serde contract
-is prepared but not published. Before consumer merge, publish the producer
-bindings. OPi evidence and the related pre-videorate allocation correction:
+is prepared for bindings **2026.9.8**. Before consumer merge, publish
+`bindings-v2026.9.8` and verify its registry artifact. The npm package carries no
+Rust binary; device engine delivery is separate. OPi evidence and the related
+pre-videorate allocation correction:
 [`docs/notes/composition-lifecycle.md`](docs/notes/composition-lifecycle.md).
 
 `start.composition = { secondary_input_id, layout, alpha? }` selects a two-leg

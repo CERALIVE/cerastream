@@ -377,7 +377,9 @@ the primary through the existing recovery path. Re-read the capability snapshot
 after inventory changes; admission and typed capture failures are unchanged.
 
 Explicit `change-config.composition: null` transactionally returns to switching;
-an omitted field leaves composition unchanged. This unreleased correction also
+an omitted field leaves composition unchanged. Bindings **2026.9.8** prepare the
+nullable exported contract; registry publication must precede consumer merge.
+The separate, unreleased engine correction also
 keeps the DMA-BUF proposal reachable when capture cadence before `videorate`
 differs from encode cadence. The memory-layout contract remains strict. See the
 [lifecycle repair evidence](docs/notes/composition-lifecycle.md).
