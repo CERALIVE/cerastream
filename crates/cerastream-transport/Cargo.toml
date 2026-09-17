@@ -42,7 +42,7 @@ gstreamer-app = { version = "0.25", features = ["v1_22"] }
 # Hand-rolled bindgen against the SYSTEM libsrt header (ADR-0001 §a / PoC B):
 # bindgen generates the FFI from /usr/include/srt/srt.h; pkg-config links the
 # system .so (SONAME libsrt.so.1.5). Explicitly NOT a published SRT crate.
-bindgen = "0.72"
+bindgen = "0.73"
 pkg-config = "0.3"
 
 [dev-dependencies]
