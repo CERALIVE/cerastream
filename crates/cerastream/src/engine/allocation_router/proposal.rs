@@ -5,8 +5,14 @@ use video::prelude::*;
 use super::contract::Contract;
 
 pub(super) fn compatible_request(caps: &gst::CapsRef, contract: &Contract) -> bool {
+    // Videorate forwards its input cadence; allocation still describes the same pixels.
+    let mut layout_caps = contract.caps.clone();
+    let Some(layout) = layout_caps.make_mut().structure_mut(0) else {
+        return false;
+    };
+    layout.remove_field("framerate");
     caps.is_fixed()
-        && caps.is_subset(&contract.caps)
+        && caps.is_subset(&layout_caps)
         && caps.features(0).is_some_and(|features| {
             !features.is_any()
                 && features.size() == 1
@@ -15,6 +21,7 @@ pub(super) fn compatible_request(caps: &gst::CapsRef, contract: &Contract) -> bo
         && video::VideoInfo::from_caps(caps).is_ok_and(|info| {
             info.format() == video::VideoFormat::Nv12
                 && info.interlace_mode() == video::VideoInterlaceMode::Progressive
+                && info.fps().numer() > 0
         })
 }
 
