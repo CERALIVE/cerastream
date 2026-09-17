@@ -31,6 +31,25 @@ use super::{Engine, Session, SessionFactory, CHANGE_CONFIG_WORST_CASE_BOUND_MS, 
 
 // ===================== pure policy =====================
 
+#[test]
+fn composition_null_clears_only_composition_while_omission_preserves_it() {
+    let base: StartParams = serde_json::from_value(serde_json::json!({
+        "pipeline": "hdmi",
+        "srt": {"host":"127.0.0.1", "port":9000, "latency_ms":2000},
+        "bitrate": {"min_bitrate":4500, "max_bitrate":4500},
+        "composition": {"secondary_input_id":"camera-b", "layout":"pip-top-right"}
+    }))
+    .unwrap();
+    assert!(base.composition.is_some());
+    let clear: ChangeConfigParams = serde_json::from_str(r#"{"composition":null}"#).unwrap();
+    let merged = merge_delta(&base, &clear);
+    assert!(merged.composition.is_none());
+    let mut expected = base.clone();
+    expected.composition = None;
+    assert_eq!(merged, expected);
+    assert_eq!(merge_delta(&base, &ChangeConfigParams::default()), base);
+}
+
 /// The DECLARED WORST-CASE TRANSACTION BOUND. CeraUI's orchestrator (todo 12)
 /// sizes its own deadline from this number, so it is a published contract: this
 /// test is what makes changing a phase deadline a deliberate, visible act.
@@ -541,6 +560,46 @@ fn drain_phases(rx: &mut EventRx) -> PhaseLog {
 }
 
 // ===================== FSM table =====================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn composition_disable_replaces_the_session_through_the_outcome_gate() {
+    let (engine, counts, mut rx) = streaming_engine(vec![SessionPlan::healthy(); 2])
+        .await
+        .expect("GStreamer test engine");
+    let composition = serde_json::from_value(serde_json::json!({
+        "secondary_input_id": "camera-b", "layout": "pip-top-right"
+    }))
+    .unwrap();
+    {
+        let mut inner = engine.inner.lock();
+        inner.current_params.as_mut().unwrap().composition = Some(composition);
+        inner.session.as_mut().unwrap().mode = super::SessionMode::Composition;
+    }
+    let delta = serde_json::from_str(r#"{"composition":null}"#).unwrap();
+    let result = engine
+        .change_config(delta)
+        .await
+        .expect("disable transaction");
+    assert_eq!(result.phase, ConfigChangePhase::Applied);
+    assert_eq!(counts.sessions.load(Ordering::SeqCst), 2);
+    assert!(counts.teardowns.load(Ordering::SeqCst) >= 1);
+    {
+        let inner = engine.inner.lock();
+        assert!(inner.current_params.as_ref().unwrap().composition.is_none());
+        assert_eq!(
+            inner.session.as_ref().unwrap().mode,
+            super::SessionMode::Transcode
+        );
+    }
+    assert_eq!(
+        drain_phases(&mut rx)
+            .into_iter()
+            .map(|(_, phase, _)| phase)
+            .collect::<Vec<_>>(),
+        [ConfigChangePhase::Applying, ConfigChangePhase::Applied]
+    );
+    engine.stop(None).await.expect("cleanup");
+}
 
 /// HAPPY PATH: the new config proves itself ⇒ `applied`, and it BECOMES the new
 /// known-good (so the next change has something honest to fall back to).

@@ -120,11 +120,23 @@ pub struct ChangeConfigParams {
     /// rolls back honestly if the barrier times out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_mode: Option<CaptureDeviceKind>,
-    /// Complete composition request replacing the live composition settings.
+    /// Absent keeps composition; explicit null disables it by rebuilding the session.
+    /// An object replaces the live composition settings.
     /// When it is the only delta on an already-composed session, layout/alpha are
     /// property writes and a changed secondary id uses live capture rebind.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub composition: Option<CompositionConfig>,
+    #[serde(
+        default,
+        deserialize_with = "composition_delta",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub composition: Option<Option<CompositionConfig>>,
+}
+
+fn composition_delta<'de, D>(de: D) -> Result<Option<Option<CompositionConfig>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(de).map(Some)
 }
 
 impl ChangeConfigParams {
@@ -144,7 +156,7 @@ impl ChangeConfigParams {
     /// than replacing the whole session.
     #[must_use]
     pub const fn is_composition_only(&self) -> bool {
-        self.composition.is_some()
+        matches!(self.composition, Some(Some(_)))
             && self.pipeline.is_none()
             && self.resolution.is_none()
             && self.framerate.is_none()
@@ -248,10 +260,30 @@ mod tests {
         }))
         .unwrap();
         assert!(!delta.is_empty());
-        let composition = delta.composition.as_ref().unwrap();
+        let composition = delta.composition.as_ref().unwrap().as_ref().unwrap();
         assert_eq!(composition.secondary_input_id, "video1");
         assert_eq!(composition.layout.as_str(), "pip-bottom-left");
         assert_eq!(composition.alpha, Some(0.75));
+    }
+
+    #[test]
+    fn explicit_composition_null_is_a_clear_delta_not_an_omitted_field() {
+        let clear: ChangeConfigParams = serde_json::from_str(r#"{"composition":null}"#).unwrap();
+        assert!(!clear.is_empty());
+        assert!(
+            !clear.is_composition_only(),
+            "disable must rebuild the switching graph"
+        );
+        assert_eq!(
+            serde_json::to_value(clear).unwrap(),
+            serde_json::json!({"composition": null})
+        );
+        let omitted: ChangeConfigParams = serde_json::from_str("{}").unwrap();
+        assert!(omitted.is_empty());
+        assert_eq!(
+            serde_json::to_value(omitted).unwrap(),
+            serde_json::json!({})
+        );
     }
 
     #[test]
