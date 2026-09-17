@@ -31,6 +31,18 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
+## [2026.9.8] — 2026-09-17 — schema 0.18.0
+
+- Preserve explicit `composition: null` in `changeConfigParamsSchema` and its
+  exported `ChangeConfigParams` type. Null disables composition transactionally;
+  omission preserves it, and an object updates it. Existing object requests are
+  unchanged. The cross-language schema-version constant remains 0.18.0.
+- Requires the engine correction merged in PR #170, including the switching
+  allocation-router cadence fix. This package contains the control contract,
+  not a Rust engine binary; installing it does not update the device engine.
+- Publish `bindings-v2026.9.8` and verify the registry artifact before merging
+  consumers. Published 2026.9.7 predates PR #170 and does not accept null.
+
 ## [2026.9.7] — 2026-09-16 — schema 0.18.0
 
 - Corrected `requestKeyframeResultSchema.applied` from literal `true` to a

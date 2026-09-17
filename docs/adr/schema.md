@@ -792,7 +792,10 @@ teardown, rebuild the ordinary switching graph, then the PLAYING/production gate
 Omission preserves the live mode. Serde must preserve null as a distinct delta,
 not collapse it into omission. A failed replacement uses the same known-good
 rollback as other graph changes; an acknowledgement alone never claims applied.
-This nullable binding correction is unreleased until its producer tag is published.
+This nullable binding correction is prepared as package **2026.9.8**, with schema
+version 0.18.0 unchanged. Consumers must verify the published `bindings-v2026.9.8`
+artifact, then import its exported `ChangeConfigParams` rather than shadowing it.
+The npm package does not ship the engine binary implementing the transaction.
 
 ```ts
 export const changeConfigParamsSchema = z.object({

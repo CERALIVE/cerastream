@@ -63,10 +63,11 @@ Full enumeration: [`API.md`](./API.md) (the F1 audit reference). Summary:
 
 ## SOURCE OF TRUTH
 
-Unreleased correction: `changeConfigParamsSchema.composition` accepts explicit
+Prepared for package **2026.9.8**: `changeConfigParamsSchema.composition` accepts explicit
 null as a transactional disable, distinct from omission. The generated Rust
 conformance fixture and `tests/composition-disable.test.ts` preserve it. No
-package version or tag has changed; publish before consumer merge.
+consumer may rely on this until `bindings-v2026.9.8` is published and its registry
+artifact is verified. Import the exported `ChangeConfigParams`, never shadow it.
 
 - Protocol decision: [`../../docs/adr/ADR-0002-control-ipc.md`](../../docs/adr/ADR-0002-control-ipc.md)
 - v1 message inventory: [`../../docs/adr/schema.md`](../../docs/adr/schema.md)
