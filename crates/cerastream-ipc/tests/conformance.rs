@@ -638,6 +638,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         &ChangeConfigParams {
             resolution: Some("1280x720".into()),
             framerate: Some(30.0),
+            composition: Some(None),
             ..Default::default()
         },
     );

@@ -778,7 +778,7 @@ worst possible outcome. `input_id` is part of the delta, so a **source change
 rides this transaction** rather than the live `switch-input` path (which switches
 a pad and cannot renegotiate caps).
 
-A composition-only delta on an already-composed session is the narrow live
+A non-null composition-only delta on an already-composed session is the narrow live
 exception. Repeating `secondary_input_id` writes `layout` on the running
 `rgacompositor` and `alpha` on `sink_1` without rebuilding the pipeline. A changed
 secondary id releases and realizes that one capture leg through the existing
@@ -786,6 +786,13 @@ bounded rebind seam. It still emits `applying` then one terminal phase; `applied
 means the property write/rebind completed, while `reverted` leaves the primary
 program running and the old secondary eligible for the normal rejoin loop. Any
 delta carrying another field follows the full transaction below.
+
+Explicit `composition: null` disables composition through that full transaction:
+teardown, rebuild the ordinary switching graph, then the PLAYING/production gate.
+Omission preserves the live mode. Serde must preserve null as a distinct delta,
+not collapse it into omission. A failed replacement uses the same known-good
+rollback as other graph changes; an acknowledgement alone never claims applied.
+This nullable binding correction is unreleased until its producer tag is published.
 
 ```ts
 export const changeConfigParamsSchema = z.object({
@@ -795,7 +802,7 @@ export const changeConfigParamsSchema = z.object({
   codec: videoCodecSchema.optional(),     // new egress video codec
   input_id: z.string().optional(),        // new active input device
   input_mode: captureDeviceKindSchema.optional(),
-  composition: compositionConfigSchema.optional(), // complete live composition settings
+  composition: compositionConfigSchema.nullable().optional(), // null disables; absent preserves
 }).refine((d) => Object.keys(d).length > 0); // empty delta ⇒ params.invalid
 
 export const configChangePhaseSchema = z.enum([

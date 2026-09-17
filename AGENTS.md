@@ -1135,6 +1135,13 @@ Graceful mismatch handling is a separate follow-up.
 
 ## RK3588 COMPOSITION IS A DISTINCT SESSION MODE [EXISTS]
 
+`change-config.composition: null` now represents an explicit disable; omission
+still preserves the mode. Disable uses the existing bounded replacement and
+rollback transaction, never a property write. The nullable Zod/serde contract
+is prepared but not published. Before consumer merge, publish the producer
+bindings. OPi evidence and the related pre-videorate allocation correction:
+[`docs/notes/composition-lifecycle.md`](docs/notes/composition-lifecycle.md).
+
 `start.composition = { secondary_input_id, layout, alpha? }` selects a two-leg
 transcode graph instead of the default switching graph. Both device ids resolve
 through the same `DiscoveredDevice` → `InputKind` → `SourceSpec` →
