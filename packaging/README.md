@@ -76,7 +76,7 @@ checks `cerastream --version` plus `gst-inspect-1.0` for `fallbackswitch`,
 source package is absent from Debian and irrelevant to these load-only checks, so it
 is the intentionally ignored first-party dependency.
 
-Then, in the order the fpm call declares them: `gstreamer1.0-libuvch264src`,
+Then, in the order the fpm call declares them: `gstreamer1.0-libuvcsrc`,
 `libsrt1.5-ceralive`, `libgstreamer1.0-0`,
 `libgstreamer-plugins-base1.0-0`, `gstreamer1.0-plugins-base`, `-good`, `-bad`
 (`rtmp2sink`, `mpegtsmux`, plus `webrtcbin`/`dtls`/`srtp` for the WebRTC preview
@@ -99,14 +99,18 @@ primary preview tier for Wave P); a missing element degrades a WebRTC session to
 typed `webrtc-failed` and the client ladder falls back to MSE, but the image
 assertion list is a blocking CI/board gate so the gap is caught before the field.
 
-The UVC/DJI H.264 source element is depended on by its **published Debian package
-name** `gstreamer1.0-libuvch264src` (the GStreamer-plugin naming convention emitted by
-`gstlibuvch264src/.github/workflows/publish-release.yml`), **not** the repo name
-`gstlibuvch264src` — depending on the repo name was unsatisfiable (no package by that
+The portable UVC H.264/H.265 source is depended on by its **Debian package
+name** `gstreamer1.0-libuvcsrc` (the GStreamer-plugin naming convention emitted by
+`gstlibuvcsrc/.github/workflows/publish-release.yml`), **not** the repo name
+`gstlibuvcsrc` — depending on the repo name is unsatisfiable (no package by that
 name is ever produced). It is a separately-published first-party `.deb` (it ships its
 own pinned `libuvc` fork) resolved from apt.ceralive.tv at app-layer install; it is
 deliberately **not** bundled into this `.deb` — bundling would duplicate the standalone
 plugin `.so` + `libuvc.so` and cause a dpkg file-conflict.
+
+Publish and serve the canonical package before releasing this dependency change.
+The producer provides/replaces the old package name for existing engine packages.
+Runtime factory aliases and persisted pipeline IDs are unchanged by this rename.
 
 The release build compiles against the headers, `srt.pc`, and shared library extracted
 from the checksum-pinned `libsrt1.5-ceralive` release package. The pin and installer live

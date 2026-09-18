@@ -450,8 +450,10 @@ pub struct SetBitrateResult {
     pub reason: Option<String>,
 }
 
-/// Result of `request-keyframe`. The method has no parameters: success means the
-/// force-key-unit event was accepted by the running encoder's sink pad.
+/// Result of `request-keyframe`, which takes no parameters and sends an upstream
+/// force-key-unit event into the running encoder's src pad. `applied: true` means
+/// the event was accepted; `applied: false` means it was refused. Acceptance is
+/// not a synchronous guarantee that an IDR has been produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestKeyframeResult {
     pub applied: bool,
@@ -518,8 +520,8 @@ pub enum EdidSettleOutcome {
 ///
 /// Returned ONLY on a fully committed transaction: written, byte-verified,
 /// persisted, and settled. Every failure path is an error response instead, so
-/// `applied` is always `true` here — it exists so a consumer reads the same
-/// affirmative shape `request-keyframe` uses.
+/// `applied` is always `true` here, unlike `request-keyframe`, whose boolean
+/// reports either acceptance or refusal of an encoder event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetEdidProfileResult {
     /// The profile now active on the receiver.

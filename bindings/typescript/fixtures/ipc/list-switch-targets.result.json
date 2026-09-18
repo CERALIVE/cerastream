@@ -1,0 +1,14 @@
+{
+  "session_id": "session-1",
+  "active_input": "a",
+  "switch_targets": [
+    {
+      "input_id": "a",
+      "kind": "synthetic"
+    },
+    {
+      "input_id": "b",
+      "kind": "synthetic"
+    }
+  ]
+}

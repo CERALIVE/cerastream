@@ -60,6 +60,7 @@ mod preview;
 mod preview_leg;
 mod preview_publish;
 mod session;
+mod session_switch;
 mod transport;
 #[cfg(test)]
 pub(crate) use self::session::{resolve_overrides, resolve_session_encode, ResolvedEncode};
@@ -858,14 +859,14 @@ impl EngineControl for Engine {
                 )
             })?
         };
-        let sink = encoder.static_pad("sink").ok_or_else(|| {
-            EngineError::Internal("program encoder has no static sink pad".to_string())
+        let src = encoder.static_pad("src").ok_or_else(|| {
+            EngineError::Internal("program encoder has no static src pad".to_string())
         })?;
         let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
             .all_headers(true)
             .build();
-        let _ = sink.push_event(event);
-        Ok(RequestKeyframeResult { applied: true })
+        let applied = src.send_event(event);
+        Ok(RequestKeyframeResult { applied })
     }
 
     async fn change_config(
@@ -905,7 +906,7 @@ impl EngineControl for Engine {
                 return Err(EngineError::ParamsInvalid(reason.to_string()));
             };
             let pad = session
-                .leg_pad(&params.input_id)
+                .switch_target_pad(&params.input_id)
                 .cloned()
                 .ok_or_else(|| EngineError::DeviceNotFound(params.input_id.clone()))?;
             session
@@ -941,6 +942,18 @@ impl EngineControl for Engine {
             active_input: params.input_id,
             mode: params.mode,
         })
+    }
+
+    async fn list_switch_targets(
+        &self,
+    ) -> Result<cerastream_ipc::session_switch::ListSwitchTargetsResult, EngineError> {
+        Ok(self
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .map(Session::list_switch_targets)
+            .unwrap_or_default())
     }
 
     async fn switch_audio(
@@ -1016,6 +1029,10 @@ impl EngineControl for Engine {
 #[cfg(test)]
 #[path = "engine/tests/general.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "engine/tests/session_switch.rs"]
+mod session_switch_tests;
 
 #[cfg(test)]
 #[path = "engine/tests/audio_backend.rs"]

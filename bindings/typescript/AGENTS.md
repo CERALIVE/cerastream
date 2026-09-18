@@ -18,12 +18,30 @@ on the wire is the contract, not any Rust type.
 and **frozen**. `connect()` + the path/exec/config helpers now drive that contract
 over a Bun-native NDJSON/UDS transport (no native deps). `NotImplementedError`
 stays exported (frozen surface) but guards nothing. npm version is CalVer
-(`2026.9.4`); the wire-schema version (`SCHEMA_VERSION`) is a separate,
+(`2026.9.7`); the wire-schema version (`SCHEMA_VERSION`) is a separate,
 cross-language-pinned axis — see `CHANGELOG.md` "Versioning".
 
 ## PUBLIC API SURFACE
 
-Unpublished schema 0.17.0 / package 2026.9.5 includes HDMI-RX capture causes
+`requestKeyframeResultSchema.applied` is a boolean: `true` means the upstream
+force-key-unit event sent into the encoder's src pad was accepted, `false` means
+refused. Neither is an IDR-production acknowledgement. The former `z.literal(true)`
+rejected honest refusal replies; `tests/request-keyframe.test.ts` covers both
+outcomes and rejects missing/non-boolean values. Publish the corrected bindings
+before a consumer relies on refusal results; package 2026.9.6 rejects them.
+Package 2026.9.7 carries this correction without changing schema 0.18.0.
+
+Schema **0.18.0** belongs to package **2026.9.6** (engine release **2026.9.3**).
+`session-switch.ts` exports `sessionSwitchTargetKindSchema`,
+`sessionSwitchTargetSchema`, `listSwitchTargetsParamsSchema`,
+`listSwitchTargetsResultSchema` and their inferred types through the package root
+and generated `dist/session-switch.js`. `client.listSwitchTargets()` queries the
+current graph; `activeEncodeSchema.switch_targets` preserves its optional roster.
+Missing means unknown/legacy, `[]` means no targets. Passthrough/composition must
+never derive synthetic targets from the idle catalog. Publish before consumption;
+matching package-version text is not evidence of matching installed schemas.
+
+Schema 0.17.0 / package 2026.9.5 introduced HDMI-RX capture causes
 `unsupported-format`, `interlaced-unsupported`, and `source-changed` in
 `captureCauseSchema`. No new process-error code or event topic was introduced.
 The last value identifies a source-event-triggered bounded capture renegotiation.
@@ -44,6 +62,12 @@ Full enumeration: [`API.md`](./API.md) (the F1 audit reference). Summary:
 | `transport.ts` | internal NDJSON/UDS line framing (not exported from index) |
 
 ## SOURCE OF TRUTH
+
+Prepared for package **2026.9.8**: `changeConfigParamsSchema.composition` accepts explicit
+null as a transactional disable, distinct from omission. The generated Rust
+conformance fixture and `tests/composition-disable.test.ts` preserve it. No
+consumer may rely on this until `bindings-v2026.9.8` is published and its registry
+artifact is verified. Import the exported `ChangeConfigParams`, never shadow it.
 
 - Protocol decision: [`../../docs/adr/ADR-0002-control-ipc.md`](../../docs/adr/ADR-0002-control-ipc.md)
 - v1 message inventory: [`../../docs/adr/schema.md`](../../docs/adr/schema.md)

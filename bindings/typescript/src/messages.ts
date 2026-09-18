@@ -107,7 +107,7 @@ export type SetBitrateResult = z.infer<typeof setBitrateResultSchema>;
 
 export const requestKeyframeParamsSchema = z.object({});
 export type RequestKeyframeParams = z.infer<typeof requestKeyframeParamsSchema>;
-export const requestKeyframeResultSchema = z.object({ applied: z.literal(true) });
+export const requestKeyframeResultSchema = z.object({ applied: z.boolean() });
 export type RequestKeyframeResult = z.infer<typeof requestKeyframeResultSchema>;
 
 // ---- 4b. hdmirx.setEdidProfile (additive, 0.17.0; not in V1_METHODS) ----
@@ -357,7 +357,7 @@ export const changeConfigParamsSchema = z
 		// engine runs a release → re-enumeration-barrier → open transaction and
 		// rolls back honestly (reason: mode_barrier_timeout) if the barrier expires.
 		input_mode: captureDeviceKindSchema.optional(),
-		composition: compositionConfigSchema.optional(),
+		composition: compositionConfigSchema.nullable().optional(),
 	})
 	.refine((delta) => Object.keys(delta).length > 0, {
 		message: 'change-config delta must carry at least one field',

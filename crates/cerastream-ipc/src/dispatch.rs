@@ -291,6 +291,15 @@ pub async fn handle_method(
                 .and_then(to_value)
                 .map(Dispatch::Reply)
         }
+        "list-switch-targets" => {
+            let _: Option<serde_json::Map<String, Value>> = optional(params)?;
+            engine
+                .list_switch_targets()
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
         "switch-input" => {
             let p: SwitchInputParams = required(params)?;
             engine

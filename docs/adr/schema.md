@@ -333,10 +333,18 @@ absent or `"encoder"`. Legacy consumers ignore the new fields.
 ### 4b. `request-keyframe` — client → server (request/response)
 
 Requests an immediate keyframe from the running program encoder. The engine sends
-an upstream force-key-unit event to the encoder sink pad with `all_headers=true`.
-The method takes `{}` and returns `{ applied: true }`. A passthrough session has no
-encoder and refuses the request as `cerastream.params.invalid` with the stable
+an upstream force-key-unit event into the encoder's **src pad** with
+`all_headers=true`. The method takes `{}` and returns `{ applied: true }` when
+the event is accepted or `{ applied: false }` when it is refused. Acceptance
+means only that the event was accepted, **not a synchronous guarantee that an
+IDR has been produced**. A passthrough session has no encoder and refuses the
+request as `cerastream.params.invalid` with the stable
 `passthrough-restart-required:` prefix.
+
+```ts
+export const requestKeyframeParamsSchema = z.object({});
+export const requestKeyframeResultSchema = z.object({ applied: z.boolean() });
+```
 
 ### 5. `switch-input` — client → server (request/response)
 
@@ -661,8 +669,15 @@ engine's own `features` array, never on membership in the constant.
 
 `"composition"` follows the same conditional-token rule. It is emitted only on
 RK3588 when a real `rgacompositor` instance passes its NULL→READY backend trial;
-factory registration alone is insufficient. A caller sends `start.composition`
-only when that token appears in the response.
+factory registration alone is insufficient. It additionally requires two distinct
+present video ids whose capture formats resolve through Auto, using the same
+registry plus session/idle-preview-held inventory as `list-devices`. Audio and
+unresolvable-format rows do not count. A caller sends `start.composition` only
+when that token appears in a fresh response; inventory changes require a refresh.
+This is presence eligibility, not a current-signal or PLAYING guarantee. An active
+composition retains the token while its secondary is degraded/absent; the existing
+capture notices describe health and the bounded rejoin path remains unchanged.
+The admission checks and wire schema are unchanged.
 
 The additive (0.4.0) `preview` reports the preview-server availability
 (`enabled` / `port` / `bound`) so the UI can distinguish "engine up but preview
@@ -763,7 +778,7 @@ worst possible outcome. `input_id` is part of the delta, so a **source change
 rides this transaction** rather than the live `switch-input` path (which switches
 a pad and cannot renegotiate caps).
 
-A composition-only delta on an already-composed session is the narrow live
+A non-null composition-only delta on an already-composed session is the narrow live
 exception. Repeating `secondary_input_id` writes `layout` on the running
 `rgacompositor` and `alpha` on `sink_1` without rebuilding the pipeline. A changed
 secondary id releases and realizes that one capture leg through the existing
@@ -771,6 +786,16 @@ bounded rebind seam. It still emits `applying` then one terminal phase; `applied
 means the property write/rebind completed, while `reverted` leaves the primary
 program running and the old secondary eligible for the normal rejoin loop. Any
 delta carrying another field follows the full transaction below.
+
+Explicit `composition: null` disables composition through that full transaction:
+teardown, rebuild the ordinary switching graph, then the PLAYING/production gate.
+Omission preserves the live mode. Serde must preserve null as a distinct delta,
+not collapse it into omission. A failed replacement uses the same known-good
+rollback as other graph changes; an acknowledgement alone never claims applied.
+This nullable binding correction is prepared as package **2026.9.8**, with schema
+version 0.18.0 unchanged. Consumers must verify the published `bindings-v2026.9.8`
+artifact, then import its exported `ChangeConfigParams` rather than shadowing it.
+The npm package does not ship the engine binary implementing the transaction.
 
 ```ts
 export const changeConfigParamsSchema = z.object({
@@ -780,7 +805,7 @@ export const changeConfigParamsSchema = z.object({
   codec: videoCodecSchema.optional(),     // new egress video codec
   input_id: z.string().optional(),        // new active input device
   input_mode: captureDeviceKindSchema.optional(),
-  composition: compositionConfigSchema.optional(), // complete live composition settings
+  composition: compositionConfigSchema.nullable().optional(), // null disables; absent preserves
 }).refine((d) => Object.keys(d).length > 0); // empty delta ⇒ params.invalid
 
 export const configChangePhaseSchema = z.enum([
@@ -897,6 +922,7 @@ export const activeEncodeSchema = z.object({
   resolution: z.string(),                 // "WxH" pixels in effect, e.g. "1920x1080"
   framerate: z.number(),                  // fps in effect, e.g. 29.97
   active_input: z.string().optional(),    // active input id feeding the encode
+  switch_targets: z.array(sessionSwitchTargetSchema).optional(),
   decoder: z.string().optional(),         // runtime-selected decode element when transcoding
   input_codec: z.string().optional(),     // incoming pre-decode codec token: "h264"/"h265"/"mjpeg"
   passthrough: z.boolean().optional(),    // additive (0.5.0): true when a same-codec passthrough graph is live (no decode/re-encode)
@@ -1136,8 +1162,58 @@ pinned by the bindings impl (Task 31).
 
 ## Schema version history
 
+### 0.18.0 — current-session switch targets
+
+`list-switch-targets` is an additive, post-handshake query with no required params
+(omitted, `null`, or `{}`). It does not enumerate devices or open capture hardware.
+The result is:
+
+```ts
+export const sessionSwitchTargetKindSchema = z.enum(["capture", "synthetic", "network"]);
+export const sessionSwitchTargetSchema = z.object({
+  input_id: z.string(),
+  kind: sessionSwitchTargetKindSchema,
+});
+export const listSwitchTargetsResultSchema = z.object({
+  session_id: z.string().optional(),
+  active_input: z.string().optional(),
+  switch_targets: z.array(sessionSwitchTargetSchema),
+});
+```
+
+`input_id` is the exact `switch-input.input_id`, not a pipeline id or a persisted
+device identity. Targets include the active leg. They are built session legs with
+a linked sink pad owned by the session's program switch and accepted by its switch
+state machine. Degraded/unbuilt/disconnected legs are excluded; successful rebind
+restores them. Capture discovery and the idle `sources[]` catalog confer no live
+switchability. Passthrough and composition have no program switch and return `[]`,
+even when idle capabilities contain `test`. Idle returns only `{"switch_targets":[]}`;
+a session also returns its existing identity and active-input report.
+
+Session-derived `active_encode` reports gain optional `switch_targets` with the
+same item schema. Absence means legacy/unknown, **not** an empty roster; current
+session reports explicitly emit `[]` for non-switching topologies. A provisional
+network-codec announcement may omit the roster; the fresh query remains authoritative.
+No existing field is changed, no event topic is added, and `V1_METHODS` remains eight.
+
+The query is a snapshot, not a reservation: a target can disappear between query
+and mutation, so the actuator applies the same admission predicate under the engine
+mutex and refuses stale targets with `cerastream.device.not_found`. The unchanged
+`switch-input` request has no session-generation guard; a consumer must discard a
+cached roster on session change and handle refusal. Neither roster nor switch ACK
+is proof of frame delivery or encoded VUI. See
+[`session switching and synthetic colour`](../notes/session-switch-targets.md).
+
+Bindings export the schemas and inferred `SessionSwitchTargetKind`,
+`SessionSwitchTarget`, `ListSwitchTargetsParams`, `ListSwitchTargetsResult` through
+the package root and `dist/session-switch.js`; `client.listSwitchTargets()` parses
+the response. Schema constants advance together from `0.17.0` to `0.18.0`.
+Package **`2026.9.6`** carries this schema; `2026.9.5` carries `0.17.0`.
+Release/publish must precede any consumer pin. No local link is a valid substitute.
+
 | Version | Change |
 |---------|--------|
+| `0.18.0` (package `2026.9.6`) | Authoritative `list-switch-targets` query and optional `active_encode.switch_targets`; producer-owned session target types and `client.listSwitchTargets()`. Existing fields/protocol unchanged. |
 | `0.1.0` | Initial v1 schema: 8 methods, 7 events, 2-tier error codes, binary preview format. |
 | `0.2.0` | `get-capabilities` method (additive, not in `V1_METHODS`). |
 | `0.3.0` | `switch-audio` method + `switch.media_class` on switch event + `reload-config.audio.delay_ms` + `get-capabilities.audio_live_switch` flag + `cerastream.audio.device_not_found` Tier-1 error code. All additive; `V1_METHODS` count stays at 8. npm package `@ceralive/cerastream` bumped to `2026.6.2`. |
@@ -1155,7 +1231,7 @@ pinned by the bindings impl (Task 31).
 | `0.12.0` | Typed capture-probe causes on both existing error surfaces, additive and old-consumer-safe. Runtime events keep `code:"capture_video_error"` and may carry `capture_cause:"negotiation_failed"\|"no_signal"\|"device_busy"`; no `ProcessErrorCode` member was added because an old binding's closed enum would reject and drop the whole event. A rejected `start` keeps `error.data.code:"cerastream.params.invalid"` and adds `capture_causes:[{device,cause}]`. The binding retains the full data object on `CerastreamRpcError.data` and exposes `captureCauses()`. A 0.11.0-shaped Zod consumer strips the new event field and ignores the new RPC detail without dropping either envelope. |
 | `0.13.0` | Audio-backend control and capability reporting plus the RK3588 converter seam, additive: `start.audio.backend` (`alsa\|pipewire`) is a per-session override whose absence delegates to persisted TOML; `reload-config.audio.backend` persists for the next session and replies with optional `applies:"next-session"`; `get-capabilities.audio_backends` reports `{supported,active}` from graph-factory availability and the effective config. `get-capabilities.platform.converter` reports `librga`, `v4l2-rga2`, or `none`, and capture causes add `no_silicon_converter`. The backend-bound device monitor is restartable and registry-reseeding, so monitor enumeration and graph construction consume the same resolved backend. Typed unavailable-backend behavior and both no-fallback rules are unchanged. |
 | `0.14.0` | RK3588 composition mode, additive: optional `start.composition = {secondary_input_id,layout,alpha?}` selects one primary plus one secondary capture leg feeding `rgacompositor`; `change-config.composition` replaces that complete object, applying layout/alpha as live property writes and routing a changed secondary id through capture-leg rebind. Layout is closed over the element's six usable PiP/PbP enum nicks; `custom` is not exposed without a geometry contract. `get-capabilities.features` gains the conditional `composition` token only after a real NULL→READY trial succeeds. Typed start refusals add `composition-unsupported` and `secondary-unavailable` to the existing capture-cause detail while retaining `cerastream.params.invalid`. |
-| `0.15.0` | RK3588 silicon-only policy and forced-IDR control, additive: `request-keyframe` returns `{applied:true}` after sending an all-headers upstream force-key-unit event, with passthrough refusal in the `passthrough-restart-required` class; `get-capabilities.pixel_paths` may report `silicon-only`; capture causes add `decoder-unavailable` and `software-pixel-path-rejected`. RK3588 preview encode defaults to hardware for idle and live graphs, with a bounded release-on-stream-start lease. |
+| `0.15.0` | RK3588 silicon-only policy and forced-IDR control, additive: `request-keyframe` sends an all-headers upstream force-key-unit event into the encoder's src pad; `{applied:true}` reports event acceptance and `{applied:false}` refusal, not synchronous IDR production (routing/result correction documented in §4b). Passthrough refusal remains in the `passthrough-restart-required` class; `get-capabilities.pixel_paths` may report `silicon-only`; capture causes add `decoder-unavailable` and `software-pixel-path-rejected`. RK3588 preview encode defaults to hardware for idle and live graphs, with a bounded release-on-stream-start lease. |
 | `0.16.0` | Engine-owned encoder capability ladder, additive: optional `get-capabilities.encoders[]` entries carry `{codec,max_resolution,max_framerate,formats,gates}`. `gates."4k60"` is `untested` with reason `board drill todo 36 pending` until that drill produces evidence; no measured/kept verdict is inferred. The start/change-config codec vocabulary recognizes `av1` only to return the typed ParamsInvalid refusal `codec-unsupported` naming it. A selected capture mode absent from the device's advertised media-type ladder returns `input-format-unsupported` naming that format. |
 | `0.17.0` | Transactional HDMI-RX EDID profile switch, additive: the `hdmirx.setEdidProfile` method takes `{profile}` (`full` \| `robust-4k60`) and answers `{profile,previous,applied,settle,devices[]}`. The operator picks a named POLICY, never a blob — an EDID is a checksummed 256-byte structure whose contents the device owns, so a free-form `edid` field on the wire could only ever be a way to brick a receiver. Six steps, and the ORDER is the contract: refuse while any capture leg is live; map the driver's own `-EBUSY` onto the SAME typed `capture-active` refusal (a raw errno never reaches a caller, and a lost race must be indistinguishable from the pre-check because the operator's remedy is identical); write; read back and compare BYTE-FOR-BYTE; persist atomically (temp file + `rename` at `/data/ceralive/hdmirx.conf`, key `hdmirx.edid_profile`) ONLY once that compare passes; restore the previous profile and persist nothing when it does not. `applied` is therefore always `true` on the result — every non-applied attempt is an error response — and `previous` is the value the switch replaced, so a client can undo without re-reading. `devices[]` is the `list-devices` projection re-enumerated AFTER `settle` (`relocked` \| `no-signal` \| `unknown`) rather than before it, because an EDID write retrains the link and the pre-switch mode list is stale by construction; `unknown` covers both a bounded wait that ended on a non-DV-timings answer and a board with no HDMI-RX row at all. A board exposing no receiver answers the typed `hdmirx-unavailable` refusal. `V1_METHODS` stays at 8 and `EVENT_TOPICS` stays at 9 — a 0.16.0 consumer that never calls the method is unaffected, and no `DeviceChange` member was added to push the refreshed list (an older binding validates that enum as CLOSED and would drop the whole event, so the projection rides the result instead). |
 

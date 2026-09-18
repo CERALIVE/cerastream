@@ -1,5 +1,5 @@
 {
   "protocol": "cerastream-ipc/1",
-  "schema_version": "0.17.0",
+  "schema_version": "0.18.0",
   "engine_version": "2026.6.0"
 }

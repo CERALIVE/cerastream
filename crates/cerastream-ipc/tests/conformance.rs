@@ -43,6 +43,9 @@ use cerastream_ipc::messages::{
     SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
+use cerastream_ipc::session_switch::{
+    ListSwitchTargetsResult, SessionSwitchTarget, SessionSwitchTargetKind,
+};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bindings/typescript/fixtures/ipc")
@@ -251,6 +254,16 @@ fn emit_events(e: &mut Emitter) {
                 resolution: "1920x1080".into(),
                 framerate: 29.97,
                 active_input: Some("video0".into()),
+                switch_targets: Some(vec![
+                    SessionSwitchTarget {
+                        input_id: "video0".into(),
+                        kind: SessionSwitchTargetKind::Capture,
+                    },
+                    SessionSwitchTarget {
+                        input_id: "b".into(),
+                        kind: SessionSwitchTargetKind::Synthetic,
+                    },
+                ]),
                 decoder: Some("mppvideodec".into()),
                 input_codec: Some("h264".into()),
                 passthrough: Some(false),
@@ -435,6 +448,24 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
 
     e.method_params("request-keyframe", &serde_json::json!({}));
     e.method_result("request-keyframe", &RequestKeyframeResult { applied: true });
+    e.method_params("list-switch-targets", &json!({}));
+    e.method_result(
+        "list-switch-targets",
+        &ListSwitchTargetsResult {
+            session_id: Some("session-1".into()),
+            active_input: Some("a".into()),
+            switch_targets: vec![
+                SessionSwitchTarget {
+                    input_id: "a".into(),
+                    kind: SessionSwitchTargetKind::Synthetic,
+                },
+                SessionSwitchTarget {
+                    input_id: "b".into(),
+                    kind: SessionSwitchTargetKind::Synthetic,
+                },
+            ],
+        },
+    );
 
     // ---- 4b. hdmirx.setEdidProfile (additive) ----
     e.method_params(
@@ -607,6 +638,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         &ChangeConfigParams {
             resolution: Some("1280x720".into()),
             framerate: Some(30.0),
+            composition: Some(None),
             ..Default::default()
         },
     );
@@ -659,8 +691,8 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
 
     let count = e.finish();
 
-    // 2 hello + 25 method (12×2 + 1 get-capabilities result) + 9 events + 3 envelopes = 39.
-    assert_eq!(count, 39, "fixture corpus count drifted");
+    // 2 hello + 27 method (13×2 + 1 get-capabilities result) + 9 events + 3 envelopes = 41.
+    assert_eq!(count, 41, "fixture corpus count drifted");
 }
 
 #[test]

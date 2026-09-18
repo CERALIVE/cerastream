@@ -54,7 +54,7 @@ docker run --rm --platform="${platform}" \
     # These are the only first-party dependencies absent from the target suite.
     # SRT is installed above from its pinned artifact; the UVC source is irrelevant
     # to the load-only checks. Every Debian dependency remains enforced by apt.
-    dpkg --ignore-depends=libsrt1.5-ceralive,gstreamer1.0-libuvch264src -i /tmp/cerastream.deb
+    dpkg --ignore-depends=libsrt1.5-ceralive,gstreamer1.0-libuvcsrc -i /tmp/cerastream.deb
 
     dpkg-query -W -f="\${db:Status-Status} \${Version} \${Architecture}\\n" cerastream
     cerastream --version

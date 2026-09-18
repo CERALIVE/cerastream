@@ -26,6 +26,12 @@ engine's JSON-RPC 2.0 / NDJSON control plane over a Unix domain socket.
   framerate, codec, pipeline, source) as one transaction with typed rollback;
   composition-only changes use live layout/alpha writes and secondary rebind
 
+Package **2026.9.8** is prepared with `changeConfig({composition: null})`
+to disable composition through a full graph transaction. Omission preserves the
+live mode. Import `ChangeConfigParams` from this package. Verify publication of
+`bindings-v2026.9.8` before consumer merge; a prepared version is not a registry
+receipt. The device engine separately needs the correction from PR #170.
+
 The Zod schemas, types, and constants are the frozen wire contract; `connect()`
 drives that contract over an NDJSON/UDS transport with no native dependencies.
 
@@ -85,6 +91,15 @@ await client.close(); // closes the connection; never spawns the engine
 systemd-owned service — the client connects to it and never spawns it.
 
 ## Versioning
+
+Version **2026.9.6 / schema 0.18.0** adds
+`client.listSwitchTargets()` and optional `active_encode.switch_targets`.
+Targets are `{input_id, kind: "capture"|"synthetic"|"network"}`; the query returns
+`{session_id?, active_input?, switch_targets: [...]}`. They describe built live
+legs, not idle capabilities; passthrough/composition explicitly return `[]`.
+Import `SessionSwitchTarget` and `ListSwitchTargetsResult` from this package,
+never shadow the wire types. Re-query before switching and handle refusal; the
+snapshot does not reserve a leg. Release/publish must happen before consumption.
 
 Two independent version axes. The **wire-schema version** (`PROTOCOL_VERSION` +
 `SCHEMA_VERSION`) is pinned cross-language with the engine and is additive-only
