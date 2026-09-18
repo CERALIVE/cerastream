@@ -15,6 +15,7 @@
 mod audio;
 mod dump_pipeline;
 mod engine;
+mod memory_policy;
 mod notify;
 mod probe_encoder;
 mod run;
@@ -152,6 +153,14 @@ fn check_config(path: &Path) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    match memory_policy::initialize() {
+        Ok(memory_policy::Policy::System) => {}
+        Ok(policy) => eprintln!("allocator policy enabled: {policy:?}"),
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    }
     match Cli::parse().command {
         Some(Command::MigrateConfig { input, output }) => migrate_config(&input, &output),
         Some(Command::CheckConfig { config }) => check_config(&config),
