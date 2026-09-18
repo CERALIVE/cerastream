@@ -83,14 +83,15 @@ With a subscriber present the copy count is unchanged (900/900). Red→green pro
 byte-identical-delivery test are in `engine/preview_publish.rs` tests; board baseline
 (CPU%/RSS/time-to-PLAYING) shows no regression (see the task-12 evidence).
 
-### 2. `Fmp4Segmenter` mutex in callback — not-hot (cold: idle-preview only)
+### 2. `Fmp4Segmenter` mutex in callback — demand-gated
 
 `engine/preview_publish.rs:97` — a `std::sync::Mutex<Fmp4Segmenter>` locked inside the MSE
-appsink callback (`publisher.send` held under the lock). This callback is attached **only**
-by `build_idle_preview_pipeline` (the standalone idle MSE muxer). An **active** program
-stream attaches the preview publisher with `mse_src = None` (`engine/build.rs:269`), so this
-callback never runs while streaming. It is also single-producer (one gst streaming thread)
-— uncontended by construction. **Cold in the measured path; no fix.**
+appsink callback (`publisher.send` held under the lock). A live session now installs a
+one-shot factory rather than creating the `appsrc → h264parse → mp4mux → appsink` sidecar
+at session start. The first MSE WebSocket consumer realizes it; WebCodecs-only and
+no-preview sessions create no muxer. Once requested, the muxer and its one-shot init stay
+session-owned so MSE rejoins remain valid, then finalize with the session. The callback is
+single-producer (one gst streaming thread), so its mutex is uncontended by construction.
 
 ### 3. spool mutex + sync IO — not-hot (cold in steady state)
 
