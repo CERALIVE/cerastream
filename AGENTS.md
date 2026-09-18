@@ -481,11 +481,12 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
 - **A/V-sync harness** (`crates/cerastream-core/tests/avsync_audio_switch.rs`): three tests
   (happy-path pipeline, desync-detection, synthetic unit). Thresholds: `AUDIO_GAP_MAX_MS=40`,
   `AV_PTS_DELTA_MAX_MS=80`, `VIDEO_GAP_MAX_MS=67`. Skips gracefully without ffprobe.
-- **Schema version**: `SCHEMA_VERSION = "0.17.0"`, synced in both `constants.rs` and
+- **Schema version**: `SCHEMA_VERSION = "0.18.0"`, synced in both `constants.rs` and
   `constants.ts` and NEVER moved on one side alone — a Rust-only stamp makes `hello`
-  advertise a version whose TS counterpart does not exist. Last published as npm
-  `2026.9.4` (schema `0.16.0`); schema `0.17.0` and package `2026.9.5` are prepared
-  for the transactional HDMI-RX EDID profile switch. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
+  advertise a version whose TS counterpart does not exist. The release pair is engine
+  `2026.9.3` / npm `2026.9.6` (schema `0.18.0`), replacing npm `2026.9.5`
+  (schema `0.17.0`). Verify registry publication before consumption; a prepared
+  version is not a published artifact. Full per-version history: [`docs/adr/schema.md`](docs/adr/schema.md)
   "Schema version history".
 
 Where to look:
@@ -500,6 +501,23 @@ Where to look:
 | Audio delay constant | `crates/cerastream-ipc/src/constants.rs` (`AUDIO_DELAY_MAX_MS`) |
 
 ## CAPABILITY CONTRACT [PARTIAL]
+
+**Live switchability is session truth (schema 0.18.0).**
+`engine/session_switch.rs` shares one built/linked/program-switch/state predicate
+between `list-switch-targets`, session-derived `active_encode.switch_targets`, and
+manual `switch-input` admission. Never infer this roster from `sources[]` or capture
+discovery. Passthrough/composition return `[]`; absent roster means legacy/unknown.
+Capture rebind completes known-ID `Lost → Probing → Standby` under the commit lock
+before clearing degradation or reporting recovery. Automatic selection requires
+both an existing pad and an accepted FSM transition before changing the pad or
+`Session.active`; a refused transition must never produce a promotion notice.
+Bindings version `2026.9.6` replaces the unpublished `2026.9.6-rc.0` staging marker;
+no consumer may link this checkout to cross the publication boundary.
+Synthetic A/ball is explicitly `bt709`; B/SMPTE is explicitly `2:4:7:1`. The latter
+reaches the raw encoder boundary locally, but the Rockchip plugin's missing sRGB
+transfer case still blocks muxed-VUI U6 (todo 33). No hardware qualification is
+implied. Exact shape, regression evidence and limits:
+[`docs/notes/session-switch-targets.md`](docs/notes/session-switch-targets.md).
 
 `cerastream` is the authoritative capability emitter. `get-capabilities` is a distinct
 post-hello JSON-RPC method (one new dispatch arm — additive only; `hello` and
@@ -1117,6 +1135,15 @@ Graceful mismatch handling is a separate follow-up.
 
 ## RK3588 COMPOSITION IS A DISTINCT SESSION MODE [EXISTS]
 
+`change-config.composition: null` now represents an explicit disable; omission
+still preserves the mode. Disable uses the existing bounded replacement and
+rollback transaction, never a property write. The nullable Zod/serde contract
+is prepared for bindings **2026.9.8**. Before consumer merge, publish
+`bindings-v2026.9.8` and verify its registry artifact. The npm package carries no
+Rust binary; device engine delivery is separate. OPi evidence and the related
+pre-videorate allocation correction:
+[`docs/notes/composition-lifecycle.md`](docs/notes/composition-lifecycle.md).
+
 `start.composition = { secondary_input_id, layout, alpha? }` selects a two-leg
 transcode graph instead of the default switching graph. Both device ids resolve
 through the same `DiscoveredDevice` → `InputKind` → `SourceSpec` →
@@ -1129,7 +1156,20 @@ NV12 DMA-BUF.
 
 The mode is RK3588-only and fail-closed. `get-capabilities.features` includes
 `"composition"` only when `graph::properties::preflight_element` drives a real
-`rgacompositor` through NULL→READY successfully; registration alone is not support.
+`rgacompositor` through NULL→READY successfully AND two distinct eligible video
+device ids are present (or a composition session is already active). Eligibility
+uses `capture_family_from_caps`, the same family resolver as `CaptureIntent::Auto`:
+audio, capless metadata nodes and unsupported media types do not count. Presence
+uses `Engine::present_devices`, shared with `list-devices`, including session-held
+and idle-preview-held libuvc devices with their retained mode ladders.
+
+The token is an offering snapshot, not a readiness or session-health verdict.
+A present receiver may have no current signal; only the capture probe establishes
+PLAYING with samples. An active composition retains the token when its secondary
+degrades or disappears, so consumers do not clear a running configuration as
+unsupported residue. Its existing degraded-input notices and bounded recovery
+remain authoritative. Re-read capabilities after inventory changes; do not cache
+the token as a permanent platform fact. No device is opened to test pair eligibility.
 A requested session without that trial returns `cerastream.params.invalid` with
 `capture_causes[].cause = "composition-unsupported"`. An unknown or duplicate
 secondary id returns `"secondary-unavailable"`.
@@ -2745,6 +2785,28 @@ ring inline in `reconnect_tick` (that would starve the watchdog — use the boun
 
 ## DOCS DISCIPLINE (Rule A)
 
+**Keyframe event routing [EXISTS].**
+Engine `2026.9.4` combines this fix (#169) with the canonical libuvcsrc
+dependency (#168). Bindings `2026.9.7` correct `applied` to a boolean; the older
+`2026.9.6` validator rejects `false`. Publish before consumer upgrades.
+
+`request-keyframe` must send the upstream
+force-key-unit event **into the encoder src pad**. Pushing it from the encoder
+sink skips the encoder and sends it toward capture instead. Return the actual
+event acceptance boolean, never an unconditional `applied:true`. The result is
+event acceptance, not a synchronous assertion about encoded NALs. The host tests
+observe the encoder-entry boundary and refusal; OPi endpoint-toggle evidence and
+proof limits are in [`docs/notes/keyframe-routing.md`](docs/notes/keyframe-routing.md).
+
 Any behavior/structure change updates this `AGENTS.md`, the `README.md`, and the
 affected `docs/` files in the SAME PR. The ADRs and `docs/ARCHITECTURE.md` are the
 canonical decision record — keep them current.
+# UVC canonical naming
+
+`gstlibuvcsrc` supplies portable H.264/H.265 capture through canonical `libuvcsrc`.
+Existing engine factory `libuvch264src` remains a supported alias (as does
+`libuvch26xsrc`). This package/docs rename does not change discovery, graph
+factories, admission allowlists or persisted IDs. The release package depends on
+`gstreamer1.0-libuvcsrc`; publish that provider before releasing this change.
+See [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) for the no-generic-fallback
+contract and the distinction between portable capture and RK3588 silicon.

@@ -16,3 +16,6 @@ grep -q 'CERASTREAM_DEFAULT_CONFIG="/usr/share/cerastream/cerastream.toml.exampl
 grep -q "install -D -m 0644 \"\\\$CERASTREAM_DEFAULT_CONFIG\" \"\\\$CERASTREAM_TOML\"" "${postinst}"
 grep -q 'packaging/cerastream.toml.example=/usr/share/cerastream/cerastream.toml.example' "${workflow}"
 grep -q 'relay_protocol = "srtla"' "${config}"
+grep -Fq -- '--depends "gstreamer1.0-libuvcsrc"' "${workflow}"
+grep -Fq 'dpkg --ignore-depends=libsrt1.5-ceralive,gstreamer1.0-libuvcsrc -i' \
+  "${root}/tests/ci/deb-install-smoke.sh"

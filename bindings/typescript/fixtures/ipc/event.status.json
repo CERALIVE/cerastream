@@ -13,6 +13,16 @@
       "resolution": "1920x1080",
       "framerate": 29.97,
       "active_input": "video0",
+      "switch_targets": [
+        {
+          "input_id": "video0",
+          "kind": "capture"
+        },
+        {
+          "input_id": "b",
+          "kind": "synthetic"
+        }
+      ],
       "decoder": "mppvideodec",
       "input_codec": "h264",
       "passthrough": false,

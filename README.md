@@ -134,6 +134,11 @@ ParamsInvalid refusals prefixed `codec-unsupported` or
 
 ## Versioning
 
+Engine `2026.9.4` combines the canonical `gstreamer1.0-libuvcsrc` dependency
+correction (#168) with honest forced-IDR event delivery and acceptance (#169).
+Bindings `2026.9.7` correct the refusal-result validator; consumers must upgrade
+from `2026.9.6` to parse `applied:false`. Schema `0.18.0` is unchanged.
+
 CalVer (`YYYY.MINOR.PATCH`), mirroring the CeraUI Debian package convention
 ([`CeraUI/docs/APT_VERSION_CONTROL.md`](../CeraUI/docs/APT_VERSION_CONTROL.md)). All
 workspace crates share one version in `[workspace.package]`; the npm bindings package
@@ -363,7 +368,21 @@ PiP/PbP presets and optional secondary alpha mirror the element's real property
 contract. `change-config.composition` changes layout/alpha directly on the live
 element and rebinds a changed secondary through the existing capture recovery
 path. Clients offer this only when `get-capabilities.features` contains
-`composition`, which is withheld unless `rgacompositor` passes a real READY trial.
+`composition`, which requires a real `rgacompositor` READY trial plus two distinct
+present video devices with Auto-resolvable capture formats. The inventory includes
+devices held by a stream or idle preview, just like `list-devices`; audio and
+unsupported-format rows do not count. Presence is not signal readiness. An already
+active composition keeps the token during secondary degradation and continues on
+the primary through the existing recovery path. Re-read the capability snapshot
+after inventory changes; admission and typed capture failures are unchanged.
+
+Explicit `change-config.composition: null` transactionally returns to switching;
+an omitted field leaves composition unchanged. Bindings **2026.9.8** prepare the
+nullable exported contract; registry publication must precede consumer merge.
+The separate, unreleased engine correction also
+keeps the DMA-BUF proposal reachable when capture cadence before `videorate`
+differs from encode cadence. The memory-layout contract remains strict. See the
+[lifecycle repair evidence](docs/notes/composition-lifecycle.md).
 
 **Same-codec passthrough (Todo 16).** A compressed UVC capture whose codec matches
 the requested output can be muxed straight through with **no decoder and no encoder**
@@ -377,6 +396,18 @@ adaptive bonded bitrate keeps re-encoding under `auto`. See `AGENTS.md §SAME-CO
 PASSTHROUGH`.
 
 ## Sources & device discovery
+
+`list-switch-targets` and `active_encode.switch_targets` report already-built
+session legs, independently of capture discovery and idle capabilities. Passthrough
+and composition explicitly report no program-switch targets. A rebuilt capture
+completes its recovery FSM transition before returning to the roster; automatic
+promotion never changes the pad or reports a selection the FSM refused.
+The release pair is engine **2026.9.3** / bindings **2026.9.6**, carrying schema
+**0.18.0**; consumers must install the published registry artifact, never a local
+link. Synthetic `a`/`b` legs now carry explicit `bt709`/`2:4:7:1`
+colour respectively. The Rockchip encoder's missing sRGB transfer mapping still
+blocks the muxed-VUI assertion; this is not a U6 pass. See
+[`session switching and colour limits`](docs/notes/session-switch-targets.md).
 
 RK3588 HDMI-RX builds capture caps from **queried source dimensions and rate**,
 with pixel format, field mode and color metadata read from the node. The read-only
@@ -587,7 +618,10 @@ and idle preview. The idle director synchronously releases that encoder before a
 stream graph is built and returns `preview-encoder-busy` if the bounded release
 cannot be acknowledged. `preview_hw_capability` remains the same platform fact.
 The additive `request-keyframe` RPC sends an all-headers upstream force-key-unit
-event to the live program encoder; passthrough sessions refuse it with the stable
+event into the live program encoder's source pad, returning `applied:false` if
+the encoder refuses the event. Acceptance is not a synchronous bitstream receipt;
+the [keyframe regression note](docs/notes/keyframe-routing.md) records the
+independent hardware NAL control. Passthrough sessions refuse it with the stable
 `passthrough-restart-required` prefix because they have no encoder.
 
 The additive `hdmirx.setEdidProfile` RPC switches what the HDMI-RX receiver
@@ -680,3 +714,10 @@ part of graph identity (see `crates/cerastream-core/src/graph/signature.rs`).
 | [`docs/notes/gst-plugins-packaging.md`](docs/notes/gst-plugins-packaging.md) | `fallbackswitch`/gst-plugins-rs packaging decision (ship the `.so` in the cerastream `.deb`) |
 | [`docs/notes/ci-cache-contract.md`](docs/notes/ci-cache-contract.md) | CI dependency-store and build-cache contract |
 | [`ci/cross/README.md`](ci/cross/README.md) | aarch64 cross-compile sysroot (Docker-reproducible: gcc-aarch64 + GStreamer + libsrt) |
+## UVC capture dependency
+
+Portable H.264/H.265 capture uses `gstlibuvcsrc`, packaged as
+`gstreamer1.0-libuvcsrc`. `libuvcsrc` is the canonical element; the engine's
+`libuvch264src` factory remains an alias of that same implementation. See
+[the integration contract](docs/notes/uvc-h264.md). No discovery or source-ID
+change accompanies this package rename.

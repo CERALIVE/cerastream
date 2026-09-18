@@ -24,7 +24,7 @@ file is the F1 audit reference.
 | Export | Kind | Value / Type |
 |--------|------|--------------|
 | `PROTOCOL_VERSION` | const | `"cerastream-ipc/1"` |
-| `SCHEMA_VERSION` | const | `"0.16.0"` |
+| `SCHEMA_VERSION` | const | `"0.18.0"` (package `2026.9.6`) |
 | `COMPOSITION_FEATURE` | const | `"composition"` (catalog token; gate on the engine response) |
 | `DEFAULT_IPC_DIR` | const | `"/run/cerastream"` |
 | `IPC_DIR_ENV` | const | `"CERASTREAM_IPC_DIR"` |
@@ -38,6 +38,19 @@ file is the F1 audit reference.
 | `DEFAULT_MAX_BITRATE` | const | `6000` (kbps) |
 | `DEFAULT_SRT_LATENCY` | const | `2000` (ms) |
 | `DEFAULT_BALANCER` | const | `"adaptive"` |
+
+## `session-switch.ts` (0.18.0, additive)
+
+| Export | Kind | Contract |
+|--------|------|----------|
+| `sessionSwitchTargetKindSchema` / `SessionSwitchTargetKind` | schema / inferred type | `capture` / `synthetic` / `network` |
+| `sessionSwitchTargetSchema` / `SessionSwitchTarget` | schema / inferred type | `{input_id, kind}` |
+| `listSwitchTargetsParamsSchema` / `ListSwitchTargetsParams` | schema / inferred type | `{}` |
+| `listSwitchTargetsResultSchema` / `ListSwitchTargetsResult` | schema / inferred type | `{session_id?, active_input?, switch_targets[]}` |
+
+`CerastreamClient.listSwitchTargets()` returns `Promise<ListSwitchTargetsResult>`.
+`ActiveEncode.switch_targets` is optional; absent is unknown, `[]` is explicit.
+Both root exports and `dist/session-switch.js` are generated from this module.
 
 ## `errors.ts`
 
@@ -120,6 +133,10 @@ Additive (outside the frozen eight, like `get-capabilities`):
 `requestKeyframeParamsSchema` / `RequestKeyframeParams` and
 `requestKeyframeResultSchema` / `RequestKeyframeResult` describe the additive
 `request-keyframe` method. `client.requestKeyframe()` sends the empty params object.
+The engine delivers the all-headers upstream force-key-unit event into the running
+encoder's src pad. The result preserves both `applied:true` (event accepted) and
+`applied:false` (event refused); acceptance does not synchronously guarantee IDR
+production. Passthrough still returns a `passthrough-restart-required` RPC error.
 
 `edidProfileSchema` / `EdidProfile`, `edidSettleOutcomeSchema` /
 `EdidSettleOutcome`, `setEdidProfileParamsSchema` / `SetEdidProfileParams` and

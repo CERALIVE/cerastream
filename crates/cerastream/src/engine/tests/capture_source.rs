@@ -337,6 +337,7 @@ fn srt_predecode_sniffer_captures_both_codecs_not_raw() {
         resolution: "1920x1080".to_string(),
         framerate: 30.0,
         active_input: Some("srt".to_string()),
+        switch_targets: None,
         decoder: None,
         input_codec: None,
         passthrough: Some(false),

@@ -154,7 +154,7 @@ impl Engine {
             None,
         ));
         if live_composition {
-            if let Some(composition) = delta.composition {
+            if let Some(Some(composition)) = delta.composition {
                 return Ok(self.run_live_composition_change(&attempt_id, merged, composition));
             }
         }

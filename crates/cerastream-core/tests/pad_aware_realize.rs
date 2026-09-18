@@ -4,10 +4,10 @@
 //! 1. Named-pad links are realized with `Element::link_pads` — the resulting
 //!    pipeline's static pads (source src, sink sink) actually carry the peer
 //!    the spec named.
-//! 2. Deferred links from a dynamic source (`decodebin`) complete on the
-//!    `pad-added` signal — a headless `videotestsrc → x264enc → h264parse →
-//!    decodebin → fakesink` fixture reaches PLAYING, buffers arrive at the
-//!    sink, and the decodebin src pad is linked to the fakesink sink pad.
+//! 2. Deferred links from a dynamic source (`flvdemux`) complete on the
+//!    `pad-added` signal — a headless `audiotestsrc → raw PCM caps → flvmux →
+//!    flvdemux → queue → appsink` fixture reaches PLAYING, buffers arrive at the
+//!    sink, and the demux src pad is peered to the specified downstream chain.
 //! 3. Teardown drops every `pad-added` handler — the sentinel `Arc<()>` a
 //!    binding carries goes to strong-count zero after `RealizedGraph::drop`,
 //!    a `Weak::upgrade` check locks it. No leak, no ghost signal callbacks.
@@ -23,12 +23,11 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
-const DECODEBIN_REQUIRED: &[&str] = &[
-    "videotestsrc",
+const DYNAMIC_PAD_REQUIRED: &[&str] = &[
+    "audiotestsrc",
     "capsfilter",
-    "x264enc",
-    "h264parse",
-    "decodebin",
+    "flvmux",
+    "flvdemux",
     "queue",
     "appsink",
 ];
@@ -80,51 +79,49 @@ fn named_pad_link_realizes_with_pads_actually_connected() {
     );
 }
 
-/// A headless `videotestsrc → x264enc → h264parse → decodebin → appsink`
-/// fixture. `decodebin`'s src pad appears only after the H.264 elementary
-/// stream is parsed, so the spec's `decode → appsink` link MUST realize via a
-/// deferred `pad-added` handler. We assert (a) that a buffer reaches the
-/// appsink within a bounded wait — the only proof the deferred link actually
-/// completed — and (b) that the decodebin src pad is peered to the appsink's
-/// sink pad after playback starts.
+/// Raw PCM in FLV exercises deferred pad linking without any codec. Do not
+/// replace this with H.264/decodebin: host autoplug ranks can select a hardware
+/// decoder with no usable GPU, testing decoder availability instead of linking.
 #[test]
-fn decodebin_deferred_link_completes_on_pad_added() {
+fn flvdemux_deferred_link_completes_on_pad_added() {
     gst::init().expect("gst init");
-    if let Some(m) = missing(DECODEBIN_REQUIRED) {
-        eprintln!("SKIP pad_aware_realize decodebin: required factory '{m}' not installed");
-        return;
-    }
+    assert_eq!(
+        missing(DYNAMIC_PAD_REQUIRED),
+        None,
+        "dynamic-pad fixture requires base/good GStreamer plugins"
+    );
 
     let mut spec = GraphSpec::new();
     let src = spec.push(
-        ElementSpec::new("videotestsrc")
+        ElementSpec::new("audiotestsrc")
             .prop("num-buffers", "30")
             .prop("is-live", "false")
-            .with_role(Role::VideoSource),
+            .with_role(Role::AudioSource),
     );
     let src_caps = spec.push(ElementSpec::caps(
-        "video/x-raw,format=I420,width=128,height=72,framerate=15/1",
+        "audio/x-raw,format=S16LE,layout=interleaved,rate=44100,channels=1",
     ));
-    let enc = spec.push(
-        ElementSpec::new("x264enc")
-            .prop("speed-preset", "1")
-            .prop("tune", "zerolatency")
-            .prop("key-int-max", "15"),
-    );
-    let parse = spec.push(ElementSpec::new("h264parse"));
-    let decode = spec.push(ElementSpec::new("decodebin").named("decode", Role::Decode));
-    let queue = spec.push(ElementSpec::new("queue"));
+    let mux = spec.push(ElementSpec::new("flvmux").prop("streamable", "true"));
+    let demux = spec.push(ElementSpec::new("flvdemux").named("demux", Role::Demux));
+    let queue = spec.push(ElementSpec {
+        name: Some("queue".to_string()),
+        ..ElementSpec::new("queue")
+    });
     let sink = spec.push(ElementSpec::new("appsink").named("appsink", Role::ProgramSink));
 
     spec.link(src, src_caps);
-    spec.link(src_caps, enc);
-    spec.link(enc, parse);
-    spec.link(parse, decode);
-    spec.link(decode, queue);
+    spec.link_pad(src_caps, None, mux, Some("audio"));
+    spec.link(mux, demux);
+    spec.link(demux, queue);
     spec.link(queue, sink);
 
-    let realized = RealizedGraph::realize(&spec).expect("realize decodebin spec");
+    let realized = RealizedGraph::realize(&spec).expect("realize raw PCM demux spec");
     let pipeline = realized.pipeline();
+    let demux_element = pipeline.by_name("demux").expect("flvdemux in pipeline");
+    assert!(
+        demux_element.src_pads().is_empty(),
+        "the source pad must not exist at realize time"
+    );
 
     let sink_element = pipeline.by_name("appsink").expect("appsink in pipeline");
     let appsink: &gst_app::AppSink = sink_element
@@ -158,22 +155,26 @@ fn decodebin_deferred_link_completes_on_pad_added() {
     let count = received.load(Ordering::SeqCst);
     assert!(
         count > 0,
-        "decodebin's deferred link must complete on pad-added — the appsink \
+        "flvdemux's deferred link must complete on pad-added — the appsink \
          received {count} buffers within the wait window (expected > 0)"
     );
 
-    let decode_element = pipeline.by_name("decode").expect("decodebin in pipeline");
-    let mut it = decode_element.iterate_src_pads();
-    let mut connected_src = false;
-    while let Ok(Some(pad)) = it.next() {
-        if pad.is_linked() {
-            connected_src = true;
-            break;
-        }
-    }
-    assert!(
-        connected_src,
-        "decodebin must expose a linked src pad after pad-added — no dynamic pad was connected"
+    let (result, state, _) = pipeline.state(gst::ClockTime::from_seconds(1));
+    result.expect("PLAYING transition completes");
+    assert_eq!(state, gst::State::Playing);
+    let demux_src = demux_element
+        .static_pad("audio")
+        .expect("dynamic audio pad appeared");
+    let queue_element = pipeline.by_name("queue").expect("queue in pipeline");
+    assert_eq!(
+        demux_src.peer(),
+        queue_element.static_pad("sink"),
+        "the dynamic pad must connect to the exact queue sink named by the spec"
+    );
+    assert_eq!(
+        queue_element.static_pad("src").expect("queue src").peer(),
+        appsink.static_pad("sink"),
+        "the downstream chain must terminate at the appsink"
     );
 
     pipeline.set_state(gst::State::Null).expect("pipeline NULL");

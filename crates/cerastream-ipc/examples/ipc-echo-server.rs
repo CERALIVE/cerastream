@@ -27,6 +27,7 @@ use cerastream_ipc::messages::{
     SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
+use cerastream_ipc::session_switch::ListSwitchTargetsResult;
 
 /// Demo engine: tracks a streaming flag and echoes setters. No real pipeline.
 #[derive(Default)]
@@ -36,6 +37,10 @@ struct DemoEngine {
 
 #[async_trait]
 impl EngineControl for DemoEngine {
+    async fn list_switch_targets(&self) -> Result<ListSwitchTargetsResult, EngineError> {
+        Ok(ListSwitchTargetsResult::default())
+    }
+
     async fn start(&self, p: StartParams) -> Result<StartResult, EngineError> {
         if p.pipeline == "capture-probe-error" {
             return Err(EngineError::CaptureUnavailable {

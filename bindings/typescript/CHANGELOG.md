@@ -23,14 +23,53 @@ This package carries **two distinct version axes**; do not conflate them:
    Release candidates use a `-rc.N` pre-release suffix and publish to the npm
    `next` dist-tag; stable releases publish to `latest`.
 
-Publishing is tag-driven (`.github/workflows/publish-bindings.yml`): a
+Publishing uses `.github/workflows/publish-bindings.yml`: a
 `bindings-vYYYY.M.P[-rc.N]` tag builds, tests (incl. the live engine), guards the
-tarball, and runs `npm publish --provenance`. When no `NPM_TOKEN` is configured
-(the `@ceralive` org is not yet provisioned) the workflow performs a registry
-**dry-run** instead — the pipeline stays green and the publish becomes a one-line
-change once the org + token land.
+tarball, and runs `npm publish` through GitHub Actions OIDC trusted publishing.
+Node/npm are required for that exchange; no `NPM_TOKEN` is used. Provenance is
+disabled while the source repository is private. Manual `workflow_dispatch`
+defaults to `dry_run=true`; explicitly setting it to `false` publishes through
+the same gates without the tag-push-only CeraUI refresh notification.
 
-## Unreleased — schema 0.17.0 (package staged at 2026.9.5; no tag, no publish)
+## [2026.9.8] — 2026-09-17 — schema 0.18.0
+
+- Preserve explicit `composition: null` in `changeConfigParamsSchema` and its
+  exported `ChangeConfigParams` type. Null disables composition transactionally;
+  omission preserves it, and an object updates it. Existing object requests are
+  unchanged. The cross-language schema-version constant remains 0.18.0.
+- Requires the engine correction merged in PR #170, including the switching
+  allocation-router cadence fix. This package contains the control contract,
+  not a Rust engine binary; installing it does not update the device engine.
+- Publish `bindings-v2026.9.8` and verify the registry artifact before merging
+  consumers. Published 2026.9.7 predates PR #170 and does not accept null.
+
+## [2026.9.7] — 2026-09-16 — schema 0.18.0
+
+- Corrected `requestKeyframeResultSchema.applied` from literal `true` to a
+  boolean, matching the Rust result. `client.requestKeyframe()` now preserves
+  encoder refusal (`applied:false`) rather than throwing a validation error.
+- Acceptance reports delivery into the encoder's src pad, not synchronous IDR
+  production. No field, method or protocol version changed. Older bindings
+  reject refusal replies; consumers must upgrade to this published package.
+- Paired with engine `2026.9.4`, which also carries the canonical
+  `gstreamer1.0-libuvcsrc` dependency correction.
+
+## [2026.9.6] — 2026-09-14 — schema 0.18.0
+
+- Added `list-switch-targets` and `client.listSwitchTargets()` returning
+  `{session_id?, active_input?, switch_targets: [{input_id, kind}]}`. Kind is
+  `capture`, `synthetic`, or `network`; the ids address existing `switch-input`.
+- Added optional `activeEncodeSchema.switch_targets` with the same producer-owned
+  `SessionSwitchTarget` type. Absence is unknown/legacy, empty is an explicit
+  denial; passthrough/composition do not offer synthetic targets.
+- Exported the complete `session-switch` schema/type module. Rust/TS constants and
+  generated conformance fixtures advance together. No existing field changed.
+- Promoted the unpublished `2026.9.6-rc.0` staging marker to a distinct stable
+  version. Package `2026.9.5` remains schema `0.17.0`; do not consume via links.
+- Paired with engine `2026.9.3`. This is not U6 qualification: the muxed-VUI
+  assertion for synthetic B's `2:4:7:1` is unproven and U6 remains **0/10**.
+
+## Schema 0.17.0 (package 2026.9.5)
 
 - HDMI-RX capture causes: `unsupported-format` (including NV24),
   `interlaced-unsupported`, and `source-changed` on the existing start-error and

@@ -143,6 +143,10 @@ run('client drives the live engine', () => {
 		expect(statuses.length).toBeGreaterThan(0);
 	}, 20_000);
 
+	test('list-switch-targets reaches the Rust dispatch and retains an explicit empty roster', async () => {
+		expect(await client.listSwitchTargets()).toEqual({ switch_targets: [] });
+	});
+
 	test('rpc errors surface as CerastreamRpcError', async () => {
 		// A second start while a malformed param is sent proves typed validation
 		// rejects before the wire; unknown params shape is caught client-side.

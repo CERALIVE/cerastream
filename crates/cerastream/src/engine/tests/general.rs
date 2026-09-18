@@ -394,6 +394,7 @@ fn streaming_status_carries_active_encode_payload() {
         resolution: "1920x1080".to_string(),
         framerate: 29.97,
         active_input: Some("b".to_string()),
+        switch_targets: None,
         decoder: Some("mppvideodec".to_string()),
         input_codec: Some("h264".to_string()),
         passthrough: Some(false),
@@ -3253,9 +3254,9 @@ async fn request_keyframe_sends_force_key_unit() {
         .expect("identity source factory");
     let observed = Arc::new(AtomicBool::new(false));
     let observed_in_probe = Arc::clone(&observed);
-    source
+    encoder
         .static_pad("src")
-        .expect("identity source pad")
+        .expect("encoder source pad")
         .add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
             if let Some(gst::PadProbeData::Event(event)) = info.data.as_ref() {
                 if let Ok(force) = gstreamer_video::UpstreamForceKeyUnitEvent::parse(event) {
@@ -3283,9 +3284,36 @@ async fn request_keyframe_sends_force_key_unit() {
     assert!(result.applied);
     assert!(
         observed.load(Ordering::SeqCst),
-        "all-headers force event reached encoder sink"
+        "all-headers force event must enter the encoder, not bypass it upstream"
     );
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn request_keyframe_reports_encoder_refusal() {
+    gst::init().expect("GStreamer init");
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let encoder = gst::ElementFactory::make("identity")
+        .build()
+        .expect("identity factory");
+    let mut session = Session::fake(Arc::new(StubTransport));
+    session.pipeline.add(&encoder).expect("encoder added");
+    session
+        .pipeline
+        .set_state(gst::State::Playing)
+        .expect("playing");
+    // An unlinked identity cannot handle a keyframe request. The same event
+    // succeeds on the handled encoder-src probe in the positive test above.
+    session.encoder = Some(encoder);
+    engine.inner.lock().session = Some(session);
+
+    let result = engine.request_keyframe().await.expect("request result");
+
+    engine.shutdown().await;
+    assert!(
+        !result.applied,
+        "a refused event must not be reported as applied"
+    );
 }
 
 // (E) the bus watch is alive in passthrough (error surfaces) with NO bitrate thread.

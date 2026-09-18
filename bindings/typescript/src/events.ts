@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { captureCauseSchema, processErrorCodeSchema, processErrorSourceSchema } from './errors.js';
+import { sessionSwitchTargetSchema } from './session-switch.js';
 import {
 	captureDeviceSchema,
 	configChangePhaseSchema,
@@ -28,6 +29,7 @@ export const activeEncodeSchema = z.object({
 	resolution: z.string(), // "WxH" pixels in effect, e.g. "1920x1080"
 	framerate: z.number(), // fps in effect, e.g. 29.97
 	active_input: z.string().optional(), // active input id feeding the encode
+	switch_targets: z.array(sessionSwitchTargetSchema).optional(),
 	decoder: z.string().optional(), // runtime-selected decode element when transcoding
 	input_codec: z.string().optional(), // incoming pre-decode codec token: "h264"/"h265"/"mjpeg"
 	passthrough: z.boolean().optional(), // 0.5.0: true when a same-codec passthrough graph is live (no decode/re-encode)

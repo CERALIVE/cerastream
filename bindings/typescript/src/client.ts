@@ -46,6 +46,7 @@ import {
 	setEdidProfileResultSchema,
 } from './messages.js';
 import { controlSocketPath } from './paths.js';
+import { type ListSwitchTargetsResult, listSwitchTargetsResultSchema } from './session-switch.js';
 import { LineSocket } from './transport.js';
 
 /** Options for {@link connect}. All optional — `connect({})` is valid. */
@@ -138,6 +139,7 @@ export interface CerastreamClient {
 	 * @throws {CerastreamRpcError} when the input id is unknown.
 	 */
 	switchInput(params: SwitchInputParams): Promise<SwitchInputResult>;
+	listSwitchTargets(): Promise<ListSwitchTargetsResult>;
 
 	/**
 	 * Enumerate capture devices (GstDeviceMonitor, de-duped by device path).
@@ -288,6 +290,9 @@ class ClientImpl implements CerastreamClient {
 	}
 	listDevices(params?: ListDevicesParams): Promise<ListDevicesResult> {
 		return this.call('list-devices', params);
+	}
+	async listSwitchTargets(): Promise<ListSwitchTargetsResult> {
+		return listSwitchTargetsResultSchema.parse(await this.rawRequest('list-switch-targets', {}));
 	}
 	async getCapabilities(): Promise<GetCapabilitiesResult> {
 		return getCapabilitiesResultSchema.parse(await this.rawRequest('get-capabilities', undefined));
