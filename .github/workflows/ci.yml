@@ -209,7 +209,7 @@ jobs:
         run: |
           cargo clippy -p cerastream-core --features webrtc --all-targets -- -D warnings
           cargo nextest run -p cerastream-core --features webrtc --profile ci \
-            -E 'binary(webrtc_live) | binary(webrtc_signaling) | binary(preview_ws)'
+            -E 'binary(webrtc_live) | binary(webrtc_ws_lifecycle) | binary(webrtc_signaling) | binary(preview_ws)'
 
   loc-gate:
     name: Pure-LOC gate + debt register + counter fixtures
