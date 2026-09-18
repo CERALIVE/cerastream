@@ -37,6 +37,13 @@ cargo fmt --check
 scripts/check_unwrap_audit.sh  # cfg(test)-aware production unwrap gate
 ```
 
+The [host memory-cycle gate](docs/notes/host-memory-cycles.md) checks creation/free
+balance after every synthetic stream stop and must reject planted retention.
+`python3 scripts/check_memory_cycles.py check <fresh-output-dir>` runs the CI
+contract; `measure` runs the fixed 20/320-cycle allocator comparison. Allocator
+tuning stays opt-in (`CERASTREAM_ALLOCATOR_POLICY`); RSS is not ownership proof,
+and no board row or resident-byte budget is approved by this host check.
+
 The workspace Clippy table carries a bounded six-lint pedantic/nursery subset; it
 does not enable either group wholesale. The complete discovery list, selection
 rationale, production `unwrap`/`expect` audit, and dead-code/dependency sweep are in
