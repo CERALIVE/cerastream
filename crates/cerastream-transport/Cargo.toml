@@ -42,7 +42,9 @@ gstreamer-app = { version = "0.25", features = ["v1_22"] }
 # Hand-rolled bindgen against the SYSTEM libsrt header (ADR-0001 §a / PoC B):
 # bindgen generates the FFI from /usr/include/srt/srt.h; pkg-config links the
 # system .so (SONAME libsrt.so.1.5). Explicitly NOT a published SRT crate.
-bindgen = "0.73"
+# Defer 0.73.2: its syn 3 AST is incompatible with prettyplease's syn 2 AST
+# (PR #162). Keep the known-compatible 0.72 line until upstream fixes the pair.
+bindgen = "0.72"
 pkg-config = "0.3"
 
 [dev-dependencies]
