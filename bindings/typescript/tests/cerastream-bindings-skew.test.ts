@@ -61,8 +61,19 @@ describe('cerastream bindings version-skew guard', () => {
 		expect(PREVIEW_SOCKET_PATH).toBe('/run/cerastream/preview.sock');
 	});
 
-	test('schema version is at the additive 0.18.0 contract line', () => {
-		expect(SCHEMA_VERSION).toBe('0.18.0');
+	test('schema version is at the additive 0.19.0 contract line', () => {
+		expect(SCHEMA_VERSION).toBe('0.19.0');
+	});
+
+	test.each(['camlink', 'raw_video', 'unknown'])('preserves classified kind %s', (kind) => {
+		const device = {
+			input_id: '/dev/video9',
+			device_path: '/dev/video9',
+			display_name: 'Capture',
+			media_class: 'video',
+			kind,
+		};
+		expect(captureDeviceSchema.parse(device).kind).toBe(kind);
 	});
 
 	test('composition schemas and conditional feature token are exported', () => {

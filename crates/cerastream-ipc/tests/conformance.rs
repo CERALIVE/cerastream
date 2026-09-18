@@ -235,6 +235,33 @@ fn sample_audio_device() -> CaptureDevice {
     }
 }
 
+fn sample_raw_device() -> CaptureDevice {
+    CaptureDevice {
+        input_id: "/dev/video9".into(),
+        device_path: "/dev/video9".into(),
+        display_name: "Monochrome camera".into(),
+        kind: Some(CaptureDeviceKind::RawVideo),
+        caps: Some(vec![CaptureCap {
+            width: Some(340),
+            height: Some(340),
+            framerate: Some("30/1".into()),
+            media_type: Some("video/x-raw".into()),
+        }]),
+        ..sample_device()
+    }
+}
+
+fn sample_unknown_device() -> CaptureDevice {
+    CaptureDevice {
+        input_id: "/dev/video8".into(),
+        device_path: "/dev/video8".into(),
+        display_name: "Metadata node".into(),
+        kind: Some(CaptureDeviceKind::Unknown),
+        caps: None,
+        ..sample_device()
+    }
+}
+
 fn emit_events(e: &mut Emitter) {
     // ---- events (full notification envelopes) ----
     e.event(
@@ -527,7 +554,12 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     e.method_result(
         "list-devices",
         &ListDevicesResult {
-            devices: vec![sample_device(), sample_audio_device()],
+            devices: vec![
+                sample_device(),
+                sample_audio_device(),
+                sample_raw_device(),
+                sample_unknown_device(),
+            ],
         },
     );
 
