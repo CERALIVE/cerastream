@@ -419,6 +419,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 .iter()
                 .any(|candidate| &candidate.capture_target == target)
         });
+        if self.retain_silent_pipewire_candidate(candidates, now) {
+            return;
+        }
         self.demote_untriggered_live(now);
         self.rearm_when_no_candidate_can_deliver(candidates, now);
 
@@ -524,6 +527,168 @@ mod tests {
 
     const TICK: Duration = Duration::from_millis(200);
 
+    #[test]
+    fn retained_pipewire_meter_recovers_delivery_and_still_releases_on_removal() {
+        let t0 = Instant::now();
+        let present = registry(&[("audio0", "hdmirx")], t0);
+        let gone = registry(&[], t0);
+        let factory = FakeFactory::default().with("hw:CARD=hdmirx", Card::RecoversAfterLongPause);
+        let closes = Rc::clone(&factory.close_calls);
+        let (mut meter, opened) = meter_with_backend(factory, AudioBackend::Pipewire);
+        for tick in 0..1599 {
+            meter.tick(&present, t0 + TICK * tick);
+        }
+        assert!(meter.snapshot().as_ref().is_some_and(is_unavailable));
+        let events = meter.tick(&present, t0 + TICK * 1599);
+        assert_eq!(last_level(&events), Some((Some("card:hdmirx".into()), 2)));
+        assert_eq!(opened.borrow().len(), 2);
+        meter.tick(&gone, t0 + TICK * 1600);
+        assert_eq!(closes.get(), 1);
+        assert!(meter.snapshot().as_ref().is_some_and(is_unavailable));
+        meter.tick(&present, t0 + TICK * 1601);
+        assert_eq!(opened.borrow().len(), 3);
+    }
+
+    #[test]
+    #[ignore = "requires the private cs-silent PipeWire fixture; never use the desktop daemon"]
+    fn private_pipewire_meter_keeps_one_real_proxy_over_twenty_windows() {
+        use gstreamer::prelude::*;
+        fn client_count() -> usize {
+            let output = std::process::Command::new("pw-dump")
+                .output()
+                .expect("pw-dump");
+            assert!(output.status.success());
+            let objects: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("PipeWire JSON");
+            let pid = std::process::id();
+            objects
+                .as_array()
+                .expect("object list")
+                .iter()
+                .filter(|object| {
+                    let owner = &object["info"]["props"]["application.process.id"];
+                    object["type"] == "PipeWire:Interface:Client"
+                        && (*owner == serde_json::json!(pid)
+                            || *owner == serde_json::json!(pid.to_string()))
+                })
+                .count()
+        }
+        struct ObservedFactory {
+            weak: Vec<gstreamer::glib::WeakRef<gstreamer::Pipeline>>,
+        }
+        impl SidecarFactory for ObservedFactory {
+            type Sidecar = MeterSidecarPipeline;
+            fn open(&mut self, backend: AudioBackend, target: &str) -> Option<Self::Sidecar> {
+                let sidecar = MeterSidecarPipeline::realize_open_with_backend(backend, target)
+                    .expect("private PipeWire source opens");
+                self.weak.push(sidecar.pipeline().downgrade());
+                Some(sidecar)
+            }
+        }
+        assert_eq!(
+            std::env::var("PIPEWIRE_REMOTE").as_deref(),
+            Ok("sidecar-test")
+        );
+        gstreamer::init().expect("GStreamer");
+        let now = Instant::now();
+        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        registry.observe_added(
+            DiscoveredDevice::audio("silent", "cs-silent").with_pipewire_node(
+                PipeWireNodeIdentity {
+                    node_name: Some("cs-silent".into()),
+                    ..Default::default()
+                },
+            ),
+            now,
+        );
+        registry.flush(now);
+        let mut meter =
+            AudioMeter::with_factory(AudioBackend::Pipewire, ObservedFactory { weak: Vec::new() });
+        for cycle in 0..20 {
+            for tick in 0..75 {
+                meter.tick(&registry, now + TICK * (cycle * 75 + tick));
+            }
+            let retained = meter
+                .factory
+                .weak
+                .iter()
+                .filter(|w| w.upgrade().is_some())
+                .count();
+            eprintln!(
+                "C5-real cycle={} opens={} retained={retained}",
+                cycle + 1,
+                meter.factory.weak.len()
+            );
+            assert_eq!(retained, 1);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let expected_clients = usize::from(
+                meter
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| live.host.holds_device()),
+            );
+            let mut clients = client_count();
+            while clients != expected_clients && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+                clients = client_count();
+            }
+            eprintln!("C5-real clients={clients}");
+            assert_eq!(
+                clients, expected_clients,
+                "daemon clients must match the owned open sidecar"
+            );
+        }
+        assert!(
+            meter.live.is_some(),
+            "the private PipeWire sidecar remains live"
+        );
+        let opens = meter.factory.weak.len();
+        let weak = std::mem::take(&mut meter.factory.weak);
+        drop(meter);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+        assert_eq!(opens, 2, "unchanged real PipeWire proxy must stay open");
+    }
+
+    #[test]
+    fn unchanged_silent_pipewire_meter_stays_open_over_twenty_cooldowns() {
+        let t0 = Instant::now();
+        let registry = registry(&[("audio0", "hdmirx")], t0);
+        let factory = FakeFactory::default().with("hw:CARD=hdmirx", Card::NeverTriggers);
+        let instances = Rc::clone(&factory.live_instances);
+        let closes = Rc::clone(&factory.close_calls);
+        let (mut meter, opened) = meter_with_backend(factory, AudioBackend::Pipewire);
+        let mut unavailable = false;
+        for cycle in 0..20 {
+            for tick in 0..75 {
+                unavailable |= meter
+                    .tick(&registry, t0 + TICK * (cycle * 75 + tick))
+                    .iter()
+                    .any(is_unavailable);
+            }
+            eprintln!(
+                "C5 cycle={} opens={} closes={} retained={}",
+                cycle + 1,
+                opened.borrow().len(),
+                closes.get(),
+                instances.get()
+            );
+            assert_eq!(instances.get(), 1);
+        }
+        assert!(unavailable, "no samples must still report unavailable");
+        assert_eq!(
+            opened.borrow().len(),
+            2,
+            "one recovery retry, not perpetual reopen churn"
+        );
+        assert_eq!(
+            closes.get(),
+            0,
+            "an unchanged last candidate stays open for delivery recovery"
+        );
+        drop(meter);
+        assert_eq!(instances.get(), 0);
+    }
+
     /// What a fake ALSA card hands back per poll: nothing at all, the exact
     /// zero-channel sample the board's untriggered DJI receiver produced, or a real
     /// two-channel reading.
@@ -535,6 +700,7 @@ mod tests {
         Producing,
         StaleAfterReopen,
         ReadyOnSecondRealization,
+        RecoversAfterLongPause,
     }
 
     /// Which devices are open RIGHT NOW, shared with the factory that made them.
@@ -577,6 +743,10 @@ mod tests {
                 return None;
             }
             match self.card {
+                Card::RecoversAfterLongPause if self.level_polls.get() < 1600 => None,
+                Card::RecoversAfterLongPause => {
+                    Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
+                }
                 Card::NeverTriggers | Card::ReadyOnSecondRealization => None,
                 Card::StopsAfterFirstLevel if self.delivered_once => None,
                 Card::StopsAfterFirstLevel => {
