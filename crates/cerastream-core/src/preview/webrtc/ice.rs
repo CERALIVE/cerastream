@@ -70,6 +70,7 @@ mod live {
     use gstreamer_app as gst_app;
     use gstreamer_sdp as gst_sdp;
     use gstreamer_webrtc as gst_webrtc;
+    use parking_lot::Mutex;
 
     use super::{IceCandidate, StunConfig};
     use crate::preview::framing::AccessUnit;
@@ -122,6 +123,8 @@ mod live {
         pipeline: gst::Pipeline,
         appsrc: gst_app::AppSrc,
         webrtcbin: gst::Element,
+        handlers: Mutex<Vec<gst::glib::SignalHandlerId>>,
+        offer: Mutex<Option<gst::Promise>>,
     }
 
     impl WebrtcConsumer {
@@ -193,6 +196,8 @@ mod live {
                 pipeline,
                 appsrc,
                 webrtcbin,
+                handlers: Mutex::new(Vec::new()),
+                offer: Mutex::new(None),
             })
         }
 
@@ -252,22 +257,25 @@ mod live {
         where
             F: Fn() + Send + Sync + 'static,
         {
-            self.webrtcbin
+            let handler = self
+                .webrtcbin
                 .connect("on-negotiation-needed", false, move |_| {
                     on_ready();
                     None
                 });
+            self.handlers.lock().push(handler);
         }
 
         /// Ask `webrtcbin` for an offer (cerastream is the offerer), set it as the
         /// local description, and hand the offer SDP text to `on_offer`. This is the
         /// standard `create-offer → set-local-description` media-producer flow; the
         /// reply fires on a GStreamer thread, so `on_offer` runs off the caller.
+        /// A new request interrupts any previous outstanding offer request.
         pub fn create_offer<F>(&self, on_offer: F)
         where
             F: FnOnce(String) + Send + 'static,
         {
-            let webrtcbin = self.webrtcbin.clone();
+            let webrtcbin = self.webrtcbin.downgrade();
             let promise = gst::Promise::with_change_func(move |reply| {
                 let Some(offer) = (match reply {
                     Ok(Some(reply)) => reply
@@ -278,12 +286,20 @@ mod live {
                 }) else {
                     return;
                 };
+                let Some(webrtcbin) = webrtcbin.upgrade() else {
+                    return;
+                };
                 webrtcbin
                     .emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
                 if let Ok(sdp) = offer.sdp().as_text() {
                     on_offer(sdp);
                 }
             });
+            // Interrupt outside the lock: cancellation invokes the change callback.
+            let previous = self.offer.lock().replace(promise.clone());
+            if let Some(previous) = previous {
+                previous.interrupt();
+            }
             self.webrtcbin
                 .emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
         }
@@ -294,7 +310,8 @@ mod live {
         where
             F: Fn(IceCandidate) + Send + Sync + 'static,
         {
-            self.webrtcbin
+            let handler = self
+                .webrtcbin
                 .connect("on-ice-candidate", false, move |values| {
                     let mline = values[1].get::<u32>().unwrap_or(0);
                     let candidate = values[2].get::<String>().unwrap_or_default();
@@ -303,6 +320,7 @@ mod live {
                     }
                     None
                 });
+            self.handlers.lock().push(handler);
         }
 
         /// Report the terminal ICE connection outcome (connected/completed → media
@@ -312,32 +330,40 @@ mod live {
         where
             F: Fn(IceConnState) + Send + Sync + 'static,
         {
-            self.webrtcbin
-                .connect_notify(Some("ice-connection-state"), move |bin, _| {
-                    match bin
-                        .property::<gst_webrtc::WebRTCICEConnectionState>("ice-connection-state")
-                    {
-                        gst_webrtc::WebRTCICEConnectionState::Connected
-                        | gst_webrtc::WebRTCICEConnectionState::Completed => {
-                            on_state(IceConnState::Connected);
+            let handler =
+                self.webrtcbin
+                    .connect_notify(Some("ice-connection-state"), move |bin, _| {
+                        match bin.property::<gst_webrtc::WebRTCICEConnectionState>(
+                            "ice-connection-state",
+                        ) {
+                            gst_webrtc::WebRTCICEConnectionState::Connected
+                            | gst_webrtc::WebRTCICEConnectionState::Completed => {
+                                on_state(IceConnState::Connected);
+                            }
+                            gst_webrtc::WebRTCICEConnectionState::Failed => {
+                                on_state(IceConnState::Failed);
+                            }
+                            _ => {}
                         }
-                        gst_webrtc::WebRTCICEConnectionState::Failed => {
-                            on_state(IceConnState::Failed);
-                        }
-                        _ => {}
-                    }
-                });
+                    });
+            self.handlers.lock().push(handler);
         }
 
         /// Bring the sub-pipeline to `Null`, removing every `webrtcbin` element
         /// from the running graph and releasing all WebRTC resources.
         pub fn detach(self) {
-            let _ = self.pipeline.set_state(gst::State::Null);
+            drop(self);
         }
     }
 
     impl Drop for WebrtcConsumer {
         fn drop(&mut self) {
+            for handler in self.handlers.get_mut().drain(..) {
+                self.webrtcbin.disconnect(handler);
+            }
+            if let Some(promise) = self.offer.get_mut().take() {
+                promise.interrupt();
+            }
             let _ = self.pipeline.set_state(gst::State::Null);
         }
     }
