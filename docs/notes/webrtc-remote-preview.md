@@ -33,10 +33,57 @@ consumer (`preview/webrtc/ice.rs`, `WebrtcConsumer`, feature `webrtc`) subscribe
 ```
 
 So the program encode and the preview encode are untouched; WebRTC only re-packetizes
-the already-encoded preview AUs into RTP. On session end the sub-pipeline goes to
-`NULL` and is dropped — every `webrtcbin` element is removed from the graph and freed
-(asserted by a weak-reference check in `tests/webrtc_live.rs`), and CPU returns to
-baseline.
+the already-encoded preview AUs into RTP. On session end the consumer disconnects its
+signal handlers, interrupts its retained offer promise, and sets the sub-pipeline to
+`NULL` through one `Drop` path. See the measured ownership boundary below; object
+release is not a claim about RSS or CPU returning to baseline.
+
+### Session callback ownership (2026-09-18)
+
+`WebrtcConsumer` owns the IDs returned by all three signal bridges: negotiation,
+local ICE, and ICE-state notification. `detach(self)` consumes the owner and runs
+the same cleanup as implicit drop, disconnecting those handlers before pipeline
+shutdown. It retains at most one offer promise, interrupts a superseded request,
+and interrupts/drops the current promise on teardown. Interruption happens outside
+the mutex because GStreamer invokes the change callback synchronously. The promise
+callback uses a weak bin reference, breaking the queued-task/promise/bin cycle.
+Already-dispatched callbacks may finish; interruption is not a thread join.
+
+Host evidence on GStreamer 1.28.7 distinguishes two claims:
+
+| Scenario | Before | After |
+|---|---|---|
+| 20 connected + 20 never-answered API cycles, with a temporary external bin observer | all three callback captures survive detach in every cycle | zero callback captures after every detach/drop |
+| Same cycles after releasing the observer | bin finalizes already | bin finalizes |
+| Real `create-offer` action intercepted to hold its actual pending promise | bin and callback survive detach | bin and callback released; promise interrupted |
+| Real preview WS, 20 connected + 20 never-answered cycles | not an unconditional-host-leak claim | exactly one server bin observed per cycle, zero retained after teardown |
+
+The connected WS arm exchanges SDP and host ICE with another `webrtcbin` and
+receives at least 60 RTP packets from real x264-encoded AUs before sending
+`webrtc-stop`. The unanswered arm keeps publishing media after the offer, never
+sends an answer, and closes the socket. A test-only GStreamer tracer holds weak
+references to the production server's bins; no production observation hook exists.
+These are bounded host tests, not the complete 30-second timeout/mDNS scenario.
+
+Regression commands:
+
+```sh
+cargo test -p cerastream-core --features webrtc --test webrtc_live -- --nocapture
+cargo test -p cerastream-core --features webrtc --test webrtc_ws_lifecycle -- --nocapture
+```
+
+Removing handler disconnection restores `[1,1,1]` retained captures on both
+20-cycle arms. Removing promise interruption retains one callback even with the
+weak bin fix. Deliberately forgetting the production WS consumer makes the tracer
+fail on its first cycle. None of those mutations ships. The WS test requires its
+media plugins rather than silently skipping; CI explicitly selects its binary.
+
+**Separate follow-up:** `appsrc` still uses `block=false`, no `leaky-type`, and
+advisory `max-bytes`. A never-answered session can queue media until detach or the
+existing ICE deadline. Queue limits, C1/C3 sidecars/rebuilds, and board-only capture
+paths are unchanged. No RSS acceptance row is closed: ordinary host cycles already
+freed the bin, and the demonstrated promise-retention case is fault-injected.
+The device's GStreamer 1.26.2 stack remains a separate qualification boundary.
 
 ## The leg's encoder may be hardware — WebRTC still never encodes (Todo 8/9)
 
