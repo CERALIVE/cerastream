@@ -1,5 +1,11 @@
 # cerastream
 
+Raw capture classification is identity-based: only `0fd9:0066` plus the
+corroborating Cam Link card name yields `camlink`. Other raw video is `raw_video`
+(present, not streamable); capless video is `unknown`, except identified HDMI-RX.
+Schema 0.19.0 / prepared bindings 2026.9.9 require coordinated consumer rollout:
+[classification decision and evidence](docs/notes/uvc-raw-classification.md).
+
 Parent: [`../AGENTS.md`](../AGENTS.md)
 
 ## ROLE IN THE GROUP
