@@ -40,6 +40,7 @@ struct RealIdleLeg {
     publisher: OnceLock<broadcast::Sender<PreviewEvent>>,
     pipeline: Mutex<Option<IdlePreviewPipeline>>,
     reached_null: Arc<AtomicBool>,
+    pipelines: Mutex<Vec<gst::glib::WeakRef<gst::Pipeline>>>,
 }
 
 impl RealIdleLeg {
@@ -48,6 +49,7 @@ impl RealIdleLeg {
             publisher: OnceLock::new(),
             pipeline: Mutex::new(None),
             reached_null: Arc::new(AtomicBool::new(false)),
+            pipelines: Mutex::new(Vec::new()),
         }
     }
 
@@ -70,6 +72,7 @@ impl LegControl for RealIdleLeg {
         self.reached_null.store(false, Ordering::SeqCst);
         match build_idle(publisher) {
             Some(pipeline) => {
+                self.pipelines.lock().push(pipeline.pipeline().downgrade());
                 *slot = Some(pipeline);
                 PreviewActivation::Active
             }
@@ -81,6 +84,7 @@ impl LegControl for RealIdleLeg {
         let pipeline = self.pipeline.lock().take();
         if let Some(pipeline) = pipeline {
             let nulled = pipeline.stop_bounded(Duration::from_secs(3));
+            drop(pipeline);
             self.reached_null.store(nulled, Ordering::SeqCst);
         }
     }
@@ -202,8 +206,11 @@ async fn observe_h264(addr: std::net::SocketAddr, input_id: &str) -> bool {
 
     let mut config_seen = false;
     let mut keyframe_seen = false;
+    let mut access_units = 0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while tokio::time::Instant::now() < deadline && !(config_seen && keyframe_seen) {
+    while tokio::time::Instant::now() < deadline
+        && !(config_seen && keyframe_seen && access_units >= 30)
+    {
         match tokio::time::timeout(Duration::from_secs(2), read.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => {
                 let v: serde_json::Value = serde_json::from_str(&text).expect("json");
@@ -212,6 +219,7 @@ async fn observe_h264(addr: std::net::SocketAddr, input_id: &str) -> bool {
                 }
             }
             Ok(Some(Ok(Message::Binary(bytes)))) => {
+                access_units += 1;
                 assert!(config_seen, "codec-config precedes any access unit");
                 // The first AU to a fresh consumer is keyframe-first (flag bit 0).
                 if bytes.first().is_some_and(|b| b & 0x01 == 0x01) {
@@ -223,7 +231,7 @@ async fn observe_h264(addr: std::net::SocketAddr, input_id: &str) -> bool {
         }
     }
     let _ = write.send(Message::Close(None)).await;
-    config_seen && keyframe_seen
+    config_seen && keyframe_seen && access_units >= 30
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -248,31 +256,34 @@ async fn idle_preview_ws_connect_flow_disconnect_reconnect() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
-    tokio::spawn(Arc::clone(&server).serve(listener));
+    let serving = tokio::spawn(Arc::clone(&server).serve(listener));
 
-    // connect → real H.264 access units flow while the engine is idle.
-    assert!(
-        observe_h264(addr, "videotestsrc").await,
-        "a connecting client receives real keyframe-bearing H.264 while idle"
-    );
-
-    // disconnect → the idle pipeline reaches NULL within the teardown debounce.
-    let mut nulled = false;
-    for _ in 0..40 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        if reached_null.load(Ordering::SeqCst) {
-            nulled = true;
-            break;
+    // Given one idle server, each consumer cycle builds and releases a fresh graph.
+    for cycle in 1..=20 {
+        // When a client receives real media and disconnects, the debounce tears down.
+        assert!(
+            observe_h264(addr, "videotestsrc").await,
+            "cycle {cycle}: media"
+        );
+        let mut nulled = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if reached_null.load(Ordering::SeqCst) {
+                nulled = true;
+                break;
+            }
         }
+        assert!(nulled, "cycle {cycle}: bounded cleanup");
+        // Then every observed pipeline has finalized, not merely reached NULL.
+        let pipelines = leg.pipelines.lock();
+        assert_eq!(pipelines.len(), cycle, "one fresh pipeline per consumer");
+        let retained = pipelines.iter().filter(|p| p.upgrade().is_some()).count();
+        eprintln!(
+            "ws_cycle={cycle} observed={} retained={retained} access_units>=30",
+            pipelines.len()
+        );
+        assert_eq!(retained, 0, "cycle {cycle}: idle graph retained after Drop");
     }
-    assert!(
-        nulled,
-        "the idle pipeline reaches NULL (device released) after the last consumer leaves"
-    );
-
-    // reconnect → a fresh idle pipeline re-arms and access units flow again.
-    assert!(
-        observe_h264(addr, "videotestsrc").await,
-        "a re-dialing client re-arms the idle preview and receives H.264 again"
-    );
+    serving.abort();
+    assert!(serving.await.expect_err("server cancelled").is_cancelled());
 }
