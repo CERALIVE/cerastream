@@ -92,6 +92,9 @@ pub trait LegControl: Send + Sync {
     fn activate(&self, input_id: Option<&str>) -> PreviewActivation;
     /// The last consumer left: return the shared preview to idle.
     fn deactivate(&self);
+
+    fn mse_consumer_started(&self) {}
+    fn mse_consumer_stopped(&self) {}
 }
 
 /// A [`LegControl`] that does nothing — for hosts/tests without a live pipeline.

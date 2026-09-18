@@ -40,6 +40,14 @@ pub(crate) type WsRead = SplitStream<WebSocketStream<TcpStream>>;
 /// silently skipped — preview tolerates dropped frames (leaky semantics).
 const BROADCAST_CAPACITY: usize = 256;
 
+struct MseConsumer(Arc<dyn LegControl>);
+
+impl Drop for MseConsumer {
+    fn drop(&mut self) {
+        self.0.mse_consumer_stopped();
+    }
+}
+
 /// The port the local preview WebSocket server should bind, or `None` when the
 /// bind is disabled. Preview is off when config disables it (`enabled = false`)
 /// or gives no usable port (`None`/`0`), so `run.rs` opens no listener then.
@@ -216,6 +224,19 @@ impl PreviewServer {
         // receiver exists — subscribing after `activate` raced the very config this
         // connection needs, which is why a COLD start failed intermittently.
         let mut rx = self.tx.subscribe();
+        let _mse_consumer = if tier == PreviewTier::Mse {
+            let leg = Arc::clone(&self.leg);
+            // Construct the guard inside the blocking task so cancellation cannot
+            // strand demand between incrementing it and installing the guard.
+            tokio::task::spawn_blocking(move || {
+                leg.mse_consumer_started();
+                MseConsumer(leg)
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
         let mut seen_keyframe = false;
         let mut level_seq = 0u64;
 
