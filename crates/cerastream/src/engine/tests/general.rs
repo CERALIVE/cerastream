@@ -859,9 +859,13 @@ fn uvc_dongle_named_hdmi_is_never_classified_hdmi() {
 
     // 4. An Elgato Cam Link-style raw-YUY2 USB dongle (name says HDMI, driver
     //    is `uvcvideo` NOT hdmirx) → camlink, never hdmi.
-    let raw = DiscoveredDevice::video("Cam Link 4K (HDMI)", "/dev/video3")
+    let raw = DiscoveredDevice::video("Cam Link 4K", "/dev/video3")
         .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-raw")]))
-        .with_hints(uvc_hints());
+        .with_hints(PlatformHints {
+            vendor_id: Some("0fd9".into()),
+            product_id: Some("0066".into()),
+            ..uvc_hints()
+        });
     assert_eq!(device_capture_kind(&raw), CaptureDeviceKind::Camlink);
 
     // 5. A raw USB dongle with NO driver hint at all still must not become hdmi
@@ -870,7 +874,7 @@ fn uvc_dongle_named_hdmi_is_never_classified_hdmi() {
         .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-raw")]));
     assert_eq!(
         device_capture_kind(&raw_no_hint),
-        CaptureDeviceKind::Camlink
+        CaptureDeviceKind::RawVideo
     );
 }
 

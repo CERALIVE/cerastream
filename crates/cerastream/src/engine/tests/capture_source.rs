@@ -121,7 +121,11 @@ fn explicit_pipeline_id_overrides_auto_format_resolution() {
 fn explicit_mjpeg_applies_only_to_selected_device_in_mixed_registry() {
     gstreamer::init().expect("GStreamer initializes for capture graph construction");
     let selected = "/dev/video1";
-    let raw = video("Onboard Raw", "/dev/video0", &["video/x-raw"]);
+    let raw = video("Cam Link 4K", "/dev/video0", &["video/x-raw"]).with_hints(PlatformHints {
+        vendor_id: Some("0fd9".into()),
+        product_id: Some("0066".into()),
+        ..Default::default()
+    });
     let mjpeg = video("RØDE Capture", selected, &["image/jpeg"]);
     let overrides = Overrides::default();
     let out_caps = leg_output_caps(&overrides, HardwareKind::Generic);
@@ -404,9 +408,9 @@ fn device_kind_classifies_by_caps_and_driver_never_the_name() {
     );
 
     // A USB "HDMI to USB-C" dongle delivering raw: HDMI is in the NAME but with
-    // no hdmirx kernel driver it must be classified USB (Camlink), not HDMI.
+    // no hdmirx kernel driver or Elgato identity it is generic raw, not HDMI.
     let rode = video("RODE HDMI to USB-C", "/dev/video0", &["video/x-raw"]);
-    assert_eq!(device_capture_kind(&rode), CaptureDeviceKind::Camlink);
+    assert_eq!(device_capture_kind(&rode), CaptureDeviceKind::RawVideo);
 
     // A real HDMI-RX capture is identified by its kernel driver.
     let hdmi = video("HDMI Capture", "/dev/video0", &["video/x-raw"]).with_hints(PlatformHints {

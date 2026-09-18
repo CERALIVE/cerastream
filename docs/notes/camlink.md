@@ -5,6 +5,11 @@ not an alternative.
 
 ## Context
 
+Classification implementation and its limits are now recorded in
+[Raw video is not a Cam Link](uvc-raw-classification.md). Discovery lives in
+`cerastream-core`, and its cached USB IDs are reused; the historical HAL-discovery
+wording below describes the design intent, not the current module ownership.
+
 The Elgato Cam Link 4K exports invalid colorspaces over V4L2: `VIDIOC_ENUM_FMT`
 advertises formats the device cannot actually deliver, which makes GStreamer
 negotiate a broken caps and produce corrupt colors. ceracoder works around this

@@ -33,6 +33,12 @@ pub enum CaptureDeviceKind {
     Mjpeg,
     /// Elgato Cam Link (raw YUY2).
     Camlink,
+    /// Uncompressed video without an identified HDMI-RX or Cam Link capture path.
+    /// Additive (0.19.0): presence is not a promise of streamability.
+    RawVideo,
+    /// A video node with no usable advertised capture format (e.g. metadata).
+    /// Additive (0.19.0); never a selectable capture mode.
+    Unknown,
     /// An audio capture device.
     Audio,
     /// The `videotestsrc` test-pattern program.
@@ -52,6 +58,8 @@ impl CaptureDeviceKind {
             Self::UvcH265 => "uvc_h265",
             Self::Mjpeg => "mjpeg",
             Self::Camlink => "camlink",
+            Self::RawVideo => "raw_video",
+            Self::Unknown => "unknown",
             Self::Audio => "audio",
             Self::Test => "test",
             Self::Network => "network",
@@ -89,11 +97,18 @@ mod tests {
             (CaptureDeviceKind::UvcH265, "uvc_h265"),
             (CaptureDeviceKind::Mjpeg, "mjpeg"),
             (CaptureDeviceKind::Camlink, "camlink"),
+            (CaptureDeviceKind::RawVideo, "raw_video"),
+            (CaptureDeviceKind::Unknown, "unknown"),
             (CaptureDeviceKind::Audio, "audio"),
             (CaptureDeviceKind::Test, "test"),
             (CaptureDeviceKind::Network, "network"),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<CaptureDeviceKind>(serde_json::json!(wire)).unwrap(),
+                kind
+            );
+            assert_eq!(kind.as_str(), wire);
         }
     }
 

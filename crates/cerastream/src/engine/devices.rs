@@ -21,6 +21,9 @@ use cerastream_ipc::messages::{
 /// the capture element's deliverable-mode verdict.
 pub(crate) mod modes;
 
+#[cfg(test)]
+mod classification_tests;
+
 use super::encode::{bitrate_unit_str, codec_str};
 use super::Engine;
 pub(crate) use modes::current_modes;
@@ -230,7 +233,7 @@ pub(crate) fn family_wire_kind(family: CaptureFamily) -> CaptureDeviceKind {
         CaptureFamily::UvcH265 => CaptureDeviceKind::UvcH265,
         CaptureFamily::UvcH264 => CaptureDeviceKind::UvcH264,
         CaptureFamily::Mjpeg => CaptureDeviceKind::Mjpeg,
-        CaptureFamily::Raw => CaptureDeviceKind::Camlink,
+        CaptureFamily::Raw => CaptureDeviceKind::RawVideo,
     }
 }
 
@@ -241,7 +244,13 @@ pub(crate) fn family_from_wire_kind(kind: CaptureDeviceKind) -> Option<CaptureFa
         CaptureDeviceKind::UvcH265 => Some(CaptureFamily::UvcH265),
         CaptureDeviceKind::UvcH264 => Some(CaptureFamily::UvcH264),
         CaptureDeviceKind::Mjpeg => Some(CaptureFamily::Mjpeg),
-        _ => None,
+        CaptureDeviceKind::Hdmi
+        | CaptureDeviceKind::Camlink
+        | CaptureDeviceKind::RawVideo
+        | CaptureDeviceKind::Unknown
+        | CaptureDeviceKind::Audio
+        | CaptureDeviceKind::Test
+        | CaptureDeviceKind::Network => None,
     }
 }
 
@@ -281,9 +290,8 @@ pub(crate) fn capture_video_devices(registry: &DeviceRegistry) -> Vec<Discovered
 }
 
 /// The engine's typed capture-device family for the wire `kind` field. A raw video
-/// device is `Hdmi` ONLY when its kernel driver marks HDMI-RX, else `Camlink` —
-/// never trust the display name (a USB "HDMI to USB-C" dongle carries HDMI in its
-/// NAME but is a USB capture).
+/// device is HDMI-RX by driver, Cam Link by identity, otherwise generic raw video.
+/// A capless node is unknown unless the HDMI-RX driver identifies a signal-less port.
 pub(crate) fn device_capture_kind(device: &DiscoveredDevice) -> CaptureDeviceKind {
     if device.kind == DeviceKind::Audio {
         return CaptureDeviceKind::Audio;
@@ -292,14 +300,33 @@ pub(crate) fn device_capture_kind(device: &DiscoveredDevice) -> CaptureDeviceKin
         Some(CaptureFamily::UvcH265) => CaptureDeviceKind::UvcH265,
         Some(CaptureFamily::UvcH264) => CaptureDeviceKind::UvcH264,
         Some(CaptureFamily::Mjpeg) => CaptureDeviceKind::Mjpeg,
-        Some(CaptureFamily::Raw) | None => {
+        Some(CaptureFamily::Raw) => {
+            if driver_is_hdmi_rx(device) {
+                CaptureDeviceKind::Hdmi
+            } else if device_is_camlink(device) {
+                CaptureDeviceKind::Camlink
+            } else {
+                CaptureDeviceKind::RawVideo
+            }
+        }
+        None => {
             if driver_is_hdmi_rx(device) {
                 CaptureDeviceKind::Hdmi
             } else {
-                CaptureDeviceKind::Camlink
+                CaptureDeviceKind::Unknown
             }
         }
     }
+}
+
+/// Reuse discovery's normalized USB pair; the card name corroborates, never
+/// substitutes for, that identity. No projection-time sysfs or USB probing.
+pub(crate) fn device_is_camlink(device: &DiscoveredDevice) -> bool {
+    cerastream_core::sources::uvc_device_selector(device).as_deref() == Some("0fd9:0066")
+        && device
+            .display_name
+            .trim()
+            .eq_ignore_ascii_case("Cam Link 4K")
 }
 
 pub(crate) fn driver_is_hdmi_rx(device: &DiscoveredDevice) -> bool {
@@ -458,9 +485,17 @@ impl Engine {
         let present = self.present_devices();
         let mut eligible = present.iter().filter(|device| {
             device.kind == DeviceKind::Video
-                && capture_family_from_caps(&device.caps_summary).is_some()
+                && match capture_family_from_caps(&device.caps_summary) {
+                    Some(
+                        CaptureFamily::UvcH264 | CaptureFamily::UvcH265 | CaptureFamily::Mjpeg,
+                    ) => true,
+                    Some(CaptureFamily::Raw) => {
+                        driver_is_hdmi_rx(device) || device_is_camlink(device)
+                    }
+                    None => false,
+                }
         });
-        // Reuse Auto's family resolver, not the wire kind's capless Camlink fallback.
+        // Reuse Auto's admission: generic raw and capless nodes cannot form legs.
         // Presence does not assert PLAYING: no-signal/busy remain probe outcomes.
         let Some(first) = eligible.next() else {
             return false;

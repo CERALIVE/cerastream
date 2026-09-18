@@ -1,5 +1,10 @@
 # @ceralive/cerastream
 
+Prepared **2026.9.9 / schema 0.19.0** adds `raw_video` and `unknown` capture
+classifications. They do not promise a selectable capture mode. `camlink` remains
+unchanged for identified Elgato hardware. Publish before consumer merge: older
+closed-enum validators can reject the entire device reply. This is not a publish receipt.
+
 Type-safe control-IPC **schema + client** for the cerastream streaming engine.
 A zero-native-dependency package — the published contract for driving the
 engine's JSON-RPC 2.0 / NDJSON control plane over a Unix domain socket.

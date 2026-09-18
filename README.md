@@ -1,5 +1,10 @@
 # cerastream
 
+Raw-only capture nodes are no longer assumed to be Elgato hardware. The additive
+`raw_video` classification remains visible without promising a capture pipeline;
+`camlink` requires USB and card identity. See the
+[classification contract and rollout warning](docs/notes/uvc-raw-classification.md).
+
 The sole streaming engine (Rust). It replaced the legacy C `ceracoder`, which was fully retired on 2026-06-11 (repo retained on GitHub for history). It captures video,
 encodes it, and ships an MPEG-TS stream off the device over a bonded SRT path. It
 runs as a long-lived `systemd` service (`cerastream.service`) and is driven by

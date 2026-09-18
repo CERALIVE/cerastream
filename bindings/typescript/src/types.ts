@@ -94,6 +94,8 @@ export const captureDeviceKindSchema = z.enum([
 	'uvc_h265',
 	'mjpeg',
 	'camlink',
+	'raw_video',
+	'unknown',
 	'audio',
 	'test',
 	'network',

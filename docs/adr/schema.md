@@ -1162,6 +1162,16 @@ pinned by the bindings impl (Task 31).
 
 ## Schema version history
 
+### 0.19.0 — identity-based raw video classification
+
+`CaptureDeviceKind` adds `raw_video` (uncompressed video without a supported
+identified raw path) and `unknown` (no usable capture format). Existing `camlink`
+remains, now requiring USB `0fd9:0066` and corroborating card identity. Neither new
+value is a selectable capture mode. Prepared npm version: `2026.9.9`.
+Old closed-enum validators reject these values: publish bindings and update both
+CeraUI consumers before deploying the emitter. See
+[the decision](../notes/uvc-raw-classification.md) for the no-new-pipeline policy.
+
 ### 0.18.0 — current-session switch targets
 
 `list-switch-targets` is an additive, post-handshake query with no required params

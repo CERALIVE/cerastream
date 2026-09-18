@@ -375,10 +375,15 @@ fn composition_feature_is_emitted_only_for_an_rk3588_ready_trial() {
 }
 
 fn video(id: &str, media_type: &str) -> DiscoveredDevice {
-    DiscoveredDevice::video("Capture", id).with_caps(CapsSummary {
-        media_types: vec![media_type.to_string()],
-        ..CapsSummary::default()
-    })
+    DiscoveredDevice::video("Capture", id)
+        .with_caps(CapsSummary {
+            media_types: vec![media_type.to_string()],
+            ..CapsSummary::default()
+        })
+        .with_hints(cerastream_core::sources::PlatformHints {
+            driver: (media_type == "video/x-raw").then(|| "snps_hdmirx".into()),
+            ..Default::default()
+        })
 }
 
 fn seed_inventory(engine: &Engine, devices: Vec<DiscoveredDevice>) {
@@ -406,6 +411,10 @@ fn composition_is_withheld_when_inventory_has_no_eligible_pair() {
     // Given a working RK3588 backend but no two resolvable video IDs,
     for inventory in [
         vec![],
+        vec![
+            video("/dev/video0", "image/jpeg"),
+            video("/dev/video9", "video/x-raw").with_hints(Default::default()),
+        ],
         vec![video("/dev/video0", "video/x-raw")],
         vec![
             video("/dev/video0", "video/x-raw"),
