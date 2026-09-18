@@ -92,6 +92,14 @@ pub(crate) fn attach_preview_publisher(
     publisher: broadcast::Sender<PreviewEvent>,
     mse_src: Option<gst_app::AppSrc>,
 ) {
+    attach_preview_publisher_with_mse_slot(sink, publisher, Arc::new(Mutex::new(mse_src)));
+}
+
+fn attach_preview_publisher_with_mse_slot(
+    sink: &gst_app::AppSink,
+    publisher: broadcast::Sender<PreviewEvent>,
+    mse_slot: Arc<Mutex<Option<gst_app::AppSrc>>>,
+) {
     // A monotonic synthetic timeline for the MSE muxer: the idle decode PTS can
     // be absent or non-monotonic (mppjpegdec "cannot generate pts"), and mp4mux's
     // aggregator stalls on out-of-order timestamps. Clean synthetic PTS keep the
@@ -106,6 +114,7 @@ pub(crate) fn attach_preview_publisher(
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                 if let Some(buffer) = sample.buffer() {
+                    let mse_src = mse_slot.lock().clone();
                     // No consumer (no MSE muxer leg and no WS subscriber): skip the
                     // readable map + per-frame copy entirely — nothing would receive it.
                     if mse_src.is_none() && publisher.receiver_count() == 0 {
@@ -217,20 +226,22 @@ fn start_mse_muxer(
 }
 
 /// Attach the preview publisher for an ACTIVE (streaming) session's program-tap
-/// `leg`, standing up the sidecar MSE muxer so an MSE-tier client is served fMP4
-/// mid-stream — the same wiring the idle path uses. The muxer is handed to the leg
-/// so it is torn down with the session. The active leg is gated (idle when no
-/// consumer watches), so the muxer only sees frames while a client is connected.
+/// `leg`. MSE is deferred until an MSE consumer requests it; once requested the
+/// muxer and its one-shot init survive rejoins until this session ends.
 pub(crate) fn attach_session_preview_publisher(
     leg: &mut PreviewLeg,
     publisher: broadcast::Sender<PreviewEvent>,
     init_slot: Arc<Mutex<Option<CodecConfig>>>,
 ) {
-    let mse_src = start_mse_muxer(&publisher, Some(init_slot)).map(|(muxer, src)| {
-        leg.set_mse_muxer(muxer);
-        src
-    });
-    attach_preview_publisher(leg.sink(), publisher, mse_src);
+    let mse_slot = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&mse_slot);
+    let mse_publisher = publisher.clone();
+    leg.set_mse_factory(Box::new(move || {
+        let (muxer, src) = start_mse_muxer(&mse_publisher, Some(init_slot))?;
+        *slot.lock() = Some(src);
+        Some(muxer)
+    }));
+    attach_preview_publisher_with_mse_slot(leg.sink(), publisher, mse_slot);
 }
 
 /// Select the applied capture device by id from the discovered set — NEVER the
@@ -403,6 +414,56 @@ fn watch_post_probe_errors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_without_mse_demand_creates_no_muxer_over_twenty_cycles() {
+        use cerastream_core::graph::{ElementSpec, GraphSpec, RealizedGraph, Role};
+        use cerastream_core::preview::{splice_preview, PreviewLegSpec};
+        // Given real preview legs, with no MSE consumer (or any consumer).
+        gst::init().expect("GStreamer");
+        let mut created = 0;
+        let mut retained = Vec::new();
+        // When twenty sessions attach and release their publishers.
+        for cycle in 1..=20 {
+            let mut spec = GraphSpec::new();
+            let source = spec.push(ElementSpec::new("videotestsrc"));
+            let encoder = spec.push(ElementSpec::new("x264enc").named("venc", Role::Encoder));
+            spec.link(source, encoder);
+            splice_preview(&mut spec, &PreviewLegSpec::default()).expect("preview spec");
+            let graph = RealizedGraph::realize(&spec).expect("real preview graph");
+            let mut leg = PreviewLeg::from_pipeline(graph.pipeline()).expect("preview leg");
+            let (publisher, _) = broadcast::channel(8);
+            attach_session_preview_publisher(&mut leg, publisher, Arc::new(Mutex::new(None)));
+            if let Some(muxer) = leg.mse_muxer() {
+                created += 1;
+                retained.push(muxer.src().parent().expect("muxer pipeline").downgrade());
+            }
+            leg.enable_mse();
+            let muxer = leg.mse_muxer().expect("MSE demand creates a muxer");
+            let weak = muxer.src().parent().expect("muxer pipeline").downgrade();
+            for _ in 0..20 {
+                leg.enable_mse();
+                assert_eq!(
+                    leg.mse_muxer().expect("same muxer").src().parent(),
+                    weak.upgrade()
+                );
+            }
+            retained.push(weak);
+            drop(leg);
+            drop(graph);
+            let alive = retained
+                .iter()
+                .filter(|weak| weak.upgrade().is_some())
+                .count();
+            eprintln!("C1 cycle={cycle} created={created} retained={alive}");
+            assert_eq!(alive, 0, "released session muxers must finalize");
+        }
+        // Then no unnecessary muxer was ever created, not just eventually freed.
+        assert_eq!(
+            created, 0,
+            "sessions without MSE demand must not create mp4mux"
+        );
+    }
 
     use cerastream_core::graph::{Framerate, Resolution};
     use cerastream_core::sources::{CapsEntry, CapsSummary};
@@ -973,6 +1034,7 @@ mod tests {
         let (publisher, mut rx) = broadcast::channel(256);
         let init_slot: Arc<Mutex<Option<CodecConfig>>> = Arc::new(Mutex::new(None));
         attach_session_preview_publisher(&mut leg, publisher, Arc::clone(&init_slot));
+        leg.enable_mse();
 
         let mut iter = pipeline.iterate_elements();
         while let Ok(Some(e)) = iter.next() {

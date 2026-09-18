@@ -300,6 +300,7 @@ mod live {
         sink: gst_app::AppSink,
         active: bool,
         mse_muxer: Option<IdleMseMuxer>,
+        mse_factory: Option<Box<dyn FnOnce() -> Option<IdleMseMuxer> + Send + Sync>>,
     }
 
     impl PreviewLeg {
@@ -353,6 +354,7 @@ mod live {
                 sink,
                 active: false,
                 mse_muxer: None,
+                mse_factory: None,
             })
         }
 
@@ -362,6 +364,25 @@ mod live {
         /// pipeline's own muxer ownership.
         pub fn set_mse_muxer(&mut self, muxer: IdleMseMuxer) {
             self.mse_muxer = Some(muxer);
+        }
+
+        /// The optional session-owned MSE pipeline, for lifecycle diagnostics.
+        #[must_use]
+        pub fn mse_muxer(&self) -> Option<&IdleMseMuxer> {
+            self.mse_muxer.as_ref()
+        }
+
+        pub fn set_mse_factory(
+            &mut self,
+            factory: Box<dyn FnOnce() -> Option<IdleMseMuxer> + Send + Sync>,
+        ) {
+            self.mse_factory = Some(factory);
+        }
+
+        pub fn enable_mse(&mut self) {
+            if let Some(factory) = self.mse_factory.take() {
+                self.mse_muxer = factory();
+            }
         }
 
         /// Idle the leg: drop flow at the valve and hold the preview encoder
