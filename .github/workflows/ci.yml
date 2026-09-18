@@ -182,6 +182,9 @@ jobs:
           CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
         run: cargo nextest run --all --profile ci
 
+      - name: Host ownership cycles + retained-reference negative control
+        run: python3 scripts/check_memory_cycles.py check "${RUNNER_TEMP}/memory-cycles-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
       - name: RK3588 templates contain no software pixel factories
         run: python3 scripts/check_rk3588_templates.py
 
