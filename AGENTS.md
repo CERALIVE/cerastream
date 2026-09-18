@@ -79,6 +79,18 @@ cerastream/
 
 ## BUILD
 
+**WebRTC callback ownership (C2).** `preview/webrtc/ice.rs::WebrtcConsumer`
+retains all three signal-handler IDs and its current offer promise. `detach(self)`
+uses the same `Drop` cleanup as implicit drop: disconnect handlers, interrupt/drop
+the promise, then pipeline NULL. Promise callbacks use weak bin refs; a new offer
+interrupts its predecessor outside the mutex. Keep the IDs and cancellation owner:
+NULL alone does not release callback captures while another bin owner survives.
+Host regressions in `webrtc_live` cover connected/unanswered cycles and a retained
+pending promise; `webrtc_ws_lifecycle` traces actual server-created bins and requires
+received RTP on the connected arm. It is explicitly selected in CI. No board or
+RSS-row closure is implied; unbounded appsrc buffering is a separate follow-up.
+Evidence: [`WebRTC lifecycle`](docs/notes/webrtc-remote-preview.md#session-callback-ownership-2026-09-18).
+
 **Transport-driven bitrate is already wired [EXISTS].** For transcode sessions,
 `engine/lifecycle.rs::spawn_threads` starts `engine/pipeline.rs::bitrate_loop`:
 the 20 ms thread reads its local `Transport::stats()`, maps `TransportStats` to

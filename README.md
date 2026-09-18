@@ -580,6 +580,15 @@ raw and MJPEG devices in one registry without forcing the raw leg to negotiate
 
 ## Local preview (WebCodecs + WebRTC)
 
+WebRTC teardown owns its three signal-handler IDs and its current offer promise:
+both explicit detach and implicit drop disconnect handlers and interrupt the promise
+before pipeline NULL. Offer callbacks hold a weak bin reference. Connected and
+never-answered repeated-session tests cover both the consumer API and the real
+preview WebSocket driver. The demonstrated pending-promise retention is a conditional
+ownership defect, not attribution or closure of the broader RSS investigation;
+the separate unbounded-appsrc-queue concern remains open. See the
+[before/after evidence and limits](docs/notes/webrtc-remote-preview.md#session-callback-ownership-2026-09-18).
+
 `cerastream-core::preview` serves an on-demand local preview off a single shared
 H.264 encode leg (Task 27): a downscaled tee tap re-encodes the program video into
 keyframe-first access units and idles at zero cost until a session connects. The

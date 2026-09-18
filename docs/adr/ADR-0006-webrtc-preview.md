@@ -226,16 +226,20 @@ non-trickle / SDP-embedded-candidate mode is offered.
   connection owns exactly one remote session for its entire lifetime.** The
   connection is the session's sole owner — there is no shared/detachable ownership.
 - **Teardown is EXACTLY-ONCE and idempotent.** Every teardown trigger routes through
-  one idempotent close path, `RemoteSessionManager::close(id)` (`session.rs:114`,
-  returns `bool`, second call is `false`, never an error), which:
-  1. drops the session's `WebrtcConsumer` **exactly once** — its `Drop` (and the
-     consuming `detach(self)`) sets the sub-pipeline to `Null`, removing and freeing
-     every `webrtcbin` element (proven by the weak-ref check in `webrtc_live.rs`).
+  the WS driver's detach-then-close path:
+  1. drops the session's `WebrtcConsumer` **exactly once** — consuming
+     `detach(self)` delegates to `Drop`, which disconnects all owned signal-handler
+     IDs, interrupts/drops the retained offer promise, then sets the sub-pipeline
+     to `Null`. The offer callback holds only a weak bin reference. A newer offer
+     request interrupts its predecessor, so pending requests do not accumulate.
      Because `detach(self)` takes ownership, it is structurally impossible to detach
-     twice; `Drop` covers the not-explicitly-detached path.
-  2. removes the session from the manager map (releasing the cap slot) exactly once.
-  3. is safe to call repeatedly (idempotent) so overlapping triggers cannot
-     double-free.
+     twice; `Drop` covers the not-explicitly-detached consumer path too.
+  2. calls `RemoteSessionManager::close(id)` to remove the map entry and release
+     the cap slot. The manager does not own the live consumer.
+  3. manager close is idempotent (`false` on a second call).
+  Host connected/unanswered cycle tests and a stalled-promise negative control
+  prove this ownership contract, not universal plugin finalization under faults
+  or RSS recovery. See [the lifecycle evidence](../notes/webrtc-remote-preview.md#session-callback-ownership-2026-09-18).
 - **The five teardown triggers, all funneling through `close(id)` once:**
   (a) the WS connection closes / drops (browser tab closed, network drop — the
   primary path; the connection's Rust drop guard calls `close`);

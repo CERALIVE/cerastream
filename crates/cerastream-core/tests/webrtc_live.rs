@@ -16,6 +16,12 @@
 
 #![cfg(feature = "webrtc")]
 
+#[path = "webrtc_lifecycle/ownership.rs"]
+mod ownership;
+#[path = "webrtc_lifecycle/peer.rs"]
+mod peer;
+use peer::{Answerer, AnswererSig};
+
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -26,8 +32,6 @@ use cerastream_core::preview::{
 };
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use gstreamer_sdp as gst_sdp;
-use gstreamer_webrtc as gst_webrtc;
 
 /// The full element set the live loop needs; a missing one means the box lacks the
 /// gst-plugins-bad/libnice/dtls/srtp media path and the test skips (never fails).
@@ -61,111 +65,6 @@ enum OffererSig {
     Offer(String),
     LocalIce(IceCandidate),
     State(IceConnState),
-}
-
-/// The bare `recvonly` answering peer — a second `webrtcbin` that consumes the
-/// engine's offer and produces the answer, standing in for the browser.
-struct Answerer {
-    pipeline: gst::Pipeline,
-    webrtcbin: gst::Element,
-    tx: mpsc::Sender<AnswererSig>,
-    rx: mpsc::Receiver<AnswererSig>,
-}
-
-enum AnswererSig {
-    Answer(String),
-    LocalIce(u32, String),
-}
-
-impl Answerer {
-    fn new() -> Self {
-        let pipeline = gst::Pipeline::new();
-        let webrtcbin = gst::ElementFactory::make("webrtcbin")
-            .name("answerer")
-            .build()
-            .expect("make answerer webrtcbin");
-        webrtcbin.set_property_from_str("bundle-policy", "max-bundle");
-        // Host-only: no stun-server / no turn-server property is ever set.
-        pipeline.add(&webrtcbin).expect("add answerer webrtcbin");
-
-        let (tx, rx) = mpsc::channel();
-        let ice_tx = tx.clone();
-        webrtcbin.connect("on-ice-candidate", false, move |values| {
-            let mline = values[1].get::<u32>().unwrap_or(0);
-            let candidate = values[2].get::<String>().unwrap_or_default();
-            if !candidate.is_empty() {
-                let _ = ice_tx.send(AnswererSig::LocalIce(mline, candidate));
-            }
-            None
-        });
-        // Sink the incoming media so DTLS/SRTP can flow to completion.
-        let pipeline_weak = pipeline.downgrade();
-        webrtcbin.connect_pad_added(move |_bin, pad| {
-            if pad.direction() != gst::PadDirection::Src {
-                return;
-            }
-            let Some(pipeline) = pipeline_weak.upgrade() else {
-                return;
-            };
-            let sink = gst::ElementFactory::make("fakesink")
-                .property("sync", false)
-                .build()
-                .expect("make fakesink");
-            pipeline.add(&sink).expect("add fakesink");
-            sink.sync_state_with_parent().ok();
-            let sinkpad = sink.static_pad("sink").expect("fakesink sink pad");
-            pad.link(&sinkpad).ok();
-        });
-
-        pipeline
-            .set_state(gst::State::Playing)
-            .expect("answerer PLAYING");
-        Self {
-            pipeline,
-            webrtcbin,
-            tx,
-            rx,
-        }
-    }
-
-    fn accept_offer_and_answer(&self, offer_sdp: &str) {
-        let msg = gst_sdp::SDPMessage::parse_buffer(offer_sdp.as_bytes()).expect("parse offer");
-        let offer =
-            gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Offer, msg);
-        self.webrtcbin
-            .emit_by_name::<()>("set-remote-description", &[&offer, &None::<gst::Promise>]);
-
-        let bin = self.webrtcbin.clone();
-        let tx = self.tx.clone();
-        let promise = gst::Promise::with_change_func(move |reply| {
-            let Some(answer) = (match reply {
-                Ok(Some(reply)) => reply
-                    .value("answer")
-                    .ok()
-                    .and_then(|v| v.get::<gst_webrtc::WebRTCSessionDescription>().ok()),
-                _ => None,
-            }) else {
-                return;
-            };
-            bin.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
-            if let Ok(sdp) = answer.sdp().as_text() {
-                let _ = tx.send(AnswererSig::Answer(sdp));
-            }
-        });
-        self.webrtcbin
-            .emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
-    }
-
-    fn add_remote_ice(&self, mline: u32, candidate: &str) {
-        self.webrtcbin
-            .emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]);
-    }
-}
-
-impl Drop for Answerer {
-    fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
-    }
 }
 
 /// The outcome of one localhost `webrtcbin ↔ webrtcbin` handshake driven through
@@ -453,10 +352,12 @@ fn real_offer_answer_flows_through_the_session_fsm_end_to_end() {
          webrtcbin offer produced  : {}\n\
          peer answer produced      : {}\n\
          FSM reached Connected     : {}\n\
+         peer RTP packets          : {}\n\
          offerer host candidates   : {}\n",
         outcome.offer_seen,
         outcome.answer_seen,
         outcome.connected,
+        answerer.received.load(std::sync::atomic::Ordering::Relaxed),
         outcome.offerer_candidates.len(),
     ));
 }
