@@ -297,7 +297,10 @@ the coordinator also rebuilds when a silent metadata refresh changes the resolve
 target from an early serial to the final `node.name`. ALSA's same-pipeline reopen
 remains unchanged. Because object appearance is not capture readiness, an opened but
 silent PipeWire target receives one fresh realization after the existing two-second
-delivery probe; only a second silent realization enters ordinary candidate demotion.
+delivery probe. With another candidate available, a second silent realization enters
+ordinary candidate demotion. When it is the only unchanged candidate, the coordinator
+keeps that second proxy open and reports it unavailable instead of closing and reopening
+it every ten-second re-arm cycle; a later valid level recovers through the same proxy.
 The program branch has the same readiness boundary after a physical return. Registry
 presence authorizes a rebuild, not re-selection: the rebuilt source must push a new
 buffer through the device leg before the actuator may leave sticky silence. This avoids
@@ -313,6 +316,13 @@ before it is committed. The program selector, encoder, mux, clock, and request p
 never mutated; sticky silence continues throughout, and the bridge counter still fences
 re-promotion. ALSA deliberately stays direct because its capture and opaque-PCM arms are
 single-handle paths; it retains the in-place rebuild behind a blocked stable leg.
+
+The actuator's three-second `RebuildDevice` cadence is a recovery opportunity, not an
+instruction to replace a still-valid PipeWire bridge. A present bridge is reused while
+its target and bus remain unchanged, even when the stable program leg is silent. A bus
+error/EOS, registry removal, or a resolved `target-object` change marks the bridge stale
+and keeps the existing replacement path. This separates delivery starvation from object
+invalidation and removes one fresh PipeWire client/thread graph per retry interval.
 
 Program-audio presence follows the same backend boundary. ALSA still classifies a
 selection as a physical card or opaque PCM. PipeWire instead re-resolves the persisted
