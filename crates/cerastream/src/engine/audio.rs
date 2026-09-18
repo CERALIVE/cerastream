@@ -222,6 +222,26 @@ impl ProgramAudioBranch {
 
     fn observed_healthy(&mut self, registry: &DeviceRegistry) -> bool {
         let present = self.device_present(registry);
+        if self.device.backend() == AudioBackend::Pipewire {
+            if let Some(target) = registry.pipewire_target(self.device.selection()) {
+                if target != self.device.target {
+                    self.device.target = target;
+                    self.source_spec =
+                        program_audio_source_spec(self.device.backend(), self.device.target());
+                    self.availability.rebuild_required = true;
+                }
+            }
+            if let Some(bus) = self.capture_bridge.as_ref().and_then(|bridge| bridge.bus()) {
+                while let Some(message) = bus.pop() {
+                    if matches!(
+                        message.view(),
+                        gst::MessageView::Error(_) | gst::MessageView::Eos(_)
+                    ) {
+                        self.availability.rebuild_required = true;
+                    }
+                }
+            }
+        }
         self.availability.health(
             present,
             self.device_healthy(),
@@ -294,6 +314,9 @@ impl ProgramAudioBranch {
     }
 
     fn rebuild_pipewire_bridge(&mut self) -> Result<(), EngineError> {
+        if self.capture_bridge.is_some() && !self.availability.rebuild_required {
+            return Ok(());
+        }
         if let Some(bridge) = self.capture_bridge.take() {
             let _ = bridge.set_state(gst::State::Null);
         }
@@ -687,6 +710,119 @@ pub(crate) fn audio_actuator_loop(
 mod failure_log_tests {
     use super::*;
 
+    #[test]
+    fn unchanged_pipewire_bridge_is_reused_over_twenty_retry_intervals() {
+        gst::init().expect("GStreamer");
+        let opens = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&opens);
+        let factory: Arc<AudioSourceFactory> = Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            let source = make("audiotestsrc")?;
+            source.set_property("is-live", true);
+            Ok(source)
+        });
+        let pipeline = gst::Pipeline::new();
+        let mux = make("mpegtsmux").expect("mux");
+        pipeline.add(&mux).expect("add mux");
+        let device = ResolvedAudioDevice::new(AudioBackend::Pipewire, "test", "test");
+        let encoder = NetworkAudioBranch {
+            encoder: "opusenc",
+            parser: "opusparse",
+        };
+        let mut branch = attach_device_audio_with_factory(
+            &pipeline,
+            &mux,
+            DeviceAudioAttach {
+                device_id: "test",
+                device: &device,
+                branch: &encoder,
+                delay_ms: 0,
+            },
+            factory,
+        )
+        .expect("capture bridge");
+        let mut weak = vec![branch.capture_bridge.as_ref().expect("bridge").downgrade()];
+        let mut actuator = AudioActuator::new();
+        assert_eq!(actuator.poll(false, 0), AudioAction::None);
+        assert_eq!(actuator.poll(false, 1000), AudioAction::SelectSilence);
+        for cycle in 1..=20 {
+            assert_eq!(
+                actuator.poll(false, 1000 + cycle * 3000),
+                AudioAction::RebuildDevice
+            );
+            branch.rebuild().expect("retry");
+            let bridge = branch.capture_bridge.as_ref().expect("bridge");
+            if weak.last().and_then(|w| w.upgrade()).as_ref() != Some(bridge) {
+                weak.push(bridge.downgrade());
+            }
+            let alive = weak.iter().filter(|w| w.upgrade().is_some()).count();
+            eprintln!(
+                "C4 cycle={cycle} opens={} retained={alive}",
+                opens.load(Ordering::Relaxed)
+            );
+            assert_eq!(alive, 1);
+        }
+        assert_eq!(
+            opens.load(Ordering::Relaxed),
+            1,
+            "unchanged bridge must be reused"
+        );
+        let now = Instant::now();
+        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        registry.observe_added(
+            DiscoveredDevice::audio("test", "test").with_pipewire_node(PipeWireNodeIdentity {
+                node_name: Some("test".into()),
+                ..Default::default()
+            }),
+            now,
+        );
+        registry.flush(now);
+        branch
+            .capture_bridge
+            .as_ref()
+            .expect("bridge")
+            .bus()
+            .expect("bus")
+            .post(gst::message::Error::builder(gst::ResourceError::Read, "capture failed").build())
+            .expect("post error");
+        assert!(!branch.observed_healthy(&registry));
+        branch.rebuild().expect("error recovery");
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+        weak.push(
+            branch
+                .capture_bridge
+                .as_ref()
+                .expect("rebuilt bridge")
+                .downgrade(),
+        );
+        registry.observe_added(
+            DiscoveredDevice::audio("test", "test").with_pipewire_node(PipeWireNodeIdentity {
+                node_name: Some("replacement".into()),
+                alsa_card_id: Some("test".into()),
+                ..Default::default()
+            }),
+            now + Duration::from_millis(1),
+        );
+        registry.flush(now + Duration::from_millis(1));
+        assert!(!branch.observed_healthy(&registry));
+        branch.rebuild().expect("new target");
+        assert_eq!(
+            branch.source_spec.prop_value("target-object"),
+            Some("replacement")
+        );
+        assert_eq!(opens.load(Ordering::Relaxed), 3);
+        weak.push(
+            branch
+                .capture_bridge
+                .as_ref()
+                .expect("new target bridge")
+                .downgrade(),
+        );
+        drop(branch);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+    }
+
     use cerastream_core::config::AudioBackend;
     use cerastream_core::sources::{DiscoveredDevice, NullSink, PipeWireNodeIdentity};
 
@@ -788,6 +924,7 @@ mod failure_log_tests {
             let original_device_pad = branch.device_pad.clone();
             let original_program_source = branch.source.clone();
             *device_head_sink.lock() = branch.device_head.static_pad("sink");
+            branch.availability.rebuild_required = true;
             branch
                 .rebuild()
                 .unwrap_or_else(|error| panic!("{backend} rebuild must pass: {error}"));
