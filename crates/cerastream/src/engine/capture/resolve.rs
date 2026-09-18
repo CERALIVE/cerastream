@@ -137,7 +137,7 @@ pub(crate) fn mode_input_kind(
             resolution: overrides.resolution,
             framerate: overrides.framerate,
         },
-        CaptureFamily::Raw => raw_input_kind(device),
+        CaptureFamily::Raw => raw_input_kind(device)?,
     })
 }
 
@@ -189,7 +189,7 @@ pub(crate) fn explicit_input_kind(
         SourceKind::Hdmi => InputKind::HdmiV4l2 {
             device: path.unwrap_or_else(|| device.id.clone()),
         },
-        SourceKind::Camlink => raw_input_kind(device),
+        SourceKind::Camlink => raw_input_kind(device)?,
         SourceKind::UsbMjpeg | SourceKind::V4lMjpeg => InputKind::Mjpeg {
             device: path,
             resolution,
@@ -217,15 +217,26 @@ pub(crate) fn explicit_input_kind(
     Ok(kind)
 }
 
-fn raw_input_kind(device: &DiscoveredDevice) -> InputKind {
+fn raw_input_kind(device: &DiscoveredDevice) -> Result<InputKind, EngineError> {
     if super::super::devices::driver_is_hdmi_rx(device) {
-        InputKind::HdmiV4l2 {
+        Ok(InputKind::HdmiV4l2 {
             device: device.path.clone().unwrap_or_else(|| device.id.clone()),
-        }
-    } else {
-        InputKind::Camlink {
+        })
+    } else if super::super::devices::device_is_camlink(device)
+        && device
+            .caps_summary
+            .media_types
+            .iter()
+            .any(|media| media == "video/x-raw")
+    {
+        Ok(InputKind::Camlink {
             device: device.path.clone(),
-        }
+        })
+    } else {
+        Err(EngineError::ParamsInvalid(format!(
+            "raw-capture-not-supported: device '{}' is present but has no supported raw capture path",
+            device.id
+        )))
     }
 }
 
@@ -247,7 +258,7 @@ pub(crate) fn auto_input_kind(
             resolution,
             framerate,
         },
-        Some(CaptureFamily::Raw) => raw_input_kind(device),
+        Some(CaptureFamily::Raw) => raw_input_kind(device)?,
         None => {
             return Err(EngineError::ParamsInvalid(format!(
                 "device '{}' advertises no usable video capture format",
