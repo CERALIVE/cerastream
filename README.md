@@ -580,6 +580,14 @@ raw and MJPEG devices in one registry without forcing the raw leg to negotiate
 
 ## Local preview (WebCodecs + WebRTC)
 
+Idle-preview teardown owns one NULL worker across retries, releases its pipeline
+reference before acknowledgement, and joins completed cleanup before reporting
+success. Explicit stop followed by Drop no longer starts another worker. A native
+driver call that never returns remains a bounded-wait failure, not a proven device
+release. The [host ownership regression](docs/notes/idle-preview-cleanup.md) covers
+20 rebuild/consumer cycles and the timeout/retry case; it does not qualify hardware
+capture or close the outstanding RSS investigation.
+
 WebRTC teardown owns its three signal-handler IDs and its current offer promise:
 both explicit detach and implicit drop disconnect handlers and interrupt the promise
 before pipeline NULL. Offer callbacks hold a weak bin reference. Connected and

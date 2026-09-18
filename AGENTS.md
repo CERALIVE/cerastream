@@ -79,6 +79,16 @@ cerastream/
 
 ## BUILD
 
+**Idle-preview cleanup owns its worker (C3).** `IdlePreviewPipeline` retains one
+NULL worker and its completion receiver across timeout retries. The worker drops
+its pipeline clone before acknowledgement and a completed stop joins it; an
+explicit stop followed by Drop does not spawn a second worker. Replaying a stopped
+pipeline re-arms cleanup, while an in-flight release refuses PLAYING. A timeout is
+not a release acknowledgement: Drop still cannot cancel a native driver call and
+may detach that one worker until it returns. No permanently-wedged-driver or board
+RSS closure is claimed. Host 20-cycle ownership and real-WS proofs, mutation
+controls, and scope limits: [`idle-preview-cleanup.md`](docs/notes/idle-preview-cleanup.md).
+
 **WebRTC callback ownership (C2).** `preview/webrtc/ice.rs::WebrtcConsumer`
 retains all three signal-handler IDs and its current offer promise. `detach(self)`
 uses the same `Drop` cleanup as implicit drop: disconnect handlers, interrupt/drop
