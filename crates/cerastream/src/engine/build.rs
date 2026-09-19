@@ -139,7 +139,9 @@ impl Engine {
         let input_codec: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let mut tail = match params.composition.as_ref() {
-            Some(composition) => build_composition_tail_spec(base, video, composition.layout)?,
+            Some(composition) => {
+                build_composition_tail_spec(base, video, composition.layout, overrides)?
+            }
             None => build_encode_tail_spec(base, video)?,
         };
         // Splice the on-demand preview tap ONLY when a preview server is bound
