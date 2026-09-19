@@ -8,6 +8,14 @@ Schema 0.19.0 / prepared bindings 2026.9.9 require coordinated consumer rollout:
 
 Parent: [`../AGENTS.md`](../AGENTS.md)
 
+**ADR-0009 drill interpretation:** `engine/egress.rs` already logs every successful
+age-based skip-to-live; a missing IPC counter is not a missing instrument. Count
+the exact event within one boot/PID/cell, never infer zero from positive ring
+credit. The 78 ms clean floor is a historical HDMI/H.264 observation and the
+81.063 s spool watchdog offset is relative to one cut's ping phase. See
+[`transport-drill-20260919.md`](docs/notes/transport-drill-20260919.md) and
+ADR-0009 §8.1.7 before retuning behavior to match either number.
+
 ## ROLE IN THE GROUP
 
 The sole streaming engine (Rust); it replaced the C `ceracoder`, fully retired 2026-06-11. Captures → encodes → ships

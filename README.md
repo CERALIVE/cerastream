@@ -10,6 +10,12 @@ encodes it, and ships an MPEG-TS stream off the device over a bonded SRT path. I
 runs as a long-lived `systemd` service (`cerastream.service`) and is driven by
 CeraUI's backend over a structured JSON-RPC control plane.
 
+ADR-0009 link-drill numbers are fixture-bound measurements, not universal
+symmetric percentage targets. The [September Rock recovery analysis](docs/notes/transport-drill-20260919.md)
+separates the clean packet-arrival floor, existing skip-to-live journal events,
+and the watchdog's last-ping-relative deadline. It changes no runtime policy and
+does not grant the convergence plan a timing PASS.
+
 > **Status:** first boot (Task 29). All six crates are wired: the `cerastream` bin
 > implements `cerastream-ipc::EngineControl` (`src/engine.rs`), composing the live
 > program graph (`videotestsrc` legs → `fallbackswitch` → HAL encoder → `mpegtsmux` →
