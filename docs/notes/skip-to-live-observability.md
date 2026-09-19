@@ -68,3 +68,27 @@ are owned by test guards so a failed assertion cannot strand them.
 This does not establish a Rock throughput/latency bound, receiver playout quality,
 or any previously unqualified ADR cell. Hardware evidence, if collected, must be
 reported separately from the host proof.
+
+### Execution receipt — 2026-09-19
+
+Host gate: `cargo fmt --check`, workspace/all-target Clippy with `-D warnings`,
+`cargo nextest run --all` (**1443 passed, 11 skipped**, default full-length soaks),
+doctests, unwrap audit, and the committed-diff LOC gate/register check all passed.
+Touched production Rust measures 107/141/359 pure LOC under the repository's gate;
+there are no LOC warnings. Bun **1.4.0** lint/typecheck/**189 tests**/build passed.
+Biome reports a pre-existing config-schema version informational notice.
+
+Mutation controls: replacing the projection with `Some(0)` fails three engine
+unit cases and the real SRT/IPC outage test, whose log still shows real discards.
+Suppressing the ring increment fails the same three unit cases. Both mutations
+were reverted. Rust and TS wire tests were also observed failing before the field
+was introduced (stripped zero/positive counts and accepted invalid counts).
+
+**Rock verification: not run.** After host testing, the canonical wrapper reported
+idle and a short lock acquisition/release succeeded. No engine, configuration,
+package, slot, stream, or firewall was changed. The available aarch64 cross image
+(`sha256:5abfd7b12db7815384be6a5cf10d09995eff6418c376d5591c7cc85827d6c17a`)
+failed the `--features webrtc` build because its sysroot lacks
+`gstreamer-webrtc-1.0.pc`. A feature-reduced binary was not substituted for the
+release-feature candidate. This is a build-environment blocker, not a board result;
+real Rock C2 counter verification remains unclaimed. No restoration was necessary.
