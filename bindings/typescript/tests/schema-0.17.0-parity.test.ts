@@ -236,6 +236,7 @@ describe('TS Zod field set matches the Rust serde field set (0.4.0 additions)', 
 				'switch_targets',
 				'encoder_restarts',
 				'kernel_faults',
+				'skip_to_live',
 			].sort(),
 		);
 		expect(Object.keys(statusEventSchema.shape)).toContain('active_encode');
