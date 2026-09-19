@@ -104,6 +104,12 @@ mod live {
         Gst(String),
     }
 
+    impl From<crate::graph::GraphError> for WebrtcConsumerError {
+        fn from(error: crate::graph::GraphError) -> Self {
+            Self::Gst(error.to_string())
+        }
+    }
+
     fn make(factory: &str, name: &str) -> Result<gst::Element, WebrtcConsumerError> {
         if gst::ElementFactory::find(factory).is_none() {
             return Err(WebrtcConsumerError::MissingElement(factory.to_string()));
@@ -135,6 +141,7 @@ mod live {
         /// element) is absent; [`WebrtcConsumerError::Gst`] on a build/link/state
         /// failure.
         pub fn attach(stun: &StunConfig) -> Result<Self, WebrtcConsumerError> {
+            use crate::graph::properties::CheckedPropertyExt;
             let pipeline = gst::Pipeline::with_name("webrtc_preview");
             let appsrc = make("appsrc", WEBRTC_ELEMENT_NAMES[0])?
                 .dynamic_cast::<gst_app::AppSrc>()
@@ -147,14 +154,14 @@ mod live {
             ));
             appsrc.set_format(gst::Format::Time);
             appsrc.set_is_live(true);
-            appsrc.set_property("do-timestamp", true);
+            appsrc.set_property_checked("do-timestamp", true)?;
 
             let inparse = make("h264parse", WEBRTC_ELEMENT_NAMES[1])?;
             let pay = make("rtph264pay", WEBRTC_ELEMENT_NAMES[2])?;
-            pay.set_property_from_str("config-interval", "-1");
-            pay.set_property("pt", 96u32);
+            pay.set_property_from_str_checked("config-interval", "-1")?;
+            pay.set_property_checked("pt", 96u32)?;
             let rtpcaps = make("capsfilter", "webrtc_rtpcaps")?;
-            rtpcaps.set_property(
+            rtpcaps.set_property_checked(
                 "caps",
                 gst::Caps::builder("application/x-rtp")
                     .field("media", "video")
@@ -162,11 +169,11 @@ mod live {
                     .field("payload", 96i32)
                     .field("clock-rate", 90000i32)
                     .build(),
-            );
+            )?;
             let webrtcbin = make("webrtcbin", WEBRTC_ELEMENT_NAMES[3])?;
-            webrtcbin.set_property_from_str("bundle-policy", "max-bundle");
+            webrtcbin.set_property_from_str_checked("bundle-policy", "max-bundle")?;
             if let Some(uri) = stun.server_uri() {
-                webrtcbin.set_property("stun-server", uri);
+                webrtcbin.set_property_checked("stun-server", uri)?;
             }
 
             let elements = [

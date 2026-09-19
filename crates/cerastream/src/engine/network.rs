@@ -4,6 +4,8 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use super::encode::property_error;
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
@@ -124,15 +126,20 @@ fn network_source_elements_with(
     match kind {
         InputKind::RtmpLocalhost => {
             let src = make("rtmpsrc")?;
-            src.set_property_from_str("location", "rtmp://127.0.0.1/publish/live");
+            src.set_property_from_str_checked("location", "rtmp://127.0.0.1/publish/live")
+                .map_err(property_error)?;
             Ok((src, make("flvdemux")?))
         }
         InputKind::SrtIngest { port } => {
             let src = make("srtsrc")?;
-            src.set_property_from_str("uri", &srt_ingest_uri(*port));
-            src.set_property_from_str("mode", "caller");
-            src.set_property_from_str("auto-reconnect", "true");
-            src.set_property_from_str("wait-for-connection", "false");
+            src.set_property_from_str_checked("uri", &srt_ingest_uri(*port))
+                .map_err(property_error)?;
+            src.set_property_from_str_checked("mode", "caller")
+                .map_err(property_error)?;
+            src.set_property_from_str_checked("auto-reconnect", "true")
+                .map_err(property_error)?;
+            src.set_property_from_str_checked("wait-for-connection", "false")
+                .map_err(property_error)?;
             Ok((src, make(srt_demux)?))
         }
         _ => Err(EngineError::Internal(
@@ -162,7 +169,9 @@ pub(crate) fn build_network_video_branch(
         .transpose()?;
     let rate = make("videorate")?;
     let capsfilter = make("capsfilter")?;
-    capsfilter.set_property("caps", caps);
+    capsfilter
+        .set_property_checked("caps", caps)
+        .map_err(property_error)?;
     let queue = make("queue")?;
 
     let mut chain = vec![&convert];
@@ -185,7 +194,9 @@ pub(crate) fn build_network_video_branch(
     let sink_pad = switch.request_pad_simple("sink_%u").ok_or_else(|| {
         EngineError::Internal("fallbackswitch denied a network video sink pad".to_string())
     })?;
-    sink_pad.set_property("priority", u32::try_from(index).unwrap_or(u32::MAX));
+    sink_pad
+        .set_property_checked("priority", u32::try_from(index).unwrap_or(u32::MAX))
+        .map_err(property_error)?;
     let queue_src = queue
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("network video queue has no src pad".to_string()))?;
@@ -233,7 +244,9 @@ fn attach_embedded_audio_with(
     let capsfilter = make("capsfilter")?;
     let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS)
         .map_err(|e| EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}")))?;
-    capsfilter.set_property("caps", &caps);
+    capsfilter
+        .set_property_checked("caps", &caps)
+        .map_err(property_error)?;
     let level = make_program_level()?;
     let encoder = make(branch.encoder)?;
     let parser = make(branch.parser)?;

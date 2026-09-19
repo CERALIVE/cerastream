@@ -246,6 +246,8 @@ pub trait Transport: Send + Sync {
 /// (see [`crate::reconnect::reason_is_permanent`]).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
+    #[error("transport property rejected: {0}")]
+    Property(String),
     /// Connect/handshake failed; `i32` is the SRT reject reason or a negative
     /// local-setup code (`-1` resolve, `-2` socket, `-4` sockopt).
     #[error("SRT connect failed (reason {0})")]

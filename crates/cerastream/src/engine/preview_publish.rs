@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -91,15 +92,15 @@ pub(crate) fn attach_preview_publisher(
     sink: &gst_app::AppSink,
     publisher: broadcast::Sender<PreviewEvent>,
     mse_src: Option<gst_app::AppSrc>,
-) {
-    attach_preview_publisher_with_mse_slot(sink, publisher, Arc::new(Mutex::new(mse_src)));
+) -> Result<(), cerastream_core::graph::GraphError> {
+    attach_preview_publisher_with_mse_slot(sink, publisher, Arc::new(Mutex::new(mse_src)))
 }
 
 fn attach_preview_publisher_with_mse_slot(
     sink: &gst_app::AppSink,
     publisher: broadcast::Sender<PreviewEvent>,
     mse_slot: Arc<Mutex<Option<gst_app::AppSrc>>>,
-) {
+) -> Result<(), cerastream_core::graph::GraphError> {
     // A monotonic synthetic timeline for the MSE muxer: the idle decode PTS can
     // be absent or non-monotonic (mppjpegdec "cannot generate pts"), and mp4mux's
     // aggregator stalls on out-of-order timestamps. Clean synthetic PTS keep the
@@ -108,7 +109,7 @@ fn attach_preview_publisher_with_mse_slot(
     // it runs at the source's real rate — 0 means "not latched yet".
     let mse_frame = std::sync::atomic::AtomicU64::new(0);
     let mse_step_us = std::sync::atomic::AtomicU64::new(0);
-    sink.set_property("emit-signals", false);
+    sink.set_property_checked("emit-signals", false)?;
     sink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
@@ -154,6 +155,7 @@ fn attach_preview_publisher_with_mse_slot(
             })
             .build(),
     );
+    Ok(())
 }
 
 /// Pump the idle preview's fragmented-MP4 appsink onto the shared bus for MSE
@@ -166,9 +168,9 @@ fn attach_mse_preview_publisher(
     sink: &gst_app::AppSink,
     publisher: broadcast::Sender<PreviewEvent>,
     init_slot: Option<Arc<Mutex<Option<CodecConfig>>>>,
-) {
+) -> Result<(), cerastream_core::graph::GraphError> {
     let segmenter = std::sync::Mutex::new(Fmp4Segmenter::default());
-    sink.set_property("emit-signals", false);
+    sink.set_property_checked("emit-signals", false)?;
     sink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
@@ -206,6 +208,7 @@ fn attach_mse_preview_publisher(
             })
             .build(),
     );
+    Ok(())
 }
 
 /// Stand up the standalone MSE muxer for a preview `publisher` and wire its fMP4
@@ -219,7 +222,7 @@ fn start_mse_muxer(
 ) -> Option<(IdleMseMuxer, gst_app::AppSrc)> {
     let muxer = IdleMseMuxer::start(&mse_muxer_spec()).ok()?;
     if let Some(mse_sink) = muxer.sink() {
-        attach_mse_preview_publisher(&mse_sink, publisher.clone(), init_slot);
+        attach_mse_preview_publisher(&mse_sink, publisher.clone(), init_slot).ok()?;
     }
     let src = muxer.src();
     Some((muxer, src))
@@ -232,7 +235,7 @@ pub(crate) fn attach_session_preview_publisher(
     leg: &mut PreviewLeg,
     publisher: broadcast::Sender<PreviewEvent>,
     init_slot: Arc<Mutex<Option<CodecConfig>>>,
-) {
+) -> Result<(), cerastream_core::graph::GraphError> {
     let mse_slot = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&mse_slot);
     let mse_publisher = publisher.clone();
@@ -241,7 +244,7 @@ pub(crate) fn attach_session_preview_publisher(
         *slot.lock() = Some(src);
         Some(muxer)
     }));
-    attach_preview_publisher_with_mse_slot(leg.sink(), publisher, mse_slot);
+    attach_preview_publisher_with_mse_slot(leg.sink(), publisher, mse_slot)
 }
 
 /// Select the applied capture device by id from the discovered set — NEVER the
@@ -298,7 +301,10 @@ pub(crate) fn build_idle_preview_pipeline(
         pipeline.set_mse_muxer(muxer);
         src
     });
-    attach_preview_publisher(&sink, publisher.clone(), mse_src);
+    if let Err(error) = attach_preview_publisher(&sink, publisher.clone(), mse_src) {
+        eprintln!("idle preview publisher refused: {error}");
+        return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed);
+    }
     // Recorded only once the pipeline is actually PLAYING: a device we failed to
     // open is not a device we hold, and vouching for it would keep a genuinely
     // absent camera listed (`engine::held_devices`).
@@ -433,7 +439,8 @@ mod tests {
             let graph = RealizedGraph::realize(&spec).expect("real preview graph");
             let mut leg = PreviewLeg::from_pipeline(graph.pipeline()).expect("preview leg");
             let (publisher, _) = broadcast::channel(8);
-            attach_session_preview_publisher(&mut leg, publisher, Arc::new(Mutex::new(None)));
+            attach_session_preview_publisher(&mut leg, publisher, Arc::new(Mutex::new(None)))
+                .expect("publisher");
             if let Some(muxer) = leg.mse_muxer() {
                 created += 1;
                 retained.push(muxer.src().parent().expect("muxer pipeline").downgrade());
@@ -787,7 +794,7 @@ mod tests {
 
         let mut leg = PreviewLeg::from_pipeline(&pipeline).expect("preview leg present");
         pipeline.set_state(gst::State::Playing).expect("PLAYING");
-        leg.activate();
+        leg.activate().expect("writable preview valve");
 
         let sink = leg.sink().clone();
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -1033,7 +1040,8 @@ mod tests {
         let mut leg = PreviewLeg::from_pipeline(&pipeline).expect("preview leg present");
         let (publisher, mut rx) = broadcast::channel(256);
         let init_slot: Arc<Mutex<Option<CodecConfig>>> = Arc::new(Mutex::new(None));
-        attach_session_preview_publisher(&mut leg, publisher, Arc::clone(&init_slot));
+        attach_session_preview_publisher(&mut leg, publisher, Arc::clone(&init_slot))
+            .expect("publisher");
         leg.enable_mse();
 
         let mut iter = pipeline.iterate_elements();
@@ -1045,7 +1053,7 @@ mod tests {
         // Reach PLAYING first, then activate the leg — the production order (a WS
         // consumer activates the tap after the session is already streaming).
         pipeline.set_state(gst::State::Playing).expect("PLAYING");
-        leg.activate();
+        leg.activate().expect("writable preview valve");
 
         // Pull the preview bus until BOTH an MSE init segment and a media segment
         // arrive (or the deadline elapses) — proving fMP4 flows mid-stream.

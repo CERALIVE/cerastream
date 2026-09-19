@@ -91,6 +91,10 @@ pub enum PropertyRejection {
     Unknown,
     /// The property exists, but the declared value does not parse into its type.
     Unparseable,
+    /// The property has no G_PARAM_WRITABLE flag.
+    ReadOnly,
+    /// G_PARAM_CONSTRUCT_ONLY forbids writes after object construction.
+    ConstructOnly,
 }
 
 #[cfg(feature = "gst")]
@@ -99,6 +103,10 @@ impl std::fmt::Display for PropertyRejection {
         f.write_str(match self {
             PropertyRejection::Unknown => "no such property on the element class",
             PropertyRejection::Unparseable => "value does not parse into the property's type",
+            PropertyRejection::ReadOnly => "not writable (read-only)",
+            PropertyRejection::ConstructOnly => {
+                "construct-only (must be set during object construction)"
+            }
         })
     }
 }

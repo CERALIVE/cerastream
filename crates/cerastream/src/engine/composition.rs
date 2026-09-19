@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::Arc;
 
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
@@ -125,22 +126,40 @@ impl CompositionSession {
         self.config = config;
     }
 
-    pub(super) fn write_property(&self, property: CompositionProperty) {
+    pub(super) fn check_properties_writable(&self) -> Result<(), EngineError> {
+        #[cfg(test)]
+        if self.property_writes.is_some() {
+            return Ok(());
+        }
+        self.element
+            .check_property_writable("layout")
+            .map_err(super::encode::property_error)?;
+        if let Some(pad) = self.element.static_pad("sink_1") {
+            pad.check_property_writable("alpha")
+                .map_err(super::encode::property_error)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_property(&self, property: CompositionProperty) -> Result<(), EngineError> {
         #[cfg(test)]
         if let Some(writes) = &self.property_writes {
             writes.lock().push(property);
-            return;
+            return Ok(());
         }
         match property {
             CompositionProperty::Layout(layout) => self
                 .element
-                .set_property_from_str("layout", layout.as_str()),
+                .set_property_from_str_checked("layout", layout.as_str())
+                .map_err(super::encode::property_error)?,
             CompositionProperty::Alpha(alpha) => {
                 if let Some(pad) = self.element.static_pad("sink_1") {
-                    pad.set_property("alpha", alpha);
+                    pad.set_property_checked("alpha", alpha)
+                        .map_err(super::encode::property_error)?;
                 }
             }
         }
+        Ok(())
     }
 }
 

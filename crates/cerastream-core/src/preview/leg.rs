@@ -388,25 +388,30 @@ mod live {
         /// Idle the leg: drop flow at the valve and hold the preview encoder
         /// subtree at NULL (locked so the parent cannot raise it). Call before
         /// the pipeline goes PLAYING for zero start-up cost.
-        pub fn deactivate(&mut self) {
-            self.valve.set_property_from_str("drop", "true");
+        pub fn deactivate(&mut self) -> Result<(), crate::graph::GraphError> {
+            use crate::graph::properties::CheckedPropertyExt;
+            self.valve.set_property_checked("drop", true)?;
             for e in &self.gated {
                 let _ = e.set_state(gst::State::Null);
                 e.set_locked_state(true);
             }
             self.active = false;
+            Ok(())
         }
 
         /// Activate the leg: bring the preview encoder subtree up to the parent's
         /// state and open the valve. Sink-first ordering avoids pushing into a
         /// not-yet-ready downstream.
-        pub fn activate(&mut self) {
+        pub fn activate(&mut self) -> Result<(), crate::graph::GraphError> {
+            use crate::graph::properties::CheckedPropertyExt;
+            self.valve.check_property_writable("drop")?;
             for e in self.gated.iter().rev() {
                 e.set_locked_state(false);
                 let _ = e.sync_state_with_parent();
             }
-            self.valve.set_property_from_str("drop", "false");
+            self.valve.set_property_checked("drop", false)?;
             self.active = true;
+            Ok(())
         }
 
         #[must_use]

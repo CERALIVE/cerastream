@@ -27,6 +27,73 @@ use gstreamer::prelude::*;
 use super::error::{GraphError, PropertyRejection};
 use super::spec::ElementSpec;
 
+fn writable_property(
+    object: &impl IsA<glib::Object>,
+    name: &str,
+) -> Result<glib::ParamSpec, PropertyRejection> {
+    let pspec = object
+        .find_property(name)
+        .ok_or(PropertyRejection::Unknown)?;
+    if pspec.flags().contains(glib::ParamFlags::CONSTRUCT_ONLY) {
+        return Err(PropertyRejection::ConstructOnly);
+    }
+    if !pspec.flags().contains(glib::ParamFlags::WRITABLE) {
+        return Err(PropertyRejection::ReadOnly);
+    }
+    Ok(pspec)
+}
+
+/// Fallible post-construction writes for elements and pads, including live controls.
+pub trait CheckedPropertyExt: IsA<gst::Object> {
+    /// Validate a write before committing associated control state.
+    ///
+    /// # Errors
+    /// Returns the same name/flag rejection as the checked setters.
+    fn check_property_writable(&self, name: &str) -> Result<(), GraphError> {
+        writable_property(self.upcast_ref::<gst::Object>(), name)
+            .map(|_| ())
+            .map_err(|rejection| self.property_rejection(name, rejection))
+    }
+    /// Check existence and write flags before invoking GObject's typed setter.
+    ///
+    /// # Errors
+    /// Returns `GraphError::Property` for unknown, read-only or construct-only properties.
+    /// The caller still supplies a value of the property's declared type and range.
+    fn set_property_checked(
+        &self,
+        name: &str,
+        value: impl Into<glib::Value>,
+    ) -> Result<(), GraphError> {
+        self.check_property_writable(name)?;
+        self.set_property(name, value);
+        Ok(())
+    }
+
+    /// Deserialize against the property's ParamSpec and check post-construction writability.
+    ///
+    /// # Errors
+    /// Returns `GraphError::Property` when the name, flags or text value are refused.
+    fn set_property_from_str_checked(&self, name: &str, value: &str) -> Result<(), GraphError> {
+        let reject = |rejection| self.property_rejection(name, rejection);
+        let pspec = writable_property(self.upcast_ref::<gst::Object>(), name).map_err(reject)?;
+        let value =
+            value_from_str(&pspec, value).ok_or_else(|| reject(PropertyRejection::Unparseable))?;
+        self.set_property(name, value);
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    fn property_rejection(&self, name: &str, rejection: PropertyRejection) -> GraphError {
+        GraphError::Property {
+            factory: self.path_string().to_string(),
+            property: name.to_string(),
+            rejection,
+        }
+    }
+}
+
+impl<T: IsA<gst::Object>> CheckedPropertyExt for T {}
+
 /// Deserialize `value` for `pspec` exactly the way `set_property_from_str` would,
 /// including its `Structure`/`"NULL"` special case — but as an `Option` rather
 /// than a panic.
@@ -49,6 +116,12 @@ fn value_from_str(pspec: &glib::ParamSpec, value: &str) -> Option<glib::Value> {
 /// [`GraphError::Caps`] for an unparseable caps string.
 pub fn apply_properties(element: &gst::Element, spec: &ElementSpec) -> Result<(), GraphError> {
     for (key, value) in &spec.props {
+        let reject = |rejection| GraphError::Property {
+            factory: spec.factory.clone(),
+            property: key.clone(),
+            rejection,
+        };
+        let pspec = writable_property(element, key).map_err(reject)?;
         if key == "caps" {
             let caps = gst::Caps::from_str(value).map_err(|source| GraphError::Caps {
                 caps: value.clone(),
@@ -57,14 +130,6 @@ pub fn apply_properties(element: &gst::Element, spec: &ElementSpec) -> Result<()
             element.set_property("caps", &caps);
             continue;
         }
-        let reject = |rejection| GraphError::Property {
-            factory: spec.factory.clone(),
-            property: key.clone(),
-            rejection,
-        };
-        let pspec = element
-            .find_property(key)
-            .ok_or_else(|| reject(PropertyRejection::Unknown))?;
         let value =
             value_from_str(&pspec, value).ok_or_else(|| reject(PropertyRejection::Unparseable))?;
         element.set_property(key, value);

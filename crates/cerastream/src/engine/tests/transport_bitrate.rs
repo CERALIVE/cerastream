@@ -124,11 +124,12 @@ fn run_loop(
     bitrate_loop(
         transport,
         |kbps| {
-            set_encoder_bitrate(&encoder, "bitrate", BitrateUnit::KilobitsPerSecond, kbps);
+            set_encoder_bitrate(&encoder, "bitrate", BitrateUnit::KilobitsPerSecond, kbps)?;
             applied.push(encoder.property::<u32>("bitrate"));
             if finished(&applied) {
                 stop.store(true, Ordering::Release);
             }
+            Ok(())
         },
         runner,
         bounds,

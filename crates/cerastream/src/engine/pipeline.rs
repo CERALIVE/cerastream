@@ -12,10 +12,12 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use parking_lot::Mutex;
 
+use super::encode::property_error;
 use cerastream_bitrate::{
     AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig, LinkStats,
 };
 use cerastream_core::config::Config;
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use cerastream_core::preview::AudioLevel;
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::error::EngineError;
@@ -50,8 +52,10 @@ pub(crate) fn build_leg(
     platform: HardwareKind,
 ) -> Result<gst::Pad, EngineError> {
     let src = make("videotestsrc")?;
-    src.set_property("is-live", true);
-    src.set_property_from_str("pattern", pattern);
+    src.set_property_checked("is-live", true)
+        .map_err(property_error)?;
+    src.set_property_from_str_checked("pattern", pattern)
+        .map_err(property_error)?;
     let convert = make(if platform == HardwareKind::Rk3588 {
         "rgaconvert"
     } else {
@@ -84,7 +88,9 @@ pub(crate) fn build_leg(
             gst::PadProbeReturn::Ok
         });
     let capsfilter = make("capsfilter")?;
-    capsfilter.set_property("caps", caps);
+    capsfilter
+        .set_property_checked("caps", caps)
+        .map_err(property_error)?;
     let queue = make("queue")?;
 
     let mut chain = vec![&src, &convert];
@@ -108,7 +114,9 @@ pub(crate) fn build_leg(
     let sink_pad = switch
         .request_pad_simple("sink_%u")
         .ok_or_else(|| EngineError::Internal("fallbackswitch denied a sink pad".to_string()))?;
-    sink_pad.set_property("priority", u32::try_from(index).unwrap_or(u32::MAX));
+    sink_pad
+        .set_property_checked("priority", u32::try_from(index).unwrap_or(u32::MAX))
+        .map_err(property_error)?;
     let queue_src = queue
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("queue has no src pad".to_string()))?;
@@ -167,8 +175,12 @@ pub(crate) fn attach_appsink(
         .clone()
         .dynamic_cast::<gst_app::AppSink>()
         .map_err(|_| EngineError::Internal("program sink is not an AppSink".to_string()))?;
-    appsink.set_property("emit-signals", false);
-    appsink.set_property("sync", false);
+    appsink
+        .set_property_checked("emit-signals", false)
+        .map_err(property_error)?;
+    appsink
+        .set_property_checked("sync", false)
+        .map_err(property_error)?;
 
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
@@ -285,7 +297,7 @@ pub(crate) fn wait_switch_gap(metrics: &Arc<Mutex<SwitchMetrics>>) -> Option<f64
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bitrate_loop(
     transport: Arc<dyn Transport>,
-    mut apply_bitrate: impl FnMut(u32),
+    mut apply_bitrate: impl FnMut(u32) -> Result<(), EngineError>,
     mut runner: BalancerRunner,
     bounds: Arc<LiveBitrateBounds>,
     bus: Option<EventBus>,
@@ -329,7 +341,10 @@ pub(crate) fn bitrate_loop(
         let (input, _warnings) = stats.into_balancer_input(origin.elapsed().as_millis() as u64);
         let out = runner.step(&input);
         let target_kbps = floor_bitrate_kbps((out.new_bitrate / 1000).max(0) as u32, min_kbps);
-        apply_bitrate(target_kbps);
+        if let Err(error) = apply_bitrate(target_kbps) {
+            eprintln!("bitrate control disabled: {error}");
+            break;
+        }
 
         if now.duration_since(last_pub) >= Duration::from_millis(1000) {
             last_pub = now;

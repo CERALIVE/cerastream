@@ -60,7 +60,7 @@ fn hardware_shape_recovers_and_locks_idle_subtree_without_blocking_program() {
     assert!(pipeline.by_name("preview_convert").is_none());
     let mut leg = PreviewLeg::from_pipeline(pipeline).expect("hardware preview must recover");
     // When the recovered leg is idled before parent startup.
-    leg.deactivate();
+    leg.deactivate().expect("writable preview valve");
     for name in [
         "preview_q",
         "preview_scale",
@@ -100,7 +100,7 @@ fn software_shape_keeps_its_converter_in_the_idle_gate() {
     let realized = fixture(PreviewEncode::default());
     let pipeline = realized.pipeline();
     let mut leg = PreviewLeg::from_pipeline(pipeline).unwrap();
-    leg.deactivate();
+    leg.deactivate().expect("writable preview valve");
     let convert = pipeline.by_name("preview_convert").unwrap();
     assert!(convert.is_locked_state());
     assert_eq!(convert.current_state(), gst::State::Null);

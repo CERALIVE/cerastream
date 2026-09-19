@@ -59,7 +59,6 @@ impl Engine {
             if let Some(session) = inner.session.as_mut() {
                 if let Some(encoder) = session.encoder.clone() {
                     if let Some(bounds) = proposed {
-                        session.bounds.set(bounds);
                         // An explicit ceiling is applied as the new target, as it
                         // always was; a min-only update must not jump the encode to
                         // the ceiling, so it re-floors whatever the loop last wrote.
@@ -77,7 +76,8 @@ impl Engine {
                             session.bitrate_property,
                             session.bitrate_unit,
                             floor_bitrate_kbps(target, bounds.min_kbps),
-                        );
+                        )?;
+                        session.bounds.set(bounds);
                     }
                     bitrate_control = Some(BitrateControl::Encoder);
                 } else {
@@ -106,7 +106,7 @@ impl Engine {
                 let clamped = clamp_audio_delay_ms(*delay_ms);
                 let inner = self.inner.lock();
                 if let Some(session) = inner.session.as_ref() {
-                    set_audio_delay(&session.pipeline, clamped);
+                    set_audio_delay(&session.pipeline, clamped)?;
                 }
                 *delay_ms = clamped;
             }

@@ -20,6 +20,8 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use super::super::encode::property_error;
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
@@ -107,8 +109,10 @@ fn build_audio_probe_pipeline(
     let src =
         source_factory(&source_spec).map_err(|_| audio_device_unavailable(backend, device))?;
     let sink = make("fakesink")?;
-    sink.set_property("sync", false);
-    sink.set_property("async", false);
+    sink.set_property_checked("sync", false)
+        .map_err(property_error)?;
+    sink.set_property_checked("async", false)
+        .map_err(property_error)?;
 
     match backend {
         AudioBackend::Alsa => {
@@ -124,7 +128,9 @@ fn build_audio_probe_pipeline(
             let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS).map_err(|e| {
                 EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}"))
             })?;
-            capsfilter.set_property("caps", &caps);
+            capsfilter
+                .set_property_checked("caps", &caps)
+                .map_err(property_error)?;
             pipeline
                 .add_many([&src, &convert, &resample, &capsfilter, &sink])
                 .map_err(|e| EngineError::Internal(format!("add audio probe: {e}")))?;

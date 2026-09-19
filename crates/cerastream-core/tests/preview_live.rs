@@ -273,7 +273,7 @@ fn preview_idle_return_and_program_isolation() {
     }
 
     // Idle BEFORE PLAYING ⇒ the preview encoder never enters PLAYING.
-    leg.deactivate();
+    leg.deactivate().expect("writable preview valve");
     pipeline.set_state(gst::State::Playing).expect("PLAYING");
 
     // Let the program reach steady state, then sample the idle window.
@@ -292,7 +292,7 @@ fn preview_idle_return_and_program_isolation() {
     );
 
     // Activate the leg (a session starts) and sample the active window.
-    leg.activate();
+    leg.activate().expect("writable preview valve");
     std::thread::sleep(Duration::from_millis(700));
     let active_state = leg.encoder_state();
     let on = measure(&program_count, secs);
@@ -309,7 +309,7 @@ fn preview_idle_return_and_program_isolation() {
     );
 
     // Stop the session: the leg returns to idle.
-    leg.deactivate();
+    leg.deactivate().expect("writable preview valve");
     std::thread::sleep(Duration::from_millis(500));
     let returned_state = leg.encoder_state();
     assert_ne!(

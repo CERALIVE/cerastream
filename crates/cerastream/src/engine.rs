@@ -24,6 +24,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
@@ -839,9 +840,6 @@ impl EngineControl for Engine {
             .encoder
             .clone()
             .expect("transcode session has an encoder");
-        session
-            .bounds
-            .set(BitrateBounds::new(live.min_kbps, params.max_bitrate));
         // Cap the running encode down to the new ceiling, then floor it so a stale
         // 0/sub-floor encoder value is never written back as a 0 bitrate. Read back
         // through the encoder's HAL-resolved property name and unit.
@@ -853,7 +851,10 @@ impl EngineControl for Engine {
             session.bitrate_property,
             session.bitrate_unit,
             target_kbps,
-        );
+        )?;
+        session
+            .bounds
+            .set(BitrateBounds::new(live.min_kbps, params.max_bitrate));
         drop(inner);
 
         self.publish(Event::Bitrate {
@@ -932,16 +933,19 @@ impl EngineControl for Engine {
                 .switch_target_pad(&params.input_id)
                 .cloned()
                 .ok_or_else(|| EngineError::DeviceNotFound(params.input_id.clone()))?;
-            session
-                .switch_engine
+            let mut next_switch = session.switch_engine.clone();
+            next_switch
                 .switch_to(&params.input_id)
                 .map_err(|e| EngineError::Internal(format!("switch: {e}")))?;
             {
                 let mut m = session.metrics.lock();
                 let pre = m.last_buffer.unwrap_or_else(Instant::now);
+                switch
+                    .set_property_checked("active-pad", &pad)
+                    .map_err(encode::property_error)?;
                 m.pending = Some((params.input_id.clone(), pre));
             }
-            switch.set_property("active-pad", &pad);
+            session.switch_engine = next_switch;
             session.active = params.input_id.clone();
             session.note_operator_switch(&params.input_id);
             Arc::clone(&session.metrics)

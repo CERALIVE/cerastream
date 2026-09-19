@@ -2093,13 +2093,13 @@ fn audio_delay_sets_ts_offset_and_clamps_on_a_delay() {
         .expect("identity");
     pipeline.add(&a_delay).expect("add a_delay");
 
-    super::set_audio_delay(&pipeline, 120);
+    super::set_audio_delay(&pipeline, 120).expect("audio delay");
     assert_eq!(a_delay.property::<i64>("ts-offset"), 120 * 1_000_000);
 
     let max = cerastream_ipc::constants::AUDIO_DELAY_MAX_MS;
     let clamped = super::clamp_audio_delay_ms(max + 5_000);
     assert_eq!(clamped, max);
-    super::set_audio_delay(&pipeline, clamped);
+    super::set_audio_delay(&pipeline, clamped).expect("audio delay");
     assert_eq!(
         a_delay.property::<i64>("ts-offset"),
         i64::from(max) * 1_000_000
@@ -2110,7 +2110,7 @@ fn audio_delay_sets_ts_offset_and_clamps_on_a_delay() {
 fn audio_delay_is_a_noop_without_a_delay_element() {
     gstreamer::init().expect("gst init");
     let pipeline = gstreamer::Pipeline::new();
-    super::set_audio_delay(&pipeline, 120);
+    super::set_audio_delay(&pipeline, 120).expect("absent delay is a no-op");
 }
 
 #[tokio::test]
@@ -2645,14 +2645,14 @@ fn audio_delay_signed_sets_ts_offset_and_clamps() {
         .expect("identity");
     pipeline.add(&a_delay).expect("add a_delay");
 
-    super::set_audio_delay_signed(&pipeline, -120);
+    super::set_audio_delay_signed(&pipeline, -120).expect("signed delay");
     assert_eq!(a_delay.property::<i64>("ts-offset"), -120 * 1_000_000);
 
     let max = i32::try_from(cerastream_ipc::constants::AUDIO_DELAY_MAX_MS).unwrap();
 
     let over = super::clamp_audio_delay_ms_signed(999_999);
     assert_eq!(over, max);
-    super::set_audio_delay_signed(&pipeline, over);
+    super::set_audio_delay_signed(&pipeline, over).expect("signed delay");
     assert_eq!(
         a_delay.property::<i64>("ts-offset"),
         i64::from(max) * 1_000_000
@@ -2766,7 +2766,10 @@ fn bitrate_loop_never_sets_encoder_below_floor() {
     let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
     let spy = {
         let seen = Arc::clone(&seen);
-        move |kbps: u32| seen.lock().unwrap().push(kbps)
+        move |kbps: u32| {
+            seen.lock().unwrap().push(kbps);
+            Ok(())
+        }
     };
 
     let transport: Arc<dyn Transport> = Arc::new(StubTransport);
