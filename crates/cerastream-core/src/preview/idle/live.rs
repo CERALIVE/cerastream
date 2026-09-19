@@ -10,6 +10,7 @@ use std::time::Duration;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use parking_lot::Mutex;
 
 use crate::graph::spec::GraphSpec;
 use crate::graph::{GraphError, RealizedGraph};
@@ -36,6 +37,44 @@ pub enum PlayOutcome {
 pub struct IdlePreviewPipeline {
     realized: RealizedGraph,
     mse_muxer: Option<IdleMseMuxer>,
+    cleanup: Mutex<Cleanup>,
+}
+
+#[derive(Default)]
+enum Cleanup {
+    #[default]
+    Active,
+    InFlight(Box<CleanupWorker>),
+    Finished(bool),
+}
+
+struct CleanupWorker {
+    done: std::sync::mpsc::Receiver<bool>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl Cleanup {
+    fn wait(&mut self, timeout: Option<Duration>) -> bool {
+        let result = match self {
+            Self::Active => return false,
+            Self::Finished(reached) => return *reached,
+            Self::InFlight(pending) => match timeout {
+                Some(bound) => match pending.done.recv_timeout(bound) {
+                    Ok(reached) => reached,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
+                },
+                None => pending.done.recv().unwrap_or(false),
+            },
+        };
+        let pending = std::mem::replace(self, Self::Finished(false));
+        if let Self::InFlight(pending) = pending {
+            let joined = pending.worker.join().is_ok();
+            *self = Self::Finished(result && joined);
+            return result && joined;
+        }
+        false
+    }
 }
 
 impl IdlePreviewPipeline {
@@ -50,6 +89,7 @@ impl IdlePreviewPipeline {
         Ok(Self {
             realized: RealizedGraph::realize(spec)?,
             mse_muxer: None,
+            cleanup: Mutex::default(),
         })
     }
 
@@ -80,6 +120,11 @@ impl IdlePreviewPipeline {
     /// # Errors
     /// [`gst::StateChangeError`] if the state change is rejected outright.
     pub fn play(&self) -> Result<(), gst::StateChangeError> {
+        let mut cleanup = self.cleanup.lock();
+        match *cleanup {
+            Cleanup::InFlight(_) => return Err(gst::StateChangeError),
+            Cleanup::Active | Cleanup::Finished(_) => *cleanup = Cleanup::Active,
+        }
         self.realized.pipeline().set_state(gst::State::Playing)?;
         Ok(())
     }
@@ -94,7 +139,10 @@ impl IdlePreviewPipeline {
     #[must_use]
     pub fn play_bounded(&self, timeout: Duration) -> PlayOutcome {
         let pipeline = self.realized.pipeline();
-        let set = pipeline.set_state(gst::State::Playing);
+        let set = self.play();
+        if set.is_err() {
+            return self.first_bus_error().unwrap_or(PlayOutcome::Failed);
+        }
         let clock =
             gst::ClockTime::from_nseconds(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX));
         let (res, current, _pending) = pipeline.state(clock);
@@ -135,31 +183,52 @@ impl IdlePreviewPipeline {
         if let Some(muxer) = &self.mse_muxer {
             muxer.stop();
         }
-        let _ = self.realized.pipeline().set_state(gst::State::Null);
+        let mut cleanup = self.cleanup.lock();
+        match *cleanup {
+            Cleanup::Active => {
+                let pipeline = self.realized.pipeline();
+                *cleanup = Cleanup::Finished(
+                    pipeline.set_state(gst::State::Null).is_ok()
+                        && pipeline.current_state() == gst::State::Null,
+                );
+            }
+            Cleanup::InFlight(_) => {
+                let _ = cleanup.wait(None);
+            }
+            Cleanup::Finished(_) => {}
+        }
     }
 
     /// Suspend the pipeline to NULL with a bounded join, returning `true` only
     /// if it reached NULL (device released) within `timeout`. The NULL
     /// transition can block on a wedged v4l2 close, so it runs on a scratch
-    /// thread joined with a deadline — on timeout the engine fails the capture
+    /// worker with a deadline — on timeout the engine fails the capture
     /// handoff closed rather than racing the program graph into an `EBUSY`
     /// (Todo 10 item 6: bounded-NULL fail-closed).
     ///
-    /// Also the DROP path: a discarded pipeline whose device vanished must not block
-    /// the engine's supervision thread; a timed-out scratch thread still reaches NULL.
+    /// Retries and Drop wait on the SAME worker, never another NULL request.
+    /// Completion releases its pipeline clone and joins the worker. On timeout,
+    /// Drop may detach that one worker: a native driver call cannot be cancelled
+    /// safely, so its reference lives until the call returns (possibly never).
     #[must_use]
     pub fn stop_bounded(&self, timeout: Duration) -> bool {
         if let Some(muxer) = &self.mse_muxer {
             muxer.stop();
         }
-        let pipeline = self.realized.pipeline().clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let reached = pipeline.set_state(gst::State::Null).is_ok()
-                && pipeline.current_state() == gst::State::Null;
-            let _ = tx.send(reached);
-        });
-        matches!(rx.recv_timeout(timeout), Ok(true))
+        let mut cleanup = self.cleanup.lock();
+        if matches!(*cleanup, Cleanup::Active) {
+            let pipeline = self.realized.pipeline().clone();
+            let (tx, done) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let reached = pipeline.set_state(gst::State::Null).is_ok()
+                    && pipeline.current_state() == gst::State::Null;
+                // The acknowledgement covers ownership, not just the state write.
+                drop(pipeline);
+                let _ = tx.send(reached);
+            });
+            *cleanup = Cleanup::InFlight(Box::new(CleanupWorker { done, worker }));
+        }
+        cleanup.wait(Some(timeout))
     }
 }
 

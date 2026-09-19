@@ -156,6 +156,12 @@ same code path a board with a mismatched plugin package takes. No mocks.
 
 ## 6. Idle preview lease
 
+Cleanup acknowledgement now includes releasing the worker's pipeline clone and
+joining the completed worker. A timeout retains the same cleanup request for a
+retry, not another NULL thread. The existing fail-closed handoff remains; no
+bounded in-process operation can cancel a permanently wedged native driver call.
+See [C3 ownership evidence and limits](idle-preview-cleanup.md).
+
 On RK3588 the idle pipeline uses the same HAL descriptor and `mpph264enc` property
 set as the live branch. `SharedPreviewLeg::enter_session` claims session mode first,
 then drives the idle pipeline to NULL and waits for the bounded acknowledgement
