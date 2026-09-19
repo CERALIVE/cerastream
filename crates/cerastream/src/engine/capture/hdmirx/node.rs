@@ -193,44 +193,73 @@ impl SourceChanges {
                 return Ok(pending.swap(false, std::sync::atomic::Ordering::SeqCst))
             }
         };
-        let mut changed = false;
-        for _ in 0..32 {
-            let mut event = Event {
-                kind: 0,
-                payload: [0; 8],
-                pending: 0,
-                sequence: 0,
-                timestamp: libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                },
-                id: 0,
-                reserved: [0; 8],
-            };
-            // SAFETY: [Category 8 — FFI] exact initialized native v4l2_event
-            // layout and ioctl size; O_NONBLOCK bounds the call, self owns its fd.
-            let result = unsafe {
-                libc::ioctl(
-                    file.as_raw_fd(),
-                    request(2, size_of::<Event>(), 89),
-                    &mut event,
-                )
-            };
-            if result < 0 {
-                let error = std::io::Error::last_os_error();
-                return if error.kind() == std::io::ErrorKind::WouldBlock {
-                    Ok(changed)
-                } else {
-                    Err(error)
-                };
-            }
-            changed |= event.kind == 5;
-            if event.pending == 0 {
-                break;
-            }
-        }
-        Ok(changed)
+        drain_changed(|event| dqevent(file, event))
     }
+}
+
+fn dqevent(file: &File, event: &mut Event) -> std::io::Result<()> {
+    // SAFETY: [Category 8 — FFI] exact initialized native v4l2_event
+    // layout and ioctl size; O_NONBLOCK bounds the call, self owns its fd.
+    let result =
+        unsafe { libc::ioctl(file.as_raw_fd(), request(2, size_of::<Event>(), 89), event) };
+    if result < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// The kernel's "nothing queued right now" answer to a NON-BLOCKING `VIDIOC_DQEVENT`.
+///
+/// `EWOULDBLOCK`/`EAGAIN` is the answer every other non-blocking V4L2 call gives and
+/// the only one this drain used to accept. The event queue does not use it:
+/// `drivers/media/v4l2-core/v4l2-event.c::__v4l2_event_dequeue()` opens with
+/// `if (list_empty(&fh->available)) return -ENOENT;`, and `v4l2_event_dequeue()`'s own
+/// blocking wrapper loops `while (ret == -ENOENT)` around it — which is what proves
+/// `-ENOENT` is the benign empty-queue answer rather than a fault. Treating it as fatal
+/// retired the source-change watch on the FIRST poll of every session (303 retirements
+/// over three days of production journals on a released build), so the
+/// `V4L2_EVENT_SOURCE_CHANGE` budget reset that wakes HDMI recovery on cable return
+/// never fired.
+///
+/// Scope: this is asked ONLY of an error from the `VIDIOC_DQEVENT` ioctl above, on an
+/// fd this type already opened and owns. It is not a general `ENOENT` classifier — a
+/// device that genuinely disappears out from under an open fd answers `ENODEV`, and
+/// `subscribe`'s own `open`/`VIDIOC_SUBSCRIBE_EVENT` failures never reach here.
+fn dqevent_queue_empty(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock || error.raw_os_error() == Some(libc::ENOENT)
+}
+
+fn drain_changed(
+    mut dequeue: impl FnMut(&mut Event) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let mut changed = false;
+    for _ in 0..32 {
+        let mut event = Event {
+            kind: 0,
+            payload: [0; 8],
+            pending: 0,
+            sequence: 0,
+            timestamp: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            id: 0,
+            reserved: [0; 8],
+        };
+        if let Err(error) = dequeue(&mut event) {
+            return if dqevent_queue_empty(&error) {
+                Ok(changed)
+            } else {
+                Err(error)
+            };
+        }
+        changed |= event.kind == 5;
+        if event.pending == 0 {
+            break;
+        }
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -416,5 +445,112 @@ mod tests {
         let watch = SourceChanges::Mock(std::sync::atomic::AtomicBool::new(true));
         assert!(watch.take_changed().unwrap());
         assert!(!watch.take_changed().unwrap());
+    }
+
+    fn stub_dqevent(
+        answers: Vec<std::io::Result<(u32, u32)>>,
+    ) -> (
+        impl FnMut(&mut Event) -> std::io::Result<()>,
+        std::rc::Rc<std::cell::Cell<usize>>,
+    ) {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = std::rc::Rc::clone(&calls);
+        let mut answers = answers.into_iter();
+        let dequeue = move |event: &mut Event| {
+            counter.set(counter.get() + 1);
+            match answers
+                .next()
+                .unwrap_or_else(|| Err(std::io::Error::from_raw_os_error(libc::ENOENT)))
+            {
+                Ok((kind, pending)) => {
+                    event.kind = kind;
+                    event.pending = pending;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        };
+        (dequeue, calls)
+    }
+
+    #[test]
+    fn an_empty_event_queue_answers_enoent_and_the_watch_keeps_polling() {
+        // Given the kernel's non-blocking empty-queue answer on the first poll of a session.
+        let (dequeue, calls) =
+            stub_dqevent(vec![Err(std::io::Error::from_raw_os_error(libc::ENOENT))]);
+        // When the production drain classifies it.
+        let outcome = drain_changed(dequeue);
+        // Then nothing changed, nothing is retired, and the ioctl really was attempted.
+        assert!(!outcome.expect("an empty event queue is not a fault"));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn the_historical_wouldblock_empty_answer_is_still_accepted() {
+        // Given a driver that reports the conventional non-blocking empty answer.
+        let (dequeue, _) = stub_dqevent(vec![Err(std::io::Error::from_raw_os_error(libc::EAGAIN))]);
+        // When the production drain classifies it.
+        let outcome = drain_changed(dequeue);
+        // Then the pre-existing contract is unchanged.
+        assert!(!outcome.expect("EAGAIN remains the benign empty answer"));
+    }
+
+    #[test]
+    fn a_real_source_change_is_still_dequeued_and_reported() {
+        // Given a queued V4L2_EVENT_SOURCE_CHANGE followed by the empty-queue answer.
+        let (dequeue, calls) = stub_dqevent(vec![
+            Ok((5, 1)),
+            Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+        ]);
+        // When the production drain reads it.
+        let outcome = drain_changed(dequeue);
+        // Then the event is reported and the drain continued past it to empty.
+        assert!(outcome.expect("a queued event is not a fault"));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn an_unrelated_event_ahead_of_a_source_change_does_not_hide_it() {
+        // Given an unrelated event queued ahead of the source change.
+        let (dequeue, _) = stub_dqevent(vec![Ok((3, 1)), Ok((5, 0))]);
+        // When the production drain reads the queue.
+        let outcome = drain_changed(dequeue);
+        // Then the source change is still reported.
+        assert!(outcome.expect("draining past an unrelated event is not a fault"));
+    }
+
+    #[test]
+    fn a_genuinely_fatal_dequeue_failure_still_retires_the_watch() {
+        // Given failures that are real faults rather than an empty queue.
+        for errno in [libc::ENODEV, libc::EBADF, libc::EINVAL, libc::EIO] {
+            let (dequeue, _) = stub_dqevent(vec![Err(std::io::Error::from_raw_os_error(errno))]);
+            // When the production drain classifies each one.
+            let outcome = drain_changed(dequeue);
+            // Then the ENOENT allowance has not swallowed it.
+            assert_eq!(
+                outcome
+                    .expect_err("a real fault must retire the watch")
+                    .raw_os_error(),
+                Some(errno)
+            );
+        }
+    }
+
+    #[test]
+    fn a_fatal_failure_after_a_source_change_still_retires_the_watch() {
+        // Given a queued source change followed by a real fault.
+        let (dequeue, _) = stub_dqevent(vec![
+            Ok((5, 1)),
+            Err(std::io::Error::from_raw_os_error(libc::ENODEV)),
+        ]);
+        // When the production drain reads the queue.
+        let outcome = drain_changed(dequeue);
+        // Then the fault wins over the already-seen event.
+        assert_eq!(
+            outcome
+                .expect_err("a real fault must retire the watch")
+                .raw_os_error(),
+            Some(libc::ENODEV)
+        );
     }
 }

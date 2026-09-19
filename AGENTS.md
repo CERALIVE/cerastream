@@ -1124,6 +1124,34 @@ their typed causes. Unpublished schema 0.17.0 gains `unsupported-format`,
 Tests: `engine/tests/hdmirx_formats.rs`. Full limits and follow-up:
 `docs/notes/hdmirx-negotiation.md`.
 
+**That trigger never fired on a board, because an empty V4L2 event queue answers
+`-ENOENT` and not `EWOULDBLOCK` (2026-09-19).** `SourceChanges::take_changed`
+accepted only `ErrorKind::WouldBlock` as "nothing pending" and returned `Err` for
+everything else, and `reconcile_source_changes` retires a watch on `Err`. But a
+non-blocking `VIDIOC_DQEVENT` against an empty queue answers `-ENOENT`:
+`drivers/media/v4l2-core/v4l2-event.c::__v4l2_event_dequeue()` opens with
+`if (list_empty(&fh->available)) return -ENOENT;`, and `v4l2_event_dequeue()`'s own
+blocking wrapper loops `while (ret == -ENOENT)` around it — which is what makes
+`-ENOENT` the benign empty answer rather than a fault. The subscription always
+succeeded (`subscription unavailable` count over three days: 0); it was the FIRST
+`VIDIOC_DQEVENT` of every session that killed the watch, seconds after start, and
+production journals from a released build carry **303 such retirements over three
+days**, including during the original physical-unplug reproduction. `-ENOENT` is now
+accepted alongside `WouldBlock`, scoped to an error from that one ioctl on an fd the
+type already owns — a device that genuinely vanishes under an open fd answers
+`ENODEV`, and `subscribe`'s own failures never reach the drain, so a real fault still
+retires the watch. **What this restores, and what it does not:** with the watch dead
+a returning cable could not reset the receiver's attempt budget, so recovery rested
+entirely on the rejoin loop under `REBIND_ATTEMPT_BUDGET = 5` — roughly 1-3.5 s of
+cable-out time at the 200 ms tick and 500 ms probe timeout, and the HDMI-RX node never
+leaves the registry on signal loss so every tick burns an attempt. A realistic camera
+swap outlasted that and left the primary permanently degraded. It does NOT make the
+stream keep producing output DURING the swap; secondary-only fallback while the primary
+is absent is a separate, larger change. Host-verified against a stubbed ioctl layer
+with a non-vacuity control (`ENODEV`/`EBADF`/`EINVAL`/`EIO` still retire); no board ran
+this fix. Tests: `engine/capture/hdmirx/node.rs`; record:
+[`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md).
+
 The island's first-party `rgaconvert` is the sole capture converter. Selection
 uses `graph::properties::preflight_element`, including its NULL→READY transition, so
 factory registration alone never claims librga availability: the element's own
