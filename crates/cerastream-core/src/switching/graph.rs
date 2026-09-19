@@ -28,6 +28,7 @@ use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
 use super::state::SwitchError;
+use crate::graph::properties::CheckedPropertyExt;
 use crate::graph::GraphError;
 
 /// Default normalized output caps every leg is reconciled to.
@@ -137,13 +138,15 @@ impl SwitchGraph {
             let mut m = self.metrics.lock();
             let pre = m.last_buffer.unwrap_or_else(Instant::now);
             let index = m.samples.len();
+            self.switch
+                .set_property_checked("active-pad", &leg.sink_pad)
+                .map_err(|error| SwitchError::Property(error.to_string()))?;
             m.pending = Some(Pending {
                 index,
                 target: id.to_string(),
                 pre,
             });
         }
-        self.switch.set_property("active-pad", &leg.sink_pad);
         Ok(())
     }
 
@@ -262,8 +265,8 @@ impl SwitchGraphBuilder {
     /// `videotestsrc` cannot be built.
     pub fn add_test_pattern(self, id: &str, pattern: &str) -> Result<Self, GraphError> {
         let src = make("videotestsrc")?;
-        src.set_property("is-live", true);
-        src.set_property_from_str("pattern", pattern);
+        src.set_property_checked("is-live", true)?;
+        src.set_property_from_str_checked("pattern", pattern)?;
         Ok(self.add_leg(id, src))
     }
 
@@ -281,8 +284,8 @@ impl SwitchGraphBuilder {
 
         let pipeline = gst::Pipeline::new();
         let switch = make("fallbackswitch")?;
-        switch.set_property("auto-switch", false);
-        switch.set_property("timeout", self.timeout_ns);
+        switch.set_property_checked("auto-switch", false)?;
+        switch.set_property_checked("timeout", self.timeout_ns)?;
         pipeline
             .add(&switch)
             .map_err(|e| GraphError::Unsupported(format!("add fallbackswitch: {e}")))?;
@@ -298,7 +301,7 @@ impl SwitchGraphBuilder {
         build_terminal(&pipeline, &switch, self.with_encoder, &metrics)?;
 
         // Default the program to the first (highest-priority) leg.
-        switch.set_property("active-pad", &legs[0].sink_pad);
+        switch.set_property_checked("active-pad", &legs[0].sink_pad)?;
 
         Ok(SwitchGraph {
             pipeline,
@@ -396,7 +399,7 @@ fn build_leg(
     let rate = make("videorate")?;
     let capsfilter = make("capsfilter")?;
     let caps = gst::Caps::from_str_checked(output_caps)?;
-    capsfilter.set_property("caps", &caps);
+    capsfilter.set_property_checked("caps", &caps)?;
     let queue = make("queue")?;
 
     let chain = [&head, &convert, &scale, &rate, &capsfilter, &queue];
@@ -414,7 +417,7 @@ fn build_leg(
     let sink_pad = switch
         .request_pad_simple("sink_%u")
         .ok_or_else(|| GraphError::Unsupported("fallbackswitch denied a sink pad".into()))?;
-    sink_pad.set_property("priority", u32::try_from(index).unwrap_or(u32::MAX));
+    sink_pad.set_property_checked("priority", u32::try_from(index).unwrap_or(u32::MAX))?;
     let queue_src = queue
         .static_pad("src")
         .ok_or_else(|| GraphError::Unsupported("queue has no src pad".into()))?;
@@ -476,9 +479,9 @@ fn build_terminal(
     let mut tail = queue;
     if with_encoder {
         let enc = make("x264enc")?;
-        enc.set_property_from_str("speed-preset", "superfast");
-        enc.set_property_from_str("tune", "zerolatency");
-        enc.set_property("key-int-max", 30u32);
+        enc.set_property_from_str_checked("speed-preset", "superfast")?;
+        enc.set_property_from_str_checked("tune", "zerolatency")?;
+        enc.set_property_checked("key-int-max", 30u32)?;
         let parse = make("h264parse")?;
         for e in [&enc, &parse] {
             pipeline
@@ -491,8 +494,8 @@ fn build_terminal(
     }
 
     let sink = make("fakesink")?;
-    sink.set_property("sync", false);
-    sink.set_property("async", false);
+    sink.set_property_checked("sync", false)?;
+    sink.set_property_checked("async", false)?;
     pipeline
         .add(&sink)
         .map_err(|e| GraphError::Unsupported(format!("add fakesink: {e}")))?;

@@ -205,6 +205,8 @@ pub const LEGAL_TRANSITIONS: [(SourceState, Trigger, SourceState); 12] = [
 /// Errors raised by the switching state machine and engine.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SwitchError {
+    #[error("switch property rejected: {0}")]
+    Property(String),
     /// A `(state, trigger)` pair that is not one of the twelve legal edges.
     #[error("illegal transition: {trigger} is not valid from {state}")]
     IllegalTransition {
