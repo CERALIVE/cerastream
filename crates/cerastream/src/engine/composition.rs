@@ -30,6 +30,11 @@ pub(super) const COMPOSITOR_FACTORY: &str = "rgacompositor";
 pub(super) const PRIMARY_PAD_INDEX: u32 = 0;
 pub(super) const SECONDARY_PAD_INDEX: u32 = 1;
 
+/// The accumulator format, shared by the PRIMARY leg's pad caps and the pinned
+/// program output so the two cannot drift apart.
+pub(super) const COMPOSITOR_PIXEL_FORMAT: &str = "NV12";
+pub(super) const SECONDARY_PIXEL_FORMAT: &str = "BGRA";
+
 #[derive(Debug, Clone)]
 pub(super) struct CompositionSelection {
     pub(super) primary: DiscoveredDevice,

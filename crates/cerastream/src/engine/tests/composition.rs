@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::config::Config;
 use cerastream_core::graph::{
-    self, AudioCodec, EncodeSpec, LegNormalization, Overrides, PlatformProfile, SourceKind,
-    VideoCodec,
+    self, AudioCodec, EncodeSpec, Framerate, LegNormalization, Overrides, PlatformProfile,
+    Resolution, SourceKind, VideoCodec,
 };
 use cerastream_core::sources::{
     CapsSummary, DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec,
@@ -24,7 +24,7 @@ use super::composition::{
     apply_live_change_with, available_with, composition_caps, validate_request_with,
     CompositionProperty,
 };
-use super::{advertised_features, build_composition_tail_spec, Engine};
+use super::{advertised_features, build_composition_tail_spec, build_encode_tail_spec, Engine};
 
 struct StubTransport;
 
@@ -132,8 +132,13 @@ fn composition_session_graph_has_two_normalized_legs_and_the_unchanged_encode_ta
     .expect("RK3588 H.264 base graph");
 
     // When composition selects the input element for the existing encode tail,
-    let tail = build_composition_tail_spec(&base, VideoCodec::H264, CompositionLayout::PipTopRight)
-        .expect("composition encode tail");
+    let tail = build_composition_tail_spec(
+        &base,
+        VideoCodec::H264,
+        CompositionLayout::PipTopRight,
+        &overrides,
+    )
+    .expect("composition encode tail");
 
     // Then both capture legs keep the shared builder and meet rgacompositor's real pad caps,
     for (leg, format) in [(&primary, "NV12"), (&secondary, "BGRA")] {
@@ -145,7 +150,8 @@ fn composition_session_graph_has_two_normalized_legs_and_the_unchanged_encode_ta
                 .is_some_and(|caps| caps.contains("memory:DMABuf") && caps.contains(format))
         }));
     }
-    // and the compositor's output feeds the same queue -> encoder -> parser -> mux -> appsink tail.
+    // and the compositor's output is pinned before it feeds the same
+    // queue -> encoder -> parser -> mux -> appsink tail.
     assert_eq!(tail.elements[0].factory, "rgacompositor");
     assert_eq!(tail.elements[0].prop_value("layout"), Some("pip-top-right"));
     assert_eq!(
@@ -155,9 +161,154 @@ fn composition_session_graph_has_two_normalized_legs_and_the_unchanged_encode_ta
             .collect::<Vec<_>>(),
         [
             "rgacompositor",
+            "capsfilter",
             "queue",
             "mpph264enc",
             "h264parse",
+            "mpegtsmux",
+            "appsink",
+        ]
+    );
+}
+
+fn composition_tail_for(overrides: &Overrides) -> graph::GraphSpec {
+    let base = graph::build(
+        PlatformProfile::Rk3588,
+        SourceKind::TestPattern,
+        EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+        overrides,
+    )
+    .expect("RK3588 H.265 base graph");
+    build_composition_tail_spec(
+        &base,
+        VideoCodec::H265,
+        CompositionLayout::PipTopRight,
+        overrides,
+    )
+    .expect("composition encode tail")
+}
+
+fn pinned_program_caps(tail: &graph::GraphSpec) -> String {
+    let compositor = tail
+        .elements
+        .iter()
+        .position(|element| element.factory == "rgacompositor")
+        .expect("compositor in the composition tail");
+    let pinned = tail
+        .links
+        .iter()
+        .find(|link| link.from == compositor)
+        .expect("the compositor is linked downstream")
+        .to;
+    let element = &tail.elements[pinned];
+    assert_eq!(
+        element.factory, "capsfilter",
+        "the compositor must feed a capsfilter, not {}",
+        element.factory
+    );
+    element
+        .prop_value("caps")
+        .expect("the pin carries caps")
+        .to_string()
+}
+
+#[test]
+fn the_compositor_output_is_pinned_to_the_session_geometry() {
+    // Given a 1920x1080@30 composition session,
+    let overrides = Overrides {
+        resolution: Some(Resolution::P1080),
+        framerate: Some(Framerate::F30),
+        ..Overrides::default()
+    };
+
+    // When the composition encode tail is assembled,
+    let tail = composition_tail_for(&overrides);
+
+    // Then rgacompositor's own output carries the session geometry, so the
+    // aggregator cannot fixate down to its 96x64 pad-template minimum and hand
+    // the VEPU580 a frame size its H.265 task never completes on.
+    let caps = pinned_program_caps(&tail);
+    assert!(caps.contains("width=1920"), "{caps}");
+    assert!(caps.contains("height=1080"), "{caps}");
+    assert!(caps.contains("framerate=30/1"), "{caps}");
+    assert!(caps.contains("format=NV12"), "{caps}");
+    assert!(caps.contains("memory:DMABuf"), "{caps}");
+}
+
+#[test]
+fn the_pinned_program_caps_follow_the_requested_geometry() {
+    // Given two different requested geometries,
+    let hd = Overrides {
+        resolution: Some(Resolution::P1080),
+        framerate: Some(Framerate::F30),
+        ..Overrides::default()
+    };
+    let sd = Overrides {
+        resolution: Some(Resolution::P720),
+        framerate: Some(Framerate::F60),
+        ..Overrides::default()
+    };
+
+    // When each composition tail is assembled,
+    let hd_caps = pinned_program_caps(&composition_tail_for(&hd));
+    let sd_caps = pinned_program_caps(&composition_tail_for(&sd));
+
+    // Then the pin tracks the request rather than a baked constant.
+    assert_ne!(hd_caps, sd_caps);
+    assert!(sd_caps.contains("width=1280"), "{sd_caps}");
+    assert!(sd_caps.contains("height=720"), "{sd_caps}");
+    assert!(sd_caps.contains("framerate=60/1"), "{sd_caps}");
+}
+
+#[test]
+fn the_pinned_program_caps_are_the_primary_legs_own_caps() {
+    // Given a composition session,
+    let overrides = Overrides {
+        resolution: Some(Resolution::P1080),
+        framerate: Some(Framerate::F30),
+        ..Overrides::default()
+    };
+
+    // When the program pin and the primary leg caps are both derived,
+    let pinned = pinned_program_caps(&composition_tail_for(&overrides));
+
+    // Then they are byte-identical: the compositor's accumulator and its output
+    // are one surface, and a drift between them is a renegotiation per frame.
+    assert_eq!(pinned, composition_caps(&overrides, "NV12"));
+}
+
+#[test]
+fn the_switching_tail_pins_nothing_between_the_switch_and_the_encoder() {
+    // Given the same requested geometry on the switching path,
+    let overrides = Overrides {
+        resolution: Some(Resolution::P1080),
+        framerate: Some(Framerate::F30),
+        ..Overrides::default()
+    };
+    let base = graph::build(
+        PlatformProfile::Rk3588,
+        SourceKind::TestPattern,
+        EncodeSpec::new(VideoCodec::H265, AudioCodec::Aac),
+        &overrides,
+    )
+    .expect("RK3588 H.265 base graph");
+
+    // When the switching encode tail is assembled,
+    let tail = build_encode_tail_spec(&base, VideoCodec::H265).expect("encode tail");
+
+    // Then it is byte-unchanged: fallbackswitch forwards the selected leg's
+    // already-pinned caps and invents none of its own, so a pin there would be
+    // a behaviour change on the proven path.
+    assert_eq!(
+        tail.elements
+            .iter()
+            .map(|element| element.factory.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "fallbackswitch",
+            "queue",
+            "mpph265enc",
+            "h265parse",
             "mpegtsmux",
             "appsink",
         ]

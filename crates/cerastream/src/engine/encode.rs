@@ -19,6 +19,21 @@ use super::AUDIO_DELAY_ELEMENT;
 
 pub(super) const VIDEO_COMPOSITOR_NAME: &str = "video_compositor";
 
+/// The capsfilter that pins `rgacompositor`'s OUTPUT to the session geometry.
+///
+/// `rgacompositor` is a `GstVideoAggregator`, and an aggregator fixates its src
+/// caps from whatever its sink pads have negotiated SO FAR. When the primary
+/// leg has not negotiated by then, the only thing left to fixate against is the
+/// pad template — `width=[96,…] height=[64,…]` — so it picks the template
+/// MINIMUM and the tail downstream of it is configured for a 96x64 frame.
+///
+/// That is not cosmetic on this board: the VEPU580 H.265 encoder accepts the
+/// 96x64 configuration, starts a hardware task, and never raises its completion
+/// interrupt (`RKV_ENC_INT_TIMEOUT_ERROR`); librockchip-mpp's error path then
+/// walks an out-of-range buffer index and the whole engine takes a SIGSEGV.
+/// Reproduced 6/6 on a Rock 5B+, 2026-09-19.
+pub(super) const VIDEO_COMPOSITOR_CAPS_NAME: &str = "video_compositor_caps";
+
 /// The switch-normalized caps every leg is reconciled to. All legs share one caps
 /// so a switch never renegotiates the encoder (the ≤2-frame switch contract).
 /// Resolution/framerate come from the [`config_mapping`] conversion; absent
@@ -129,26 +144,33 @@ pub(crate) fn build_encode_tail_spec(
         .prop("auto-switch", "false")
         .prop("timeout", timeout_ns.to_string());
     switch.name = Some(VIDEO_SWITCH_NAME.to_string());
-    build_video_tail_spec(base, video, switch)
+    build_video_tail_spec(base, video, switch, None)
 }
 
-/// Build the composition variant of [`build_encode_tail_spec`]. Only the input
-/// element differs; the queue, encoder, parser, mux, and appsink are assembled by
-/// the same function as switching mode.
+/// Build the composition variant of [`build_encode_tail_spec`]. The input element
+/// differs, and the compositor's output is pinned to the session geometry — see
+/// [`VIDEO_COMPOSITOR_CAPS_NAME`]. `fallbackswitch` needs no such pin: it forwards
+/// the selected leg's already-pinned caps and invents none of its own.
 pub(crate) fn build_composition_tail_spec(
     base: &GraphSpec,
     video: VideoCodec,
     layout: CompositionLayout,
+    overrides: &Overrides,
 ) -> Result<GraphSpec, EngineError> {
     let mut compositor = ElementSpec::new("rgacompositor").prop("layout", layout.as_str());
     compositor.name = Some(VIDEO_COMPOSITOR_NAME.to_string());
-    build_video_tail_spec(base, video, compositor)
+    let program_caps = super::composition::composition_caps(
+        overrides,
+        super::composition::COMPOSITOR_PIXEL_FORMAT,
+    );
+    build_video_tail_spec(base, video, compositor, Some(program_caps))
 }
 
 fn build_video_tail_spec(
     base: &GraphSpec,
     video: VideoCodec,
     input: ElementSpec,
+    input_caps: Option<String>,
 ) -> Result<GraphSpec, EngineError> {
     let enc_idx = base
         .role_index(Role::Encoder)
@@ -162,6 +184,11 @@ fn build_video_tail_spec(
 
     let mut tail = GraphSpec::new();
     let input_i = tail.push(input);
+    let pinned_i = input_caps.map(|caps| {
+        let mut filter = ElementSpec::new("capsfilter").prop("caps", caps);
+        filter.name = Some(VIDEO_COMPOSITOR_CAPS_NAME.to_string());
+        tail.push(filter)
+    });
     let queue_i = tail.push(ElementSpec::new("queue"));
     let enc_i = tail.push(encoder);
     let parse_i = tail.push(video_parser_spec(video));
@@ -171,7 +198,13 @@ fn build_video_tail_spec(
             .named("mux", Role::Mux),
     );
     let sink_i = tail.push(ElementSpec::new("appsink").named("appsink", Role::ProgramSink));
-    tail.link(input_i, queue_i);
+    match pinned_i {
+        Some(caps_i) => {
+            tail.link(input_i, caps_i);
+            tail.link(caps_i, queue_i);
+        }
+        None => tail.link(input_i, queue_i),
+    }
     tail.link(queue_i, enc_i);
     tail.link(enc_i, parse_i);
     tail.link(parse_i, mux_i);
