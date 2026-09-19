@@ -40,6 +40,14 @@ pub(super) struct CompositionSession {
     pub(super) element: gst::Element,
     pub(super) primary_input_id: String,
     pub(super) secondary_input_id: String,
+    /// Latched when `rgacompositor` refuses a frame or its PRIMARY leg fails.
+    ///
+    /// `gst_aggregator_aggregate_func` answers an `aggregate()` error by calling
+    /// `gst_aggregator_pad_set_flushing` on EVERY sink pad
+    /// (gstaggregator.c:1540-1551), so each surviving leg then posts its own
+    /// `Internal data stream error`. The latch is what tells those consequences
+    /// apart from independent leg failures.
+    down: bool,
     config: CompositionConfig,
     #[cfg(test)]
     property_writes: Option<Arc<Mutex<Vec<CompositionProperty>>>>,
@@ -67,10 +75,23 @@ impl CompositionSession {
             element,
             primary_input_id,
             secondary_input_id: config.secondary_input_id.clone(),
+            down: false,
             config,
             #[cfg(test)]
             property_writes: None,
         }
+    }
+
+    pub(super) const fn is_down(&self) -> bool {
+        self.down
+    }
+
+    pub(super) const fn mark_down(&mut self) {
+        self.down = true;
+    }
+
+    pub(super) const fn mark_up(&mut self) {
+        self.down = false;
     }
 
     #[cfg(test)]
@@ -84,6 +105,7 @@ impl CompositionSession {
             element,
             primary_input_id,
             secondary_input_id: config.secondary_input_id.clone(),
+            down: false,
             config,
             property_writes: Some(property_writes),
         }

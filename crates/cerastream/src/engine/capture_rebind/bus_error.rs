@@ -117,6 +117,49 @@ pub(crate) enum BusErrorDisposition {
     /// the failing leg is the ONLY live capture leg. The generic
     /// `CaptureVideoError` is published verbatim — the unchanged existing path.
     Surface,
+    /// Composition only: the compositor refused a frame, or its PRIMARY leg
+    /// failed. Both are ONE fault against the primary, and both take the whole
+    /// composition graph down with them.
+    CompositionFault,
+}
+
+/// One session's view of a bus `Error`, as the composition-aware planner needs it.
+pub(crate) struct SessionBusError<'a> {
+    pub mode: SessionMode,
+    /// The composition's PRIMARY input id, or `None` outside composition mode.
+    pub composition_primary: Option<&'a str>,
+    /// Whether this session's compositor has already refused a frame.
+    pub composition_down: bool,
+    /// Whether the message's `src` chain reaches this session's compositor.
+    pub composition_origin: bool,
+    pub leg: Option<&'a str>,
+    pub live_capture_ids: &'a [String],
+    pub degraded_ids: &'a [String],
+}
+
+/// Decide a bus error's disposition for one session.
+///
+/// Outside composition this is [`plan_bus_error`] verbatim. Inside it, the two
+/// compositor inputs are not independent sources: `sink_0` is the program and
+/// `sink_1` is an overlay, and an aggregator that has refused a frame marks ALL
+/// of its sink pads failed. So a compositor refusal and a primary-leg error are
+/// the SAME fault, every later leg error is that fault's consequence, and only a
+/// secondary failure against a healthy compositor is an independent event.
+fn plan_session_bus_error(input: &SessionBusError<'_>) -> BusErrorDisposition {
+    let (SessionMode::Composition, Some(primary)) = (input.mode, input.composition_primary) else {
+        return plan_bus_error(input.leg, input.live_capture_ids, input.degraded_ids);
+    };
+    if input.composition_down {
+        return BusErrorDisposition::AlreadyDegraded;
+    }
+    match input.leg {
+        Some(id) if id == primary => BusErrorDisposition::CompositionFault,
+        // The compositor names no capture leg: it is `video_compositor`, not a
+        // `capleg:` element. Only ITS refusals are a composition fault — an
+        // encoder or mux error is still an engine error and must surface.
+        None if input.composition_origin => BusErrorDisposition::CompositionFault,
+        leg => plan_bus_error(leg, input.live_capture_ids, input.degraded_ids),
+    }
 }
 
 /// Decide a bus error's disposition. The degrade rule mirrors
@@ -145,20 +188,6 @@ pub(crate) fn plan_bus_error(
         BusErrorDisposition::Degrade
     } else {
         BusErrorDisposition::Surface
-    }
-}
-
-fn plan_session_bus_error(
-    mode: SessionMode,
-    active: &str,
-    leg: Option<&str>,
-    live_capture_ids: &[String],
-    degraded_ids: &[String],
-) -> BusErrorDisposition {
-    if mode == SessionMode::Composition && leg == Some(active) {
-        BusErrorDisposition::Surface
-    } else {
-        plan_bus_error(leg, live_capture_ids, degraded_ids)
     }
 }
 
@@ -205,13 +234,29 @@ impl CaptureErrorRouter {
             return Some(event);
         }
         let live = session.live_capture_ids();
-        match plan_session_bus_error(
-            session.mode,
-            &session.active,
-            leg.as_deref(),
-            &live,
-            &session.degraded_inputs,
-        ) {
+        let composition_origin = session
+            .composition
+            .as_ref()
+            .is_some_and(|composition| names_element(src, &composition.element));
+        let plan = plan_session_bus_error(&SessionBusError {
+            mode: session.mode,
+            composition_primary: session
+                .composition
+                .as_ref()
+                .map(|composition| composition.primary_input_id.as_str()),
+            composition_down: session
+                .composition
+                .as_ref()
+                .is_some_and(|composition| composition.is_down()),
+            composition_origin,
+            leg: leg.as_deref(),
+            live_capture_ids: &live,
+            degraded_ids: &session.degraded_inputs,
+        });
+        match plan {
+            BusErrorDisposition::CompositionFault => session
+                .fault_composition(reason)
+                .or_else(|| Some(raw_capture_error(reason))),
             BusErrorDisposition::Surface => Some(raw_capture_error(reason)),
             BusErrorDisposition::AlreadyDegraded => None,
             BusErrorDisposition::Degrade => {
@@ -256,6 +301,21 @@ fn names_egress_leg(src: Option<&gst::Object>) -> bool {
     let mut current = src.cloned();
     while let Some(object) = current {
         if EGRESS_ELEMENT_NAMES.contains(&object.name().as_str()) {
+            return true;
+        }
+        current = object.parent();
+    }
+    false
+}
+
+/// Whether a bus message's `src` chain reaches `element` itself. Matched by
+/// object IDENTITY, not by name: the session owns the live compositor handle, so
+/// nothing else in the graph can impersonate it.
+fn names_element(src: Option<&gst::Object>, element: &gst::Element) -> bool {
+    let target: &gst::Object = element.upcast_ref();
+    let mut current = src.cloned();
+    while let Some(object) = current {
+        if &object == target {
             return true;
         }
         current = object.parent();
@@ -350,28 +410,68 @@ mod tests {
         );
     }
 
+    fn composition<'a>(leg: Option<&'a str>, live: &'a [String]) -> SessionBusError<'a> {
+        SessionBusError {
+            mode: SessionMode::Composition,
+            composition_primary: Some("primary"),
+            composition_down: false,
+            composition_origin: false,
+            leg,
+            live_capture_ids: live,
+            degraded_ids: &[],
+        }
+    }
+
     #[test]
-    fn composition_secondary_degrades_but_primary_stays_fatal() {
+    fn composition_secondary_degrades_on_its_own() {
         let live = ids(&["primary", "secondary"]);
         assert_eq!(
-            plan_session_bus_error(
-                SessionMode::Composition,
-                "primary",
-                Some("secondary"),
-                &live,
-                &[],
-            ),
+            plan_session_bus_error(&composition(Some("secondary"), &live)),
             BusErrorDisposition::Degrade,
         );
+    }
+
+    #[test]
+    fn a_composition_primary_error_is_one_composition_fault() {
+        let live = ids(&["primary", "secondary"]);
         assert_eq!(
-            plan_session_bus_error(
-                SessionMode::Composition,
-                "primary",
-                Some("primary"),
-                &live,
-                &[],
-            ),
+            plan_session_bus_error(&composition(Some("primary"), &live)),
+            BusErrorDisposition::CompositionFault,
+        );
+    }
+
+    #[test]
+    fn a_compositor_refusal_names_no_leg_and_is_still_the_composition_fault() {
+        let live = ids(&["primary", "secondary"]);
+        let mut input = composition(None, &live);
+        input.composition_origin = true;
+        assert_eq!(
+            plan_session_bus_error(&input),
+            BusErrorDisposition::CompositionFault,
+        );
+    }
+
+    #[test]
+    fn an_unattributable_error_that_is_not_the_compositor_still_surfaces() {
+        // The encoder/mux/transport case inside a composition session: swallowing
+        // it would hide a real engine failure behind a capture-recovery loop.
+        let live = ids(&["primary", "secondary"]);
+        assert_eq!(
+            plan_session_bus_error(&composition(None, &live)),
             BusErrorDisposition::Surface,
+        );
+    }
+
+    #[test]
+    fn every_leg_error_after_a_composition_fault_is_a_consequence() {
+        // GstAggregator marks EVERY sink pad failed when it refuses a frame, so
+        // the untouched secondary posts its own error moments later.
+        let live = ids(&["primary", "secondary"]);
+        let mut input = composition(Some("secondary"), &live);
+        input.composition_down = true;
+        assert_eq!(
+            plan_session_bus_error(&input),
+            BusErrorDisposition::AlreadyDegraded,
         );
     }
 
