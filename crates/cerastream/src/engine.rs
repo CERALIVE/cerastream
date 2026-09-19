@@ -282,6 +282,10 @@ pub(crate) struct Leg {
 /// A live, streaming session: pipeline + transport + control threads.
 pub(crate) struct Session {
     pipeline: gst::Pipeline,
+    /// The program `appsink`, held so teardown can ask whether the EOS it pushed
+    /// reached the end of the graph. The BUS cannot answer that here: `bus_loop`
+    /// is the only party allowed to pop it (see [`teardown::drain_pipeline_eos`]).
+    program_sink: gst::Element,
     allocation_router: Option<allocation_router::AllocationRouter>,
     /// Which graph shape is live. `Passthrough` sessions carry no [`Self::switch`]
     /// or [`Self::encoder`], start no bitrate thread, and report
@@ -429,6 +433,9 @@ impl Session {
         Session {
             allocation_router: None,
             pipeline,
+            program_sink: gst::ElementFactory::make("appsink")
+                .build()
+                .expect("appsink ships with gst-plugins-base"),
             mode: SessionMode::Transcode,
             switch: Some(switch),
             composition: None,
@@ -1044,6 +1051,12 @@ mod audio_backend_tests;
 #[cfg(test)]
 #[path = "engine/tests/discontinuity.rs"]
 mod discontinuity_tests;
+
+/// The stop tail — the three bounded drains that make a teardown end on an
+/// access-unit boundary (`teardown.rs`).
+#[cfg(test)]
+#[path = "engine/tests/stop_tail.rs"]
+mod stop_tail_tests;
 
 /// Todo 8 — the live preview branch's HAL-routed encoder selection: the four-way
 /// fallback taxonomy, the semantic `reload-config` round trip, and default-off.

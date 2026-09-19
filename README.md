@@ -190,6 +190,27 @@ its own, so `process` gives up no cleanup. Reproduce without hardware with
 The Debian package always seeds `/etc/cerastream.toml` and the systemd unit always passes
 it to `run --config`; omitting the argument is reserved for simulation-only test smokes.
 
+**Stop tail (2026-09-19):** a stopped stream ended mid-access-unit, so the final
+access unit of a recording was damaged — `ffmpeg -xerror` exited 183 with
+`corrupt input packet`, the H.264 decoder reported `error while decoding MB x y`,
+and an AAC tail reported `Input buffer exhausted before END element found`.
+Three sites in the teardown discarded already-encoded bytes: the NULL transition
+sent no EOS so `mpegtsmux` never flushed its final packet, closing the catch-up
+ring abandoned whatever was still queued, and `srt_close` ran under libsrt's
+LIVE-mode `SRTO_LINGER = {0,0}` and dropped the send buffer. Each now has a
+BOUNDED drain in front of it — EOS-to-appsink (600 ms), ring backlog to zero
+(150 ms), `SRTO_SNDDATA` to zero (300 ms) — because the same unwind runs inside
+the published 5 000 ms `change-config` teardown budget. `SRTO_LINGER` is
+deliberately not set: its `l_linger` is integer seconds, it applies to every
+close including the reconnect path where discarding is correct, and it waits on
+the counter `SRTO_SNDDATA` already reports. On a Rock 5B+, 11 of 24 sessions
+ended mid-AU before the change and 0 of 20 after, across both codecs; the cost is
+136–304 ms of EOS flush, which is the encoder handing back frames that were
+previously discarded (delivered media per stop rose 82–107 ms), and the
+`change-config` transaction stayed at 47 % of the 1.991 s live-switch reference.
+Each teardown logs one `teardown: stop tail eos=…/ring=…/sndbuf=…` line. See
+`AGENTS.md §THE STOP TAIL`.
+
 **Robustness fixes (2026-06-19):** the transport layer and engine received five hardening
 changes. Transport lifecycle: both the RIST (`rist.rs`) and SRT (`srt_transport.rs`)
 transports now guard their native handles behind

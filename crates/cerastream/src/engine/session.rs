@@ -374,6 +374,7 @@ impl Engine {
         Ok(Session {
             allocation_router: None,
             pipeline,
+            program_sink: appsink,
             mode: SessionMode::Passthrough,
             switch: None,
             composition: None,
