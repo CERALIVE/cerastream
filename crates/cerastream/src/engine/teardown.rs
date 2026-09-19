@@ -64,13 +64,18 @@ use super::Session;
 /// How long to wait for EOS to travel the graph and leave `mpegtsmux` with a
 /// complete final access unit in the appsink.
 ///
-/// Sized from the board: a healthy graph reports the appsink EOS within a few
-/// milliseconds of the event being sent, so this is ~2 orders of magnitude of
-/// headroom over the observed cost while staying small enough that the live
-/// config-change path (a source switch measured at 1.991 s end to end) cannot
-/// notice it. It is a CEILING, not a delay — the common path returns as soon as
-/// the sink reports EOS.
-pub(crate) const DRAIN_EOS_MS: u64 = 250;
+/// This is the one budget the engine actually spends, because the wait IS the
+/// hardware encoder handing back the frames it was holding — exactly the frames
+/// the old NULL transition threw away. Measured on a Rock 5B+ over ten sessions
+/// spanning 1080p30/60 and 2160p30/60, H.264 and H.265, the whole stage costs
+/// **136–304 ms**, so the ceiling is ~2x the worst observed case. It is a
+/// CEILING, not a delay: the common path returns the moment the sink reports EOS,
+/// and the ceiling only binds when a wedged element means EOS is never coming.
+///
+/// It is deliberately the largest of the three. Sizing it at the typical cost
+/// instead would re-truncate precisely the configurations that are slowest to
+/// drain, which is the defect this exists to fix.
+pub(crate) const DRAIN_EOS_MS: u64 = 600;
 
 /// How long to let the egress worker finish the chunks the EOS flush just handed
 /// it. Short by construction: these are the last few kilobytes of one access
@@ -102,6 +107,16 @@ pub(crate) enum DrainOutcome {
     TimedOut,
     /// There was nothing to drain, for a stated reason.
     Skipped(&'static str),
+}
+
+impl DrainOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::TimedOut => "TIMEOUT",
+            Self::Skipped(reason) => reason,
+        }
+    }
 }
 
 /// A teardown that did not finish inside its deadline.
@@ -224,12 +239,13 @@ impl Session {
         // control threads below feed no media — they drive properties and pads —
         // but the allocation router and the NULL transition both tear down the
         // very pads EOS has to travel, so the flush cannot come after them.
+        let eos_started = Instant::now();
         let eos = drain_pipeline_eos(
             &self.pipeline,
             &self.program_sink,
             Duration::from_millis(DRAIN_EOS_MS),
         );
-        log_drain("EOS flush", eos);
+        let eos_ms = eos_started.elapsed().as_millis();
 
         if let Some(router) = self.allocation_router.as_ref() {
             router.close();
@@ -255,8 +271,9 @@ impl Session {
         // join must be BOUNDED, because one blocking `srt_send` was measured at
         // ~2.0 s and `TimeoutStopSec` does not forgive. Closing the ring is what
         // makes the worker leave `next_unsent` at once — hence the drain first.
+        let ring_started = Instant::now();
         let ring = drain_egress_ring(&self.egress, Duration::from_millis(DRAIN_RING_MS));
-        log_drain("egress ring", ring);
+        let ring_ms = ring_started.elapsed().as_millis();
         self.egress.stop.store(true, Ordering::Release);
         self.egress.ring.close();
         if let Some(h) = self.egress_thread.take() {
@@ -266,29 +283,21 @@ impl Session {
                 Duration::from_millis(EGRESS_JOIN_DEADLINE_MS),
             );
         }
+        let sndbuf_started = Instant::now();
         let sndbuf = drain_send_buffer(
             self.transport.as_ref(),
             Duration::from_millis(DRAIN_SEND_BUFFER_MS),
         );
-        log_drain("SRT send buffer", sndbuf);
+        let sndbuf_ms = sndbuf_started.elapsed().as_millis();
+        eprintln!(
+            "teardown: stop tail  eos={}/{eos_ms}ms  ring={}/{ring_ms}ms  sndbuf={}/{sndbuf_ms}ms",
+            eos.label(),
+            ring.label(),
+            sndbuf.label()
+        );
         self.transport.stop();
         if let Some(h) = self.bus_thread.take() {
             let _ = h.join();
-        }
-    }
-}
-
-/// One line per drain, at the severity its outcome deserves: a spent deadline is
-/// the only one that means media was probably lost, so it is the only one that is
-/// not silent.
-fn log_drain(stage: &str, outcome: DrainOutcome) {
-    match outcome {
-        DrainOutcome::Complete => {}
-        DrainOutcome::Skipped(reason) => {
-            eprintln!("teardown: {stage} drain skipped ({reason})");
-        }
-        DrainOutcome::TimedOut => {
-            eprintln!("teardown: {stage} drain hit its deadline; the stream tail may be truncated");
         }
     }
 }

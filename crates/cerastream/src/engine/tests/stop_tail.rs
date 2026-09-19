@@ -421,13 +421,31 @@ fn a_program_sink_that_is_not_an_appsink_is_skipped_rather_than_waited_on() {
 #[test]
 fn the_three_drain_budgets_stay_inside_the_measured_live_switch_time() {
     // A live source switch / composition disable runs this same unwind and was
-    // measured end to end at 1.991 s on real hardware. The three ceilings are what
-    // a PATHOLOGICAL stop can add to that; the healthy path returns on its
-    // condition and costs a fraction of it. Keeping the sum well under a second
-    // is what makes the fix safe to run inside that transaction.
+    // measured end to end at 1.991 s on real hardware. The three ceilings bound
+    // what a PATHOLOGICAL stop adds to that; the healthy path returns on its
+    // condition and costs a fraction of it (measured: 136-304 ms total, all of it
+    // the EOS flush, with the ring and send-buffer stages at 0 ms). The sum must
+    // stay far enough below 1.991 s that even the worst case is not a regression.
     let total = DRAIN_EOS_MS + DRAIN_RING_MS + DRAIN_SEND_BUFFER_MS;
     assert!(
-        total <= 800,
+        total <= 1_100,
         "the worst-case stop tail grew to {total} ms; that is a live-switch regression"
+    );
+}
+
+#[test]
+fn the_worst_case_stop_tail_still_fits_the_published_config_change_teardown_deadline() {
+    // The same unwind runs inside `teardown_bounded`, whose budget CeraUI's
+    // orchestrator sizes its own timeout from. The egress join already spends most
+    // of it, so the drains must fit in what is left or an overrun becomes a
+    // terminal transaction instead of a slower one.
+    let declared = crate::engine::change_policy::ChangeDeadlines::PRODUCTION.teardown_ms;
+    let worst = crate::engine::egress::EGRESS_JOIN_DEADLINE_MS
+        + DRAIN_EOS_MS
+        + DRAIN_RING_MS
+        + DRAIN_SEND_BUFFER_MS;
+    assert!(
+        worst < declared,
+        "the bounded unwind's worst case is {worst} ms against a declared {declared} ms deadline"
     );
 }
