@@ -1128,6 +1128,13 @@ a strictly stronger reading of the same constraint.
 
 ### 10.1 NO new IPC or binding fields
 
+**Subsequent observability amendment (2026-09-19):** this constraint describes
+the original recovery implementation. Independently of the settled §8.1.7 drill
+interpretation, the existing ring counter is now projected as additive-optional
+`status.active_encode.skip_to_live`. No recovery behavior changes. The historical
+measurements used journal events, not this field. See
+[the session-count contract](../notes/skip-to-live-observability.md).
+
 **The implementation adds no field, method or event to the control IPC or to the
 `@ceralive/cerastream` bindings.** The publish boundary established by the wave-3
 binding work holds unchanged. Telemetry reuses the existing vocabulary:

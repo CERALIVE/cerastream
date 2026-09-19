@@ -1162,7 +1162,7 @@ pinned by the bindings impl (Task 31).
 
 ## Schema version history
 
-### 0.20.0 — encoder restart/fault observability
+### 0.20.0 — encoder restart/fault and egress discard observability
 
 `status.active_encode` gains two additive-optional `u64` counters read from the
 RK3588 MPP encoder element's own read-only GObject properties:
@@ -1192,6 +1192,21 @@ whether or not hardware faulted. A rise in `encoder_restarts` is the signal;
 The engine polls both on the existing 2 s liveness heartbeat (the properties emit
 no `g_object_notify`, so nothing else could observe them) and logs a `WARN
 encoder-restart:` line naming the exact new count and the delta on every rise.
+
+The same unpublished schema/package line additionally exposes the existing RAM-ring
+counter as `active_encode.skip_to_live: z.number().int().nonnegative().optional()`.
+It counts successful age-triggered whole-backlog discards, not capacity evictions,
+outages, reconnect attempts, dropped frames, lost seconds, or receiver recovery.
+It is read directly from the session ring when `active_encode` is built, including
+on the existing heartbeat and resume paths. No extra timer or event topic exists.
+Unlike encoder-property counters it is present for software encode and passthrough
+too. Reconnect preserves the count; replacing the session (stop/start or a rebuilding
+config change) resets it. Legacy/bare status absence is unknown, never zero. A zero
+does not prove loss-free delivery or a healthy link. Do not calculate deltas across
+session replacement; `status.seq` identifies status events, not sessions. Keep lifecycle
+coverage (and, when needed, `list-switch-targets.session_id`) with measurements.
+The per-decision journal line remains unchanged for exact timing and historical
+investigation. See [skip-to-live reporting](../notes/skip-to-live-observability.md).
 
 No method, event topic, error code or existing field changes; `V1_METHODS` stays
 at 8 and `EVENT_TOPICS` at 9. Prepared npm version: `2026.9.10`. Publish the
