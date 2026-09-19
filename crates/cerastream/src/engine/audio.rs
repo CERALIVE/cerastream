@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::encode::property_error;
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
@@ -251,13 +253,16 @@ impl ProgramAudioBranch {
 
     /// Point `active-pad` at `leg` and record it (so reporting/`switch-audio`
     /// agree with the actuator).
-    fn select(&mut self, leg: AudioLeg) {
+    fn select(&mut self, leg: AudioLeg) -> Result<(), EngineError> {
         let pad = match leg {
             AudioLeg::Device => &self.device_pad,
             AudioLeg::Silence => &self.silence_pad,
         };
-        self.switch.set_property("active-pad", pad);
+        self.switch
+            .set_property_checked("active-pad", pad)
+            .map_err(property_error)?;
         self.active = leg;
+        Ok(())
     }
 
     /// The operator device selection this branch opened (`hw:CARD=…`).
@@ -283,7 +288,7 @@ impl ProgramAudioBranch {
         } else {
             return Err(EngineError::AudioDeviceNotFound(id.to_string()));
         };
-        self.select(leg);
+        self.select(leg)?;
         Ok(self.active_id())
     }
 
@@ -379,7 +384,9 @@ pub(crate) fn build_audio_leg_chain(
     let capsfilter = make("capsfilter")?;
     let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS)
         .map_err(|e| EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}")))?;
-    capsfilter.set_property("caps", &caps);
+    capsfilter
+        .set_property_checked("caps", &caps)
+        .map_err(property_error)?;
     let queue = make("queue")?;
     for e in [&convert, &resample, &capsfilter, &queue] {
         pipeline
@@ -393,7 +400,9 @@ pub(crate) fn build_audio_leg_chain(
     let sink_pad = switch
         .request_pad_simple("sink_%u")
         .ok_or_else(|| EngineError::Internal("fallbackswitch denied an audio sink pad".into()))?;
-    sink_pad.set_property("priority", priority);
+    sink_pad
+        .set_property_checked("priority", priority)
+        .map_err(property_error)?;
     let queue_src = queue
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("audio leg queue has no src pad".into()))?;
@@ -428,9 +437,12 @@ fn build_pipewire_capture_bridge(
     let capsfilter = make("capsfilter")?;
     let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS)
         .map_err(|e| EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}")))?;
-    capsfilter.set_property("caps", &caps);
+    capsfilter
+        .set_property_checked("caps", &caps)
+        .map_err(property_error)?;
     let sink = make("interaudiosink")?;
-    sink.set_property("channel", PIPEWIRE_BRIDGE_CHANNEL);
+    sink.set_property_checked("channel", PIPEWIRE_BRIDGE_CHANNEL)
+        .map_err(property_error)?;
     pipeline
         .add_many([&source, &convert, &resample, &capsfilter, &sink])
         .map_err(|e| EngineError::Internal(format!("add PipeWire capture bridge: {e}")))?;
@@ -475,7 +487,9 @@ pub(crate) fn build_program_audio_tail(
     let queue = make("queue")?;
     let level = make_program_level()?;
     let a_delay = make("identity")?;
-    a_delay.set_property("name", AUDIO_DELAY_ELEMENT);
+    a_delay
+        .set_property_checked("name", AUDIO_DELAY_ELEMENT)
+        .map_err(property_error)?;
     for e in [&queue, &level, &a_delay, encoder, parser] {
         pipeline
             .add(e)
@@ -507,9 +521,15 @@ pub(crate) fn build_program_audio_tail(
 /// two shapes cannot drift into metering under different names or cadences.
 pub(super) fn make_program_level() -> Result<gst::Element, EngineError> {
     let level = make("level")?;
-    level.set_property("name", PROGRAM_LEVEL_ELEMENT);
-    level.set_property("post-messages", true);
-    level.set_property("interval", PROGRAM_LEVEL_INTERVAL_NS);
+    level
+        .set_property_checked("name", PROGRAM_LEVEL_ELEMENT)
+        .map_err(property_error)?;
+    level
+        .set_property_checked("post-messages", true)
+        .map_err(property_error)?;
+    level
+        .set_property_checked("interval", PROGRAM_LEVEL_INTERVAL_NS)
+        .map_err(property_error)?;
     Ok(level)
 }
 
@@ -527,8 +547,10 @@ pub(crate) fn make_audio_encode_pair(
 /// `default`/no-device capture case and the device-branch's own companion source.
 pub(crate) fn make_silence_source() -> Result<gst::Element, EngineError> {
     let src = make("audiotestsrc")?;
-    src.set_property("is-live", true);
-    src.set_property_from_str("wave", "silence");
+    src.set_property_checked("is-live", true)
+        .map_err(property_error)?;
+    src.set_property_from_str_checked("wave", "silence")
+        .map_err(property_error)?;
     Ok(src)
 }
 
@@ -546,7 +568,9 @@ pub(crate) fn attach_silence_audio(
     let capsfilter = make("capsfilter")?;
     let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS)
         .map_err(|e| EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}")))?;
-    capsfilter.set_property("caps", &caps);
+    capsfilter
+        .set_property_checked("caps", &caps)
+        .map_err(property_error)?;
     let (encoder, parser) = make_audio_encode_pair(branch)?;
     for e in [&src, &convert, &resample, &capsfilter] {
         pipeline
@@ -557,7 +581,7 @@ pub(crate) fn attach_silence_audio(
     link(&convert, &resample)?;
     link(&resample, &capsfilter)?;
     build_program_audio_tail(pipeline, mux, &capsfilter, &encoder, &parser)?;
-    set_audio_delay_signed(pipeline, delay_ms);
+    set_audio_delay_signed(pipeline, delay_ms)?;
     Ok(())
 }
 
@@ -594,8 +618,12 @@ fn attach_device_audio_with_factory(
 ) -> Result<ProgramAudioBranch, EngineError> {
     let (encoder, parser) = make_audio_encode_pair(attach.branch)?;
     let switch = make("fallbackswitch")?;
-    switch.set_property("auto-switch", false);
-    switch.set_property("timeout", DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000);
+    switch
+        .set_property_checked("auto-switch", false)
+        .map_err(property_error)?;
+    switch
+        .set_property_checked("timeout", DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000)
+        .map_err(property_error)?;
     pipeline
         .add(&switch)
         .map_err(|e| EngineError::Internal(format!("add audio fallbackswitch: {e}")))?;
@@ -610,7 +638,9 @@ fn attach_device_audio_with_factory(
         ),
         AudioBackend::Pipewire => {
             let source = make("interaudiosrc")?;
-            source.set_property("channel", PIPEWIRE_BRIDGE_CHANNEL);
+            source
+                .set_property_checked("channel", PIPEWIRE_BRIDGE_CHANNEL)
+                .map_err(property_error)?;
             let bridge = build_pipewire_capture_bridge(
                 attach.device.target(),
                 &source_spec,
@@ -633,9 +663,11 @@ fn attach_device_audio_with_factory(
     let (silence_head, silence_pad) = build_audio_leg_chain(pipeline, &switch, 1)?;
     link(&silence, &silence_head)?;
 
-    switch.set_property("active-pad", &device_pad);
+    switch
+        .set_property_checked("active-pad", &device_pad)
+        .map_err(property_error)?;
     build_program_audio_tail(pipeline, mux, &switch, &encoder, &parser)?;
-    set_audio_delay_signed(pipeline, attach.delay_ms);
+    set_audio_delay_signed(pipeline, attach.delay_ms)?;
 
     Ok(ProgramAudioBranch {
         pipeline: pipeline.clone(),
@@ -683,8 +715,8 @@ pub(crate) fn audio_actuator_loop(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             branch.lock().observed_healthy(&registry)
         };
-        match actuator.poll(healthy, now_ms) {
-            AudioAction::None => {}
+        let result = match actuator.poll(healthy, now_ms) {
+            AudioAction::None => Ok(()),
             AudioAction::SelectSilence => branch.lock().select(AudioLeg::Silence),
             AudioAction::SelectDevice => branch.lock().select(AudioLeg::Device),
             AudioAction::RebuildDevice => {
@@ -701,7 +733,12 @@ pub(crate) fn audio_actuator_loop(
                 if let Err(error) = branch.rebuild() {
                     branch.report_rebuild_failure(&error, Instant::now());
                 }
+                Ok(())
             }
+        };
+        if let Err(error) = result {
+            eprintln!("audio automatic switch refused: {error}");
+            break;
         }
     }
 }
@@ -919,7 +956,7 @@ mod failure_log_tests {
                     "bridge delivery cannot stand in for delivery through the stable program leg"
                 );
             }
-            branch.select(AudioLeg::Silence);
+            branch.select(AudioLeg::Silence).expect("select silence");
             assert_eq!(branch.active_id(), AUDIO_SILENCE_LEG_ID);
             let original_device_pad = branch.device_pad.clone();
             let original_program_source = branch.source.clone();
@@ -951,7 +988,7 @@ mod failure_log_tests {
                 AUDIO_SILENCE_LEG_ID,
                 "rebuild must preserve sticky silence until health recovery"
             );
-            branch.select(AudioLeg::Device);
+            branch.select(AudioLeg::Device).expect("select device");
             assert_eq!(branch.active_id(), "program");
 
             let seen = seen.lock();
@@ -1075,7 +1112,7 @@ mod failure_log_tests {
         );
         let failover = actuator.poll(branch.observed_healthy(&registry), 1_100);
         assert_eq!(failover, AudioAction::SelectSilence);
-        branch.select(AudioLeg::Silence);
+        branch.select(AudioLeg::Silence).expect("select silence");
 
         registry.observe_added(cardless_node(), now + Duration::from_millis(2));
         registry.flush(now + Duration::from_millis(2));
@@ -1100,7 +1137,7 @@ mod failure_log_tests {
         );
         let recovery = actuator.poll(branch.observed_healthy(&registry), 6_200);
         assert_eq!(recovery, AudioAction::SelectDevice);
-        branch.select(AudioLeg::Device);
+        branch.select(AudioLeg::Device).expect("select device");
         assert_eq!(branch.active_id(), BT_NODE_NAME);
         assert_eq!(
             source_opens.load(Ordering::Relaxed),
