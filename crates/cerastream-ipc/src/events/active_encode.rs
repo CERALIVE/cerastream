@@ -98,6 +98,13 @@ pub struct ActiveEncode {
     /// never read a zero here as "the hardware is fine".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_faults: Option<u64>,
+    /// Additive (0.20.0): cumulative age-triggered RAM backlog discards in this
+    /// session, including passthrough. Reconnect preserves it; session replacement
+    /// resets it. Counts decisions, not outages, dropped frames, or lost seconds.
+    /// Absent means unreported/legacy; zero means no such decision was observed,
+    /// not loss-free delivery. Capacity eviction and disk-spool drops are excluded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_to_live: Option<u64>,
 }
 
 impl ActiveEncode {
@@ -127,6 +134,7 @@ impl ActiveEncode {
             pipeline_playing: None,
             encoder_restarts: None,
             kernel_faults: None,
+            skip_to_live: None,
         }
     }
 }
@@ -153,6 +161,7 @@ mod tests {
             pipeline_playing: None,
             encoder_restarts: None,
             kernel_faults: None,
+            skip_to_live: None,
         };
         let v = serde_json::to_value(&ae).unwrap();
         assert!(v.get("active_input").is_none());
@@ -186,6 +195,7 @@ mod tests {
             pipeline_playing: Some(true),
             encoder_restarts: Some(1),
             kernel_faults: Some(4),
+            skip_to_live: None,
         };
         let v = serde_json::to_value(&ae).unwrap();
         assert_eq!(v["encoder_restarts"], 1);
@@ -232,6 +242,7 @@ mod tests {
             pipeline_playing: None,
             encoder_restarts: None,
             kernel_faults: None,
+            skip_to_live: None,
         };
         let v = serde_json::to_value(&ae).unwrap();
         assert_eq!(v["passthrough"], true);
@@ -272,6 +283,7 @@ mod tests {
             pipeline_playing: Some(true),
             encoder_restarts: None,
             kernel_faults: None,
+            skip_to_live: None,
         };
         let v = serde_json::to_value(&ae).unwrap();
         assert_eq!(v["frames_emitted"], 12_345);

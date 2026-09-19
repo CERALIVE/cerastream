@@ -404,6 +404,7 @@ fn streaming_status_carries_active_encode_payload() {
         pipeline_playing: Some(true),
         encoder_restarts: Some(0),
         kernel_faults: Some(0),
+        skip_to_live: None,
     };
     match streaming_status(
         Some("b".to_string()),

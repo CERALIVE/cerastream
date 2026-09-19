@@ -300,6 +300,7 @@ fn emit_events(e: &mut Emitter) {
                 pipeline_playing: Some(true),
                 encoder_restarts: Some(1),
                 kernel_faults: Some(4),
+                skip_to_live: Some(3),
             }),
             preview_encoder_realized: Some(PreviewEncoderRealized {
                 selected_element: Some("mpph264enc".into()),
