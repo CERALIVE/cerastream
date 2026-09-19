@@ -368,3 +368,23 @@ fn removing_a_standby_source_does_not_disturb_the_program() {
     assert!(!events.iter().any(is_switch_occurred));
     assert!(!events.iter().any(|ev| is_source_lost(ev, "b")));
 }
+
+/// Why `remove_source`'s on-air refusal cannot fire straight after a teardown:
+/// `source_lost` always moves the program off the id it is losing, whether a
+/// fallback catches it or the program goes dark. A caller that removes a source
+/// it has just lost is therefore never removing the on-air one.
+#[test]
+fn a_lost_source_is_never_still_the_active_one() {
+    let mut with_fallback = two_sources_a_active();
+    with_fallback.source_lost("a").unwrap();
+    assert_eq!(with_fallback.active(), Some("b"));
+    assert!(with_fallback.remove_source("a").unwrap());
+
+    let mut alone = SwitchEngine::new(SwitchPolicy::default());
+    alone.add_source("a").unwrap();
+    alone.pre_rolled("a").unwrap();
+    alone.switch_to("a").unwrap();
+    alone.source_lost("a").unwrap();
+    assert_eq!(alone.active(), None, "no fallback: the program goes dark");
+    assert!(alone.remove_source("a").unwrap());
+}

@@ -536,6 +536,15 @@ impl Engine {
             } else {
                 ctx.replace_route(&job.route_id, &job.device, job.build.clone());
                 session.capture_targets.remove(&job.route_id);
+                // Legal only in this branch: a same-id return needs the `Lost`
+                // entry teardown leaves behind, and this route has moved to a
+                // different id.
+                if let Err(error) = session.switch_engine.remove_source(&job.route_id) {
+                    eprintln!(
+                        "capture rebind kept '{}' in the switch engine: {error}",
+                        job.route_id
+                    );
+                }
             }
         }
         notices.push(capture_rejoined_notice(&job.device.id));
