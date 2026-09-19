@@ -757,7 +757,7 @@ ping cadence + `WatchdogSec = 90`.
 | # | Condition | Declared outcome | Receiver gap | Restart? | Basis |
 |---|---|---|---|---|---|
 | C1 | outage ≤ `window_secs` (spike-validated bound) | detect ≤ 450 ms; reconnect; replay from the `SNDDATA` resume point | **≤ 450 ms** — the pre-detection hole, NOT zero. **SUPERSEDED by measurement: 1.13 s on the board, and unreachable at the shipped 2 s window — see §8.1.4** | no | §3.5 detector at +0.45 s; §3.4 replay landed 100 % at ring lags to 6039 ms |
-| C2 | `window` < outage < watchdog window | skip-to-live fires; resume at live | **== outage** (± one chunk) | **no** | §6.5; §3.4 deadline resets on reconnect |
+| C2 | `window` < outage < watchdog window | skip-to-live fires; resume at live | **== outage** (± one chunk) was the estimate; **superseded by the board measurements and interpretation in §8.1.7** | **no** | §6.5; §3.4 deadline resets on reconnect |
 | C3 | outage ≥ watchdog window (**75.6–99.1 s measured**) | liveness lapses, ping withheld, **deliberate** systemd restart | == outage + 5.4–5.5 s restart | **yes — and this is a PASS** | §7; §2.3 measured the full kill→restart path on the board; PR #75 proved it clean |
 | C4 | any restart **inside** C1 or C2 | contract violation | — | — | **FAIL** |
 | C5 | outage 2 s, board, **current stack** | `SRT_ECONNLOST` at **+5.107/+5.129 s**; appsink flow-error kills the pipeline; `alsasrc` rebuild storm; **stream never resumes** | **unbounded** — 0 media packets after the cut (largest inter-arrival 6.29/6.33 s is control traffic) | **yes — watchdog kill +75.606 s, restart +81.126 s, and it comes up idle** | (b1) §2.3 |
@@ -977,6 +977,64 @@ Two defects, both fixed in the same change, both locked red-first:
 Both live at seams *between* components that were each individually correct and
 individually tested — which is the argument for this drill being a merge gate rather
 than a formality.
+
+### 8.1.7 Reading the measurements as measurements (2026-09-19 correction)
+
+The values in §8.1.1 are the July HDMI/H.264 fixture's observations, not universal
+point targets with a symmetric percentage tolerance. Keep those historical numbers;
+do not replace them with the latest passing sample. The September Rock reruns use
+different source/codec/software tuples. Their literal ±10% comparisons are retained
+in their evidence, but cannot by themselves establish a functional regression.
+
+**Clean floor: fixture-specific, not reconnect latency.** The 78 ms was genuinely
+achieved on this hardware class (§1.5); calling it impossible on Rock would be
+false. It measured a no-cut HDMI/H.264 stream, not a handshake, DNS lookup or
+encoder restart. A fresh September 19 run of the released `2026.9.5+eb86f16`
+synthetic H.265/no-audio fixture measured **105.814 ms**, versus that morning's
+184.244 ms, with **zero CC gaps, zero PTS gaps and a 33.344 ms maximum PTS delta**
+in both runs. The fresh recording is only 161.7 kbps despite a configured
+4500-kbps ceiling. Seven-TS-packet mux alignment and sparse compressed output make
+datagram cadence different from frame cadence. This is an unmatched noise-floor
+comparison, not evidence of slower reconnect. The exact split of batching and
+scheduling in the morning's maximum is not measured. Establish a matched source,
+codec, actual payload rate, capture window and receiver baseline before claiming
+a wall-jitter regression; retain the continuity checks independently.
+
+**C2: skip-to-live is observable, and less lost media is not a regression.** There
+is no IPC skip counter, but `engine/egress.rs::egress_loop` already emits one
+`egress backlog aged past the catch-up window; resuming at live` line for every
+successful `CatchUpRing::skip_to_live`. The morning journal records **three** such
+events, not zero, before recovery at +38.202 s; its receiver media gap is 33.100 s.
+The fresh identical harness records **four**, the last at +38.208 s before recovery
+at +40.239 s; its media gap is 41.266656 s. Both survive without a process restart.
+The whole-window discard plus the phase of the reconnect changes the gap
+discontinuously: it is not a fixed 38.17 s quantity. A positive wall-minus-media
+"ring credit" does **not** prove there were no skips earlier in the outage.
+Count the existing events in the correct boot/PID/cell interval and report missing
+or suppressed journal coverage as unknown. Do not manufacture extra loss to put a
+favourable result inside a symmetric band. The fresh longer wall gap and the
+unqualified high-rate workload remain visible; this correction grants no blanket
+latency or todo-31 PASS.
+
+**Spool: measure the watchdog deadline from its last accepted ping.** The 81.063 s
+row is one cut-to-failure observation, not a spool-specific timeout. The existing
+§2.3/§8 explanation already attributes the 75.6–99.1 s observed spread to ping
+phase. The shipped policy is still successful-send-only liveness, a 3000 ms stall
+threshold, a 30 s ping cadence and `WatchdogSec=90`. In the fresh spool cell,
+systemd's last accepted ping is approximately cut +0.259 s; the timeout follows
+**90.028149 s after that ping**, and the failure record is at cut +90.290381 s.
+Disk absorption continues without refreshing that timestamp. Nothing is spending
+an extra nine seconds in spool recovery. The backstop deliberately restarts the
+process **idle**, rather than resuming the stream. Capture
+`WatchdogTimestampMonotonic` before the kill and compare it with the journal's
+`__MONOTONIC_TIMESTAMP` in the same boot; retain cut-to-timeout, failure and READY
+as separate observations. Do not shorten a service timeout to reproduce the phase
+of one historical cut.
+
+The missing piece was the drill's use of existing diagnostics, not an engine
+instrument. No runtime timing, ring, retry, IPC, plugin or MPP change is justified
+by these three reported failures. Exact tuple, extracted event offsets, limitations
+and the reproducible journal query: [September recovery interpretation](../notes/transport-drill-20260919.md).
 
 ---
 
