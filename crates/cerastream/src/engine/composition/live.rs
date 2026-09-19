@@ -35,8 +35,11 @@ impl Engine {
             .session
             .as_ref()
             .and_then(|session| session.composition.as_ref())
-            .map(|composition| composition.config().clone())
-            .ok_or_else(|| EngineError::ParamsInvalid("composition is not active".to_string()))?;
+            .map(|composition| {
+                composition.check_properties_writable()?;
+                Ok(composition.config().clone())
+            })
+            .ok_or_else(|| EngineError::ParamsInvalid("composition is not active".to_string()))??;
         let mut properties = Vec::with_capacity(2);
         apply_live_change_with(
             &current,
@@ -51,8 +54,9 @@ impl Engine {
             let composition = session.composition.as_mut().ok_or_else(|| {
                 EngineError::ParamsInvalid("composition is not active".to_string())
             })?;
+            composition.check_properties_writable()?;
             for property in properties {
-                composition.write_property(property);
+                composition.write_property(property)?;
             }
             composition.commit(next);
             (
