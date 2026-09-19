@@ -22,7 +22,7 @@ use gstreamer::glib;
 use gstreamer::prelude::*;
 
 use super::error::GraphError;
-use super::properties::{apply_properties, teardown_partial};
+use super::properties::{apply_properties, teardown_partial, CheckedPropertyExt};
 use super::signature::infer_role;
 use super::spec::{GraphSpec, Link, Role};
 
@@ -445,9 +445,9 @@ impl EncoderHandle<'_> {
     }
 
     /// Set the encoder `bitrate` property (the live dynamic-bitrate touchpoint).
-    pub fn set_bitrate(&self, bitrate: u32) {
+    pub fn set_bitrate(&self, bitrate: u32) -> Result<(), GraphError> {
         self.0
-            .set_property_from_str("bitrate", &bitrate.to_string());
+            .set_property_from_str_checked("bitrate", &bitrate.to_string())
     }
 
     /// Read the encoder `bitrate` back (used by tests and telemetry).
@@ -466,8 +466,8 @@ impl OverlayHandle<'_> {
         self.0
     }
 
-    pub fn set_text(&self, text: &str) {
-        self.0.set_property("text", text);
+    pub fn set_text(&self, text: &str) -> Result<(), GraphError> {
+        self.0.set_property_checked("text", text)
     }
 }
 

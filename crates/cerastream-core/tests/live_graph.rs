@@ -171,7 +171,7 @@ fn live_test_pattern_graph_streams_and_bitrate_is_settable() {
 
     // The typed encoder handle is the bitrate controller's only touchpoint.
     let encoder = realized.encoder().expect("encoder handle");
-    encoder.set_bitrate(3500);
+    encoder.set_bitrate(3500).expect("writable bitrate");
     assert_eq!(
         encoder.bitrate(),
         3500,
@@ -211,7 +211,7 @@ fn live_test_pattern_graph_streams_and_bitrate_is_settable() {
     }
 
     // Change bitrate live mid-run to prove it is settable on a PLAYING graph.
-    encoder.set_bitrate(5000);
+    encoder.set_bitrate(5000).expect("writable bitrate");
     assert_eq!(encoder.bitrate(), 5000);
 
     pipeline
