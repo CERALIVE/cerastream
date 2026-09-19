@@ -1162,6 +1162,41 @@ pinned by the bindings impl (Task 31).
 
 ## Schema version history
 
+### 0.20.0 — encoder restart/fault observability
+
+`status.active_encode` gains two additive-optional `u64` counters read from the
+RK3588 MPP encoder element's own read-only GObject properties:
+
+```ts
+encoder_restarts: z.number().int().nonnegative().optional(),
+kernel_faults: z.number().int().nonnegative().optional(),
+```
+
+`encoder_restarts` mirrors `encoder-restarts`: every bounded MPP context restart
+the element has performed during this session, whatever the cause — a timeout,
+another runtime MPP error, or a kernel-attributed hardware fault. `kernel_faults`
+mirrors `kernel-faults`: only the kernel-attributed subset.
+
+**Absent is not zero.** A passthrough session has no encoder, a software encoder
+exposes no such property, and a Rockchip plugin predating either counter offers
+none — all three report the field ABSENT. `Some(0)` is the positive claim "this
+encoder was asked and has not restarted". A consumer that writes `?? 0` turns a
+legacy emitter into a false claim of health.
+
+**`kernel_faults: 0` is weak evidence.** The plugin's fault bridge is opt-in
+(`GST_MPP_FAULT_BRIDGE=1`) and ships OFF, so on a normal image the field reads `0`
+whether or not hardware faulted. A rise in `encoder_restarts` is the signal;
+`kernel_faults` is the attribution *when armed*. Never render a zero here as
+"the hardware is fine".
+
+The engine polls both on the existing 2 s liveness heartbeat (the properties emit
+no `g_object_notify`, so nothing else could observe them) and logs a `WARN
+encoder-restart:` line naming the exact new count and the delta on every rise.
+
+No method, event topic, error code or existing field changes; `V1_METHODS` stays
+at 8 and `EVENT_TOPICS` at 9. Prepared npm version: `2026.9.10`. Publish the
+bindings before any consumer pins them; a local link is not a substitute.
+
 ### 0.19.0 — identity-based raw video classification
 
 `CaptureDeviceKind` adds `raw_video` (uncompressed video without a supported
@@ -1223,6 +1258,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 | Version | Change |
 |---------|--------|
+| `0.20.0` (package `2026.9.10`) | Encoder restart/fault observability: additive-optional `status.active_encode.{encoder_restarts,kernel_faults}`, polled from the Rockchip encoder element on the existing 2 s liveness heartbeat. Absent ≠ `0`; `kernel_faults: 0` is weak evidence because the plugin fault bridge is opt-in and ships off. Existing fields/methods/topics unchanged. |
 | `0.18.0` (package `2026.9.6`) | Authoritative `list-switch-targets` query and optional `active_encode.switch_targets`; producer-owned session target types and `client.listSwitchTargets()`. Existing fields/protocol unchanged. |
 | `0.1.0` | Initial v1 schema: 8 methods, 7 events, 2-tier error codes, binary preview format. |
 | `0.2.0` | `get-capabilities` method (additive, not in `V1_METHODS`). |

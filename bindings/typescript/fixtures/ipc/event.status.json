@@ -28,7 +28,9 @@
       "passthrough": false,
       "gop_probe_outcome": "skipped",
       "frames_emitted": 1234,
-      "pipeline_playing": true
+      "pipeline_playing": true,
+      "encoder_restarts": 1,
+      "kernel_faults": 4
     },
     "preview_encoder_realized": {
       "selected_element": "mpph264enc",

@@ -46,6 +46,7 @@ use super::encode::{
     encoder_bitrate_unit, leg_output_caps, map_graph_error, resolved_encode_wire,
     set_encoder_bitrate, video_codec_label, VIDEO_COMPOSITOR_NAME,
 };
+use super::encoder_health::EncoderHealth;
 use super::hardware::VIDEO_SWITCH_NAME;
 use super::network::{
     network_embedded_audio_enabled, resolve_network_audio_branch, splice_network_leg,
@@ -222,18 +223,15 @@ impl Engine {
                     Some(net_active.clone()),
                     params.pipeline.clone(),
                     ActiveEncode {
-                        codec: encode_codec.clone(),
-                        resolution: encode_resolution.clone(),
-                        framerate: encode_framerate,
                         active_input: Some(net_active),
-                        switch_targets: None,
-                        decoder: None,
-                        input_codec: None,
                         passthrough: Some(false),
                         gop_probe_outcome: Some(gop_probe_outcome.to_string()),
                         gop_probe_ms,
-                        frames_emitted: None,
-                        pipeline_playing: None,
+                        ..ActiveEncode::new(
+                            encode_codec.clone(),
+                            encode_resolution.clone(),
+                            encode_framerate,
+                        )
                     },
                     preview_encode.realized(),
                 ));
@@ -396,6 +394,9 @@ impl Engine {
             mode: SessionMode::transcode(composition.is_some()),
             switch,
             composition,
+            // Seeded against the freshly realized element, so a restart in the
+            // PLAYING-to-first-heartbeat window still reads as a rise.
+            encoder_health: EncoderHealth::probe(&encoder),
             encoder: Some(encoder),
             bitrate_unit,
             bitrate_property,

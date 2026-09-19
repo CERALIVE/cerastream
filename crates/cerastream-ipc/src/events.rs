@@ -495,6 +495,8 @@ mod tests {
                 gop_probe_ms: None,
                 frames_emitted: None,
                 pipeline_playing: None,
+                encoder_restarts: None,
+                kernel_faults: None,
             });
         }
         ev.set_seq(3);

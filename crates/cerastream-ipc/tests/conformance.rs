@@ -298,6 +298,8 @@ fn emit_events(e: &mut Emitter) {
                 gop_probe_ms: None,
                 frames_emitted: Some(1234),
                 pipeline_playing: Some(true),
+                encoder_restarts: Some(1),
+                kernel_faults: Some(4),
             }),
             preview_encoder_realized: Some(PreviewEncoderRealized {
                 selected_element: Some("mpph264enc".into()),

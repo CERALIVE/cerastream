@@ -13,6 +13,7 @@ use gstreamer::prelude::*;
 use cerastream_ipc::events::{ActiveEncode, PreviewEncoderRealized};
 
 use super::change_policy::GateSample;
+use super::encoder_health::{EncoderHealth, EncoderRestartDelta};
 use super::{Session, SessionMode};
 
 impl Session {
@@ -30,6 +31,11 @@ impl Session {
     /// current `active` input, and the transcode decoder when present. Every
     /// session-bearing `Status` carries this (the engine is the reporter of record).
     pub(crate) fn active_encode(&self) -> ActiveEncode {
+        // Whatever the last `observe_encoder_health()` read — never a fresh
+        // GObject read, because this is built on several paths that already hold
+        // the engine mutex, and a counter that is one heartbeat stale is a
+        // faithful report of a value that changes a handful of times a year.
+        let health = self.encoder_health.as_ref().map(EncoderHealth::latest);
         ActiveEncode {
             codec: self.encode_codec.clone(),
             resolution: self.encode_resolution.clone(),
@@ -43,7 +49,21 @@ impl Session {
             gop_probe_ms: self.gop_probe_ms,
             frames_emitted: Some(self.produced.load(Ordering::Relaxed)),
             pipeline_playing: Some(self.is_producing()),
+            encoder_restarts: health.map(|h| h.restarts),
+            kernel_faults: health.and_then(|h| h.kernel_faults),
         }
+    }
+
+    /// Re-read the program encoder's counters and report an increase, for the
+    /// caller to log. `None` when nothing rose — or when there is no encoder to
+    /// ask, which is the ordinary passthrough/software case, not a failure.
+    pub(crate) fn observe_encoder_health(&self) -> Option<EncoderRestartDelta> {
+        let health = self.encoder_health.as_ref()?;
+        health.observe(self.encoder.as_ref()?)
+    }
+
+    pub(crate) fn encoder_health_subject(&self) -> Option<&str> {
+        self.encoder_health.as_ref().map(EncoderHealth::factory)
     }
 
     /// What this session's PREVIEW branch resolved its encoder to, for the

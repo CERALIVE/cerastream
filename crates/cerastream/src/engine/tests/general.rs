@@ -402,6 +402,8 @@ fn streaming_status_carries_active_encode_payload() {
         gop_probe_ms: None,
         frames_emitted: Some(42),
         pipeline_playing: Some(true),
+        encoder_restarts: Some(0),
+        kernel_faults: Some(0),
     };
     match streaming_status(
         Some("b".to_string()),
