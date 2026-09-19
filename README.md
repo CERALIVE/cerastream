@@ -379,6 +379,12 @@ granted; do not publish the engine crates. The IPC bindings package
 
 ## Pipeline graph builder
 
+Named property writes are checked before entering GObject's setter. Read-only
+properties and post-construction writes to construct-only properties return
+distinct typed rejections instead of panicking, including live bitrate, switching,
+composition and preview controls. This does not add construct-time property
+support. See [the property-write contract](docs/notes/property-writes.md).
+
 `cerastream-core::graph` builds pipelines programmatically from
 `(PlatformProfile, SourceKind, EncodeSpec, Overrides)` — a typed element list with
 properties and explicit links (`GraphSpec`), realized into a live `gst::Pipeline`

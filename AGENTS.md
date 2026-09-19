@@ -1189,9 +1189,10 @@ The RK3588 profile's encoder bitrate writes also require the image's
 `gstreamer1.0-rockchip-ceralive` fork: its `mpp*` encoder exposes the GObject
 property `bitrate`, unlike stock Radxa `gstreamer1.0-rockchip1`, which exposes
 `bps`. This is an image-layer, board-agnostic packaging requirement rather than an
-apt `Depends` relationship; unlike the typed PipeWire absence path, the current
-stock-package mismatch panics (`property 'bps' of type 'GstMppH264Enc' not found`).
-Graceful mismatch handling is a separate follow-up.
+apt `Depends` relationship. A stock-package mismatch formerly panicked
+(`property 'bps' of type 'GstMppH264Enc' not found`); the checked initial bitrate
+write now rejects a missing or non-writable property through the existing typed
+engine build error. It does not substitute a property name or change HAL scaling.
 
 ## RK3588 COMPOSITION IS A DISTINCT SESSION MODE [EXISTS]
 
@@ -2412,15 +2413,22 @@ Four things worth knowing before touching it:
   aggregator's deadline to `live:false min:0`. Measured: 9 of 9 runs of that
   pairing SIGSEGV'd on the packaged build; 9 of 9 survive with the pin, the
   working pairing is byte-unaffected (5.2 MB), and `stop` returns cleanly.
-- **`force-live` is NOT the remaining fix, and trying it costs a panic.** It is
+- **`force-live` remains construct-only; the incidental panic is now guarded.** It is
   the property that would make the deadline apply despite a failed query, and on
   this plugin it is `construct-only`: the engine sets properties after
-  construction, so `properties.rs` raises `property 'force-live' … is not
-  writable` — as a **panic**, which kills the engine at `start` for every session
-  including single-source. Both are separately recorded as debt.
+  construction. PR #186 observed `property 'force-live' … is not writable` as a
+  **panic** at `graph/properties.rs:70`. The platform-neutral property guard now
+  returns `GraphError::Property` with `PropertyRejection::ConstructOnly` instead.
+  This prevents the panic; it does NOT implement construct-time property support
+  or repair the aggregator deadline. See [property writes](docs/notes/property-writes.md).
 
 ## ANTI-PATTERNS
 
+- **Never use a bare named GObject setter in production.** `ElementSpec` writes
+  go through `graph::properties::apply_properties`; direct element/pad controls
+  use `CheckedPropertyExt`. Existence is not writability: reject CONSTRUCT_ONLY
+  separately from missing WRITABLE before setting, including the caps path.
+  Propagate errors before acknowledging a control or committing its state.
 - **Never let an aggregator pick the program's frame size.** A `GstVideoAggregator`
   with an unconstrained src pad fixates to its pad-template MINIMUM whenever its
   pads have not negotiated yet, and on RK3588 that reaches the hardware encoder as

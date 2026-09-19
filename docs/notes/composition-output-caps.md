@@ -141,5 +141,9 @@ Two follow-ups are named rather than attempted here:
    turning "my primary pad has no buffer at this deadline" into a fatal flow
    error is the deeper defect, and it lives in `gstreamer-rockchip`.
 
-A third, incidental finding: setting a non-writable GObject property **panics**
-instead of returning a typed error. That is its own latent crash surface.
+A third, incidental finding was that setting a non-writable GObject property
+**panicked** instead of returning a typed error. The subsequent platform-neutral
+[property-write guard](property-writes.md) closes that crash surface with distinct
+read-only and construct-only errors. The quoted panic above is the historical
+PR #186 reproduction, not current behavior. Construct-time support and the
+aggregator deadline remain separate work.
