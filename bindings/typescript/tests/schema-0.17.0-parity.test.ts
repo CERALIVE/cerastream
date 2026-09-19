@@ -61,9 +61,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, '..', 'fixtures', 'ipc');
 
-describe('schema version is 0.19.0 in lockstep across languages', () => {
-	test('the TS constant is 0.19.0', () => {
-		expect(SCHEMA_VERSION).toBe('0.19.0');
+describe('schema version is 0.20.0 in lockstep across languages', () => {
+	test('the TS constant is 0.20.0', () => {
+		expect(SCHEMA_VERSION).toBe('0.20.0');
 	});
 
 	test('the Rust-emitted conformance manifest agrees', () => {
@@ -231,7 +231,12 @@ describe('TS Zod field set matches the Rust serde field set (0.4.0 additions)', 
 
 	test('ActiveEncode carries codec, resolution, framerate, active_input, decoder, input_codec', () => {
 		expect(Object.keys(activeEncodeSchema.shape).sort()).toEqual(
-			[...ADDED_0_4_0_FIELDS.activeEncode, 'switch_targets'].sort(),
+			[
+				...ADDED_0_4_0_FIELDS.activeEncode,
+				'switch_targets',
+				'encoder_restarts',
+				'kernel_faults',
+			].sort(),
 		);
 		expect(Object.keys(statusEventSchema.shape)).toContain('active_encode');
 	});
@@ -1298,5 +1303,65 @@ describe('0.11.0 consumer accepts 0.12.0 typed capture causes', () => {
 		]);
 		const oldRpc = rpcError011.parse(rpcEnvelope);
 		expect(oldRpc.error.data).toEqual({ code: 'cerastream.params.invalid' });
+	});
+});
+
+describe('0.20.0 encoder-health counters additive contract', () => {
+	test('both counters are on active_encode and are optional', () => {
+		for (const key of ['encoder_restarts', 'kernel_faults'] as const) {
+			expect(Object.keys(activeEncodeSchema.shape)).toContain(key);
+		}
+	});
+
+	test('absent, zero and a real count are three distinguishable wire states', () => {
+		// The whole point of the feature: a consumer must be able to tell "this
+		// engine was never asked" from "this encoder has not restarted". Collapsing
+		// them with `?? 0` turns a legacy emitter into a false claim of health.
+		const legacy = activeEncodeSchema.parse({
+			codec: 'h264',
+			resolution: '1280x720',
+			framerate: 30,
+		});
+		expect(legacy.encoder_restarts).toBeUndefined();
+		expect(legacy.kernel_faults).toBeUndefined();
+
+		const clean = activeEncodeSchema.parse({
+			codec: 'h265',
+			resolution: '1920x1080',
+			framerate: 30,
+			encoder_restarts: 0,
+			kernel_faults: 0,
+		});
+		expect(clean.encoder_restarts).toBe(0);
+
+		const faulted = activeEncodeSchema.parse({
+			codec: 'h265',
+			resolution: '3840x2160',
+			framerate: 59.94,
+			encoder_restarts: 1,
+			kernel_faults: 4,
+		});
+		expect(faulted.encoder_restarts).toBe(1);
+		expect(faulted.kernel_faults).toBe(4);
+	});
+
+	test('the committed status fixture carries what the Rust emitter produced', () => {
+		const envelope = JSON.parse(readFileSync(join(FIXTURES_DIR, 'event.status.json'), 'utf8')) as {
+			params: unknown;
+		};
+		const status = statusEventSchema.parse(envelope.params);
+		expect(status.active_encode?.encoder_restarts).toBe(1);
+		expect(status.active_encode?.kernel_faults).toBe(4);
+	});
+
+	test('a negative count is refused rather than silently accepted', () => {
+		expect(() =>
+			activeEncodeSchema.parse({
+				codec: 'h264',
+				resolution: '1280x720',
+				framerate: 30,
+				encoder_restarts: -1,
+			}),
+		).toThrow();
 	});
 });

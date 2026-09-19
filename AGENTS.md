@@ -447,6 +447,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Engine seam the IPC server drives | `crates/cerastream-ipc/src/engine.rs` (`EngineControl` trait — the **bin** implements it in `crates/cerastream/src/engine.rs`, Task 29) |
 | Engine assembly (`EngineControl` impl, live program graph, 20 ms bitrate loop, event publishing) | `crates/cerastream/src/engine.rs` |
 | Why a stop ends on an access-unit boundary (the three bounded drains, their measured ceilings, and why `SRTO_LINGER` is not the answer) | `crates/cerastream/src/engine/teardown.rs` + tests `engine/tests/stop_tail.rs`; see "THE STOP TAIL" below |
+| Whether the program encoder has restarted its MPP context, and how the operator finds out | `crates/cerastream/src/engine/encoder_health.rs` (the watch) + `Engine::liveness_status_tick` (`engine/buffering.rs`, the poll) + `status.active_encode.{encoder_restarts,kernel_faults}` (the report); tests `engine/tests/encoder_health.rs`; see "THE ENCODER RESTART COUNTERS" below |
 | Transactional live config change (`change-config`, Todo 9) | `crates/cerastream/src/engine/config_change.rs` (the transaction: claim → teardown → rebuild → outcome gate → commit/rollback/escalate) + `engine/change_policy.rs` (the PURE half: `ChangeDeadlines`, `GateSample`, `KnownGood`, `merge_delta`) + `engine/teardown.rs` (`teardown_bounded`, the deadline the unwind previously lacked) + `engine/reporting.rs::gate_sample`. Wire types in `crates/cerastream-ipc/src/config_change.rs`; `Event::ConfigChange` in `events.rs`. Resolution/framerate/codec/pipeline/`input_id` are baked into the graph at build time, so a change REPLACES the session — under the SAME `lifecycle` mutex `start`/`stop` hold, so a `stop` queues behind it. `applied` requires PLAYING **and** advancing frames (a camera asked for a mode it cannot produce sits in PLAYING emitting nothing), never PLAYING alone. Rollback targets the last gate-satisfying config of THIS process and runs exactly ONCE; with no such config a failure goes straight to `rollback_failed` rather than guessing. **DECLARED WORST-CASE TRANSACTION BOUND: 65 000 ms** (`CHANGE_CONFIG_WORST_CASE_BOUND_MS`, logged at boot) — CeraUI's orchestrator sizes its own timeout from it, so changing a phase deadline is a published-contract change. Full wire contract + phase table: [`docs/adr/schema.md`](docs/adr/schema.md) §11 (schema `0.10.0`, stamped in lockstep across Rust + TS and published to consumers as `@ceralive/cerastream` `2026.7.4`; the TS surface is `changeConfigParamsSchema`/`changeConfigResultSchema` + `client.changeConfig()` + the `config-change` event topic). Tests `crates/cerastream/src/engine/tests/config_change.rs` |
 | Disk-backed egress spool ring (Task 29; flagged, online pass-through) | `crates/cerastream/src/spool/` (`mod` = `DiskSpool` API + budget/free-space; `ring` = segment-file index); seams in `crates/cerastream/src/engine/buffering.rs` (`build_spool`) + `engine/pipeline.rs` (`attach_appsink`); config `[spool]` in `crates/cerastream-core/src/config/mod.rs` |
 | Transport survivability — drop-through + bounded RAM catch-up (ADR-0009, Todo 21) | `engine/catchup.rs` (`CatchUpRing`: ONE bounded deque holding retained-sent AND unsent chunks in one FIFO, preallocated buffer free list, drop-oldest, age-based skip-to-live, `resume_floor_seq`, one-mark-per-gap). `engine/egress.rs` (the ONE exclusive egress worker — it owns ALL of `transport.send`/`start`/`stop`, live egress, reconnect and replay alike — plus `EgressHandles`, `EgressCtx` and the BOUNDED shutdown join). `engine/egress_signals.rs` (the `SRTO_SNDDATA`+stale-RTT detector, the `snd_buf`+latency resume point, the rate-limited edge log). **Sizing (§6.1):** `window_ms = clamp(srt latency, 2 s..8 s)`, `window_bytes = window_ms × bitrate × 1.25`, absolute cap 64 MiB — validated against the ADR's own measurements (4 s/6 Mbps budgets 3 750 000 B vs a measured 3 749 284 B high-water). **Three rules a refactor must not break:** the appsink only pushes (never sends, never returns `FlowError::Error`); nothing outside the worker touches the transport lifecycle; and there is NO per-iteration chunk budget on the replay path — `DRAIN_BATCH_CHUNKS` is deleted, not retuned, because it was a measured 13.468 Mbps ceiling. Tests: `engine/tests/transport_survivability.rs` |
@@ -2613,6 +2614,22 @@ P7-PREFLIGHT are both DEFERRED, with the missing evidence named in the ledger.
   `property-failure` instead of killing the engine. This covers the CAPTURE paths too:
   `realize_capture_leg` and `probe_capture_leg_spec` are a parallel manual realizer and
   probe, and they each carried their own copy of the unchecked loop until F7.
+- **Never default an absent `encoder_restarts`/`kernel_faults` to `0`, and never
+  alert on their absolute value.** Absent means the engine was not able to ask —
+  a passthrough session, a software encoder, a plugin predating the counter — so
+  `?? 0` converts "unknown" into a positive claim of health, which is the exact
+  failure the counters exist to remove. And the value starts at `0`, so an
+  alert on "non-zero" is silent for the first restart and permanent afterwards:
+  compare against the element's own previous sample. Equally: never read
+  `kernel_faults: 0` as "the hardware is fine" — the plugin's fault bridge is
+  opt-in and ships OFF, so it reads `0` on a normal image whether or not hardware
+  faulted (see "THE ENCODER RESTART COUNTERS ARE READ NOW").
+- **Never read an element property from a separately versioned plugin with a bare
+  `property::<T>`.** It PANICS on a name the element does not carry AND on a type
+  mismatch, so "this element exposes this property" is a claim about the installed
+  `gstreamer1.0-rockchip-ceralive` package, not a compile-time fact. Check the
+  `ParamSpec`'s name, type and READABLE flag first and degrade to "not watched" —
+  the same rule the realizer already follows for property WRITES.
 - **Never read `FrameLiveness` as "what the pipeline produced".** It advances only
   after a chunk was DELIVERED (ADR-0009), so with the links down it reads zero on a
   perfectly healthy graph. The session's own production counter — taken at the
@@ -2702,6 +2719,83 @@ P7-PREFLIGHT are both DEFERRED, with the missing evidence named in the ledger.
   encoder up by. `engine.rs::set_encoder_bitrate` resolves the property from the HAL
   (`encoder_bitrate_property`); `tests/hw-smoke.sh` Phase A mirrors it. Never
   re-hardcode a property name or scaling rule at a bitrate write site.
+
+## THE ENCODER RESTART COUNTERS ARE READ NOW (2026-09-19) [EXISTS — host-verified, NO board has run it]
+
+The Rockchip MPP encoder recovers from a runtime fault by destroying and
+recreating its MPP context (bounded: three restarts per ten seconds, then
+`GST_STREAM_ERROR_ENCODE` / `encoder restart budget exhausted`), and has
+published a read-only `encoder-restarts` counter for it all along; PR #44 added
+`kernel-faults` beside it for the kernel-attributed subset. **cerastream read
+neither** — a tree-wide grep for `encoder-restarts` returned zero matches.
+
+So a real RKVENC hardware fault on a shipped board was recovered from and left
+**no trace anywhere in the product**: the counter advanced inside the element, the
+stream carried on, and nothing logged it, reported it, or made it answerable
+afterwards. A mechanism that CAN recover from a fault is not a product that KNOWS
+one happened. The 2026-09-19 Rock drill had to read `encoder-restarts` from a
+purpose-built harness pipeline of the engine's own shape for exactly this reason.
+
+`engine/encoder_health.rs` is the watch, seeded per session at build from the
+realized element and polled by `Engine::liveness_status_tick`. Five things about
+it are decisions rather than detail.
+
+- **It is a POLL because it has to be.** Neither property emits
+  `g_object_notify` — confirmed on a live element, where `-v` prints nothing as
+  the value changes — so a signal subscription would be wired to an edge that is
+  never raised.
+- **It rides the EXISTING 2 s liveness heartbeat, not a second loop.**
+  `liveness_status_tick` already runs on the supervision loop and already builds
+  the `active_encode` block these counters ride on, so they are read exactly when
+  the status carrying them is built and a heartbeat can never publish a value
+  older than its own tick. The read sits under `inner` next to
+  `active_encode()`'s existing `pipeline.current_state()` — a property read, NOT
+  the bounded GStreamer probe the mutex anti-pattern keeps out — and the warning
+  is emitted after the lock is released, the same shape the publish already had.
+- **Only an INCREASE is news.** The absolute value starts at `0` and means
+  nothing alone: a reader that alerted on "non-zero" would be silent for the one
+  sample that matters and then shout forever after. The comparison is against
+  this element's own previous sample, a backwards-moving counter is not a
+  restart, and the baseline is taken AT SESSION BUILD so a restart in the
+  PLAYING-to-first-heartbeat window still reads as a rise.
+- **Absence is an answer, never a zero.** A passthrough session has no encoder, a
+  software encoder has no such property, and a plugin predating either counter
+  exposes none — all three report the wire field ABSENT, while `Some(0)` is the
+  positive claim "asked, and has not restarted". Because `property::<u64>` PANICS
+  on a missing name or a type mismatch and the element ships in a separately
+  versioned package, the probe checks name + `G_TYPE_UINT64` + READABLE first and
+  degrades to "not watched" instead of aborting the engine.
+- **`kernel_faults: 0` is WEAK EVIDENCE and is documented as such.** The plugin's
+  fault bridge is opt-in (`GST_MPP_FAULT_BRIDGE=1`) and ships OFF, so on a normal
+  image that field reads `0` whether or not hardware faulted. **This work does not
+  change that default.** `encoder_restarts` is the always-live signal;
+  `kernel_faults` is the attribution once an operator arms the bridge, and it
+  rides along because a second property read costs nothing.
+
+The operator-facing line is greppable on `encoder-restart` and names the exact
+new count and the delta, with the element named by FACTORY rather than by graph
+instance name (`venc_bps` tells nobody anything):
+
+```
+WARN encoder-restart: mpph265enc recreated its MPP context — encoder-restarts 0 -> 1 (+1), kernel-faults 0 -> 3 (+3)
+```
+
+With no `kernel-faults` property the second half reads `unavailable` — an absent
+instrument is STATED, never rendered as a measured zero.
+
+Wire contract: additive-optional `status.active_encode.{encoder_restarts,
+kernel_faults}` at schema `0.20.0`, bindings prepared as `2026.9.10` (publish
+before any consumer pins it; a local link is not a substitute).
+
+**Proof boundary.** Ten host tests drive two real `GstElement` subclasses
+registered at test time — one with both `uint64` read-only counters, one with
+`encoder-restarts` alone — so the lookup, the type check and `property::<u64>`
+run against real GObject machinery; five mutations were verified RED. **No
+RK3588 is present in this environment**, so the real `mpph265enc` has never
+executed this code, and that the plugin's counter advances on a real silicon
+fault is the plugin's own contract (proven by the 2026-09-19 fault-injection
+drill), not something re-established here. Full record:
+[`docs/notes/encoder-restart-observability.md`](docs/notes/encoder-restart-observability.md).
 
 ## THE STOP TAIL: A TEARDOWN ENDS ON AN ACCESS-UNIT BOUNDARY (2026-09-19) [EXISTS — Rock 5B+ A/B]
 

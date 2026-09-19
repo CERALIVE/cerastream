@@ -85,6 +85,10 @@ mod devices;
 mod egress;
 mod egress_signals;
 mod encode;
+mod encoder_health;
+#[cfg(test)]
+#[path = "engine/tests/encoder_health.rs"]
+mod encoder_health_tests;
 mod hardware;
 mod hdmirx;
 #[cfg(test)]
@@ -298,6 +302,11 @@ pub(crate) struct Session {
     /// The program encoder — `None` in a passthrough session (no re-encode). Every
     /// bitrate write site guards on this being `Some`.
     encoder: Option<gst::Element>,
+    /// The watch on [`Self::encoder`]'s own `encoder-restarts` / `kernel-faults`
+    /// counters (`engine::encoder_health`). `None` whenever there is nothing to
+    /// watch — a passthrough session, a software encoder, or a Rockchip plugin
+    /// predating the counters — and never a fabricated zero.
+    encoder_health: Option<encoder_health::EncoderHealth>,
     bitrate_unit: BitrateUnit,
     /// The encoder's real GObject bitrate property name, resolved from the HAL
     /// at build time so every bitrate write targets the property the element
@@ -439,6 +448,9 @@ impl Session {
             mode: SessionMode::Transcode,
             switch: Some(switch),
             composition: None,
+            // `identity` exposes no `encoder-restarts`, so the watch is correctly
+            // absent here — the same answer a software encoder gives in production.
+            encoder_health: encoder_health::EncoderHealth::probe(&encoder),
             encoder: Some(encoder),
             bitrate_unit: BitrateUnit::KilobitsPerSecond,
             // `identity` stands in for the encoder, and it has no `bitrate`: naming
@@ -518,6 +530,7 @@ impl Session {
         session.mode = SessionMode::Passthrough;
         session.switch = None;
         session.encoder = None;
+        session.encoder_health = None;
         session.legs = Vec::new();
         session.input_codec = Arc::new(Mutex::new(Some("h264".to_string())));
         session.encode_codec = "h264".to_string();

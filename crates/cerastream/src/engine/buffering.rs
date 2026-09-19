@@ -260,6 +260,15 @@ impl Engine {
     /// session under `inner` and publishes outside the lock — `active_encode()`'s
     /// reads (the cached pipeline state and the relaxed liveness counter) are
     /// non-blocking.
+    ///
+    /// It is also where the program encoder's own restart/fault counters are
+    /// polled (`engine::encoder_health`). That rides HERE rather than on a loop
+    /// of its own for two reasons: the counters have no `g_object_notify`, so
+    /// something must poll them, and they are read exactly when the status that
+    /// carries them is built, so a heartbeat can never report a value older than
+    /// its own tick. The read happens under `inner` alongside `active_encode()`'s
+    /// existing element reads; the resulting warning is emitted after the lock is
+    /// released, the same shape the publish already uses.
     pub fn liveness_status_tick(&self) {
         let now = self.now_ms();
         if now.saturating_sub(self.liveness_heartbeat_ms.load(Ordering::Relaxed))
@@ -267,19 +276,38 @@ impl Engine {
         {
             return;
         }
-        let status = {
+        let (status, restart, subject) = {
             let inner = self.inner.lock();
             let Some(session) = inner.session.as_ref() else {
                 return;
             };
-            streaming_status(
-                Some(session.active.clone()),
-                session.active_profile.clone(),
-                session.active_encode(),
-                session.preview_encoder_realized(),
+            let restart = session.observe_encoder_health();
+            let subject = session
+                .encoder_health_subject()
+                .unwrap_or_default()
+                .to_string();
+            (
+                streaming_status(
+                    Some(session.active.clone()),
+                    session.active_profile.clone(),
+                    session.active_encode(),
+                    session.preview_encoder_realized(),
+                ),
+                restart,
+                subject,
             )
         };
         self.liveness_heartbeat_ms.store(now, Ordering::Relaxed);
+        if let Some(delta) = restart {
+            eprintln!(
+                "WARN encoder-restart: {subject} recreated its MPP context — \
+                 encoder-restarts {} -> {} (+{}), kernel-faults {}",
+                delta.previous_restarts,
+                delta.restarts,
+                delta.restarts_delta,
+                delta.kernel_faults_report(),
+            );
+        }
         self.publish(status);
     }
 }

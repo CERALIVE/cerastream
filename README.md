@@ -190,6 +190,26 @@ its own, so `process` gives up no cleanup. Reproduce without hardware with
 The Debian package always seeds `/etc/cerastream.toml` and the systemd unit always passes
 it to `run --config`; omitting the argument is reserved for simulation-only test smokes.
 
+**Encoder restart observability (2026-09-19):** the Rockchip MPP encoder already
+recovers from a runtime fault by recreating its MPP context, and has published a
+read-only `encoder-restarts` counter for it all along — but the engine never read
+it, so a real hardware fault on a shipped board was recovered from and left no
+trace anywhere in the product. `status.active_encode` now carries
+`encoder_restarts` and `kernel_faults`, polled from the live element on the
+existing 2 s liveness heartbeat (the properties emit no `g_object_notify`, so a
+poll is the only way to see them), and every rise logs a greppable `WARN
+encoder-restart:` line naming the exact new count and the delta. Only an increase
+is reported: the absolute value starts at `0` and says nothing alone. Absence is
+an answer rather than a zero — a passthrough session, a software encoder and a
+plugin predating the counter all report the field ABSENT, while `Some(0)` is the
+positive claim "asked, and has not restarted". `kernel_faults: 0` is weak
+evidence on purpose: the plugin's fault bridge is opt-in
+(`GST_MPP_FAULT_BRIDGE=1`) and ships OFF, and this change does not alter that.
+Schema `0.20.0`, bindings prepared as `2026.9.10`. Host-verified only — no RK3588
+is present in this environment, so the real `mpph265enc` has not executed this
+code. See `AGENTS.md §THE ENCODER RESTART COUNTERS ARE READ NOW` and
+[`docs/notes/encoder-restart-observability.md`](docs/notes/encoder-restart-observability.md).
+
 **Stop tail (2026-09-19):** a stopped stream ended mid-access-unit, so the final
 access unit of a recording was damaged — `ffmpeg -xerror` exited 183 with
 `corrupt input packet`, the H.264 decoder reported `error while decoding MB x y`,

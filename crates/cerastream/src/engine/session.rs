@@ -379,6 +379,7 @@ impl Engine {
             switch: None,
             composition: None,
             encoder: None,
+            encoder_health: None,
             bitrate_unit: BitrateUnit::BitsPerSecond,
             bitrate_property: "bitrate",
             legs: Vec::new(),
