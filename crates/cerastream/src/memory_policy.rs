@@ -1,6 +1,8 @@
-//! Opt-in glibc policy; system defaults remain the production default.
+//! glibc reclamation policy; allocation thresholds and arena counts stay unchanged.
 
 use std::sync::OnceLock;
+
+pub(crate) mod maintenance;
 
 static POLICY: OnceLock<Policy> = OnceLock::new();
 #[cfg(test)]
@@ -24,16 +26,28 @@ impl std::fmt::Display for PolicyError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Policy {
     System,
+    Periodic,
     Arena,
     Thresholds,
     Trim,
     Combined,
 }
 
+impl Default for Policy {
+    fn default() -> Self {
+        if cfg!(all(target_os = "linux", target_env = "gnu")) {
+            Self::Periodic
+        } else {
+            Self::System
+        }
+    }
+}
+
 impl Policy {
     fn parse(value: &str) -> Result<Self, PolicyError> {
         match value {
             "system" => Ok(Self::System),
+            "periodic" => Ok(Self::Periodic),
             "arena" => Ok(Self::Arena),
             "thresholds" => Ok(Self::Thresholds),
             "trim" => Ok(Self::Trim),
@@ -45,6 +59,7 @@ impl Policy {
     const fn settings(self) -> (bool, bool, bool) {
         match self {
             Self::System => (false, false, false),
+            Self::Periodic => (false, false, true),
             Self::Arena => (true, false, false),
             Self::Thresholds => (false, true, false),
             Self::Trim => (false, false, true),
@@ -56,7 +71,7 @@ impl Policy {
 pub(crate) fn initialize() -> Result<Policy, PolicyError> {
     let policy = match std::env::var("CERASTREAM_ALLOCATOR_POLICY") {
         Ok(value) => Policy::parse(&value)?,
-        Err(std::env::VarError::NotPresent) => Policy::System,
+        Err(std::env::VarError::NotPresent) => Policy::default(),
         Err(std::env::VarError::NotUnicode(_)) => return Err(PolicyError::Environment),
     };
     if POLICY.get().is_some() {
@@ -65,6 +80,10 @@ pub(crate) fn initialize() -> Result<Policy, PolicyError> {
     apply(policy)?;
     POLICY.set(policy).map_err(|_| PolicyError::Reinitialized)?;
     Ok(policy)
+}
+
+pub(crate) fn current() -> Policy {
+    POLICY.get().copied().unwrap_or(Policy::System)
 }
 
 fn apply(policy: Policy) -> Result<(), PolicyError> {
@@ -99,19 +118,55 @@ pub(crate) fn after_session_drop() {
     if !trim {
         return;
     }
+    let report = trim_free_pages();
+    eprintln!(
+        "allocator-trim: trigger=session-drop released={} elapsed_us={}",
+        report.released,
+        report.elapsed.as_micros(),
+    );
+}
+
+#[derive(Debug)]
+pub(crate) struct TrimReport {
+    pub released: bool,
+    pub elapsed: std::time::Duration,
+}
+
+fn trim_free_pages() -> TrimReport {
+    let started = std::time::Instant::now();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
+    let released = {
         // SAFETY: malloc_trim is MT-Safe and takes only a padding size, not pointers.
         // Zero returned means no pages were releasable, not a failed stream stop.
-        let _released = unsafe { libc::malloc_trim(0) };
+        let released = unsafe { libc::malloc_trim(0) } != 0;
         #[cfg(test)]
         TRIM_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        released
+    };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let released = false;
+    TrimReport {
+        released,
+        elapsed: started.elapsed(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_policy_is_portable_and_does_not_tune_malloc() {
+        // Given a build target; when selecting its default; then only glibc trims.
+        let expected = if cfg!(all(target_os = "linux", target_env = "gnu")) {
+            Policy::Periodic
+        } else {
+            Policy::System
+        };
+        assert_eq!(Policy::default(), expected);
+        assert_eq!(Policy::Periodic.settings(), (false, false, true));
+        assert_eq!(Policy::parse("periodic"), Ok(Policy::Periodic));
+    }
 
     #[test]
     fn fixed_profiles_have_independent_effects() {
