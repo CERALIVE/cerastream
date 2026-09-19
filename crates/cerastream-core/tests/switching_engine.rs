@@ -219,6 +219,145 @@ fn pre_roll_on_active_source_is_illegal() {
     );
 }
 
+/// `a` on air, `b` and `c` behind it, `b` already dead — the shape a churning
+/// session leaves behind and the one `remove_source` is meant to clean up.
+fn three_sources_a_active_b_lost() -> SwitchEngine {
+    let mut e = SwitchEngine::new(SwitchPolicy::default());
+    for id in ["a", "b", "c"] {
+        e.add_source(id).unwrap();
+        e.pre_rolled(id).unwrap();
+    }
+    e.switch_to("a").unwrap();
+    e.source_lost("b").unwrap();
+    e
+}
+
+#[test]
+fn remove_source_forgets_a_lost_source_entirely() {
+    let mut e = three_sources_a_active_b_lost();
+    assert_eq!(e.tracked_ids(), vec!["a", "b", "c"]);
+
+    assert!(e.remove_source("b").unwrap());
+
+    assert_eq!(e.state("b"), None, "a removed source is no longer tracked");
+    assert_eq!(
+        e.tracked_ids(),
+        vec!["a", "c"],
+        "the survivors keep their relative priority order"
+    );
+    assert_eq!(e.active(), Some("a"), "removal never moves the program");
+}
+
+#[test]
+fn removing_an_unknown_source_is_a_noop() {
+    let mut e = three_sources_a_active_b_lost();
+    assert!(!e.remove_source("ghost").unwrap());
+    assert_eq!(e.tracked_ids(), vec!["a", "b", "c"]);
+}
+
+#[test]
+fn removing_the_on_air_source_is_refused() {
+    let mut e = three_sources_a_active_b_lost();
+    let err = e.remove_source("a").unwrap_err();
+    assert_eq!(err, SwitchError::ActiveSource { id: "a".into() });
+    assert_eq!(
+        e.active(),
+        Some("a"),
+        "the refusal leaves the program alone"
+    );
+    assert_eq!(e.state("a"), Some(SourceState::Active));
+    assert_eq!(e.tracked_ids(), vec!["a", "b", "c"]);
+}
+
+/// The semantics-preservation proof: an already-ineligible (`Lost`) source is
+/// not a fallback candidate, so dropping it cannot change who takes over. Both
+/// halves must fail over to the same source.
+#[test]
+fn removing_a_lost_source_does_not_change_the_failover_choice() {
+    let mut retained = three_sources_a_active_b_lost();
+    retained.source_lost("a").unwrap();
+
+    let mut removed = three_sources_a_active_b_lost();
+    removed.remove_source("b").unwrap();
+    removed.source_lost("a").unwrap();
+
+    assert_eq!(retained.active(), Some("c"));
+    assert_eq!(
+        removed.active(),
+        retained.active(),
+        "removing the dead b must pick the same fallback as leaving it in place"
+    );
+}
+
+/// Removal must compact the priority order, never permute it. With four sources
+/// an order-destroying removal (a swap-with-last) is observable twice over: in
+/// `tracked_ids`, and in which source `NextPriority` then fails over to.
+#[test]
+fn removing_a_middle_source_preserves_the_priority_order() {
+    let mut e = SwitchEngine::new(SwitchPolicy::default());
+    for id in ["a", "b", "c", "d"] {
+        e.add_source(id).unwrap();
+        e.pre_rolled(id).unwrap();
+    }
+    e.switch_to("a").unwrap();
+    e.source_lost("b").unwrap();
+
+    e.remove_source("b").unwrap();
+    assert_eq!(
+        e.tracked_ids(),
+        vec!["a", "c", "d"],
+        "c must stay ahead of d after b is compacted out"
+    );
+    assert_eq!(e.standby_ids(), vec!["c", "d"]);
+
+    e.source_lost("a").unwrap();
+    assert_eq!(
+        e.active(),
+        Some("c"),
+        "failover must take the highest-priority survivor, not the one swapped into b's slot"
+    );
+}
+
+/// The converse, stated so it is a decision and not a surprise: removing a source
+/// that was still eligible does withdraw it as a fallback candidate. That is what
+/// removal means — the source is gone, not merely unhealthy.
+#[test]
+fn removing_a_standby_source_withdraws_it_as_a_fallback() {
+    let mut e = three_sources_a_active_b_lost();
+    assert_eq!(e.standby_ids(), vec!["c"]);
+
+    e.remove_source("c").unwrap();
+    assert!(e.standby_ids().is_empty());
+
+    let events = e.source_lost("a").unwrap();
+    assert!(events.contains(&SwitchEvent::FailoverUnavailable { lost: "a".into() }));
+    assert_eq!(e.active(), None);
+}
+
+/// A removed id is genuinely forgotten, so re-adding it is a fresh registration
+/// that starts at `Probing` and takes the lowest priority.
+#[test]
+fn a_removed_id_can_be_added_again_as_a_new_source() {
+    let mut e = three_sources_a_active_b_lost();
+    e.remove_source("b").unwrap();
+
+    e.add_source("b").unwrap();
+    assert_eq!(e.state("b"), Some(SourceState::Probing));
+    assert_eq!(e.tracked_ids(), vec!["a", "c", "b"]);
+}
+
+/// Without removal a lost source keeps its slot — the reattach contract this
+/// change must not weaken.
+#[test]
+fn a_lost_source_is_retained_for_reattach_unless_explicitly_removed() {
+    let mut e = three_sources_a_active_b_lost();
+    assert_eq!(e.state("b"), Some(SourceState::Lost));
+
+    e.source_reattached("b").unwrap();
+    assert_eq!(e.state("b"), Some(SourceState::Probing));
+    assert_eq!(e.tracked_ids(), vec!["a", "b", "c"]);
+}
+
 #[test]
 fn removing_a_standby_source_does_not_disturb_the_program() {
     let mut e = two_sources_a_active();

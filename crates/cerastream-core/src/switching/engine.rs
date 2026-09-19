@@ -21,6 +21,11 @@
 //!   issues a new switch. This holds regardless of `fallbackswitch` priority,
 //!   which is why the engine drives `active-pad` manually rather than leaning on
 //!   the element's priority auto-switch.
+//! * **Retention is explicit.** A lost source keeps its slot so the same id can
+//!   return via [`SwitchEngine::source_reattached`]; an id that will never return
+//!   is dropped by [`SwitchEngine::remove_source`]. Those are the only two
+//!   outcomes — nothing expires on its own, so a caller that tears a source down
+//!   for good owes the engine a `remove_source`.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -155,6 +160,16 @@ impl SwitchEngine {
             .collect()
     }
 
+    /// Every source id the engine still tracks, in priority order — including the
+    /// [`Lost`](SourceState::Lost) ones it is holding open for a
+    /// [`source_reattached`](SwitchEngine::source_reattached). This is what
+    /// [`remove_source`](SwitchEngine::remove_source) shrinks, so it is also the
+    /// observable an operator or a test uses to see the engine's retention.
+    #[must_use]
+    pub fn tracked_ids(&self) -> Vec<&str> {
+        self.order.iter().map(String::as_str).collect()
+    }
+
     /// Register a freshly discovered source (`DeviceAdded` for a new device). The
     /// source starts in [`SourceState::Probing`]. Re-registering a known,
     /// non-lost source is a no-op; a *lost* source comes back via
@@ -166,6 +181,42 @@ impl SwitchEngine {
         self.states.insert(id.to_string(), SourceState::Probing);
         self.order.push(id.to_string());
         Ok(Vec::new())
+    }
+
+    /// Forget `id` completely — the counterpart to
+    /// [`add_source`](SwitchEngine::add_source), and the only way an entry ever
+    /// leaves the engine. Returns whether the engine was tracking `id`.
+    ///
+    /// [`source_lost`](SwitchEngine::source_lost) deliberately does **not** do
+    /// this: a lost source keeps its slot precisely so the same id can come back
+    /// through [`source_reattached`](SwitchEngine::source_reattached). Removal is
+    /// for a source that will never return *under this id* — a device that
+    /// re-enumerated under a different node path, or a route the operator
+    /// replaced with a different device. Without it those ids accumulate for the
+    /// lifetime of the session.
+    ///
+    /// Relative priority order of the surviving sources is preserved, so a
+    /// [`NextPriority`](FallbackKind::NextPriority) failover picks exactly the
+    /// source it would have picked with `id` still present. Removing a source
+    /// that was eligible does withdraw it as a fallback candidate — that is the
+    /// intended meaning of removal, not a side effect.
+    ///
+    /// No [`SwitchEvent`] is emitted: removal is bookkeeping, and refusing the
+    /// on-air source makes it structurally incapable of moving the program.
+    ///
+    /// # Errors
+    /// [`SwitchError::ActiveSource`] if `id` is the source currently on air.
+    /// Switch or fail the program away from it first.
+    pub fn remove_source(&mut self, id: &str) -> Result<bool, SwitchError> {
+        if self.active.as_deref() == Some(id) {
+            return Err(SwitchError::ActiveSource { id: id.to_string() });
+        }
+        if self.states.remove(id).is_none() {
+            return Ok(false);
+        }
+        self.order.retain(|known| known != id);
+        self.awaiting_recovery.remove(id);
+        Ok(true)
     }
 
     /// Pre-roll completed for `id` (`fallbackswitch` pad healthy / first keyframe):
@@ -405,5 +456,115 @@ mod tests {
             "a failed activation must surface FailoverUnavailable"
         );
         assert_eq!(engine.active(), None, "GoDark keeps no source on air");
+    }
+
+    /// `order` and `states` are two views of one set; `awaiting_recovery` is a
+    /// subset. Every test below asserts against this, so it is named once.
+    fn assert_collections_agree(engine: &SwitchEngine) {
+        let ordered: BTreeSet<&String> = engine.order.iter().collect();
+        assert_eq!(
+            ordered.len(),
+            engine.order.len(),
+            "order must not hold duplicates: {:?}",
+            engine.order
+        );
+        let keyed: BTreeSet<&String> = engine.states.keys().collect();
+        assert_eq!(ordered, keyed, "order and states must track the same ids");
+        assert!(
+            engine.awaiting_recovery.iter().all(|id| keyed.contains(id)),
+            "awaiting_recovery must not outlive states: {:?}",
+            engine.awaiting_recovery
+        );
+    }
+
+    /// Every collection a source touches is released, not just the state map.
+    #[test]
+    fn remove_source_releases_states_order_and_awaiting_recovery() {
+        let mut engine = SwitchEngine::new(SwitchPolicy::default());
+        engine.add_source("gone").expect("add gone");
+        engine.pre_rolled("gone").expect("pre-roll gone");
+        engine.switch_to("gone").expect("air gone");
+        engine.source_lost("gone").expect("lose gone");
+
+        assert!(
+            engine.awaiting_recovery.contains("gone"),
+            "losing the on-air source arms awaiting_recovery"
+        );
+
+        assert!(engine.remove_source("gone").expect("remove gone"));
+
+        assert!(engine.states.is_empty(), "states: {:?}", engine.states);
+        assert!(engine.order.is_empty(), "order: {:?}", engine.order);
+        assert!(
+            engine.awaiting_recovery.is_empty(),
+            "awaiting_recovery: {:?}",
+            engine.awaiting_recovery
+        );
+        assert_collections_agree(&engine);
+    }
+
+    /// The regression guard for the growth this API exists to stop: a session
+    /// that churns sources — a camera re-enumerating under a fresh node path on
+    /// every replug, or a composition route repointed at a new device — must not
+    /// leave the engine larger than it found it.
+    #[test]
+    fn repeated_add_remove_cycles_stay_bounded() {
+        const CYCLES: usize = 250;
+
+        let mut engine = SwitchEngine::new(SwitchPolicy::default());
+        engine.add_source("resident").expect("add resident");
+        engine.pre_rolled("resident").expect("pre-roll resident");
+        engine.switch_to("resident").expect("air resident");
+
+        let baseline = engine.states.len();
+        assert_eq!(baseline, 1);
+
+        for cycle in 0..CYCLES {
+            let churned = format!("/dev/video{}", cycle + 1);
+            engine.add_source(&churned).expect("add churned");
+            engine.pre_rolled(&churned).expect("pre-roll churned");
+            engine.source_lost(&churned).expect("lose churned");
+            assert!(engine.remove_source(&churned).expect("remove churned"));
+
+            assert_eq!(
+                engine.states.len(),
+                baseline,
+                "states grew on cycle {cycle}: {:?}",
+                engine.states
+            );
+            assert_eq!(
+                engine.order.len(),
+                baseline,
+                "order grew on cycle {cycle}: {:?}",
+                engine.order
+            );
+            assert!(
+                engine.awaiting_recovery.is_empty(),
+                "awaiting_recovery grew on cycle {cycle}: {:?}",
+                engine.awaiting_recovery
+            );
+            assert_collections_agree(&engine);
+        }
+
+        assert_eq!(engine.tracked_ids(), vec!["resident"]);
+        assert_eq!(engine.active(), Some("resident"));
+    }
+
+    /// Non-vacuity: the same churn WITHOUT the removal grows without bound, so
+    /// the guard above is measuring something real.
+    #[test]
+    fn repeated_add_without_remove_is_the_growth_this_guards() {
+        const CYCLES: usize = 250;
+
+        let mut engine = SwitchEngine::new(SwitchPolicy::default());
+        for cycle in 0..CYCLES {
+            let churned = format!("/dev/video{}", cycle + 1);
+            engine.add_source(&churned).expect("add churned");
+            engine.pre_rolled(&churned).expect("pre-roll churned");
+            engine.source_lost(&churned).expect("lose churned");
+        }
+
+        assert_eq!(engine.states.len(), CYCLES);
+        assert_eq!(engine.order.len(), CYCLES);
     }
 }

@@ -228,6 +228,16 @@ pub enum SwitchError {
         /// Its current state.
         state: SourceState,
     },
+
+    /// A removal targeted the source that is currently on air. Dropping it would
+    /// take the program output away with no
+    /// [`SwitchOccurred`](crate::switching::SwitchEvent::SwitchOccurred) to
+    /// explain it, so the engine refuses: move the program elsewhere first.
+    #[error("source {id} is on air and cannot be removed")]
+    ActiveSource {
+        /// The targeted source id.
+        id: String,
+    },
 }
 
 /// Apply one [`Trigger`] to one [`SourceState`].
