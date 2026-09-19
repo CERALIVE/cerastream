@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -156,22 +157,30 @@ impl Rtmp {
 
         let tsdemux = make("tsdemux")?;
         let flvmux = make("flvmux")?;
-        flvmux.set_property("streamable", true);
+        let property_error =
+            |error: cerastream_core::graph::GraphError| TransportError::Property(error.to_string());
+        flvmux
+            .set_property_checked("streamable", true)
+            .map_err(property_error)?;
 
         let sink = match &self.sink {
             SinkKind::Rtmp(cfg) => {
                 let s = make("rtmp2sink")?;
-                s.set_property("location", cfg.url.as_str());
+                s.set_property_checked("location", cfg.url.as_str())
+                    .map_err(property_error)?;
                 if cfg.tls {
                     // URL scheme is authoritative; set explicitly for clarity.
-                    s.set_property_from_str("scheme", "rtmps");
+                    s.set_property_from_str_checked("scheme", "rtmps")
+                        .map_err(property_error)?;
                 }
                 s
             }
             SinkKind::Fake => {
                 let s = make("fakesink")?;
-                s.set_property("sync", false);
-                s.set_property("async", false);
+                s.set_property_checked("sync", false)
+                    .map_err(property_error)?;
+                s.set_property_checked("async", false)
+                    .map_err(property_error)?;
                 s
             }
         };
