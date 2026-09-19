@@ -188,7 +188,10 @@ impl SharedPreviewLeg {
 
     /// Install the realized session leg, applying the current desired-active state
     /// (so an already-connected consumer resumes the instant the session starts).
-    pub(crate) fn install(&self, mut leg: PreviewLeg) {
+    pub(crate) fn install(
+        &self,
+        mut leg: PreviewLeg,
+    ) -> Result<(), cerastream_core::graph::GraphError> {
         let mut state = self.state.lock();
         // A new leg brings a new sidecar muxer, so the init the previous one
         // published is dead — never replay it against this session's fragments.
@@ -197,11 +200,12 @@ impl SharedPreviewLeg {
             leg.enable_mse();
         }
         if state.active {
-            leg.activate();
+            leg.activate()?;
         } else {
-            leg.deactivate();
+            leg.deactivate()?;
         }
         state.leg = Some(leg);
+        Ok(())
     }
 
     /// The stream session has fully torn down (device released): drop the program
@@ -387,7 +391,11 @@ impl LegControl for SharedPreviewLeg {
         // the valve in front of it, and its sidecar muxer will not emit a second
         // init — so hand back the one it already emitted.
         if let Some(leg) = state.leg.as_mut() {
-            leg.activate();
+            if let Err(error) = leg.activate() {
+                eprintln!("preview activation refused: {error}");
+                state.last_failure = Some(PreviewSourceFailure::PipelineFailed);
+                return PreviewActivation::Failed(PreviewSourceFailure::PipelineFailed);
+            }
             return PreviewActivation::Resumed(self.session_mse_init.lock().clone());
         }
         match Self::reconcile_idle(&mut state) {
@@ -400,7 +408,10 @@ impl LegControl for SharedPreviewLeg {
         let mut state = self.state.lock();
         state.active = false;
         if let Some(leg) = state.leg.as_mut() {
-            leg.deactivate();
+            if let Err(error) = leg.deactivate() {
+                eprintln!("preview deactivation refused: {error}");
+                state.last_failure = Some(PreviewSourceFailure::PipelineFailed);
+            }
         }
         let _ = Self::reconcile_idle(&mut state);
     }
