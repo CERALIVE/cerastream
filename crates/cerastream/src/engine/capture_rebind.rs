@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
@@ -659,11 +660,16 @@ impl Session {
         let (Some(switch), Some(pad)) = (&self.switch, pad) else {
             return false;
         };
-        if let Err(error) = self.switch_engine.switch_to(id) {
+        let mut next_switch = self.switch_engine.clone();
+        if let Err(error) = next_switch.switch_to(id) {
             eprintln!("capture automatic switch refused '{id}': {error}");
             return false;
         }
-        switch.set_property("active-pad", &pad);
+        if let Err(error) = switch.set_property_checked("active-pad", &pad) {
+            eprintln!("capture automatic switch refused '{id}': {error}");
+            return false;
+        }
+        self.switch_engine = next_switch;
         self.active = id.to_string();
         true
     }

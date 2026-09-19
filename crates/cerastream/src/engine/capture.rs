@@ -1,6 +1,7 @@
 //! Capture-source resolution (intent -> `InputKind`) and capture-leg assembly,
 //! extracted from the engine facade (E5, no behavior change).
 
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -226,7 +227,12 @@ impl CaptureLegTarget {
                 let pad = element.request_pad_simple("sink_%u").ok_or_else(|| {
                     EngineError::Internal("fallbackswitch denied a capture sink pad".to_string())
                 })?;
-                pad.set_property("priority", u32::try_from(priority).unwrap_or(u32::MAX));
+                if let Err(error) = pad
+                    .set_property_checked("priority", u32::try_from(priority).unwrap_or(u32::MAX))
+                {
+                    element.release_request_pad(&pad);
+                    return Err(capture_property_error(error));
+                }
                 Ok(pad)
             }
             Self::Compositor {
@@ -239,7 +245,10 @@ impl CaptureLegTarget {
                     EngineError::Internal(format!("rgacompositor denied request pad {name}"))
                 })?;
                 if *pad_index == super::composition::SECONDARY_PAD_INDEX {
-                    pad.set_property("alpha", alpha.unwrap_or(1.0));
+                    if let Err(error) = pad.set_property_checked("alpha", alpha.unwrap_or(1.0)) {
+                        element.release_request_pad(&pad);
+                        return Err(capture_property_error(error));
+                    }
                 }
                 Ok(pad)
             }
