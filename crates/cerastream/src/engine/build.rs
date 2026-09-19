@@ -391,6 +391,7 @@ impl Engine {
         let allocation_router = self.build_allocation_router(&pipeline, &encoder, &out_caps)?;
         Ok(Session {
             pipeline,
+            program_sink: appsink,
             allocation_router,
             mode: SessionMode::transcode(composition.is_some()),
             switch,
