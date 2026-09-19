@@ -231,6 +231,8 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
 
     let loop_origin = Instant::now();
     let mut watchdog_schedule = watchdog::WatchdogSchedule::new();
+    let mut allocator_maintenance =
+        crate::memory_policy::maintenance::Maintenance::new(crate::memory_policy::current());
     while !term.load(Ordering::Relaxed) {
         if let Some(after) = stall_after_ms {
             if loop_origin.elapsed().as_millis() as u64 >= after && !stall.is_engaged() {
@@ -260,6 +262,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         engine.known_good_tick();
         engine.capture_rebind_tick();
         engine.preview_idle_vanish_tick();
+        allocator_maintenance.tick(loop_origin.elapsed(), runtime.handle());
         thread::sleep(Duration::from_millis(loop_tick));
     }
 
@@ -271,6 +274,9 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     // the transport closes; shutdown_timeout afterward reaps the aborted server
     // tasks. (systemd's TimeoutStopSec, not the 500 ms runtime drain, bounds stop.)
     serve.abort();
+    // Drop aborts queued maintenance; an already-running native call cannot be
+    // cancelled and remains covered by the existing runtime shutdown timeout.
+    drop(allocator_maintenance);
     runtime.block_on(engine.shutdown());
     if let Some(preview_serve) = preview_serve {
         preview_serve.abort();

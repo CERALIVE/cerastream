@@ -44,9 +44,15 @@ not an all-heap leak detector and does not claim plugin behavior unavailable her
 
 ## Product-side opt-in allocator experiment
 
+This section records the original experiment. The newer production default is
+[`periodic`](allocator-maintenance.md): Linux/glibc trims on a 30-second cadence
+and after ordinary session destruction. The five explicit profiles below retain
+their allocator effects, so the historical comparison remains reproducible.
+
 `CERASTREAM_ALLOCATOR_POLICY` is parsed once in `main`, before engine/GStreamer/
-Tokio workers. Unset means `system`, with no allocator API calls. Invalid values
-fail startup; non-system policies are refused outside Linux/glibc.
+Tokio workers. At the time of this experiment, unset meant `system`, with no
+allocator API calls. Invalid values fail startup; explicitly requested non-system
+policies are refused outside Linux/glibc, where unset still selects `system`.
 
 | Value | Startup `mallopt` | After ordinary stop/shutdown session destruction |
 |---|---|---|
@@ -62,7 +68,7 @@ stream or into that transaction's published deadline. Trim returning zero means
 no pages were releasable, not an error. A test-only call counter proves the stop
 hook ran once per stopped session on trim profiles and zero times otherwise.
 
-No policy is enabled in packaging and no release/version/production dependency pin changes.
+No policy override is enabled in packaging and no release/version/production dependency pin changes.
 The matching GStreamer allocators binding is test-only, for the negative control.
 Combined tuning is **opt-in**, not a new device default: an arena cap can increase
 contention, fixed thresholds disable glibc's adaptive thresholds, and trimming
