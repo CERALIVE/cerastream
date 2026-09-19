@@ -2073,3 +2073,165 @@ fn a_probe_that_outlives_its_session_is_discarded_rather_than_committed() {
         "a leg probed for a superseded session must not be spliced into the live one"
     );
 }
+
+/// PR #178 follow-up: the switch engine must forget a route it will never see
+/// again. Each renumbered replug arrives as a NEW engine id, so without the
+/// `remove_source` wiring in `commit_rebind_job` every cycle leaves its old
+/// `/dev/videoN` behind for the life of the session.
+///
+/// This drives the REAL production path — `capture_rebind_tick` → degrade →
+/// `plan_rejoins` → `commit_rebind_job` — rather than the engine API directly,
+/// which is what makes it the regression guard for the shipped bug.
+#[test]
+fn renumber_churn_does_not_grow_the_switch_engine() {
+    if gst::init().is_err() {
+        eprintln!("SKIP renumber_churn_does_not_grow_the_switch_engine: gstreamer init failed");
+        return;
+    }
+    const CYCLES: usize = 25;
+
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() = registry(vec![video_with_ids(
+        "USB Capture",
+        "/dev/video0",
+        "0x19f7",
+        "0x0080",
+    )]);
+    let session = engine
+        .build_session(&capture_start_params())
+        .expect("a playable capture start builds");
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.state = StreamState::Streaming;
+    }
+
+    let baseline = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .switch_engine
+        .tracked_ids()
+        .len();
+
+    for cycle in 0..CYCLES {
+        let returning = format!("/dev/video{}", cycle + 1);
+
+        *engine.device_registry.lock().unwrap() = registry(vec![]);
+        engine.capture_rebind_tick();
+
+        *engine.device_registry.lock().unwrap() = registry(vec![video_with_ids(
+            "USB Capture",
+            &returning,
+            "0x19f7",
+            "0x0080",
+        )]);
+        engine.capture_rebind_tick();
+
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().expect("session survives the churn");
+        assert!(
+            session
+                .legs
+                .iter()
+                .any(|l| l.id == returning && l.is_capture),
+            "cycle {cycle}: the renumbered device must rejoin as {returning}",
+        );
+        let tracked = session.switch_engine.tracked_ids();
+        assert_eq!(
+            tracked.len(),
+            baseline,
+            "cycle {cycle}: the switch engine grew — stale ids retained: {tracked:?}",
+        );
+        assert!(
+            tracked.contains(&returning.as_str()),
+            "cycle {cycle}: the live route must be tracked: {tracked:?}",
+        );
+        let superseded = format!("/dev/video{cycle}");
+        assert!(
+            !tracked.contains(&superseded.as_str()),
+            "cycle {cycle}: the superseded route {superseded} must be forgotten: {tracked:?}",
+        );
+    }
+
+    teardown_live_session(&engine);
+}
+
+/// The companion to the test above, and the reason `teardown_capture_leg` does
+/// NOT drop its `capture_targets` entry: `plan_rebind_tick` looks that entry up
+/// by ROUTE id to build the rejoin job and skips the rejoin when it is missing.
+/// The entry is the route's splice-back handle, not a leak — it is released at
+/// the one point the route is genuinely replaced.
+#[test]
+fn teardown_retains_the_capture_target_so_the_route_can_rejoin() {
+    if gst::init().is_err() {
+        eprintln!("SKIP teardown_retains_the_capture_target: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() = registry(vec![video_with_ids(
+        "USB Capture",
+        "/dev/video1",
+        "0x19f7",
+        "0x0080",
+    )]);
+    let session = engine
+        .build_session(&capture_start_params())
+        .expect("a playable capture start builds");
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.state = StreamState::Streaming;
+    }
+
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    engine.capture_rebind_tick();
+
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().expect("session");
+        assert!(
+            !session.legs.iter().any(|l| l.id == "/dev/video1"),
+            "the vanished leg is torn out",
+        );
+        assert!(
+            session.capture_targets.contains_key("/dev/video1"),
+            "the torn-down route keeps its capture target: plan_rebind_tick needs it \
+             to build the rejoin job and skips the rejoin without it",
+        );
+    }
+
+    *engine.device_registry.lock().unwrap() = registry(vec![video_with_ids(
+        "USB Capture",
+        "/dev/video2",
+        "0x19f7",
+        "0x0080",
+    )]);
+    engine.capture_rebind_tick();
+
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().expect("session");
+        assert!(
+            session
+                .legs
+                .iter()
+                .any(|l| l.id == "/dev/video2" && l.is_capture),
+            "the retained target is what lets the renumbered route rejoin",
+        );
+        assert!(
+            !session.capture_targets.contains_key("/dev/video1"),
+            "the replaced route's target IS released once the route is superseded",
+        );
+        assert!(
+            session.capture_targets.contains_key("/dev/video2"),
+            "the live route owns a target",
+        );
+    }
+
+    teardown_live_session(&engine);
+}
