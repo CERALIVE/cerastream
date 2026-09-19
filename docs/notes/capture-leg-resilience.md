@@ -385,6 +385,47 @@ resets only that receiver's attempt budget; rebuild queries current G_FMT instea
 of retaining the old format. Refused rebuilds publish their new typed cause.
 See [HDMI-RX negotiation](hdmirx-negotiation.md) for format and color limits.
 
+### The empty event queue answers `-ENOENT`, not `EWOULDBLOCK` (2026-09-19)
+
+That trigger never fired on a real board. `SourceChanges::take_changed` accepted only
+`ErrorKind::WouldBlock` as "no event pending" and returned `Err` for everything else,
+and `reconcile_source_changes` retires a watch on `Err`. But a non-blocking
+`VIDIOC_DQEVENT` against an empty queue answers `-ENOENT`:
+`drivers/media/v4l2-core/v4l2-event.c::__v4l2_event_dequeue()` opens with
+`if (list_empty(&fh->available)) return -ENOENT;`, and `v4l2_event_dequeue()`'s own
+blocking wrapper loops `while (ret == -ENOENT)` around it — which is what establishes
+`-ENOENT` as the benign empty answer rather than a fault.
+
+So the watch was retired on the FIRST poll of every session, seconds after start, with
+the subscription itself succeeding (`subscription unavailable` count over three days:
+0). Production journals from a released build carry **303 retirements over three days**,
+one per session, including during the original physical-unplug reproduction:
+
+```
+HDMI source-change watch retired: device=/dev/video0 error=No such file or directory (os error 2)
+```
+
+`-ENOENT` is now accepted alongside `WouldBlock`. The allowance is scoped to an error
+from that one ioctl on an fd this type already owns — a device that genuinely vanishes
+under an open fd answers `ENODEV`, and `subscribe`'s own `open`/`VIDIOC_SUBSCRIBE_EVENT`
+failures never reach the drain — so a real fault still retires the watch.
+
+**What this restores, and what it does not.** With the watch dead, a returning cable
+could not reset the receiver's attempt budget, so recovery rested entirely on the rejoin
+loop under `REBIND_ATTEMPT_BUDGET = 5`. At the 200 ms run tick and the 500 ms rebind
+probe timeout that budget is spent in roughly **1–3.5 s of cable-out time**, and the
+HDMI-RX node never leaves the registry when signal drops, so every tick finds the device
+"present" and burns an attempt. A realistic camera swap outlasts that and left the
+primary permanently degraded. This restores the intended "wait for the real
+`V4L2_EVENT_SOURCE_CHANGE`, then retry immediately" behaviour. It does **not** make the
+stream keep producing output during the swap — secondary-only fallback while the primary
+is absent is a separate, larger change and is deliberately out of scope here.
+
+Host-verified against a stubbed ioctl layer (empty-queue `ENOENT` keeps the watch armed,
+the historical `EAGAIN` answer is unchanged, a queued `V4L2_EVENT_SOURCE_CHANGE` is still
+dequeued and reported, and `ENODEV`/`EBADF`/`EINVAL`/`EIO` still retire the watch — the
+non-vacuity control proving the allowance swallows nothing else). No board ran this fix.
+
 - Starting a stream on a board with a signal-less HDMI-RX input alongside a live
   USB capture succeeds DEGRADED instead of failing — the RØDE path is no longer
   blocked by the `/dev/video0` leg.

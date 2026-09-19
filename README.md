@@ -315,6 +315,22 @@ without dropping the event or RPC error. `no_signal` is what the former single
 `SignalLess` readiness meant; the other two were previously reported under that same
 word. See `AGENTS.md §CAPTURE-CAUSE TAXONOMY`.
 
+**HDMI source-change watch: the empty event queue answers `-ENOENT` (2026-09-19):**
+the `V4L2_EVENT_SOURCE_CHANGE` watch that wakes HDMI recovery on cable return was
+retired on the first poll of every session. `take_changed` accepted only
+`EWOULDBLOCK` as "nothing pending" and treated anything else as fatal, but a
+non-blocking `VIDIOC_DQEVENT` against an empty queue answers `-ENOENT`
+(`v4l2-event.c::__v4l2_event_dequeue()` returns it on `list_empty`, and the blocking
+wrapper loops `while (ret == -ENOENT)` around it). The subscription always succeeded;
+production journals from a released build carry 303 retirements over three days, one
+per session. `-ENOENT` is now accepted too, scoped to that one ioctl on an fd the type
+already owns, so a real fault (`ENODEV` and friends) still retires the watch. This
+restores "wait for the real signal-return event, then retry immediately" instead of
+burning the 5-attempt rejoin budget in 1-3.5 s of cable-out time; it does **not** make
+the stream keep producing output during a swap, which is a separate change. See
+`AGENTS.md §HDMI source-change` and
+[capture-leg resilience](docs/notes/capture-leg-resilience.md).
+
 **Idle-meter delivery confirmation is rolling (2026-08-31):** ADR-0007 §10's two-second
 demotion was gated on a lifetime "has ever delivered" flag, so a PipeWire sidecar proxy
 that delivered once and then stopped receiving process callbacks was exempt from every
