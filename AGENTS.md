@@ -1532,11 +1532,13 @@ Two changes, both in `preview/server.rs`:
 `ConfigCache` fixed the WARM rejoin. It could not fix the mid-stream case, and the
 difference is worth understanding before touching either.
 
-A live stream's preview comes from the program tap plus a sidecar `IdleMseMuxer`
-stood up ONCE, when the session's leg is installed. `mp4mux` emits `ftyp`+`moov`
-exactly once per pipeline run, and `PreviewLeg::deactivate` closes a **valve** — it
-does not tear the muxer down. So the session publisher outlives the cache clear and
-has already spent its only init. Result, measured on a Rock 5B+ against one live
+A live stream's preview comes from the program tap plus a sidecar `IdleMseMuxer`.
+It was historically stood up when the session leg was installed; it is now deferred
+until the first actual MSE consumer, so WebCodecs-only and unattended sessions create
+no `mp4mux`. Once created, `mp4mux` emits `ftyp`+`moov` exactly once per pipeline run,
+and `PreviewLeg::deactivate` closes a **valve** — it does not tear the muxer down. So
+the session publisher outlives the cache clear and has already spent its only init.
+Result, measured on a Rock 5B+ against one live
 stream (reproduced identically through the `/preview` proxy AND directly against
 `127.0.0.1:9997`, which is what proved it engine-side rather than proxy-side):
 

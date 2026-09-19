@@ -311,6 +311,12 @@ mod live {
         pub fn device(&self) -> &str {
             &self.device
         }
+
+        /// The realized pipeline, for sidecar lifecycle diagnostics.
+        #[must_use]
+        pub fn pipeline(&self) -> &gst::Pipeline {
+            self.realized.pipeline()
+        }
     }
 
     /// Resolve ONE outstanding bounded release against its receiver, returning the

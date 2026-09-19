@@ -61,6 +61,33 @@ impl<S: MeterSidecar> Live<S> {
 }
 
 impl<F: SidecarFactory> AudioMeter<F> {
+    pub(super) fn retain_silent_pipewire_candidate(
+        &mut self,
+        candidates: &[MeterTarget],
+        now: Instant,
+    ) -> bool {
+        if self.backend != cerastream_core::config::AudioBackend::Pipewire {
+            return false;
+        }
+        let [target] = candidates else {
+            return false;
+        };
+        let Some(live) = self.live.as_mut() else {
+            return false;
+        };
+        if live.device == target.device
+            && live.capture_target == target.capture_target
+            && live.host.is_metering()
+            && live.host.holds_device()
+            && live.is_untriggered(now)
+            && self.pipewire_retried_targets.contains(&live.capture_target)
+        {
+            live.host.note_sidecar_unavailable();
+            return true;
+        }
+        false
+    }
+
     /// Demote a device that has owned the handle for the whole probe window without
     /// delivering a sample. Gated on `is_idle_stable()` — the same window a device
     /// swap already requires — so a demotion can never land mid-handoff or while the

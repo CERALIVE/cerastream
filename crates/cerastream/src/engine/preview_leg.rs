@@ -108,6 +108,7 @@ struct SharedPreviewLegState {
     /// At least one preview consumer wants frames. Survives across session
     /// transitions so preview resumes automatically on the other side.
     active: bool,
+    mse_consumers: usize,
     /// A stream session currently holds the capture device.
     session_active: bool,
     /// A same-codec PASSTHROUGH stream is live: there is no encoder to tap, so
@@ -192,6 +193,9 @@ impl SharedPreviewLeg {
         // A new leg brings a new sidecar muxer, so the init the previous one
         // published is dead — never replay it against this session's fragments.
         *self.session_mse_init.lock() = None;
+        if state.mse_consumers > 0 {
+            leg.enable_mse();
+        }
         if state.active {
             leg.activate();
         } else {
@@ -352,6 +356,18 @@ impl Engine {
 }
 
 impl LegControl for SharedPreviewLeg {
+    fn mse_consumer_started(&self) {
+        let mut state = self.state.lock();
+        state.mse_consumers += 1;
+        if let Some(leg) = state.leg.as_mut() {
+            leg.enable_mse();
+        }
+    }
+
+    fn mse_consumer_stopped(&self) {
+        self.state.lock().mse_consumers -= 1;
+    }
+
     fn activate(&self, input_id: Option<&str>) -> PreviewActivation {
         let mut state = self.state.lock();
         if let Some(id) = input_id {

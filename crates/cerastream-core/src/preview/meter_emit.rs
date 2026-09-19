@@ -15,6 +15,14 @@ use super::levels::AudioLevel;
 use super::meter_types::{MeterObservation, MeterOwner, MeterSidecar, UnavailableReason};
 
 impl<S: MeterSidecar> AudioMeterHost<S> {
+    /// Report missing sidecar delivery without surrendering a still-valid shared
+    /// capture handle. Fresh samples recover normally; program-tail ownership wins.
+    pub fn note_sidecar_unavailable(&mut self) {
+        if !self.concurrent_streaming {
+            self.emit_unavailable_reason(UnavailableReason::NoDevice);
+        }
+    }
+
     pub(super) fn emit_unavailable(&mut self) {
         let reason = self
             .fail_reason
