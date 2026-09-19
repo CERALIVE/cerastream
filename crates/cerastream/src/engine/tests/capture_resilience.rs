@@ -36,8 +36,8 @@ use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{CaptureCause, EngineError, ProcessErrorCode};
 use cerastream_ipc::events::{Event, EventEnvelope};
 use cerastream_ipc::messages::{
-    BalancerAlgorithm, BitrateConfig as IpcBitrate, InputMode, SrtConfig, StartParams, StreamState,
-    SwitchInputParams, VideoPassthrough,
+    BalancerAlgorithm, BitrateConfig as IpcBitrate, CompositionConfig, CompositionLayout,
+    InputMode, SrtConfig, StartParams, StreamState, SwitchInputParams, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
@@ -54,8 +54,9 @@ use super::capture_rebind::bus_error::{
     named_capture_leg_spec, CaptureErrorRouter,
 };
 use super::capture_rebind::CaptureRebindCtx;
+use super::composition::CompositionSession;
 use super::pipeline::bus_loop;
-use super::{Engine, Session, StreamingLevelTap, OUTPUT_CAPS};
+use super::{Engine, Session, SessionMode, StreamingLevelTap, OUTPUT_CAPS};
 
 /// The program output caps every leg is reconciled to (mirrors [`super::OUTPUT_CAPS`]).
 const CAPS: &str = "video/x-raw,format=I420,width=320,height=240,framerate=30/1";
@@ -2232,6 +2233,376 @@ fn teardown_retains_the_capture_target_so_the_route_can_rejoin() {
             "the live route owns a target",
         );
     }
+
+    teardown_live_session(&engine);
+}
+
+// === composition: a primary signal loss is ONE fault, not one per leg ===
+//
+// Reproduces the 2026-09-19 board defect (physical HDMI unplug during an
+// HDMI+BRIO composition session, 2/2 runs). `rgacompositor` refuses the frame
+// (`no 2D compositor available for rgacompositor: sink_0 has no primary frame`)
+// and returns `GST_FLOW_NOT_NEGOTIATED`; GstAggregator then latches that flow
+// return on EVERY sink pad (`gstaggregator.c:1540-1551`), so the untouched
+// secondary leg posts its own `Internal data stream error` moments later.
+//
+// Two defects followed from that, and these tests pin both:
+//   1. the secondary's follow-on error was read as an independent BRIO failure
+//      and the physically-untouched camera was torn out and reported unavailable;
+//   2. the composition PRIMARY was dispositioned `Surface`, so it never entered
+//      `degraded_inputs` — and `plan_rejoins` only ever looks there. An onboard
+//      HDMI-RX never leaves the device registry either (losing cable signal is
+//      not a device-vanish event), so `reconcile_capture_legs` could not see it
+//      as torn down. The primary sat in exactly the untracked limbo this module
+//      was written to abolish, and the session never recovered.
+
+/// Put the two-capture-leg session `streaming_engine` built into the COMPOSITION
+/// shape the board runs: `primary` on `sink_0`, `secondary` on `sink_1`, both
+/// feeding one compositor.
+///
+/// The legs stay on the `fallbackswitch` the fake realizer spliced them onto.
+/// That is deliberate: what is under test is the CONTROL-PLANE state the
+/// bus-error router reads (`mode`, `composition`, `legs`, `degraded_inputs`), and
+/// an `identity` named like the real element is a faithful stand-in for
+/// "the object a compositor refusal names as its message `src`". The aggregator's
+/// own pad arithmetic belongs to GStreamer and is exercised on hardware.
+fn make_composition(engine: &Engine, primary: &str, secondary: &str) -> gst::Element {
+    let compositor = gst::ElementFactory::make("identity")
+        .name("video_compositor")
+        .build()
+        .expect("identity stands in for the compositor element");
+    let mut inner = engine.inner.lock();
+    let session = inner.session.as_mut().expect("a live session");
+    session.mode = SessionMode::Composition;
+    session.active = primary.to_string();
+    session.composition = Some(CompositionSession::new(
+        compositor.clone(),
+        primary.to_string(),
+        CompositionConfig {
+            secondary_input_id: secondary.to_string(),
+            layout: CompositionLayout::PipTopRight,
+            alpha: None,
+        },
+    ));
+    compositor
+}
+
+/// The exact compositor refusal the board logged, 2/2 runs.
+const COMPOSITOR_REFUSAL: &str =
+    "no 2D compositor available for rgacompositor: sink_0 has no primary frame";
+
+/// The follow-on error GstAggregator forces out of every OTHER leg once it has
+/// latched `NOT_NEGOTIATED` on all of its sink pads.
+const CASCADE: &str = "Internal data stream error.";
+
+/// SYMPTOM 1 (misattribution). The HDMI primary loses signal; the compositor
+/// refuses the frame and the physically-untouched BRIO secondary posts the
+/// cascade error the aggregator forced on it. The secondary must survive: it is
+/// not torn out of the graph, not recorded degraded, and never reported to the
+/// operator as an unavailable capture input.
+#[test]
+fn a_composition_primary_loss_does_not_report_the_untouched_secondary_as_failed() {
+    if gst::init().is_err() {
+        eprintln!("SKIP composition_primary_loss_untouched_secondary: gstreamer init failed");
+        return;
+    }
+    let (engine, mut rx) = streaming_engine(vec![
+        DiscoveredDevice::video("HDMI", "/dev/video0"),
+        DiscoveredDevice::video("BRIO", "/dev/video1"),
+    ]);
+    let compositor = make_composition(&engine, "/dev/video0", "/dev/video1");
+    let secondary_head = leg_head_element(&engine, "/dev/video1");
+
+    // The board's order: the compositor refuses FIRST (it is the element that
+    // discovers the missing primary frame), then the aggregator's latch forces
+    // the untouched secondary leg to post its own error.
+    let reasons = route_bus_error(&engine, &mut rx, &compositor, COMPOSITOR_REFUSAL);
+    let cascade = route_bus_error(&engine, &mut rx, &secondary_head, CASCADE);
+
+    assert!(
+        cascade.is_empty(),
+        "the aggregator's forced follow-on error is a consequence of a fault the \
+         operator has already been told about, so it publishes nothing, got: {cascade:?}",
+    );
+
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("a live session");
+    assert!(
+        session.legs.iter().any(|l| l.id == "/dev/video1"),
+        "the untouched secondary must stay spliced — the aggregator's latch is a \
+         consequence of the primary loss, not a BRIO failure",
+    );
+    assert!(
+        !session.degraded_inputs.iter().any(|d| d == "/dev/video1"),
+        "the untouched secondary must not be recorded degraded, got {:?}",
+        session.degraded_inputs,
+    );
+    drop(inner);
+    assert!(
+        !reasons.iter().any(|r| r.contains("/dev/video1")),
+        "no operator notice may name the physically-untouched secondary, got: {reasons:?}",
+    );
+    assert!(
+        reasons.iter().any(|r| r.contains("/dev/video0")),
+        "the fault must be attributed to the primary that actually broke, got: {reasons:?}",
+    );
+
+    teardown_live_session(&engine);
+}
+
+/// SYMPTOM 2 (non-recovery). The composition primary must be RECORDED degraded,
+/// because `degraded_inputs` is the only input to `plan_rejoins` — without the
+/// record there is no path back for a device that never leaves the registry, and
+/// the session stays dead through the cable's return (observed 2/2 on the board:
+/// `pipeline_playing: false` and `frames_emitted` frozen, forever).
+#[test]
+fn a_composition_primary_loss_is_recorded_so_the_rejoin_loop_can_recover_it() {
+    if gst::init().is_err() {
+        eprintln!("SKIP composition_primary_loss_is_recorded: gstreamer init failed");
+        return;
+    }
+    let (engine, mut rx) = streaming_engine(vec![
+        DiscoveredDevice::video("HDMI", "/dev/video0"),
+        DiscoveredDevice::video("BRIO", "/dev/video1"),
+    ]);
+    let compositor = make_composition(&engine, "/dev/video0", "/dev/video1");
+
+    let reasons = route_bus_error(&engine, &mut rx, &compositor, COMPOSITOR_REFUSAL);
+
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("a live session");
+    assert!(
+        session.degraded_inputs.iter().any(|d| d == "/dev/video0"),
+        "the composition primary must be recorded degraded so capture_rebind_tick \
+         owns its recovery, got {:?}",
+        session.degraded_inputs,
+    );
+    assert!(
+        !session.legs.iter().any(|l| l.id == "/dev/video0"),
+        "and torn out of the graph, so its rejoin probe can open the device",
+    );
+    drop(inner);
+    assert!(
+        !reasons.iter().any(|r| r == COMPOSITOR_REFUSAL),
+        "the raw compositor string must not reach the operator, got: {reasons:?}",
+    );
+
+    teardown_live_session(&engine);
+}
+
+/// The primary's own `v4l2src` may error before the compositor notices the gap.
+/// Both orderings are the same fault and must reach the same recorded state.
+#[test]
+fn a_composition_primary_leg_error_is_the_same_fault_as_a_compositor_refusal() {
+    if gst::init().is_err() {
+        eprintln!("SKIP composition_primary_leg_error_same_fault: gstreamer init failed");
+        return;
+    }
+    let (engine, mut rx) = streaming_engine(vec![
+        DiscoveredDevice::video("HDMI", "/dev/video0"),
+        DiscoveredDevice::video("BRIO", "/dev/video1"),
+    ]);
+    let _compositor = make_composition(&engine, "/dev/video0", "/dev/video1");
+    let primary_head = leg_head_element(&engine, "/dev/video0");
+    let secondary_head = leg_head_element(&engine, "/dev/video1");
+
+    let mut reasons = route_bus_error(&engine, &mut rx, &primary_head, "select timeout");
+    reasons.extend(route_bus_error(&engine, &mut rx, &secondary_head, CASCADE));
+
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("a live session");
+    assert!(
+        session.degraded_inputs.iter().any(|d| d == "/dev/video0"),
+        "the primary is recorded degraded whichever element reports first",
+    );
+    assert!(
+        !session.degraded_inputs.iter().any(|d| d == "/dev/video1"),
+        "and the secondary is still not a casualty, got {:?}",
+        session.degraded_inputs,
+    );
+}
+
+/// NEGATIVE CONTROL — the documented secondary-only behaviour must NOT change.
+/// `sink_1` is an overlay: when the BRIO alone fails while the primary is healthy,
+/// the secondary degrades and the composition continues primary-only.
+#[test]
+fn a_secondary_only_failure_in_a_healthy_composition_still_degrades_the_secondary() {
+    if gst::init().is_err() {
+        eprintln!("SKIP secondary_only_failure_still_degrades: gstreamer init failed");
+        return;
+    }
+    let (engine, mut rx) = streaming_engine(vec![
+        DiscoveredDevice::video("HDMI", "/dev/video0"),
+        DiscoveredDevice::video("BRIO", "/dev/video1"),
+    ]);
+    let _compositor = make_composition(&engine, "/dev/video0", "/dev/video1");
+    let secondary_head = leg_head_element(&engine, "/dev/video1");
+
+    let reasons = route_bus_error(&engine, &mut rx, &secondary_head, "Device disconnected");
+
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("a live session");
+    assert!(
+        session.degraded_inputs.iter().any(|d| d == "/dev/video1"),
+        "a genuine secondary-only failure still degrades the secondary",
+    );
+    assert!(
+        session.legs.iter().any(|l| l.id == "/dev/video0"),
+        "and the primary keeps the composition alive",
+    );
+    drop(inner);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("/dev/video1") && r.contains("streaming continues")),
+        "the operator gets the calm secondary notice, got: {reasons:?}",
+    );
+
+    teardown_live_session(&engine);
+}
+
+/// NEGATIVE CONTROL — an error that belongs to the encode/mux/transport tail is
+/// NOT a composition fault. Swallowing it would hide a genuine engine failure
+/// behind a capture-recovery loop that can never fix it.
+#[test]
+fn a_non_capture_error_in_a_composition_session_still_surfaces() {
+    if gst::init().is_err() {
+        eprintln!("SKIP non_capture_error_in_composition_surfaces: gstreamer init failed");
+        return;
+    }
+    let (engine, mut rx) = streaming_engine(vec![
+        DiscoveredDevice::video("HDMI", "/dev/video0"),
+        DiscoveredDevice::video("BRIO", "/dev/video1"),
+    ]);
+    let _compositor = make_composition(&engine, "/dev/video0", "/dev/video1");
+    let encoder = gst::ElementFactory::make("identity")
+        .name("venc_kbps")
+        .build()
+        .expect("an encoder stand-in");
+
+    let raw = "Could not initialise the encoder";
+    let reasons = route_bus_error(&engine, &mut rx, &encoder, raw);
+
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("a live session");
+    assert!(
+        session.degraded_inputs.is_empty(),
+        "an encoder failure degrades no capture leg, got {:?}",
+        session.degraded_inputs,
+    );
+    assert_eq!(
+        session.legs.iter().filter(|l| l.is_capture).count(),
+        2,
+        "and tears no capture leg down",
+    );
+    drop(inner);
+    assert!(
+        reasons.iter().any(|r| r == raw),
+        "the raw engine error still reaches the operator, got: {reasons:?}",
+    );
+
+    teardown_live_session(&engine);
+}
+
+/// SYMPTOM 2, the other half: the primary's return must actually put the
+/// composition back together. The rejoin clears the latch AND queues the
+/// secondary for rebuild — its aggregator pad is still latched at
+/// `NOT_NEGOTIATED` and its source task already stopped, so a composition left
+/// with only a fresh primary would refuse the very next frame again.
+#[test]
+fn a_composition_primary_rejoin_clears_the_latch_and_rebuilds_the_stale_secondary() {
+    if gst::init().is_err() {
+        eprintln!("SKIP composition_primary_rejoin_rebuilds_secondary: gstreamer init failed");
+        return;
+    }
+    let (engine, mut rx) = streaming_engine(vec![
+        DiscoveredDevice::video("HDMI", "/dev/video0"),
+        DiscoveredDevice::video("BRIO", "/dev/video1"),
+    ]);
+    let compositor = make_composition(&engine, "/dev/video0", "/dev/video1");
+    route_bus_error(&engine, &mut rx, &compositor, COMPOSITOR_REFUSAL);
+
+    // The cable is back: /dev/video0 never left the registry, so the rejoin loop
+    // is the only thing that can rebuild it.
+    engine.capture_rebind_tick();
+
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().expect("a live session");
+        assert!(
+            session.legs.iter().any(|l| l.id == "/dev/video0"),
+            "the primary is spliced back into the composition",
+        );
+        assert!(
+            !session
+                .composition
+                .as_ref()
+                .expect("a composition session")
+                .is_down(),
+            "and the composition latch is cleared",
+        );
+        assert!(
+            session.degraded_inputs.iter().any(|d| d == "/dev/video1"),
+            "the stale secondary is queued for rebuild, got {:?}",
+            session.degraded_inputs,
+        );
+        assert!(
+            !session.legs.iter().any(|l| l.id == "/dev/video1"),
+            "and its latched leg is out of the graph",
+        );
+    }
+
+    engine.capture_rebind_tick();
+
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("a live session");
+    assert!(
+        session.degraded_inputs.is_empty(),
+        "the next tick restores the secondary, got {:?}",
+        session.degraded_inputs,
+    );
+    assert_eq!(
+        session.legs.iter().filter(|l| l.is_capture).count(),
+        2,
+        "both composition inputs are live again",
+    );
+    drop(inner);
+
+    teardown_live_session(&engine);
+}
+
+/// The latch must be an EPISODE, not a permanent mute: once the composition has
+/// recovered, a genuine secondary-only failure is an independent event again.
+#[test]
+fn the_composition_latch_is_cleared_so_a_later_secondary_failure_still_degrades() {
+    if gst::init().is_err() {
+        eprintln!("SKIP composition_latch_is_cleared: gstreamer init failed");
+        return;
+    }
+    let (engine, mut rx) = streaming_engine(vec![
+        DiscoveredDevice::video("HDMI", "/dev/video0"),
+        DiscoveredDevice::video("BRIO", "/dev/video1"),
+    ]);
+    let compositor = make_composition(&engine, "/dev/video0", "/dev/video1");
+    route_bus_error(&engine, &mut rx, &compositor, COMPOSITOR_REFUSAL);
+    engine.capture_rebind_tick();
+    engine.capture_rebind_tick();
+
+    let secondary_head = leg_head_element(&engine, "/dev/video1");
+    let reasons = route_bus_error(&engine, &mut rx, &secondary_head, "Device disconnected");
+
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("a live session");
+    assert!(
+        session.degraded_inputs.iter().any(|d| d == "/dev/video1"),
+        "a genuine secondary failure after recovery degrades again, got {:?}",
+        session.degraded_inputs,
+    );
+    drop(inner);
+    assert!(
+        reasons.iter().any(|r| r.contains("/dev/video1")),
+        "and is reported, got: {reasons:?}",
+    );
 
     teardown_live_session(&engine);
 }

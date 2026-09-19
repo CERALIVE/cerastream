@@ -96,6 +96,55 @@ impl Session {
         }
     }
 
+    /// Record a composition fault — the compositor refused a frame, or its
+    /// PRIMARY leg failed — as ONE event against the input that actually broke.
+    ///
+    /// Degrading the primary is what makes recovery possible at all:
+    /// [`Self::degraded_inputs`] is the only input to `plan_rejoins`, and an
+    /// onboard HDMI-RX never leaves the device registry (losing cable signal is
+    /// not a device-vanish event), so nothing else in this tick could ever see it
+    /// as torn down. Surfacing the error instead left it in exactly the untracked
+    /// limbo this module exists to abolish.
+    fn fault_composition(&mut self, reason: &str) -> Option<Event> {
+        let primary = self.composition.as_mut().map(|composition| {
+            composition.mark_down();
+            composition.primary_input_id.clone()
+        })?;
+        self.degrade_capture_leg(&primary);
+        Some(capture_degraded_notice(
+            &primary,
+            &format!("composition primary lost: {reason}"),
+            None,
+        ))
+    }
+
+    /// The composition primary rejoined: clear the latch and queue the secondary
+    /// for rebuild.
+    ///
+    /// The secondary is rebuilt even though it never failed. Its aggregator pad is
+    /// still latched at `NOT_NEGOTIATED` — only a freshly requested pad or a
+    /// `STREAM_START` clears one (gstaggregator.c:1965-1985) — and its own source
+    /// task already stopped on that flow return, so without a rebuild the
+    /// composition re-refuses the very next frame. It is degraded SILENTLY: this
+    /// is part of the primary's recovery, not an independent capture failure.
+    fn resume_composition(&mut self, rejoined: &str) {
+        let secondary = match self.composition.as_mut() {
+            Some(composition)
+                if composition.is_down() && composition.primary_input_id == rejoined =>
+            {
+                composition.mark_up();
+                composition.secondary_input_id.clone()
+            }
+            _ => return,
+        };
+        if self.legs.iter().any(|leg| leg.id == secondary) {
+            self.degrade_capture_leg(&secondary);
+            if let Some(ctx) = self.rebind.as_mut() {
+                ctx.attempts.remove(&secondary);
+            }
+        }
+    }
+
     /// Tear one capture leg's source subtree down: unlink and release its
     /// `fallbackswitch` pad, bring its elements to NULL, drop them from the
     /// pipeline, and forget the leg. Best-effort — a vanished device's elements
@@ -547,6 +596,7 @@ impl Engine {
                 }
             }
         }
+        session.resume_composition(&job.device.id);
         notices.push(capture_rejoined_notice(&job.device.id));
         if session.maybe_promote_operator_active(&job.device) {
             notices.push(capture_promoted_notice(&job.device.id));

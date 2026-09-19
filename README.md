@@ -417,6 +417,20 @@ keeps the DMA-BUF proposal reachable when capture cadence before `videorate`
 differs from encode cadence. The memory-layout contract remains strict. See the
 [lifecycle repair evidence](docs/notes/composition-lifecycle.md).
 
+Losing the composition PRIMARY — pulling the HDMI cable mid-session — is one
+fault, not one per leg. `rgacompositor` refuses the frame and GstAggregator then
+marks every sink pad failed, so the untouched secondary is forced to post its own
+error too; that consequence used to be read as an independent failure of a camera
+nobody had touched, while the primary itself was surfaced rather than recorded and
+so could never be rebuilt — an onboard HDMI-RX never leaves the device registry,
+so nothing else could see it as gone. The fault is now recorded against the
+primary, later leg errors in that session are recognised as its consequences and
+published nowhere, and the primary's return rebuilds both compositor inputs. A
+genuine secondary-only failure against a healthy compositor is unchanged. This is
+host-verified only: `snps_hdmirx` offers no software signal-loss trigger, so a
+real operator-performed unplug/replug is still the acceptance step. See
+[capture-leg resilience §8](docs/notes/capture-leg-resilience.md).
+
 **Same-codec passthrough (Todo 16).** A compressed UVC capture whose codec matches
 the requested output can be muxed straight through with **no decoder and no encoder**
 (`graph::build_passthrough`: `source → h26xparse(config-interval=-1) → queue →

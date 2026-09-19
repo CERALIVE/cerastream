@@ -425,3 +425,63 @@ See [HDMI-RX negotiation](hdmirx-negotiation.md) for format and color limits.
 - **§7 does not make the v4l2 node survive.** Keeping the kernel driver attached
   across a libuvc session is a libuvc concern, fixed there; §7 only stops the
   engine reading its own open as an unplug.
+
+## §8 — A composition primary loss is ONE fault (2026-09-19)
+
+Physical HDMI unplug during a live HDMI+BRIO composition on the OPi, 2/2 runs
+(`cerastream 2026.9.5`, kernel `7.2.0-ceralive-rk3588`). The session never
+recovered: `pipeline_playing` false and `frames_emitted` frozen byte-identically
+across every later status tick, with no rejoin when the cable returned even though
+`list-devices` confirmed the receiver had relocked.
+
+### The mechanism
+
+`rgacompositor` refuses a frame it has no primary for and returns
+`GST_FLOW_NOT_NEGOTIATED` (`gstrgacompositor.c:639-649`, `:729-736`).
+`gst_aggregator_aggregate_func` answers an `aggregate()` error by calling
+`gst_aggregator_pad_set_flushing` on EVERY sink pad (`gstaggregator.c:1540-1551`),
+so each surviving leg's chain function returns that same flow error upstream and
+each leg posts its own `Internal data stream error`. One physical event produced
+one error per leg plus the compositor's own.
+
+### Two defects
+
+1. **The untouched secondary was reported failed.** Its forced follow-on error was
+   read as an independent BRIO failure, so a camera nobody touched was torn out of
+   the graph and reported `capture input unavailable`.
+2. **The primary had no recovery record.** In composition mode a primary-leg error
+   was dispositioned `Surface`, so `degrade_capture_leg` never ran for it and it
+   never reached `degraded_inputs` — the only input to `plan_rejoins`. Combined
+   with §6's own observation that an onboard HDMI-RX never leaves the device
+   registry, the primary sat in precisely the untracked limbo §6 exists to
+   abolish, re-introduced for composition sessions only.
+
+### The policy
+
+- A compositor refusal and a primary-leg error are the SAME fault
+  (`BusErrorDisposition::CompositionFault`), whichever reports first. Both degrade
+  the PRIMARY and latch `CompositionSession::down`.
+- While latched, every further leg error in that session is `AlreadyDegraded`:
+  nothing published, nothing degraded. The latch is an EPISODE — cleared when the
+  primary rejoins — so a later genuine secondary failure is independent again.
+- The compositor is recognised by object IDENTITY against the session's own
+  handle, never by matching the message text (§1 amendment's rule). An encoder,
+  mux or transport error in a composition session still surfaces unchanged.
+- The primary's rejoin also rebuilds the secondary, silently. Its aggregator pad
+  is still latched at `NOT_NEGOTIATED` (only a fresh pad or a `STREAM_START`
+  clears one, `gstaggregator.c:1965-1985`) and its source task already stopped, so
+  a composition restarted with only a fresh primary refuses the very next frame.
+- A genuine secondary-only failure against a healthy compositor is unchanged.
+
+### Explicitly NOT done
+
+- **No physical verification of the fix.** `snps_hdmirx` exposes no software
+  "simulate no signal" facility: its only module parameter is `debug` (log
+  verbosity), `power_present` is read-only, and the device carries no writable HPD
+  knob. A driver unbind removes `/dev/video0` and is therefore a device-vanish
+  event, a different condition. An operator-performed unplug/replug is still owed.
+- **No schema or bindings change.** The fault reuses the existing
+  `capture_video_error` notice; no new event topic, method or `ProcessErrorCode`.
+- **No change to the rebind attempt budget.** Recovery past the budget still
+  depends on the existing `V4L2_EVENT_SOURCE_CHANGE` reset in `source_change.rs`.
+- **No change to the only-source or non-composition dispositions.**
