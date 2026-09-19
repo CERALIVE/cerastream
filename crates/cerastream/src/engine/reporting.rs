@@ -51,6 +51,7 @@ impl Session {
             pipeline_playing: Some(self.is_producing()),
             encoder_restarts: health.map(|h| h.restarts),
             kernel_faults: health.and_then(|h| h.kernel_faults),
+            skip_to_live: Some(self.egress.ring.stats().skip_to_live),
         }
     }
 

@@ -49,6 +49,9 @@ const TS_PACKET_LEN: usize = 188;
 #[path = "reconnect_deadline.rs"]
 mod reconnect_deadline;
 
+#[path = "skip_to_live.rs"]
+mod skip_to_live;
+
 // --------------------------------------------------------------------------
 // Test doubles
 // --------------------------------------------------------------------------

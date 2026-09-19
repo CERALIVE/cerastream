@@ -497,6 +497,7 @@ mod tests {
                 pipeline_playing: None,
                 encoder_restarts: None,
                 kernel_faults: None,
+                skip_to_live: None,
             });
         }
         ev.set_seq(3);

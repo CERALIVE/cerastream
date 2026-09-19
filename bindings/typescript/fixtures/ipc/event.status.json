@@ -30,7 +30,8 @@
       "frames_emitted": 1234,
       "pipeline_playing": true,
       "encoder_restarts": 1,
-      "kernel_faults": 4
+      "kernel_faults": 4,
+      "skip_to_live": 3
     },
     "preview_encoder_realized": {
       "selected_element": "mpph264enc",

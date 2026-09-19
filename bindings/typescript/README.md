@@ -1,5 +1,11 @@
 # @ceralive/cerastream
 
+Prepared `2026.9.10` / schema `0.20.0` carries optional
+`active_encode.skip_to_live` alongside encoder health counters. It counts
+age-based RAM backlog discards in the current session, not outages or lost frames.
+Absence is unknown; zero is not loss-free delivery. Reconnect preserves the count,
+and session replacement resets it. Publish before consumer use.
+
 Prepared **2026.9.9 / schema 0.19.0** adds `raw_video` and `unknown` capture
 classifications. They do not promise a selectable capture mode. `camlink` remains
 unchanged for identified Elgato hardware. Publish before consumer merge: older

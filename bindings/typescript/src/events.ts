@@ -39,6 +39,7 @@ export const activeEncodeSchema = z.object({
 	pipeline_playing: z.boolean().optional(), // 0.7.0: pipeline is in GStreamer PLAYING (false during an in-process reconnect)
 	encoder_restarts: z.number().int().nonnegative().optional(), // 0.20.0: bounded MPP context restarts this session (any cause); ABSENT = not asked, Some(0) = asked and clean
 	kernel_faults: z.number().int().nonnegative().optional(), // 0.20.0: the kernel-attributed subset; 0 is weak evidence — the plugin fault bridge is opt-in and ships off
+	skip_to_live: z.number().int().nonnegative().optional(),
 });
 export type ActiveEncode = z.infer<typeof activeEncodeSchema>;
 

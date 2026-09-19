@@ -1,5 +1,12 @@
 # cerastream/bindings/typescript
 
+Prepared `2026.9.10` / schema `0.20.0` additionally carries optional
+`ActiveEncode.skip_to_live`: session-cumulative age-based RAM backlog discards,
+including passthrough. Never default absence to zero or treat zero as loss-free
+delivery. Reconnect preserves it, session replacement resets it. Tests:
+`tests/skip-to-live.test.ts`; full contract in `docs/notes/skip-to-live-observability.md`
+at the repository root. Publish before consumer use; nothing is published here.
+
 Parent: [../../AGENTS.md](../../AGENTS.md)
 
 ## OVERVIEW

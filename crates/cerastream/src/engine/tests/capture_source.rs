@@ -351,6 +351,7 @@ fn srt_predecode_sniffer_captures_both_codecs_not_raw() {
         pipeline_playing: None,
         encoder_restarts: None,
         kernel_faults: None,
+        skip_to_live: None,
     };
 
     let emit = |caps_str: &str| -> Option<String> {

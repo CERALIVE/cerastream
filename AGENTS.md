@@ -1,5 +1,12 @@
 # cerastream
 
+**Skip-to-live reporting:** `status.active_encode.skip_to_live` projects the
+EXISTING `RingStats` counter: successful age-based whole-backlog discards in this
+session, not capacity drops or outages. It is present for software/passthrough too;
+absent is unknown, zero is not loss-free delivery. Reconnect preserves it; replacing
+the session resets it. No ring policy or journal event changed. Contract and tests:
+[`skip-to-live-observability.md`](docs/notes/skip-to-live-observability.md).
+
 Raw capture classification is identity-based: only `0fd9:0066` plus the
 corroborating Cam Link card name yields `camlink`. Other raw video is `raw_video`
 (present, not streamable); capless video is `unknown`, except identified HDMI-RX.
