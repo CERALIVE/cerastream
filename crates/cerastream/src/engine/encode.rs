@@ -1,6 +1,7 @@
 //! Encode-tail assembly and GStreamer element/bitrate helpers, extracted from the
 //! engine facade (E5, no behavior change).
 
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
@@ -258,7 +259,9 @@ pub(crate) fn make(factory: &str) -> Result<gst::Element, EngineError> {
 pub(crate) fn make_from_spec(spec: &ElementSpec) -> Result<gst::Element, EngineError> {
     let element = make(&spec.factory)?;
     if let Some(name) = &spec.name {
-        element.set_property("name", name.as_str());
+        element
+            .set_property_checked("name", name.as_str())
+            .map_err(property_error)?;
     }
     Ok(element)
 }
@@ -276,12 +279,14 @@ pub(crate) fn set_encoder_bitrate(
     property: &str,
     unit: BitrateUnit,
     target_kbps: u32,
-) {
+) -> Result<(), EngineError> {
     let value = match unit {
         BitrateUnit::KilobitsPerSecond => target_kbps,
         BitrateUnit::BitsPerSecond => target_kbps.saturating_mul(1000),
     };
-    encoder.set_property(property, value);
+    encoder
+        .set_property_checked(property, value)
+        .map_err(property_error)
 }
 
 /// Read the encoder's CURRENT target back in Kbps, through the property name and
@@ -313,20 +318,37 @@ pub(crate) fn clamp_audio_delay_ms(delay_ms: u32) -> u32 {
 /// Apply the A/V-sync audio delay live by shifting the `a_delay` identity's
 /// buffer timestamps (`ts-offset`, in nanoseconds). A no-op when the active graph
 /// has no audio-delay element (e.g. the generic test-pattern profile).
-pub(crate) fn set_audio_delay(pipeline: &gst::Pipeline, delay_ms: u32) {
+pub(crate) fn set_audio_delay(pipeline: &gst::Pipeline, delay_ms: u32) -> Result<(), EngineError> {
     if let Some(a_delay) = pipeline.by_name(AUDIO_DELAY_ELEMENT) {
-        a_delay.set_property("ts-offset", i64::from(delay_ms) * 1_000_000);
+        a_delay
+            .set_property_checked("ts-offset", i64::from(delay_ms) * 1_000_000)
+            .map_err(property_error)?;
     }
+    Ok(())
 }
 
 /// Signed variant of [`set_audio_delay`] for the start-path `AudioConfig.delay_ms`:
 /// a negative `ts-offset` (i64 ns) shifts audio earlier. No-op without an
 /// `a_delay` element, same as its sibling.
-pub(crate) fn set_audio_delay_signed(pipeline: &gst::Pipeline, delay_ms: i32) {
+pub(crate) fn set_audio_delay_signed(
+    pipeline: &gst::Pipeline,
+    delay_ms: i32,
+) -> Result<(), EngineError> {
     if let Some(a_delay) = pipeline.by_name(AUDIO_DELAY_ELEMENT) {
-        a_delay.set_property("ts-offset", i64::from(delay_ms) * 1_000_000);
+        a_delay
+            .set_property_checked("ts-offset", i64::from(delay_ms) * 1_000_000)
+            .map_err(property_error)?;
     }
+    Ok(())
 }
+
+pub(crate) fn property_error(error: cerastream_core::graph::GraphError) -> EngineError {
+    EngineError::Internal(error.to_string())
+}
+
+#[cfg(test)]
+#[path = "tests/property_writes.rs"]
+mod property_writes;
 
 pub(crate) fn codec_str(codec: Codec) -> &'static str {
     match codec {

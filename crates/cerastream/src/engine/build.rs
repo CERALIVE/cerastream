@@ -11,6 +11,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
@@ -65,6 +66,20 @@ fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
         is_capture: false,
         held_device: None,
     }
+}
+
+fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, EngineError> {
+    let mut engine = SwitchEngine::new(SwitchPolicy::default());
+    for leg in legs {
+        engine
+            .add_source(&leg.id)
+            .and_then(|_| engine.pre_rolled(&leg.id))
+            .map_err(|e| EngineError::Internal(format!("switch engine setup: {e}")))?;
+    }
+    engine
+        .switch_to(initial)
+        .map_err(|e| EngineError::Internal(format!("initial switch: {e}")))?;
+    Ok(engine)
 }
 
 impl Engine {
@@ -326,17 +341,10 @@ impl Engine {
                 .find(|leg| leg.id == initial)
                 .map(|leg| &leg.sink_pad)
                 .ok_or_else(|| EngineError::DeviceNotFound(initial.clone()))?;
-            switch.set_property("active-pad", initial_pad);
-            let mut switch_engine = SwitchEngine::new(SwitchPolicy::default());
-            for leg in &legs {
-                switch_engine
-                    .add_source(&leg.id)
-                    .and_then(|_| switch_engine.pre_rolled(&leg.id))
-                    .map_err(|e| EngineError::Internal(format!("switch engine setup: {e}")))?;
-            }
-            switch_engine
-                .switch_to(&initial)
-                .map_err(|e| EngineError::Internal(format!("initial switch: {e}")))?;
+            switch
+                .set_property_checked("active-pad", initial_pad)
+                .map_err(super::encode::property_error)?;
+            let switch_engine = initial_switch_engine(&legs, &initial)?;
             (
                 Some(switch),
                 None,
@@ -357,7 +365,7 @@ impl Engine {
             bitrate_property,
             bitrate_unit,
             params.bitrate.max_bitrate,
-        );
+        )?;
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
         let reconnect_request = Arc::new(AtomicBool::new(false));
         let spool = self.build_spool()?;
@@ -455,8 +463,11 @@ impl Engine {
         if let Some(publisher) = publisher {
             if let Some(mut leg) = PreviewLeg::from_pipeline(pipeline) {
                 let init = self.preview_leg.session_mse_init();
-                attach_session_preview_publisher(&mut leg, publisher, init);
-                self.preview_leg.install(leg);
+                if let Err(error) = attach_session_preview_publisher(&mut leg, publisher, init)
+                    .and_then(|()| self.preview_leg.install(leg))
+                {
+                    eprintln!("session preview installation refused: {error}");
+                }
             }
         }
     }
