@@ -92,6 +92,9 @@ mod hdmirx;
 mod hdmirx_formats_tests;
 mod held_devices;
 mod lifecycle;
+#[cfg(test)]
+#[path = "engine/tests/memory_cycles.rs"]
+mod memory_cycles;
 mod meter_bridge;
 mod meter_select;
 mod network;

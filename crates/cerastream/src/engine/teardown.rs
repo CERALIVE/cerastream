@@ -80,7 +80,12 @@ impl Session {
 /// whole ADR-0005 ordered sequence (pipeline NULL → transport close) lives inside
 /// the single closure, never split.
 pub(crate) async fn teardown_off_worker(mut session: Session) {
-    let _ = tokio::task::spawn_blocking(move || session.teardown()).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        session.teardown();
+        drop(session);
+        crate::memory_policy::after_session_drop();
+    })
+    .await;
 }
 
 /// [`teardown_off_worker`] under a deadline (Todo 9). `Ok(())` once the unwind
