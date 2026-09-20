@@ -201,7 +201,28 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         // tier's tail — including right before a connect attempt, which blocks for
         // seconds against a dead endpoint — and do NOT age it out underneath the
         // operator who explicitly chose completeness over liveness.
-        let spool_absorbing = worker.spool.as_ref().is_some_and(|s| s.is_engaged());
+        //
+        // Engaging it on a send FAILURE (`egress_chunk`) is not enough, and the
+        // gap is not theoretical: the §3.5 detector declares the egress down from
+        // the send-buffer signal alone and BLOCKS the worker, so `egress_chunk`
+        // never runs for the whole outage and the only engage site is unreachable.
+        // Measured on an Orange Pi 5+ at 4500 kbps, the detector fired 0.361 s
+        // after the cut and the spool then absorbed 0 bytes while §6.5 discarded
+        // the backlog nine times. So the ring's own "the window ran out" is the
+        // engage edge too: that is the moment the backlog must move DOWN a tier.
+        let mut spool_absorbing = worker.spool.as_ref().is_some_and(|s| s.is_engaged());
+        if !spool_absorbing {
+            if let Some(spool) = worker.spool.as_ref() {
+                if worker.handles.ring.backlog_aged(now_ms) {
+                    spool.set_engaged(true);
+                    spool_absorbing = true;
+                    eprintln!(
+                        "egress backlog aged past the catch-up window; \
+                         the disk spool behind the ring is absorbing it"
+                    );
+                }
+            }
+        }
         if let (true, Some(spool)) = (spool_absorbing, worker.spool.as_ref()) {
             absorb_into_spool_tail(&worker, spool, &mut buf);
         }

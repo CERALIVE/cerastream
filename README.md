@@ -798,6 +798,22 @@ later replayed packet and the live path stay byte-identical. Overflow drops the
 keeps draining, so it provably cannot fill the partition (1 GiB + 512 MiB against
 the 2048 MiB `/data` floor — see `image-building-pipeline/docs/partition-contract.md`).
 
+**A send failure is not the only way the ring engages (2026-09-20).** ADR-0009
+§3.5's early detector declares the egress down from the `SRTO_SNDDATA` depth alone
+and blocks the worker, so at a real camera bitrate no `transport.send` is ever
+attempted during the outage and the send-failure engage site is unreachable. On an
+Orange Pi 5+ with a real HDMI-RX source at 4500 kbps, the detector fired 0.361 s
+after an all-links-down cut, the configured spool absorbed **0 bytes** for the whole
+200 s cell, and the catch-up ring discarded the backlog nine times instead — with
+117 MB of effective spool budget available. The ring's own age check is therefore an
+engage edge too: with a disk tier configured, "the window ran out" moves the backlog
+down a tier rather than throwing it away. Nothing changes without a spool, nothing
+runs until a backlog has actually aged past the window, and absorbed bytes still
+record no liveness, so the anti-zombie watchdog backstop is unaffected. The same
+cell at 300 kbps is the control — there `send()` fails first, and the spool absorbed
+3.73 MB with zero skips. See `AGENTS.md §THE SPOOL ENGAGES WHEN THE RING AGES OUT`
+and ADR-0009 §6.5.1.
+
 ## Golden fixtures
 
 `tests/fixtures/pipelines/` holds 126 GStreamer pipeline fixtures, originally copied

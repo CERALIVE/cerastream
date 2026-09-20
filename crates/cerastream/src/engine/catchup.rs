@@ -322,6 +322,18 @@ impl CatchUpRing {
         }
     }
 
+    /// [`Self::skip_to_live`]'s test WITHOUT its discard, so the worker can hand
+    /// an aged backlog to a deeper tier instead of losing it. Asking
+    /// `skip_to_live` is not an option: asking it is what destroys the backlog.
+    pub(crate) fn backlog_aged(&self, now_ms: u64) -> bool {
+        let inner = self.inner.lock();
+        if inner.sent_seq >= inner.next_seq {
+            return false;
+        }
+        let index = (inner.sent_seq - inner.head_seq) as usize;
+        now_ms.saturating_sub(inner.chunks[index].produced_ms) > self.window_ms
+    }
+
     /// Worker side, evaluated every iteration (§6.5): if the oldest UNSENT chunk
     /// is older than the window, abandon the whole backlog, mark the next live
     /// chunk discontinuous, and resume live. ONE atomic operation on the deque —

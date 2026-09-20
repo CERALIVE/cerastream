@@ -2510,6 +2510,15 @@ Four things worth knowing before touching it:
   (`classify_capture_probe_outcome`), never by matching a GStreamer message string,
   and never add a new `ProcessErrorCode` to carry a cause: an older binding validates
   that enum as closed and drops the whole event.
+- **Never treat a `transport.send` failure as the only way an outage becomes
+  visible to the egress worker.** The §3.5 detector declares the egress down from
+  the send-buffer signal alone and then BLOCKS the worker, so every decision that
+  hangs off `egress_chunk` — the disk spool's engagement above all — is unreachable
+  for the whole outage. That is exactly how a configured spool absorbed 0 bytes
+  while the ring aged out nine times on a real board (see "THE SPOOL ENGAGES WHEN
+  THE RING AGES OUT"). Equally: never use `CatchUpRing::skip_to_live` as the
+  "would it age out" question — asking it is what destroys the backlog; ask
+  `backlog_aged`.
 - **Never let an error posted after the bounded PLAYING probe go unwatched.**
   `play_bounded` classifies only its own 1.5 s window; a pipeline that dies later
   is invisible unless `watch_post_probe_errors` is still armed, and the operator
@@ -3110,6 +3119,81 @@ applied at all three encoder write sites:
 
 No config validation change: sub-100 kbps values are not rejected at parse time. The
 floor is a runtime clamp only.
+
+## THE SPOOL ENGAGES WHEN THE RING AGES OUT, NOT ONLY ON A SEND FAILURE (2026-09-20) [EXISTS — board-reproduced on an Orange Pi 5+, fix is host-verified]
+
+A 200 s all-links-down spool cell on a real HDMI-RX source at 4500 kbps absorbed
+**0 bytes** into the configured disk spool and discarded the backlog **9 times**,
+against ADR-0009 §8.1.1's own `c4` row of 10.6 MB absorbed and 0 skips. Reproduced
+2/2 in the original drill and again on a fresh run with a 0.5 s sampler: across 463
+samples covering the whole cell the spool directory held **0 files, 0 bytes**, so
+this was never "drained before the measurement".
+
+**`/data` headroom was not the cause**, and the fresh run measured it rather than
+assuming: `min(max_bytes, free − data_reserve_bytes)` = **117,121,024 bytes** of
+effective budget at cut time. The earlier "the full 1 GiB must fit above the
+reserve" hypothesis is refuted by `DiskSpool::effective_budget`'s `min`.
+
+**The cause is that the spool had exactly ONE engage site and the outage never
+reached it.** `egress_chunk` engages the spool when `transport.send` fails — but
+ADR-0009 §3.5's early detector declares the egress down from the **`SRTO_SNDDATA`
+depth alone** and sets `blocked = true`, and a blocked worker never offers the
+socket a chunk, so `egress_chunk` is not called for the entire outage. §6.5 then
+ages the ring out with the disk tier still empty. The board journal is unambiguous:
+
+```
++0.361  egress link down: send backlog elevated (SRTO_SNDDATA) with a stale RTT
++8.393  egress backlog aged past the catch-up window; resuming at live     (×9)
++88.853 Watchdog timeout (limit 1min 30s)!
+```
+
+Zero `the disk spool behind the ring is absorbing` lines in the whole cell.
+
+**The fix is a second engage site at the age check** (`egress_loop`): when a spool
+exists and `CatchUpRing::backlog_aged` is true, engage it and absorb instead of
+discarding. `backlog_aged` is `skip_to_live`'s test without its discard — asking
+`skip_to_live` is not an option, because asking it is what destroys the backlog.
+Four things about it are deliberate:
+
+- **It cannot fire on a healthy stream.** The predicate is exactly the one §6.5
+  already evaluated every iteration; nothing new runs until the backlog has aged
+  past `window_secs`.
+- **It does not touch the detector's fast-recovery path.** `ReconnectArm::poll`
+  rechecks the original socket at the 1000 ms deadline, and the ring window is
+  clamped to 2–8 s, so a recovered socket is back long before the age check
+  engages anything. `recovered_during_detector_backoff_with_spool_keeps_the_original_socket`
+  is byte-unaffected.
+- **The anti-zombie property is untouched.** Absorbed bytes still record no
+  liveness, so the `WatchdogSec = 90` backstop still fires and the engine still
+  restarts idle — both board cells below died to the watchdog at ~+89 s.
+- **Engaging is logged**, because the defect's whole signature was an outage with
+  no spool evidence in the journal at all.
+
+**The discriminator ran on the same board, same source, same config — only the
+bitrate changed.** At **300 kbps**, 263 KB of `SRTO_SNDDATA` takes ~7 s to
+accumulate, so §3.1's ~5.2 s `send()` window wins the race instead: the engine
+logged `transport send failed; the disk spool behind the ring is absorbing` at
+**+5.126 s** and absorbed **3,727,680 bytes with 0 skips**. That is also why Rock
+never reproduced it — its synthetic ~155 kbps source cannot reach the 200-packet
+alarm depth before `send()` starts failing, so Rock has only ever exercised the
+send-failure engage site.
+
+Regression lock:
+`a_detector_blocked_worker_spools_its_aged_backlog_instead_of_discarding_it`
+(mutation-verified RED, and its stderr reproduces the board's exact two-line
+signature) plus `backlog_aged_answers_skip_to_lives_question_without_destroying_the_backlog`.
+`a_ram_only_outage_does_abandon_a_backlog_older_than_the_window` is the negative
+control: with no spool the discard is unchanged.
+
+**Proof boundary.** The defect is board-reproduced and the mechanism is proven on
+hardware by the bitrate discriminator; the **fix itself is host-verified only** —
+no board has run a binary carrying it.
+
+**A separate latent defect this investigation surfaced and did NOT fix:**
+`buffering::drain_step`'s replay `transport.send` records no egress liveness, so a
+spool replay longer than the remaining watchdog window would be killed mid-replay
+even though real bytes are reaching the receiver. It is unreachable in the 200 s
+cell (the watchdog preempts at 90 s) and is out of scope here.
 
 ## EGRESS SPOOL RING (Tasks 29–32) [EXISTS]
 
