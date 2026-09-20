@@ -4,7 +4,13 @@
 by the media island. The engine requires READY-verified `rgaconvert` and fails
 typed if it cannot activate. The V4L2 RGA2 compatibility path is retired on
 [P7-CONVERTER](../media-island/ledger/phase7.md). Board evidence below is historical,
-not evidence for a new island hardware pass.
+not evidence for a new island hardware pass — the island hardware pass exists
+separately: the Orange Pi 5+ ran the same FX30 4K59.94 NV16 signal through
+`rgaconvert` on `multi_rga` for 31 minutes in each codec on 2026-09-14
+([`hardware-validation.md` §3.7](hardware-validation.md#37-media-island-campaign-2026-09-14--2026-09-20--the-rga2rga3-verdict-is-retired)).
+The "RGA3 cannot take it, RGA2 can" verdict in this note describes the mainline
+`rockchip-rga` driver only; on the island there is one `/dev/rga` and no per-core
+selection in the engine.
 
 ## Current-format negotiation (2026-09-05) [EXISTS — board validation pending]
 
