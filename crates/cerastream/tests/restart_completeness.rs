@@ -22,6 +22,10 @@ use serde_json::json;
 /// complete. Comfortably past the registry debounce (250 ms) plus a monitor poll.
 const SETTLE_MARGIN: Duration = Duration::from_millis(1500);
 
+/// Ceiling for the engine's log write to land after its notify datagram. Two
+/// consecutive statements in `run.rs`, so this is a scheduling delay, not work.
+const LOG_FLUSH_BUDGET: Duration = Duration::from_secs(5);
+
 fn device_ids(client: &mut IpcClient) -> Vec<String> {
     let reply = client.call("list-devices", None);
     let mut ids: Vec<String> = reply["result"]["devices"]
@@ -70,7 +74,15 @@ fn ready_is_not_announced_before_device_enumeration_settles() {
         read_log(&dir)
     );
 
-    let log = read_log(&dir);
+    // The datagram above and the log line below are two independent sinks, and
+    // `run.rs` sends the datagram BEFORE it prints — so the log can still be one
+    // line short the instant `wait_for` returns. Judging the ORDER of two lines
+    // is only meaningful once both have landed.
+    let log = wait_for_log(&dir, LOG_FLUSH_BUDGET, |log| {
+        (log.contains("device enumeration settled")
+            || log.contains("device enumeration did not settle"))
+            && log.contains("READY=1")
+    });
     let settled = log
         .find("device enumeration settled")
         .or_else(|| log.find("device enumeration did not settle"));

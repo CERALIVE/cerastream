@@ -182,6 +182,30 @@ pub fn read_log(dir: &TestDir) -> String {
     std::fs::read_to_string(dir.join("engine.log")).unwrap_or_default()
 }
 
+/// Poll the engine log until `ready` accepts a snapshot, or `budget` elapses.
+/// Returns the last snapshot read either way, so the caller still owns the
+/// assertion (and can print the log verbatim when it fails).
+///
+/// Observing an sd_notify datagram is NOT observing the log line describing the
+/// same event: they are two independent sinks, and `run.rs` sends the datagram
+/// BEFORE it prints. A single `read_log` straight after `NotifySocket::wait_for`
+/// can therefore return a log missing exactly the line under test — measured at
+/// 14/80 runs on a saturated host. Poll for the lines; never snapshot once.
+pub fn wait_for_log(
+    dir: &TestDir,
+    budget: Duration,
+    mut ready: impl FnMut(&str) -> bool,
+) -> String {
+    let deadline = Instant::now() + budget;
+    loop {
+        let log = read_log(dir);
+        if ready(&log) || Instant::now() >= deadline {
+            return log;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Send SIGTERM to a child and wait for its exit code.
 pub fn sigterm_wait(child: &mut Child, budget: Duration) -> Option<i32> {
     let _ = Command::new("kill")
