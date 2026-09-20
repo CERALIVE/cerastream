@@ -7,6 +7,14 @@ reachable, with HDMI locked, but the BRIO was absent from both V4L2 and USB.
 No candidate was installed and no board service was restarted. Rock was not
 contacted. The PR must remain open for review and hardware qualification.
 
+**Status update, 2026-09-20.** The paragraph above describes the state at merge
+time. The OPi HDMI+BRIO census was run afterwards on the merged artifact, and a
+synthetic-source Rock matrix beside it: `periodic` lowers the resident level
+measurably but the literal slope stays positive at 40 cycles on both boards,
+and the investigation was then closed as an accepted trade-off. Numbers,
+limits and the decision record are in
+[`host-memory-cycles.md`](host-memory-cycles.md#closeout-2026-09-20-accepted-as-a-documented-low-severity-trade-off).
+
 ## Policy
 
 `CERASTREAM_ALLOCATOR_POLICY` is still parsed once before GStreamer/Tokio start.

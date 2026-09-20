@@ -1,9 +1,12 @@
 # Host lifecycle ownership and allocator policy
 
-Item 31's literal `RSS slope <= 0` row remains **open**. No resident-byte budget
-is adopted here. The two RGA ownership leaks were fixed in gstreamer-rockchip
-#37/#38; the later Rock campaign ruled out a third accumulating allocation site.
-This change does not reopen that hunt.
+Item 31's literal `RSS slope <= 0` row still **fails as written** on both boards
+under every tested policy, and as of 2026-09-20 that residual is an
+**accepted, documented trade-off** rather than an open investigation; see the
+closeout section at the end of this note. No resident-byte budget is adopted
+here. The two RGA ownership leaks were fixed in gstreamer-rockchip #37/#38; the
+later Rock campaign and three 2026-09-19 source audits ruled out a further
+accumulating allocation site. Nothing here reopens that hunt.
 
 ## A runnable, non-vacuous ownership criterion
 
@@ -285,3 +288,204 @@ Evidence lives in the image-pipeline orchestration tree:
 `run-20260919T063921Z/{board.tar,census-out/cerastream.965435.tsv,census-out/cerastream.965435.xml}`,
 plus `analysis-census.log` and `analysis-rss.json`. Instrument source:
 `cerastream-rss-classification/allocator-census/`.
+
+## Closeout (2026-09-20): accepted as a documented, low-severity trade-off
+
+This is the terminal entry for the post-stop RSS investigation that ran from
+2026-09-16 to 2026-09-20. Todo 31's literal `RSS slope <= 0` acceptance row
+does not pass on either supported board under any policy that was tested, and
+the orchestrator and the human operator have jointly decided to stop
+investigating and record the residual growth as an accepted, known trade-off.
+That is a scoped risk decision, not a scientific closure. This section is
+written so that a reader who sees nothing else understands what was tried,
+what is proven, what is still genuinely open, and why the work stopped here.
+
+### What is established
+
+**The dominant mechanism is glibc per-thread arena high-water retention, and it
+is reclaimable.** The 2026-09-19 real-board decomposition in the section above
+is the intervention-backed finding: over 40 pristine OPi cycles the post-stop
+RSS grew +20,400 KiB, of which `fordblks` (free chunks held by arenas, not in
+use) accounted for +17,129 KiB, or 84.0 %, while live `uordblks` accounted for
++511 KiB. One `malloc_trim(0)` after cycle 40 returned 12,832 KiB (12.53 MiB),
+with `uordblks` byte-identical before and after all four trims, and the
+released residency came back within one cycle (76 % after the 40-cycle trim,
+92 % after the 50-cycle trim). Freed leaked memory does not return; a working
+set does. Nothing in the later runs contradicts this.
+
+**The final clean OPi result (real HDMI + BRIO composition, 2026-09-20).**
+Six fresh-process cohorts on the unchanged PR #188 artifact
+(`cerastream 2026.9.5+ae2f2c9`, SHA256 `da40f115…`, kernel
+`7.2.0-ceralive-rk3588`, glibc 2.41, one boot id across all six), 0 of 180
+acceptance cycles invalid, 605 to 609 decoded HEVC frames per cycle, zero
+post-stop DMA-BUF objects every cycle. All-cohort OLS, KiB/cycle:
+
+| Arm | 20 cycles | 40 cycles | Literal `slope <= 0` |
+|---|---:|---:|---|
+| `system` (no tuning, no trim) | +571.365 | +263.648 | FAIL / FAIL |
+| `combined` (arena cap 4, 128 KiB thresholds, trim after session drop) | +110.286 | +20.840 | FAIL / FAIL |
+| composed: `periodic` + the same three glibc tunables via environment | **-40.159** | +72.995 | **PASS** / FAIL |
+
+Maximum post-stop RSS: `system` 56,300 / 58,320 KiB, `combined` 40,496 /
+40,792 KiB, composed 40,224 / 42,768 KiB (20 / 40 cycles). Each fresh process
+started from the same baseline (`system` c1 = 40,872 and 40,816 KiB), so the
+20- and 40-cycle numbers are separate processes, not one series extended. The
+one PASS is a single 20-cycle process whose 40-cycle sibling fails; it does not
+clear the two-length criterion the run preregistered. Evidence:
+`.omo/evidence/task-31-combined-opi-20260920/REPORT.md` and
+`run2/independent-ols.json`.
+
+**The final clean Rock result (synthetic source, 2026-09-20).** Same artifact,
+production slot B, one boot, 180 of 180 primary cycles valid, FD and thread
+slopes exactly 0 in every cohort, zero post-stop DMA-BUF objects. All-cohort
+OLS, KiB/cycle:
+
+| Arm | 20 cycles | 40 cycles | Post-stop RSS range, KiB |
+|---|---:|---:|---|
+| `system` | +450.565 | +94.808 | 34,092 to 43,892 / 34,104 to 42,324 |
+| `combined` | +57.104 | +32.300 | 32,100 to 36,708 / 31,668 to 36,056 |
+| tuned `periodic` (glibc tunables + the shipped timer) | +41.477 | +27.615 | 31,544 to 35,656 / 31,616 to 35,356 |
+
+Every slope is positive; all six FAIL. Evidence:
+`.omo/evidence/task-31-rock-synthetic-run-20260920/REPORT.md`, `summary.txt`
+and `per-cycle.tsv`.
+
+**Why the Rock run used `videotestsrc` and why that is admissible here.** The
+Rock had no Osmo attached at the time (the pre-mutation cached-sysfs inventory
+found no `2ca3:0023` and no `/dev/video1`), and the task was explicitly barred
+from opening, probing or manipulating that camera. The measured mechanism is
+session-lifecycle and allocator-level: it is the residency of arena free pools
+across `start`/`stop`, not a property of any one capture source. The synthetic
+leg still drives the real RK3588 `rgaconvert`, `fallbackswitch`, hardware H.265
+encode, `mpegtsmux` and loopback SRT at 1920x1080/30, so the allocation pattern
+the allocator sees per session is the real one minus the capture driver. That
+makes the run a valid characterization of the policy effect on this board. It
+is not a substitute for a real-UVC, composition or preview-client
+qualification, and the report says so. The Rock's synthetic slopes are lower
+than the OPi's real-camera slopes at every arm, which is consistent with a
+per-session working set that scales with what the session allocates.
+
+**Three source-code hunts found no accumulating allocation, and one unrelated
+real bug.** All three were read-only audits recorded in
+`.omo/notepads/media-stack-convergence/decisions.md` under 2026-09-19:
+
+1. A hypothesis-free pattern sweep across all six `cerastream` crates,
+   `gstreamer-rockchip` and `librga` for explicit leaks, growable
+   statics, grow-without-eviction collections and refcounted clones into
+   collections. It verified matching eviction for the meter emit queue, the
+   preview and WebRTC session maps, the device registry, the catch-up ring and
+   spool, `gstkmsallocator::mem_cache`, `gstmppenc::frames` and
+   `gstmppdec::ready_frames`. The three "grows without visible eviction" shapes
+   it named (the finite-keyed `encoder_probe.rs` cache, the switching engine's
+   per-source-id state, and a per-format-tuple `GArray` in the RGA plugin) are
+   bounded by construction and none matched the OPi rate.
+2. A five-axis Rust heap-ownership audit of the engine (Arc cycles, unbounded
+   channels, no-eviction caches, buffer accumulation, escaped
+   `Weak::upgrade`), closed negative: the two genuine `Arc<Mutex<Inner>>`
+   back-edges are severed by `stop_locked` before teardown joins, the one
+   `unbounded_channel` is `webrtc`-gated behind a WebSocket the drills never
+   open, and the `EventBus` ring saturates once at about 410 KiB and contributes
+   nothing afterwards.
+3. An audit of the librga userspace and the island's kernel handle path, which
+   found no process-side cache or pool that grows across session lifecycles;
+   the only handle store is the kernel's deduplicated, explicitly released
+   `memory_idr`.
+
+The one real defect surfaced alongside this work is `gst_rga_convert_stop()`'s
+unbounded ownership-drain loop in the RGA converter, introduced with the async
+quarantine at `455ee6f8`. It is fixed in `gstreamer-rockchip` PR #47 (a
+five-second monotonic stop deadline with an element-independent fence
+quarantine), which at the time of writing is an open draft with one gate
+review APPROVE and green hosted CI on both suites; it is not merged. It is
+unrelated to the RSS slope by magnitude and by shape: a stuck stop is a
+multi-second stall on a single cycle, whereas the measured growth is a smooth
+few-hundred-KiB drift per cycle, and no RSS cohort ever showed such a stall.
+Post-stop boundary lateness was 10 to 40 ms against a 250 ms ceiling in every
+one of the 360 clean cycles, and the Rock per-cycle stop latency sat between
+343 and 405 ms.
+
+### Real-world magnitude
+
+The per-cycle slopes on the real-camera OPi workload, untuned or under the
+shipped `periodic` default, fall in a band of roughly +250 to +450 KiB per
+completed start/stop cycle (`system` +263.6 at 40 cycles, the 2026-09-19
+census +357.9 over 40, `periodic` +292.6 / +252.9 at 20 / 40 in the matched
+rerun). The tuned arms and the synthetic Rock arms sit well below that. A
+straight-line projection at that band, which is pessimistic because in five
+of the six arm pairs above the 40-cycle slope is smaller than its 20-cycle
+sibling (the exception is the OPi composed arm, whose 20-cycle slope was
+negative to begin with):
+
+| Stream start/stop cycles | Per month | At +250 KiB/cycle | At +450 KiB/cycle |
+|---|---:|---:|---:|
+| 1 per day | 30 | 7.3 MiB | 13.2 MiB |
+| 3 per day | 90 | 22.0 MiB | 39.6 MiB |
+| 10 per day | 300 | 73.2 MiB | 131.8 MiB |
+
+For the usage patterns these devices actually see, that is a few MiB to a few
+tens of MiB per month of extra resident memory in one process, on top of an
+observed post-stop maximum of about 58 MiB untuned. A heavy operator who
+cycles ten times a day every day is the one row where the straight-line
+number reaches three figures, and that is precisely the case where the next
+property matters.
+
+### Full recovery on restart, unconditionally
+
+Every cohort in both matrices started from a fresh process, and every fresh
+process began at the same baseline regardless of how far its predecessor had
+grown: OPi `system` c1 = 40,872 KiB after a 20-cycle run that ended at 56,300,
+and 40,816 KiB for the 40-cycle run that ended at 58,320; Rock `system` c1 =
+34,092 and 34,104 KiB. The retained memory is arena free-pool residency inside
+one process. A `cerastream.service` restart, a watchdog respawn, or a device
+reboot returns it to zero. Nothing persists to disk, nothing is carried across
+processes, and there is no accumulation across restarts.
+
+### What this decision does not claim
+
+- **It does not claim the residual is bounded.** The dominant component is
+  proven reclaimable, and `uordblks` is small (+6.60 KiB/cycle on the
+  2026-09-19 steady-state window), but whether the non-reclaimable remainder
+  is bounded over thousands of cycles is not answered. The 2026-09-19
+  synthesis memo (`.omo/evidence/task-31-rss-synthesis-20260919/MEMO.md`)
+  shows that a settling transient plus a small constant drift reproduces the
+  measured 20/40 slope pairs exactly, and that two slopes carry no information
+  about an asymptote. That question is left open on purpose.
+- **It does not claim PR #188 passes the criterion.** `periodic` measurably
+  lowers the resident level (OPi maxima 40,224 to 42,768 KiB composed versus
+  56,300 to 58,320 KiB untuned) and it stays in place as a partial mitigation.
+  It does not make the literal slope non-positive at 40 cycles on either board.
+- **It does not claim any functional impact was found.** Across the 360 clean
+  cycles there was no crash, no hang, no data corruption, no invalid cycle,
+  no kernel taint, no fault signature, and every session delivered its media
+  in full. This is a bounded resident-memory accounting question and nothing
+  else.
+- **It does not adopt a resident-byte budget or change the criterion.** The
+  literal row stays FAIL as written. No plan checkbox moved.
+
+### The decision
+
+The orchestrator and the human operator explicitly agreed, together, to stop
+investigating and accept this as a documented, low-severity trade-off. The
+grounds are the four facts above: the mechanism is measured and mostly
+reclaimable, three independent source audits found nothing to fix, the
+magnitude under real usage is a few MiB to tens of MiB per month, and a
+restart clears all of it. Continuing to chase a literal `slope <= 0` on a
+saturating-but-positive series would spend board time on a criterion the
+synthesis memo already showed is a poor stand-alone test of boundedness. The
+`periodic` default shipped in PR #188 remains the mitigation in force; the
+`combined` tuning stays opt-in and is not promoted.
+
+### If the literal criterion is ever revisited
+
+The synthesis memo's own proposal is the documented path, and it is recorded
+here as a proposal rather than an adopted contract: replace the sign test with
+a resident-byte budget (its candidate figure is 64 MiB = 65,536 KiB post-stop,
+uninstrumented, from cycle 1 onward) and qualify it with three independently
+restarted 320-cycle cohorts per required board on one hash-identified
+artifact and its declared capture/codec/preview/audio workload, retaining
+every sample with the existing media, DMA-BUF, PID, HDMI-lock and lateness
+gates, and reporting the OLS slopes as diagnostics rather than as a veto. That
+qualification has not been run. Whoever reopens this should pair the RSS
+campaign with a matched `mallinfo2`/allocator-XML diagnostic cohort so that a
+small continuing live component can be told apart from free-pool residency,
+and should not re-run the three source audits above.
