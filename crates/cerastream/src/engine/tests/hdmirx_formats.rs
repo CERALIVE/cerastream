@@ -152,6 +152,50 @@ fn nv16_passes_reported_colorimetry_to_rga_and_vui_caps() {
 }
 
 #[test]
+fn the_composition_secondary_bgra_target_is_full_range_rgb() {
+    use cerastream_core::graph::{Framerate, Overrides, Resolution};
+    // Given the BT.709 LIMITED-range NV16 mode both RK3588 HDMI receivers report,
+    let current = CurrentFormat {
+        width: 3840,
+        height: 2160,
+        ..node(b"NV16")
+    };
+    let overrides = Overrides {
+        resolution: Some(Resolution::P1080),
+        framerate: Some(Framerate::F30),
+        ..Overrides::default()
+    };
+    // When the leg is built for the composition SECONDARY's own BGRA target,
+    let secondary = super::composition::composition_caps(&overrides, "BGRA");
+    let values = colors(&graph(&current, &secondary).expect("BGRA secondary graph"));
+    // Then the source side still describes the limited-range BT.709 it really is,
+    assert_eq!(values[0].matrix(), gstreamer_video::VideoColorMatrix::Bt709);
+    assert_eq!(
+        values[0].range(),
+        gstreamer_video::VideoColorRange::Range16_235
+    );
+    // and the RGB side claims FULL range — the only RGB librga's CSC can write.
+    // Reusing the source range there emitted `2:1:5:1`, which `rgaconvert` refuses
+    // with "negotiated matrix or range is unsupported by librga CSC" (F2).
+    assert_eq!(values[1].matrix(), gstreamer_video::VideoColorMatrix::Rgb);
+    assert_eq!(
+        values[1].range(),
+        gstreamer_video::VideoColorRange::Range0_255
+    );
+    // And the PRIMARY's YUV target is untouched: it still carries the source range.
+    let primary = super::composition::composition_caps(&overrides, "NV12");
+    let primary_values = colors(&graph(&current, &primary).expect("NV12 primary graph"));
+    assert_eq!(
+        primary_values[1].matrix(),
+        gstreamer_video::VideoColorMatrix::Bt709
+    );
+    assert_eq!(
+        primary_values[1].range(),
+        gstreamer_video::VideoColorRange::Range16_235
+    );
+}
+
+#[test]
 fn bgr24_passes_rgb_input_and_yuv_output_colorimetry() {
     // Given explicit full-range sRGB BGR24, distinct from the NV16 defaults.
     let current = CurrentFormat {
