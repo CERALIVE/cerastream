@@ -475,6 +475,39 @@ fn retention_survives_a_successful_send_so_a_reconnect_can_replay_it() {
 }
 
 #[test]
+fn backlog_aged_answers_skip_to_lives_question_without_destroying_the_backlog() {
+    let ring = CatchUpRing::new(4_000, 1 << 20);
+    for i in 0..20u8 {
+        ring.push(&ts_chunk(i), 1_000);
+    }
+
+    assert!(
+        !ring.backlog_aged(1_000 + 4_000),
+        "the window edge is not past"
+    );
+    assert!(ring.backlog_aged(1_000 + 4_001), "one ms past it is");
+    assert!(
+        ring.backlog_aged(1_000 + 4_001),
+        "and asking twice must still be true — the predicate cannot consume the backlog"
+    );
+    assert_eq!(
+        ring.stats().backlog_chunks,
+        20,
+        "nothing may be abandoned by the question itself"
+    );
+    assert_eq!(ring.stats().skip_to_live, 0);
+
+    assert!(
+        ring.skip_to_live(1_000 + 4_001),
+        "the destructive answer agrees"
+    );
+    assert!(
+        !ring.backlog_aged(1_000 + 4_001),
+        "and an emptied backlog is no longer aged"
+    );
+}
+
+#[test]
 fn an_aged_backlog_skips_to_live_and_marks_the_next_chunk() {
     let ring = CatchUpRing::new(4_000, 1 << 20);
     for i in 0..20u8 {
@@ -757,6 +790,216 @@ fn the_early_detector_alone_arms_a_reconnect_and_the_stream_returns() {
 // --------------------------------------------------------------------------
 // §5 — egress_chunk's three decoupled concerns
 // --------------------------------------------------------------------------
+
+/// REGRESSION — found by the todo-31 Orange Pi 5+ board drill (finding F3), not
+/// by this suite.
+///
+/// A 200 s all-links-down spool cell on a real HDMI-RX source at 4500 kbps
+/// absorbed **0 bytes** into the configured disk spool and discarded the backlog
+/// **9 times**, against the ADR's own c4 row of 10.6 MB absorbed and 0 skips.
+/// `/data` had 117 MB of effective budget, so the reserve was never the cause.
+///
+/// The cause is that `egress_chunk` — the only site that engages the spool — is
+/// reached only when the worker actually offers the socket a chunk, and the §3.5
+/// detector declares the egress down from the send-buffer signal ALONE and then
+/// BLOCKS the worker. Measured on the board, the detector fired 0.361 s after the
+/// cut, so for the whole outage no `transport.send` was ever attempted, the spool
+/// was never engaged, and §6.5 aged the ring out with the disk tier still empty.
+/// Rock never reproduced it because its synthetic 155 kbps source cannot reach
+/// the 200-packet alarm depth before `send()` itself starts failing.
+///
+/// Every existing spool test drives engagement through a send failure, and every
+/// existing detector test uses no spool — the gap between the two was exactly the
+/// untested seam.
+#[test]
+fn a_detector_blocked_worker_spools_its_aged_backlog_instead_of_discarding_it() {
+    if !gst_ready("a_detector_blocked_worker_spools_its_aged_backlog_instead_of_discarding_it") {
+        return;
+    }
+    let dir = temp_dir("detector-aged-spool");
+    let spool = Arc::new(open_spool(dir.clone(), 1 << 20));
+    let h = Harness::new(true, Some(Arc::clone(&spool)), None);
+    // The far end is gone but the socket still accepts bytes, so only the
+    // send-buffer depth can declare the outage — ADR-0009 §3.1's ~5.2 s window.
+    h.link.set_snd_buf_pkts(SND_BUF_ALARM_PKTS + 64);
+    let handle = h.spawn_worker();
+
+    assert!(
+        wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire)),
+        "the detector must declare the egress down from the send-buffer signal alone"
+    );
+    // The peer is really gone, so every reconnect attempt fails and the worker
+    // stays blocked for the whole outage — the board's condition, not a recovery.
+    h.link.set_up(false);
+    for seed in 0..8u8 {
+        h.ring.push(&ts_chunk(seed), 0);
+    }
+
+    let absorbed = wait_until(Duration::from_secs(8), || spool.spooled_bytes() > 0);
+    let stats = h.ring.stats();
+    let sent = h.link.sent_len();
+    let terminal = h.terminal.load(Ordering::Acquire);
+    let joined = h.shutdown(handle);
+
+    assert!(
+        absorbed,
+        "the disk tier the operator configured must take the aged backlog"
+    );
+    assert_eq!(
+        stats.skip_to_live, 0,
+        "and it must be taken INSTEAD of being discarded, not after"
+    );
+    assert_eq!(
+        sent, 0,
+        "nothing reached the receiver, so the anti-zombie backstop must keep running"
+    );
+    assert!(!terminal, "the bounded reconnect window has not been spent");
+    assert!(joined, "bounded worker shutdown");
+    std::fs::remove_dir_all(dir).expect("remove test spool");
+}
+
+/// REGRESSION — found reviewing the F3 fix above, not on a board.
+///
+/// The aged-backlog engage edge must be an OUTAGE edge, never a CONGESTION one.
+/// A link that is merely slow — peer answering, RTT fresh, send buffer shallow so
+/// §3.5's detector cannot fire, and `send()` still returning `Ok` — also ages its
+/// backlog past the window. Engaging the disk tier there is a silent disaster and
+/// not a lesser one than F3 itself:
+///
+///   * the spool absorbs the ring, so `egress_chunk` diverts every LATER chunk to
+///     disk too and the socket is never offered another byte;
+///   * that path returns [`EgressOutcome::Absorbed`], which sets `down` and
+///     `reconnecting` but never `reconnect_request` — and `reconnect_step` only
+///     `begin()`s an episode when one was REQUESTED, so no episode opens;
+///   * `start_drain` needs a `Recovered`/`Reconnected` outcome, so with no episode
+///     the spool can never drain and never disengages;
+///   * absorbed bytes record no liveness, so §9.1 restarts the engine at 90 s and
+///     `Ring::open` clears the segments — the absorbed media is destroyed.
+///
+/// So the stream goes permanently dark and loses the media, on a link that never
+/// failed, where §6.5's discard would have kept it live. `down` is the guard that
+/// keeps the two cases apart.
+#[test]
+fn a_congested_but_alive_link_discards_its_aged_backlog_and_never_engages_the_spool() {
+    if !gst_ready(
+        "a_congested_but_alive_link_discards_its_aged_backlog_and_never_engages_the_spool",
+    ) {
+        return;
+    }
+    let dir = temp_dir("congested-alive");
+    let spool = Arc::new(open_spool(dir.clone(), 8 << 20));
+    let h = Harness::new(true, Some(Arc::clone(&spool)), None);
+    // The peer is ANSWERING: a shallow send buffer means the detector can never
+    // fire, and the link stays up so every `send()` succeeds — just slower than
+    // the producer. This is congestion, not an outage.
+    h.link.set_snd_buf_pkts(0);
+    h.link.block_sends_for(Duration::from_millis(400));
+    let origin = {
+        let inner = h.engine.inner.lock();
+        inner.session.as_ref().expect("session").origin
+    };
+    let handle = h.spawn_worker();
+
+    // Produce faster than the link drains for well past the 2 s window.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seed = 0u8;
+    while Instant::now() < deadline {
+        h.ring
+            .push(&ts_chunk(seed), origin.elapsed().as_millis() as u64);
+        seed = seed.wrapping_add(1);
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let engaged = spool.is_engaged();
+    let spooled = spool.spooled_bytes();
+    let stats = h.ring.stats();
+    let delivered = h.link.sent_len();
+    assert!(h.shutdown(handle), "bounded worker shutdown");
+    std::fs::remove_dir_all(dir).expect("remove test spool");
+
+    assert!(
+        !engaged,
+        "a slow link is not a down link: the disk tier must stay disengaged"
+    );
+    assert_eq!(spooled, 0, "and must therefore hold nothing");
+    assert!(
+        stats.skip_to_live > 0,
+        "§6.5's discard is the CORRECT answer to congestion — it is what keeps \
+         the stream live"
+    );
+    assert!(
+        delivered > 0,
+        "and the stream must still be reaching the receiver, not gone dark"
+    );
+}
+
+/// REGRESSION — found reviewing the F3 fix, not on a board.
+///
+/// The aged-backlog engage edge must not create an engagement the ORIGINAL site
+/// could not have created. That site is `egress_chunk`, which sits BELOW the §9.1
+/// terminal check, so once the bounded reconnect window is spent nothing could
+/// previously start absorbing. A first engagement after `terminal` would be
+/// write-only media: the drain session is opened solely by a `Recovered`/
+/// `Reconnected` outcome, a terminal worker never polls a reconnect again, and
+/// `Ring::open` clears the segments when §9.1 restarts the engine.
+///
+/// An ALREADY-engaged spool keeps absorbing past the latch — that is unchanged
+/// pre-existing behaviour and deliberately not touched here.
+#[test]
+fn a_terminal_session_never_engages_the_spool_it_could_no_longer_drain() {
+    if !gst_ready("a_terminal_session_never_engages_the_spool_it_could_no_longer_drain") {
+        return;
+    }
+    let dir = temp_dir("terminal-no-engage");
+    let spool = Arc::new(open_spool(dir.clone(), 1 << 20));
+    let h = Harness::new(true, Some(Arc::clone(&spool)), None);
+    // Trip the detector so the egress is genuinely reported down.
+    h.link.set_snd_buf_pkts(SND_BUF_ALARM_PKTS + 64);
+    let handle = h.spawn_worker();
+    assert!(
+        wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire)),
+        "the detector must declare the egress down"
+    );
+
+    // The reconnect window is spent: §9.1 has latched and the honest terminal
+    // event is already out. Only THEN does a backlog appear and age.
+    h.link.set_up(false);
+    h.terminal.store(true, Ordering::Release);
+    for seed in 0..8u8 {
+        h.ring.push(&ts_chunk(seed), 0);
+    }
+    // Wait for the EVENT, not a wall-clock guess: §6.5's discard firing is the
+    // proof that the backlog aged and the engage edge was actually evaluated.
+    // A fixed sleep here would be a CI flake waiting to happen, and — worse —
+    // would let the test pass vacuously if the window were never crossed.
+    let reached = wait_until(Duration::from_secs(10), || {
+        h.ring.stats().skip_to_live > 0 || spool.is_engaged()
+    });
+    assert!(
+        reached,
+        "the backlog never aged, so the engage edge was never evaluated and this \
+         test proves nothing"
+    );
+
+    let engaged = spool.is_engaged();
+    let spooled = spool.spooled_bytes();
+    let skips = h.ring.stats().skip_to_live;
+    assert!(h.shutdown(handle), "bounded worker shutdown");
+    std::fs::remove_dir_all(dir).expect("remove test spool");
+
+    assert!(
+        !engaged,
+        "a terminal session can never open a drain, so it must never start absorbing"
+    );
+    assert_eq!(spooled, 0, "and must therefore write nothing");
+    // Proves the edge was genuinely REACHED and declined, rather than never
+    // evaluated: §6.5's discard is what a terminal session does with an aged
+    // backlog, exactly as it did before this fix existed.
+    assert!(
+        skips > 0,
+        "the backlog must actually have aged, or this test proves nothing"
+    );
+}
 
 #[test]
 fn recovered_during_detector_backoff_keeps_the_original_socket() {

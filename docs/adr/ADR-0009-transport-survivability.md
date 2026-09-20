@@ -704,6 +704,63 @@ discontinuity flag under one lock acquisition. There is no intermediate state in
 which the deque is half-cleared or the flag is set without the clear having
 happened.
 
+#### 6.5.1 With a disk spool configured, the age check ENGAGES that tier (2026-09-20)
+
+Skip-to-live discards the backlog. An operator who enabled `[spool]` asked for the
+opposite, so when a disk tier exists **and the egress is already reported down**
+the age check is the moment the backlog moves **down a tier**, not the moment it
+is thrown away: the worker engages the spool, absorbs the ring into it, and never
+reaches the discard. With no spool configured the behaviour above is unchanged.
+
+**The `down` gate is normative, not defensive.** This edge is an OUTAGE edge and
+must never become a CONGESTION one. A link that is merely slow — peer answering,
+RTT fresh, send buffer too shallow for §3.5's detector, `send()` still returning
+`Ok` — also ages its backlog past the window, and engaging there strands the
+stream permanently: the spool absorbs the ring, `egress_chunk` then diverts every
+later chunk to disk, that path returns `Absorbed` which sets `down`/`reconnecting`
+but never `reconnect_request`, `reconnect_step` only `begin()`s a REQUESTED
+episode, and `start_drain` needs a `Recovered`/`Reconnected` outcome — so no
+episode opens, the spool never drains and never disengages, absorbed bytes record
+no liveness, and §9.1 restarts the engine at 90 s with `Ring::open` clearing the
+segments. The media is destroyed and the stream was dark throughout, on a link
+that never failed. §6.5's discard is the CORRECT answer to congestion; the disk
+tier is for a link that is actually down. Locked by
+`a_congested_but_alive_link_discards_its_aged_backlog_and_never_engages_the_spool`
+(mutation-verified RED with the gate removed).
+
+**The `!terminal` gate is the same principle applied to §9.1.** The original engage
+site sits BELOW the terminal check, so once the bounded reconnect window is spent
+nothing could previously *start* absorbing. This edge must not create an engagement
+the old one could not: a terminal worker never polls a reconnect again, so the drain
+session that is the only thing which replays the spool can never open, and a first
+engagement there would write media nobody can ever read before `Ring::open` clears
+it at the §9.1 restart. An **already-engaged** spool keeps absorbing past the latch,
+which is pre-existing behaviour and deliberately unchanged. Locked by
+`a_terminal_session_never_engages_the_spool_it_could_no_longer_drain`
+(mutation-verified RED).
+
+This is a second engage site, and it is necessary rather than tidy. The original
+one is a `transport.send` failure inside `egress_chunk` — but §3.5's early detector
+declares the egress down from the **send-buffer signal alone** and then BLOCKS the
+worker, so `egress_chunk` is never called for the whole outage and the only engage
+site is unreachable. Measured on an Orange Pi 5+ (real HDMI-RX, 4500 kbps, 200 s
+all-links-down, spool enabled with 117 MB of effective budget): the detector fired
+**0.361 s** after the cut, the spool absorbed **0 bytes** at every 0.5 s sample for
+the whole cell, and §6.5 discarded the backlog **9 times** — against §8.1.1's own
+`c4` row of 10.6 MB absorbed and 0 skips.
+
+The same cell at **300 kbps** on the same board, same source, same config, is the
+control: 263 KB of `SRTO_SNDDATA` takes ~7 s to accumulate at that rate, so §3.1's
+~5.2 s `send()` window wins the race instead, the engine logged `transport send
+failed; the disk spool behind the ring is absorbing` at **+5.126 s**, and the spool
+absorbed **3,727,680 bytes with 0 skips**. Only the bitrate changed. This is also
+why Rock never reproduced it: its synthetic ~155 kbps source cannot reach the
+200-packet alarm depth before `send()` starts failing.
+
+The §9.1 anti-zombie property is unaffected — absorbed bytes still record no
+liveness, so the `WatchdogSec` backstop still fires and the engine still restarts
+idle (both board cells above were killed by the watchdog at ~+89 s).
+
 ---
 
 ## 7. Concurrency ownership
