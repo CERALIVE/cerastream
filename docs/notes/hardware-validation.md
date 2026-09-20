@@ -33,7 +33,7 @@ this repo; the commands in §2–§3 regenerate it standalone.
 |----------|------------------|---------------|---------------|---------------------|----------------|--------|
 | `generic` | x86/arm64 · `x264enc` (H.264) | ✅ builds | ✅ qemu `--version` | ✅ props verified | ✅ 503 KB H.264 TS | **VALIDATED** (x86) |
 | `jetson` | aarch64 · `nvv4l2h265enc`/`nvv4l2h264enc` | retained historical profile | n/a | n/a | n/a | **DEFERRED — not currently planned** |
-| `rk3588` | aarch64 · `mpph265enc`/`mpph264enc` | ✅ builds | ✅ qemu `--version` | ✅ props verified | ✅ H.264 + H.265 TS | **VALIDATED** (Rock 5B+, **vendor 6.1 kernel** — see §3.6) |
+| `rk3588` | aarch64 · `mpph265enc`/`mpph264enc` | ✅ builds | ✅ qemu `--version` | ✅ props verified | ✅ H.264 + H.265 TS | **VALIDATED** — historically on the Rock 5B+ vendor 6.1 kernel (§3.6); re-validated on the mainline/edge **island** kernel with real 4K59.94 HDMI-RX capture for both codecs on the Orange Pi 5+ (§3.7) |
 | `n100` | x86_64 · `qsvh265enc`/`qsvh264enc` (VA-API) | n/a (x86) | n/a | ⛔ board-gated | ⛔ board-gated | **HW-GATED** |
 
 `tests/hw-smoke.sh all` → `MATRIX SUMMARY: passed=2 gated=2 failed=0`.
@@ -527,6 +527,44 @@ the mainline/edge kernel track — that only happened here, in this campaign, on
   kernel is not on the production path at all) will still see an H.265 `start` at
   4K59.94 gracefully fail via the PR #116 typed-error path, not encode, until the kernel
   fix is rolled into a new image build on the `--variant edge` family.
+
+### 3.7 Media-island campaign (2026-09-14 → 2026-09-20) — the RGA2/RGA3 verdict is retired
+
+Everything in §3.6 and the 2026-08-31 / 2026-09-01 rechecks above was measured
+on the **mainline RGA path** — `rockchip-rga` exposing RGA3 (`/dev/video0`) and
+RGA2 (`/dev/video1`) as V4L2 M2M endpoints, the engine selecting RGA2 because
+RGA3 advertised `NM16` and could not take the receiver's buffer. That selection
+seam no longer exists: the island's `multi_rga` owns all three RGA cores behind
+one `/dev/rga`, the engine admits the fork's `rgaconvert` by a real NULL→READY
+trial (`engine/converter_preflight.rs`), and the V4L2 RGA2 fallback is retired
+(P7-CONVERTER, `docs/media-island/ledger/phase7.md`). The "RGA3 cannot, RGA2 can"
+verdict in `hdmirx-negotiation.md` is therefore historical, not a live policy.
+
+What the island images have run, with the ledger row that records it (rows live
+on root branch `docs/media-island-ledger-evidence` / `docs/item28-phase7-evidence`
+under `docs/media-island/ledger/`, and the per-row verdicts are collected in root
+`docs/COMPLETENESS-MATRIX.md` §2.2):
+
+| Row | Board | Result | Tuple |
+|---|---|---|---|
+| 4K59.94 HDMI-RX sustained capture → encode, H.265 (`RUN-28-OPI-20260914`) | Orange Pi 5+ | **PASS** — Sony FX30 3840×2160p59.94, H.265 Main, 31:00.008150 / 111,489 frames, independent full decode exit 0, converter `fallback=0 dropped=0 layout-rejections=0`; wire 10-bit → receiver 8-bit NV16 → converter 8-bit NV12 DMABuf, encoder negotiated Main not Main10 | kernel `7.2.0-ceralive-rk3588` (island series), engine source `2e803a5f`, fork `1.14.4+ceralive.3` |
+| same, H.264 | Orange Pi 5+ | **PASS** — separate 875,926,968-byte recording, High 8-bit, same totals, distinct hashes | same |
+| U6 cross-colour live switching, 10 cycles ≥30 s per leg | Orange Pi 5+ | **PASS 10/10** — muxed VUI followed the active leg, `negotiation_failed` 0, `encoder-restarts` unchanged | released engine `2026.9.3`, fork `.4` |
+| U4 (H.264 receiver cut at 33 s) / U5 (`negotiation_failed` caps trace) | Orange Pi 5+ | U4 REPRODUCED+ROOT-CAUSED (`2c92693`, premature engine-origin SRT SHUTDOWN during NAK repair); U5 NOT-REPRODUCED ×3, external-timings qualification retained | same |
+| Two-source HDMI+BRIO composition ≥10 min, six presets, forced IDR (`RUN-30-R3-OPI-20260919`) | Orange Pi 5+ | **PASS** | released `2026.9.5`, fork `.6`, librga R1 |
+| 20 composition teardown cycles, real Osmo+BRIO (`task-31-rock-pip-20260919`) | Rock 5B+ | **PASS 20/20** — dma-buf and MPP occupancy back to 0 after every cycle | released `2026.9.5`, fork `.6` |
+| Encoder restart observability in the real service (`task-31-rock-encoder-restarts-fault-bridge-20260920T125608Z`) | Rock 5B+ | **PASS** — `hang_task_once` → `encoder-restarts 0 -> 1 (+1), kernel-faults 0 -> 4 (+4)` logged and on the IPC status, stream continued, `NRestarts=0` | current `main`, fork PR #44 bridge, `GST_MPP_FAULT_BRIDGE=1` |
+| ADR-0009 C1–C4 recovery drills + cross-process session destruction 50/50 (`task-31-rock-recovery-rerun-20260919`) | Rock 5B+ | C1/C3/C4 PASS; residual clean-floor, C2 and spool-offset cells root-caused as measurement/reference issues (PR #189, `transport-drill-20260919.md`) | released `2026.9.5`, synthetic source |
+| Rock HDMI rows for the campaign above | Rock 5B+ | **NO-SOURCE** — no HDMI camera on the Rock | — |
+
+Two things this campaign does **not** do. It does not promote
+`get-capabilities.encoders[].gates."4k60"` — the wire value is still `untested`
+with reason `board drill todo 36 pending`; the OPi run captured the values
+(ledger row "OPi `gates."4k60"` capture — CAPTURED, not promoted") and promoting
+them is an unmade engine change, so the reason string is now stale relative to the
+board fact. And it does not exercise the NV12 direct-import, BGR24, NV24 or
+interlaced HDMI-RX arms on a real receiver — the FX30 offers NV16, so only the
+NV16-via-RGA arm is board-validated.
 
 ## 4. Decklink gap (tracked follow-up)
 

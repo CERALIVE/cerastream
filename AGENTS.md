@@ -588,7 +588,11 @@ The additive `encoders[]` block is the per-codec engine truth consumed by CeraUI
 `codec`, maximum pixel resolution, maximum whole framerate, normalized raw input
 `formats`, and `gates."4k60"`. Every current 4K60 gate is `untested` with reason
 `board drill todo 36 pending`; only that board drill may promote it to `measured`
-or `kept`. Unsupported requested codecs use the ParamsInvalid prefix
+or `kept`. **The drill has since run and passed** (Orange Pi 5+, 2026-09-14, both
+codecs for 31 minutes at 3840×2160p59.94 —
+[`hardware-validation.md` §3.7](docs/notes/hardware-validation.md)); the wire value
+has NOT been promoted, so the reason string is stale relative to the board fact
+and promoting it is a separate, unmade engine change. Unsupported requested codecs use the ParamsInvalid prefix
 `codec-unsupported`; an explicit capture mode absent from the selected device's
 media-type ladder uses `input-format-unsupported` and names the format.
 
