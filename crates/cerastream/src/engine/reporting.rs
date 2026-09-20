@@ -10,15 +10,39 @@ use std::sync::atomic::Ordering;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+use cerastream_core::graph::properties::CheckedPropertyExt;
+use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::{ActiveEncode, PreviewEncoderRealized};
 
 use super::change_policy::GateSample;
+use super::encode::property_error;
 use super::encoder_health::{EncoderHealth, EncoderRestartDelta};
 use super::{Session, SessionMode};
 
 impl Session {
     pub(crate) fn leg_pad(&self, id: &str) -> Option<&gst::Pad> {
         self.legs.iter().find(|l| l.id == id).map(|l| &l.sink_pad)
+    }
+
+    /// Re-apply the session's active leg to the video switch's `active-pad`.
+    ///
+    /// `fallbackswitch` resets its active sink pad to the FIRST sink pad on the
+    /// `Ready -> Paused` transition, discarding an `active-pad` written while the
+    /// element was still NULL/READY. The caller invokes this once the pipeline is
+    /// PLAYING so the start-time selection actually drives the switch.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Internal`] when the element refuses the write. The
+    /// write is CHECKED rather than bare (PR #187) because a bare `set_property`
+    /// PANICS on a refusal, inside the start path; the caller fails the start
+    /// closed, matching `build.rs`'s handling of this property on this element.
+    pub(crate) fn reassert_active_pad(&self) -> Result<(), EngineError> {
+        let (Some(switch), Some(pad)) = (self.switch.as_ref(), self.leg_pad(&self.active)) else {
+            return Ok(());
+        };
+        switch
+            .set_property_checked("active-pad", pad)
+            .map_err(property_error)
     }
 
     /// Whether this session is a same-codec passthrough graph (no encoder/switch).

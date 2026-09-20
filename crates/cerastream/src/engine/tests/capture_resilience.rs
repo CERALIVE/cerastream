@@ -401,6 +401,66 @@ fn signal_less_start_survives_degraded_with_a_playable_leg() {
     session.teardown();
 }
 
+/// F1: a two-leg start that selected the SECOND device (`start.input_id` =
+/// "zeta") must actually stream the second device, not the first.
+///
+/// `fallbackswitch` resets its active sink pad to its FIRST sink pad on the
+/// Ready→Paused transition, silently discarding the `active-pad` the graph was
+/// assembled with. The engine re-asserts the resolved start leg once the pipeline
+/// is PLAYING (`Session::reassert_active_pad`); this pins both that the element
+/// reset happens and that the re-assert wins, on a real two-leg session.
+#[test]
+fn a_start_on_the_second_leg_streams_the_second_leg() {
+    if gst::init().is_err() {
+        eprintln!("SKIP a_start_on_the_second_leg_streams_the_second_leg: gstreamer init failed");
+        return;
+    }
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    *engine.device_registry.lock().unwrap() = registry(vec![
+        DiscoveredDevice::video("Alpha", "alpha"),
+        DiscoveredDevice::video("Zeta", "zeta"),
+    ]);
+    let params = StartParams {
+        input_id: Some("zeta".to_string()),
+        ..capture_start_params()
+    };
+
+    let mut session = engine
+        .build_session(&params)
+        .expect("a two-leg start builds");
+    assert_eq!(
+        session.active, "zeta",
+        "the requested device is the resolved start leg",
+    );
+
+    // The transition the engine drives; Ready→Paused fires the element's reset.
+    let _ = session.pipeline.set_state(gst::State::Paused);
+    let _ = session.pipeline.state(gst::ClockTime::from_seconds(5));
+    let switch = session
+        .switch
+        .as_ref()
+        .expect("the transcode session has a switch");
+    assert_eq!(
+        switch.property::<Option<gst::Pad>>("active-pad"),
+        session.leg_pad("alpha").cloned(),
+        "the element resets its active pad to the first sink pad on Ready→Paused",
+    );
+
+    // The production re-assert restores the requested leg.
+    session
+        .reassert_active_pad()
+        .expect("a writable fallbackswitch accepts the re-assert");
+    assert_eq!(
+        switch.property::<Option<gst::Pad>>("active-pad"),
+        session.leg_pad("zeta").cloned(),
+        "the re-assert makes the requested leg the element's active pad",
+    );
+
+    let _ = session.pipeline.set_state(gst::State::Null);
+    session.teardown();
+}
+
 /// Todo 16: the operator EXPLICITLY selected a source and it is signal-less at
 /// start. The stream must not silently continue on a DIFFERENT camera — that is
 /// the "it tries to fall back to HDMI" report: from the operator's seat the

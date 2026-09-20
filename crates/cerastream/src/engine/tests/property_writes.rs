@@ -161,3 +161,33 @@ async fn refused_switch_rpc_preserves_selection_fsm_and_metrics() {
     }
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn refused_start_reassert_is_reported_not_panicked() {
+    // Given the F1 start-time re-assert facing a switch with read-only active-pad,
+    let engine = session_engine();
+    let result = {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        let switch: gst::Element = glib::Object::new::<ReadOnlySwitch>().upcast();
+        session.pipeline.add(&switch).unwrap();
+        for leg in &mut session.legs {
+            let peer = leg.sink_pad.peer().unwrap();
+            peer.unlink(&leg.sink_pad).unwrap();
+            let pad = gst::Pad::builder(gst::PadDirection::Sink)
+                .name(&leg.id)
+                .build();
+            switch.add_pad(&pad).unwrap();
+            peer.link(&pad).unwrap();
+            leg.sink_pad = pad;
+        }
+        session.switch = Some(switch);
+        // When the start path re-asserts the resolved leg,
+        session.reassert_active_pad()
+    };
+    // Then it returns the established typed rejection instead of panicking.
+    assert!(
+        matches!(result, Err(EngineError::Internal(message)) if message.contains("read-only") && message.contains("active-pad"))
+    );
+    engine.shutdown().await;
+}

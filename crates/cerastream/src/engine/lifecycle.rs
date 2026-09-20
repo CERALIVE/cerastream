@@ -153,6 +153,30 @@ impl Engine {
             .await;
             return Err(fail_idle(self, e));
         }
+
+        // The program is now PLAYING. `fallbackswitch` overwrites its active sink
+        // pad with its FIRST sink pad on every `Ready -> Paused` transition, so the
+        // `active-pad` the graph was assembled with (written while the element was
+        // still NULL/READY) is discarded the moment the pipeline goes to PLAYING.
+        // Re-assert the resolved start-time leg here, or a start whose chosen leg is
+        // not the first spliced capture device silently streams that first device
+        // (an explicit `start.input_id` on the HDMI-RX rendered the USB camera)
+        // while status still reports the requested input.
+        if let Err(error) = session.reassert_active_pad() {
+            let null_pipeline = session.pipeline.clone();
+            let null_transport = Arc::clone(&session.transport);
+            let router = session.allocation_router.take();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(router) = router.as_ref() {
+                    router.close();
+                }
+                let _ = null_pipeline.set_state(gst::State::Null);
+                null_transport.stop();
+            })
+            .await;
+            return Err(fail_idle(self, error));
+        }
+
         if let Some(audit) = session.pixel_audit.as_ref() {
             if let Err(error) = audit.violation() {
                 let null_pipeline = session.pipeline.clone();
