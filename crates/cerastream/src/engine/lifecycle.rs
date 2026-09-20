@@ -162,7 +162,20 @@ impl Engine {
         // not the first spliced capture device silently streams that first device
         // (an explicit `start.input_id` on the HDMI-RX rendered the USB camera)
         // while status still reports the requested input.
-        session.reassert_active_pad();
+        if let Err(error) = session.reassert_active_pad() {
+            let null_pipeline = session.pipeline.clone();
+            let null_transport = Arc::clone(&session.transport);
+            let router = session.allocation_router.take();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(router) = router.as_ref() {
+                    router.close();
+                }
+                let _ = null_pipeline.set_state(gst::State::Null);
+                null_transport.stop();
+            })
+            .await;
+            return Err(fail_idle(self, error));
+        }
 
         if let Some(audit) = session.pixel_audit.as_ref() {
             if let Err(error) = audit.violation() {

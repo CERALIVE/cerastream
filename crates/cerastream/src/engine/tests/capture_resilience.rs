@@ -448,7 +448,9 @@ fn a_start_on_the_second_leg_streams_the_second_leg() {
     );
 
     // The production re-assert restores the requested leg.
-    session.reassert_active_pad();
+    session
+        .reassert_active_pad()
+        .expect("a writable fallbackswitch accepts the re-assert");
     assert_eq!(
         switch.property::<Option<gst::Pad>>("active-pad"),
         session.leg_pad("zeta").cloned(),
