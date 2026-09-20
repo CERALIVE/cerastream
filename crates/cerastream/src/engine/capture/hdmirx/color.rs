@@ -72,14 +72,21 @@ impl Colorimetry {
             _ => return Err(CaptureCause::UnsupportedFormat),
         };
         let input_matrix = if rgb { Matrix::Rgb } else { yuv_matrix };
-        let output_matrix = match output {
-            "NV12" => yuv_matrix,
-            "BGRA" => Matrix::Rgb,
+        // The input range describes what the receiver delivers; the OUTPUT range
+        // is a claim about what the converter will WRITE, and librga has no
+        // limited-range RGB destination — every YUV->RGB mode it offers writes
+        // 0-255. Reusing the source range here emitted `colorimetry=2:1:5:1` on
+        // the one caps with an RGB target (the composition SECONDARY leg's BGRA),
+        // which rgaconvert refuses on real RK3588 hardware: "negotiated matrix or
+        // range is unsupported by librga CSC", not-negotiated. That was F2.
+        let (output_matrix, output_range) = match output {
+            "NV12" => (yuv_matrix, range),
+            "BGRA" => (Matrix::Rgb, Range::Range0_255),
             _ => return Err(CaptureCause::UnsupportedFormat),
         };
         Ok((
             VideoColorimetry::new(range, input_matrix, transfer, primaries).to_string(),
-            VideoColorimetry::new(range, output_matrix, transfer, primaries).to_string(),
+            VideoColorimetry::new(output_range, output_matrix, transfer, primaries).to_string(),
         ))
     }
 }

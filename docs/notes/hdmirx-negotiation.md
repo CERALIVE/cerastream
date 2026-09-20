@@ -70,11 +70,32 @@ caps. Output caps travel through the switch to the MPP encoder, whose existing
 caps-to-VUI contract writes `prep:colorspace`, `prep:colorprim`, `prep:colortrc`,
 `prep:range` (the fork's `docs/ENCODER-RUNTIME-CONTRACT.md`).
 
-**Known fork follow-up, not an engine implementation blocker:** `rgaconvert` has
-no CSC property and its backend does not set `rga_buffer_t.color_space_mode` before
-`improcess()`. Explicit caps are the actual negotiation interface, not proof the
-fork applies the matrix. The fork must map both negotiated colorimetries into its
-im2d request. No fictional GObject property is set and no end-to-end BGR pixel
+**An output RANGE is not a copy of the input range.** The input colorimetry
+describes what the receiver delivers; the output colorimetry is a claim about what
+the converter will WRITE. A YUV target carries the source range. An RGB target —
+the composition SECONDARY leg's `BGRA`, the only RGB output caps this builder
+emits — always declares `Range0_255`, because librga has no limited-range RGB
+destination: `gst_mpp_rga_color_space()` answers `IM_RGB_FULL` for a full-range RGB
+buffer and `-1` for every other RGB range, so a limited-range RGB destination names
+no im2d mode at all. Reusing the source range there emitted `colorimetry=2:1:5:1`
+from a limited-range BT.709 receiver and `rgaconvert` refused the caps outright on
+an Orange Pi 5 Plus — `negotiated matrix or range is unsupported by librga CSC`,
+`not-negotiated (-4)` — so the HDMI-RX worked as a composition PRIMARY and was
+refused as a composition SECONDARY. That was defect F2.
+
+**The fork DOES map both negotiated colorimetries into its im2d request, and it
+constrains negotiation with them.** `rgaconvert` calls
+`gst_mpp_rga_request_set_colorimetry()`, present in every release from
+`1.14.4+ceralive.2` onward. Explicit caps are therefore the real negotiation
+interface rather than transported metadata: an inexpressible pair is rejected, not
+silently reinterpreted. This paragraph previously recorded the opposite as an open
+follow-up; F2's board evidence above disproves it.
+
+Declaring the right thing stays the engine's job either way. `1.14.4+ceralive.7`
+(fork PR #42) replaces that fatal refusal with librga's default-matrix path plus a
+counted `csc-fallback-frames` warning, so on a `.7` image the same wrong claim
+degrades quietly instead of failing loudly — the caps must be CORRECT, not merely
+non-fatal. No fictional GObject property is set and no end-to-end BGR pixel
 correctness or hardware SPS/VUI result is claimed here. NV24 refusal is temporary
 by design pending a separate vendor-librga effort; EDID advertisement cannot
 enable the missing converter capability.
