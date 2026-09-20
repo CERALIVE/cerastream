@@ -220,8 +220,19 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         // so `start_drain` never fires and nothing is ever replayed. §6.5's
         // discard is the CORRECT answer to congestion; the disk tier is for a
         // link that is actually down.
+        //
+        // And gated on `!terminal` for a narrower reason: the ORIGINAL engage
+        // site sits below the terminal check, so once §9.1 has latched, nothing
+        // could previously start absorbing. This edge must not create an
+        // engagement the old one could not — a spent reconnect window can never
+        // open the drain session that is the only thing which replays the spool,
+        // so a first engagement here would write media nobody can ever read. An
+        // already-engaged spool keeps absorbing below, exactly as before.
         let mut spool_absorbing = worker.spool.as_ref().is_some_and(|s| s.is_engaged());
-        if !spool_absorbing && worker.handles.down.load(Ordering::Acquire) {
+        if !spool_absorbing
+            && worker.handles.down.load(Ordering::Acquire)
+            && !worker.handles.terminal.load(Ordering::Acquire)
+        {
             if let Some(spool) = worker.spool.as_ref() {
                 if worker.handles.ring.backlog_aged(now_ms) {
                     spool.set_engaged(true);

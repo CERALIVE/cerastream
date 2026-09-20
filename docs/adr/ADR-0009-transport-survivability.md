@@ -728,6 +728,17 @@ tier is for a link that is actually down. Locked by
 `a_congested_but_alive_link_discards_its_aged_backlog_and_never_engages_the_spool`
 (mutation-verified RED with the gate removed).
 
+**The `!terminal` gate is the same principle applied to §9.1.** The original engage
+site sits BELOW the terminal check, so once the bounded reconnect window is spent
+nothing could previously *start* absorbing. This edge must not create an engagement
+the old one could not: a terminal worker never polls a reconnect again, so the drain
+session that is the only thing which replays the spool can never open, and a first
+engagement there would write media nobody can ever read before `Ring::open` clears
+it at the §9.1 restart. An **already-engaged** spool keeps absorbing past the latch,
+which is pre-existing behaviour and deliberately unchanged. Locked by
+`a_terminal_session_never_engages_the_spool_it_could_no_longer_drain`
+(mutation-verified RED).
+
 This is a second engage site, and it is necessary rather than tidy. The original
 one is a `transport.send` failure inside `egress_chunk` — but §3.5's early detector
 declares the egress down from the **send-buffer signal alone** and then BLOCKS the

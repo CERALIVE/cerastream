@@ -933,6 +933,74 @@ fn a_congested_but_alive_link_discards_its_aged_backlog_and_never_engages_the_sp
     );
 }
 
+/// REGRESSION — found reviewing the F3 fix, not on a board.
+///
+/// The aged-backlog engage edge must not create an engagement the ORIGINAL site
+/// could not have created. That site is `egress_chunk`, which sits BELOW the §9.1
+/// terminal check, so once the bounded reconnect window is spent nothing could
+/// previously start absorbing. A first engagement after `terminal` would be
+/// write-only media: the drain session is opened solely by a `Recovered`/
+/// `Reconnected` outcome, a terminal worker never polls a reconnect again, and
+/// `Ring::open` clears the segments when §9.1 restarts the engine.
+///
+/// An ALREADY-engaged spool keeps absorbing past the latch — that is unchanged
+/// pre-existing behaviour and deliberately not touched here.
+#[test]
+fn a_terminal_session_never_engages_the_spool_it_could_no_longer_drain() {
+    if !gst_ready("a_terminal_session_never_engages_the_spool_it_could_no_longer_drain") {
+        return;
+    }
+    let dir = temp_dir("terminal-no-engage");
+    let spool = Arc::new(open_spool(dir.clone(), 1 << 20));
+    let h = Harness::new(true, Some(Arc::clone(&spool)), None);
+    // Trip the detector so the egress is genuinely reported down.
+    h.link.set_snd_buf_pkts(SND_BUF_ALARM_PKTS + 64);
+    let handle = h.spawn_worker();
+    assert!(
+        wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire)),
+        "the detector must declare the egress down"
+    );
+
+    // The reconnect window is spent: §9.1 has latched and the honest terminal
+    // event is already out. Only THEN does a backlog appear and age.
+    h.link.set_up(false);
+    h.terminal.store(true, Ordering::Release);
+    for seed in 0..8u8 {
+        h.ring.push(&ts_chunk(seed), 0);
+    }
+    // Wait for the EVENT, not a wall-clock guess: §6.5's discard firing is the
+    // proof that the backlog aged and the engage edge was actually evaluated.
+    // A fixed sleep here would be a CI flake waiting to happen, and — worse —
+    // would let the test pass vacuously if the window were never crossed.
+    let reached = wait_until(Duration::from_secs(10), || {
+        h.ring.stats().skip_to_live > 0 || spool.is_engaged()
+    });
+    assert!(
+        reached,
+        "the backlog never aged, so the engage edge was never evaluated and this \
+         test proves nothing"
+    );
+
+    let engaged = spool.is_engaged();
+    let spooled = spool.spooled_bytes();
+    let skips = h.ring.stats().skip_to_live;
+    assert!(h.shutdown(handle), "bounded worker shutdown");
+    std::fs::remove_dir_all(dir).expect("remove test spool");
+
+    assert!(
+        !engaged,
+        "a terminal session can never open a drain, so it must never start absorbing"
+    );
+    assert_eq!(spooled, 0, "and must therefore write nothing");
+    // Proves the edge was genuinely REACHED and declined, rather than never
+    // evaluated: §6.5's discard is what a terminal session does with an aged
+    // backlog, exactly as it did before this fix existed.
+    assert!(
+        skips > 0,
+        "the backlog must actually have aged, or this test proves nothing"
+    );
+}
+
 #[test]
 fn recovered_during_detector_backoff_keeps_the_original_socket() {
     check_recovered_during_detector_backoff(None);

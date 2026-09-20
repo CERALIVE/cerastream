@@ -3167,6 +3167,14 @@ Four things about it are deliberate:
   stream and destroyed media on a link that never failed. §6.5's discard is the
   CORRECT answer to congestion. Locked by
   `a_congested_but_alive_link_discards_its_aged_backlog_and_never_engages_the_spool`.
+- **It cannot create an engagement the ORIGINAL site could not**, which is why it
+  also requires `!terminal`. `egress_chunk` sits BELOW the §9.1 terminal check, so
+  once the bounded reconnect window is spent nothing could previously start
+  absorbing — and a terminal worker never polls a reconnect again, so the drain
+  session can never open and a first engagement there writes media nobody can read
+  before `Ring::open` clears it at the restart. An already-engaged spool keeps
+  absorbing past the latch: pre-existing, deliberately unchanged. Locked by
+  `a_terminal_session_never_engages_the_spool_it_could_no_longer_drain`.
 - **It does not touch the detector's fast-recovery path.** `ReconnectArm::poll`
   rechecks the original socket at the 1000 ms deadline, and the ring window is
   clamped to 2–8 s, so a recovered socket is back long before the age check
