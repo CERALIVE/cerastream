@@ -1131,9 +1131,15 @@ RGA, as do NV16 and BGR24. NV24 is `unsupported-format`; field-bearing input is
 the physical receiver identity rather than bypassing this policy as Camlink.
 
 All four V4L2 color fields reach input/output caps property writes and the existing
-MPP caps-to-VUI contract; DVI defaults RGB/full range. The fork's missing
-caps-to-im2d CSC wiring remains a separate follow-up, so metadata transport does
-not prove converted-pixel correctness. Capture is 8-bit SDR only; mainline has no
+MPP caps-to-VUI contract; DVI defaults RGB/full range. An output range is a claim
+about what the converter WRITES, not a copy of the source: a YUV target carries the
+source range, while the composition secondary's `BGRA` — the only RGB output caps
+this builder emits — always declares full range, because librga has no
+limited-range RGB destination. Reusing the source range there made `rgaconvert`
+refuse the leg outright (F2). The fork DOES wire caps into its im2d CSC request
+(`gst_mpp_rga_request_set_colorimetry`, present since `1.14.4+ceralive.2`) and
+constrains negotiation with it; converted-pixel correctness remains a separate
+hardware question. Capture is 8-bit SDR only; mainline has no
 HDCP support and a protected source reports generic no-signal.
 
 `capture_rebind/source_change.rs` retains nonblocking source-event subscriptions
@@ -2510,6 +2516,18 @@ Four things worth knowing before touching it:
   (`classify_capture_probe_outcome`), never by matching a GStreamer message string,
   and never add a new `ProcessErrorCode` to carry a cause: an older binding validates
   that enum as closed and drops the whole event.
+- **Never copy a capture source's quantization RANGE onto an RGB output target.**
+  An input range describes what the receiver DELIVERS; an output range is a claim
+  about what the converter will WRITE, and librga has no limited-range RGB
+  destination — `gst_mpp_rga_color_space()` answers `IM_RGB_FULL` or `-1`. A
+  limited-range BT.709 receiver therefore emitted `colorimetry=2:1:5:1` on the
+  composition secondary's `BGRA` caps, `rgaconvert` refused the leg
+  `not-negotiated`, and the HDMI-RX was usable as a composition PRIMARY but never
+  as a SECONDARY (F2). An RGB target declares `Range0_255`; a YUV target carries
+  the source range. Note that `1.14.4+ceralive.7` makes the same mistake NON-FATAL
+  rather than correct — it falls back to librga's default matrix and counts
+  `csc-fallback-frames` — so a green stream on a `.7` image is not evidence the
+  caps are right.
 - **Never treat a `transport.send` failure as the only way an outage becomes
   visible to the egress worker.** The §3.5 detector declares the egress down from
   the send-buffer signal alone and then BLOCKS the worker, so every decision that

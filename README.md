@@ -524,8 +524,12 @@ NV12 imports directly; scaled/rate-adapted NV12, NV16 and BGR24 use RGA. NV24 is
 deinterlaced. Source changes reuse bounded capture-leg recovery. Capture is
 **8-bit SDR only**; mainline has no HDCP support, so protected sources report
 generic no-signal. Input/output colorimetry is explicit, with RGB/full-range DVI
-defaults. The fork still needs caps-to-im2d CSC wiring before BGR color correctness
-can be claimed. See [`HDMI-RX negotiation`](docs/notes/hdmirx-negotiation.md).
+defaults. An output range states what the converter will write rather than copying
+the source: the composition secondary's BGRA target always declares full range, the
+only RGB range librga's CSC can produce. The fork wires caps into its im2d request
+and enforces them, so a limited-range RGB claim was refused outright; converted-pixel
+correctness remains a separate hardware question.
+See [`HDMI-RX negotiation`](docs/notes/hdmirx-negotiation.md).
 
 `cerastream-core::sources` pairs the ingest source builders with hotplug device
 discovery. `SourceSpec::build(InputKind)` produces a source leg — v4l2 HDMI/camlink/
