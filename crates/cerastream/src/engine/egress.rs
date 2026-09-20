@@ -210,8 +210,18 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         // after the cut and the spool then absorbed 0 bytes while §6.5 discarded
         // the backlog nine times. So the ring's own "the window ran out" is the
         // engage edge too: that is the moment the backlog must move DOWN a tier.
+        //
+        // Gated on the egress already being REPORTED DOWN, which is what makes
+        // this an outage edge rather than a congestion one. A link that is merely
+        // slow — peer answering, RTT fresh, `send()` still returning Ok — also
+        // ages its backlog, and engaging there would be a silent disaster: the
+        // spool absorbs, `egress_chunk` then diverts every later chunk to disk,
+        // the `Absorbed` arm never sets `reconnect_request`, so no episode opens,
+        // so `start_drain` never fires and nothing is ever replayed. §6.5's
+        // discard is the CORRECT answer to congestion; the disk tier is for a
+        // link that is actually down.
         let mut spool_absorbing = worker.spool.as_ref().is_some_and(|s| s.is_engaged());
-        if !spool_absorbing {
+        if !spool_absorbing && worker.handles.down.load(Ordering::Acquire) {
             if let Some(spool) = worker.spool.as_ref() {
                 if worker.handles.ring.backlog_aged(now_ms) {
                     spool.set_engaged(true);

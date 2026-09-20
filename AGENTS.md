@@ -3155,9 +3155,18 @@ discarding. `backlog_aged` is `skip_to_live`'s test without its discard — aski
 `skip_to_live` is not an option, because asking it is what destroys the backlog.
 Four things about it are deliberate:
 
-- **It cannot fire on a healthy stream.** The predicate is exactly the one §6.5
-  already evaluated every iteration; nothing new runs until the backlog has aged
-  past `window_secs`.
+- **It cannot fire on a healthy stream, and the `down` gate is what guarantees
+  that.** The predicate is exactly the one §6.5 already evaluated every iteration,
+  so nothing new runs until the backlog has aged past `window_secs` — but ageing
+  alone is NOT enough, because a merely congested link ages its backlog too. The
+  edge additionally requires the egress to be reported `down`. Without that gate a
+  slow-but-alive link engages the spool, `egress_chunk` diverts every later chunk
+  to disk, the `Absorbed` arm never sets `reconnect_request`, no reconnect episode
+  opens, `start_drain` never fires, the spool never drains or disengages, and §9.1
+  restarts the engine at 90 s with `Ring::open` wiping the segments — a dark
+  stream and destroyed media on a link that never failed. §6.5's discard is the
+  CORRECT answer to congestion. Locked by
+  `a_congested_but_alive_link_discards_its_aged_backlog_and_never_engages_the_spool`.
 - **It does not touch the detector's fast-recovery path.** `ReconnectArm::poll`
   rechecks the original socket at the 1000 ms deadline, and the ring window is
   clamped to 2–8 s, so a recovered socket is back long before the age check
@@ -3186,8 +3195,22 @@ signature) plus `backlog_aged_answers_skip_to_lives_question_without_destroying_
 control: with no spool the discard is unchanged.
 
 **Proof boundary.** The defect is board-reproduced and the mechanism is proven on
-hardware by the bitrate discriminator; the **fix itself is host-verified only** —
-no board has run a binary carrying it.
+hardware by the bitrate discriminator. The fix was then **verified on an Orange Pi
+5+**: the exact 4500 kbps cell absorbed **52,068,720 B across 13 segments with 0
+skips** against its own parent's **0 B / 9 skips**, the 300 kbps send-failure
+control still engaged with 0 skips, the §9.1 watchdog still fired at cut+88.456 s
+(identical to the base, so absorbed bytes still record no liveness), and a
+short outage under the window never engaged at all.
+
+Two limits are stated rather than smoothed over. **The 52 MB was never delivered
+to a receiver inside that cell** — the watchdog restarted the engine at cut+88.5 s
+by design, so the session ended before the post-heal window; "absorbed" is proven,
+"delivered end-to-end from a 200 s outage" is not claimed. And the board ran the
+**unguarded** build: the `down` gate above was added afterwards, in review. That
+gate provably cannot alter any cell the board ran, because §3.5's detector stores
+`down` before it `continue`s and the age edge is only reachable on a later
+iteration — every hardware-observed behaviour is preserved, and the board's own
+regression test still passes with the gate in place.
 
 **A separate latent defect this investigation surfaced and did NOT fix:**
 `buffering::drain_step`'s replay `transport.send` records no egress liveness, so a

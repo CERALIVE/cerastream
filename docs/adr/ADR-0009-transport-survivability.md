@@ -707,10 +707,26 @@ happened.
 #### 6.5.1 With a disk spool configured, the age check ENGAGES that tier (2026-09-20)
 
 Skip-to-live discards the backlog. An operator who enabled `[spool]` asked for the
-opposite, so when a disk tier exists the age check is the moment the backlog moves
-**down a tier**, not the moment it is thrown away: the worker engages the spool,
-absorbs the ring into it, and never reaches the discard. With no spool configured
-the behaviour above is unchanged.
+opposite, so when a disk tier exists **and the egress is already reported down**
+the age check is the moment the backlog moves **down a tier**, not the moment it
+is thrown away: the worker engages the spool, absorbs the ring into it, and never
+reaches the discard. With no spool configured the behaviour above is unchanged.
+
+**The `down` gate is normative, not defensive.** This edge is an OUTAGE edge and
+must never become a CONGESTION one. A link that is merely slow — peer answering,
+RTT fresh, send buffer too shallow for §3.5's detector, `send()` still returning
+`Ok` — also ages its backlog past the window, and engaging there strands the
+stream permanently: the spool absorbs the ring, `egress_chunk` then diverts every
+later chunk to disk, that path returns `Absorbed` which sets `down`/`reconnecting`
+but never `reconnect_request`, `reconnect_step` only `begin()`s a REQUESTED
+episode, and `start_drain` needs a `Recovered`/`Reconnected` outcome — so no
+episode opens, the spool never drains and never disengages, absorbed bytes record
+no liveness, and §9.1 restarts the engine at 90 s with `Ring::open` clearing the
+segments. The media is destroyed and the stream was dark throughout, on a link
+that never failed. §6.5's discard is the CORRECT answer to congestion; the disk
+tier is for a link that is actually down. Locked by
+`a_congested_but_alive_link_discards_its_aged_backlog_and_never_engages_the_spool`
+(mutation-verified RED with the gate removed).
 
 This is a second engage site, and it is necessary rather than tidy. The original
 one is a `transport.send` failure inside `egress_chunk` — but §3.5's early detector

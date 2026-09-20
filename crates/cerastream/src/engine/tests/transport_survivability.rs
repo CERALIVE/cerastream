@@ -858,6 +858,81 @@ fn a_detector_blocked_worker_spools_its_aged_backlog_instead_of_discarding_it() 
     std::fs::remove_dir_all(dir).expect("remove test spool");
 }
 
+/// REGRESSION — found reviewing the F3 fix above, not on a board.
+///
+/// The aged-backlog engage edge must be an OUTAGE edge, never a CONGESTION one.
+/// A link that is merely slow — peer answering, RTT fresh, send buffer shallow so
+/// §3.5's detector cannot fire, and `send()` still returning `Ok` — also ages its
+/// backlog past the window. Engaging the disk tier there is a silent disaster and
+/// not a lesser one than F3 itself:
+///
+///   * the spool absorbs the ring, so `egress_chunk` diverts every LATER chunk to
+///     disk too and the socket is never offered another byte;
+///   * that path returns [`EgressOutcome::Absorbed`], which sets `down` and
+///     `reconnecting` but never `reconnect_request` — and `reconnect_step` only
+///     `begin()`s an episode when one was REQUESTED, so no episode opens;
+///   * `start_drain` needs a `Recovered`/`Reconnected` outcome, so with no episode
+///     the spool can never drain and never disengages;
+///   * absorbed bytes record no liveness, so §9.1 restarts the engine at 90 s and
+///     `Ring::open` clears the segments — the absorbed media is destroyed.
+///
+/// So the stream goes permanently dark and loses the media, on a link that never
+/// failed, where §6.5's discard would have kept it live. `down` is the guard that
+/// keeps the two cases apart.
+#[test]
+fn a_congested_but_alive_link_discards_its_aged_backlog_and_never_engages_the_spool() {
+    if !gst_ready(
+        "a_congested_but_alive_link_discards_its_aged_backlog_and_never_engages_the_spool",
+    ) {
+        return;
+    }
+    let dir = temp_dir("congested-alive");
+    let spool = Arc::new(open_spool(dir.clone(), 8 << 20));
+    let h = Harness::new(true, Some(Arc::clone(&spool)), None);
+    // The peer is ANSWERING: a shallow send buffer means the detector can never
+    // fire, and the link stays up so every `send()` succeeds — just slower than
+    // the producer. This is congestion, not an outage.
+    h.link.set_snd_buf_pkts(0);
+    h.link.block_sends_for(Duration::from_millis(400));
+    let origin = {
+        let inner = h.engine.inner.lock();
+        inner.session.as_ref().expect("session").origin
+    };
+    let handle = h.spawn_worker();
+
+    // Produce faster than the link drains for well past the 2 s window.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seed = 0u8;
+    while Instant::now() < deadline {
+        h.ring
+            .push(&ts_chunk(seed), origin.elapsed().as_millis() as u64);
+        seed = seed.wrapping_add(1);
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let engaged = spool.is_engaged();
+    let spooled = spool.spooled_bytes();
+    let stats = h.ring.stats();
+    let delivered = h.link.sent_len();
+    assert!(h.shutdown(handle), "bounded worker shutdown");
+    std::fs::remove_dir_all(dir).expect("remove test spool");
+
+    assert!(
+        !engaged,
+        "a slow link is not a down link: the disk tier must stay disengaged"
+    );
+    assert_eq!(spooled, 0, "and must therefore hold nothing");
+    assert!(
+        stats.skip_to_live > 0,
+        "§6.5's discard is the CORRECT answer to congestion — it is what keeps \
+         the stream live"
+    );
+    assert!(
+        delivered > 0,
+        "and the stream must still be reaching the receiver, not gone dark"
+    );
+}
+
 #[test]
 fn recovered_during_detector_backoff_keeps_the_original_socket() {
     check_recovered_during_detector_backoff(None);
