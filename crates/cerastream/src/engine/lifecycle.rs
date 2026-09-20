@@ -153,6 +153,17 @@ impl Engine {
             .await;
             return Err(fail_idle(self, e));
         }
+
+        // The program is now PLAYING. `fallbackswitch` overwrites its active sink
+        // pad with its FIRST sink pad on every `Ready -> Paused` transition, so the
+        // `active-pad` the graph was assembled with (written while the element was
+        // still NULL/READY) is discarded the moment the pipeline goes to PLAYING.
+        // Re-assert the resolved start-time leg here, or a start whose chosen leg is
+        // not the first spliced capture device silently streams that first device
+        // (an explicit `start.input_id` on the HDMI-RX rendered the USB camera)
+        // while status still reports the requested input.
+        session.reassert_active_pad();
+
         if let Some(audit) = session.pixel_audit.as_ref() {
             if let Err(error) = audit.violation() {
                 let null_pipeline = session.pipeline.clone();

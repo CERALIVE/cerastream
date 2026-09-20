@@ -21,6 +21,19 @@ impl Session {
         self.legs.iter().find(|l| l.id == id).map(|l| &l.sink_pad)
     }
 
+    /// Re-apply the session's active leg to the video switch's `active-pad`.
+    ///
+    /// `fallbackswitch` resets its active sink pad to the FIRST sink pad on the
+    /// `Ready -> Paused` transition, discarding an `active-pad` written while the
+    /// element was still NULL/READY. The caller invokes this once the pipeline is
+    /// PLAYING so the start-time selection actually drives the switch.
+    pub(crate) fn reassert_active_pad(&self) {
+        let (Some(switch), Some(pad)) = (self.switch.as_ref(), self.leg_pad(&self.active)) else {
+            return;
+        };
+        switch.set_property("active-pad", pad);
+    }
+
     /// Whether this session is a same-codec passthrough graph (no encoder/switch).
     pub(crate) fn is_passthrough(&self) -> bool {
         self.mode == SessionMode::Passthrough
