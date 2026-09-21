@@ -310,6 +310,9 @@ fn known_good_promotes_only_a_candidate_that_proved_itself() {
 
 // ===================== harness =====================
 
+#[path = "session_retirement.rs"]
+mod session_retirement;
+
 /// What one harness observed the engine do. Per-harness rather than global so the
 /// counts stay correct under plain `cargo test`, where every test in this file
 /// shares one process and runs in parallel.

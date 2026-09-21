@@ -70,7 +70,7 @@ use super::change_policy::{
     REASON_SESSION_VANISHED,
 };
 use super::session::resolve_session_encode;
-use super::teardown::{teardown_bounded, TeardownTimeout};
+use super::teardown::TeardownTimeout;
 use super::{Engine, Inner, Session};
 use mode_switch::{await_mode_switch_node, plan_mode_switch, usb_identity_of, ModeSwitchPlan};
 
@@ -314,25 +314,12 @@ impl Engine {
     /// stream is being REPLACED, not stopped, and a status flash would make every
     /// consumer render a stop that never happened.
     async fn teardown_for_change(&self, deadlines: ChangeDeadlines) -> Result<(), TeardownTimeout> {
-        let session = {
-            let mut inner = self.inner.lock();
-            inner.current_params = None;
-            inner.state = StreamState::Idle;
-            inner.session.take()
-        };
         self.known_good.lock().forget_candidate();
-        let was_streaming = session.is_some();
-        if was_streaming {
+        if self.inner.lock().session.is_some() {
             self.audio_meter_stream_stopping();
         }
-        if let Some(session) = session {
-            teardown_bounded(session, deadlines.teardown()).await?;
-        }
-        if was_streaming {
-            self.audio_meter_stream_released();
-        }
-        self.preview_leg.leave_session();
-        Ok(())
+        self.retire_session();
+        self.teardown_bounded(deadlines.teardown()).await
     }
 
     /// Build → connect → PLAYING through the SAME proven start path (device
@@ -381,7 +368,11 @@ impl Engine {
             inner.state = StreamState::Idle;
         }
         self.known_good.lock().forget_candidate();
-        self.preview_leg.leave_session();
+        // Retirement owns preview release, including after a timeout. Idle is a
+        // wire state, not evidence that capture/encoder ownership was released.
+        if self.inner.lock().retiring.is_none() {
+            self.preview_leg.leave_session();
+        }
         self.publish(Event::config_change(
             attempt_id,
             ConfigChangePhase::RollbackFailed,

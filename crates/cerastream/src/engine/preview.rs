@@ -69,7 +69,10 @@ impl Engine {
     /// the engine installs the live leg into the same handle at `build_session`.
     #[must_use]
     pub fn preview_leg_control(&self) -> Arc<dyn LegControl> {
-        Arc::clone(&self.preview_leg) as Arc<dyn LegControl>
+        Arc::new(super::retirement::SessionPreviewControl {
+            inner: Arc::clone(&self.inner),
+            preview: Arc::clone(&self.preview_leg),
+        })
     }
 
     /// Attach the preview server's access-unit publisher (Todo 14). Once set,

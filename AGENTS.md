@@ -1,5 +1,18 @@
 # cerastream
 
+**Program-session retirement is retained [EXISTS].** A `change-config` teardown
+deadline is not a capture-release receipt. `engine/retirement.rs` owns one retained
+task in `Inner` before removing the live session from admission. The existing
+supervision loop reaps it nonblockingly; start stays `AlreadyStreaming`, preview
+activation stays `device-busy`, EDID stays capture-active, and audio-backend reload
+remains next-session-only while retirement is outstanding. The worker includes
+egress completion, Session field destruction and preview/meter handback. A failed
+or panicked unwind remains fenced; watchdog pings are withheld until successful
+release is reaped. The 5,000 ms teardown deadline, `rollback_failed` /
+`teardown_timeout` vocabulary and wire Idle outcome are unchanged. Ordinary stop's
+bounded-egress trade-off is unchanged. Host evidence and limits:
+[`session-retirement.md`](docs/notes/session-retirement.md).
+
 **Skip-to-live reporting:** `status.active_encode.skip_to_live` projects the
 EXISTING `RingStats` counter: successful age-based whole-backlog discards in this
 session, not capacity drops or outages. It is present for software/passthrough too;

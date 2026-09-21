@@ -159,12 +159,21 @@ impl Engine {
     }
 
     pub(super) fn audio_meter_stream_released(&self) {
-        let mut meter = self.audio_meter.lock();
-        meter.set_streaming_device(None);
-        let events = meter.stream_released(Instant::now());
-        drop(meter);
-        for event in events {
-            self.publish(event);
+        release_stream_meter(&self.audio_meter, &self.bus);
+    }
+}
+
+pub(super) fn release_stream_meter(
+    meter: &Mutex<super::audio_meter::AudioMeter>,
+    bus: &std::sync::OnceLock<cerastream_ipc::EventBus>,
+) {
+    let mut meter = meter.lock();
+    meter.set_streaming_device(None);
+    let events = meter.stream_released(Instant::now());
+    drop(meter);
+    for event in events {
+        if let Some(bus) = bus.get() {
+            bus.publish(event);
         }
     }
 }

@@ -174,6 +174,15 @@ tracks the IPC schema version separately (ADR-0002 §4).
 
 ## Service & supervision
 
+A timed-out live configuration change no longer abandons its old session's
+cleanup. Until release completes, a new stream is refused as already streaming,
+preview requests report `device-busy`, and capture-sensitive configuration remains
+fenced. Late successful cleanup is reclaimed by supervision; a failed or permanently
+wedged cleanup withholds watchdog pings so systemd remains the restart authority.
+The reported `rollback_failed` / `teardown_timeout` result and transaction deadlines
+are unchanged. See [session retirement](docs/notes/session-retirement.md) for the
+host reproduction and the distinction between wire Idle and released resources.
+
 cerastream runs as `cerastream.service`, a systemd `Type=notify` unit
 ([`packaging/systemd/cerastream.service`](packaging/systemd/cerastream.service),
 `WatchdogSec=90`, `Restart=on-failure`). `cerastream run --config <toml>` brings up the
@@ -184,7 +193,8 @@ and a `start` resolves real hardware on the first call; bounded at 2 s, never bl
 boot), and pets `WATCHDOG=1` on a fixed cadence **gated on frame
 liveness** while streaming (the zombie-encode detector in
 [`crates/cerastream-core/src/liveness.rs`](crates/cerastream-core/src/liveness.rs),
-ported from `ceracoder/src/gst/frame_liveness.c`) — always healthy while idle.
+ported from `ceracoder/src/gst/frame_liveness.c`) — healthy while idle only when no
+program-session retirement is outstanding.
 Withheld attempts remain rate-limited to the normal cadence, but the first transition
 back to watchdog-healthy bypasses that cadence and pets systemd immediately. This keeps
 an acknowledged stream stop from inheriting the previous stalled stream's deadline. On

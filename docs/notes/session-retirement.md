@@ -1,0 +1,96 @@
+# Retained program-session teardown [EXISTS]
+
+## Defect and host reproduction
+
+The old `teardown_bounded` moved the whole Session into `spawn_blocking`, then
+passed the join handle by value to a timeout. After five seconds it returned only
+`TeardownTimeout`. The native task still owned the Session, but the engine had no
+completion handle. `terminal_idle` cleared admission state and rearmed preview;
+a subsequent independent `start` could build another session. The watchdog also
+treated the absent live-session slot as healthy.
+
+The host regression drives real `EngineControl::start` and `change_config` through
+the existing fake-session factory. Its graph runs `videotestsrc → appsink`, with
+the callback held on an explicitly releasable channel. The fake program sink skips
+EOS; the real graph's NULL transition still waits for the blocked source task.
+Each graph owns one UDP socket in that callback and another in its transport.
+Weak GObject references, socket inode links under `/proc/self/fd`, and source task
+wait channels independently observe ownership.
+
+Before the fix, three cycles retained **1 → 2 → 3 graphs** and **2 → 4 → 6 sockets**.
+The second start returned `Ok(Streaming)` while the first graph remained alive.
+Active preview demand made 21 idle-build attempts during that unresolved teardown.
+After the fix, the repeated requests retain **one graph and two sockets** and the
+second start returns `AlreadyStreaming`. Cleanup explicitly releases every fixture
+gate and requires graph finalization and socket reclamation.
+
+These are conditional native-stop fault injections, not evidence that a particular
+camera, driver or board spontaneously wedges. Production fd/byte cost and failure
+frequency are unmeasured. Growth was event-driven, not a fixed-cadence retry loop.
+
+## Ownership and admission
+
+`Inner::retiring` retains a single `SessionRetirement`. Under lifecycle → inner
+lock ordering, retirement replaces live ownership before the lock is released or
+the caller awaits. Dropping a waiting RPC future does not drop this owner.
+
+All three config-change teardown sites use the same mechanism. Release means:
+
+1. Ordered pipeline teardown, including successful NULL and control-thread joins.
+2. Egress worker completion, not the ordinary-stop detached-join fallback.
+3. Session field destruction, including the independent program-audio bridge's
+   NULL transition and the transport destructor's native-handle reaper join.
+4. Meter handback and preview-leg cleanup/rearm on the retained blocking task.
+
+Only a successful completed task releases the admission fence. Native failure
+retains the failed Session; a task panic latches the fence rather than pretending
+to acknowledge release. No driver cancellation or forced native resource reuse is
+introduced. Preview's existing session-mode fence remains set until cleanup, and
+the engine's `LegControl` adapter returns `device-busy` during retirement.
+
+New program starts remain `AlreadyStreaming`; EDID writes remain capture-active;
+audio-backend reload persists the next-session choice without switching the active
+backend under the old owner. A stop arriving after timeout may still return the
+existing wire Idle result, but cannot clear retirement. Shutdown waits for owned
+retirement, subject to the service's existing process-stop deadline.
+
+The normal 200 ms supervision loop polls completion with `try_lock` and
+`JoinSet::try_join_next`. It performs no native destruction, join wait or preview
+build. The transaction's own bounded waiter polls the same owner while holding
+lifecycle serialization. An outstanding or failed retirement withholds watchdog
+pings even though the public stream state is Idle; successful reap restores the
+ordinary idle health policy. Systemd remains the sole restart authority.
+
+## Regression coverage
+
+`engine/tests/session_retirement.rs` and its child modules cover persistent native
+NULL wedges, real resource bounds, subsequent-start rejection, preview demand,
+all three timeout sites, cancellation, queued start/stop, late reap/reopen, field
+destruction, stalled egress, panic and a blocked preview rearm. The latter proves
+that completion polling does not move native finalization onto supervision.
+
+Independent mutation controls:
+
+- Discarding the retained owner on timeout restores 1/2/3 graph and 2/4/6 socket
+  growth, and fails the ownership-only test with “owner was abandoned”.
+- Removing only the new start guard restores `Ok(Streaming)` while the
+  ownership-only test still passes: retention alone does not enforce admission.
+- Unconditionally calling `leave_session` on terminal escalation admits an idle
+  build while the old program graph is still held.
+
+```sh
+timeout 90s cargo nextest run -p cerastream \
+  -E 'test(config_change_tests::session_retirement)' --no-capture --no-fail-fast
+```
+
+## Deliberate limits
+
+The existing 5,000 ms teardown deadline and 65,000 ms declared transaction bound,
+failure vocabulary and normal stop ordering remain unchanged. Ordinary stop's
+bounded egress join can still detach a stalled send; that separate trade-off is not
+redefined here. Config-change retirement does not use that escape, since it cannot
+honestly declare a complete release while an old worker still owns its transport.
+Unbounded native start/build failures and final process destruction are not made
+cancellable by this change. A permanent wedge requires service restart. No board,
+release, deployment, image pin, hardware qualification or RSS-bound claim follows
+from these host tests.

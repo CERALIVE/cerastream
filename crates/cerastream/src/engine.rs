@@ -109,6 +109,7 @@ mod preview_encode;
 mod probe;
 mod reload;
 mod reporting;
+mod retirement;
 mod state;
 mod teardown;
 mod types;
@@ -563,6 +564,7 @@ type LegRealizer = dyn Fn(
 
 pub(crate) struct Inner {
     session: Option<Session>,
+    retiring: Option<retirement::SessionRetirement>,
     state: StreamState,
     counter: u64,
     /// The `StartParams` the live session was built from, so a `change-config`
@@ -624,7 +626,7 @@ pub struct Engine {
     /// The always-on audio-meter coordinator (ADR-0007, Todo 21): owns the idle
     /// `alsasrc → level → fakesink` sidecar + the lease FSM, driven by the run-loop
     /// tick and the stream start/stop lifecycle.
-    audio_meter: Mutex<audio_meter::AudioMeter>,
+    audio_meter: Arc<Mutex<audio_meter::AudioMeter>>,
     /// Latest program-audio `level` sample, published by the session's GStreamer bus
     /// thread and consumed by [`Engine::audio_meter_tick`]. This is what keeps the
     /// meter alive while a stream owns the ALSA device (ADR-0007 §4 `Active`).
@@ -685,6 +687,7 @@ impl Engine {
             platform,
             inner: Arc::new(Mutex::new(Inner {
                 session: None,
+                retiring: None,
                 state: StreamState::Idle,
                 counter: 0,
                 current_params: None,
@@ -703,7 +706,9 @@ impl Engine {
                 device_registry,
             )),
             buffering: Mutex::new(BufferingState::default()),
-            audio_meter: Mutex::new(audio_meter::AudioMeter::with_backend(audio_backend)),
+            audio_meter: Arc::new(Mutex::new(audio_meter::AudioMeter::with_backend(
+                audio_backend,
+            ))),
             streaming_levels: meter_bridge::StreamingLevelTap::default(),
             liveness_heartbeat_ms: AtomicU64::new(0),
             lifecycle: tokio::sync::Mutex::new(()),
@@ -754,13 +759,16 @@ impl Engine {
         self.origin.elapsed().as_millis() as u64
     }
 
-    /// Whether the unit is healthy for a WATCHDOG=1 ping: an idle engine is always
-    /// healthy (no frames are expected); a streaming engine is healthy only while
+    /// Whether the unit is healthy for a WATCHDOG=1 ping: idle is healthy only after
+    /// outstanding session retirement completes; streaming is healthy only while
     /// frames advance (the zombie-encode gate, ADR-0005).
     #[must_use]
     pub fn watchdog_healthy(&self) -> bool {
         let now = self.now_ms();
         let inner = self.inner.lock();
+        if inner.retiring.is_some() {
+            return false;
+        }
         match &inner.session {
             None => true,
             Some(s) => s.liveness.advancing_at(now),
@@ -775,6 +783,7 @@ impl Engine {
         // finishes and commits its session BEFORE we take it down — otherwise the
         // late commit escapes teardown (C2). Same mutex start()/stop() hold.
         let _lifecycle = self.lifecycle.lock().await;
+        self.await_session_retirement().await;
         // Never hold `inner` across the blocking teardown (thread joins + NULL
         // transition): take the session out, then tear it down off the worker.
         let session = {

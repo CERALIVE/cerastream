@@ -89,7 +89,10 @@ impl Engine {
         if let Some(audio) = applied.audio.as_mut() {
             if let Some(backend) = audio.backend {
                 let backend = super::audio_backend::backend_from_wire(backend);
-                let live = self.inner.lock().session.is_some();
+                let live = {
+                    let inner = self.inner.lock();
+                    inner.session.is_some() || inner.retiring.is_some()
+                };
                 if !live {
                     self.apply_audio_backend(backend)?;
                 }
