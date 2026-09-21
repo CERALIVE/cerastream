@@ -102,7 +102,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
                     .pipewire_retried_targets
                     .insert(live.capture_target.clone())
             {
-                self.live = None;
+                self.retire_live(now);
                 return;
             }
             self.untriggered.insert(live.device.clone());
@@ -141,7 +141,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             {
                 self.untriggered.clear();
                 self.retry_at = None;
-                self.live = None;
+                self.retire_live(now);
             }
             Some(_) => {}
         }

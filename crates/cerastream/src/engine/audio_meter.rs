@@ -13,6 +13,7 @@
 
 mod demotion;
 pub(super) mod mode;
+mod quarantine;
 mod reservation;
 
 use std::collections::BTreeSet;
@@ -28,6 +29,7 @@ use cerastream_ipc::events::Event;
 
 use self::demotion::Live;
 use self::mode::MeterMode;
+use self::quarantine::{Quarantine, ReleaseHealth};
 use self::reservation::Reservation;
 use super::meter_bridge::{drain_events, observation_to_event};
 use super::meter_select::{select_idle_candidates, MeterTarget, MeterTargetKind};
@@ -97,6 +99,13 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     /// A PipeWire program has reached PLAYING while the sidecar remains open. This
     /// selects program-tail reporting without entering the exclusivity FSM.
     concurrent_stream_active: bool,
+    /// Sidecars retired while their release was still outstanding, retained
+    /// (never dropped) until [`AudioMeter::poll_quarantine`] confirms NULL —
+    /// see [`quarantine`] for why a plain drop is unsafe here.
+    quarantine: Quarantine<F::Sidecar>,
+    /// Per-target consecutive-release-failure streaks and the backoff they
+    /// trip; see [`quarantine`].
+    release_health: ReleaseHealth,
 }
 
 impl<F: SidecarFactory + Default> Default for AudioMeter<F> {
@@ -126,6 +135,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
             reserved: None,
             program_mode: None,
             concurrent_stream_active: false,
+            quarantine: Vec::new(),
+            release_health: ReleaseHealth::new(),
         }
     }
 
@@ -133,7 +144,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if self.backend == backend {
             return;
         }
-        self.live = None;
+        self.retire_live(std::time::Instant::now());
         self.backend = backend;
         self.untriggered.clear();
         self.pipewire_retried_targets.clear();
@@ -232,6 +243,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     }
 
     pub(crate) fn tick(&mut self, registry: &DeviceRegistry, now: Instant) -> Vec<Event> {
+        self.poll_quarantine();
         self.expire_reservation(now);
         let mut candidates = select_idle_candidates(registry, self.backend);
         self.preferred_first(&mut candidates);
@@ -419,6 +431,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 .iter()
                 .any(|candidate| &candidate.capture_target == target)
         });
+        self.prune_release_health(candidates);
         if self.retain_silent_pipewire_candidate(candidates, now) {
             return;
         }
@@ -438,7 +451,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 let target_changed = self.backend == AudioBackend::Pipewire
                     && live.capture_target != t.capture_target;
                 if target_changed {
-                    self.live = None;
+                    self.retire_live(now);
                     self.live = self.build_live(t, now);
                     return;
                 }
@@ -452,13 +465,14 @@ impl<F: SidecarFactory> AudioMeter<F> {
                         // even after NULL -> PLAYING. Re-realize it against the fresh
                         // registry record so target-object binds the new node.
                         AudioBackend::Pipewire => {
-                            self.live = None;
+                            self.retire_live(now);
                             self.live = self.build_live(t, now);
                         }
                     }
                 }
             }
             (Some(t), Some(live)) if live.host.is_idle_stable() => {
+                self.retire_live(now);
                 self.live = self.build_live(t, now);
             }
             (Some(_), Some(_)) => {}
@@ -481,6 +495,13 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// path that forgets the check would silently restore the launch race.
     fn build_live(&mut self, target: &MeterTarget, now: Instant) -> Option<Live<F::Sidecar>> {
         if self.is_reserved(&target.device) {
+            return None;
+        }
+        // A target whose own release is still quarantined, or whose release has
+        // failed enough times in a row to trip the backoff, is refused a fresh
+        // sidecar entirely — this is what caps a permanently-errored node's cost
+        // at one outstanding pipeline instead of one more every reconcile cycle.
+        if self.target_blocked(&target.capture_target, now) {
             return None;
         }
         let sidecar = self.factory.open(self.backend, &target.capture_target)?;
@@ -543,7 +564,13 @@ mod tests {
         assert_eq!(last_level(&events), Some((Some("card:hdmirx".into()), 2)));
         assert_eq!(opened.borrow().len(), 2);
         meter.tick(&gone, t0 + TICK * 1600);
-        assert_eq!(closes.get(), 1);
+        // 2, not 1: the retire-through-quarantine path (`AudioMeter::retire_live`)
+        // now always attempts a real release before abandoning a sidecar, so the
+        // earlier demotion-driven rebuild (the recovery retry that produced the
+        // second `opened` entry above) counts a close too, on top of this
+        // removal's. Before the leak fix that first rebuild dropped its sidecar
+        // raw, without ever calling `close()` — exactly the bug this file fixes.
+        assert_eq!(closes.get(), 2);
         assert!(meter.snapshot().as_ref().is_some_and(is_unavailable));
         meter.tick(&present, t0 + TICK * 1601);
         assert_eq!(opened.borrow().len(), 3);
@@ -680,9 +707,16 @@ mod tests {
             2,
             "one recovery retry, not perpetual reopen churn"
         );
+        // 1, not 0: the ONE recovery retry above now attempts a real release
+        // before its rebuild (`AudioMeter::retire_live`), same as the previous
+        // test's updated count. Every cycle AFTER that first retry short-circuits
+        // through `retain_silent_pipewire_candidate` (the single-candidate carve
+        // out `pipewire_retried_targets` already covers), which is what keeps
+        // this at 1 rather than growing over 20 cycles — the property this test
+        // exists to pin ("an unchanged last candidate stays open") is unchanged.
         assert_eq!(
             closes.get(),
-            0,
+            1,
             "an unchanged last candidate stays open for delivery recovery"
         );
         drop(meter);
@@ -880,6 +914,199 @@ mod tests {
         }
     }
 
+    /// A sidecar standing in for a capture node whose NULL transition never
+    /// completes — the errored-PipeWire-node mechanism from the task-35 board
+    /// evidence. `close`/the default `poll_release` always report the release as
+    /// unresolved, so a correct coordinator must retain (never drop) this
+    /// struct once opened. Holds a REAL fd, like [`FdSidecar`], so the leak this
+    /// models is measurable at the same boundary the board evidence used.
+    struct WedgedFdSidecar {
+        path: PathBuf,
+        handle: Option<File>,
+        /// Where the handle goes if this struct is dropped while `handle` is
+        /// still `Some` — the only way that can happen is a caller abandoning an
+        /// unreleased sidecar to `Drop` instead of retiring it through
+        /// `poll_release`, which is exactly the defect under test. A correct
+        /// coordinator never reaches this `Drop` with a live handle, so this sink
+        /// stays empty for the whole test.
+        abandoned: Rc<RefCell<Vec<File>>>,
+    }
+
+    impl MeterSidecar for WedgedFdSidecar {
+        fn open(&mut self) -> bool {
+            self.handle = File::open(&self.path).ok();
+            self.handle.is_some()
+        }
+
+        fn close(&mut self) -> bool {
+            false
+        }
+
+        fn poll_level(&mut self) -> Option<AudioLevel> {
+            None
+        }
+
+        fn is_open(&self) -> bool {
+            self.handle.is_some()
+        }
+    }
+
+    impl Drop for WedgedFdSidecar {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                self.abandoned.borrow_mut().push(handle);
+            }
+        }
+    }
+
+    struct WedgedFdFactory {
+        path: PathBuf,
+        abandoned: Rc<RefCell<Vec<File>>>,
+        opened: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl SidecarFactory for WedgedFdFactory {
+        type Sidecar = WedgedFdSidecar;
+
+        fn open(&mut self, _backend: AudioBackend, device: &str) -> Option<WedgedFdSidecar> {
+            self.opened.borrow_mut().push(device.to_string());
+            let mut sidecar = WedgedFdSidecar {
+                path: self.path.clone(),
+                handle: None,
+                abandoned: Rc::clone(&self.abandoned),
+            };
+            sidecar.open().then_some(sidecar)
+        }
+    }
+
+    /// The scratch file, its parent scratch dir, and the two shared sinks a
+    /// [`wedged_fd_meter`] test reads: how many sidecars were ever opened, and
+    /// how many handles were ever abandoned to `Drop` still held.
+    type WedgedFdMeter = (
+        AudioMeter<WedgedFdFactory>,
+        PathBuf,
+        PathBuf,
+        Rc<RefCell<Vec<String>>>,
+        Rc<RefCell<Vec<File>>>,
+    );
+
+    /// A meter wired to [`WedgedFdFactory`], plus the scratch file and the two
+    /// shared sinks a test reads: how many sidecars were ever opened, and how
+    /// many handles were ever abandoned to `Drop` still held.
+    fn wedged_fd_meter(tag: &str) -> WedgedFdMeter {
+        let dir = std::env::temp_dir().join(format!(
+            "cerastream-meter-wedged-{tag}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let node = dir.join("pcm-capture");
+        std::fs::write(&node, b"pcm").expect("scratch capture node");
+        let node = node.canonicalize().expect("canonical scratch path");
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let abandoned = Rc::new(RefCell::new(Vec::new()));
+        let meter = AudioMeter::with_factory(
+            AudioBackend::Alsa,
+            WedgedFdFactory {
+                path: node.clone(),
+                abandoned: Rc::clone(&abandoned),
+                opened: Rc::clone(&opened),
+            },
+        );
+        (meter, node, dir, opened, abandoned)
+    }
+
+    /// A sidecar whose release fails exactly once, then succeeds on every later
+    /// poll — a target that is genuinely, if slowly, releasing rather than
+    /// permanently wedged. Isolates the consecutive-failure backoff
+    /// ([`quarantine::MAX_CONSECUTIVE_RELEASE_FAILURES`]) from the quarantine's
+    /// own outstanding-release block: each instance is reaped from quarantine
+    /// on its second poll, so by the time the next one retires, the streak
+    /// counter — not a lingering quarantine entry — is the only thing that can
+    /// still be blocking the target.
+    struct FailsOnceThenReleases {
+        polls: Cell<u32>,
+    }
+
+    impl MeterSidecar for FailsOnceThenReleases {
+        fn open(&mut self) -> bool {
+            true
+        }
+
+        fn close(&mut self) -> bool {
+            self.poll_release()
+        }
+
+        fn poll_level(&mut self) -> Option<AudioLevel> {
+            None
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+
+        fn poll_release(&mut self) -> bool {
+            let polls = self.polls.get() + 1;
+            self.polls.set(polls);
+            polls > 1
+        }
+    }
+
+    #[derive(Default)]
+    struct FailsOnceThenReleasesFactory;
+
+    impl SidecarFactory for FailsOnceThenReleasesFactory {
+        type Sidecar = FailsOnceThenReleases;
+
+        fn open(&mut self, _backend: AudioBackend, _device: &str) -> Option<FailsOnceThenReleases> {
+            Some(FailsOnceThenReleases {
+                polls: Cell::new(0),
+            })
+        }
+    }
+
+    /// The other half of the fix's brief: a target need not be permanently
+    /// wedged to earn a backoff — one that fails to release cleanly
+    /// [`quarantine::MAX_CONSECUTIVE_RELEASE_FAILURES`] times IN A ROW is
+    /// refused a fresh sidecar for [`quarantine::RELEASE_BACKOFF_WINDOW`],
+    /// exactly the "stop retrying every fixed interval forever" requirement —
+    /// not merely "never grow while this one release is outstanding" (which
+    /// [`an_unreleasable_capture_node_costs_a_bounded_number_of_pipelines_not_one_per_retry`]
+    /// already covers).
+    #[test]
+    fn a_target_with_a_release_failure_streak_backs_off_and_later_recovers() {
+        let mut meter: AudioMeter<FailsOnceThenReleasesFactory> =
+            AudioMeter::with_factory(AudioBackend::Alsa, FailsOnceThenReleasesFactory);
+        let t0 = Instant::now();
+        let target = DJI.to_string();
+
+        for i in 0..3 {
+            let sidecar = FailsOnceThenReleases {
+                polls: Cell::new(0),
+            };
+            meter.retire_sidecar(sidecar, target.clone(), t0 + TICK * i);
+            meter.poll_quarantine();
+        }
+        assert!(
+            meter.quarantine.is_empty(),
+            "every quarantined instance in this test resolves on its second \
+             poll, so nothing should still be outstanding here",
+        );
+
+        assert!(
+            meter.target_blocked(&target, t0 + TICK * 3),
+            "three consecutive release failures in a row must trip the backoff",
+        );
+        assert!(
+            meter.target_blocked(&target, t0 + Duration::from_secs(299)),
+            "and the backoff must still hold just before its window elapses",
+        );
+        assert!(
+            !meter.target_blocked(&target, t0 + Duration::from_secs(301)),
+            "but clear once the window has elapsed, so a target that recovers \
+             is retried again rather than staying blocked for the process's life",
+        );
+    }
+
     /// How many of this process's open fds resolve to `path` — the same evidence that
     /// proved the hardware leak (`/proc/<pid>/fd/31 -> /dev/snd/pcmC5D0c (deleted)`).
     fn open_fd_count(path: &Path) -> usize {
@@ -900,40 +1127,14 @@ mod tests {
         let node = dir.join("pcm-capture");
         std::fs::write(&node, b"pcm").expect("scratch capture node");
         let node = node.canonicalize().expect("canonical scratch path");
-        let meter = AudioMeter {
-            factory: FdFactory { path: node.clone() },
-            backend: AudioBackend::Alsa,
-            live: None,
-            untriggered: BTreeSet::new(),
-            pipewire_retried_targets: BTreeSet::new(),
-            retry_at: None,
-            preferred: None,
-            streaming_device: None,
-            streaming_identity: None,
-            reserved: None,
-            program_mode: None,
-            concurrent_stream_active: false,
-        };
+        let meter = AudioMeter::with_factory(AudioBackend::Alsa, FdFactory { path: node.clone() });
         (meter, node, dir)
     }
 
     fn meter(factory: FakeFactory) -> (AudioMeter<FakeFactory>, Rc<RefCell<Vec<String>>>) {
         let opened = Rc::clone(&factory.opened);
         (
-            AudioMeter {
-                factory,
-                backend: AudioBackend::Alsa,
-                live: None,
-                untriggered: BTreeSet::new(),
-                pipewire_retried_targets: BTreeSet::new(),
-                retry_at: None,
-                preferred: None,
-                streaming_device: None,
-                streaming_identity: None,
-                reserved: None,
-                program_mode: None,
-                concurrent_stream_active: false,
-            },
+            AudioMeter::with_factory(AudioBackend::Alsa, factory),
             opened,
         )
     }
@@ -2037,6 +2238,49 @@ mod tests {
                 .as_ref()
                 .is_some_and(|live| live.host.is_metering()),
             "and the lease is metering again, not parked on a dead handle",
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The task-35 follow-up defect, reproduced host-side: a capture node whose
+    /// release never completes (the errored-HDMI-RX-via-PipeWire mechanism, but
+    /// modelled generically — nothing here is HDMI- or PipeWire-specific) must
+    /// cost a BOUNDED number of pipelines, not one more every demotion/retry
+    /// cycle forever. Pre-fix, `reconcile` retired a stuck sidecar by dropping
+    /// it outright: every ~(`SILENT_PROBE_WINDOW` + `SILENT_RETRY_WINDOW`) ≈ 12 s
+    /// cycle abandoned one handle (`abandoned` growing) and opened a fresh one
+    /// (`opened` growing) — unboundedly, for as long as the process ran. Driven
+    /// for 300 ticks (five such cycles) this test proves the fixed coordinator
+    /// opens exactly one sidecar for the whole run and abandons none: the
+    /// unresolved release is quarantined and retried forever within, never
+    /// dropped, and no second sidecar is ever opened against the same target.
+    #[test]
+    fn an_unreleasable_capture_node_costs_a_bounded_number_of_pipelines_not_one_per_retry() {
+        let (mut meter, _node, dir, opened, abandoned) = wedged_fd_meter("bounded");
+        let t0 = Instant::now();
+        let present = registry(&[("audio0", "WEDGED")], t0);
+
+        for i in 0..300 {
+            meter.tick(&present, t0 + TICK * i);
+        }
+
+        assert_eq!(
+            *opened.borrow(),
+            vec!["hw:CARD=WEDGED".to_string()],
+            "five retry cycles' worth of ticks must not open a second sidecar \
+             against a target whose own release is still unresolved",
+        );
+        assert!(
+            abandoned.borrow().is_empty(),
+            "no handle may be dropped while its release has not completed — \
+             found {} abandoned across five retry cycles",
+            abandoned.borrow().len(),
+        );
+        assert_eq!(
+            meter.quarantine.len(),
+            1,
+            "the one outstanding release stays tracked, not forgotten",
         );
 
         let _ = std::fs::remove_dir_all(&dir);

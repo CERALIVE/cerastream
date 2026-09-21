@@ -489,6 +489,7 @@ early — they are NOT soaks and are never gated. Coverage is identical in both 
 | Audio-meter lease/ownership FSM — the ADR-0007 reference design | `crates/cerastream-core/src/preview/audio_lease.rs` is the pure, unwired design oracle (`AudioLeaseMachine`, acknowledged handoffs, generation fence) with table tests in `crates/cerastream-core/tests/audio_lease_fsm.rs`. The canonical decision record is [`docs/adr/ADR-0007-audio-meter-lease.md`](docs/adr/ADR-0007-audio-meter-lease.md); the *shipped* always-on meter (row below) implements the ALSA protocol directly in the engine and bypasses its exclusivity arms for PipeWire. Do not rewrite the reference FSM for PipeWire. |
 | Always-on audio-level meter — SHIPPED, idle + streaming (Todo 21) | `crates/cerastream/src/engine/audio_meter.rs` owns the persistent backend-specific sidecar, hotplug reopen, `unavailable` parking, and stream lifecycle; core plumbing is `crates/cerastream-core/src/preview/{meter_sidecar,audio_meter}.rs`. ALSA remains capture-source→`level`→fakesink with ADR-0007's full reservation + acknowledged release/reacquire. PipeWire inserts conversion, resampling, and fixed program caps before `level`, then keeps that sidecar `Open` while the program opens the same target concurrently. Genuine device loss still closes/parks/reopens the sidecar on both arms. The sidecar's error and level messages share one unfiltered bus drain. Publishes the additive **`audio-level` IPC event topic** (`crates/cerastream-ipc/src/audio_level.rs`: owner, source `stable_id`, per-channel RMS/peak dB, floor, `unavailable`, ≤10 Hz, hydration snapshot) on `Event` (`events.rs`), consumed by CeraUI's always-visible meter. |
 | Idle-meter device selection — delivery-confirmed on a ROLLING window, not positional (ADR-0007 §10) | `select_idle_candidates` returns every candidate in enumeration order; `AudioMeter::reconcile` demotes one that owns its sidecar for `SILENT_PROBE_WINDOW` (2 s) without a FRESH sample and advances to the next. The window starts at the LATER of the current ownership window and `last_sidecar_delivery` — see "THE IDLE METER'S DELIVERY CONFIRMATION IS ROLLING" below; `has_produced_level()` is lifetime evidence for diagnostics and must never gate selection. The discriminator is sample DELIVERY, not loudness (`AudioMeterHost::has_produced_level`) — a quiet mic still posts floor levels, an untriggered target posts nothing. ALSA defers swaps while its exclusive lease is mid-handoff or program-owned; PipeWire's sidecar remains independently `IdleMeter`, so delivery confirmation continues while program capture is concurrent. All candidates demoted ⇒ park + re-arm after `SILENT_RETRY_WINDOW` (10 s). A zero-channel `Level` is never published. Only ALSA excludes a whole-launch RESERVED card (§5.2); PipeWire creates no reservation. Selection tests are inline in `engine/audio_meter.rs` against a fake `SidecarFactory`. |
+| A capture node whose release never completes (bounded quarantine, backoff) | `crates/cerastream/src/engine/audio_meter/quarantine.rs` (`AudioMeter::retire_live`/`retire_sidecar`/`poll_quarantine`/`target_blocked`) + `MeterSidecar::poll_release` (`crates/cerastream-core/src/preview/meter_{types,sidecar}.rs`); see "A STUCK SIDECAR RELEASE IS QUARANTINED, NEVER ABANDONED" below |
 | Idle-meter device PREFERENCE — the operator's audio-source pick (ADR-0007 §11) | `AudioMeter::set_preferred_device(Option<String>)` + `preferred_first()` stable-sort the operator's card to the HEAD of the §10 candidate list; `AlsaPcmSpec::classify` reduces the preference to a card IDENTITY so `hw:CARD=usbaudio`, `plughw:CARD=usbaudio,DEV=0` and a bare `usbaudio` all name one card. It is a PREFERENCE **layered on top of** §10's delivery confirmation, never a replacement: `reconcile` still demotes a preferred card that owns the handle for `SILENT_PROBE_WINDOW` without clocking a sample, so picking a powered-off receiver still ends on a working card rather than a dead meter. Changing the selection clears every demotion (an explicit operator action re-opens the question for all cards; bounded — a card that still cannot deliver re-demotes in 2 s). A preference naming an absent card is inert. Carried by `reload-config` `audio.meter_device` (schema 0.9.0) because that is the only audio-bearing method that works while IDLE — `switch-audio` answers `cerastream.state.not_streaming` there. THREE wire states: absent = unchanged, `null` = Auto (engine's own pick), string = prefer. Tests inline in `engine/audio_meter.rs` |
 | In-STREAM meter source — the program audio tail (ADR-0007 §13) | The `Active` half of the lease was routed but never fed: the meter went dark for a WHOLE live session (board soak 2026-07-26 — 0 `audio-level` frames across 9m38s while 298 `status` frames flowed on the same socket). `preview/leg.rs::splice_audio_level` keys on a `Role::AudioEncoder` in the encode-tail SPEC, but program audio is built imperatively against the REALIZED pipeline (`engine/audio.rs::build_program_audio`), so it was a permanent no-op — and `note_streaming_level`'s only caller was a test. Now `build_program_audio_tail` splices ONE `level` (`PROGRAM_LEVEL_ELEMENT`, 100 ms) into the SHARED tail, so device/silence/passthrough are all metered and a `fallbackswitch` failover to silence truthfully reads as the floor. **The network-embedded shape does not use that tail and needed the tap spliced separately** — see "AN INGEST SOURCE'S PROGRAM AUDIO CARRIES THE TAP TOO" below. The session `bus_loop` — the only party allowed to pop that bus — parses the messages into `StreamingLevelTap` (latest-wins, non-blocking) and `audio_meter_tick` drains it. Streaming levels are attributed to the PROGRAM's card, not the sidecar's (they can differ after a §10 demotion, and CeraUI drops a level whose identity is not the operator's pick). A streaming leg that owns the meter for `STREAMING_LEVEL_TIMEOUT` (2 s) without delivering reports `unavailable` — the mirror of §10, so a genuinely audio-less program is STATED, never silently dark. FSM untouched. Tests: `every_program_audio_shape_carries_the_meter_level_tap` (engine/tests), `the_meter_keeps_delivering_streaming_levels_for_the_whole_session` + `a_streaming_leg_that_delivers_nothing_reports_unavailable_never_silence` (audio_meter_wiring), plus attribution tests inline in `engine/audio_meter.rs` |
 | Capture-source decisions (Cam Link 4K, UVC/DJI H.264) | [`docs/notes/camlink.md`](docs/notes/camlink.md), [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) |
@@ -1789,6 +1790,87 @@ keeps its same-pipeline reopen. A destructive filtered bus read is no safer just
 because the daemon shares the device. Only the reservation/handoff arms below are
 no-ops on PipeWire.
 
+## A STUCK SIDECAR RELEASE IS QUARANTINED, NEVER ABANDONED (2026-09-21) [EXISTS]
+
+Board evidence (task-35 follow-up, Rock 5B+, `2026-09-20/21`): a capture node
+stuck permanently in an error state — the trigger was a WirePlumber-published
+HDMI-RX node with no signal, fixed separately at the image layer — made the
+always-on meter leak ONE WHOLE PIPELINE (GStreamer streaming thread, PipeWire
+stream/node, ~8-9 fds) every ~30 s, forever. `MeterSidecarPipeline::Drop` drives
+its NULL transition on a scratch thread with a bounded [`RELEASE_TIMEOUT`]
+(1500 ms); on timeout that thread keeps running — still holding a clone of the
+`gst::Pipeline` — for as long as the transition takes, which for a
+permanently-errored node is never. `engine::audio_meter::AudioMeter::reconcile`
+retired its current sidecar by directly overwriting or clearing `self.live`
+(`self.live = None`), so every retirement of an unreleased sidecar abandoned
+it to that background thread instead of tracking it. 17 stuck
+`meter_alsasrc:s` threads, all in `futex_do_wait`, were the board proof.
+
+**The mechanism is general, not HDMI-RX- or PipeWire-specific.** ANY
+permanently-errored capture node the always-on meter targets reproduces it —
+a wedged USB mic, a card that enumerates but cannot start, on any backend.
+
+Two changes close it, matching the fix's own two-shape brief:
+
+- **Quarantine, not abandonment** (`crates/cerastream-core/src/preview/meter_sidecar.rs`).
+  [`MeterSidecar::poll_release`] resumes (or starts) a release with a
+  ZERO-duration wait — genuinely non-blocking, unlike `close()`'s bounded
+  1500 ms wait, which a caller polling every tick cannot afford.
+  `crates/cerastream/src/engine/audio_meter/quarantine.rs`'s
+  `AudioMeter::retire_live`/`retire_sidecar` is the SINGLE path every
+  `self.live` retirement now goes through: a release that completes on the
+  spot costs nothing (the pipeline is already at NULL); one that has not is
+  QUARANTINED — retained, never dropped — and polled to completion on every
+  later tick (`poll_quarantine`). `AudioMeter::target_blocked` refuses to open
+  a fresh sidecar for a target whose own quarantined release is still
+  outstanding, which is the hard bound: at most ONE pipeline outstanding per
+  target, ever, rather than one more every ~30 s cycle.
+- **A consecutive-failure backoff** (same module): a target that fails to
+  release cleanly `MAX_CONSECUTIVE_RELEASE_FAILURES` (3) times in a row is
+  refused a fresh sidecar for `RELEASE_BACKOFF_WINDOW` (5 min) — a target that
+  keeps *eventually* releasing (never permanently wedged, just slow) still
+  stops being retried every reconcile cycle, not only a target whose release
+  hangs forever.
+
+Reproduced host-side (no board) with a fake sidecar whose release never
+completes: `an_unreleasable_capture_node_costs_a_bounded_number_of_pipelines_not_one_per_retry`
+(`engine/audio_meter.rs`) drives 300 reconcile ticks — five of the original
+~30 s abandon cycles — and asserts exactly ONE sidecar is ever opened and NONE
+is ever dropped with its release outstanding. Mutation-verified: reverting
+`retire_sidecar` to the pre-fix bare drop turns it RED with `opened.len() ==
+5`, one per cycle, growing — the exact unbounded-growth signature the board
+evidence recorded. `a_target_with_a_release_failure_streak_backs_off_and_later_recovers`
+covers the backoff independently (a sidecar whose release always eventually
+succeeds, so quarantine alone cannot explain the bound).
+
+**Two pre-existing tests changed their expected `close()` call counts, not
+their assertions' meaning.** `retained_pipewire_meter_recovers_delivery_and_still_releases_on_removal`
+and `unchanged_silent_pipewire_meter_stays_open_over_twenty_cooldowns` both
+drive a PipeWire recovery-retry cycle whose OLD raw-drop retirement never
+called `close()` at all — itself a symptom of the bug this fix removes. Both
+now count one MORE `close()` than before, from the SAME retry now correctly
+attempting a release before deciding whether to abandon it; the properties
+each test actually pins (device released on removal; an unchanged candidate
+stays open across cooldowns) are unchanged.
+
+**A second, real instance of the identical anti-pattern exists in the idle
+PREVIEW pipeline** (`crates/cerastream/src/engine/preview_leg.rs`
+`SharedPreviewLeg::enter_session` / `release_vanished_idle`,
+`crates/cerastream-core/src/preview/idle/live.rs::IdlePreviewPipeline`,
+"Idle-preview cleanup owns its worker (C3)" above). Its `Drop` retains and
+resumes the SAME worker across timeout retries — the correct half of the
+pattern — but is itself DOCUMENTED to detach that worker if a caller's final
+retry (Drop's own 3 s attempt) also times out, and BOTH `preview_leg.rs` call
+sites drop the whole `IdlePreviewPipeline` wrapper the instant `stop_bounded`
+returns `false`, exactly the abandon this section's fix removes from the
+meter. It is NOT fixed here: unlike the meter's `AudioMeter::tick`, there is
+no existing periodic poll loop to hook a quarantine into,
+`SharedPreviewLegState` is a mutex-guarded struct reached from several call
+sites rather than one coordinator, and `enter_session`'s FAIL-CLOSED contract
+(Todo 10 item 6) has to be preserved exactly — this is a real fix, not a
+small/same-shape one, in a different subsystem. Filed as a follow-up finding,
+not scope-crept into this change.
+
 ## THE IDLE METER'S DELIVERY CONFIRMATION IS ROLLING, NOT STICKY (2026-08-31) [EXISTS]
 
 ADR-0007 §10 demotes a candidate that owns its sidecar for `SILENT_PROBE_WINDOW`
@@ -2494,6 +2576,14 @@ Four things worth knowing before touching it:
   forever, with no `unavailable` frame and no way back short of a service restart.
   Judge on the rolling `last_sidecar_delivery` clock (see "THE IDLE METER'S DELIVERY
   CONFIRMATION IS ROLLING").
+- **Never assign or clear `AudioMeter::live` directly (`self.live = None` / a bare
+  overwrite).** A `MeterSidecarPipeline` whose release timed out keeps its NULL
+  transition running on a background thread that outlives the Rust struct — dropping
+  it abandons that thread and its pipeline (streaming task, PipeWire stream, ~8-9
+  fds) for as long as the transition takes, which for a permanently-errored capture
+  node is forever. Every retirement goes through `AudioMeter::retire_live`, which
+  quarantines an unreleased sidecar instead (see "A STUCK SIDECAR RELEASE IS
+  QUARANTINED, NEVER ABANDONED").
 - **Never let an EDID write's errno reach the RPC caller, and never publish the
   device projection before the link settles.** `VIDIOC_S_EDID`'s `-EBUSY` is the
   kernel half of the same capture-liveness rule the engine's own pre-check
