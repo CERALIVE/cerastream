@@ -291,7 +291,7 @@ pub(crate) fn build_idle_preview_pipeline(
         Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
     };
     let Some(sink) = pipeline.sink() else {
-        return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed);
+        return IdleBuildOutcome::CleanupRequired(pipeline, PreviewSourceFailure::PipelineFailed);
     };
     // Stand up the sidecar MSE muxer so an MSE-tier client is served fMP4; the
     // idle pipeline owns its lifetime (torn down together).
@@ -303,7 +303,7 @@ pub(crate) fn build_idle_preview_pipeline(
     });
     if let Err(error) = attach_preview_publisher(&sink, publisher.clone(), mse_src) {
         eprintln!("idle preview publisher refused: {error}");
-        return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed);
+        return IdleBuildOutcome::CleanupRequired(pipeline, PreviewSourceFailure::PipelineFailed);
     }
     // Recorded only once the pipeline is actually PLAYING: a device we failed to
     // open is not a device we hold, and vouching for it would keep a genuinely
@@ -386,8 +386,12 @@ fn play_and_watch(
             watch_post_probe_errors(&pipeline, publisher.clone());
             IdleBuildOutcome::Built(pipeline, held)
         }
-        PlayOutcome::Busy => IdleBuildOutcome::Failed(PreviewSourceFailure::DeviceBusy),
-        PlayOutcome::Failed => IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),
+        PlayOutcome::Busy => {
+            IdleBuildOutcome::CleanupRequired(pipeline, PreviewSourceFailure::DeviceBusy)
+        }
+        PlayOutcome::Failed => {
+            IdleBuildOutcome::CleanupRequired(pipeline, PreviewSourceFailure::PipelineFailed)
+        }
     }
 }
 
@@ -420,6 +424,32 @@ fn watch_post_probe_errors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_play_returns_the_realized_graph_to_the_director_for_cleanup() {
+        use cerastream_core::graph::{ElementSpec, GraphSpec, Role};
+        // Given a real source that cannot open its deliberately absent input.
+        gst::init().expect("GStreamer");
+        let mut spec = GraphSpec::new();
+        let source = spec.push(ElementSpec::new("filesrc").prop("location", "/dev/null/absent"));
+        let sink = spec.push(ElementSpec::new("appsink").named("appsink", Role::ProgramSink));
+        spec.link(source, sink);
+        let pipeline = IdlePreviewPipeline::realize(&spec).expect("pipeline");
+        let weak = pipeline.pipeline().downgrade();
+        let (publisher, _) = broadcast::channel(8);
+        // When the production builder's PLAYING probe reports that error.
+        let outcome = play_and_watch(pipeline, &publisher, None);
+        // Then the director, not an implicit Drop, still owns release acknowledgement.
+        let IdleBuildOutcome::CleanupRequired(pipeline, PreviewSourceFailure::PipelineFailed) =
+            outcome
+        else {
+            panic!("failed PLAYING must return the graph for owned cleanup");
+        };
+        assert!(weak.upgrade().is_some());
+        assert!(pipeline.stop_bounded(Duration::from_secs(3)));
+        drop(pipeline);
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn session_without_mse_demand_creates_no_muxer_over_twenty_cycles() {

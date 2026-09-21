@@ -7,6 +7,10 @@
 //! idle) — plus the [`IdleBuildOutcome`] contract the publisher module fulfils.
 
 mod capture_geometry;
+mod retirement;
+
+#[cfg(test)]
+mod retirement_tests;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,6 +42,8 @@ pub(crate) enum IdleBuildOutcome {
     /// A typed failure (device gone / busy / build or PLAYING error) to surface to
     /// the connecting preview client.
     Failed(PreviewSourceFailure),
+    /// A realized graph whose start failed still needs acknowledged cleanup.
+    CleanupRequired(IdlePreviewPipeline, PreviewSourceFailure),
 }
 
 /// Why the capture-lease handoff to the program graph could not complete. The
@@ -93,6 +99,8 @@ struct SharedPreviewLegState {
     leg: Option<PreviewLeg>,
     /// The standalone capture pipeline (idle mode); `None` while streaming.
     idle: Option<IdlePreviewPipeline>,
+    /// One global capture/encoder fence, including across source-id changes.
+    retiring: Option<Arc<IdlePreviewPipeline>>,
     /// The applied device id the current idle pipeline previews — used to detect a
     /// re-apply (a new source id) so the pipeline is rebuilt for the new device.
     idle_source: Option<String>,
@@ -168,12 +176,14 @@ impl SharedPreviewLeg {
         let idle = {
             let mut state = self.state.lock();
             state.session_active = true;
-            state.take_idle()
+            state.retire_idle();
+            state.retiring.clone()
         };
         if let Some(idle) = idle {
             if !idle.stop_bounded(IDLE_SUSPEND_TIMEOUT) {
                 return Err(CaptureLeaseError::PreviewEncoderBusy);
             }
+            self.state.lock().poll_retiring();
         }
         Ok(())
     }
@@ -230,17 +240,16 @@ impl SharedPreviewLeg {
         if state.session_active {
             return None;
         }
+        if !state.poll_retiring() {
+            return state.release_failure();
+        }
         if !state.active {
-            if let Some(idle) = state.take_idle() {
-                idle.stop();
-            }
+            state.release_idle();
             return None;
         }
         // A consumer wants frames: an applied source is required.
         let Some(id) = state.applied_source.clone() else {
-            if let Some(idle) = state.take_idle() {
-                idle.stop();
-            }
+            state.release_idle();
             state.last_failure = Some(PreviewSourceFailure::NoSourceApplied);
             return Some(PreviewSourceFailure::NoSourceApplied);
         };
@@ -249,8 +258,8 @@ impl SharedPreviewLeg {
             return None;
         }
         // (Re)build for the applied source. Tear down any stale pipeline first.
-        if let Some(idle) = state.take_idle() {
-            idle.stop();
+        if !state.release_idle() {
+            return state.release_failure();
         }
         let builder = state.builder.as_ref()?;
         match builder(&id) {
@@ -265,18 +274,22 @@ impl SharedPreviewLeg {
                 state.last_failure = Some(failure);
                 Some(failure)
             }
+            IdleBuildOutcome::CleanupRequired(pipeline, failure) => {
+                state.retiring = Some(Arc::new(pipeline));
+                state.poll_retiring();
+                state.last_failure = Some(failure);
+                Some(failure)
+            }
         }
     }
 
     /// The idle preview's capture device has left the registry: release it, and
-    /// report whether a pipeline was actually torn down.
+    /// report whether a live pipeline was retired (not whether NULL completed).
     ///
     /// [`Self::reconcile_idle`] rebuilds only when the applied source *changes*, so
     /// without this a hot-unplugged device leaves `v4l2src` holding a handle to a
     /// `/dev/videoN` the kernel has already deleted — for the life of the process.
-    /// That is the video twin of the meter sidecar's leaked ALSA handle, and the same
-    /// fix applies: drop the pipeline so the fd closes, and let the existing rebuild
-    /// path re-establish the preview when the device re-enumerates.
+    /// Release must be acknowledged before the rebuild path may open another graph.
     ///
     /// One absence is deliberately NOT treated as an unplug: a device held through
     /// libuvc, whose `/dev/videoN` we detached ourselves. That absence is the engine's
@@ -285,21 +298,23 @@ impl SharedPreviewLeg {
     pub(crate) fn release_vanished_idle(&self, present: &[String]) -> bool {
         let idle = {
             let mut state = self.state.lock();
+            state.poll_retiring();
             if state.session_active || state.idle_held.is_some() {
                 return false;
             }
             match state.idle_source.as_deref() {
-                Some(id) if !present.iter().any(|p| p == id) => state.take_idle(),
+                Some(id) if !present.iter().any(|p| p == id) => {
+                    state.retire_idle();
+                    state.retiring.clone()
+                }
                 _ => None,
             }
         };
         let Some(idle) = idle else {
             return false;
         };
-        // Advisory here, unlike `enter_session`: there is no program graph waiting to
-        // open this device, so a slow release has nothing to race and nothing to fail
-        // closed against. The pipeline is discarded either way.
         let _ = idle.stop_bounded(IDLE_SUSPEND_TIMEOUT);
+        self.state.lock().poll_retiring();
         true
     }
 

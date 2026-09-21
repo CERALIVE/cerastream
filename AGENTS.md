@@ -106,8 +106,12 @@ its pipeline clone before acknowledgement and a completed stop joins it; an
 explicit stop followed by Drop does not spawn a second worker. Replaying a stopped
 pipeline re-arms cleanup, while an in-flight release refuses PLAYING. A timeout is
 not a release acknowledgement: Drop still cannot cancel a native driver call and
-may detach that one worker until it returns. No permanently-wedged-driver or board
-RSS closure is claimed. Host 20-cycle ownership and real-WS proofs, mutation
+may detach that one worker until it returns during final owner shutdown. During
+normal operation the director retains one unresolved pipeline, blocks all idle
+rebuilds and stream handoffs, and reaps it through `preview_idle_vanish_tick`.
+Failed PLAYING builds return their graph for the same owned cleanup. Zero-budget
+polling never waits on the cleanup mutex, native MSE stop or an unexited worker.
+No permanently-wedged-driver or board RSS closure is claimed. Host ownership and real-WS proofs, mutation
 controls, and scope limits: [`idle-preview-cleanup.md`](docs/notes/idle-preview-cleanup.md).
 
 **WebRTC callback ownership (C2).** `preview/webrtc/ice.rs::WebrtcConsumer`
@@ -1870,6 +1874,17 @@ sites rather than one coordinator, and `enter_session`'s FAIL-CLOSED contract
 (Todo 10 item 6) has to be preserved exactly — this is a real fix, not a
 small/same-shape one, in a different subsystem. Filed as a follow-up finding,
 not scope-crept into this change.
+
+**Follow-up resolved (2026-09-21):** the idle-preview director now retains one
+unresolved graph and fences all rebuilds and handoffs until successful release.
+The existing `preview_idle_vanish_tick` is a usable periodic reaper; the earlier
+"no existing periodic poll loop" rationale above was too broad. The mutex owns
+the fence before any bounded waiter unlocks, and repeated `enter_session` calls
+still fail closed. Real GStreamer wedged-task/socket tests reproduced linear
+growth and an additional second-start fail-open bug before the fix. This is
+host fault-injection evidence, not proof that the meter's errored PipeWire node
+also affects video preview. Full scope, recovery and remaining native-call limits:
+[`idle-preview-cleanup.md`](docs/notes/idle-preview-cleanup.md#director-quarantine-2026-09-21).
 
 ## THE IDLE METER'S DELIVERY CONFIRMATION IS ROLLING, NOT STICKY (2026-08-31) [EXISTS]
 
