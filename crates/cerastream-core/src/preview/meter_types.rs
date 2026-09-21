@@ -18,6 +18,16 @@ pub trait MeterSidecar {
     /// Stop sampling and close the handle within the bound. `true` iff it reached
     /// a closed state (device released); `false` means the release is unknown.
     fn close(&mut self) -> bool;
+    /// Resume (or start) release WITHOUT blocking, for a caller that must retain
+    /// (never abandon) a sidecar whose release previously timed out — a periodic
+    /// coordinator tick that called the bounded `close()` instead would stall for
+    /// up to that bound on every quarantined entry, every tick. `true` iff NULL is
+    /// now positively confirmed. The default delegates to `close()`, which is safe
+    /// for a fake that models release as instantaneous; the live pipeline overrides
+    /// it with a genuinely non-blocking poll.
+    fn poll_release(&mut self) -> bool {
+        self.close()
+    }
     /// The latest level sample since the last poll, if any (meaningful only open).
     fn poll_level(&mut self) -> Option<AudioLevel>;
     /// Whether this sidecar currently holds the handle.

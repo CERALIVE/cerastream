@@ -79,6 +79,8 @@ pub use live::MeterSidecarPipeline;
 
 #[cfg(feature = "gst")]
 mod live {
+    use std::time::Duration;
+
     use gstreamer as gst;
     use gstreamer::prelude::*;
 
@@ -283,6 +285,15 @@ mod live {
         /// supervision thread as the video capture rebind — so a blocking release
         /// here would stall every other tick-driven recovery.
         fn release_bounded(&mut self) -> bool {
+            self.release_within(RELEASE_TIMEOUT)
+        }
+
+        /// Resume (or start) the release with a caller-chosen wait budget. Shared by
+        /// [`Self::release_bounded`] (the normal bounded wait used by `open`/`close`/
+        /// `Drop`) and [`MeterSidecar::poll_release`] (a ZERO-duration wait used by a
+        /// caller that must never block on a NULL transition inline — see there for
+        /// why that caller cannot simply call `close()`).
+        fn release_within(&mut self, budget: std::time::Duration) -> bool {
             let rx = match std::mem::replace(&mut self.state, SidecarState::Closed) {
                 // At NULL already: there is nothing to transition, and spawning a
                 // redundant one is the overlap this method exists to avoid.
@@ -290,7 +301,7 @@ mod live {
                 SidecarState::ReleaseInFlight(rx) => rx,
                 SidecarState::Open => Self::spawn_release(self.realized.pipeline()),
             };
-            let (reached, state) = resolve_release(rx, RELEASE_TIMEOUT);
+            let (reached, state) = resolve_release(rx, budget);
             self.state = state;
             reached
         }
@@ -372,6 +383,10 @@ mod live {
 
         fn close(&mut self) -> bool {
             self.release_bounded()
+        }
+
+        fn poll_release(&mut self) -> bool {
+            self.release_within(Duration::ZERO)
         }
 
         fn poll_level(&mut self) -> Option<AudioLevel> {
@@ -604,6 +619,62 @@ mod live {
             );
 
             sidecar.state = SidecarState::Closed;
+        }
+
+        /// The property the engine's `AudioMeter` coordinator quarantine (a
+        /// different crate) depends on: polling a release that is still
+        /// outstanding must never block for anywhere near [`RELEASE_TIMEOUT`] —
+        /// a caller polling every tick could not afford that. Proven by
+        /// wall-clock budget rather than call count, against a receiver that
+        /// will never answer.
+        #[test]
+        fn poll_release_never_blocks_on_an_outstanding_release() {
+            let Some(mut sidecar) = finite_tone_sidecar() else {
+                return;
+            };
+            let (_tx, never_answers) = std::sync::mpsc::channel::<bool>();
+            sidecar.state = SidecarState::ReleaseInFlight(never_answers);
+
+            let started = Instant::now();
+            let reached = MeterSidecar::poll_release(&mut sidecar);
+            let elapsed = started.elapsed();
+
+            assert!(!reached, "an outstanding release is never reported done");
+            assert!(
+                elapsed < RELEASE_TIMEOUT / 4,
+                "poll_release must not wait anywhere near the bounded release \
+                 budget — took {elapsed:?}",
+            );
+            assert!(
+                matches!(sidecar.state, SidecarState::ReleaseInFlight(_)),
+                "and the outstanding release is retained, not abandoned"
+            );
+        }
+
+        /// The other half: a release that finishes AFTER a caller already timed
+        /// out on it once must still be reachable — `poll_release` resumes the
+        /// SAME retained receiver rather than starting a redundant transition,
+        /// exactly like `resolve_release` itself (see
+        /// `a_timed_out_release_retains_its_handle_and_is_resumed_not_restarted`),
+        /// but reached through the public, non-blocking trait method the
+        /// coordinator's quarantine actually calls.
+        #[test]
+        fn poll_release_reaps_a_release_that_finishes_later() {
+            let Some(mut sidecar) = finite_tone_sidecar() else {
+                return;
+            };
+            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            sidecar.state = SidecarState::ReleaseInFlight(rx);
+
+            assert!(!MeterSidecar::poll_release(&mut sidecar));
+            assert!(matches!(sidecar.state, SidecarState::ReleaseInFlight(_)));
+
+            tx.send(true).expect("the worker reports its outcome");
+            assert!(
+                MeterSidecar::poll_release(&mut sidecar),
+                "the now-finished release must be observed on the next poll"
+            );
+            assert!(matches!(sidecar.state, SidecarState::Closed));
         }
 
         /// The negative control for the state itself: a healthy sidecar still

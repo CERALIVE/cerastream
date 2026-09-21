@@ -200,6 +200,16 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
         self.sidecar.is_open()
     }
 
+    /// Take ownership of the sidecar, discarding the rest of the host. For a
+    /// caller retiring this host that must decide for ITSELF whether the sidecar
+    /// is safe to drop (a release still in flight must be retained and polled to
+    /// completion, never dropped) rather than let the host's own `Drop` do it
+    /// implicitly.
+    #[must_use]
+    pub fn into_sidecar(self) -> S {
+        self.sidecar
+    }
+
     /// The hydration snapshot for a late subscriber: the last known level, or an
     /// `unavailable` marker when no owner is live (ADR-0007 §8).
     #[must_use]
