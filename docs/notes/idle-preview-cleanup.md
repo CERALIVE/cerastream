@@ -15,7 +15,7 @@ This was **conditional retention**, not an observed permanent leak on an ordinar
 host pipeline. The clone already dropped when the original worker eventually
 returned; a missing JoinHandle does not itself leak a terminated OS thread.
 
-## Ownership contract
+## Pipeline ownership contract
 
 The idle pipeline now records `Active`, `InFlight { done, worker }`, or
 `Finished(result)` behind its existing dependency's `parking_lot::Mutex`:
@@ -28,19 +28,80 @@ The idle pipeline now records `Active`, `InFlight { done, worker }`, or
   Drop after a completed stop starts no worker.
 - `play` re-arms a completed cycle and refuses an in-flight NULL operation.
 
-The capture/encoder handoff still requires `true`. The timeout bounds waiting for
-the NULL operation, **not arbitrary native cleanup**: mutex contention, the
-pre-existing synchronous MSE stop, and native thread-local destruction are not
-cancellable. Drop retains the three-second wait; if the native call remains stuck,
-it detaches at most the one existing worker for that pipeline. Its reference can
-remain indefinitely if the driver never returns. This patch does not promise zero
-retention on that path or prevent independent future graphs from being constructed
-after a timed-out owner has been discarded. Solving that requires a separate
-director-level quarantine/recovery policy or process isolation, not an unbounded
-join on the supervision thread.
+The capture/encoder handoff still requires `true`. A nonzero timeout bounds the
+channel wait, **not arbitrary native cleanup**: cleanup-lock contention and native
+thread-local destruction during the final join remain non-cancellable. MSE stop
+now runs on the same retained worker, inside the caller's wait budget. A zero
+budget is a nonblocking start/poll: `try_lock`, no native teardown inline, and no
+join until `JoinHandle::is_finished()` confirms thread exit.
 
-The MSE implementation, audio sidecars, capture drivers, WebRTC consumer, preview
-debounce and encoder choices are unchanged. No board was accessed.
+Drop retains the three-second wait; an owner destroyed during process shutdown can
+still detach its one worker if the native call never returns. During engine
+operation the director no longer destroys unresolved owners, as described below.
+
+The MSE graph, audio sidecars, capture drivers, WebRTC consumer, preview debounce
+and encoder choices are unchanged. No board was accessed.
+
+## Director quarantine (2026-09-21)
+
+The C3 fix bounded workers **per pipeline**, not the number of replacement
+pipelines. The director still discarded timed-out wrappers in `enter_session` and
+`release_vanished_idle`. Start failure calls `leave_session`, which could build a
+replacement immediately. If replacement capture refused a busy device instead,
+the next start saw no idle wrapper and falsely accepted the capture handoff.
+
+The director now retains one retiring pipeline in its locked state. The fence is
+installed before a bounded waiter releases the state lock. Every idle retirement
+(handoff, vanish, last consumer, source change) uses it. A realized graph whose
+PLAYING probe fails is returned to the director as `CleanupRequired`, never dropped
+by the builder. While release is unresolved:
+
+- no replacement idle graph is built, even for a different source ID, because the
+  hardware encoder is shared;
+- every stream-start retry returns the existing `preview-encoder-busy` refusal;
+- idle preview requests return the existing `device-busy` reason;
+- `leave_session` cannot erase the fence or re-arm capture over it;
+- the existing `preview_idle_vanish_tick` polls completion on the supervision loop
+  (normally 200 ms), even if no live idle pipeline remains. It reclaims completed
+  cleanup without automatically retrying builds; the next ordinary demand can build.
+
+This is a global **one unresolved idle graph per director** bound, not a growing
+list keyed by possibly-changing device IDs. A finished-but-failed NULL verdict or
+panicked worker stays fenced; absence of a worker is not proof of device release.
+There is no forced cancellation or claim to repair a wedged native driver. A
+permanent wedge requires service restart; merely slow successful cleanup clears
+the fence automatically. Normal healthy stop/build behavior is unchanged.
+
+### Reproduction and reachability
+
+Host reproduction uses the actual `SharedPreviewLeg`, `IdlePreviewPipeline`, and
+GStreamer task-stop/join. A synthetic source's appsink callback holds a real UDP
+socket and blocks on a test-controlled channel. Three failed-start rollbacks on
+the old director retained **2 → 3 → 4 pipelines and sockets**; streaming threads
+`videotestsrc*:s` were observed in `__futex_wait`. Vanish/re-dial reproduced the same
+growth. Caller plus Drop waited six seconds per retirement. With the fence both
+sequences retain exactly one pipeline/socket; 300 changing-ID redials and presence
+polls cannot create a replacement. Gates are released during fixture cleanup and
+every pipeline must finalize, including on the baseline failure arm.
+
+The idle path selects video devices and builds V4L2 HDMI/raw/MJPEG or userspace
+libuvc capture, decode/conversion and encode; it does **not** open the meter's
+errored PipeWire HDMI audio node. Therefore this is not evidence that the audio
+incident's trigger also wedges idle preview. It is a reachable production
+ownership defect **conditional on an idle graph's native teardown not returning**,
+host-proven with that condition injected, not a demonstrated spontaneous board
+hang. Sustained growth needs repeated build opportunities (operator starts,
+redials or device churn); an untouched idle engine is not on the meter's automatic
+demotion/retry cadence. Capture exclusivity can stop additional successful opens,
+but cannot supply the missing release acknowledgement or globally bound failed
+partial graphs. No fixed per-graph byte/fd cost or production occurrence rate is
+claimed from this synthetic fixture.
+
+Tests: `engine::preview_leg::retirement_tests` (resource bound, retry fail-closed,
+late recovery, source changes, concurrent vanish, failed builds and actual
+`Engine::start` rollback), `preview_publish::tests::failed_play_returns_*`, and
+`preview::idle::live::polling_tests` (independent mutex/MSE/join nonblocking checks).
+The existing C3 and real-WebSocket lifecycle tests remain unchanged.
 
 ## Failing-first host evidence
 

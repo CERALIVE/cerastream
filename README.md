@@ -691,11 +691,14 @@ raw and MJPEG devices in one registry without forcing the raw leg to negotiate
 
 Idle-preview teardown owns one NULL worker across retries, releases its pipeline
 reference before acknowledgement, and joins completed cleanup before reporting
-success. Explicit stop followed by Drop no longer starts another worker. A native
-driver call that never returns remains a bounded-wait failure, not a proven device
-release. The [host ownership regression](docs/notes/idle-preview-cleanup.md) covers
-20 rebuild/consumer cycles and the timeout/retry case; it does not qualify hardware
-capture or close the outstanding RSS investigation.
+success. The director retains a timed-out pipeline rather than dropping it and
+opening replacements. While release remains unresolved, preview requests report
+`device-busy` and every stream-start attempt fails with `preview-encoder-busy`.
+The existing supervision tick reclaims a late successful release; a permanently
+wedged native call requires service restart. Failed PLAYING builds use the same
+owned cleanup. The [host ownership regressions](docs/notes/idle-preview-cleanup.md)
+cover real wedged streaming tasks/sockets, bounded retries, recovery and healthy
+consumer cycles; they do not establish a spontaneous hardware hang or an RSS bound.
 
 WebRTC teardown owns its three signal-handler IDs and its current offer promise:
 both explicit detach and implicit drop disconnect handlers and interrupt the promise
