@@ -200,7 +200,9 @@ impl Engine {
     pub(crate) fn capture_active(&self) -> bool {
         {
             let inner = self.inner.lock();
-            if inner.session.is_some() || inner.state != cerastream_ipc::messages::StreamState::Idle
+            if inner.session.is_some()
+                || inner.retiring.is_some()
+                || inner.state != cerastream_ipc::messages::StreamState::Idle
             {
                 return true;
             }

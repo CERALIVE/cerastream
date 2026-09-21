@@ -63,7 +63,10 @@ impl Engine {
             // session yet) must be rejected here, or both calls build a pipeline
             // and the loser's runs forever with no owner (TOCTOU).
             let mut inner = self.inner.lock();
-            if inner.session.is_some() || inner.state != StreamState::Idle {
+            if inner.session.is_some()
+                || inner.retiring.is_some()
+                || inner.state != StreamState::Idle
+            {
                 return Err(EngineError::AlreadyStreaming);
             }
             inner.state = StreamState::Starting;
