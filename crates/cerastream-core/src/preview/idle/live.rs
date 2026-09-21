@@ -15,6 +15,9 @@ use parking_lot::Mutex;
 use crate::graph::spec::GraphSpec;
 use crate::graph::{GraphError, RealizedGraph};
 
+#[cfg(test)]
+mod polling_tests;
+
 /// The result of bringing the idle pipeline to PLAYING with a bounded wait —
 /// enough to distinguish a capture that opened from a device that is held
 /// (V4L2 `EBUSY`) or otherwise failed, so the engine can surface a typed
@@ -58,6 +61,11 @@ impl Cleanup {
         let result = match self {
             Self::Active => return false,
             Self::Finished(reached) => return *reached,
+            Self::InFlight(pending)
+                if timeout == Some(Duration::ZERO) && !pending.worker.is_finished() =>
+            {
+                return false;
+            }
             Self::InFlight(pending) => match timeout {
                 Some(bound) => match pending.done.recv_timeout(bound) {
                     Ok(reached) => reached,
@@ -210,18 +218,35 @@ impl IdlePreviewPipeline {
     /// Completion releases its pipeline clone and joins the worker. On timeout,
     /// Drop may detach that one worker: a native driver call cannot be cancelled
     /// safely, so its reference lives until the call returns (possibly never).
+    /// A zero budget is a nonblocking start/poll: it never waits on the cleanup
+    /// lock, native muxer teardown, or an unexited worker's thread-local destructors.
     #[must_use]
     pub fn stop_bounded(&self, timeout: Duration) -> bool {
-        if let Some(muxer) = &self.mse_muxer {
-            muxer.stop();
-        }
-        let mut cleanup = self.cleanup.lock();
+        let mut cleanup = if timeout.is_zero() {
+            let Some(cleanup) = self.cleanup.try_lock() else {
+                return false;
+            };
+            cleanup
+        } else {
+            self.cleanup.lock()
+        };
         if matches!(*cleanup, Cleanup::Active) {
             let pipeline = self.realized.pipeline().clone();
+            let mse = self
+                .mse_muxer
+                .as_ref()
+                .map(|muxer| (muxer.realized.pipeline().clone(), muxer.src.clone()));
             let (tx, done) = std::sync::mpsc::channel();
             let worker = std::thread::spawn(move || {
+                // MSE can block too; the caller's deadline covers the whole release.
+                let mse_reached = mse.is_none_or(|(pipeline, src)| {
+                    let _ = src.end_of_stream();
+                    pipeline.set_state(gst::State::Null).is_ok()
+                        && pipeline.current_state() == gst::State::Null
+                });
                 let reached = pipeline.set_state(gst::State::Null).is_ok()
-                    && pipeline.current_state() == gst::State::Null;
+                    && pipeline.current_state() == gst::State::Null
+                    && mse_reached;
                 // The acknowledgement covers ownership, not just the state write.
                 drop(pipeline);
                 let _ = tx.send(reached);
