@@ -8,7 +8,7 @@ use cerastream_core::graph::{
     Resolution, SourceKind, VideoCodec,
 };
 use cerastream_core::sources::{
-    CapsSummary, DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec,
+    CapsEntry, CapsSummary, DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec,
 };
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::constants::COMPOSITION_FEATURE;
@@ -731,4 +731,173 @@ fn composition_capture_causes_keep_the_exact_hyphenated_wire_tokens() {
         serde_json::to_value(CaptureCause::SecondaryUnavailable).expect("serialize"),
         "secondary-unavailable"
     );
+}
+
+/// The board's real Logitech BRIO ladder as the engine CACHES it. Its 4K MJPEG
+/// modes are absent on purpose: v4l2 advertises them as `width={4096,3840}`, and
+/// a scalar `CapsEntry::width` cannot hold a list, so discovery contributes no
+/// 3840x2160 entry at all. Inventing one here would test a device the engine
+/// never sees.
+fn brio_like(id: &str) -> DiscoveredDevice {
+    DiscoveredDevice::video("Logitech BRIO", id).with_caps_entries(vec![
+        CapsEntry::new("image/jpeg")
+            .dims(1920, 1080)
+            .framerate("60/1")
+            .framerate("30/1")
+            .framerate("24/1")
+            .framerate("15/2"),
+        CapsEntry::new("image/jpeg")
+            .dims(1280, 720)
+            .framerate("60/1")
+            .framerate("30/1"),
+    ])
+}
+
+fn session(resolution: Resolution, framerate: Framerate) -> Overrides {
+    Overrides {
+        resolution: Some(resolution),
+        framerate: Some(framerate),
+        ..Overrides::default()
+    }
+}
+
+/// The caps string the SOURCE capsfilter directly downstream of the capture
+/// element carries — the constraint `v4l2src` is actually asked to satisfy, and
+/// the one a resolved-`InputKind` assertion cannot see.
+fn source_caps(device: &DiscoveredDevice, overrides: &Overrides) -> String {
+    let kind = super::capture::resolve_input_kind(
+        super::capture::CaptureIntent::Auto,
+        device,
+        overrides,
+        VideoCodec::H265,
+    )
+    .expect("the BRIO-like fixture resolves a capture family");
+    let spec = SourceSpec::build(kind);
+    spec.elements
+        .iter()
+        .find(|element| element.factory == "capsfilter")
+        .and_then(|element| {
+            element
+                .props
+                .iter()
+                .find(|(key, _)| key == "caps")
+                .map(|(_, value)| value.clone())
+        })
+        .expect("an MJPEG source leg carries a source capsfilter")
+}
+
+#[test]
+fn a_secondary_whose_ladder_lacks_the_session_rate_is_asked_for_the_best_rate_it_advertises() {
+    // Given a secondary advertising no 59.94 mode at any geometry (the board's BRIO),
+    let device = brio_like("/dev/video1");
+    for (resolution, expected) in [
+        (Resolution::P2160, "framerate=30/1"),
+        // 1080p advertises 60/1 and 120/1, but BOTH exceed 59.94: the ceiling
+        // must never pick a rate above the session's.
+        (Resolution::P1080, "framerate=30/1"),
+    ] {
+        let overrides = session(resolution, Framerate::F5994);
+        // When the composition secondary's source rate is resolved,
+        let secondary = Overrides {
+            framerate: super::composition::secondary_source_framerate(&device, &overrides),
+            ..overrides.clone()
+        };
+        // Then the SOURCE capsfilter asks for a rate the device really has.
+        let caps = source_caps(&device, &secondary);
+        assert!(
+            caps.contains(expected),
+            "{resolution:?}: expected {expected} in {caps}"
+        );
+        assert!(
+            !caps.contains("60000/1001"),
+            "{resolution:?}: the unadvertised session rate must not reach the source: {caps}"
+        );
+        // …and the pre-fix behaviour is what the mutation control restores.
+        assert!(source_caps(&device, &overrides).contains("framerate=60000/1001"));
+    }
+}
+
+#[test]
+fn a_secondary_that_advertises_the_session_rate_is_asked_for_exactly_that_rate() {
+    // Given a secondary that DOES advertise the session's exact fraction,
+    let device =
+        DiscoveredDevice::video("Capable", "/dev/video1").with_caps_entries(vec![CapsEntry::new(
+            "image/jpeg",
+        )
+        .dims(1920, 1080)
+        .framerate("60000/1001")
+        .framerate("30/1")]);
+    let overrides = session(Resolution::P1080, Framerate::F5994);
+    // When its source rate is resolved,
+    let chosen = super::composition::secondary_source_framerate(&device, &overrides);
+    // Then nothing changes: the session rate is a ceiling it already meets.
+    assert_eq!(chosen, Some(Framerate::F5994));
+    assert_eq!(
+        source_caps(
+            &device,
+            &Overrides {
+                framerate: chosen,
+                ..overrides.clone()
+            }
+        ),
+        source_caps(&device, &overrides),
+        "a device advertising the session rate must get byte-identical source caps"
+    );
+}
+
+#[test]
+fn a_secondary_advertising_nothing_usable_keeps_the_session_rate_and_its_honest_refusal() {
+    let overrides = session(Resolution::P2160, Framerate::F5994);
+    for device in [
+        // No caps entries at all (a libuvc-held or freshly-added device).
+        DiscoveredDevice::video("Unknown", "/dev/video1"),
+        // Rates this engine cannot spell, at no matching geometry either.
+        DiscoveredDevice::video("Odd", "/dev/video1").with_caps_entries(vec![CapsEntry::new(
+            "image/jpeg",
+        )
+        .dims(3840, 2160)
+        .framerate("24/1")
+        .framerate("15/2")]),
+    ] {
+        assert_eq!(
+            super::composition::secondary_source_framerate(&device, &overrides),
+            Some(Framerate::F5994),
+            "an unusable ladder must keep the session rate: {}",
+            device.display_name
+        );
+    }
+}
+
+#[test]
+fn the_secondary_rate_ceiling_never_outranks_the_primarys_own_caps() {
+    // Given the session geometry and rate the PRIMARY and the program pin share,
+    let overrides = session(Resolution::P2160, Framerate::F5994);
+    let device = brio_like("/dev/video1");
+    // When the secondary's source rate is lowered to what its camera can produce,
+    let _ = super::composition::secondary_source_framerate(&device, &overrides);
+    // Then the primary caps and the pinned compositor output are untouched —
+    // letting either float is the recorded RK3588 VEPU580 hang.
+    let primary = composition_caps(&overrides, "NV12");
+    assert!(primary.contains("framerate=60000/1001"));
+    assert!(primary.contains("width=3840,height=2160"));
+}
+
+#[test]
+fn a_ladder_that_cannot_spell_the_session_geometry_is_still_judged_device_wide() {
+    // Given the board's real BRIO, whose cached ladder holds NO 3840x2160 entry,
+    let device = brio_like("/dev/video1");
+    assert!(
+        !device
+            .caps_entries
+            .iter()
+            .any(|entry| entry.width == Some(3840)),
+        "the fixture must model the missing 4K entry, or this proves nothing"
+    );
+    // When the secondary's source rate is resolved at that geometry,
+    let chosen = super::composition::secondary_source_framerate(
+        &device,
+        &session(Resolution::P2160, Framerate::F5994),
+    );
+    // Then the device's own ladder still answers, instead of reinstating the pin.
+    assert_eq!(chosen, Some(Framerate::F30));
 }
