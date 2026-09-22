@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 
 use cerastream_core::graph::properties::preflight_element;
 use cerastream_core::graph::{ElementSpec, Framerate, Overrides, Resolution};
-use cerastream_core::sources::DiscoveredDevice;
+use cerastream_core::sources::{CapsEntry, DiscoveredDevice};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
 use cerastream_ipc::messages::CompositionConfig;
@@ -221,17 +221,24 @@ pub(super) fn secondary_source_framerate(
     let session = overrides.framerate?;
     let ceiling = rate_value(session.fraction())?;
     let geometry = overrides.resolution.map(Resolution::dims);
-    let advertised: Vec<&str> = device
-        .caps_entries
-        .iter()
-        .filter(|entry| {
-            // Judge only the modes this session could actually select. A device
-            // that advertises the geometry nowhere is left alone: its leg fails
-            // on the geometry, and guessing a rate would not save it.
-            geometry.is_none_or(|(w, h)| entry.width == Some(w) && entry.height == Some(h))
-        })
-        .flat_map(|entry| entry.framerates.iter().map(String::as_str))
-        .collect();
+    let rates_of = |entries: &mut dyn Iterator<Item = &CapsEntry>| -> Vec<String> {
+        entries
+            .flat_map(|entry| entry.framerates.iter().cloned())
+            .collect()
+    };
+    // Prefer the rates of the modes this session could actually select. The
+    // cached ladder cannot always answer that: `CapsEntry` holds ONE width, so a
+    // v4l2 structure advertising a LIST (the board's BRIO offers `image/jpeg
+    // width={4096,3840} height=2160`) contributes no entry at that geometry at
+    // all. Falling back to the whole device's ladder keeps the question the same
+    // one — "does this camera produce the session rate anywhere?" — instead of
+    // silently reinstating the pin whenever discovery could not spell a mode.
+    let mut advertised = rates_of(&mut device.caps_entries.iter().filter(|entry| {
+        geometry.is_some_and(|(w, h)| entry.width == Some(w) && entry.height == Some(h))
+    }));
+    if advertised.is_empty() {
+        advertised = rates_of(&mut device.caps_entries.iter());
+    }
     if advertised.is_empty() {
         return Some(session);
     }

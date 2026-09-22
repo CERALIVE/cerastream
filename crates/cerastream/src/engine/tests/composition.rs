@@ -733,16 +733,21 @@ fn composition_capture_causes_keep_the_exact_hyphenated_wire_tokens() {
     );
 }
 
+/// The board's real Logitech BRIO ladder as the engine CACHES it. Its 4K MJPEG
+/// modes are absent on purpose: v4l2 advertises them as `width={4096,3840}`, and
+/// a scalar `CapsEntry::width` cannot hold a list, so discovery contributes no
+/// 3840x2160 entry at all. Inventing one here would test a device the engine
+/// never sees.
 fn brio_like(id: &str) -> DiscoveredDevice {
     DiscoveredDevice::video("Logitech BRIO", id).with_caps_entries(vec![
         CapsEntry::new("image/jpeg")
-            .dims(3840, 2160)
+            .dims(1920, 1080)
+            .framerate("60/1")
             .framerate("30/1")
             .framerate("24/1")
             .framerate("15/2"),
         CapsEntry::new("image/jpeg")
-            .dims(1920, 1080)
-            .framerate("120/1")
+            .dims(1280, 720)
             .framerate("60/1")
             .framerate("30/1"),
     ])
@@ -846,14 +851,7 @@ fn a_secondary_advertising_nothing_usable_keeps_the_session_rate_and_its_honest_
     for device in [
         // No caps entries at all (a libuvc-held or freshly-added device).
         DiscoveredDevice::video("Unknown", "/dev/video1"),
-        // Entries, but none at the session geometry: the leg fails on geometry,
-        // and inventing a rate would not save it.
-        DiscoveredDevice::video("Small", "/dev/video1").with_caps_entries(vec![CapsEntry::new(
-            "image/jpeg",
-        )
-        .dims(640, 480)
-        .framerate("30/1")]),
-        // The geometry, but only rates this engine cannot spell.
+        // Rates this engine cannot spell, at no matching geometry either.
         DiscoveredDevice::video("Odd", "/dev/video1").with_caps_entries(vec![CapsEntry::new(
             "image/jpeg",
         )
@@ -882,4 +880,24 @@ fn the_secondary_rate_ceiling_never_outranks_the_primarys_own_caps() {
     let primary = composition_caps(&overrides, "NV12");
     assert!(primary.contains("framerate=60000/1001"));
     assert!(primary.contains("width=3840,height=2160"));
+}
+
+#[test]
+fn a_ladder_that_cannot_spell_the_session_geometry_is_still_judged_device_wide() {
+    // Given the board's real BRIO, whose cached ladder holds NO 3840x2160 entry,
+    let device = brio_like("/dev/video1");
+    assert!(
+        !device
+            .caps_entries
+            .iter()
+            .any(|entry| entry.width == Some(3840)),
+        "the fixture must model the missing 4K entry, or this proves nothing"
+    );
+    // When the secondary's source rate is resolved at that geometry,
+    let chosen = super::composition::secondary_source_framerate(
+        &device,
+        &session(Resolution::P2160, Framerate::F5994),
+    );
+    // Then the device's own ladder still answers, instead of reinstating the pin.
+    assert_eq!(chosen, Some(Framerate::F30));
 }
