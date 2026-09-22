@@ -1293,6 +1293,64 @@ IS ONE FAULT" below. The default no-composition path and its `fallbackswitch`
 semantics are unchanged. Schema `0.14.0`; bindings
 package prepared as `2026.9.3` for tag `bindings-v2026.9.3` after merge.
 
+## THE SECONDARY'S SESSION RATE IS A CEILING, NOT A PIN (2026-09-22) [EXISTS — board-verified on an Orange Pi 5+]
+
+A 4K59.94 composition never opened its secondary. An HDMI primary at
+`3840x2160@60000/1001` plus a real Logitech BRIO reported
+`capture_cause: negotiation_failed` on `/dev/video1` on every run and at every
+geometry, while 30 fps sessions composed both legs fine. Two earlier passes
+mis-located it — the first blamed the BRIO's raw-family 30 fps ceiling, the
+second wrote an open framerate RANGE onto the secondary's OUTPUT capsfilter
+(`cerastream#204`) and reproduced the failure byte-identically on real silicon.
+
+**The refusal is at the SOURCE, upstream of everything either of those touched.**
+`resolve_input_kind` builds the secondary's `InputKind` from the SESSION
+overrides, so `SourceSpec::build` emits a capsfilter directly downstream of
+`v4l2src` demanding `image/jpeg,width=3840,height=2160,framerate=60000/1001`.
+Read off the live engine with `GST_DEBUG=2,v4l2:5`, the probe's own element
+answers:
+
+```
+<v4l2src2:src> probed caps: … image/jpeg, width={ 4096, 3840 }, height=2160,
+    framerate={ 30/1, 24/1, 20/1, 15/1, 10/1, 15/2, 5/1 }
+<v4l2src2> error: streaming stopped, reason not-negotiated (-4)
+```
+
+The BRIO advertises **no `60000/1001` at any geometry** — `v4l2-ctl` finds zero
+59.94 intervals on the whole device — and it refuses 0.17 s into the probe, not
+at the 2 s bound. `videorate` sits AFTER that capsfilter and never gets to absorb
+anything, which is why an open output range could not help: the constraint it
+removed was never the binding one.
+
+`composition::secondary_source_framerate` makes the session rate a **ceiling**
+for that leg: the highest rate the device advertises that does not exceed it. A
+camera advertising the session rate keeps byte-identical caps, the chosen rate is
+never ABOVE the session's (so a secondary can never cost more capture bandwidth
+than before), and a device advertising nothing usable keeps the session rate so
+the operator still gets the honest refusal.
+
+**The cached ladder is judged device-wide when it cannot spell the geometry, and
+that is load-bearing.** `CapsEntry` holds ONE width, so a v4l2 structure
+advertising a LIST contributes no entry at that geometry at all — the BRIO's
+`width={4096,3840} height=2160` MJPEG modes are entirely absent from
+`list-devices`, whose only 3840-wide row belongs to the HDMI-RX. A
+geometry-scoped-only search therefore fell straight back to the session rate and
+changed NOTHING on hardware; that was the first patched build's measured result.
+Do not "tighten" it back.
+
+Board record, same OPi and the same real BRIO+HDMI pairing: production
+`b788e176` reproduced the failure twice (`SECONDARY_VIDEO1_OPEN=0`, one
+`negotiation_failed`), the patched build opened both legs
+(`SECONDARY_VIDEO1_OPEN=2`, zero errors, egress ffprobe-verified `hevc
+3840x2160 @ 60000/1001`) with the secondary logging `Set capture framerate to
+30/1`, and both 1080p30 and 2160p30 regression arms still opened both legs with
+zero errors. What it does NOT claim: no visual confirmation of the PiP inset was
+made, and nothing here generalizes past this camera — a secondary with a
+different ladder sits at a different threshold.
+
+The primary's caps and the pinned compositor output are untouched. Letting either
+float is the recorded VEPU580 hang; see "THE COMPOSITOR'S OUTPUT IS PINNED".
+
 ## A COMPOSITION PRIMARY LOSS IS ONE FAULT, NOT ONE PER LEG (2026-09-19) [EXISTS — host-verified, physical cable test still owed]
 
 Pulling the HDMI cable during a live HDMI+BRIO composition killed the session
@@ -2567,6 +2625,14 @@ Four things worth knowing before touching it:
   use `CheckedPropertyExt`. Existence is not writability: reject CONSTRUCT_ONLY
   separately from missing WRITABLE before setting, including the caps path.
   Propagate errors before acknowledging a control or committing its state.
+- **Never ask the composition SECONDARY's capture for the session's exact rate.**
+  Its source capsfilter is what `v4l2src` must satisfy, and it sits UPSTREAM of the
+  `videorate` that exists to re-time an overlay — so a camera with no mode at that
+  exact fraction answers `not-negotiated` and the PiP never opens, however open the
+  leg's OUTPUT caps are. The rate is a ceiling resolved against the device's own
+  ladder (see "THE SECONDARY'S SESSION RATE IS A CEILING, NOT A PIN"), and that
+  ladder is judged device-wide when `CapsEntry`'s scalar width cannot spell the
+  session geometry.
 - **Never let an aggregator pick the program's frame size.** A `GstVideoAggregator`
   with an unconstrained src pad fixates to its pad-template MINIMUM whenever its
   pads have not negotiated yet, and on RK3588 that reaches the hardware encoder as
