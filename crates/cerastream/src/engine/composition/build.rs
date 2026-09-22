@@ -4,14 +4,15 @@ use std::sync::Arc;
 use gstreamer as gst;
 use parking_lot::Mutex;
 
+use cerastream_core::graph::Overrides;
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::CompositionConfig;
 
 use super::{
-    composition_caps, composition_capture_unavailable, CompositionInputs, CompositionSelection,
-    CompositionSession, COMPOSITOR_PIXEL_FORMAT, PRIMARY_PAD_INDEX, SECONDARY_PAD_INDEX,
-    SECONDARY_PIXEL_FORMAT,
+    composition_caps, composition_capture_unavailable, secondary_source_framerate,
+    CompositionInputs, CompositionSelection, CompositionSession, COMPOSITOR_PIXEL_FORMAT,
+    PRIMARY_PAD_INDEX, SECONDARY_PAD_INDEX, SECONDARY_PIXEL_FORMAT,
 };
 use crate::engine::capture::resolve::active_capture_kind;
 use crate::engine::capture::{
@@ -45,11 +46,15 @@ impl Engine {
             video: resolved.video,
             input_mode,
         };
+        let secondary_overrides = Overrides {
+            framerate: secondary_source_framerate(&selection.secondary, &resolved.overrides),
+            ..resolved.overrides.clone()
+        };
         let secondary_build = CaptureLegBuild {
             out_caps: &secondary_caps,
             intent: CaptureIntent::Auto,
             selected: Some(&selection.secondary.id),
-            overrides: &resolved.overrides,
+            overrides: &secondary_overrides,
             platform: self.platform,
             video: resolved.video,
             input_mode: None,
