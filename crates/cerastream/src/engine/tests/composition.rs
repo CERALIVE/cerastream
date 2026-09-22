@@ -2,6 +2,8 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gstreamer as gst;
+
 use cerastream_core::config::Config;
 use cerastream_core::graph::{
     self, AudioCodec, EncodeSpec, Framerate, LegNormalization, Overrides, PlatformProfile,
@@ -21,8 +23,8 @@ use cerastream_transport::{Transport, TransportConfig, TransportError, Transport
 use parking_lot::Mutex;
 
 use super::composition::{
-    apply_live_change_with, available_with, composition_caps, validate_request_with,
-    CompositionProperty,
+    apply_live_change_with, available_with, composition_caps, composition_secondary_caps,
+    validate_request_with, CompositionProperty, COMPOSITOR_PIXEL_FORMAT, SECONDARY_FRAMERATE_RANGE,
 };
 use super::{advertised_features, build_composition_tail_spec, build_encode_tail_spec, Engine};
 
@@ -98,7 +100,7 @@ fn composition_session_graph_has_two_normalized_legs_and_the_unchanged_encode_ta
     // Given the same SourceSpec -> build_capture_leg machinery used by ordinary capture,
     let overrides = Overrides::default();
     let primary_caps = composition_caps(&overrides, "NV12");
-    let secondary_caps = composition_caps(&overrides, "BGRA");
+    let secondary_caps = composition_secondary_caps(&overrides);
     let primary = graph::build_capture_leg(
         &SourceSpec::build(InputKind::HdmiV4l2 {
             device: "/dev/video0".to_string(),
@@ -731,4 +733,59 @@ fn composition_capture_causes_keep_the_exact_hyphenated_wire_tokens() {
         serde_json::to_value(CaptureCause::SecondaryUnavailable).expect("serialize"),
         "secondary-unavailable"
     );
+}
+
+#[test]
+fn the_secondary_leg_opens_its_framerate_while_the_primary_and_the_program_pin_stay_exact() {
+    // Given a 4K59.94 session — a rate a webcam's raw capture family may have no
+    // mode for at any resolution, which is what refused the PiP leg on the board,
+    gst::init().expect("GStreamer initializes for the caps fixture");
+    let overrides = Overrides {
+        resolution: Some(Resolution::P2160),
+        framerate: Some(Framerate::F5994),
+        ..Overrides::default()
+    };
+    let session_rate = Framerate::F5994.fraction();
+
+    // When the two composition legs and the program pin derive their caps,
+    let primary = composition_caps(&overrides, COMPOSITOR_PIXEL_FORMAT);
+    let secondary = composition_secondary_caps(&overrides);
+    let program = pinned_program_caps(&composition_tail_for(&overrides));
+
+    // Then the primary and the program pin still carry the session's exact rate:
+    // the primary drives the canonical output timeline, and an unpinned aggregator
+    // src pad fixates to its pad-template minimum and reaches the encoder as one.
+    assert!(
+        primary.contains(&format!("framerate={session_rate},")),
+        "{primary}"
+    );
+    assert_eq!(program, primary);
+
+    // And the secondary asks for the session GEOMETRY but an OPEN rate, so its own
+    // v4l2/libuvc negotiation settles on whatever the device can actually produce.
+    assert!(secondary.contains("width=3840,height=2160"), "{secondary}");
+    assert!(
+        !secondary.contains(&format!("framerate={session_rate}")),
+        "{secondary}"
+    );
+    assert!(
+        secondary.contains(&format!("framerate={SECONDARY_FRAMERATE_RANGE}")),
+        "{secondary}"
+    );
+
+    // And GStreamer reads that as a real fraction RANGE spanning both a 30 fps
+    // secondary and the 59.94 fps primary — a malformed range would parse as a
+    // plain string field and silently constrain nothing.
+    let caps = secondary
+        .parse::<gst::Caps>()
+        .expect("secondary caps parse as real GStreamer caps");
+    let field = caps
+        .structure(0)
+        .expect("secondary caps structure")
+        .value("framerate")
+        .expect("secondary framerate field")
+        .get::<gst::FractionRange>()
+        .expect("secondary framerate is a fraction range");
+    assert!(field.min() <= gst::Fraction::new(30, 1));
+    assert!(field.max() >= gst::Fraction::new(60000, 1001));
 }

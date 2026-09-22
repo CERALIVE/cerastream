@@ -9,9 +9,9 @@ use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::CompositionConfig;
 
 use super::{
-    composition_caps, composition_capture_unavailable, CompositionInputs, CompositionSelection,
-    CompositionSession, COMPOSITOR_PIXEL_FORMAT, PRIMARY_PAD_INDEX, SECONDARY_PAD_INDEX,
-    SECONDARY_PIXEL_FORMAT,
+    composition_caps, composition_capture_unavailable, composition_secondary_caps,
+    CompositionInputs, CompositionSelection, CompositionSession, COMPOSITOR_PIXEL_FORMAT,
+    PRIMARY_PAD_INDEX, SECONDARY_PAD_INDEX,
 };
 use crate::engine::capture::resolve::active_capture_kind;
 use crate::engine::capture::{
@@ -35,7 +35,7 @@ impl Engine {
         input_mode: Option<CaptureFamily>,
     ) -> Result<CompositionInputs, EngineError> {
         let primary_caps = composition_caps(&resolved.overrides, COMPOSITOR_PIXEL_FORMAT);
-        let secondary_caps = composition_caps(&resolved.overrides, SECONDARY_PIXEL_FORMAT);
+        let secondary_caps = composition_secondary_caps(&resolved.overrides);
         let primary_build = CaptureLegBuild {
             out_caps: &primary_caps,
             intent: resolved.intent,

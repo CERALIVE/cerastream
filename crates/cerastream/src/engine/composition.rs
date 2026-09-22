@@ -163,11 +163,39 @@ impl CompositionSession {
     }
 }
 
+pub(super) const SECONDARY_FRAMERATE_RANGE: &str = "(fraction)[1/1,120/1]";
+
+/// The PRIMARY leg's caps, and — byte-identically — the pinned compositor output.
+///
+/// The framerate is the session's exact configured rate: the primary drives the
+/// composition's canonical output timeline, and the pin on `rgacompositor`'s src
+/// pad is what stops `GstVideoAggregator` fixating to its pad-template minimum
+/// (see `AGENTS.md` "THE COMPOSITOR'S OUTPUT IS PINNED"). Neither may float.
 pub(crate) fn composition_caps(overrides: &Overrides, format: &str) -> String {
     let (width, height) = overrides.resolution.map_or((640, 480), Resolution::dims);
     let framerate = overrides.framerate.map_or("30/1", Framerate::fraction);
     format!(
         "video/x-raw(memory:DMABuf),format={format},width={width},height={height},framerate={framerate},interlace-mode=progressive"
+    )
+}
+
+/// The SECONDARY leg's caps: the session geometry, but an OPEN framerate range.
+///
+/// Pinning the overlay to the session's exact rate asks the secondary's own
+/// capture negotiation for a rate the physical device may have no mode for at
+/// any resolution — a webcam whose raw family caps at 30 fps cannot answer a
+/// 59.94 fps request, so the leg fails `negotiation_failed` and the PiP never
+/// opens. Board-bisected on the OPi: the secondary opens fine at 2160p×30 and
+/// even upscales, and fails identically at 1080p×59.94 and 2160p×59.94, so
+/// framerate — not resolution — is the sole discriminator.
+///
+/// Interleaving a slower overlay into the primary's timeline is
+/// `GstVideoAggregator`'s own designed job, and `rgacompositor` overrides none
+/// of the per-pad rate selection or aggregate-loop timing that does it.
+pub(super) fn composition_secondary_caps(overrides: &Overrides) -> String {
+    let (width, height) = overrides.resolution.map_or((640, 480), Resolution::dims);
+    format!(
+        "video/x-raw(memory:DMABuf),format={SECONDARY_PIXEL_FORMAT},width={width},height={height},framerate={SECONDARY_FRAMERATE_RANGE},interlace-mode=progressive"
     )
 }
 
