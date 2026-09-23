@@ -177,23 +177,25 @@ exercise ordered capture status, real appsink frame production, active identity,
 degraded roster, event-bus absence of internal `config-change`, and watchdog
 health across bus/registry/source-change loss, returns, slow-lane recovery,
 composition, passthrough, adaptation, safe harbor and transport loss. The
-composition floor is a real host `fallbackswitch` with a synthetic black source
-feeding a stand-in for the RK3588 compositor; the compressed UVC source in the
-passthrough rows is host-encoded, not a real USB device. An all-links-down row
-proves the in-graph standby switch needs no transport reconnect or rebuild;
-it does not claim indefinite watchdog health when no media can be delivered.
-The timeout row checks watchdog health only after retained retirement completes.
-No board or physical-camera acceptance is inferred.
+compositor is a real host `fallbackswitch` standing in for the RK3588
+compositor; the compressed UVC source in the passthrough rows is host-encoded,
+not a real USB device. An all-links-down row proves the in-graph standby switch
+needs no transport reconnect or rebuild; it does not claim indefinite watchdog
+health when no media can be delivered. The timeout row checks watchdog health
+only after retained retirement completes. No board or physical-camera
+acceptance is inferred.
 
-Three integration defects were exposed and corrected at their owners. An absent
-composition secondary was listed as degraded while `capture.state` remained
-`normal`; it now reports `degraded`. An attributed primary-leg bus error in a
-composition with the black floor took the old compositor-down path, bypassing
-the floor's suspension timer; it now records the floor active, while a genuine
-compositor-origin refusal and no-floor legacy sessions retain the down latch.
-An active passthrough source omitted `capture` altogether; it now reports
-`normal` with its actual input id until the internal Suspend replaces it with
-the transcode standby session. No wire shape or operator config event changed.
+Three integration defects were exposed and corrected at their owners, at the
+time this paragraph was written. An absent composition secondary was listed as
+degraded while `capture.state` remained `normal`; it now reports `degraded`.
+An attributed primary-leg bus error in a composition bypassed the down latch
+via a separate code path that then existed for the (since-reverted) black
+floor; it now takes the same `fault_composition` handler every other
+primary-loss trigger does — see §11's 2026-09-23 (todo 17) supersession note
+for why that floor no longer exists. An active passthrough source omitted
+`capture` altogether; it now reports `normal` with its actual input id until
+the internal Suspend replaces it with the transcode standby session. No wire
+shape or operator config event changed.
 
 **2026-09-23 integration supersession.** The historical preparation description
 below records the pure planner stage. The loss paths, the live rebind recovery
@@ -613,13 +615,15 @@ amendments. Several are **amended 2026-09-23** by the capture-failover effort
   and pattern-fill behavior are untouched; degrade reuses the existing fallback,
   it does not add compositing, PiP, or any new switch mode.
   **Amended 2026-09-23:** the switch engine and `fallbackswitch` are still
-  untouched, but three additions sit on top of them. A transcode switching
-  session always builds one passive BLACK standby leg beside `a`/`b` (§9); a
-  composition session always builds an in-graph black floor behind the
-  compositor's primary pad (§11); and composition can SUSPEND to a
-  secondary-only switching session and RESUME to PiP (§11). None of these is a
-  new switch mode an operator can select; all three are internal legs or
-  transitions the engine drives itself.
+  untouched, but two additions sit on top of them. A transcode switching
+  session always builds one passive BLACK standby leg beside `a`/`b` (§9); and
+  composition can SUSPEND to a secondary-only switching session and RESUME to
+  PiP (§11). Neither is a new switch mode an operator can select; both are
+  internal legs or transitions the engine drives itself. (A third addition, an
+  in-graph black floor keeping the composition picture non-zero during the
+  suspend grace period, shipped briefly and was reverted at todo 17 — its
+  board-verification row was OWED with no board access; see §11's dated
+  supersession note.)
 - **No change to the only-source-missing failure semantics.** A single missing
   source still yields the typed start error.
   **Amended 2026-09-23:** still true of an operator START (`StartOrigin::Operator`,
@@ -723,8 +727,10 @@ one error per leg plus the compositor's own.
   still honoured, it is simply no longer the only way back.
 - **No change to the only-source or non-composition dispositions.**
   **Superseded 2026-09-23** for the only-source case by §9, and for the
-  composition primary by the floor and suspend of §11. The `CompositionFault`
-  latch of this section is still what a genuine compositor-origin refusal takes.
+  composition primary by the suspend of §11 (an intermediate in-graph black
+  floor design also shipped and was reverted at todo 17; §11's own
+  supersession note has the detail). The `CompositionFault` latch of this
+  section is still what EVERY primary-loss trigger takes, floor or no floor.
 
 ## §9 Standby — the last camera never stops the picture
 
@@ -751,9 +757,10 @@ check, so a `switch-input` to it answers the same refusal as an unknown id), it 
 never ranked as a failover candidate (`rank_failover_candidates` orders it last
 and behind every real camera), and it never counts as a live capture leg.
 
-Composition sessions build no standby leg; their floor is §11's. Passthrough
-sessions have no `legs` at all, so standby is structurally unreachable there
-until §11's passthrough suspend turns the session into a transcode one.
+Composition sessions build no standby leg; their own primary-loss recovery is
+§11's. Passthrough sessions have no `legs` at all, so standby is structurally
+unreachable there until §11's passthrough suspend turns the session into a
+transcode one.
 
 ### One loss policy
 
@@ -923,28 +930,32 @@ to the `change-config` bound and the IPC constant. It publishes capture
 `transition` status, never a `config-change` event, never a KnownGood proposal,
 and never a capture-geometry write.
 
-### Composition: black floor, then suspend, then resume
+### Composition: down latch, then suspend, then resume
 
-Composition has no standby leg. `composition/build.rs::composition_floor_black_leg_spec`
-builds an in-graph black floor behind the compositor's primary pad, so the
-`rgacompositor` always has a `sink_0` frame and §8's aggregator cascade never
-starts. A vanish or an attributed primary-leg bus error records the floor active
-(`capture_rebind.rs::fault_composition_floor`, a sibling of §8's
-`fault_composition`, which is untouched and still what a genuine compositor-origin
-refusal takes). The stream never stops; the picture is black with the PiP
-overlay for `COMPOSITION_SUSPEND_GRACE_MS` (2000 ms). If the primary has not
-rejoined by then, `composition_suspend.rs` requests an internal `Suspend`: a
-switching transcode session on the secondary alone, full-frame. Capture status
-reports `suspension.kind = composition_primary_absent` with `since_ms` and
-`resume_attempts`.
+**Superseded 2026-09-23 (todo 17).** An earlier revision of this section (and
+of the shipped engine) additionally built an in-graph black floor behind the
+compositor's primary pad — `composition/build.rs::composition_floor_black_leg_spec` —
+so the picture stayed black-with-overlay instead of freezing while the primary
+was down. Todo 17's board drill matrix found its board-verification row (R-F)
+unambiguously OWED (no board access at all in this execution), and the plan's
+own FLOOR DECISION RULE requires reverting an OWED-or-failed floor. The floor,
+its black leg, `capture_rebind.rs::fault_composition_floor`, and the a21ec5d
+active-pad-selection fix that followed it are all removed. The paragraphs below
+describe the current, post-revert mechanism.
 
-The known-loss handler explicitly selects the linked black pad after retiring
-the primary, then restores priority-based auto-switch on primary rejoin. Merely
-writing `active-pad` while `auto-switch=true` is ineffective: `fallbackswitch`
-accepts the GObject write but ignores it, and on a same-tick loss of both cameras
-its old active pad can remain selected long enough to freeze the host matrix.
-The 750 ms advancing-frame checkpoint and a direct black-pad assertion pin both
-properties; this is host evidence, not the RK3588 floor drill.
+Composition has no standby leg. A vanish, an attributed primary-leg bus error,
+and a genuine compositor-origin refusal ALL take the SAME handler,
+`capture_rebind.rs::fault_composition`, and latch `CompositionSession::mark_down`
+(the same latch that existed before todo 11 — see §8). With no floor in front
+of it, `rgacompositor`'s `sink_0` genuinely has no frame the instant the
+primary is lost, so §8's aggregator cascade runs and the composition output
+freezes for as long as that latch holds. If the primary has not rejoined
+within `COMPOSITION_SUSPEND_GRACE_MS` (2000 ms, read from
+`CompositionSession::down_since` — the latch's own timestamp,
+`mark_down`'s one net-new piece of state), `composition_suspend.rs` requests
+an internal `Suspend`: a switching transcode session on the secondary alone,
+full-frame. Capture status reports `suspension.kind = composition_primary_absent`
+with `since_ms` and `resume_attempts`.
 
 The primary's identity for resume purposes is `IntentState.intended.input_id`, the
 operator's explicit primary at composition start. When that device is committed
@@ -1003,20 +1014,17 @@ it does not spin.
   black leg. `engine/tests/composition_suspend.rs`, `passthrough_suspend.rs` and
   `rate_adapt.rs` pin each producer's request, dwell, attempt cap and exhaustion
   notice. The matrix drives composition through a host `fallbackswitch` standing
-  in for the compositor with a real black source on its floor, and passthrough
-  through a host-encoded H.264 source. `git diff` against the pre-effort
-  `config_change.rs` test file is empty: the operator transaction's own
-  regression suite is byte-unchanged.
-- **Board-verified: nothing.** `rgacompositor` and `rgaconvert` are not installed
-  on this host, so the floor's real `rgaconvert` leg has never been realized
-  (the realizer substitutes `videoconvert` only under `#[cfg(test)]` when the
-  factory is absent), and no real HDMI primary loss has crossed the floor into a
-  suspend. Todo 17's R-F row (start, floor, rejoin) is OWED, and its floor
-  decision rule (revert the floor commit alone if R-F fails or cannot run) is
-  recorded in the plan, not pre-empted here. The passthrough rows never opened a
-  real USB camera. Nothing here claims a physical camera swap, a real
-  `rgacompositor` refusal, or the encoder's behaviour across a live session
-  replacement.
+  in for the compositor, and passthrough through a host-encoded H.264 source.
+  `git diff` against the pre-effort `config_change.rs` test file is empty: the
+  operator transaction's own regression suite is byte-unchanged.
+- **Board-verified: nothing.** `rgacompositor` is not installed on this host.
+  Todo 17's R-F row (start, floor, rejoin) was found OWED — no board access at
+  all in this execution — which, per the plan's own floor decision rule,
+  required reverting the in-graph black floor (todo 11a) rather than shipping
+  it unverified; see the dated supersession at the top of the previous section.
+  The passthrough rows never opened a real USB camera. Nothing here claims a
+  physical camera swap, a real `rgacompositor` refusal, or the encoder's
+  behaviour across a live session replacement.
 
 ## §12 Backup source modes and retime reporting
 

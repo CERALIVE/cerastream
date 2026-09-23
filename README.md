@@ -14,10 +14,10 @@ picture flicker between sources. Starting a stream with no working camera still
 fails with a typed error; this changes what happens after the stream is up.
 
 The two session modes that have no built-in fallback get one of their own. A
-picture-in-picture composition that loses its main HDMI source selects its black
-floor explicitly when that source is retired, then shows black with the overlay
-for two seconds before streaming the second camera full-frame. The main source
-reclaims PiP after it is back and stable. A same-codec
+picture-in-picture composition that loses its main HDMI source freezes its
+output for up to two seconds (the compositor genuinely has no primary frame
+during that window), then streams the second camera full-frame. The main
+source reclaims PiP after it is back and stable. A same-codec
 passthrough session that loses its camera switches to a black transcode session
 and returns to passthrough once the same camera has been stable for three
 seconds. Both are bounded (three attempts, then the fallback stays with a single
@@ -29,8 +29,12 @@ the stream follow the backup's real mode, set `failover_rate_policy: "adapt"`;
 the engine will rebuild at that mode after five seconds on the backup and
 restore your configured mode when your camera returns. Manual switches never
 trigger this. All of it is host-tested against a 29-scenario failure matrix; no
-board has run any of it, and the RK3588 compositor in particular has not been
-exercised with the new floor. See
+board has run any of it. An earlier design kept the composition picture
+black-with-overlay (instead of frozen) during that two-second window through an
+in-graph floor; its board-verification row came back OWED (no board access at
+all) and was reverted per the project's own floor decision rule — see
+[capture-leg resilience §11](docs/notes/capture-leg-resilience.md#11-internal-transitions-and-suspensions).
+See
 [capture-leg resilience §9 to §12](docs/notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
 
 The [capture-failover wire contract](docs/adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes)
@@ -554,13 +558,18 @@ host-verified only: `snps_hdmirx` offers no software signal-loss trigger, so a
 real operator-performed unplug/replug is still the acceptance step. See
 [capture-leg resilience §8](docs/notes/capture-leg-resilience.md).
 
-Since 2026-09-23 the absence itself is covered too. A black floor sits behind
-the compositor's primary input, so the picture goes black with the overlay
-rather than to zero output; after two seconds without the primary the session
-switches to the second camera full-frame, and PiP comes back once the primary
-has been stable for three seconds. A genuine compositor fault still stops the
-composition as before. The floor has only been exercised against a host
-stand-in; the real `rgacompositor` drill is owed. See
+Since 2026-09-23 the absence itself is covered too: after two seconds without
+the primary the session switches to the second camera full-frame, and PiP
+comes back once the primary has been stable for three seconds. During that
+two-second window the compositor genuinely produces zero output (the fault
+above is what it is); a genuine compositor fault still stops the composition
+the same way. **An in-graph black floor that kept the picture non-zero during
+that window was reverted at todo 17** — its board-verification row was OWED
+with no board access at all in this execution, and the project's own floor
+decision rule requires removing an OWED-or-failed floor rather than shipping
+it unverified. Neither the freeze-then-suspend mechanism nor the reverted
+floor has been exercised against a real `rgacompositor`; the host stands in
+with `fallbackswitch`, and that drill is still owed. See
 [capture-leg resilience §11](docs/notes/capture-leg-resilience.md#11-internal-transitions-and-suspensions).
 
 **Same-codec passthrough (Todo 16).** A compressed UVC capture whose codec matches
