@@ -806,6 +806,18 @@ async fn assert_same_id_recovery(initial_active: &str, recovered_state: SourceSt
         DiscoveredDevice::video("Other Capture", "peer"),
     ];
     let (engine, _) = streaming_engine(devices.clone());
+    let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let read = Arc::clone(&clock);
+    engine
+        .inner
+        .lock()
+        .session
+        .as_mut()
+        .unwrap()
+        .rebind
+        .as_mut()
+        .unwrap()
+        .test_clock = Some(Arc::new(move || *read.lock().unwrap()));
     engine
         .switch_input(SwitchInputParams {
             input_id: initial_active.into(),
@@ -829,6 +841,10 @@ async fn assert_same_id_recovery(initial_active: &str, recovered_state: SourceSt
     // When the same device ID returns through the production rebind tick.
     *engine.device_registry.lock().unwrap() = registry(devices);
     engine.capture_rebind_tick();
+    if initial_active == "usb" {
+        *clock.lock().unwrap() += Duration::from_millis(3000);
+        engine.capture_rebind_tick();
+    }
     let recovered = engine.list_switch_targets().await.unwrap();
     let (status, state) = {
         let inner = engine.inner.lock();
@@ -972,9 +988,9 @@ fn rejected_recovery_transition_keeps_the_leg_degraded_without_success_notices()
                 .rebind
                 .as_ref()
                 .unwrap()
-                .attempts
+                .lanes
                 .get("usb")
-                .copied(),
+                .map(|lane| lane.fast_attempts),
         )
     };
     let notices = drain_error_reasons(&mut rx);

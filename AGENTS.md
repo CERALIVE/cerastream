@@ -1,12 +1,13 @@
 # cerastream
 
-**Capture-failover pure policy [PARTIAL].** `engine/capture_resilience/loss_policy.rs`
-plans bus/vanish/source-change dispositions from real capture legs, with standby
-for the last switching camera; `recovery_lanes.rs` plans five fast probes, then
-2/4/8/16/30-second retries, replug reset, re-promotion dwell, dedupe and ranked
-capture-only fallback. `StartOrigin::Operator` preserves the existing fatal
-zero-playable-camera start; `Internal` plans standby instead. These decisions are
-host-tested but not connected to the running loss/rebind paths yet. See
+**Capture-failover recovery [PARTIAL].** Bus errors, vanish and HDMI source change
+share the loss policy; the last switching camera enters black standby. The live
+three-phase rebind tick uses five fast probes then 2/4/8/16/30/30-second slow
+retries, deduplicates jobs, resets only on a genuine registry add outside the
+three-second self-release window, and waits three stable seconds before restoring
+the operator's intended camera. Exiting standby on a rejoin remains immediate.
+`StartOrigin::Operator` keeps fatal zero-playable-camera starts; the pure
+`Internal` standby-start plan is not wired yet. Host tests do not qualify a board. See
 [`capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md#capture-failover-policy-preparation).
 
 **Capture-failover IPC contract [PARTIAL].** Schema `0.21.0` / prepared bindings

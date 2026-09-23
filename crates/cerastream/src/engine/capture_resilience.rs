@@ -147,10 +147,9 @@ pub(crate) struct RebindActions {
     pub teardown: Vec<String>,
 }
 
-/// The bounded per-device rebind attempt budget: a device that returns but fails
-/// to reach readiness this many times is left degraded until the next genuine
-/// hotplug add, so a device flapping on the edge of readiness cannot spin the
-/// supervision loop.
+/// Five immediate attempts precede the slow recovery lane. A genuine hotplug add
+/// outside our own release window resets the lane; deduplicated rejoins then
+/// wait for stable re-promotion (except immediate standby exit).
 pub(crate) const REBIND_ATTEMPT_BUDGET: u32 = 5;
 
 /// Reconcile the session's capture legs against the live registry for one tick:
@@ -233,11 +232,11 @@ pub(crate) fn match_renumbered_returns(
     degraded_ids: &[String],
     present: &[(String, Option<String>)],
     identity_of: impl Fn(&str) -> Option<String>,
-    attempts: impl Fn(&str) -> u32,
+    probe_due: impl Fn(&str) -> bool,
 ) -> Vec<RenumberedReturn> {
     let mut out = Vec::new();
     for degraded_id in degraded_ids {
-        if attempts(degraded_id) >= REBIND_ATTEMPT_BUDGET {
+        if !probe_due(degraded_id) {
             continue;
         }
         let Some(want) = identity_of(degraded_id) else {
@@ -267,24 +266,23 @@ pub(crate) struct Rejoin {
     pub cleared_degraded_id: Option<String>,
 }
 
-/// Plan every degraded leg's re-splice for one tick: same-id returns (present and
-/// under budget) plus renumbered returns (matched by reboot-stable identity).
+/// Plan every due degraded leg's re-splice: same-id and stable-identity returns.
 pub(crate) fn plan_rejoins(
     degraded_ids: &[String],
     present: &[(String, Option<String>)],
     identity_of: impl Fn(&str) -> Option<String>,
-    attempts: impl Fn(&str) -> u32,
+    probe_due: impl Fn(&str) -> bool,
 ) -> Vec<Rejoin> {
     let mut out: Vec<Rejoin> = degraded_ids
         .iter()
         .filter(|id| present.iter().any(|(pid, _)| pid == *id))
-        .filter(|id| attempts(id) < REBIND_ATTEMPT_BUDGET)
+        .filter(|id| probe_due(id))
         .map(|id| Rejoin {
             present_id: id.clone(),
             cleared_degraded_id: None,
         })
         .collect();
-    for r in match_renumbered_returns(degraded_ids, present, identity_of, attempts) {
+    for r in match_renumbered_returns(degraded_ids, present, identity_of, probe_due) {
         out.push(Rejoin {
             present_id: r.present_id,
             cleared_degraded_id: Some(r.degraded_id),
@@ -332,7 +330,15 @@ impl CaptureRebindCtx {
             source_changes: CaptureRebindCtx::watch_sources(
                 devices.iter().map(|device| (device, &build)),
             ),
-            attempts: BTreeMap::new(),
+            lanes: BTreeMap::new(),
+            previous_present: devices
+                .iter()
+                .map(|device| stable_identity(device).unwrap_or_else(|| device.id.clone()))
+                .collect(),
+            last_self_release: BTreeMap::new(),
+            committed_at: BTreeMap::new(),
+            #[cfg(test)]
+            test_clock: None,
             operator_active,
             identities: ordered.into_iter().collect(),
             degraded_selected: None,
@@ -357,6 +363,10 @@ impl CaptureRebindCtx {
             .iter()
             .map(|(device, _)| (device.id.clone(), stable_identity(device)))
             .collect();
+        let previous_present = routes
+            .iter()
+            .map(|(device, _)| stable_identity(device).unwrap_or_else(|| device.id.clone()))
+            .collect();
         let builds = routes
             .into_iter()
             .map(|(device, build)| (device.id, build))
@@ -364,7 +374,12 @@ impl CaptureRebindCtx {
         Self {
             builds,
             source_changes,
-            attempts: BTreeMap::new(),
+            lanes: BTreeMap::new(),
+            previous_present,
+            last_self_release: BTreeMap::new(),
+            committed_at: BTreeMap::new(),
+            #[cfg(test)]
+            test_clock: None,
             operator_active: None,
             identities,
             degraded_selected: None,
@@ -380,7 +395,9 @@ impl CaptureRebindCtx {
     ) {
         self.builds.remove(old_id);
         self.identities.remove(old_id);
-        self.attempts.remove(old_id);
+        self.lanes.remove(old_id);
+        self.lanes.entry(device.id.clone()).or_default().reset();
+        self.committed_at.remove(old_id);
         self.capture_causes.remove(old_id);
         self.builds.insert(device.id.clone(), build);
         self.identities
@@ -713,7 +730,7 @@ mod tests {
             &["/dev/video1".to_string()],
             &present,
             |id| (id == "/dev/video1").then(|| "usb:19f7:0080".to_string()),
-            |_| 0,
+            |_| true,
         );
         assert_eq!(
             matches,
@@ -731,7 +748,7 @@ mod tests {
             &["/dev/video1".to_string()],
             &present,
             |_| Some("usb:19f7:0080".to_string()),
-            |_| 0,
+            |_| true,
         );
         assert!(matches.is_empty(), "a mismatched stable id is not a return");
     }

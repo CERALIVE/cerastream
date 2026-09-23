@@ -981,3 +981,279 @@ fn unattributable_errors_still_surface_verbatim() {
     }
     teardown_live_session(&engine);
 }
+
+fn recovery_clock(engine: &Engine) -> (Instant, Arc<std::sync::Mutex<Instant>>) {
+    let start = Instant::now();
+    let clock = Arc::new(std::sync::Mutex::new(start));
+    let read = Arc::clone(&clock);
+    engine
+        .inner
+        .lock()
+        .session
+        .as_mut()
+        .expect("session")
+        .rebind
+        .as_mut()
+        .expect("rebind context")
+        .test_clock = Some(Arc::new(move || *read.lock().expect("clock")));
+    (start, clock)
+}
+
+fn tick_at(engine: &Engine, clock: &std::sync::Mutex<Instant>, start: Instant, ms: u64) {
+    *clock.lock().expect("clock") = start + Duration::from_millis(ms);
+    engine.capture_rebind_tick();
+}
+
+fn recovery_stream() -> Engine {
+    let chosen = camera("chosen", "image/jpeg", Resolution::P2160, "60000/1001");
+    let backup = camera("backup", "image/jpeg", Resolution::P2160, "60000/1001");
+    let (engine, _) = streaming(vec![chosen, backup], "chosen");
+    engine
+}
+
+fn fail_chosen_and_record(
+    engine: &Engine,
+    start: Instant,
+    clock: &Arc<std::sync::Mutex<Instant>>,
+) -> Arc<std::sync::Mutex<Vec<u64>>> {
+    let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&times);
+    let read_clock = Arc::clone(clock);
+    engine.set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+        if id == "chosen" {
+            recorded.lock().expect("probe times").push(
+                read_clock
+                    .lock()
+                    .expect("clock")
+                    .duration_since(start)
+                    .as_millis()
+                    .try_into()
+                    .expect("small offset"),
+            );
+            Ok(None)
+        } else {
+            super::capture_resilience_tests::realize_fake_playable(pipeline, switch, id, index)
+                .map(Some)
+        }
+    }));
+    let mut inner = engine.inner.lock();
+    let session = inner.session.as_mut().expect("session");
+    session.degrade_capture_leg("chosen");
+    session.repoint_active_to_first_leg();
+    assert_eq!(*clock.lock().expect("clock"), start);
+    times
+}
+
+#[test]
+fn an_exhausted_camera_moves_to_the_slow_lane_instead_of_being_abandoned() {
+    let engine = recovery_stream();
+    let (start, clock) = recovery_clock(&engine);
+    let times = fail_chosen_and_record(&engine, start, &clock);
+
+    for _ in 0..5 {
+        tick_at(&engine, &clock, start, 0);
+    }
+    for due in [2000, 6000, 14000, 30000, 60000, 90000] {
+        tick_at(&engine, &clock, start, due - 1);
+        tick_at(&engine, &clock, start, due);
+    }
+    assert_eq!(
+        *times.lock().unwrap(),
+        [0, 0, 0, 0, 0, 2000, 6000, 14000, 30000, 60000, 90000]
+    );
+    teardown_live_session(&engine);
+}
+
+#[test]
+fn a_real_replug_resets_the_lane_and_rejoins() {
+    let engine = recovery_stream();
+    let (start, clock) = recovery_clock(&engine);
+    let times = fail_chosen_and_record(&engine, start, &clock);
+    for _ in 0..5 {
+        tick_at(&engine, &clock, start, 0);
+    }
+    *engine.device_registry.lock().unwrap() = registry(vec![camera(
+        "backup",
+        "image/jpeg",
+        Resolution::P2160,
+        "60000/1001",
+    )]);
+    tick_at(&engine, &clock, start, 1000);
+    *engine.device_registry.lock().unwrap() = registry(vec![
+        camera("chosen", "image/jpeg", Resolution::P2160, "60000/1001"),
+        camera("backup", "image/jpeg", Resolution::P2160, "60000/1001"),
+    ]);
+    tick_at(&engine, &clock, start, 4000);
+    assert_eq!(times.lock().unwrap().len(), 6);
+    engine.set_test_leg_realizer(Arc::new(|pipeline, switch, id, index| {
+        super::capture_resilience_tests::realize_fake_playable(pipeline, switch, id, index)
+            .map(Some)
+    }));
+    tick_at(&engine, &clock, start, 4001);
+    assert!(engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .legs
+        .iter()
+        .any(|l| l.id == "chosen"));
+    teardown_live_session(&engine);
+}
+
+#[test]
+fn a_libuvc_self_release_does_not_reset_the_lane() {
+    let engine = recovery_stream();
+    let (start, clock) = recovery_clock(&engine);
+    let times = fail_chosen_and_record(&engine, start, &clock);
+    for _ in 0..5 {
+        tick_at(&engine, &clock, start, 0);
+    }
+    let backup = camera("backup", "image/jpeg", Resolution::P2160, "60000/1001");
+    let chosen = camera("chosen", "image/jpeg", Resolution::P2160, "60000/1001");
+    for due in [2000, 6000, 14000, 30000, 60000] {
+        tick_at(&engine, &clock, start, due);
+        *engine.device_registry.lock().unwrap() = registry(vec![backup.clone()]);
+        tick_at(&engine, &clock, start, due + 100);
+        *engine.device_registry.lock().unwrap() = registry(vec![chosen.clone(), backup.clone()]);
+        tick_at(&engine, &clock, start, due + 200);
+    }
+    assert_eq!(
+        *times.lock().unwrap(),
+        [0, 0, 0, 0, 0, 2000, 6000, 14000, 30000, 60000]
+    );
+    teardown_live_session(&engine);
+}
+
+#[test]
+fn two_degraded_ids_sharing_one_camera_produce_one_rejoin() {
+    let engine = recovery_stream();
+    let (start, clock) = recovery_clock(&engine);
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.degrade_capture_leg("chosen");
+        session.repoint_active_to_first_leg();
+        session.degraded_inputs.push("alias".into());
+        let ctx = session.rebind.as_mut().unwrap();
+        let build = ctx.builds.get("chosen").unwrap().clone();
+        ctx.builds.insert("alias".into(), build);
+        let target = session.capture_targets.get("chosen").unwrap().clone();
+        session.capture_targets.insert("alias".into(), target);
+    }
+    let mut returned = camera("returned", "image/jpeg", Resolution::P2160, "60000/1001");
+    returned.platform_hints.vendor_id = Some("camera".into());
+    returned.platform_hints.product_id = Some("camera".into());
+    let stable = cerastream_core::sources::stable_identity(&returned);
+    {
+        let mut inner = engine.inner.lock();
+        let identities = &mut inner
+            .session
+            .as_mut()
+            .unwrap()
+            .rebind
+            .as_mut()
+            .unwrap()
+            .identities;
+        identities.insert("chosen".into(), stable.clone());
+        identities.insert("alias".into(), stable);
+    }
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = Arc::clone(&probes);
+    engine.set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+        if id == "returned" {
+            calls.fetch_add(1, Ordering::Relaxed);
+        }
+        super::capture_resilience_tests::realize_fake_playable(pipeline, switch, id, index)
+            .map(Some)
+    }));
+    *engine.device_registry.lock().unwrap() = registry(vec![
+        returned,
+        camera("backup", "image/jpeg", Resolution::P2160, "60000/1001"),
+    ]);
+    tick_at(&engine, &clock, start, 0);
+    assert_eq!(probes.load(Ordering::Relaxed), 1);
+    teardown_live_session(&engine);
+}
+
+#[test]
+fn a_flapping_intended_camera_is_not_promoted_until_stable_for_3s() {
+    let engine = recovery_stream();
+    let (start, clock) = recovery_clock(&engine);
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.degrade_capture_leg("chosen");
+        session.repoint_active_to_first_leg();
+    }
+    tick_at(&engine, &clock, start, 0);
+    tick_at(&engine, &clock, start, 2999);
+    assert_eq!(
+        engine.inner.lock().session.as_ref().unwrap().active,
+        "backup"
+    );
+    engine
+        .inner
+        .lock()
+        .session
+        .as_mut()
+        .unwrap()
+        .degrade_capture_leg("chosen");
+    tick_at(&engine, &clock, start, 3000);
+    tick_at(&engine, &clock, start, 5999);
+    assert_eq!(
+        engine.inner.lock().session.as_ref().unwrap().active,
+        "backup"
+    );
+    tick_at(&engine, &clock, start, 6000);
+    assert_eq!(
+        engine.inner.lock().session.as_ref().unwrap().active,
+        "chosen"
+    );
+    teardown_live_session(&engine);
+}
+
+#[test]
+fn a_stable_intended_camera_is_promoted_after_the_dwell() {
+    let engine = recovery_stream();
+    let (start, clock) = recovery_clock(&engine);
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.degrade_capture_leg("chosen");
+        session.repoint_active_to_first_leg();
+    }
+    tick_at(&engine, &clock, start, 0);
+    tick_at(&engine, &clock, start, 2999);
+    assert_eq!(
+        engine.inner.lock().session.as_ref().unwrap().active,
+        "backup"
+    );
+    tick_at(&engine, &clock, start, 3000);
+    assert_eq!(
+        engine.inner.lock().session.as_ref().unwrap().active,
+        "chosen"
+    );
+    teardown_live_session(&engine);
+}
+
+#[test]
+fn standby_exit_is_immediate() {
+    let cam = camera("chosen", "image/jpeg", Resolution::P2160, "60000/1001");
+    let (engine, _) = streaming(vec![cam], "chosen");
+    let (start, clock) = recovery_clock(&engine);
+    engine
+        .inner
+        .lock()
+        .session
+        .as_mut()
+        .unwrap()
+        .enter_standby("chosen", None);
+    tick_at(&engine, &clock, start, 0);
+    assert_eq!(
+        engine.inner.lock().session.as_ref().unwrap().active,
+        "chosen"
+    );
+    teardown_live_session(&engine);
+}

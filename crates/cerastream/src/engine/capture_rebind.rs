@@ -1,12 +1,12 @@
 //! Mid-stream capture-leg rebind (Todo 35, L6): the run-loop tick that reconciles
 //! the live session's capture legs against the hotplug `DeviceRegistry` — tearing
 //! down a leg whose device vanished and re-splicing a degraded device that
-//! returned, under a bounded attempt budget. It reuses the SAME device-monitor
+//! returned, under bounded slow-lane retries. It reuses the SAME device-monitor
 //! stream `list-devices` and the audio meter consume; there is no parallel
 //! hotplug mechanism. `docs/notes/capture-leg-resilience.md` records the policy.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
@@ -24,6 +24,9 @@ use super::capture::{
 };
 use super::capture_resilience::loss_policy::{
     plan_capture_loss, LossDisposition, LossTrigger, SessionShape,
+};
+use super::capture_resilience::recovery_lanes::{
+    dedupe_rejoins, repromote_due, should_reset_on_added, RecoveryLane,
 };
 use super::capture_resilience::{
     capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice, plan_capture_start,
@@ -75,11 +78,16 @@ pub(super) enum ProbedCaptureLeg {
 
 /// The owned build context a capture-leg transcode session keeps so the rebind can
 /// re-splice a returned device's leg with the same parameters the start used, plus
-/// the per-device attempt counter that bounds the rebind loop.
+/// the per-device recovery lane that bounds the rebind loop.
 pub(crate) struct CaptureRebindCtx {
     pub source_changes: BTreeMap<String, super::capture::hdmirx::node::SourceChanges>,
     pub builds: BTreeMap<String, OwnedCaptureLegBuild>,
-    pub attempts: BTreeMap<String, u32>,
+    pub lanes: BTreeMap<String, RecoveryLane>,
+    pub previous_present: BTreeSet<String>,
+    pub last_self_release: BTreeMap<String, Instant>,
+    pub committed_at: BTreeMap<String, Instant>,
+    #[cfg(test)]
+    pub test_clock: Option<std::sync::Arc<dyn Fn() -> Instant + Send + Sync>>,
     /// The operator's intended active source (Todo 36), distinct from the CURRENT
     /// active leg (a fallback after a degrade): the re-promotion target.
     pub operator_active: Option<ActiveIntent>,
@@ -92,8 +100,42 @@ pub(crate) struct CaptureRebindCtx {
     pub capture_causes: BTreeMap<String, CaptureCause>,
 }
 
-#[cfg(test)]
 impl CaptureRebindCtx {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.test_clock {
+            return clock();
+        }
+        Instant::now()
+    }
+
+    fn record_self_release(&mut self, id: &str) {
+        let key = self
+            .identities
+            .get(id)
+            .and_then(Clone::clone)
+            .unwrap_or_else(|| id.to_string());
+        self.last_self_release.insert(key, self.now());
+    }
+
+    fn observe_present(&mut self, registry: &[DiscoveredDevice], now: Instant) {
+        let present: BTreeSet<String> = registry
+            .iter()
+            .map(|device| stable_identity(device).unwrap_or_else(|| device.id.clone()))
+            .collect();
+        for added in present.difference(&self.previous_present) {
+            if should_reset_on_added(now, self.last_self_release.get(added).copied()) {
+                for (id, identity) in &self.identities {
+                    if identity.as_deref().unwrap_or(id) == added {
+                        self.lanes.entry(id.clone()).or_default().reset();
+                    }
+                }
+            }
+        }
+        self.previous_present = present;
+    }
+
+    #[cfg(test)]
     /// A minimal context carrying only the start-policy record, for tests that
     /// drive the start notices on a fake session.
     pub(crate) fn fake_degraded_selected(id: &str) -> Self {
@@ -102,7 +144,11 @@ impl CaptureRebindCtx {
         Self {
             source_changes: BTreeMap::new(),
             builds: BTreeMap::new(),
-            attempts: BTreeMap::new(),
+            lanes: BTreeMap::new(),
+            previous_present: BTreeSet::new(),
+            last_self_release: BTreeMap::new(),
+            committed_at: BTreeMap::new(),
+            test_clock: None,
             operator_active: None,
             identities: BTreeMap::new(),
             degraded_selected: Some(id.to_string()),
@@ -200,7 +246,7 @@ impl Session {
         if self.legs.iter().any(|leg| leg.id == secondary) {
             self.degrade_capture_leg(&secondary);
             if let Some(ctx) = self.rebind.as_mut() {
-                ctx.attempts.remove(&secondary);
+                ctx.lanes.entry(secondary).or_default().reset();
             }
         }
     }
@@ -225,6 +271,10 @@ impl Session {
             let _ = self.pipeline.remove(element);
         }
         let _ = self.switch_engine.source_lost(id);
+        if let Some(ctx) = self.rebind.as_mut() {
+            ctx.record_self_release(id);
+            ctx.committed_at.remove(id);
+        }
     }
 }
 
@@ -415,7 +465,7 @@ impl Engine {
     /// Reconcile the live session's capture legs against the hotplug registry:
     /// tear down a leg whose device vanished (degrade + fail over to the remaining
     /// legs / pattern fill) and re-splice a degraded device that returned and
-    /// probes playable, bounded by the per-device attempt budget. Idle/passthrough/
+    /// probes playable, paced by the per-device recovery lane. Idle/passthrough/
     /// test-pattern sessions (no rebind context) are a no-op. Driven from `run.rs`.
     ///
     /// The lock is held for the DECISIONS only. Each rejoin's probe waits up to
@@ -454,7 +504,16 @@ impl Engine {
             if session.rebind.is_none() {
                 return (notices, work);
             }
+            let now = session
+                .rebind
+                .as_ref()
+                .map(CaptureRebindCtx::now)
+                .unwrap_or_else(Instant::now);
             notices.extend(session.reconcile_source_changes());
+
+            if let Some(ctx) = session.rebind.as_mut() {
+                ctx.observe_present(&registry, now);
+            }
 
             // A libuvc-driven leg detaches the kernel driver, so its device is
             // absent from the v4l2 registry for as long as the leg holds it.
@@ -513,18 +572,29 @@ impl Engine {
                 .iter()
                 .map(|d| (d.id.clone(), stable_identity(d)))
                 .collect();
-            let rejoins = plan_rejoins(
+            for device in &present {
+                if session.maybe_promote_operator_active(device, now) {
+                    notices.push(capture_promoted_notice(&device.id));
+                    break;
+                }
+            }
+            let rejoins = dedupe_rejoins(plan_rejoins(
                 &session.degraded_inputs,
                 &present_identity,
                 |id| session.remembered_identity(id),
-                |id| session.rebind_attempts(id),
-            );
+                |id| {
+                    session
+                        .rebind
+                        .as_ref()
+                        .is_none_or(|ctx| ctx.lanes.get(id).is_none_or(|lane| lane.probe_due(now)))
+                },
+            ));
             for rj in &rejoins {
                 let Some(device) = present.iter().find(|d| d.id == rj.present_id) else {
                     continue;
                 };
-                if let Some(stale) = &rj.cleared_degraded_id {
-                    session.degraded_inputs.retain(|d| d != stale);
+                if session.legs.iter().any(|leg| leg.id == device.id) {
+                    continue;
                 }
                 let route_id = rj
                     .cleared_degraded_id
@@ -609,7 +679,19 @@ impl Engine {
             &job.device,
             job.index,
             REBIND_PROBE_TIMEOUT,
-        )?;
+        );
+        {
+            let mut inner = self.inner.lock();
+            if let Some(ctx) = inner
+                .session
+                .as_mut()
+                .filter(|session| session.session_id == job.session_id)
+                .and_then(|session| session.rebind.as_mut())
+            {
+                ctx.record_self_release(&job.route_id);
+            }
+        }
+        let outcome = outcome?;
         if let ProbedCaptureLeg::Playable(leg) = &outcome {
             for element in &leg.elements {
                 let _ = element.sync_state_with_parent();
@@ -642,7 +724,11 @@ impl Engine {
         };
         let Some(leg) = leg else {
             if let Some(ctx) = session.rebind.as_mut() {
-                *ctx.attempts.entry(job.route_id.clone()).or_insert(0) += 1;
+                let now = ctx.now();
+                ctx.lanes
+                    .entry(job.route_id.clone())
+                    .or_default()
+                    .on_failed_probe(now);
             }
             return notices;
         };
@@ -656,7 +742,11 @@ impl Engine {
         {
             eprintln!("capture rebind FSM refused '{}': {error}", job.device.id);
             if let Some(ctx) = session.rebind.as_mut() {
-                *ctx.attempts.entry(job.route_id.clone()).or_insert(0) += 1;
+                let now = ctx.now();
+                ctx.lanes
+                    .entry(job.route_id.clone())
+                    .or_default()
+                    .on_failed_probe(now);
             }
             drop(inner);
             discard_realized_leg(&job.pipeline, &job.target, Some(leg));
@@ -676,8 +766,10 @@ impl Engine {
         session.degraded_inputs.retain(|d| d != &job.device.id);
         session.degraded_inputs.retain(|d| d != &job.route_id);
         if let Some(ctx) = session.rebind.as_mut() {
+            let now = ctx.now();
+            ctx.committed_at.insert(job.device.id.clone(), now);
             if job.route_id == job.device.id {
-                ctx.attempts.remove(&job.device.id);
+                ctx.lanes.entry(job.device.id.clone()).or_default().reset();
                 ctx.capture_causes.remove(&job.device.id);
                 ctx.identities
                     .insert(job.device.id.clone(), stable_identity(&job.device));
@@ -712,7 +804,14 @@ impl Engine {
                 let promoted = session.active.clone();
                 notices.push(capture_promoted_notice(&promoted));
             }
-        } else if session.maybe_promote_operator_active(&job.device) {
+        } else if session.maybe_promote_operator_active(
+            &job.device,
+            session
+                .rebind
+                .as_ref()
+                .map(CaptureRebindCtx::now)
+                .unwrap_or_else(Instant::now),
+        ) {
             notices.push(capture_promoted_notice(&job.device.id));
         }
         notices
@@ -808,12 +907,20 @@ impl Session {
 
     /// Re-promote a rejoined `device` to active when it is the operator's intended
     /// source (matched by stable identity); no-op if already active or switched away.
-    fn maybe_promote_operator_active(&mut self, device: &DiscoveredDevice) -> bool {
+    fn maybe_promote_operator_active(&mut self, device: &DiscoveredDevice, now: Instant) -> bool {
         let Some(intent) = self.rebind.as_ref().and_then(|c| c.operator_active.clone()) else {
             return false;
         };
         let sid = stable_identity(device);
         if self.active == device.id || !intent.matches(&device.id, sid.as_deref()) {
+            return false;
+        }
+        if !self
+            .rebind
+            .as_ref()
+            .and_then(|ctx| ctx.committed_at.get(&device.id))
+            .is_some_and(|committed| repromote_due(*committed, now))
+        {
             return false;
         }
         if !self.set_active_leg(&device.id) {
@@ -834,13 +941,5 @@ impl Session {
             .as_ref()
             .and_then(|c| c.identities.get(id).cloned())
             .flatten()
-    }
-
-    /// The per-device rebind attempt count so far (0 when none/no ctx).
-    fn rebind_attempts(&self, id: &str) -> u32 {
-        self.rebind
-            .as_ref()
-            .and_then(|c| c.attempts.get(id).copied())
-            .unwrap_or(0)
     }
 }

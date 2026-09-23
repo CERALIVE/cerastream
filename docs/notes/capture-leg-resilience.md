@@ -100,6 +100,22 @@ strips an unknown optional sibling. Never parse the human message for a cause.
 
 ### Capture-failover policy preparation [PARTIAL]
 
+**2026-09-23 integration supersession.** The historical preparation description
+below records the pure planner stage. The loss paths and the live rebind recovery
+lanes are now wired; only the internal-start/transition half remains unwired.
+The three-phase tick snapshots under `inner`, probes outside it, and commits under
+a session-generation check. Five failed immediate probes schedule retries after
+2/4/8/16/30/30… seconds, rather than abandoning that camera. Only a registry
+absent→present edge resets its lane, and an add within three seconds of our own
+leg or throwaway-probe release is ignored: libuvc detaches `uvcvideo` itself, so
+its returning node is not proof of a physical replug. Routes with the same present
+device produce one job. An intended camera rejoined while another camera is active
+stays non-active for three stable seconds after commit; another degrade restarts
+that dwell. A rejoin while on standby exits standby immediately. Operator starts
+with zero playable cameras still fail typed. These are fake-clock host results,
+not new board evidence. The older permanent-abandonment statements in §3, §6,
+and the HDMI source-change discussion are historical pre-integration behavior.
+
 The pure `capture_resilience/loss_policy.rs` planner now classifies bus errors,
 registry vanish and HDMI source change by the same rule: an attributed switching
 leg with another live real camera degrades; the last live real camera enters

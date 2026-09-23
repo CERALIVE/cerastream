@@ -1,8 +1,10 @@
 # cerastream
 
-Capture-failover policy is [PARTIAL]: pure loss, internal-start and recovery-lane
-planners are tested, but the live engine still uses its existing loss/rebind paths.
-Operator starts with no playable camera still fail typed. See the
+Capture-failover recovery is [PARTIAL]: the live loss and rebind paths now use
+black standby, deduplicated five-fast-then-slow recovery probes, a guarded genuine
+re-plug reset, and three-second stable re-promotion. Standby exit stays immediate;
+operator starts with no playable camera still fail typed. Internal transitions and
+hardware qualification remain outstanding. See the
 [policy-preparation note](docs/notes/capture-leg-resilience.md#capture-failover-policy-preparation).
 
 The [capture-failover wire contract](docs/adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes)

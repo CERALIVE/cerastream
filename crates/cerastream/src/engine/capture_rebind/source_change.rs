@@ -100,7 +100,7 @@ impl Session {
             // A new signal is a new recovery episode, not another retry of the
             // old signal, regardless of where it lands.
             if let Some(ctx) = self.rebind.as_mut() {
-                ctx.attempts.remove(id);
+                ctx.lanes.entry(id.clone()).or_default().reset();
             }
             match disposition {
                 LossDisposition::EnterStandby => {
