@@ -27,30 +27,12 @@ use cerastream_core::switching::SwitchEngine;
 mod build;
 mod live;
 #[cfg(test)]
-pub(crate) use build::{build_composition_floor_switch, composition_floor_black_leg_spec};
-#[cfg(test)]
 pub(crate) use live::apply_live_change_with;
 pub(crate) use live::CompositionProperty;
 
 pub(super) const COMPOSITOR_FACTORY: &str = "rgacompositor";
 pub(super) const PRIMARY_PAD_INDEX: u32 = 0;
 pub(super) const SECONDARY_PAD_INDEX: u32 = 1;
-
-/// The in-graph black primary floor (todo 11a): a `fallbackswitch` spliced in
-/// front of the compositor's `sink_0`, so the primary leg's own loss/rejoin
-/// re-splices onto ITS pads instead of the compositor's request pad directly.
-/// See "THE COMPOSITOR'S OUTPUT IS PINNED" in `AGENTS.md` for why an
-/// unconstrained aggregator is dangerous here — the floor changes which
-/// element the primary feeds, never the pinned program geometry downstream.
-pub(super) const COMPOSITION_FLOOR_SWITCH_NAME: &str = "composition_floor_switch";
-/// The floor's black leg's capsfilter — named so tests can find it by
-/// `pipeline.by_name` and assert its caps match the primary's exactly.
-pub(super) const COMPOSITION_FLOOR_BLACK_CAPS_NAME: &str = "composition_floor_black_caps";
-/// The floor's two fixed priorities: the real primary always wins over the
-/// synthetic black leg while both are healthy (`fallbackswitch` auto-switch
-/// semantics — lower priority value is preferred).
-pub(super) const FLOOR_PRIMARY_PRIORITY: usize = 0;
-pub(super) const FLOOR_BLACK_PRIORITY: usize = 1;
 
 /// The accumulator format, shared by the PRIMARY leg's pad caps and the pinned
 /// program output so the two cannot drift apart.
@@ -67,29 +49,18 @@ pub(super) struct CompositionSession {
     pub(super) element: gst::Element,
     pub(super) primary_input_id: String,
     pub(super) secondary_input_id: String,
-    /// Latched when `rgacompositor` refuses a frame or its PRIMARY leg fails.
+    /// `Some(since)` when `rgacompositor` refuses a frame or its PRIMARY leg
+    /// fails; `None` while healthy.
     ///
     /// `gst_aggregator_aggregate_func` answers an `aggregate()` error by calling
     /// `gst_aggregator_pad_set_flushing` on EVERY sink pad
     /// (gstaggregator.c:1540-1551), so each surviving leg then posts its own
     /// `Internal data stream error`. The latch is what tells those consequences
-    /// apart from independent leg failures.
-    ///
-    /// Todo 11: with the in-graph black floor in front of `sink_0`, an ordinary
-    /// primary loss no longer reaches the compositor at all (the floor's
-    /// `auto-switch` already moved it to black), so `down` is set only by a
-    /// GENUINE compositor-origin refusal — see [`Self::floor_active_since`] for
-    /// the floor's own, separate latch.
-    down: bool,
-    /// `Some(since)` while the in-graph black floor (todo 11a) is standing in
-    /// for a lost primary — set the instant `fault_composition` degrades the
-    /// primary leg (the `fallbackswitch` element has ALREADY moved to its black
-    /// pad by the time that disposition is handled; this just records the fact
-    /// for reporting and for `composition_suspend`'s grace timer), cleared the
-    /// instant the primary rejoins. Never implies [`Self::down`]: the whole
-    /// point of the floor is that the compositor keeps receiving frames and
-    /// never refuses one, so the secondary's aggregator pad is never disturbed.
-    floor_active_since: Option<Instant>,
+    /// apart from independent leg failures. The timestamp exists for
+    /// `composition_suspend`'s grace timer: a primary loss that is not
+    /// rejoined within `COMPOSITION_SUSPEND_GRACE_MS` triggers an internal
+    /// transition to a secondary-only stream (see `engine/composition_suspend.rs`).
+    down_since: Option<Instant>,
     config: CompositionConfig,
     #[cfg(test)]
     property_writes: Option<Arc<Mutex<Vec<CompositionProperty>>>>,
@@ -117,8 +88,7 @@ impl CompositionSession {
             element,
             primary_input_id,
             secondary_input_id: config.secondary_input_id.clone(),
-            down: false,
-            floor_active_since: None,
+            down_since: None,
             config,
             #[cfg(test)]
             property_writes: None,
@@ -126,33 +96,28 @@ impl CompositionSession {
     }
 
     pub(super) const fn is_down(&self) -> bool {
-        self.down
+        self.down_since.is_some()
     }
 
-    pub(super) const fn mark_down(&mut self) {
-        self.down = true;
+    pub(super) fn mark_down(&mut self) {
+        self.down_since = Some(Instant::now());
     }
 
     pub(super) const fn mark_up(&mut self) {
-        self.down = false;
+        self.down_since = None;
     }
 
-    pub(super) const fn is_floor_active(&self) -> bool {
-        self.floor_active_since.is_some()
+    /// When the primary/compositor was marked down, for `composition_suspend`'s
+    /// grace timer. `None` while up.
+    pub(super) const fn down_since(&self) -> Option<Instant> {
+        self.down_since
     }
 
-    /// When the floor became active, for `composition_suspend`'s grace timer.
-    /// `None` while the floor is inactive.
-    pub(super) const fn floor_active_since(&self) -> Option<Instant> {
-        self.floor_active_since
-    }
-
-    pub(super) fn mark_floor_active(&mut self, since: Instant) {
-        self.floor_active_since = Some(since);
-    }
-
-    pub(super) const fn mark_floor_inactive(&mut self) {
-        self.floor_active_since = None;
+    /// Test-only seam so a grace-period test can backdate the down latch
+    /// instead of sleeping real wall-clock time.
+    #[cfg(test)]
+    pub(super) fn mark_down_since(&mut self, since: Instant) {
+        self.down_since = Some(since);
     }
 
     #[cfg(test)]
@@ -166,8 +131,7 @@ impl CompositionSession {
             element,
             primary_input_id,
             secondary_input_id: config.secondary_input_id.clone(),
-            down: false,
-            floor_active_since: None,
+            down_since: None,
             config,
             property_writes: Some(property_writes),
         }
@@ -356,23 +320,22 @@ pub(crate) fn validate_request_with(
 }
 
 impl super::Session {
-    /// Composition sessions' own `capture` block (todo 11): `capture_state.rs`'s
+    /// Composition sessions' own `capture` block: `capture_state.rs`'s
     /// `Session::capture_status` explicitly excludes composition sessions
-    /// ("todos 11/12 give them their own" — see its doc comment), and this is
-    /// composition's: `Degraded` while the in-graph black floor is standing in
-    /// for the primary or a secondary leg is degraded, `Normal` otherwise.
-    /// Composition never reports `CaptureState::Standby` here — a session with
-    /// BOTH cameras lost has
-    /// already been rebuilt into an ordinary (non-composition) session by
-    /// `composition_suspend`'s Suspend transition by the time that would apply,
-    /// so this function's caller sees `composition: None` and falls through to
-    /// the ordinary `capture_status` instead.
+    /// (see its doc comment), and this is composition's: `Degraded` while the
+    /// primary/compositor is down or a secondary leg is degraded, `Normal`
+    /// otherwise. Composition never reports `CaptureState::Standby` here — a
+    /// session with BOTH cameras lost has already been rebuilt into an
+    /// ordinary (non-composition) session by `composition_suspend`'s Suspend
+    /// transition by the time that would apply, so this function's caller
+    /// sees `composition: None` and falls through to the ordinary
+    /// `capture_status` instead.
     pub(super) fn composition_capture_status(
         &self,
     ) -> Option<cerastream_ipc::events::CaptureStatus> {
         use cerastream_ipc::events::{CaptureState, CaptureStatus, DegradedInput};
         let composition = self.composition.as_ref()?;
-        let state = if composition.is_floor_active() || !self.degraded_inputs.is_empty() {
+        let state = if composition.is_down() || !self.degraded_inputs.is_empty() {
             CaptureState::Degraded
         } else {
             CaptureState::Normal

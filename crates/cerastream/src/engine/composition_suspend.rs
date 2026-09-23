@@ -1,23 +1,41 @@
-//! Composition suspend/resume (todo 11b): when the in-graph black primary
-//! floor (todo 11a) has been standing in for the primary past a grace period,
+//! Composition suspend/resume: when the composition primary has been down
+//! (`CompositionSession::mark_down`, latched by `capture_rebind.rs`'s
+//! `fault_composition` on a bus error or hotplug vanish) past a grace period,
 //! suspend the session to the secondary alone as an ordinary single-source
 //! stream; resume picture-in-picture once the primary has rejoined that
-//! suspended session and been stable. Rides todo 10's internal-transition
-//! primitive (`Engine::request_internal_transition`) end to end: evaluated
-//! every tick, entirely under one `inner` lock, NEVER acquiring
-//! `Engine.lifecycle` — the actual transaction executes later, on
-//! `internal_transition_tick`'s own spawned task.
+//! suspended session and been stable. Rides the internal-transition primitive
+//! (`Engine::request_internal_transition`) end to end: evaluated every tick,
+//! entirely under one `inner` lock, NEVER acquiring `Engine.lifecycle` — the
+//! actual transaction executes later, on `internal_transition_tick`'s own
+//! spawned task.
+//!
+//! **Supersedes the in-graph black primary floor recorded for a board window
+//! in this branch's history.** An earlier design additionally spliced a
+//! `fallbackswitch` in front of the compositor's `sink_0` so the picture
+//! stayed black-with-overlay during the grace period instead of the
+//! compositor refusing frames outright. That floor's own board drill (row
+//! R-F) was OWED with no board access to run it, and the plan's own floor
+//! decision rule requires removing an OWED-or-failed floor rather than
+//! shipping it unverified — see this task's evidence and root `AGENTS.md`'s
+//! mid-stream capture-loss supersession note. What remains, and is what this
+//! module now relies on SOLELY, is the mechanism below: the compositor
+//! genuinely refuses frames and GstAggregator flushes every sink pad for the
+//! grace window (documented in `AGENTS.md` "A COMPOSITION PRIMARY LOSS IS ONE
+//! FAULT"), then this suspend/resume transaction rebuilds a clean
+//! secondary-only stream. The grace clock is `CompositionSession::down_since`
+//! — the primary-loss latch's own timestamp — rather than a floor-specific
+//! signal.
 //!
 //! The composition primary's identity, for the whole suspended episode, is
 //! `IntentState.intended.input_id` — the operator's explicit primary
 //! selection at composition start. `intended` is untouched by internal
-//! transitions (todo 10's invariant), so it survives the session swap the
-//! Suspend/Resume transitions perform; once the projection has rebuilt into an
-//! ordinary switching session, the primary device is just one more discovered
-//! leg among the session's backups (`splice_capture_legs` already splices
-//! every present device), and its `CaptureRebindCtx.committed_at` entry is
-//! this module's only "has it proven itself" signal — the SAME clock the
-//! ordinary re-promotion dwell (todo 8) reads.
+//! transitions, so it survives the session swap the Suspend/Resume
+//! transitions perform; once the projection has rebuilt into an ordinary
+//! switching session, the primary device is just one more discovered leg
+//! among the session's backups (`splice_capture_legs` already splices every
+//! present device), and its `CaptureRebindCtx.committed_at` entry is this
+//! module's only "has it proven itself" signal — the SAME clock the ordinary
+//! re-promotion dwell reads.
 
 use std::time::{Duration, Instant};
 
@@ -27,8 +45,9 @@ use cerastream_ipc::messages::StartParams;
 
 use super::{Engine, Inner, SessionMode};
 
-/// The grace period a composition primary may sit on the in-graph black floor
-/// (todo 11a) before the session suspends to the secondary alone.
+/// The grace period a composition primary may sit down
+/// (`CompositionSession::down_since`) before the session suspends to the
+/// secondary alone.
 pub(super) const COMPOSITION_SUSPEND_GRACE_MS: u64 = 2_000;
 
 /// How long the composition primary must be committed and stable, as an
@@ -60,7 +79,7 @@ struct SuspendSnapshot {
     /// composition-dropping change-config has run (todo 10's existing rule).
     composition_intended: bool,
     in_composition_mode: bool,
-    floor_active_since: Option<Instant>,
+    down_since: Option<Instant>,
     suspension_kind: Option<TransitionKind>,
     resume_attempts: u32,
     primary_committed_at: Option<Instant>,
@@ -81,7 +100,7 @@ fn plan_composition_suspend(snapshot: &SuspendSnapshot, now: Instant) -> Option<
         return None;
     }
     if snapshot.in_composition_mode {
-        let since = snapshot.floor_active_since?;
+        let since = snapshot.down_since?;
         let elapsed = now.saturating_duration_since(since);
         return (elapsed >= Duration::from_millis(COMPOSITION_SUSPEND_GRACE_MS))
             .then_some(SuspendDecision::SuspendToSecondary);
@@ -201,7 +220,7 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         return SuspendSnapshot {
             composition_intended,
             in_composition_mode: false,
-            floor_active_since: None,
+            down_since: None,
             suspension_kind,
             resume_attempts,
             primary_committed_at: None,
@@ -211,10 +230,10 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         };
     };
     let in_composition_mode = session.mode == SessionMode::Composition;
-    let floor_active_since = session
+    let down_since = session
         .composition
         .as_ref()
-        .and_then(super::composition::CompositionSession::floor_active_since);
+        .and_then(super::composition::CompositionSession::down_since);
     let primary_id = inner
         .intent
         .intended
@@ -229,7 +248,7 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
     SuspendSnapshot {
         composition_intended,
         in_composition_mode,
-        floor_active_since,
+        down_since,
         suspension_kind,
         resume_attempts,
         primary_committed_at,

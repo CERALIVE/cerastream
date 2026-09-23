@@ -69,6 +69,12 @@ struct Matrix {
     last_produced: u64,
     last_session_id: String,
     output_caps: Arc<Mutex<String>>,
+    /// The compositor's own primary sink pad, recorded by `composition()` at
+    /// the moment it is requested — `error()`'s b-cam branch re-selects it by
+    /// object identity rather than by a guessed pad name, since the ordinary
+    /// two-camera setup this repurposes may have already claimed whichever
+    /// name auto-numbering would otherwise hand back.
+    compositor_primary_pad: Option<gst::Pad>,
 }
 
 impl Matrix {
@@ -119,6 +125,7 @@ impl Matrix {
             last_produced: 0,
             last_session_id: String::new(),
             output_caps,
+            compositor_primary_pad: None,
         }
     }
 
@@ -151,16 +158,24 @@ impl Matrix {
             let inner = self.engine.inner.lock();
             let session = inner.session.as_ref().unwrap();
             if session.mode == SessionMode::Composition {
-                let floor = session
-                    .pipeline
-                    .by_name(super::composition::COMPOSITION_FLOOR_SWITCH_NAME)
-                    .unwrap();
-                let primary_pad = floor.static_pad("src").unwrap().peer().unwrap();
-                session
-                    .switch
-                    .as_ref()
-                    .unwrap()
-                    .set_property("active-pad", Some(&primary_pad));
+                // The compositor stand-in is the same `fallbackswitch` the
+                // ordinary two-camera matrix wired for a-cam AND b-cam
+                // (`composition()` below repurposes it rather than adding a
+                // separate element), so a real bus error on b-cam's leg can
+                // move the element's own `active-pad` even with
+                // `auto-switch=false` set. Force it back onto a-cam's own
+                // recorded pad so the checkpoint's production-advancing
+                // assertion keeps reading frames from the primary. A no-op
+                // once a-cam's own error has already released that pad.
+                if let Some(primary_pad) = &self.compositor_primary_pad {
+                    if primary_pad.parent_element().is_some() {
+                        session
+                            .switch
+                            .as_ref()
+                            .unwrap()
+                            .set_property("active-pad", Some(primary_pad));
+                    }
+                }
             }
         }
     }
@@ -212,6 +227,31 @@ impl Matrix {
         self.assert_no_config_change();
     }
 
+    /// A state-only check for the window while the composition primary is
+    /// down and the real compositor stand-in has stopped aggregating
+    /// entirely — without the in-graph floor this branch's revert removed,
+    /// that window is a genuine production freeze (matching pre-existing
+    /// `AGENTS.md` "A COMPOSITION PRIMARY LOSS IS ONE FAULT"), so it cannot
+    /// share `checkpoint`'s frame-advance requirement. Deliberately does not
+    /// push into `self.states` — the sequence assertions below only track
+    /// checkpoints taken while frames are actually flowing.
+    fn assert_capture(&self, state: CaptureState, active: &str, degraded: &[&str]) {
+        let inner = self.engine.inner.lock();
+        let session = inner.session.as_ref().expect("session stays streaming");
+        let capture = session.active_encode().capture.expect("capture status");
+        let mut lost: Vec<_> = capture
+            .degraded_inputs
+            .iter()
+            .map(|item| item.input_id.clone())
+            .collect();
+        lost.sort();
+        let mut expected: Vec<_> = degraded.iter().map(|id| (*id).to_string()).collect();
+        expected.sort();
+        assert_eq!(capture.state, state);
+        assert_eq!(session.active, active);
+        assert_eq!(lost, expected);
+    }
+
     /// No row issues `change-config`, so every published event must be checked.
     /// A lagged receiver has skipped events unseen and fails rather than passes.
     fn assert_no_config_change(&mut self) {
@@ -257,13 +297,21 @@ impl Matrix {
         self.engine.capture_rebind_tick();
     }
 
-    fn composition(&self) {
+    /// Converts the ordinary two-camera switching matrix into a composition
+    /// session: a-cam moves from its ordinary switch pad onto the
+    /// compositor's own `sink_0` (`CaptureLegTarget::Compositor`, exactly the
+    /// production shape in `composition/build.rs::build_composition_inputs`),
+    /// while b-cam is left exactly where `two_cameras` wired it — as a second
+    /// priority pad on the SAME `fallbackswitch` element, which this function
+    /// then repurposes as the compositor stand-in (`rgacompositor` is
+    /// unavailable on this host).
+    fn composition(&mut self) {
         let mut inner = self.engine.inner.lock();
         let session = inner.session.as_mut().expect("session");
         session
             .pipeline
             .set_state(gst::State::Null)
-            .expect("stop graph for floor wiring");
+            .expect("stop graph for compositor wiring");
         let compositor = session.switch.as_ref().expect("program switch").clone();
         let primary = session
             .legs
@@ -273,45 +321,22 @@ impl Matrix {
         let head = primary.elements.last().unwrap().static_pad("src").unwrap();
         head.unlink(&primary.sink_pad).unwrap();
         compositor.release_request_pad(&primary.sink_pad);
-        let floor =
-            super::composition::build_composition_floor_switch(&session.pipeline, &compositor)
-                .expect("real host fallbackswitch floor");
-        let black = gst::ElementFactory::make("videotestsrc")
-            .property("is-live", true)
-            .property_from_str("pattern", "black")
-            .build()
-            .expect("black source");
-        let convert = gst::ElementFactory::make("videoconvert").build().unwrap();
-        let caps = gst::ElementFactory::make("capsfilter")
-            .property(
-                "caps",
-                gst::Caps::from_str(&self.output_caps.lock().unwrap()).unwrap(),
-            )
-            .build()
-            .unwrap();
-        let queue = gst::ElementFactory::make("queue").build().unwrap();
-        session
-            .pipeline
-            .add_many([&black, &convert, &caps, &queue])
-            .unwrap();
-        gst::Element::link_many([&black, &convert, &caps, &queue]).unwrap();
-        let black_pad = floor
-            .request_pad_simple("sink_%u")
-            .expect("black floor pad");
-        black_pad.set_property("priority", 1_u32);
-        queue.static_pad("src").unwrap().link(&black_pad).unwrap();
-        let primary_pad = floor
-            .request_pad_simple("sink_%u")
-            .expect("primary floor pad");
-        primary_pad.set_property("priority", 0_u32);
+        let primary_pad = compositor
+            .request_pad_simple("sink_0")
+            .expect("compositor primary pad");
         head.link(&primary_pad).unwrap();
-        primary.sink_pad = primary_pad;
-        session
-            .capture_targets
-            .insert("a-cam".into(), CaptureLegTarget::Switch(floor.clone()));
-        let program_pad = floor.static_pad("src").unwrap().peer().unwrap();
+        primary.sink_pad = primary_pad.clone();
+        self.compositor_primary_pad = Some(primary_pad.clone());
+        session.capture_targets.insert(
+            "a-cam".into(),
+            CaptureLegTarget::Compositor {
+                element: compositor.clone(),
+                pad_index: super::composition::PRIMARY_PAD_INDEX,
+                alpha: None,
+            },
+        );
         compositor.set_property("auto-switch", false);
-        compositor.set_property("active-pad", Some(&program_pad));
+        compositor.set_property("active-pad", Some(&primary_pad));
         let config = CompositionConfig {
             secondary_input_id: "b-cam".into(),
             layout: CompositionLayout::PipTopRight,
@@ -326,7 +351,7 @@ impl Matrix {
         session
             .pipeline
             .set_state(gst::State::Playing)
-            .expect("floor graph PLAYING");
+            .expect("compositor graph PLAYING");
         assert_eq!(
             session.pipeline.state(gst::ClockTime::from_seconds(2)).1,
             gst::State::Playing
@@ -395,7 +420,7 @@ impl Matrix {
             .composition
             .as_mut()
             .unwrap()
-            .mark_floor_active(since);
+            .mark_down_since(since);
         self.engine.composition_suspend_tick();
         let projection = {
             let inner = self.engine.inner.lock();
@@ -924,19 +949,16 @@ async fn matrix_composition_primary_then_secondary() {
     matrix.composition();
     matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
     matrix.error("a-cam");
-    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["a-cam"]);
+    // The primary is now down: the real compositor stand-in has stopped
+    // aggregating entirely, so every check until suspend completes reads
+    // state only (see `assert_capture`'s doc comment).
+    matrix.assert_capture(CaptureState::Degraded, "a-cam", &["a-cam"]);
     matrix.error("b-cam");
-    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["a-cam"]);
+    matrix.assert_capture(CaptureState::Degraded, "a-cam", &["a-cam"]);
     matrix.registry(vec![]);
-    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["a-cam", "b-cam"]);
+    matrix.assert_capture(CaptureState::Degraded, "a-cam", &["a-cam", "b-cam"]);
     matrix.suspend_composition().await;
-    matrix.sequence(&[
-        CaptureState::Normal,
-        CaptureState::Degraded,
-        CaptureState::Degraded,
-        CaptureState::Degraded,
-        CaptureState::Standby,
-    ]);
+    matrix.sequence(&[CaptureState::Normal, CaptureState::Standby]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -947,12 +969,12 @@ async fn matrix_composition_secondary_then_primary() {
     matrix.error("b-cam");
     matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
     matrix.error("a-cam");
-    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["a-cam", "b-cam"]);
+    // The primary is now down too; see `assert_capture`'s doc comment.
+    matrix.assert_capture(CaptureState::Degraded, "a-cam", &["a-cam", "b-cam"]);
     *matrix.engine.device_registry.lock().unwrap() = registry(vec![]);
     matrix.suspend_composition().await;
     matrix.sequence(&[
         CaptureState::Normal,
-        CaptureState::Degraded,
         CaptureState::Degraded,
         CaptureState::Standby,
     ]);
@@ -964,31 +986,22 @@ async fn matrix_composition_both_same_tick() {
     matrix.composition();
     matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
     matrix.registry(vec![]);
-    let floor = matrix
-        .engine
-        .inner
-        .lock()
-        .session
-        .as_ref()
-        .unwrap()
-        .pipeline
-        .by_name(super::composition::COMPOSITION_FLOOR_SWITCH_NAME)
-        .unwrap();
-    assert_eq!(
-        floor
-            .property::<Option<gst::Pad>>("active-pad")
-            .map(|pad| pad.name()),
-        Some("sink_0".into()),
-        "known primary loss must select the black floor before retiring both cameras"
+    assert!(
+        matrix
+            .engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .composition
+            .as_ref()
+            .unwrap()
+            .is_down(),
+        "known primary loss must latch the compositor down before retiring both cameras"
     );
-    assert!(!floor.property::<bool>("auto-switch"));
-    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["a-cam", "b-cam"]);
     matrix.suspend_composition().await;
-    matrix.sequence(&[
-        CaptureState::Normal,
-        CaptureState::Degraded,
-        CaptureState::Standby,
-    ]);
+    matrix.sequence(&[CaptureState::Normal, CaptureState::Standby]);
 }
 
 fn slower_backup() -> Matrix {

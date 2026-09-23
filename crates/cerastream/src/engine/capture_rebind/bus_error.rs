@@ -313,24 +313,9 @@ impl CaptureErrorRouter {
                     Some(raw_capture_error(reason))
                 }
             }
-            BusErrorDisposition::CompositionFault => {
-                let floor_handles_primary = !composition_origin
-                    && leg.as_deref()
-                        == session
-                            .composition
-                            .as_ref()
-                            .map(|composition| composition.primary_input_id.as_str())
-                    && session
-                        .pipeline
-                        .by_name(super::super::composition::COMPOSITION_FLOOR_SWITCH_NAME)
-                        .is_some();
-                if floor_handles_primary {
-                    session.fault_composition_floor(reason)
-                } else {
-                    session.fault_composition(reason)
-                }
-                .or_else(|| Some(raw_capture_error(reason)))
-            }
+            BusErrorDisposition::CompositionFault => session
+                .fault_composition(reason)
+                .or_else(|| Some(raw_capture_error(reason))),
             BusErrorDisposition::Surface => Some(raw_capture_error(reason)),
             BusErrorDisposition::AlreadyDegraded => None,
             BusErrorDisposition::EnterStandby => {

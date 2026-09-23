@@ -66,9 +66,9 @@ fn composition_params(primary: &str, secondary: &str) -> StartParams {
 }
 
 /// A fake composition session: `mode = Composition`, a stand-in compositor
-/// element, and the floor marked active `since`. Mirrors `capture_resilience_
+/// element, marked down `since`. Mirrors `capture_resilience_
 /// tests::make_composition`'s shape, built on the shared `Session::fake` seam.
-fn composition_session(primary: &str, secondary: &str, floor_active_since: Instant) -> Session {
+fn composition_session(primary: &str, secondary: &str, down_since: Instant) -> Session {
     gstreamer::init().expect("GStreamer initializes");
     let mut session = Session::fake(Arc::new(StubTransport));
     session.mode = SessionMode::Composition;
@@ -84,7 +84,7 @@ fn composition_session(primary: &str, secondary: &str, floor_active_since: Insta
             alpha: None,
         },
     );
-    composition.mark_floor_active(floor_active_since);
+    composition.mark_down_since(down_since);
     session.composition = Some(composition);
     session
 }
@@ -131,11 +131,11 @@ fn ago(ms: u64) -> Instant {
 #[test]
 fn a_primary_absent_past_the_grace_suspends_to_the_secondary() {
     let (primary, secondary) = ("primary-cam", "secondary-cam");
-    let floor_since = ago(2_100);
+    let down_since = ago(2_100);
     let engine = engine_with(
         StreamState::Streaming,
         composition_params(primary, secondary),
-        composition_session(primary, secondary, floor_since),
+        composition_session(primary, secondary, down_since),
     );
 
     engine.composition_suspend_tick();
@@ -265,7 +265,7 @@ fn three_failed_resumes_stay_suspended_with_one_notice() {
 #[test]
 fn both_composition_cameras_lost_suspends_into_standby() {
     let (primary, secondary) = ("primary-cam", "secondary-cam");
-    let floor_since = ago(2_100);
+    let down_since = ago(2_100);
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     {
         let mut inner = engine.inner.lock();
@@ -273,7 +273,7 @@ fn both_composition_cameras_lost_suspends_into_standby() {
             .intent
             .on_operator_start(composition_params(primary, secondary));
         inner.state = StreamState::Streaming;
-        inner.session = Some(composition_session(primary, secondary, floor_since));
+        inner.session = Some(composition_session(primary, secondary, down_since));
     }
     // Neither camera is present in the registry.
     *engine.device_registry.lock().expect("registry") =

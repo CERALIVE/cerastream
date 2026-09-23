@@ -212,10 +212,14 @@ impl Session {
     /// as torn down. Surfacing the error instead left it in exactly the untracked
     /// limbo this module exists to abolish.
     ///
-    /// A genuine compositor-origin refusal still latches down so its flushed
-    /// secondary pad is rebuilt on rejoin. A primary-leg bus error takes this
-    /// path only in a graph without the floor; a floor-bearing graph records the
-    /// primary failure through [`Self::fault_composition_floor`] instead.
+    /// This is the ONLY primary-loss handler: both a genuine compositor-origin
+    /// refusal and an attributed primary-leg bus error/vanish take this path
+    /// and latch [`CompositionSession::mark_down`], so [`Self::resume_composition`]
+    /// always rebuilds the flushed secondary pad on rejoin. Composition
+    /// primary-loss continuity beyond this raw latch (a black in-graph floor,
+    /// or an internal suspend to the secondary alone) is
+    /// `engine/composition_suspend.rs`'s job, keyed off `mark_down`'s
+    /// timestamp — see that module's doc comment.
     fn fault_composition(&mut self, reason: &str) -> Option<Event> {
         let primary = self.composition.as_mut().map(|composition| {
             composition.mark_down();
@@ -229,95 +233,25 @@ impl Session {
         ))
     }
 
-    /// Floor-aware sibling of [`Self::fault_composition`], used by hotplug
-    /// vanish and by an attributed primary-leg bus error when the floor is
-    /// installed. Once the known-lost primary has been retired, the floor's
-    /// `fallbackswitch` is set to manual and explicitly selects its linked black
-    /// pad. `auto-switch=true` can retain a released active pad until its timeout,
-    /// and it ignores writes to `active-pad` while enabled. This records the floor as
-    /// ACTIVE rather than latching [`CompositionSession::mark_down`]: the
-    /// secondary rebuild [`Self::resume_composition`] performs for a genuine
-    /// compositor refusal exists to clear a GstAggregator flush the floor's
-    /// presence prevents for THIS trigger, so it must take the floor's own,
-    /// separate branch there instead.
-    fn fault_composition_floor(&mut self, reason: &str) -> Option<Event> {
-        let primary = self.composition.as_mut().map(|composition| {
-            composition.mark_floor_active(Instant::now());
-            composition.primary_input_id.clone()
-        })?;
-        self.degrade_capture_leg(&primary);
-        if let Err(error) = self.select_composition_black_floor(&primary) {
-            eprintln!("composition primary lost: black floor selection failed: {error}");
-        }
-        Some(capture_degraded_notice(
-            &primary,
-            &format!("composition primary lost: {reason}"),
-            None,
-        ))
-    }
-
-    fn select_composition_black_floor(&self, primary: &str) -> Result<(), EngineError> {
-        let floor = match self.capture_targets.get(primary) {
-            Some(CaptureLegTarget::Switch(floor)) => floor,
-            _ => return Err(EngineError::Internal("composition floor is missing".into())),
-        };
-        let black_pad = floor
-            .sink_pads()
-            .into_iter()
-            .find(|pad| pad.peer().is_some())
-            .ok_or_else(|| EngineError::Internal("composition black pad is missing".into()))?;
-        floor
-            .set_property_checked("auto-switch", false)
-            .map_err(|error| {
-                EngineError::Internal(format!("hold composition black floor: {error}"))
-            })?;
-        floor
-            .set_property_checked("active-pad", Some(&black_pad))
-            .map_err(|error| {
-                EngineError::Internal(format!("select composition black pad: {error}"))
-            })
-    }
-
-    /// The composition primary rejoined: clear whichever latch was active and,
-    /// only on the compositor-actually-refused path, queue the secondary for
-    /// rebuild.
+    /// The composition primary rejoined: clear the latch and queue the
+    /// secondary for rebuild.
     ///
-    /// Todo 11 adds a FIRST branch and leaves the rest verbatim:
-    ///
-    /// - **The floor was active** (hotplug vanish or an attributed primary bus
-    ///   error): the `fallbackswitch` moves back to the primary on its first
-    ///   buffer by itself, and the compositor never flushed the secondary's
-    ///   aggregator pad, so there is nothing to rebuild — clear the floor and
-    ///   return.
-    /// - **The compositor genuinely refused** (`is_down()`, preserved verbatim
-    ///   from todo 7/8): its aggregator pad is still latched at
-    ///   `NOT_NEGOTIATED` — only a freshly requested pad or a `STREAM_START`
-    ///   clears one (gstaggregator.c:1965-1985) — and its own source task
-    ///   already stopped on that flow return, so without a rebuild the
-    ///   composition re-refuses the very next frame. It is degraded SILENTLY:
-    ///   this is part of the primary's recovery, not an independent capture
-    ///   failure.
+    /// The secondary is rebuilt even though it never failed. Its aggregator pad is
+    /// still latched at `NOT_NEGOTIATED` — only a freshly requested pad or a
+    /// `STREAM_START` clears one (gstaggregator.c:1965-1985) — and its own source
+    /// task already stopped on that flow return, so without a rebuild the
+    /// composition re-refuses the very next frame. It is degraded SILENTLY: this
+    /// is part of the primary's recovery, not an independent capture failure.
     fn resume_composition(&mut self, rejoined: &str) {
-        let Some(composition) = self.composition.as_mut() else {
-            return;
-        };
-        if composition.primary_input_id != rejoined {
-            return;
-        }
-        if composition.is_floor_active() {
-            composition.mark_floor_inactive();
-            if let Some(CaptureLegTarget::Switch(floor)) = self.capture_targets.get(rejoined) {
-                if let Err(error) = floor.set_property_checked("auto-switch", true) {
-                    eprintln!("composition primary returned: floor auto-switch failed: {error}");
-                }
+        let secondary = match self.composition.as_mut() {
+            Some(composition)
+                if composition.is_down() && composition.primary_input_id == rejoined =>
+            {
+                composition.mark_up();
+                composition.secondary_input_id.clone()
             }
-            return;
-        }
-        if !composition.is_down() {
-            return;
-        }
-        composition.mark_up();
-        let secondary = composition.secondary_input_id.clone();
+            _ => return,
+        };
         if self.legs.iter().any(|leg| leg.id == secondary) {
             self.degrade_capture_leg(&secondary);
             if let Some(ctx) = self.rebind.as_mut() {
@@ -633,9 +567,7 @@ impl Engine {
                 if disposition == LossDisposition::EnterStandby {
                     notices.push(session.enter_standby(id, None));
                 } else if disposition == LossDisposition::CompositionPrimaryLost {
-                    if let Some(event) =
-                        session.fault_composition_floor("device vanished mid-stream")
-                    {
+                    if let Some(event) = session.fault_composition("device vanished mid-stream") {
                         notices.push(event);
                     }
                 } else {

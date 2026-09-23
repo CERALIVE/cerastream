@@ -18,7 +18,6 @@ use cerastream_ipc::messages::{
 };
 use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
-use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
 use super::composition::{
@@ -315,116 +314,6 @@ fn the_switching_tail_pins_nothing_between_the_switch_and_the_encoder() {
             "appsink",
         ]
     );
-}
-
-/// A capture leg realized directly onto whichever target the caller passes
-/// (bypassing the real device probe), mirroring `capture_resilience_tests::
-/// realize_fake_playable`'s shape but callable against a `CaptureLegTarget`
-/// rather than a bare switch element — the floor is a `CaptureLegTarget::
-/// Switch`, exactly like the ordinary program switch, so the SAME splice
-/// primitive proves it.
-fn splice_fake_leg_onto(
-    pipeline: &gstreamer::Pipeline,
-    target: &super::capture::CaptureLegTarget,
-    index: usize,
-) -> super::capture::RealizedCaptureLeg {
-    let src = gstreamer::ElementFactory::make("videotestsrc")
-        .property("is-live", true)
-        .build()
-        .expect("videotestsrc is a core element");
-    pipeline.add(&src).expect("add fake leg source");
-    super::capture::realize_capture_leg_into(
-        pipeline,
-        target,
-        &{
-            let mut spec = graph::GraphSpec::new();
-            spec.push(graph::ElementSpec::new("videotestsrc").prop("is-live", "true"));
-            spec
-        },
-        index,
-    )
-    .expect("splice the fake leg onto the target")
-}
-
-#[test]
-fn the_composition_primary_reaches_sink_0_through_a_black_floor_switch() {
-    use super::capture::CaptureLegTarget;
-    use super::composition::build_composition_floor_switch;
-
-    // Given a real fallbackswitch standing in for the RK3588-only rgacompositor
-    // (todo 7's established precedent — `rgacompositor` is unavailable on this
-    // host, see `capture_failover.rs::composition_sessions_build_no_standby_leg`),
-    gstreamer::init().expect("GStreamer initializes");
-    let pipeline = gstreamer::Pipeline::new();
-    let compositor = gstreamer::ElementFactory::make("fallbackswitch")
-        .build()
-        .expect("fallbackswitch stands in for the RK3588-only rgacompositor here");
-    pipeline
-        .add(&compositor)
-        .expect("add the stand-in compositor");
-
-    // When the floor switch is built in front of it, and the primary splices
-    // onto the floor the same way `build_composition_inputs` now does,
-    let floor = build_composition_floor_switch(&pipeline, &compositor)
-        .expect("the floor switch needs only fallbackswitch, no rgaconvert");
-    let primary_leg = splice_fake_leg_onto(&pipeline, &CaptureLegTarget::Switch(floor.clone()), 0);
-
-    // Then the primary's sink pad belongs to the floor, a SEPARATE fallbackswitch
-    // — never the compositor's own pad directly,
-    let owner = primary_leg
-        .sink_pad
-        .parent_element()
-        .expect("the primary leg feeds a live element");
-    assert_eq!(owner, floor);
-    assert_ne!(
-        owner, compositor,
-        "the primary must not splice directly onto the compositor's own pad"
-    );
-
-    // and the floor's own output is what reaches the compositor's sink_0.
-    let floor_src = floor.static_pad("src").expect("the floor has a src pad");
-    let peer = floor_src.peer().expect("the floor is linked downstream");
-    assert_eq!(
-        peer.parent_element().as_ref(),
-        Some(&compositor),
-        "the floor's src must feed the compositor, not some other element"
-    );
-    assert_eq!(peer.name(), "sink_0");
-}
-
-#[test]
-fn the_floor_leg_carries_the_exact_primary_caps() {
-    use super::composition::composition_floor_black_leg_spec;
-
-    // Given the primary's own composition caps for a real session geometry,
-    let overrides = Overrides {
-        resolution: Some(Resolution::P1080),
-        framerate: Some(Framerate::F30),
-        ..Overrides::default()
-    };
-    let primary_caps = composition_caps(&overrides, "NV12");
-
-    // When the floor's black leg SHAPE is built from those same caps — pure
-    // `ElementSpec` data, so it needs no installed `rgaconvert` to inspect
-    // (mirrors how the primary/secondary leg specs above are host-tested
-    // through `graph::build_capture_leg` rather than a realized pipeline),
-    let spec = composition_floor_black_leg_spec(&primary_caps);
-
-    // Then its factories are exactly the black leg's documented shape, and its
-    // capsfilter carries the primary's caps byte-for-byte — the same NV12
-    // DMA-BUF surface, so a switch between them is never a renegotiation.
-    assert_eq!(
-        spec.elements
-            .iter()
-            .map(|element| element.factory.as_str())
-            .collect::<Vec<_>>(),
-        ["videotestsrc", "rgaconvert", "capsfilter"]
-    );
-    let source = &spec.elements[0];
-    assert_eq!(source.prop_value("pattern"), Some("black"));
-    assert_eq!(source.prop_value("is-live"), Some("true"));
-    let caps_element = &spec.elements[2];
-    assert_eq!(caps_element.prop_value("caps"), Some(primary_caps.as_str()));
 }
 
 #[test]
@@ -836,8 +725,8 @@ fn composition_stays_offered_while_an_active_session_has_a_degraded_secondary() 
 }
 
 #[test]
-fn composition_capture_status_is_degraded_only_while_the_floor_is_active() {
-    // Given a composition session, its own `capture` block (todo 11) —
+fn composition_capture_status_is_degraded_only_while_the_primary_is_down() {
+    // Given a composition session, its own `capture` block —
     // `capture_state.rs`'s `capture_status` reports nothing for composition,
     // by design, so this is what reaches `active_encode.capture` instead
     // (`reporting.rs`'s `capture_status().or_else(composition_capture_status)`).
@@ -852,7 +741,7 @@ fn composition_capture_status_is_degraded_only_while_the_floor_is_active() {
         composition("/dev/video1", CompositionLayout::PipTopRight),
     ));
 
-    // When the floor is inactive, then the composition block reports Normal,
+    // When the primary is up, then the composition block reports Normal,
     assert_eq!(
         session
             .composition_capture_status()
@@ -871,12 +760,12 @@ fn composition_capture_status_is_degraded_only_while_the_floor_is_active() {
     );
     session.degraded_inputs.clear();
 
-    // and once the primary loss latches the floor active, it reports Degraded.
+    // and once the primary loss latches the compositor down, it reports Degraded.
     session
         .composition
         .as_mut()
         .expect("composition")
-        .mark_floor_active(Instant::now());
+        .mark_down();
     assert_eq!(
         session
             .composition_capture_status()
