@@ -964,6 +964,24 @@ async fn matrix_composition_both_same_tick() {
     matrix.composition();
     matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
     matrix.registry(vec![]);
+    let floor = matrix
+        .engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .pipeline
+        .by_name(super::composition::COMPOSITION_FLOOR_SWITCH_NAME)
+        .unwrap();
+    assert_eq!(
+        floor
+            .property::<Option<gst::Pad>>("active-pad")
+            .map(|pad| pad.name()),
+        Some("sink_0".into()),
+        "known primary loss must select the black floor before retiring both cameras"
+    );
+    assert!(!floor.property::<bool>("auto-switch"));
     matrix.checkpoint(CaptureState::Degraded, "a-cam", &["a-cam", "b-cam"]);
     matrix.suspend_composition().await;
     matrix.sequence(&[

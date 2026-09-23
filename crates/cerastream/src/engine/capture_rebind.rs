@@ -231,10 +231,10 @@ impl Session {
 
     /// Floor-aware sibling of [`Self::fault_composition`], used by hotplug
     /// vanish and by an attributed primary-leg bus error when the floor is
-    /// installed. The in-graph black floor's `fallbackswitch`
-    /// (`composition/build.rs`) has ALREADY moved to its black pad by the time
-    /// this runs — that is what its `auto-switch=true` buys — so the compositor
-    /// keeps receiving frames and never refuses one. This records the floor as
+    /// installed. Once the known-lost primary has been retired, the floor's
+    /// `fallbackswitch` is set to manual and explicitly selects its linked black
+    /// pad. `auto-switch=true` can retain a released active pad until its timeout,
+    /// and it ignores writes to `active-pad` while enabled. This records the floor as
     /// ACTIVE rather than latching [`CompositionSession::mark_down`]: the
     /// secondary rebuild [`Self::resume_composition`] performs for a genuine
     /// compositor refusal exists to clear a GstAggregator flush the floor's
@@ -246,11 +246,36 @@ impl Session {
             composition.primary_input_id.clone()
         })?;
         self.degrade_capture_leg(&primary);
+        if let Err(error) = self.select_composition_black_floor(&primary) {
+            eprintln!("composition primary lost: black floor selection failed: {error}");
+        }
         Some(capture_degraded_notice(
             &primary,
             &format!("composition primary lost: {reason}"),
             None,
         ))
+    }
+
+    fn select_composition_black_floor(&self, primary: &str) -> Result<(), EngineError> {
+        let floor = match self.capture_targets.get(primary) {
+            Some(CaptureLegTarget::Switch(floor)) => floor,
+            _ => return Err(EngineError::Internal("composition floor is missing".into())),
+        };
+        let black_pad = floor
+            .sink_pads()
+            .into_iter()
+            .find(|pad| pad.peer().is_some())
+            .ok_or_else(|| EngineError::Internal("composition black pad is missing".into()))?;
+        floor
+            .set_property_checked("auto-switch", false)
+            .map_err(|error| {
+                EngineError::Internal(format!("hold composition black floor: {error}"))
+            })?;
+        floor
+            .set_property_checked("active-pad", Some(&black_pad))
+            .map_err(|error| {
+                EngineError::Internal(format!("select composition black pad: {error}"))
+            })
     }
 
     /// The composition primary rejoined: clear whichever latch was active and,
@@ -281,6 +306,11 @@ impl Session {
         }
         if composition.is_floor_active() {
             composition.mark_floor_inactive();
+            if let Some(CaptureLegTarget::Switch(floor)) = self.capture_targets.get(rejoined) {
+                if let Err(error) = floor.set_property_checked("auto-switch", true) {
+                    eprintln!("composition primary returned: floor auto-switch failed: {error}");
+                }
+            }
             return;
         }
         if !composition.is_down() {
