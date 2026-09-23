@@ -47,6 +47,12 @@ use super::{
 };
 
 // === FREE ITEMS ===
+pub(super) fn name_passthrough_source_elements(spec: &mut GraphSpec, input_id: &str) {
+    for (index, element) in spec.elements.iter_mut().enumerate().skip(2) {
+        element.name = Some(format!("passthrough:{input_id}:{index}"));
+    }
+}
+
 /// Resolve wire resolution/framerate overrides into the graph's [`Overrides`]
 /// through the single [`config_mapping`] conversion site, surfacing an
 /// unrealizable value as [`EngineError::ParamsInvalid`].
@@ -331,12 +337,17 @@ impl Engine {
         let input_token = capture_input_codec_token(&kind);
 
         let source = SourceSpec::build(kind.clone());
-        let spec = graph::build_passthrough(&source).ok_or_else(|| {
+        let mut spec = graph::build_passthrough(&source).ok_or_else(|| {
             EngineError::Internal(format!(
                 "passthrough graph builder rejected {} (not a compressed capture)",
                 kind.tag()
             ))
         })?;
+        let active = self
+            .resolve_active_capture(params, resolved)
+            .map(|(device, _)| device.id)
+            .ok_or_else(|| EngineError::Internal("passthrough source disappeared".into()))?;
+        name_passthrough_source_elements(&mut spec, &active);
         let realized = RealizedGraph::realize(&spec)
             .map_err(|e| map_graph_error(e, resolved.profile, video))?;
         let pipeline = realized.pipeline().clone();
@@ -351,11 +362,6 @@ impl Engine {
 
         // The single passthrough source IS the (only) leg; its id is the applied
         // device id, so `active_encode.active_input` and `list-devices` agree.
-        let active = params
-            .input_id
-            .clone()
-            .unwrap_or_else(|| SourceKind::LibuvcH264.as_str().to_string());
-
         let transport = self.make_transport_unconnected()?;
         let transport_cfg = self.transport_config(params);
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
@@ -400,6 +406,7 @@ impl Engine {
             encoder_health: None,
             retime: None,
             duplicated_advanced: false,
+            capture_suspension: None,
             bitrate_unit: BitrateUnit::BitsPerSecond,
             bitrate_property: "bitrate",
             legs: Vec::new(),

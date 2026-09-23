@@ -482,6 +482,7 @@ impl Engine {
             encoder_health: EncoderHealth::probe(&encoder),
             retime: None,
             duplicated_advanced: false,
+            capture_suspension: None,
             encoder: Some(encoder),
             bitrate_unit,
             bitrate_property,

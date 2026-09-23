@@ -54,7 +54,7 @@ impl Session {
             live_inputs,
             degraded_inputs,
             standby_since_ms,
-            suspension: None,
+            suspension: self.capture_suspension.clone(),
             transition: None,
             active_source: self.active_source_mode(),
             retime: self.retime.clone(),

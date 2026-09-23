@@ -82,7 +82,11 @@ impl Session {
             // session mode.
             capture: self
                 .capture_status()
-                .or_else(|| self.composition_capture_status()),
+                .or_else(|| self.composition_capture_status())
+                .map(|mut status| {
+                    status.suspension = self.capture_suspension.clone();
+                    status
+                }),
         }
     }
 

@@ -179,9 +179,22 @@ async fn attempt_and_gate(
     engine: &Engine,
     projection: StartParams,
     deadlines: ChangeDeadlines,
+    require_passthrough: bool,
 ) -> bool {
     match engine.start_locked(projection, StartOrigin::Internal).await {
-        Ok(_) => await_internal_gate(engine, deadlines).await,
+        Ok(_) => {
+            if require_passthrough
+                && !engine
+                    .inner
+                    .lock()
+                    .session
+                    .as_ref()
+                    .is_some_and(Session::is_passthrough)
+            {
+                return false;
+            }
+            await_internal_gate(engine, deadlines).await
+        }
         Err(_) => false,
     }
 }
@@ -259,7 +272,24 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         return;
     }
 
-    let primary_ok = attempt_and_gate(&engine, request.projection.clone(), deadlines).await;
+    let require_passthrough = request.kind == TransitionKind::Resume
+        && engine
+            .inner
+            .lock()
+            .intent
+            .intended
+            .as_ref()
+            .is_some_and(|p| {
+                p.video_passthrough != Some(cerastream_ipc::messages::VideoPassthrough::Off)
+                    && p.composition.is_none()
+            });
+    let primary_ok = attempt_and_gate(
+        &engine,
+        request.projection.clone(),
+        deadlines,
+        require_passthrough,
+    )
+    .await;
 
     if cancel.load(Ordering::SeqCst) {
         if engine.inner.lock().session.is_some() {
@@ -272,7 +302,18 @@ async fn run_internal_transition(engine: Arc<Engine>) {
 
     if primary_ok {
         let mut inner = engine.inner.lock();
-        inner.intent.suspension = suspension_after_success(request.kind, since_ms);
+        if request.kind == TransitionKind::Resume {
+            inner.intent.suspended_input_id = None;
+        }
+        inner.intent.suspension =
+            suspension_after_success(request.kind, since_ms, inner.intent.intended.as_ref());
+        let capture_suspension = inner
+            .intent
+            .suspension
+            .map(|s| s.on_wire(inner.intent.resume_attempts));
+        if let Some(session) = inner.session.as_mut() {
+            session.capture_suspension = capture_suspension;
+        }
         inner.intent.projection_diverged = inner
             .current_params
             .as_ref()
@@ -309,7 +350,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         return;
     };
     let harbor_params = standby_only_projection(&intended);
-    let harbor_ok = attempt_and_gate(&engine, harbor_params, deadlines).await;
+    let harbor_ok = attempt_and_gate(&engine, harbor_params, deadlines, false).await;
 
     if cancel.load(Ordering::SeqCst) {
         if engine.inner.lock().session.is_some() {
@@ -322,7 +363,25 @@ async fn run_internal_transition(engine: Arc<Engine>) {
 
     if harbor_ok {
         let mut inner = engine.inner.lock();
-        inner.intent.suspension = suspension_after_success(TransitionKind::SafeHarbor, since_ms);
+        let previous_cause = inner.intent.suspension.map(|s| s.suspension_kind);
+        inner.intent.suspension = suspension_after_success(
+            TransitionKind::SafeHarbor,
+            since_ms,
+            inner.intent.intended.as_ref(),
+        )
+        .map(|mut suspension| {
+            if let Some(kind) = previous_cause {
+                suspension.suspension_kind = kind;
+            }
+            suspension
+        });
+        let capture_suspension = inner
+            .intent
+            .suspension
+            .map(|s| s.on_wire(inner.intent.resume_attempts));
+        if let Some(session) = inner.session.as_mut() {
+            session.capture_suspension = capture_suspension;
+        }
         inner.intent.projection_diverged = inner
             .current_params
             .as_ref()

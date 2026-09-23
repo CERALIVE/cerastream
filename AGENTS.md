@@ -12,7 +12,15 @@ internal transaction replaces a session under the lifecycle lock, uses the
 retained teardown and one outcome-gated start before a standby-only safe harbor,
 and never publishes `config-change` or proposes KnownGood. Operator intent is
 kept apart from the running projection. Composition, passthrough and rate-adapt
-loss triggers are still unwired (todos 11–13). Host tests do not qualify a board. See
+rate-adapt remains unwired (todo 13); composition and passthrough suspension
+are host-tested. Passthrough source elements carry `passthrough:<input_id>:<n>`
+names (mux/appsink do not); an attributed failure queues a transcode projection
+with passthrough off, then a 3-second stable rejoin queues a resume of the same
+input. An auto resume that realizes transcode is a failed attempt, just like a
+force-mode GOP refusal. After three failures one notice is emitted and the
+transcode session remains suspended. The capture block carries the typed
+`composition_primary_absent` or `passthrough_source_absent` cause and retry count;
+operator intent is never overwritten. Host tests do not qualify a board. See
 [`capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md#capture-failover-policy-preparation).
 
 **Capture-failover IPC contract [PARTIAL].** Schema `0.21.0` / prepared bindings

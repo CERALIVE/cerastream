@@ -112,6 +112,10 @@ mod memory_cycles;
 mod meter_bridge;
 mod meter_select;
 mod network;
+mod passthrough_suspend;
+#[cfg(test)]
+#[path = "engine/tests/passthrough_suspend.rs"]
+mod passthrough_suspend_tests;
 mod pipeline;
 mod play_state;
 mod preview_encode;
@@ -342,6 +346,7 @@ pub(crate) struct Session {
     encoder_health: Option<encoder_health::EncoderHealth>,
     retime: Option<RetimeCounters>,
     duplicated_advanced: bool,
+    capture_suspension: Option<cerastream_ipc::events::CaptureSuspension>,
     bitrate_unit: BitrateUnit,
     /// The encoder's real GObject bitrate property name, resolved from the HAL
     /// at build time so every bitrate write targets the property the element
@@ -497,6 +502,7 @@ impl Session {
             encoder_health: encoder_health::EncoderHealth::probe(&encoder),
             retime: None,
             duplicated_advanced: false,
+            capture_suspension: None,
             encoder: Some(encoder),
             bitrate_unit: BitrateUnit::KilobitsPerSecond,
             // `identity` stands in for the encoder, and it has no `bitrate`: naming

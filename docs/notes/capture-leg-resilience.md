@@ -144,7 +144,7 @@ strips an unknown optional sibling. Never parse the human message for a cause.
 
 **2026-09-23 integration supersession.** The historical preparation description
 below records the pure planner stage. The loss paths and the live rebind recovery
-lanes are now wired; only the internal-start/transition half remains unwired.
+lanes and internal-start/transition paths are now wired; rate adaptation remains unwired.
 The three-phase tick snapshots under `inner`, probes outside it, and commits under
 a session-generation check. Five failed immediate probes schedule retries after
 2/4/8/16/30/30… seconds, rather than abandoning that camera. Only a registry
@@ -175,7 +175,25 @@ add outside the 3-second self-release window resets it; re-promotion waits for
 3 seconds of stability. Rejoins dedupe on present id and fallback selection ranks
 capture intent, native source mode, descending source fps and discovery order,
 with synthetic/network excluded and standby last. The live rebind budget and
-selection remain unchanged until the later integration steps.
+selection remained unchanged at that pure-policy stage; later integration has
+replaced these limits as described in the supersession above.
+
+**2026-09-23 passthrough continuation [PARTIAL].** The compressed source,
+parser and queue are named `passthrough:<input_id>:<n>` before realization;
+the mux and appsink keep their egress names. An attributed source error is
+checked against the session's actual input and queues one internal Suspend
+instead of publishing the raw error. The projection preserves the codec,
+geometry, rate, audio and transport, changing only `video_passthrough` to off
+and materializing the actual input id if the operator had selected Auto.
+The internal start's ordinary zero-playable path then selects the black standby
+leg. The transcode session's rebind clock must show the SAME input committed
+for three stable seconds before Resume requests the original passthrough policy.
+Force-mode GOP refusal and auto-mode eligibility resolving to transcode both
+fail the resume gate; safe harbor is followed by another off-mode Suspend, with
+three failed resumes maximum and one exhaustion notice. Capture status reports
+the typed suspension cause, original transition time and attempts (including
+the composition cause left unreported by todo 11). No passthrough graph fallback
+leg, eligibility rule, operator intent, or board qualification changed.
 
 ### 2. Only-source-missing keeps the typed failure (negative case)
 

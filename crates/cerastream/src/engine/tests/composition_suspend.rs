@@ -21,7 +21,7 @@ use cerastream_core::config::{AudioBackend, Config};
 use cerastream_core::sources::{CapsEntry, DeviceRegistry, DiscoveredDevice, NullSink};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::error::ProcessErrorCode;
-use cerastream_ipc::events::{Event, TransitionKind};
+use cerastream_ipc::events::{Event, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{CompositionConfig, CompositionLayout, StartParams, StreamState};
 use cerastream_ipc::EventBus;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
@@ -164,6 +164,7 @@ fn a_primary_back_and_stable_resumes_composition() {
     );
     engine.inner.lock().intent.suspension = Some(Suspension {
         kind: TransitionKind::Suspend,
+        suspension_kind: SuspensionKind::CompositionPrimaryAbsent,
         since_ms: 1,
     });
 
@@ -193,6 +194,7 @@ fn a_primary_flapping_inside_the_dwell_does_not_resume() {
     );
     engine.inner.lock().intent.suspension = Some(Suspension {
         kind: TransitionKind::Suspend,
+        suspension_kind: SuspensionKind::CompositionPrimaryAbsent,
         since_ms: 1,
     });
 
@@ -223,6 +225,7 @@ fn three_failed_resumes_stay_suspended_with_one_notice() {
             inner.intent.pending = None;
             inner.intent.suspension = Some(Suspension {
                 kind: TransitionKind::SafeHarbor,
+                suspension_kind: SuspensionKind::CompositionPrimaryAbsent,
                 since_ms: 1,
             });
         }
@@ -350,6 +353,7 @@ fn an_operator_switch_during_suspension_cancels_resume() {
         let mut inner = engine.inner.lock();
         inner.intent.suspension = Some(Suspension {
             kind: TransitionKind::Suspend,
+            suspension_kind: SuspensionKind::CompositionPrimaryAbsent,
             since_ms: 1,
         });
         // The operator switches to a third camera mid-suspension.

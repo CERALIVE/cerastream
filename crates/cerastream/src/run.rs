@@ -267,6 +267,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         engine.known_good_tick();
         engine.capture_rebind_tick();
         engine.composition_suspend_tick();
+        engine.passthrough_suspend_tick();
         engine.internal_transition_tick(runtime.handle());
         engine.preview_idle_vanish_tick();
         allocator_maintenance.tick(loop_origin.elapsed(), runtime.handle());

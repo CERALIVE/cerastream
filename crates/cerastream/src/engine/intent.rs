@@ -24,7 +24,7 @@
 //! nothing were suspended", and [`Self::suspension`] (when `Some`) is the honest
 //! record of why the RUNNING session currently differs from that.
 
-use cerastream_ipc::events::TransitionKind;
+use cerastream_ipc::events::{CaptureSuspension, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 
 /// A capture-loss internal transition still queued for execution. Storing a new
@@ -38,13 +38,22 @@ pub(crate) struct InternalRequest {
 }
 
 /// Why the RUNNING session currently deviates from [`IntentState::intended`].
-/// `kind` mirrors the wire [`TransitionKind`] vocabulary so it can be reported
-/// verbatim on `status.active_encode.capture.suspension` (todo 11+ wires that
-/// projection; this todo only maintains the value).
+/// Transition phase and operator-visible suspension cause are distinct vocabularies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Suspension {
     pub(crate) kind: TransitionKind,
+    pub(crate) suspension_kind: SuspensionKind,
     pub(crate) since_ms: u64,
+}
+
+impl Suspension {
+    pub(crate) const fn on_wire(self, resume_attempts: u32) -> CaptureSuspension {
+        CaptureSuspension {
+            kind: self.suspension_kind,
+            since_ms: self.since_ms,
+            resume_attempts,
+        }
+    }
 }
 
 /// Operator intent vs. the running projection, plus the one internal-transition
@@ -65,6 +74,9 @@ pub(crate) struct IntentState {
     /// `start`. Reset by every operator transaction; internal-transition callers
     /// (todo 11+) own incrementing it.
     pub(crate) resume_attempts: u32,
+    /// The actual device selected when `intended.input_id` was absent. An
+    /// internal rebuild must not silently choose a different auto candidate.
+    pub(crate) suspended_input_id: Option<String>,
     /// The operator cleared the suspension with a new command, but its
     /// accepted running projection still differs from `intended`. Keep future
     /// deltas based on intent until a build actually restores that projection.
@@ -81,6 +93,7 @@ impl IntentState {
         self.pending = None;
         self.suspension = None;
         self.resume_attempts = 0;
+        self.suspended_input_id = None;
         self.projection_diverged = false;
     }
 
@@ -91,6 +104,7 @@ impl IntentState {
     pub(crate) fn clear_transaction(&mut self) {
         self.pending = None;
         self.suspension = None;
+        self.suspended_input_id = None;
     }
 
     /// Operator `switch-input`: clears the transaction (as every operator action
@@ -178,11 +192,31 @@ pub(crate) fn standby_only_projection(intended: &StartParams) -> StartParams {
 /// kind that succeeds clears [`IntentState::suspension`] outright rather than
 /// recording itself as a new suspension — the whole point of running it.
 #[must_use]
-pub(crate) fn suspension_after_success(kind: TransitionKind, since_ms: u64) -> Option<Suspension> {
+pub(crate) fn suspension_after_success(
+    kind: TransitionKind,
+    since_ms: u64,
+    intended: Option<&StartParams>,
+) -> Option<Suspension> {
     match kind {
         TransitionKind::Resume | TransitionKind::Restore => None,
         TransitionKind::Suspend | TransitionKind::Adapt | TransitionKind::SafeHarbor => {
-            Some(Suspension { kind, since_ms })
+            let suspension_kind = if kind == TransitionKind::Adapt {
+                SuspensionKind::RateAdapted
+            } else if intended.is_some_and(|p| p.composition.is_some()) {
+                SuspensionKind::CompositionPrimaryAbsent
+            } else if intended.is_some_and(|p| {
+                p.video_passthrough
+                    .is_none_or(|mode| mode != cerastream_ipc::messages::VideoPassthrough::Off)
+            }) {
+                SuspensionKind::PassthroughSourceAbsent
+            } else {
+                SuspensionKind::RateAdapted
+            };
+            Some(Suspension {
+                kind,
+                suspension_kind,
+                since_ms,
+            })
         }
     }
 }
@@ -208,6 +242,7 @@ mod tests {
         intent.set_pending(TransitionKind::Suspend, params("hdmi"));
         intent.suspension = Some(Suspension {
             kind: TransitionKind::Suspend,
+            suspension_kind: SuspensionKind::RateAdapted,
             since_ms: 10,
         });
         intent.resume_attempts = 3;
@@ -235,6 +270,7 @@ mod tests {
         intent.set_pending(TransitionKind::Suspend, params("hdmi"));
         intent.suspension = Some(Suspension {
             kind: TransitionKind::Suspend,
+            suspension_kind: SuspensionKind::RateAdapted,
             since_ms: 5,
         });
 
@@ -253,6 +289,7 @@ mod tests {
         intent.on_operator_start(params("hdmi"));
         intent.suspension = Some(Suspension {
             kind: TransitionKind::Suspend,
+            suspension_kind: SuspensionKind::RateAdapted,
             since_ms: 1,
         });
         let running = params("standby-projection");
@@ -288,30 +325,39 @@ mod tests {
 
     #[test]
     fn resume_class_kinds_clear_suspension_on_success() {
-        assert_eq!(suspension_after_success(TransitionKind::Resume, 1), None);
-        assert_eq!(suspension_after_success(TransitionKind::Restore, 1), None);
+        assert_eq!(
+            suspension_after_success(TransitionKind::Resume, 1, None),
+            None
+        );
+        assert_eq!(
+            suspension_after_success(TransitionKind::Restore, 1, None),
+            None
+        );
     }
 
     #[test]
     fn suspend_class_kinds_record_themselves_on_success() {
         assert_eq!(
-            suspension_after_success(TransitionKind::Suspend, 7),
+            suspension_after_success(TransitionKind::Suspend, 7, None),
             Some(Suspension {
                 kind: TransitionKind::Suspend,
+                suspension_kind: SuspensionKind::RateAdapted,
                 since_ms: 7
             })
         );
         assert_eq!(
-            suspension_after_success(TransitionKind::SafeHarbor, 9),
+            suspension_after_success(TransitionKind::SafeHarbor, 9, None),
             Some(Suspension {
                 kind: TransitionKind::SafeHarbor,
+                suspension_kind: SuspensionKind::RateAdapted,
                 since_ms: 9
             })
         );
         assert_eq!(
-            suspension_after_success(TransitionKind::Adapt, 3),
+            suspension_after_success(TransitionKind::Adapt, 3, None),
             Some(Suspension {
                 kind: TransitionKind::Adapt,
+                suspension_kind: SuspensionKind::RateAdapted,
                 since_ms: 3
             })
         );

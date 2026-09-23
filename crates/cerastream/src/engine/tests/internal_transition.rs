@@ -8,7 +8,7 @@ use cerastream_core::sources::{CapsEntry, DeviceRegistry, DiscoveredDevice, Null
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::ProcessErrorCode;
-use cerastream_ipc::events::{Event, EventEnvelope, TransitionKind};
+use cerastream_ipc::events::{Event, EventEnvelope, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{ChangeConfigParams, ConfigChangePhase, StartParams, StreamState};
 use cerastream_ipc::EventBus;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
@@ -239,6 +239,7 @@ async fn an_operator_change_config_during_a_suspension_merges_into_the_operator_
             .composition = Some(composition);
         inner.intent.suspension = Some(Suspension {
             kind: TransitionKind::Suspend,
+            suspension_kind: SuspensionKind::CompositionPrimaryAbsent,
             since_ms: 1,
         });
         inner.current_params.as_mut().expect("running").composition = None;

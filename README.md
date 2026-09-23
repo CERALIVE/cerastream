@@ -6,8 +6,11 @@ re-plug reset, and three-second stable re-promotion. Standby exit stays immediat
 operator starts with no playable camera still fail typed. The separate internal
 transaction is host-tested: it keeps operator intent independent of the running
 projection, cancels at phase boundaries on stop, and falls back to a black
-standby-only session on failure. Composition/passthrough/rate-adapt triggers and
-hardware qualification remain outstanding. See the
+standby-only session on failure. Composition and passthrough suspension are
+host-tested; passthrough now rebuilds on a source failure into standby transcode
+and resumes after a stable rejoin, with at most three eligibility retries and a
+typed suspension in capture status. Rate-adapt and hardware qualification remain
+outstanding. See the
 [policy-preparation note](docs/notes/capture-leg-resilience.md#capture-failover-policy-preparation).
 
 The [capture-failover wire contract](docs/adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes)
