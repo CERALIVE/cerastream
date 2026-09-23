@@ -41,7 +41,7 @@ use cerastream_core::switching::SwitchEngine;
 use cerastream_hal::{BitrateUnit, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::{DeviceChange, Event};
+use cerastream_ipc::events::{DeviceChange, Event, RetimeCounters};
 use cerastream_ipc::messages::{
     AppliedBitrate, BitrateControl, ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult,
     ListDevicesParams, ListDevicesResult, MediaClass, PreviewAvailability, PreviewSessionParams,
@@ -90,6 +90,8 @@ mod encoder_health;
 #[cfg(test)]
 #[path = "engine/tests/encoder_health.rs"]
 mod encoder_health_tests;
+mod retime_watch;
+
 mod hardware;
 mod hdmirx;
 #[cfg(test)]
@@ -109,6 +111,9 @@ mod preview_encode;
 mod probe;
 mod reload;
 mod reporting;
+#[cfg(test)]
+#[path = "engine/tests/retime_watch.rs"]
+mod retime_watch_tests;
 mod retirement;
 mod state;
 mod teardown;
@@ -310,6 +315,8 @@ pub(crate) struct Session {
     /// watch — a passthrough session, a software encoder, or a Rockchip plugin
     /// predating the counters — and never a fabricated zero.
     encoder_health: Option<encoder_health::EncoderHealth>,
+    retime: Option<RetimeCounters>,
+    duplicated_advanced: bool,
     bitrate_unit: BitrateUnit,
     /// The encoder's real GObject bitrate property name, resolved from the HAL
     /// at build time so every bitrate write targets the property the element
@@ -454,6 +461,8 @@ impl Session {
             // `identity` exposes no `encoder-restarts`, so the watch is correctly
             // absent here — the same answer a software encoder gives in production.
             encoder_health: encoder_health::EncoderHealth::probe(&encoder),
+            retime: None,
+            duplicated_advanced: false,
             encoder: Some(encoder),
             bitrate_unit: BitrateUnit::KilobitsPerSecond,
             // `identity` stands in for the encoder, and it has no `bitrate`: naming

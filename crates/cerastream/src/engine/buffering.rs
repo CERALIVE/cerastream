@@ -277,11 +277,12 @@ impl Engine {
             return;
         }
         let (status, restart, subject) = {
-            let inner = self.inner.lock();
-            let Some(session) = inner.session.as_ref() else {
+            let mut inner = self.inner.lock();
+            let Some(session) = inner.session.as_mut() else {
                 return;
             };
             let restart = session.observe_encoder_health();
+            session.observe_retime();
             let subject = session
                 .encoder_health_subject()
                 .unwrap_or_default()

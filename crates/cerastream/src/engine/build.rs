@@ -408,6 +408,8 @@ impl Engine {
             // Seeded against the freshly realized element, so a restart in the
             // PLAYING-to-first-heartbeat window still reads as a rise.
             encoder_health: EncoderHealth::probe(&encoder),
+            retime: None,
+            duplicated_advanced: false,
             encoder: Some(encoder),
             bitrate_unit,
             bitrate_property,
