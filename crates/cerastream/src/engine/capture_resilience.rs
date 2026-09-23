@@ -29,6 +29,10 @@ use super::devices::CaptureFamily;
 /// Which leg a start makes active once the degrade dropped the signal-less ones,
 /// and whether that choice must be reported as a degraded SELECTION.
 pub(crate) mod capture_start_policy;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod loss_policy;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod recovery_lanes;
 
 /// Whether a capture leg reached PLAYING readiness during pre-flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,10 +76,24 @@ pub(crate) enum CaptureStartPlan {
     Proceed,
     /// At least one leg is signal-less AND at least one other can play: drop the
     /// signal-less ids and keep the stream (the degraded placeholder path).
-    Degraded { degraded: Vec<CaptureCauseEntry> },
+    Degraded {
+        degraded: Vec<CaptureCauseEntry>,
+    },
     /// Every capture leg is signal-less — the requested real source is
     /// unavailable, so the start fails with the typed error (only-source-missing).
-    Fatal { unavailable: Vec<CaptureCauseEntry> },
+    Fatal {
+        unavailable: Vec<CaptureCauseEntry>,
+    },
+    StandbyStart {
+        unavailable: Vec<CaptureCauseEntry>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartOrigin {
+    Operator,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Internal,
 }
 
 /// Decide the start plan from each capture leg's pre-flight readiness. The rule:
@@ -84,6 +102,13 @@ pub(crate) enum CaptureStartPlan {
 /// proceeds. The always-present test-pattern fallback legs are NOT counted here:
 /// a stream that requested a real capture must not silently become colour bars.
 pub(crate) fn plan_capture_start(outcomes: &[CaptureLegOutcome]) -> CaptureStartPlan {
+    plan_capture_start_with_origin(StartOrigin::Operator, outcomes)
+}
+
+pub(crate) fn plan_capture_start_with_origin(
+    origin: StartOrigin,
+    outcomes: &[CaptureLegOutcome],
+) -> CaptureStartPlan {
     let unavailable: Vec<CaptureCauseEntry> = outcomes
         .iter()
         .filter_map(|outcome| match outcome.readiness {
@@ -105,7 +130,10 @@ pub(crate) fn plan_capture_start(outcomes: &[CaptureLegOutcome]) -> CaptureStart
             degraded: unavailable,
         }
     } else {
-        CaptureStartPlan::Fatal { unavailable }
+        match origin {
+            StartOrigin::Operator => CaptureStartPlan::Fatal { unavailable },
+            StartOrigin::Internal => CaptureStartPlan::StandbyStart { unavailable },
+        }
     }
 }
 
@@ -529,6 +557,56 @@ mod tests {
                 }],
             },
         );
+    }
+
+    #[test]
+    fn operator_start_with_no_playable_camera_stays_fatal() {
+        let outcomes = [CaptureLegOutcome::signal_less("hdmi")];
+        let expected = CaptureStartPlan::Fatal {
+            unavailable: vec![CaptureCauseEntry {
+                device: "hdmi".to_string(),
+                cause: CaptureCause::NoSignal,
+            }],
+        };
+        assert_eq!(
+            plan_capture_start_with_origin(StartOrigin::Operator, &outcomes),
+            expected
+        );
+        assert_eq!(plan_capture_start(&outcomes), expected);
+    }
+
+    #[test]
+    fn internal_start_with_no_playable_camera_plans_standby() {
+        let outcomes = [CaptureLegOutcome::unavailable(
+            "hdmi",
+            CaptureCause::DeviceBusy,
+        )];
+        assert_eq!(
+            plan_capture_start_with_origin(StartOrigin::Internal, &outcomes),
+            CaptureStartPlan::StandbyStart {
+                unavailable: vec![CaptureCauseEntry {
+                    device: "hdmi".to_string(),
+                    cause: CaptureCause::DeviceBusy,
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn start_origin_only_changes_the_fatal_case() {
+        for outcomes in [
+            vec![],
+            vec![CaptureLegOutcome::playable("usb")],
+            vec![
+                CaptureLegOutcome::signal_less("hdmi"),
+                CaptureLegOutcome::playable("usb"),
+            ],
+        ] {
+            assert_eq!(
+                plan_capture_start_with_origin(StartOrigin::Internal, &outcomes),
+                plan_capture_start(&outcomes)
+            );
+        }
     }
 
     #[test]

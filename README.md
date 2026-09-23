@@ -1,5 +1,10 @@
 # cerastream
 
+Capture-failover policy is [PARTIAL]: pure loss, internal-start and recovery-lane
+planners are tested, but the live engine still uses its existing loss/rebind paths.
+Operator starts with no playable camera still fail typed. See the
+[policy-preparation note](docs/notes/capture-leg-resilience.md#capture-failover-policy-preparation).
+
 The [capture-failover wire contract](docs/adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes)
 is prepared at schema `0.21.0` with npm bindings `2026.9.11`: optional capture
 health/status, real switch-target source modes, and a sender-owned retime/adapt

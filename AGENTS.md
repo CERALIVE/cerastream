@@ -1,5 +1,14 @@
 # cerastream
 
+**Capture-failover pure policy [PARTIAL].** `engine/capture_resilience/loss_policy.rs`
+plans bus/vanish/source-change dispositions from real capture legs, with standby
+for the last switching camera; `recovery_lanes.rs` plans five fast probes, then
+2/4/8/16/30-second retries, replug reset, re-promotion dwell, dedupe and ranked
+capture-only fallback. `StartOrigin::Operator` preserves the existing fatal
+zero-playable-camera start; `Internal` plans standby instead. These decisions are
+host-tested but not connected to the running loss/rebind paths yet. See
+[`capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md#capture-failover-policy-preparation).
+
 **Capture-failover IPC contract [PARTIAL].** Schema `0.21.0` / prepared bindings
 `2026.9.11` add optional `active_encode.capture`, per-target source dimensions/rate,
 and optional `failover_rate_policy` on start/reload/change. This is the contract

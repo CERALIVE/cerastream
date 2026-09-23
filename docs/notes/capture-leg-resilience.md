@@ -98,6 +98,27 @@ degraded runtime notice keeps `code: "capture_video_error"` and gains an optiona
 drop the whole event on an unknown code, whereas its ordinary Zod object simply
 strips an unknown optional sibling. Never parse the human message for a cause.
 
+### Capture-failover policy preparation [PARTIAL]
+
+The pure `capture_resilience/loss_policy.rs` planner now classifies bus errors,
+registry vanish and HDMI source change by the same rule: an attributed switching
+leg with another live real camera degrades; the last live real camera enters
+standby. A previously degraded leg is ignored; an unattributable or foreign error
+surfaces. Composition distinguishes primary and secondary faults and suppresses
+secondary fallout after its primary has gone down. Passthrough needs an attributed
+live leg. The planner is not wired into any running path yet: today's only-camera
+bus error still surfaces, and no black standby graph exists at this step.
+
+`plan_capture_start` still means an operator start; an origin-aware pure entry
+point plans a standby start only for an internal replacement with no playable
+camera. The new recovery planner retains five immediate probe attempts then
+delays subsequent attempts by 2, 4, 8, 16 and 30 seconds (30 repeats). A genuine
+add outside the 3-second self-release window resets it; re-promotion waits for
+3 seconds of stability. Rejoins dedupe on present id and fallback selection ranks
+capture intent, native source mode, descending source fps and discovery order,
+with synthetic/network excluded and standby last. The live rebind budget and
+selection remain unchanged until the later integration steps.
+
 ### 2. Only-source-missing keeps the typed failure (negative case)
 
 The degraded policy applies ONLY when at least one other capture leg can play. A

@@ -262,17 +262,20 @@ impl Engine {
             }
         }
         match plan_capture_start(&outcomes) {
-            CaptureStartPlan::Fatal { unavailable } => Err(EngineError::CaptureUnavailable {
-                message: format!(
-                    "capture-source-unavailable: no capture input reached PLAYING ({})",
-                    unavailable
-                        .iter()
-                        .map(|entry| entry.device.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                capture_causes: unavailable,
-            }),
+            CaptureStartPlan::Fatal { unavailable }
+            | CaptureStartPlan::StandbyStart { unavailable } => {
+                Err(EngineError::CaptureUnavailable {
+                    message: format!(
+                        "capture-source-unavailable: no capture input reached PLAYING ({})",
+                        unavailable
+                            .iter()
+                            .map(|entry| entry.device.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    capture_causes: unavailable,
+                })
+            }
             CaptureStartPlan::Degraded { degraded } => Ok(degraded),
             CaptureStartPlan::Proceed => Ok(Vec::new()),
         }
