@@ -426,7 +426,7 @@ fn streaming_status_carries_active_encode_payload() {
             assert!(streaming);
             assert_eq!(active_input.as_deref(), Some("b"));
             assert_eq!(active_profile.as_deref(), Some("balanced"));
-            assert_eq!(active_encode, Some(ae));
+            assert_eq!(active_encode.as_deref(), Some(&ae));
         }
         other => panic!("expected a streaming Status, got {other:?}"),
     }

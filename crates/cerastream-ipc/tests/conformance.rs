@@ -285,7 +285,7 @@ fn emit_events(e: &mut Emitter) {
             spooled_bytes: None,
             data_headroom_bytes: None,
             disk_warning: None,
-            active_encode: Some(ActiveEncode {
+            active_encode: Some(Box::new(ActiveEncode {
                 codec: "h265".into(),
                 resolution: "1920x1080".into(),
                 framerate: 29.97,
@@ -317,7 +317,7 @@ fn emit_events(e: &mut Emitter) {
                 kernel_faults: Some(4),
                 skip_to_live: Some(3),
                 capture: None,
-            }),
+            })),
             preview_encoder_realized: Some(PreviewEncoderRealized {
                 selected_element: Some("mpph264enc".into()),
                 realized_element: "x264enc".into(),
@@ -482,11 +482,30 @@ fn emit_capture_statuses(e: &mut Emitter) {
                 spooled_bytes: None,
                 data_headroom_bytes: None,
                 disk_warning: None,
-                active_encode: Some(encode),
+                active_encode: Some(Box::new(encode)),
                 preview_encoder_realized: None,
             }),
         );
     }
+}
+
+fn session_switch_targets() -> Vec<SessionSwitchTarget> {
+    vec![
+        SessionSwitchTarget {
+            input_id: "a".into(),
+            kind: SessionSwitchTargetKind::Synthetic,
+            source_width: Some(1920),
+            source_height: Some(1080),
+            source_framerate: Some(30.0),
+        },
+        SessionSwitchTarget {
+            input_id: "b".into(),
+            kind: SessionSwitchTargetKind::Synthetic,
+            source_width: None,
+            source_height: None,
+            source_framerate: None,
+        },
+    ]
 }
 
 #[test]
@@ -581,22 +600,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         &ListSwitchTargetsResult {
             session_id: Some("session-1".into()),
             active_input: Some("a".into()),
-            switch_targets: vec![
-                SessionSwitchTarget {
-                    input_id: "a".into(),
-                    kind: SessionSwitchTargetKind::Synthetic,
-                    source_width: Some(1920),
-                    source_height: Some(1080),
-                    source_framerate: Some(30.0),
-                },
-                SessionSwitchTarget {
-                    input_id: "b".into(),
-                    kind: SessionSwitchTargetKind::Synthetic,
-                    source_width: None,
-                    source_height: None,
-                    source_framerate: None,
-                },
-            ],
+            switch_targets: session_switch_targets(),
         },
     );
 

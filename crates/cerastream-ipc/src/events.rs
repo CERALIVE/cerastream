@@ -78,8 +78,11 @@ pub enum Event {
         /// Additive (0.4.0): the engine's resolved runtime encode state (codec,
         /// resolution, framerate, active input, decoder). Absent on a legacy
         /// emitter or a bare state-only heartbeat.
+        ///
+        /// Boxed for `clippy::large_enum_variant`; `Option<Box<_>>` serializes
+        /// byte-identically to `Option<_>`, so this is not a wire change.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        active_encode: Option<ActiveEncode>,
+        active_encode: Option<Box<ActiveEncode>>,
         /// Additive: what this session's PREVIEW branch is actually encoding
         /// with — a separate realized fact from [`ActiveEncode`], which describes
         /// the egress encode. Absent when the session has no preview branch, on a
@@ -487,7 +490,7 @@ mod tests {
             ..
         } = ev
         {
-            *active_encode = Some(ActiveEncode {
+            *active_encode = Some(Box::new(ActiveEncode {
                 codec: "h265".into(),
                 resolution: "1920x1080".into(),
                 framerate: 29.97,
@@ -504,7 +507,7 @@ mod tests {
                 kernel_faults: None,
                 skip_to_live: None,
                 capture: None,
-            });
+            }));
         }
         ev.set_seq(3);
         let v = serde_json::to_value(&ev).unwrap();
