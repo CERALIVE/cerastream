@@ -938,6 +938,14 @@ switching transcode session on the secondary alone, full-frame. Capture status
 reports `suspension.kind = composition_primary_absent` with `since_ms` and
 `resume_attempts`.
 
+The known-loss handler explicitly selects the linked black pad after retiring
+the primary, then restores priority-based auto-switch on primary rejoin. Merely
+writing `active-pad` while `auto-switch=true` is ineffective: `fallbackswitch`
+accepts the GObject write but ignores it, and on a same-tick loss of both cameras
+its old active pad can remain selected long enough to freeze the host matrix.
+The 750 ms advancing-frame checkpoint and a direct black-pad assertion pin both
+properties; this is host evidence, not the RK3588 floor drill.
+
 The primary's identity for resume purposes is `IntentState.intended.input_id`, the
 operator's explicit primary at composition start. When that device is committed
 and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell), `Resume` requests
