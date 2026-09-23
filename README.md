@@ -497,6 +497,13 @@ keeps the DMA-BUF proposal reachable when capture cadence before `videorate`
 differs from encode cadence. The memory-layout contract remains strict. See the
 [lifecycle repair evidence](docs/notes/composition-lifecycle.md).
 
+The secondary source now selects an advertised frame rate **and** resolution no
+higher than the configured session mode; a 1080p camera can overlay a 2160p
+program without asking its source for 2160p. The compositor output and primary
+capture remain pinned to the session. The device-wide fallback for width-list
+caps preserves the BRIO's known 4K30 offering; this generalization is host-tested,
+not newly board-qualified. See the [source-mode contract](docs/notes/source-mode-ceiling.md).
+
 Losing the composition PRIMARY — pulling the HDMI cable mid-session — is one
 fault, not one per leg. `rgacompositor` refuses the frame and GstAggregator then
 marks every sink pad failed, so the untouched secondary is forced to post its own

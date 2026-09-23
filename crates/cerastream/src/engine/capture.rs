@@ -28,6 +28,7 @@ mod probe_caps;
 /// Which concrete ingest [`InputKind`] a device resolves to under an intent, an
 /// output codec and an explicit capture-MODE family.
 pub(crate) mod resolve;
+pub(crate) mod source_mode;
 
 #[cfg(test)]
 pub(crate) use resolve::{auto_input_kind, explicit_input_kind, libuvc_matched_kind};

@@ -1333,12 +1333,25 @@ at the 2 s bound. `videorate` sits AFTER that capsfilter and never gets to absor
 anything, which is why an open output range could not help: the constraint it
 removed was never the binding one.
 
-`composition::secondary_source_framerate` makes the session rate a **ceiling**
-for that leg: the highest rate the device advertises that does not exceed it. A
+`capture::source_mode::resolve_source_mode` makes the session rate and resolution
+**ceilings** for that leg: the highest advertised rate at a chosen geometry and
+the highest advertised geometry no larger than the session's. A
 camera advertising the session rate keeps byte-identical caps, the chosen rate is
 never ABOVE the session's (so a secondary can never cost more capture bandwidth
 than before), and a device advertising nothing usable keeps the session rate so
 the operator still gets the honest refusal.
+
+This pure classifier has five verdicts: `Native`, `Retimed`, `Rescaled`,
+`RetimedRescaled`, and `Unusable`. Composition applies BOTH selected axes only
+to the secondary source; the primary and pinned compositor output stay at the
+session mode. A width-list caps structure (the BRIO's `{4096,3840}`) has no
+scalar width in `CapsEntry`, but retains its known height and frame-rate list;
+the classifier keeps the session geometry at that height and judges its rate
+device-wide. A genuinely 1080p-max ladder instead selects 1080p under a 2160p
+session. Missing/unusable media-family evidence keeps the original session
+values so the existing negotiation failure remains visible. Host-only tests
+cover the mode matrix; this extension has no new board receipt. See
+[`docs/notes/source-mode-ceiling.md`](docs/notes/source-mode-ceiling.md).
 
 **The cached ladder is judged device-wide when it cannot spell the geometry, and
 that is load-bearing.** `CapsEntry` holds ONE width, so a v4l2 structure
