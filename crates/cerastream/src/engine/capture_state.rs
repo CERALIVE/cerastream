@@ -5,9 +5,7 @@
 use std::time::UNIX_EPOCH;
 
 use cerastream_core::graph::config_mapping::framerate_to_wire;
-use cerastream_ipc::events::{
-    ActiveSourceMode, CaptureState, CaptureStatus, DegradedInput, FailoverRatePolicy,
-};
+use cerastream_ipc::events::{ActiveSourceMode, CaptureState, CaptureStatus, DegradedInput};
 
 use super::capture::source_mode::SourceModeClass;
 use super::{Session, SessionMode, STANDBY_LEG_ID};
@@ -58,7 +56,7 @@ impl Session {
             transition: None,
             active_source: self.active_source_mode(),
             retime: self.retime.clone(),
-            failover_rate_policy: FailoverRatePolicy::Retime,
+            failover_rate_policy: self.failover_rate_policy,
         })
     }
 

@@ -120,6 +120,10 @@ mod pipeline;
 mod play_state;
 mod preview_encode;
 mod probe;
+mod rate_adapt;
+#[cfg(test)]
+#[path = "engine/tests/rate_adapt.rs"]
+mod rate_adapt_tests;
 mod reload;
 mod reporting;
 #[cfg(test)]
@@ -347,6 +351,8 @@ pub(crate) struct Session {
     retime: Option<RetimeCounters>,
     duplicated_advanced: bool,
     capture_suspension: Option<cerastream_ipc::events::CaptureSuspension>,
+    failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy,
+    automatic_failover: Option<rate_adapt::AutomaticFailover>,
     bitrate_unit: BitrateUnit,
     /// The encoder's real GObject bitrate property name, resolved from the HAL
     /// at build time so every bitrate write targets the property the element
@@ -503,6 +509,8 @@ impl Session {
             retime: None,
             duplicated_advanced: false,
             capture_suspension: None,
+            failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy::Retime,
+            automatic_failover: None,
             encoder: Some(encoder),
             bitrate_unit: BitrateUnit::KilobitsPerSecond,
             // `identity` stands in for the encoder, and it has no `bitrate`: naming
@@ -633,6 +641,11 @@ pub(crate) struct Inner {
     /// Operator intent vs. the running projection, plus the queued
     /// internal-transition request (Todo 10) — see `engine::intent`.
     intent: intent::IntentState,
+    failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy,
+    rate_adapt_dwell: Option<rate_adapt::AdaptDwell>,
+    rate_adapt_projection: Option<StartParams>,
+    rate_adapt_origin: Option<capture_resilience::ActiveIntent>,
+    rate_adapt_restore_pending: bool,
     /// The in-flight internal transition's cancellation flag, set by `stop`
     /// BEFORE it waits on `lifecycle` so the transition halts at its next
     /// phase boundary instead of racing a teardown against a fresh build.
@@ -758,6 +771,11 @@ impl Engine {
                 change_counter: 0,
                 change_in_flight: false,
                 intent: intent::IntentState::default(),
+                failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy::Retime,
+                rate_adapt_dwell: None,
+                rate_adapt_projection: None,
+                rate_adapt_origin: None,
+                rate_adapt_restore_pending: false,
                 transition_cancel: None,
                 transition_scheduled: false,
             })),

@@ -162,6 +162,8 @@ impl Engine {
                 let result =
                     self.run_live_composition_change(&attempt_id, projection.clone(), composition);
                 if result.phase == ConfigChangePhase::Applied {
+                    self.inner.lock().failover_rate_policy =
+                        merged.failover_rate_policy.unwrap_or_default();
                     self.inner.lock().intent.set_intended(merged, &projection);
                 }
                 return Ok(result);
@@ -171,6 +173,8 @@ impl Engine {
             .run_change(&attempt_id, projection.clone(), deadlines)
             .await;
         if result.phase == ConfigChangePhase::Applied {
+            self.inner.lock().failover_rate_policy =
+                merged.failover_rate_policy.unwrap_or_default();
             self.inner.lock().intent.set_intended(merged, &projection);
         }
         Ok(result)

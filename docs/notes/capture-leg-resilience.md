@@ -38,9 +38,39 @@ separate divergence marker even after clearing the old suspension, so the next
 delta continues to merge onto the operator's intent instead of the projection.
 The computed worst-case bound is three 5 s teardowns plus two 25 s start/gate
 sequences, 65 s, matching the IPC constant. The current host tests prove this
-transaction and the real standby-start graph; composition/passthrough suspension
-producers and rate adaptation are later integration work, and no physical board
-qualification is implied.
+transaction and the real standby-start graph, as well as the composition,
+passthrough and rate-adaptation producers. No physical board qualification is
+implied.
+
+### Failover-rate policy (2026-09-23) [PARTIAL]
+
+`start.failover_rate_policy` defaults to `retime`: a smaller/slower backup stays
+on the existing `videorate`/scaling path and causes no session rebuild. A live
+`reload-config` changes the policy immediately (including while idle); an applied
+`change-config` delta merges onto operator intent, preserving an omitted policy.
+The policy reported in `active_encode.capture.failover_rate_policy` is the stored
+live value, including for composition, although composition's fixed pair does not
+participate in ranked switching-backup adaptation.
+
+With opt-in `adapt`, the successful automatic active-pad actuator records the
+backup id and instant. The tick requires that record AND an active id different
+from `rebind.operator_active`; an operator `switch-input` updates the latter but
+does not create an automatic-actuation record. A changed actuation instant or
+source-mode class resets the continuous five-second dwell. Only a real capture
+leg with `Retimed`, `Rescaled` or `RetimedRescaled` class qualifies; the selected
+backup's actual resolution and frame rate must not exceed the operator's
+configured ceilings. The internal `Adapt` request selects that backup at its
+actual mode. Operator intent remains unchanged, and capture status reports a
+`rate_adapted` suspension once the transition commits.
+
+The originally intended device's committed, stable three-second return queues
+`Restore` with the *entire* original operator request. A physically missing
+device would otherwise disappear from the rebuilt session's discovery roster;
+the adapted session retains its identity and rejoin route so its eventual
+return can be seen. Failed restores take the internal standby safe harbor,
+re-establish the backup projection and retry at most three times; exhaustion
+publishes one notice and leaves the backup stream adapted. These are host
+regressions, not a claim that a real capture tuple or board has passed.
 
 **Status:** decided (Todo 35, L6), extended by Decision §5 (PR #66), Decision §6
 (PR #80, post-splice bus errors) and Decision §7 (libuvc-held devices). Design gate ahead of implementation, per the

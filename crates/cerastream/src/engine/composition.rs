@@ -369,9 +369,7 @@ impl super::Session {
     pub(super) fn composition_capture_status(
         &self,
     ) -> Option<cerastream_ipc::events::CaptureStatus> {
-        use cerastream_ipc::events::{
-            CaptureState, CaptureStatus, DegradedInput, FailoverRatePolicy,
-        };
+        use cerastream_ipc::events::{CaptureState, CaptureStatus, DegradedInput};
         let composition = self.composition.as_ref()?;
         let state = if composition.is_floor_active() {
             CaptureState::Degraded
@@ -401,7 +399,7 @@ impl super::Session {
             transition: None,
             active_source: None,
             retime: None,
-            failover_rate_policy: FailoverRatePolicy::Retime,
+            failover_rate_policy: self.failover_rate_policy,
         })
     }
 }

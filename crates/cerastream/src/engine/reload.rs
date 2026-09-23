@@ -146,6 +146,20 @@ impl Engine {
         if let Some(mode) = params.preview_encode {
             self.cfg.lock().preview.preview_encode = config_mode_from_wire(mode);
         }
+        if let Some(policy) = params.failover_rate_policy {
+            let mut inner = self.inner.lock();
+            inner.failover_rate_policy = policy;
+            if let Some(session) = inner.session.as_mut() {
+                session.failover_rate_policy = policy;
+            }
+            if let Some(current) = inner.current_params.as_mut() {
+                current.failover_rate_policy = Some(policy);
+            }
+            if let Some(intended) = inner.intent.intended.as_mut() {
+                intended.failover_rate_policy = Some(policy);
+            }
+            inner.rate_adapt_dwell = None;
+        }
         Ok(ReloadConfigResult {
             applied,
             bitrate_control,

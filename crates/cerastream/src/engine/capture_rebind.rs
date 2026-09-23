@@ -951,6 +951,10 @@ impl Session {
         }
         self.switch_engine = next_switch;
         self.active = id.to_string();
+        self.automatic_failover = Some(super::rate_adapt::AutomaticFailover {
+            input_id: id.to_string(),
+            since: Instant::now(),
+        });
         true
     }
 

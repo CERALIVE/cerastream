@@ -71,6 +71,22 @@ fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
     }
 }
 
+fn realized_program_elements(
+    graph: &RealizedGraph,
+) -> Result<(gst::Element, gst::Element), EngineError> {
+    let encoder = graph
+        .encoder()
+        .ok_or_else(|| EngineError::Internal("realized graph has no encoder".to_string()))?
+        .element()
+        .clone();
+    let sink = graph
+        .program_sink()
+        .ok_or_else(|| EngineError::Internal("realized graph has no program sink".to_string()))?
+        .element()
+        .clone();
+    Ok((encoder, sink))
+}
+
 /// The passive black standby leg (Todo 7): built the same way as LEG_A/LEG_B, so
 /// it shares their pipeline-clock synthetic timestamping (`pipeline::build_leg`).
 /// It exists only as the `set_active_leg` target while every real capture input
@@ -241,16 +257,7 @@ impl Engine {
         let bitrate_property = encoder_bitrate_property(self.platform, video);
         let (realized, pixel_audit) = self.realize_transcode_tail(&tail, profile, video)?;
         let pipeline = realized.pipeline().clone();
-        let encoder = realized
-            .encoder()
-            .ok_or_else(|| EngineError::Internal("realized graph has no encoder".to_string()))?
-            .element()
-            .clone();
-        let appsink = realized
-            .program_sink()
-            .ok_or_else(|| EngineError::Internal("realized graph has no program sink".to_string()))?
-            .element()
-            .clone();
+        let (encoder, appsink) = realized_program_elements(&realized)?;
         drop(realized);
         let mux = pipeline.by_name("mux").ok_or_else(|| {
             EngineError::Internal("realized graph has no program mux".to_string())
@@ -471,6 +478,8 @@ impl Engine {
         preview_encode.report();
         let allocation_router = self.build_allocation_router(&pipeline, &encoder, &out_caps)?;
         let session = Session {
+            failover_rate_policy: params.failover_rate_policy.unwrap_or_default(),
+            automatic_failover: None,
             pipeline,
             program_sink: appsink,
             allocation_router,

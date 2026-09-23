@@ -55,6 +55,11 @@ impl Engine {
                 && inner.state == StreamState::Idle
             {
                 inner.intent.on_operator_start(params.clone());
+                inner.failover_rate_policy = params.failover_rate_policy.unwrap_or_default();
+                inner.rate_adapt_dwell = None;
+                inner.rate_adapt_projection = None;
+                inner.rate_adapt_origin = None;
+                inner.rate_adapt_restore_pending = false;
             }
         }
         self.start_locked(params, StartOrigin::Operator).await
@@ -251,6 +256,10 @@ impl Engine {
         let session_id;
         {
             let mut inner = self.inner.lock();
+            if origin == StartOrigin::Internal {
+                super::rate_adapt::preserve_intended_route(&inner, &mut session);
+            }
+            session.failover_rate_policy = inner.failover_rate_policy;
             inner.counter += 1;
             session_id = format!("cs-{}", inner.counter);
             session.session_id = session_id.clone();

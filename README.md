@@ -9,16 +9,21 @@ projection, cancels at phase boundaries on stop, and falls back to a black
 standby-only session on failure. Composition and passthrough suspension are
 host-tested; passthrough now rebuilds on a source failure into standby transcode
 and resumes after a stable rejoin, with at most three eligibility retries and a
-typed suspension in capture status. Rate-adapt and hardware qualification remain
-outstanding. See the
+typed suspension in capture status. The default failover-rate policy retimes a
+slower backup without a rebuild; opt-in adapt rebuilds an automatically selected
+switching backup at its real mode after five seconds and restores the configured
+mode after the intended camera returns stable for three seconds. Operator switches
+never trigger adaptation. Composition reports the policy but does not adapt its
+fixed primary/secondary graph. All of this is host-tested; hardware qualification
+remains outstanding. See the
 [policy-preparation note](docs/notes/capture-leg-resilience.md#capture-failover-policy-preparation).
 
 The [capture-failover wire contract](docs/adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes)
 is prepared at schema `0.21.0` with npm bindings `2026.9.11`: optional capture
 health/status, real switch-target source modes, and a sender-owned retime/adapt
-policy. This is a contract preparation, not live standby behavior or a published
-binding. Runtime feature tokens remain withheld until the engine implements them;
-publish bindings before any consumer reads these fields.
+policy. The engine implementation is host-tested, but the binding is not yet
+published. Runtime now advertises both capture feature tokens; publish bindings
+before any consumer reads these fields.
 
 Session status exposes `active_encode.skip_to_live`, the existing count of aged
 RAM backlogs discarded to return to live. It remains available after missed
