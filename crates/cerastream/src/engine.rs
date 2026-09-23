@@ -77,6 +77,7 @@ mod build;
 mod capture;
 mod capture_rebind;
 mod capture_resilience;
+mod capture_state;
 mod catchup;
 mod change_policy;
 mod composition;
@@ -252,6 +253,13 @@ const OUTPUT_CAPS: &str = "video/x-raw,format=I420,width=640,height=480,framerat
 /// The two test-pattern legs the generic first-boot profile exposes.
 const LEG_A: (&str, &str) = ("a", "ball");
 const LEG_B: (&str, &str) = ("b", "smpte");
+
+/// The passive black standby leg id (Todo 7): built alongside `LEG_A`/`LEG_B` for
+/// every non-composition, non-passthrough session, but excluded from
+/// `live_capture_ids`, `switchable_leg`/`switch_targets` and `switch-input`
+/// admission — it exists only as the `set_active_leg` target while every real
+/// capture input is lost.
+pub(crate) const STANDBY_LEG_ID: &str = "standby";
 
 /// GStreamer name of the `Role::AudioDelay` identity element (set by the graph
 /// builder via `identity_named("a_delay", Role::AudioDelay)`).
@@ -429,6 +437,15 @@ pub(crate) struct Session {
     /// `Some` only for a capture-leg transcode session, `None` for test-pattern,
     /// network, and passthrough sessions (which are never hotplug-reconciled).
     rebind: Option<capture_rebind::CaptureRebindCtx>,
+    /// Set the moment every real capture input is lost and the program falls
+    /// back to the passive [`STANDBY_LEG_ID`] leg; cleared the moment a real
+    /// camera rejoins. Wall-clock (not monotonic) so `CaptureStatus.standby_since_ms`
+    /// can report it directly as unix millis.
+    standby_since: Option<std::time::SystemTime>,
+    /// The `(min, max)` bitrate pair in force just before standby clamped
+    /// [`Self::bounds`] to the floor, restored verbatim (or reload-adjusted, see
+    /// `reload.rs`) the moment standby exits. `None` outside standby.
+    standby_saved_bounds: Option<BitrateBounds>,
     /// What this session's preview branch resolved its encoder to, and why. Fixed
     /// at build time — the graph pins the element, so it never changes mid-session.
     preview_encode: preview_encode::PreviewEncodeResolution,
@@ -507,6 +524,8 @@ impl Session {
             gop_probe_ms: None,
             degraded_inputs: Vec::new(),
             rebind: None,
+            standby_since: None,
+            standby_saved_bounds: None,
             preview_encode: preview_encode::PreviewEncodeResolution::default(),
             pixel_audit: None,
         }

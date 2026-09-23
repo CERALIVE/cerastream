@@ -675,7 +675,10 @@ fn mid_stream_vanish_then_return_rejoins_the_leg() {
         inner.state = StreamState::Streaming;
     }
 
-    // The USB device vanishes: its leg is torn down and recorded degraded.
+    // The USB device vanishes — it was the ONLY real capture leg, so the
+    // program falls over to standby (Todo 7) instead of the pre-standby
+    // fallback: its leg is torn down and recorded degraded exactly as before,
+    // but the post-vanish active leg is now "standby", not "a".
     *engine.device_registry.lock().unwrap() = registry(vec![]);
     engine.capture_rebind_tick();
     {
@@ -689,16 +692,22 @@ fn mid_stream_vanish_then_return_rejoins_the_leg() {
             session.degraded_inputs.iter().any(|d| d == "usb"),
             "the vanished device is recorded degraded",
         );
+        assert_eq!(
+            session.active, "standby",
+            "the last real camera vanishing falls over to standby, not synthetic 'a'",
+        );
     }
     let vanish_notices = drain_error_reasons(&mut rx);
     assert!(
         vanish_notices
             .iter()
-            .any(|r| r.contains("usb") && r.contains("vanished")),
-        "a degraded notice names the vanished input, got: {vanish_notices:?}",
+            .any(|r| r.contains("all capture inputs unavailable")),
+        "the standby-entry notice fires, got: {vanish_notices:?}",
     );
 
-    // The USB device returns and probes playable: the leg rejoins.
+    // The USB device returns and probes playable: the leg rejoins and standby
+    // exits IMMEDIATELY (no dwell — the one re-promotion case that isn't
+    // deferred).
     *engine.device_registry.lock().unwrap() =
         registry(vec![DiscoveredDevice::video("USB Capture", "usb")]);
     engine.capture_rebind_tick();
@@ -712,6 +721,10 @@ fn mid_stream_vanish_then_return_rejoins_the_leg() {
         assert!(
             !session.degraded_inputs.iter().any(|d| d == "usb"),
             "the rejoined device is no longer degraded",
+        );
+        assert_eq!(
+            session.active, "usb",
+            "standby exits immediately once the real camera rejoins",
         );
     }
     let rejoin_notices = drain_error_reasons(&mut rx);
@@ -1495,14 +1508,18 @@ fn a_post_splice_capture_error_degrades_while_another_leg_is_live() {
     teardown_live_session(&engine);
 }
 
-/// The negative/regression case: the SAME failure with no other capture leg still
-/// surfaces as a genuine engine error, and the leg is neither torn down nor
-/// degraded. The only-source contract Todo 35 established is unchanged — a stream
-/// that requested a real capture is never silently reduced to the pattern fill.
+/// Superseded by Todo 7's standby policy (was
+/// `the_only_capture_leg_erroring_still_surfaces_the_engine_error`, which pinned
+/// the pre-standby behaviour): the SAME failure with no other capture leg no
+/// longer surfaces a raw, undirected engine error. It enters standby — the
+/// leg is torn down and degraded exactly like any other lost leg, so the
+/// EXISTING rejoin machinery can bring it back — and the program keeps
+/// streaming instead of leaving the operator with a dead-end error and no
+/// indication the stream is still alive.
 #[test]
-fn the_only_capture_leg_erroring_still_surfaces_the_engine_error() {
+fn the_only_capture_leg_erroring_enters_standby_and_stays_rejoinable() {
     if gst::init().is_err() {
-        eprintln!("SKIP only_capture_leg_erroring_surfaces: gstreamer init failed");
+        eprintln!("SKIP only_capture_leg_erroring_enters_standby: gstreamer init failed");
         return;
     }
     let (engine, mut rx) = streaming_engine(vec![DiscoveredDevice::video("HDMI", "hdmi")]);
@@ -1512,18 +1529,28 @@ fn the_only_capture_leg_erroring_still_surfaces_the_engine_error() {
     let reasons = route_bus_error(&engine, &mut rx, &head, raw);
 
     assert!(
-        reasons.iter().any(|r| r == raw),
-        "the raw engine error still reaches the operator, got: {reasons:?}",
+        !reasons.iter().any(|r| r == raw),
+        "the raw GStreamer string must NOT reach the operator, got: {reasons:?}",
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("all capture inputs unavailable")),
+        "the standby-entry notice fires, got: {reasons:?}",
     );
     let inner = engine.inner.lock();
     let session = inner.session.as_ref().unwrap();
     assert!(
-        session.legs.iter().any(|l| l.id == "hdmi"),
-        "the only real source is NOT silently torn down",
+        !session.legs.iter().any(|l| l.id == "hdmi"),
+        "the last real capture leg is torn down, same as any other lost leg",
     );
     assert!(
-        session.degraded_inputs.is_empty(),
-        "and it is NOT silently degraded",
+        session.degraded_inputs.iter().any(|d| d == "hdmi"),
+        "and stays REJOINABLE — recorded degraded for the existing rejoin loop",
+    );
+    assert_eq!(
+        session.active, "standby",
+        "the program falls over to the passive standby leg, not left dead",
     );
     drop(inner);
 

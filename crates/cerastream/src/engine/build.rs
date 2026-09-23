@@ -56,7 +56,7 @@ use super::pipeline::{attach_appsink, attach_switch_metrics, build_leg};
 use super::preview_publish::attach_session_preview_publisher;
 use super::probe::NetworkCodecCell;
 use super::session::ResolvedEncode;
-use super::{Engine, Leg, Session, SessionMode, SwitchMetrics, LEG_A, LEG_B};
+use super::{Engine, Leg, Session, SessionMode, SwitchMetrics, LEG_A, LEG_B, STANDBY_LEG_ID};
 
 fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
     Leg {
@@ -67,6 +67,23 @@ fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
         held_device: None,
         source_mode: None,
     }
+}
+
+/// The passive black standby leg (Todo 7): built the same way as LEG_A/LEG_B, so
+/// it shares their pipeline-clock synthetic timestamping (`pipeline::build_leg`).
+/// It exists only as the `set_active_leg` target while every real capture input
+/// is lost; `session_switch.rs::switchable_leg` excludes it from every
+/// operator-facing roster and admission surface.
+fn build_standby_leg(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    caps: gst::Caps,
+    index: usize,
+    platform: cerastream_hal::HardwareKind,
+) -> Result<gst::Pad, EngineError> {
+    let mut standby_caps = caps;
+    standby_caps.make_mut().set("colorimetry", "bt709");
+    build_leg(pipeline, switch, &standby_caps, index, "black", platform)
 }
 
 fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, EngineError> {
@@ -330,6 +347,9 @@ impl Engine {
                 )?;
                 legs.push(passive_leg(id.to_string(), pad));
             }
+            let standby_pad =
+                build_standby_leg(&pipeline, &switch, caps, legs.len(), self.platform)?;
+            legs.push(passive_leg(STANDBY_LEG_ID.to_string(), standby_pad));
             let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
             attach_switch_metrics(&switch, &metrics)?;
             let initial_active = plan_initial_active(&legs, params.input_id.as_deref(), &degraded);
@@ -453,6 +473,8 @@ impl Engine {
             gop_probe_ms,
             degraded_inputs: degraded,
             rebind,
+            standby_since: None,
+            standby_saved_bounds: None,
             preview_encode,
             pixel_audit,
         })

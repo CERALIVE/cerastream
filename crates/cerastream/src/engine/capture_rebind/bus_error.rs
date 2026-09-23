@@ -41,6 +41,9 @@ use cerastream_ipc::events::Event;
 
 use crate::engine::capture::{capture_leg_spec, CaptureLegBuild, CaptureLegSpecError};
 use crate::engine::capture_resilience::capture_degraded_notice;
+use crate::engine::capture_resilience::loss_policy::{
+    plan_capture_loss, LossDisposition, LossTrigger, SessionShape,
+};
 use crate::engine::{Inner, Session, SessionMode};
 
 /// Element-name prefix every capture-leg element carries so a bus `Error` can be
@@ -121,6 +124,11 @@ pub(crate) enum BusErrorDisposition {
     /// failed. Both are ONE fault against the primary, and both take the whole
     /// composition graph down with them.
     CompositionFault,
+    /// Todo 7: attributed to the LAST live real capture leg in a non-composition
+    /// session — the program falls over to the passive standby leg instead of
+    /// surfacing the raw error, exactly as a hotplug vanish or an HDMI source
+    /// change of the last camera also does (same `plan_capture_loss` decision).
+    EnterStandby,
 }
 
 /// One session's view of a bus `Error`, as the composition-aware planner needs it.
@@ -147,7 +155,26 @@ pub(crate) struct SessionBusError<'a> {
 /// secondary failure against a healthy compositor is an independent event.
 fn plan_session_bus_error(input: &SessionBusError<'_>) -> BusErrorDisposition {
     let (SessionMode::Composition, Some(primary)) = (input.mode, input.composition_primary) else {
-        return plan_bus_error(input.leg, input.live_capture_ids, input.degraded_ids);
+        // Non-composition (Switching; Passthrough never attributes a leg here —
+        // see `Session::live_capture_ids` and the module note): route through
+        // the SAME `plan_capture_loss` every trigger uses, so a bus error, a
+        // hotplug vanish and an HDMI source change agree about when the last
+        // real camera enters standby versus an ordinary degrade.
+        return match plan_capture_loss(
+            LossTrigger::BusError,
+            input.leg,
+            &SessionShape::Switching,
+            input.live_capture_ids,
+            input.degraded_ids,
+        ) {
+            LossDisposition::EnterStandby => BusErrorDisposition::EnterStandby,
+            LossDisposition::Degrade => BusErrorDisposition::Degrade,
+            LossDisposition::AlreadyDegraded => BusErrorDisposition::AlreadyDegraded,
+            LossDisposition::Surface
+            | LossDisposition::CompositionPrimaryLost
+            | LossDisposition::CompositionSecondaryLost
+            | LossDisposition::PassthroughSourceLost => BusErrorDisposition::Surface,
+        };
     };
     if input.composition_down {
         return BusErrorDisposition::AlreadyDegraded;
@@ -259,6 +286,12 @@ impl CaptureErrorRouter {
                 .or_else(|| Some(raw_capture_error(reason))),
             BusErrorDisposition::Surface => Some(raw_capture_error(reason)),
             BusErrorDisposition::AlreadyDegraded => None,
+            BusErrorDisposition::EnterStandby => {
+                let Some(id) = leg else {
+                    return Some(raw_capture_error(reason));
+                };
+                Some(session.enter_standby(&id, None))
+            }
             BusErrorDisposition::Degrade => {
                 let Some(id) = leg else {
                     return Some(raw_capture_error(reason));

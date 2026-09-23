@@ -13,12 +13,17 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 
 use cerastream_core::sources::{stable_identity, DiscoveredDevice};
-use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
+use cerastream_ipc::error::{
+    CaptureCause, CaptureCauseEntry, EngineError, ProcessErrorCode, ProcessErrorSource,
+};
 use cerastream_ipc::events::Event;
 
 use super::capture::{
     probe_capture_leg_spec, realize_capture_leg_into, CaptureLegBuild, CaptureLegTarget,
     RealizedCaptureLeg,
+};
+use super::capture_resilience::loss_policy::{
+    plan_capture_loss, LossDisposition, LossTrigger, SessionShape,
 };
 use super::capture_resilience::{
     capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice, plan_capture_start,
@@ -27,7 +32,30 @@ use super::capture_resilience::{
 };
 use super::devices::capture_video_devices;
 use super::held_devices::{held_for, merge_held};
-use super::{Engine, Leg, Session};
+use super::{Engine, Leg, Session, SessionMode, STANDBY_LEG_ID};
+
+/// The session shape [`plan_capture_loss`] needs to disposition a loss, derived
+/// from live session state. Shared by all three loss triggers (bus error,
+/// hotplug vanish, HDMI source change) so they can never disagree about which
+/// session mode they are deciding for.
+pub(super) fn session_shape(session: &Session) -> SessionShape {
+    match session.mode {
+        SessionMode::Composition => SessionShape::Composition {
+            primary: session
+                .composition
+                .as_ref()
+                .map(|c| c.primary_input_id.clone())
+                .unwrap_or_default(),
+            secondary: session
+                .composition
+                .as_ref()
+                .map(|c| c.secondary_input_id.clone()),
+            down: session.composition.as_ref().is_some_and(|c| c.is_down()),
+        },
+        SessionMode::Passthrough => SessionShape::Passthrough,
+        SessionMode::Transcode => SessionShape::Switching,
+    }
+}
 
 /// Post-splice bus-error attribution + degrade: the same reconciliation this tick
 /// performs, driven by a leg's own GStreamer failure instead of a hotplug vanish.
@@ -94,6 +122,37 @@ impl Session {
         self.teardown_capture_leg(id);
         if !self.degraded_inputs.iter().any(|d| d == id) {
             self.degraded_inputs.push(id.to_string());
+        }
+    }
+
+    /// The `LossDisposition::EnterStandby` handler (Todo 7): the last real
+    /// capture input is lost, by any trigger. `id` degrades exactly like any
+    /// other lost leg — it lands in `degraded_inputs` and stays REJOINABLE, the
+    /// existing rejoin machinery is what brings it back — but the program keeps
+    /// producing by falling over to the passive [`STANDBY_LEG_ID`] leg instead of
+    /// going dark, and the bitrate floor clamps down so the SRT stream survives
+    /// on a non-zero feed. Publishes exactly ONE notice, reusing the existing
+    /// `capture_video_error` code.
+    pub(super) fn enter_standby(&mut self, id: &str, cause: Option<CaptureCause>) -> Event {
+        self.degrade_capture_leg(id);
+        self.set_active_leg(STANDBY_LEG_ID);
+        self.standby_since = Some(std::time::SystemTime::now());
+        if let Some(cause) = cause {
+            if let Some(ctx) = self.rebind.as_mut() {
+                ctx.capture_causes.insert(id.to_string(), cause);
+            }
+        }
+        self.enter_standby_bitrate_floor();
+        Event::Error {
+            seq: 0,
+            code: ProcessErrorCode::CaptureVideoError,
+            source: ProcessErrorSource::Engine,
+            reason: Some(
+                "all capture inputs unavailable; streaming standby until a camera returns"
+                    .to_string(),
+            ),
+            selected: false,
+            capture_cause: cause,
         }
     }
 
@@ -412,15 +471,39 @@ impl Engine {
                 .collect();
             let actions = reconcile_capture_legs(&live_capture, &present_ids);
 
+            // Todo 7: route every vanish through the SAME `plan_capture_loss`
+            // bus-error and HDMI source-change already use, so all three
+            // triggers agree on when the last real camera enters standby versus
+            // an ordinary degrade. `live` is recomputed each iteration — an
+            // earlier id's teardown in this same loop changes what "live" means
+            // for the next one.
+            let shape = session_shape(session);
             for id in &actions.teardown {
-                session.degrade_capture_leg(id);
-                notices.push(capture_degraded_notice(
-                    id,
-                    "device vanished mid-stream",
-                    None,
-                ));
+                let live = session.live_capture_ids();
+                let disposition = plan_capture_loss(
+                    LossTrigger::Vanished,
+                    Some(id),
+                    &shape,
+                    &live,
+                    &session.degraded_inputs,
+                );
+                if disposition == LossDisposition::EnterStandby {
+                    notices.push(session.enter_standby(id, None));
+                } else if disposition == LossDisposition::CompositionPrimaryLost {
+                    if let Some(event) = session.fault_composition("device vanished mid-stream") {
+                        notices.push(event);
+                    }
+                } else {
+                    session.degrade_capture_leg(id);
+                    notices.push(capture_degraded_notice(
+                        id,
+                        "device vanished mid-stream",
+                        None,
+                    ));
+                }
             }
             if session.mode != super::SessionMode::Composition
+                && session.active != STANDBY_LEG_ID
                 && actions.teardown.iter().any(|id| id == &session.active)
             {
                 session.repoint_active_to_first_leg();
@@ -614,7 +697,22 @@ impl Engine {
         }
         session.resume_composition(&job.device.id);
         notices.push(capture_rejoined_notice(&job.device.id));
-        if session.maybe_promote_operator_active(&job.device) {
+        // Standby exit is the ONE re-promotion case with no dwell (Todo 7): a
+        // real camera returning while the program is on the passive standby leg
+        // re-promotes IMMEDIATELY, unlike the general re-promotion dwell todo 8
+        // adds elsewhere. Reuses the EXISTING promoted notice — never a second
+        // notice type — naming whichever leg the ranked selector actually chose,
+        // which need not be this rejoin's own device if a higher-ranked backup
+        // also rejoined earlier this tick.
+        if session.active == STANDBY_LEG_ID {
+            session.standby_since = None;
+            session.exit_standby_bitrate_floor();
+            session.repoint_active_to_first_leg();
+            if session.active != STANDBY_LEG_ID {
+                let promoted = session.active.clone();
+                notices.push(capture_promoted_notice(&promoted));
+            }
+        } else if session.maybe_promote_operator_active(&job.device) {
             notices.push(capture_promoted_notice(&job.device.id));
         }
         notices
@@ -660,12 +758,16 @@ fn discard_realized_leg(
 }
 
 impl Session {
-    /// Prefer a ranked capture input; retain the historical fallback when none remains.
+    /// Prefer a ranked capture input; fall over to the passive standby leg when
+    /// none remains (Todo 7 closes the gap todo 6 deliberately left open — before
+    /// standby existed this second tier was `legs.first()`, i.e. synthetic `a`).
     pub(super) fn repoint_active_to_first_leg(&mut self) {
-        let Some(first) = self
-            .select_failover_leg()
-            .or_else(|| self.legs.first().map(|leg| leg.id.clone()))
-        else {
+        let Some(first) = self.select_failover_leg().or_else(|| {
+            self.legs
+                .iter()
+                .any(|leg| leg.id == STANDBY_LEG_ID)
+                .then(|| STANDBY_LEG_ID.to_string())
+        }) else {
             return;
         };
         self.set_active_leg(&first);

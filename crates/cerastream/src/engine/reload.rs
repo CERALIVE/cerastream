@@ -21,7 +21,7 @@ use super::encode::{
     set_encoder_bitrate,
 };
 use super::preview_encode::config_mode_from_wire;
-use super::Engine;
+use super::{Engine, STANDBY_LEG_ID};
 
 impl Engine {
     pub(crate) fn reload_config_impl(
@@ -46,43 +46,69 @@ impl Engine {
         let mut reason = None;
         let mut applies = None;
         if let Some(bitrate) = &params.bitrate {
-            // Resolve the COMPLETE pair the session would end up with, and reject
-            // it, BEFORE anything is mutated. `min` and `max` arrive independently,
-            // so a request carrying one valid number can still produce an inverted
-            // range against the half already in force — and mutating the two fields
-            // one at a time is what let that range become live.
             let mut inner = self.inner.lock();
-            let current = inner.session.as_ref().map(|s| s.bounds.get());
-            let proposed =
-                resolve_reload_bounds(current, bitrate.min_bitrate, bitrate.max_bitrate)?;
-            before_bitrate_commit();
-            if let Some(session) = inner.session.as_mut() {
-                if let Some(encoder) = session.encoder.clone() {
-                    if let Some(bounds) = proposed {
-                        // An explicit ceiling is applied as the new target, as it
-                        // always was; a min-only update must not jump the encode to
-                        // the ceiling, so it re-floors whatever the loop last wrote.
-                        let target = match bitrate.max_bitrate {
-                            Some(max) => max,
-                            None => encoder_bitrate_kbps(
+            let in_standby = inner
+                .session
+                .as_ref()
+                .is_some_and(|s| s.active == STANDBY_LEG_ID);
+            if in_standby {
+                // While on standby the live pair stays clamped to the floor
+                // (`Session::enter_standby_bitrate_floor`); a reload here updates
+                // ONLY the SAVED pair, so it is remembered and takes effect the
+                // moment standby exits, never un-clamping the live floor mid-standby.
+                let current = inner.session.as_ref().and_then(|s| s.standby_saved_bounds);
+                let proposed =
+                    resolve_reload_bounds(current, bitrate.min_bitrate, bitrate.max_bitrate)?;
+                before_bitrate_commit();
+                if let Some(session) = inner.session.as_mut() {
+                    if session.encoder.is_some() {
+                        if let Some(bounds) = proposed {
+                            session.standby_saved_bounds = Some(bounds);
+                        }
+                        bitrate_control = Some(BitrateControl::Encoder);
+                    } else {
+                        bitrate_control = Some(BitrateControl::SourceFixed);
+                        reason = Some("passthrough".to_string());
+                    }
+                }
+            } else {
+                // Resolve the COMPLETE pair the session would end up with, and reject
+                // it, BEFORE anything is mutated. `min` and `max` arrive independently,
+                // so a request carrying one valid number can still produce an inverted
+                // range against the half already in force — and mutating the two fields
+                // one at a time is what let that range become live.
+                let current = inner.session.as_ref().map(|s| s.bounds.get());
+                let proposed =
+                    resolve_reload_bounds(current, bitrate.min_bitrate, bitrate.max_bitrate)?;
+                before_bitrate_commit();
+                if let Some(session) = inner.session.as_mut() {
+                    if let Some(encoder) = session.encoder.clone() {
+                        if let Some(bounds) = proposed {
+                            // An explicit ceiling is applied as the new target, as it
+                            // always was; a min-only update must not jump the encode to
+                            // the ceiling, so it re-floors whatever the loop last wrote.
+                            let target = match bitrate.max_bitrate {
+                                Some(max) => max,
+                                None => encoder_bitrate_kbps(
+                                    &encoder,
+                                    session.bitrate_property,
+                                    session.bitrate_unit,
+                                )
+                                .min(bounds.max_kbps),
+                            };
+                            set_encoder_bitrate(
                                 &encoder,
                                 session.bitrate_property,
                                 session.bitrate_unit,
-                            )
-                            .min(bounds.max_kbps),
-                        };
-                        set_encoder_bitrate(
-                            &encoder,
-                            session.bitrate_property,
-                            session.bitrate_unit,
-                            floor_bitrate_kbps(target, bounds.min_kbps),
-                        )?;
-                        session.bounds.set(bounds);
+                                floor_bitrate_kbps(target, bounds.min_kbps),
+                            )?;
+                            session.bounds.set(bounds);
+                        }
+                        bitrate_control = Some(BitrateControl::Encoder);
+                    } else {
+                        bitrate_control = Some(BitrateControl::SourceFixed);
+                        reason = Some("passthrough".to_string());
                     }
-                    bitrate_control = Some(BitrateControl::Encoder);
-                } else {
-                    bitrate_control = Some(BitrateControl::SourceFixed);
-                    reason = Some("passthrough".to_string());
                 }
             }
         }

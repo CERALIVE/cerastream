@@ -10,7 +10,7 @@ use gstreamer::prelude::*;
 
 use super::capture::source_mode::SourceModeClass;
 use super::capture_resilience::recovery_lanes::{rank_failover_candidates, FailoverCandidate};
-use super::{Leg, Session, LEG_A, LEG_B};
+use super::{Leg, Session, LEG_A, LEG_B, STANDBY_LEG_ID};
 
 impl Session {
     pub(crate) fn select_failover_leg(&self) -> Option<String> {
@@ -40,6 +40,13 @@ impl Session {
     }
 
     fn switchable_leg(&self, leg: &Leg) -> bool {
+        // The passive standby leg is real, linked and pre-rolled like any other
+        // leg, but it must never be an operator-visible or automatic switch
+        // target — a `switch-input` to it answers the same refusal as an
+        // unknown id (`switch_target_pad` returns `None`, same as everyone else).
+        if leg.id == STANDBY_LEG_ID {
+            return false;
+        }
         let Some(switch) = &self.switch else {
             return false;
         };

@@ -8,12 +8,27 @@ use cerastream_core::sources::{
     CapsEntry, DeviceRegistry, DiscoveredDevice, InputKind, NullSink, SourceSpec,
 };
 use cerastream_hal::HardwareKind;
-use cerastream_ipc::messages::StartParams;
+use cerastream_ipc::engine::EngineControl;
+use cerastream_ipc::error::EngineError;
+use cerastream_ipc::events::{Event, EventEnvelope};
+use cerastream_ipc::messages::{
+    BitrateControl, CompositionConfig, CompositionLayout, InputMode, ReloadBitrate,
+    ReloadConfigParams, StartParams, StreamState, SwitchInputParams,
+};
+use cerastream_ipc::EventBus;
+use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+use gstreamer::prelude::*;
 
+use super::bitrate_bounds::BitrateBounds;
 use super::capture::source_mode::{SourceMode, SourceModeClass};
 use super::capture::{CaptureIntent, CaptureLegBuild};
+use super::capture_rebind::bus_error::CaptureErrorRouter;
+use super::capture_resilience_tests::teardown_live_session;
+use super::composition::CompositionSelection;
 use super::held_devices::leg_input_kind;
-use super::{Engine, Session};
+use super::pipeline::bus_loop;
+use super::session::resolve_session_encode;
+use super::{Engine, Session, StreamingLevelTap, STANDBY_LEG_ID};
 
 fn camera(id: &str, media: &str, resolution: Resolution, rate: &str) -> DiscoveredDevice {
     let (width, height) = resolution.dims();
@@ -248,6 +263,10 @@ fn synthetic_patterns_are_never_an_automatic_failover_target() {
 
 #[test]
 fn no_capture_candidate_keeps_the_existing_last_resort() {
+    // Todo 7: standby now exists, so the ranked selector's no-candidate case no
+    // longer falls back to the historical synthetic `a` — `select_failover_leg`
+    // itself still returns `None` (standby is never a RANKED candidate), but
+    // `repoint_active_to_first_leg`'s second tier now falls over to standby.
     let engine = fake_engine(
         vec![camera(
             "chosen",
@@ -261,7 +280,7 @@ fn no_capture_candidate_keeps_the_existing_last_resort() {
     session.degrade_capture_leg("chosen");
     assert_eq!(session.select_failover_leg(), None);
     session.repoint_active_to_first_leg();
-    assert_eq!(session.active, "a");
+    assert_eq!(session.active, "standby");
 }
 
 #[test]
@@ -349,4 +368,616 @@ fn a_rejoined_backup_recomputes_its_mode() {
             class: SourceModeClass::RetimedRescaled
         })
     );
+}
+
+// === Todo 7: standby leg and one loss policy across every trigger ===
+
+struct NoopTransport;
+
+impl Transport for NoopTransport {
+    fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
+        Ok(())
+    }
+    fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        Ok(payload.len())
+    }
+    fn stats(&self) -> Result<TransportStats, TransportError> {
+        Ok(TransportStats::default())
+    }
+    fn stop(&self) {}
+}
+
+/// Build a capture session over `devices`, explicitly select `selected` as the
+/// initial active leg, install it as the live streaming session, and wire an
+/// event bus so every published notice can be observed.
+fn streaming(
+    devices: Vec<DiscoveredDevice>,
+    selected: &str,
+) -> (Engine, tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>) {
+    let engine = fake_engine(devices, None);
+    let bus = EventBus::new();
+    engine.set_bus(bus.clone());
+    let rx = bus.subscribe();
+    let session = built_session(&engine, selected);
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.state = StreamState::Streaming;
+    }
+    (engine, rx)
+}
+
+/// The head element of a live capture leg — the object a real bus error names as
+/// its message's `src`.
+fn leg_head_element(engine: &Engine, id: &str) -> gstreamer::Element {
+    engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .expect("a live session")
+        .legs
+        .iter()
+        .find(|leg| leg.id == id)
+        .unwrap_or_else(|| panic!("capture leg '{id}' is live"))
+        .elements
+        .first()
+        .expect("a capture leg owns its elements")
+        .clone()
+}
+
+fn drain_error_reasons(
+    rx: &mut tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    while let Ok(env) = rx.try_recv() {
+        if let Event::Error {
+            reason: Some(reason),
+            ..
+        } = &env.params
+        {
+            reasons.push(reason.clone());
+        }
+    }
+    reasons
+}
+
+/// Post one real GStreamer `Error` message — attributed to `src`, or unattributed
+/// when `src` is `None` — through the REAL `bus_loop` + `CaptureErrorRouter`
+/// against the engine's live session, returning every error reason published.
+/// Mirrors `capture_resilience_tests::route_bus_error`, duplicated here because
+/// that helper is private to its own sibling test module.
+fn post_bus_error(
+    engine: &Engine,
+    rx: &mut tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>,
+    src: Option<&gstreamer::Element>,
+    message: &str,
+) -> Vec<String> {
+    let gst_bus = gstreamer::Bus::new();
+    let mut builder = gstreamer::message::Error::builder(gstreamer::ResourceError::Failed, message);
+    if let Some(src) = src {
+        builder = builder.src(src);
+    }
+    gst_bus
+        .post(builder.build())
+        .expect("post the capture error onto the test bus");
+    gst_bus
+        .post(gstreamer::message::Eos::new())
+        .expect("post the EOS barrier onto the test bus");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let event_bus = engine.bus.get().cloned();
+        let router = CaptureErrorRouter::new(Arc::clone(&engine.inner));
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            bus_loop(
+                gst_bus,
+                event_bus,
+                StreamingLevelTap::default(),
+                router,
+                stop,
+            );
+        })
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reasons = Vec::new();
+    let mut reached_barrier = false;
+    while !reached_barrier && Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(env) => match &env.params {
+                Event::Error {
+                    reason: Some(reason),
+                    ..
+                } => reasons.push(reason.clone()),
+                Event::Status {
+                    streaming: false, ..
+                } => reached_barrier = true,
+                _ => {}
+            },
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    stop.store(true, Ordering::Release);
+    handle.join().expect("the bus loop thread joins");
+    assert!(
+        reached_barrier,
+        "the bus loop never drained the EOS barrier"
+    );
+    reasons
+}
+
+/// The first camera's bus error degrades onto the second (still-live) camera;
+/// the second camera's own bus error is then the LAST real capture leg, so it
+/// enters standby instead of surfacing raw. Both cameras returning rejoins one
+/// of them and exits standby immediately, with no dwell.
+#[test]
+fn two_cameras_bus_error_in_order_end_in_standby_and_recover() {
+    if gstreamer::init().is_err() {
+        eprintln!("SKIP two_cameras_bus_error_in_order: gstreamer init failed");
+        return;
+    }
+    let cam1 = camera("cam1", "image/jpeg", Resolution::P2160, "60000/1001");
+    let cam2 = camera("cam2", "image/jpeg", Resolution::P2160, "60000/1001");
+    let (engine, mut rx) = streaming(vec![cam1.clone(), cam2.clone()], "cam1");
+
+    let head1 = leg_head_element(&engine, "cam1");
+    let degrade_reasons = post_bus_error(&engine, &mut rx, Some(&head1), "cam1 crashed");
+    assert!(
+        degrade_reasons
+            .iter()
+            .any(|r| r.contains("cam1") && r.contains("streaming continues")),
+        "the first camera's crash degrades with the calm notice, got: {degrade_reasons:?}",
+    );
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert!(!session.legs.iter().any(|l| l.id == "cam1"));
+        assert_eq!(
+            session.active, "cam2",
+            "the surviving camera takes over after the first degrades",
+        );
+    }
+
+    let head2 = leg_head_element(&engine, "cam2");
+    let standby_reasons = post_bus_error(&engine, &mut rx, Some(&head2), "cam2 crashed");
+    assert!(
+        standby_reasons
+            .iter()
+            .any(|r| r.contains("all capture inputs unavailable")),
+        "the last camera's crash enters standby, got: {standby_reasons:?}",
+    );
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert_eq!(session.active, "standby");
+        assert!(session.degraded_inputs.iter().any(|d| d == "cam1"));
+        assert!(session.degraded_inputs.iter().any(|d| d == "cam2"));
+        assert!(!session.legs.iter().any(|l| l.is_capture));
+    }
+
+    // Both cameras return: the rejoin loop brings at least one back and exits
+    // standby immediately (no dwell).
+    *engine.device_registry.lock().unwrap() = registry(vec![cam1, cam2]);
+    engine.capture_rebind_tick();
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert_ne!(
+            session.active, "standby",
+            "a returning real camera exits standby immediately",
+        );
+        assert!(session.legs.iter().any(|l| l.is_capture));
+    }
+    teardown_live_session(&engine);
+}
+
+/// Both cameras vanishing in the SAME reconcile tick still ends on standby, with
+/// exactly one standby-entry notice (the first teardown only degrades, since the
+/// second is still counted live at that point in the loop).
+#[test]
+fn both_cameras_vanish_in_one_tick_enter_standby() {
+    if gstreamer::init().is_err() {
+        eprintln!("SKIP both_cameras_vanish_in_one_tick: gstreamer init failed");
+        return;
+    }
+    let cam1 = camera("cam1", "image/jpeg", Resolution::P2160, "60000/1001");
+    let cam2 = camera("cam2", "image/jpeg", Resolution::P2160, "60000/1001");
+    let (engine, mut rx) = streaming(vec![cam1, cam2], "cam1");
+
+    *engine.device_registry.lock().unwrap() = registry(vec![]);
+    engine.capture_rebind_tick();
+
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert_eq!(session.active, "standby");
+        assert!(session.degraded_inputs.iter().any(|d| d == "cam1"));
+        assert!(session.degraded_inputs.iter().any(|d| d == "cam2"));
+        assert!(!session.legs.iter().any(|l| l.is_capture));
+    }
+    let reasons = drain_error_reasons(&mut rx);
+    let standby_notices = reasons
+        .iter()
+        .filter(|r| r.contains("all capture inputs unavailable"))
+        .count();
+    assert_eq!(
+        standby_notices, 1,
+        "exactly one standby-entry notice, got: {reasons:?}",
+    );
+    teardown_live_session(&engine);
+}
+
+/// A bus error and a hotplug vanish agree on the outcome regardless of which
+/// trigger degrades the FIRST camera and which one takes the LAST camera to
+/// standby.
+#[test]
+fn bus_error_then_vanish_and_vanish_then_bus_error_both_enter_standby() {
+    if gstreamer::init().is_err() {
+        eprintln!("SKIP bus_error_then_vanish_and_vanish_then_bus_error: gstreamer init failed");
+        return;
+    }
+    let cam1 = camera("cam1", "image/jpeg", Resolution::P2160, "60000/1001");
+    let cam2 = camera("cam2", "image/jpeg", Resolution::P2160, "60000/1001");
+
+    // Order A: a bus error degrades the first camera, then a hotplug vanish
+    // takes the last real camera to standby.
+    {
+        let (engine, mut rx) = streaming(vec![cam1.clone(), cam2.clone()], "cam1");
+        let head1 = leg_head_element(&engine, "cam1");
+        post_bus_error(&engine, &mut rx, Some(&head1), "cam1 crashed");
+        *engine.device_registry.lock().unwrap() = registry(vec![]);
+        engine.capture_rebind_tick();
+        assert_eq!(
+            engine.inner.lock().session.as_ref().unwrap().active,
+            "standby",
+            "bus-error-then-vanish must end in standby",
+        );
+        teardown_live_session(&engine);
+    }
+
+    // Order B: a hotplug vanish degrades the first camera, then a bus error on
+    // the last real camera enters standby.
+    {
+        let (engine, mut rx) = streaming(vec![cam1, cam2.clone()], "cam1");
+        *engine.device_registry.lock().unwrap() = registry(vec![cam2]);
+        engine.capture_rebind_tick();
+        let head2 = leg_head_element(&engine, "cam2");
+        post_bus_error(&engine, &mut rx, Some(&head2), "cam2 crashed");
+        assert_eq!(
+            engine.inner.lock().session.as_ref().unwrap().active,
+            "standby",
+            "vanish-then-bus-error must end in standby",
+        );
+        teardown_live_session(&engine);
+    }
+}
+
+/// An HDMI SOURCE_CHANGE on the last real capture leg enters standby through the
+/// SAME `plan_capture_loss` bus error and vanish already use. The negotiated
+/// mode is made temporarily unavailable so the SAME tick's own rejoin attempt
+/// does not immediately re-splice the leg before standby is observed — an HDMI
+/// receiver never leaves the device registry on a source change, so without
+/// this the tick that degrades it would also rejoin it.
+#[test]
+fn hdmi_source_change_on_the_last_leg_enters_standby() {
+    if gstreamer::init().is_err() {
+        eprintln!("SKIP hdmi_source_change_on_the_last_leg: gstreamer init failed");
+        return;
+    }
+    let available = Arc::new(AtomicBool::new(true));
+    let engine = fake_engine(
+        vec![camera(
+            "hdmi",
+            "video/x-raw",
+            Resolution::P2160,
+            "60000/1001",
+        )],
+        None,
+    );
+    let flag = Arc::clone(&available);
+    engine.set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+        if id == "hdmi" && !flag.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        super::capture_resilience_tests::realize_fake_playable(pipeline, switch, id, index)
+            .map(Some)
+    }));
+    let bus = EventBus::new();
+    engine.set_bus(bus.clone());
+    let mut rx = bus.subscribe();
+    let session = built_session(&engine, "hdmi");
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.state = StreamState::Streaming;
+    }
+
+    available.store(false, Ordering::Relaxed);
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.rebind.as_mut().unwrap().source_changes.insert(
+            "hdmi".to_string(),
+            super::capture::hdmirx::node::SourceChanges::Mock(std::sync::atomic::AtomicBool::new(
+                true,
+            )),
+        );
+    }
+    engine.capture_rebind_tick();
+
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert_eq!(session.active, "standby");
+        assert!(session.degraded_inputs.iter().any(|d| d == "hdmi"));
+    }
+    let reasons = drain_error_reasons(&mut rx);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("all capture inputs unavailable")),
+        "the standby-entry notice fires, got: {reasons:?}",
+    );
+
+    // The mode is negotiable again: the next tick rejoins and exits standby
+    // immediately, with no dwell.
+    available.store(true, Ordering::Relaxed);
+    engine.capture_rebind_tick();
+    assert_ne!(
+        engine.inner.lock().session.as_ref().unwrap().active,
+        "standby",
+        "the returning signal rejoins and exits standby immediately",
+    );
+    teardown_live_session(&engine);
+}
+
+/// The passive standby leg is real and pre-rolled, but it must never be an
+/// operator-visible or automatic switch target: it is absent from the roster,
+/// `switch_target_pad` refuses it, and an actual `switch-input` RPC answers the
+/// SAME typed refusal a genuinely unknown id gets.
+#[tokio::test]
+async fn standby_is_not_a_switch_target_and_switch_input_to_it_is_refused() {
+    if gstreamer::init().is_err() {
+        eprintln!("SKIP standby_is_not_a_switch_target: gstreamer init failed");
+        return;
+    }
+    let engine = fake_engine(
+        vec![camera("cam", "image/jpeg", Resolution::P2160, "60000/1001")],
+        None,
+    );
+    let session = built_session(&engine, "cam");
+    assert!(
+        !session
+            .switch_targets()
+            .iter()
+            .any(|target| target.input_id == STANDBY_LEG_ID),
+        "standby must never appear in the operator-facing switch roster",
+    );
+    assert!(
+        session.switch_target_pad(STANDBY_LEG_ID).is_none(),
+        "standby answers the same refusal as an unknown id",
+    );
+    engine.inner.lock().session = Some(session);
+
+    let unknown = engine
+        .switch_input(SwitchInputParams {
+            input_id: "definitely-unknown".to_string(),
+            mode: InputMode::default(),
+        })
+        .await;
+    let standby = engine
+        .switch_input(SwitchInputParams {
+            input_id: STANDBY_LEG_ID.to_string(),
+            mode: InputMode::default(),
+        })
+        .await;
+    match (unknown, standby) {
+        (
+            Err(EngineError::DeviceNotFound(unknown_id)),
+            Err(EngineError::DeviceNotFound(standby_id)),
+        ) => {
+            assert_eq!(unknown_id, "definitely-unknown");
+            assert_eq!(standby_id, STANDBY_LEG_ID);
+        }
+        other => panic!("expected the SAME typed refusal for both, got {other:?}"),
+    }
+}
+
+/// Entering standby clamps both bitrate bounds to `max(session_min, 300 kbps)`;
+/// exiting restores the exact pair standby saved.
+#[test]
+fn standby_clamps_bitrate_to_the_floor_and_restores_it() {
+    gstreamer::init().expect("GStreamer");
+    let transport: Arc<dyn Transport> = Arc::new(NoopTransport);
+    let mut session = Session::fake(transport);
+    session.bounds.set(BitrateBounds::new(100, 6000));
+
+    session.enter_standby_bitrate_floor();
+    assert_eq!(
+        session.bounds.get(),
+        BitrateBounds::new(300, 300),
+        "the floor engages at the named constant when the session minimum is below it",
+    );
+
+    session.exit_standby_bitrate_floor();
+    assert_eq!(
+        session.bounds.get(),
+        BitrateBounds::new(100, 6000),
+        "exiting standby restores the exact saved pair",
+    );
+}
+
+/// A `reload-config` bitrate edit that arrives WHILE the session is on standby
+/// updates only the SAVED pair — the live floor stays clamped — and that
+/// reload-adjusted pair is what standby exit restores.
+#[test]
+fn a_reload_during_standby_updates_the_restored_bounds() {
+    gstreamer::init().expect("GStreamer");
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let transport: Arc<dyn Transport> = Arc::new(NoopTransport);
+    let mut session = Session::fake(transport);
+    session.bounds.set(BitrateBounds::new(100, 6000));
+    session.active = STANDBY_LEG_ID.to_string();
+    session.enter_standby_bitrate_floor();
+    engine.inner.lock().session = Some(session);
+
+    let result = engine
+        .reload_config_impl(ReloadConfigParams {
+            bitrate: Some(ReloadBitrate {
+                min_bitrate: Some(200),
+                max_bitrate: None,
+                balancer: None,
+            }),
+            ..ReloadConfigParams::default()
+        })
+        .expect("a min-only reload during standby is accepted");
+    assert_eq!(result.bitrate_control, Some(BitrateControl::Encoder));
+
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert_eq!(
+            session.bounds.get(),
+            BitrateBounds::new(300, 300),
+            "the live floor stays clamped — a reload during standby never un-clamps it",
+        );
+        assert_eq!(
+            session.standby_saved_bounds,
+            Some(BitrateBounds::new(200, 6000)),
+            "the SAVED pair absorbs the reload",
+        );
+    }
+
+    let mut inner = engine.inner.lock();
+    let session = inner.session.as_mut().unwrap();
+    session.exit_standby_bitrate_floor();
+    assert_eq!(
+        session.bounds.get(),
+        BitrateBounds::new(200, 6000),
+        "standby exit restores the RELOAD-ADJUSTED saved pair, not the pre-standby one",
+    );
+}
+
+/// The standby leg is `is_capture: false`, so it never counts toward
+/// `live_capture_ids` — not while idle in the roster, and not even once it
+/// becomes the active leg.
+#[test]
+fn standby_never_counts_as_a_live_capture_leg() {
+    if gstreamer::init().is_err() {
+        eprintln!("SKIP standby_never_counts_as_a_live_capture_leg: gstreamer init failed");
+        return;
+    }
+    let engine = fake_engine(
+        vec![camera("cam", "image/jpeg", Resolution::P2160, "60000/1001")],
+        None,
+    );
+    let mut session = built_session(&engine, "cam");
+    let is_live_capture = |session: &Session| {
+        session
+            .legs
+            .iter()
+            .any(|leg| leg.id == STANDBY_LEG_ID && leg.is_capture)
+    };
+    assert!(
+        session.legs.iter().any(|leg| leg.id == STANDBY_LEG_ID),
+        "a transcode session always builds the standby leg",
+    );
+    assert!(
+        !is_live_capture(&session),
+        "the standby leg must never count as a live capture leg",
+    );
+
+    let _ = session.enter_standby("cam", None);
+    assert_eq!(session.active, STANDBY_LEG_ID);
+    assert!(
+        !is_live_capture(&session),
+        "still never a live capture leg once it is the ACTIVE leg",
+    );
+}
+
+/// Composition sessions never build the standby leg: `build_composition_inputs`
+/// (the composition arm's leg assembly, exercised here with a `fallbackswitch`
+/// stand-in for `rgacompositor` since the real element is RK3588-only and
+/// unavailable on this host) produces exactly the primary and secondary legs.
+#[test]
+fn composition_sessions_build_no_standby_leg() {
+    if gstreamer::init().is_err() {
+        eprintln!("SKIP composition_sessions_build_no_standby_leg: gstreamer init failed");
+        return;
+    }
+    let primary = camera("primary", "image/jpeg", Resolution::P2160, "60000/1001");
+    let secondary = camera("secondary", "image/jpeg", Resolution::P1080, "30/1");
+    let engine = fake_engine(vec![primary.clone(), secondary.clone()], None);
+    let pipeline = gstreamer::Pipeline::new();
+    let compositor = gstreamer::ElementFactory::make("fallbackswitch")
+        .build()
+        .expect("fallbackswitch stands in for the RK3588-only rgacompositor here");
+    pipeline
+        .add(&compositor)
+        .expect("add the stand-in compositor");
+    let config = CompositionConfig {
+        secondary_input_id: "secondary".to_string(),
+        layout: CompositionLayout::PipTopRight,
+        alpha: Some(0.5),
+    };
+    let selection = CompositionSelection { primary, secondary };
+    let resolved = resolve_session_encode(HardwareKind::Rk3588, &request("primary"))
+        .expect("a pure Rk3588 encode spec resolves without hardware");
+
+    let inputs = engine
+        .build_composition_inputs(&pipeline, compositor, &config, selection, &resolved, None)
+        .expect("composition inputs build against fake legs and a stand-in compositor");
+
+    assert!(
+        !inputs.legs.iter().any(|leg| leg.id == STANDBY_LEG_ID),
+        "composition legs must never include the passive standby leg: {:?}",
+        inputs.legs.iter().map(|l| &l.id).collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        inputs.legs.len(),
+        2,
+        "exactly primary + secondary, nothing else",
+    );
+}
+
+/// An error not scoped to any capture leg (encoder/mux/transport/audio) still
+/// surfaces verbatim, even on a session whose last real camera would otherwise
+/// enter standby — proving standby is reached ONLY through an attributed capture
+/// leg, never for an unrelated fault.
+#[test]
+fn unattributable_errors_still_surface_verbatim() {
+    if gstreamer::init().is_err() {
+        eprintln!("SKIP unattributable_errors_still_surface_verbatim: gstreamer init failed");
+        return;
+    }
+    let (engine, mut rx) = streaming(
+        vec![camera("cam", "image/jpeg", Resolution::P2160, "60000/1001")],
+        "cam",
+    );
+    let stray = gstreamer::ElementFactory::make("identity")
+        .build()
+        .expect("identity is a core GStreamer element");
+    let raw = "encoder blew up";
+    let reasons = post_bus_error(&engine, &mut rx, Some(&stray), raw);
+    assert!(
+        reasons.iter().any(|r| r == raw),
+        "an unattributable error must surface verbatim, got: {reasons:?}",
+    );
+    assert!(
+        !reasons
+            .iter()
+            .any(|r| r.contains("all capture inputs unavailable")),
+        "an unattributable error must never be read as a capture loss, got: {reasons:?}",
+    );
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert_eq!(
+            session.active, "cam",
+            "an unattributable error must not touch the active leg",
+        );
+    }
+    teardown_live_session(&engine);
 }

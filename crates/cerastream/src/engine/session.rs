@@ -424,6 +424,8 @@ impl Engine {
             gop_probe_ms: Some(gop_probe_ms),
             degraded_inputs: Vec::new(),
             rebind: None,
+            standby_since: None,
+            standby_saved_bounds: None,
             // A passthrough graph re-encodes nothing, so it splices no preview leg
             // at all — the resolution is the inert software default.
             preview_encode: self.preview_encode_resolution(),
