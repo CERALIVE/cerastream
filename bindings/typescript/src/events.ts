@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { captureStatusSchema } from './capture-status.js';
 import { captureCauseSchema, processErrorCodeSchema, processErrorSourceSchema } from './errors.js';
 import { sessionSwitchTargetSchema } from './session-switch.js';
 import {
@@ -40,6 +41,7 @@ export const activeEncodeSchema = z.object({
 	encoder_restarts: z.number().int().nonnegative().optional(), // 0.20.0: bounded MPP context restarts this session (any cause); ABSENT = not asked, Some(0) = asked and clean
 	kernel_faults: z.number().int().nonnegative().optional(), // 0.20.0: the kernel-attributed subset; 0 is weak evidence — the plugin fault bridge is opt-in and ships off
 	skip_to_live: z.number().int().nonnegative().optional(),
+	capture: captureStatusSchema.optional().catch(undefined),
 });
 export type ActiveEncode = z.infer<typeof activeEncodeSchema>;
 

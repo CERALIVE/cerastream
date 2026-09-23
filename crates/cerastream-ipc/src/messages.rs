@@ -13,6 +13,7 @@ pub use crate::config_change::{
     ChangeConfigParams, ChangeConfigResult, ConfigChangePhase, REASON_TEARDOWN_TIMEOUT,
 };
 pub use crate::device_class::{CaptureDeviceKind, DeviceTransport};
+use crate::events::FailoverRatePolicy;
 
 /// `skip_serializing_if` predicate for a `bool` that defaults `false`: keeps an
 /// additive flag off the wire (legacy-byte-identical) unless it is `true`.
@@ -385,6 +386,9 @@ pub struct StartParams {
     /// through `rgacompositor`. Absent preserves the legacy switching graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composition: Option<CompositionConfig>,
+    /// Absent on start resolves to `retime`; never changes a live policy implicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_rate_policy: Option<FailoverRatePolicy>,
 }
 
 /// `start` result (`startResultSchema`).

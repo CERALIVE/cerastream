@@ -225,5 +225,8 @@ pub(crate) fn merge_delta(base: &StartParams, delta: &ChangeConfigParams) -> Sta
     if let Some(composition) = &delta.composition {
         merged.composition = composition.clone();
     }
+    if delta.failover_rate_policy.is_some() {
+        merged.failover_rate_policy = delta.failover_rate_policy;
+    }
     merged
 }

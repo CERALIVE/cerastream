@@ -31,6 +31,7 @@ use super::capture::{
     capture_input_codec_token, capture_intent_from_pipeline, network_leg, resolve_input_kind,
     CaptureIntent,
 };
+use super::capture_resilience::StartOrigin;
 use super::devices::capture_video_devices;
 use super::egress::EgressHandles;
 use super::encode::{map_graph_error, resolved_encode_wire, video_codec_label};
@@ -46,6 +47,12 @@ use super::{
 };
 
 // === FREE ITEMS ===
+pub(super) fn name_passthrough_source_elements(spec: &mut GraphSpec, input_id: &str) {
+    for (index, element) in spec.elements.iter_mut().enumerate().skip(2) {
+        element.name = Some(format!("passthrough:{input_id}:{index}"));
+    }
+}
+
 /// Resolve wire resolution/framerate overrides into the graph's [`Overrides`]
 /// through the single [`config_mapping`] conversion site, surfacing an
 /// unrealizable value as [`EngineError::ParamsInvalid`].
@@ -133,6 +140,7 @@ impl Engine {
         &self,
         params: &StartParams,
         audio_backend: AudioBackend,
+        origin: StartOrigin,
     ) -> Result<Session, EngineError> {
         #[cfg(test)]
         {
@@ -141,7 +149,7 @@ impl Engine {
                 return factory();
             }
         }
-        self.build_session_with_audio_backend(params, audio_backend)
+        self.build_session_with_origin(params, audio_backend, origin)
     }
 
     #[cfg(test)]
@@ -152,10 +160,20 @@ impl Engine {
     /// Build the live session, choosing a same-codec PASSTHROUGH graph or today's
     /// transcode graph per the layer-C decision (mode × adaptive × static gates ×
     /// GOP preflight). A `force`-ineligible request is a typed start failure.
+    #[cfg(test)]
     pub(crate) fn build_session_with_audio_backend(
         &self,
         params: &StartParams,
         audio_backend: AudioBackend,
+    ) -> Result<Session, EngineError> {
+        self.build_session_with_origin(params, audio_backend, StartOrigin::Operator)
+    }
+
+    pub(crate) fn build_session_with_origin(
+        &self,
+        params: &StartParams,
+        audio_backend: AudioBackend,
+        origin: StartOrigin,
     ) -> Result<Session, EngineError> {
         let resolved =
             resolve_session_encode_with_audio_backend(self.platform, params, audio_backend)?;
@@ -163,9 +181,11 @@ impl Engine {
         // — rather than after a successful start — is what lets the idle preview
         // follow the configuration even when the stream itself never connects, and
         // it leaves no second fallible resolve for a later caller to swallow.
-        self.preview_leg
-            .capture_geometry()
-            .record(&resolved.overrides);
+        if origin == StartOrigin::Operator {
+            self.preview_leg
+                .capture_geometry()
+                .record(&resolved.overrides);
+        }
         if let Some(selection) =
             self.resolve_composition(params.input_id.as_deref(), params.composition.as_ref())?
         {
@@ -186,11 +206,12 @@ impl Engine {
                 "skipped",
                 None,
                 Some(selection),
+                origin,
             );
         }
         match self.resolve_passthrough_decision(params, &resolved)? {
             PassthroughDecision::Passthrough { kind, gop_probe_ms } => {
-                self.build_passthrough_session(params, &resolved, kind, gop_probe_ms)
+                self.build_passthrough_session(params, &resolved, kind, gop_probe_ms, origin)
             }
             PassthroughDecision::Transcode {
                 gop_probe_outcome,
@@ -214,6 +235,7 @@ impl Engine {
                     gop_probe_outcome,
                     gop_probe_ms,
                     None,
+                    origin,
                 )
             }
         }
@@ -307,6 +329,7 @@ impl Engine {
         resolved: &ResolvedEncode,
         kind: InputKind,
         gop_probe_ms: u64,
+        origin: StartOrigin,
     ) -> Result<Session, EngineError> {
         let video = resolved.video;
         let (encode_resolution, encode_framerate) = resolved_encode_wire(&resolved.overrides);
@@ -314,12 +337,17 @@ impl Engine {
         let input_token = capture_input_codec_token(&kind);
 
         let source = SourceSpec::build(kind.clone());
-        let spec = graph::build_passthrough(&source).ok_or_else(|| {
+        let mut spec = graph::build_passthrough(&source).ok_or_else(|| {
             EngineError::Internal(format!(
                 "passthrough graph builder rejected {} (not a compressed capture)",
                 kind.tag()
             ))
         })?;
+        let active = self
+            .resolve_active_capture(params, resolved)
+            .map(|(device, _)| device.id)
+            .ok_or_else(|| EngineError::Internal("passthrough source disappeared".into()))?;
+        name_passthrough_source_elements(&mut spec, &active);
         let realized = RealizedGraph::realize(&spec)
             .map_err(|e| map_graph_error(e, resolved.profile, video))?;
         let pipeline = realized.pipeline().clone();
@@ -334,11 +362,6 @@ impl Engine {
 
         // The single passthrough source IS the (only) leg; its id is the applied
         // device id, so `active_encode.active_input` and `list-devices` agree.
-        let active = params
-            .input_id
-            .clone()
-            .unwrap_or_else(|| SourceKind::LibuvcH264.as_str().to_string());
-
         let transport = self.make_transport_unconnected()?;
         let transport_cfg = self.transport_config(params);
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
@@ -369,9 +392,12 @@ impl Engine {
             params.audio.as_ref(),
             false,
             resolved.audio_backend,
+            origin,
         )?;
 
         Ok(Session {
+            failover_rate_policy: params.failover_rate_policy.unwrap_or_default(),
+            automatic_failover: None,
             allocation_router: None,
             pipeline,
             program_sink: appsink,
@@ -380,6 +406,9 @@ impl Engine {
             composition: None,
             encoder: None,
             encoder_health: None,
+            retime: None,
+            duplicated_advanced: false,
+            capture_suspension: None,
             bitrate_unit: BitrateUnit::BitsPerSecond,
             bitrate_property: "bitrate",
             legs: Vec::new(),
@@ -422,6 +451,8 @@ impl Engine {
             gop_probe_ms: Some(gop_probe_ms),
             degraded_inputs: Vec::new(),
             rebind: None,
+            standby_since: None,
+            standby_saved_bounds: None,
             // A passthrough graph re-encodes nothing, so it splices no preview leg
             // at all — the resolution is the inert software default.
             preview_encode: self.preview_encode_resolution(),

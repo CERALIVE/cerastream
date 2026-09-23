@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { failoverRatePolicyInputSchema } from './capture-status.js';
 import {
 	DEFAULT_BALANCER,
 	DEFAULT_MAX_BITRATE,
@@ -204,6 +205,7 @@ export const cerastreamConfigSchema = z.object({
 	video_passthrough: videoPassthroughSchema.optional(), // additive (0.5.0): auto|force|off; absent ⇒ auto
 	input_mode: captureDeviceKindSchema.optional(), // additive (0.11.0): which MODE family of the selected device to capture in, naming a list-devices modes[].pipeline_kind. Absent ⇒ the engine's precedence pick (h265 → h264 → mjpeg → raw). The ONLY way to reach the non-precedence family of a dual-format camera; a family the device does not expose is a typed cerastream.params.invalid, never a silent fallback
 	composition: compositionConfigSchema.optional(),
+	failover_rate_policy: failoverRatePolicyInputSchema.optional(),
 });
 export type CerastreamConfig = z.infer<typeof cerastreamConfigSchema>;
 export type PartialCerastreamConfig = z.input<typeof cerastreamConfigSchema>;

@@ -4,19 +4,21 @@ use std::sync::Arc;
 use gstreamer as gst;
 use parking_lot::Mutex;
 
-use cerastream_core::graph::Overrides;
+use cerastream_core::graph::{Overrides, VideoCodec};
+use cerastream_core::sources::{DiscoveredDevice, InputKind};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::CompositionConfig;
 
 use super::{
-    composition_caps, composition_capture_unavailable, secondary_source_framerate,
-    CompositionInputs, CompositionSelection, CompositionSession, COMPOSITOR_PIXEL_FORMAT,
-    PRIMARY_PAD_INDEX, SECONDARY_PAD_INDEX, SECONDARY_PIXEL_FORMAT,
+    composition_caps, composition_capture_unavailable, CompositionInputs, CompositionSelection,
+    CompositionSession, COMPOSITOR_PIXEL_FORMAT, PRIMARY_PAD_INDEX, SECONDARY_PAD_INDEX,
+    SECONDARY_PIXEL_FORMAT,
 };
 use crate::engine::capture::resolve::active_capture_kind;
+use crate::engine::capture::source_mode::{resolve_source_mode, SourceModeClass};
 use crate::engine::capture::{
-    capture_input_codec_token, CaptureIntent, CaptureLegBuild, CaptureLegTarget,
+    capture_input_codec_token, resolve_input_kind, CaptureIntent, CaptureLegBuild, CaptureLegTarget,
 };
 use crate::engine::capture_rebind::{CaptureRebindCtx, ProbedCaptureLeg, START_PROBE_TIMEOUT};
 use crate::engine::capture_resilience::OwnedCaptureLegBuild;
@@ -46,10 +48,8 @@ impl Engine {
             video: resolved.video,
             input_mode,
         };
-        let secondary_overrides = Overrides {
-            framerate: secondary_source_framerate(&selection.secondary, &resolved.overrides),
-            ..resolved.overrides.clone()
-        };
+        let secondary_overrides =
+            secondary_source_overrides(&selection.secondary, &resolved.overrides, resolved.video);
         let secondary_build = CaptureLegBuild {
             out_caps: &secondary_caps,
             intent: CaptureIntent::Auto,
@@ -93,6 +93,7 @@ impl Engine {
             elements: primary.elements,
             is_capture: true,
             held_device: held_for(&primary_build, &selection.primary),
+            source_mode: None,
         });
 
         let mut degraded_inputs = Vec::new();
@@ -111,6 +112,7 @@ impl Engine {
                 elements: secondary.elements,
                 is_capture: true,
                 held_device: held_for(&secondary_build, &selection.secondary),
+                source_mode: None,
             }),
             ProbedCaptureLeg::Unavailable(cause) => {
                 degraded_inputs.push(selection.secondary.id.clone());
@@ -165,5 +167,79 @@ impl Engine {
             switch_engine,
             metrics: Arc::new(Mutex::new(SwitchMetrics::default())),
         })
+    }
+}
+
+fn secondary_source_overrides(
+    device: &DiscoveredDevice,
+    requested: &Overrides,
+    video: VideoCodec,
+) -> Overrides {
+    let media_type = resolve_input_kind(CaptureIntent::Auto, device, requested, video)
+        .ok()
+        .and_then(|kind| match kind {
+            InputKind::UvcH265 { .. } => Some("video/x-h265"),
+            InputKind::UvcH264 { .. } => Some("video/x-h264"),
+            InputKind::Mjpeg { .. } => Some("image/jpeg"),
+            InputKind::HdmiV4l2 { .. } | InputKind::Camlink { .. } => Some("video/x-raw"),
+            InputKind::RtmpLocalhost
+            | InputKind::SrtIngest { .. }
+            | InputKind::TestPattern { .. }
+            | InputKind::Audio { .. } => None,
+        });
+    let Some(media_type) = media_type else {
+        return requested.clone();
+    };
+    let mode = resolve_source_mode(device, media_type, requested);
+    match mode.class {
+        SourceModeClass::Unusable => requested.clone(),
+        SourceModeClass::Native
+        | SourceModeClass::Retimed
+        | SourceModeClass::Rescaled
+        | SourceModeClass::RetimedRescaled => Overrides {
+            resolution: requested.resolution.map(|_| mode.resolution),
+            framerate: requested.framerate.map(|_| mode.framerate),
+            ..requested.clone()
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cerastream_core::graph::{Framerate, Resolution, VideoCodec};
+    use cerastream_core::sources::{CapsEntry, DiscoveredDevice, SourceSpec};
+
+    #[test]
+    fn composition_secondary_source_caps_use_both_resolved_axes() {
+        let device =
+            DiscoveredDevice::video("1080p camera", "/dev/video1").with_caps_entries(vec![
+                CapsEntry::new("image/jpeg")
+                    .dims(1920, 1080)
+                    .framerate("25/1"),
+            ]);
+        let requested = Overrides {
+            resolution: Some(Resolution::P2160),
+            framerate: Some(Framerate::F30),
+            ..Overrides::default()
+        };
+        let secondary = secondary_source_overrides(&device, &requested, VideoCodec::H265);
+        let kind = resolve_input_kind(CaptureIntent::Auto, &device, &secondary, VideoCodec::H265)
+            .expect("MJPEG source resolves");
+        let spec = SourceSpec::build(kind);
+        let source_caps = spec
+            .elements
+            .iter()
+            .find(|element| element.factory == "capsfilter")
+            .and_then(|element| element.props.iter().find(|(key, _)| key == "caps"))
+            .map(|(_, value)| value.as_str())
+            .expect("source capsfilter");
+        assert!(
+            source_caps.contains("width=1920,height=1080"),
+            "{source_caps}"
+        );
+        assert!(source_caps.contains("framerate=25/1"), "{source_caps}");
+        assert_eq!(requested.resolution, Some(Resolution::P2160));
+        assert_eq!(requested.framerate, Some(Framerate::F30));
     }
 }

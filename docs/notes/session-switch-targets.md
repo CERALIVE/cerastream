@@ -35,6 +35,42 @@ consumer expecting other fields must reconcile against these published types,
 not redeclare its own wire interface. No consumer checkout was used to validate
 this producer candidate.
 
+## Source-mode fields and the standby leg (schema 0.21.0, 2026-09-23)
+
+Two additions from the capture-failover-resilience effort, both additive and
+both host-verified only:
+
+**`source_width`, `source_height`, `source_framerate`.** Each capture target may
+carry the REAL mode its camera is opened at, separate from the program encode
+geometry and rate. They are filled from `Leg.source_mode` through
+`framerate_to_wire()` (`session_switch.rs`), which is the verdict of
+`capture/source_mode.rs::resolve_source_mode` for a non-selected backup leg (the
+highest advertised rate and geometry no larger than the session's) and the
+session mode for the selected leg when its ladder can reach it. Synthetic and
+network targets carry none of the three. Absence means unknown, never native: a
+0.20.0 binding strips the fields and keeps the roster. The same verdict feeds
+`active_encode.capture.active_source` and the ranked failover selector, so a
+consumer can tell a 1080p30 backup apart from the 2160p59.94 program it is
+being retimed into. See
+[`capture-leg-resilience.md` §12](capture-leg-resilience.md#12-backup-source-modes-and-retime-reporting).
+
+**The standby leg is never a target.** A transcode switching session now always
+builds a passive black `standby` leg (`STANDBY_LEG_ID`) beside `a` and `b`. It
+is linked and pre-rolled like any other leg and the engine switches to it when
+the last real camera is lost, but it is excluded from the roster before any pad
+or FSM check (`session_switch.rs::switchable_leg`), a `switch-input` naming it
+answers the same refusal as an unknown id, and the failover ranking never
+selects it while a real camera remains. The session roster predicate is
+otherwise unchanged. A standby session reports `capture.state = standby` with no
+`active_source`; the roster still lists the real legs that may be switched to.
+See [`capture-leg-resilience.md` §9](capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
+
+Regression: `engine/tests/capture_failover.rs` pins the standby leg's exclusion
+from targets and admission, and the roster's source fields for a retimed backup;
+`engine/tests/session_switch.rs`'s colorimetry enumeration gained the
+`("standby", Some("bt709"))` tuple because standby is a real, always-built leg.
+No board has run either.
+
 ## Discriminating synthetic caps
 
 The production session builder gives its two synthetic legs identical output

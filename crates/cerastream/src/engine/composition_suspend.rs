@@ -1,0 +1,259 @@
+//! Composition suspend/resume: when the composition primary has been down
+//! (`CompositionSession::mark_down`, latched by `capture_rebind.rs`'s
+//! `fault_composition` on a bus error or hotplug vanish) past a grace period,
+//! suspend the session to the secondary alone as an ordinary single-source
+//! stream; resume picture-in-picture once the primary has rejoined that
+//! suspended session and been stable. Rides the internal-transition primitive
+//! (`Engine::request_internal_transition`) end to end: evaluated every tick,
+//! entirely under one `inner` lock, NEVER acquiring `Engine.lifecycle` — the
+//! actual transaction executes later, on `internal_transition_tick`'s own
+//! spawned task.
+//!
+//! **Supersedes the in-graph black primary floor recorded for a board window
+//! in this branch's history.** An earlier design additionally spliced a
+//! `fallbackswitch` in front of the compositor's `sink_0` so the picture
+//! stayed black-with-overlay during the grace period instead of the
+//! compositor refusing frames outright. That floor's own board drill (row
+//! R-F) was OWED with no board access to run it, and the plan's own floor
+//! decision rule requires removing an OWED-or-failed floor rather than
+//! shipping it unverified — see this task's evidence and root `AGENTS.md`'s
+//! mid-stream capture-loss supersession note. What remains, and is what this
+//! module now relies on SOLELY, is the mechanism below: the compositor
+//! genuinely refuses frames and GstAggregator flushes every sink pad for the
+//! grace window (documented in `AGENTS.md` "A COMPOSITION PRIMARY LOSS IS ONE
+//! FAULT"), then this suspend/resume transaction rebuilds a clean
+//! secondary-only stream. The grace clock is `CompositionSession::down_since`
+//! — the primary-loss latch's own timestamp — rather than a floor-specific
+//! signal.
+//!
+//! The composition primary's identity, for the whole suspended episode, is
+//! `IntentState.intended.input_id` — the operator's explicit primary
+//! selection at composition start. `intended` is untouched by internal
+//! transitions, so it survives the session swap the Suspend/Resume
+//! transitions perform; once the projection has rebuilt into an ordinary
+//! switching session, the primary device is just one more discovered leg
+//! among the session's backups (`splice_capture_legs` already splices every
+//! present device), and its `CaptureRebindCtx.committed_at` entry is this
+//! module's only "has it proven itself" signal — the SAME clock the ordinary
+//! re-promotion dwell reads.
+
+use std::time::{Duration, Instant};
+
+use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::events::{Event, TransitionKind};
+use cerastream_ipc::messages::StartParams;
+
+use super::{Engine, Inner, SessionMode};
+
+/// The grace period a composition primary may sit down
+/// (`CompositionSession::down_since`) before the session suspends to the
+/// secondary alone.
+pub(super) const COMPOSITION_SUSPEND_GRACE_MS: u64 = 2_000;
+
+/// How long the composition primary must be committed and stable, as an
+/// ordinary leg of the suspended session, before a resume is attempted.
+/// Reuses todo 5's re-promotion dwell (`REPROMOTE_DWELL_MS`) — the same "has
+/// this leg proven itself" bar every other automatic re-promotion uses.
+pub(super) const RESUME_STABLE_DWELL_MS: u64 =
+    super::capture_resilience::recovery_lanes::REPROMOTE_DWELL_MS;
+
+/// How many consecutive resume attempts may fail before the session gives up
+/// requesting one and stays suspended, streaming the secondary alone.
+pub(super) const MAX_RESUME_ATTEMPTS: u32 = 3;
+
+/// What one tick should request about a composition's suspend/resume state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuspendDecision {
+    /// Grace expired: request `Suspend` toward the secondary.
+    SuspendToSecondary,
+    /// The primary is committed and stable in the suspended session: request
+    /// `Resume` back to the full composition.
+    Resume,
+}
+
+/// The state one tick needs to decide, snapshotted under `inner` so the pure
+/// planner below never touches a lock or a live `Session` itself.
+struct SuspendSnapshot {
+    /// The operator's own intent still names a composition — the scope gate
+    /// every branch shares. `false` once an operator switch-input or a
+    /// composition-dropping change-config has run (todo 10's existing rule).
+    composition_intended: bool,
+    in_composition_mode: bool,
+    down_since: Option<Instant>,
+    suspension_kind: Option<TransitionKind>,
+    resume_attempts: u32,
+    primary_committed_at: Option<Instant>,
+    session_present: bool,
+    pending_present: bool,
+    change_in_flight: bool,
+}
+
+/// The steady-state decision: suspend on an expired grace, or resume on a
+/// proven-stable primary. Never mutates anything — [`composition_suspend_tick_locked`]
+/// is the sole writer.
+fn plan_composition_suspend(snapshot: &SuspendSnapshot, now: Instant) -> Option<SuspendDecision> {
+    if !snapshot.composition_intended
+        || snapshot.pending_present
+        || snapshot.change_in_flight
+        || !snapshot.session_present
+    {
+        return None;
+    }
+    if snapshot.in_composition_mode {
+        let since = snapshot.down_since?;
+        let elapsed = now.saturating_duration_since(since);
+        return (elapsed >= Duration::from_millis(COMPOSITION_SUSPEND_GRACE_MS))
+            .then_some(SuspendDecision::SuspendToSecondary);
+    }
+    if snapshot.suspension_kind != Some(TransitionKind::Suspend) {
+        return None;
+    }
+    if snapshot.resume_attempts >= MAX_RESUME_ATTEMPTS {
+        return None;
+    }
+    let committed = snapshot.primary_committed_at?;
+    let elapsed = now.saturating_duration_since(committed);
+    (elapsed >= Duration::from_millis(RESUME_STABLE_DWELL_MS)).then_some(SuspendDecision::Resume)
+}
+
+/// Whether the session just fell to the generic internal-transition safe
+/// harbor while a composition suspend/resume episode was in progress — the
+/// signal a Resume attempt failed and the running session dropped all the way
+/// to standby. Split from [`plan_composition_suspend`] because acting on it
+/// WRITES `resume_attempts` (a side effect the steady-state planner must stay
+/// free of) and its notify decision depends on the value AFTER incrementing.
+fn failed_resume_recovery(snapshot: &SuspendSnapshot) -> bool {
+    snapshot.composition_intended
+        && !snapshot.pending_present
+        && !snapshot.change_in_flight
+        && snapshot.session_present
+        && snapshot.suspension_kind == Some(TransitionKind::SafeHarbor)
+}
+
+/// The secondary-only projection: `intended` verbatim, with composition
+/// stripped and the secondary named as the explicit target. `None` only if
+/// `intended` carries no composition config — every caller already gates on
+/// [`SuspendSnapshot::composition_intended`], so this stays honest rather than
+/// panicking on a state that should be unreachable.
+fn suspend_to_secondary_projection(intended: &StartParams) -> Option<StartParams> {
+    let composition = intended.composition.as_ref()?;
+    let mut projection = intended.clone();
+    projection.input_id = Some(composition.secondary_input_id.clone());
+    projection.composition = None;
+    Some(projection)
+}
+
+fn max_resume_attempts_notice() -> Event {
+    Event::Error {
+        seq: 0,
+        code: ProcessErrorCode::CaptureVideoError,
+        source: ProcessErrorSource::Engine,
+        reason: Some("composition resume failed; streaming the secondary camera".to_string()),
+        selected: false,
+        capture_cause: None,
+    }
+}
+
+impl Engine {
+    /// Supervision-loop tick: evaluate the live session's composition
+    /// suspend/resume state and, if warranted, queue an internal-transition
+    /// request. Never executes the transaction itself — that is
+    /// `internal_transition_tick`'s job, on its own spawned task — and never
+    /// takes `Engine.lifecycle`.
+    pub(crate) fn composition_suspend_tick(&self) {
+        let mut inner = self.inner.lock();
+        let notice = composition_suspend_tick_locked(&mut inner, Instant::now());
+        drop(inner);
+        if let Some(notice) = notice {
+            self.publish(notice);
+        }
+    }
+}
+
+/// The lock-held half of the tick, split out so the decision logic is
+/// reachable directly against a fake `Inner` in tests without a full `Engine`.
+fn composition_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Event> {
+    let snapshot = build_snapshot(inner);
+
+    if failed_resume_recovery(&snapshot) {
+        inner.intent.resume_attempts += 1;
+        let notify = inner.intent.resume_attempts >= MAX_RESUME_ATTEMPTS;
+        request_suspend_to_secondary(inner);
+        return notify.then(max_resume_attempts_notice);
+    }
+
+    match plan_composition_suspend(&snapshot, now) {
+        Some(SuspendDecision::SuspendToSecondary) => request_suspend_to_secondary(inner),
+        Some(SuspendDecision::Resume) => {
+            if let Some(intended) = inner.intent.intended.clone() {
+                Engine::request_internal_transition(inner, TransitionKind::Resume, intended);
+            }
+        }
+        None => {}
+    }
+    None
+}
+
+fn request_suspend_to_secondary(inner: &mut Inner) {
+    let Some(projection) = inner
+        .intent
+        .intended
+        .as_ref()
+        .and_then(suspend_to_secondary_projection)
+    else {
+        return;
+    };
+    Engine::request_internal_transition(inner, TransitionKind::Suspend, projection);
+}
+
+fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
+    let composition_intended = inner
+        .intent
+        .intended
+        .as_ref()
+        .is_some_and(|params| params.composition.is_some());
+    let suspension_kind = inner.intent.suspension.map(|suspension| suspension.kind);
+    let resume_attempts = inner.intent.resume_attempts;
+    let pending_present = inner.intent.pending.is_some();
+    let change_in_flight = inner.change_in_flight;
+    let Some(session) = inner.session.as_ref() else {
+        return SuspendSnapshot {
+            composition_intended,
+            in_composition_mode: false,
+            down_since: None,
+            suspension_kind,
+            resume_attempts,
+            primary_committed_at: None,
+            session_present: false,
+            pending_present,
+            change_in_flight,
+        };
+    };
+    let in_composition_mode = session.mode == SessionMode::Composition;
+    let down_since = session
+        .composition
+        .as_ref()
+        .and_then(super::composition::CompositionSession::down_since);
+    let primary_id = inner
+        .intent
+        .intended
+        .as_ref()
+        .and_then(|params| params.input_id.as_deref());
+    let primary_committed_at = primary_id.and_then(|id| {
+        session
+            .rebind
+            .as_ref()
+            .and_then(|ctx| ctx.committed_at.get(id).copied())
+    });
+    SuspendSnapshot {
+        composition_intended,
+        in_composition_mode,
+        down_since,
+        suspension_kind,
+        resume_attempts,
+        primary_committed_at,
+        session_present: true,
+        pending_present,
+        change_in_flight,
+    }
+}

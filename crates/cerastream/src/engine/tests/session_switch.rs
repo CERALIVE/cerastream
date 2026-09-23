@@ -204,12 +204,14 @@ fn synthetic_session_sets_two_explicit_discriminating_colorimetries() {
         })
         .collect();
     session.teardown();
-    // Then neither leg can inherit an encoder default, and B keeps transfer 7.
+    // Then neither leg can inherit an encoder default, B keeps transfer 7, and
+    // the passive standby leg (Todo 7) carries the same bt709 as A.
     assert_eq!(
         colors,
         vec![
             ("a".into(), Some("bt709".into())),
-            ("b".into(), Some("2:4:7:1".into()))
+            ("b".into(), Some("2:4:7:1".into())),
+            ("standby".into(), Some("bt709".into())),
         ]
     );
 }

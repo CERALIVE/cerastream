@@ -19,6 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::events::FailoverRatePolicy;
 use crate::messages::{CaptureDeviceKind, CompositionConfig, StreamState, VideoCodec};
 
 /// Phase of one `change-config` transaction (`configChangePhaseSchema`).
@@ -130,6 +131,9 @@ pub struct ChangeConfigParams {
         skip_serializing_if = "Option::is_none"
     )]
     pub composition: Option<Option<CompositionConfig>>,
+    /// Absent keeps the live failover policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_rate_policy: Option<FailoverRatePolicy>,
 }
 
 fn composition_delta<'de, D>(de: D) -> Result<Option<Option<CompositionConfig>>, D::Error>
@@ -150,6 +154,7 @@ impl ChangeConfigParams {
             && self.input_id.is_none()
             && self.input_mode.is_none()
             && self.composition.is_none()
+            && self.failover_rate_policy.is_none()
     }
 
     /// Whether this delta can use composition's live property/rebind path rather
@@ -163,6 +168,7 @@ impl ChangeConfigParams {
             && self.codec.is_none()
             && self.input_id.is_none()
             && self.input_mode.is_none()
+            && self.failover_rate_policy.is_none()
     }
 }
 
@@ -213,6 +219,20 @@ mod tests {
         ] {
             assert!(phase.is_terminal(), "{phase:?} ends the transaction");
         }
+    }
+
+    #[test]
+    fn failover_policy_alone_is_a_delta_but_not_a_composition_property_change() {
+        let delta = ChangeConfigParams {
+            failover_rate_policy: Some(FailoverRatePolicy::Adapt),
+            ..Default::default()
+        };
+        assert!(!delta.is_empty());
+        assert!(!delta.is_composition_only());
+        assert_eq!(
+            serde_json::to_value(delta).unwrap(),
+            serde_json::json!({"failover_rate_policy": "adapt"})
+        );
     }
 
     #[test]

@@ -27,10 +27,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cerastream_ipc::error::EngineError;
 
 use super::pipeline::kbps_to_bps_i32;
+use super::Session;
 
 /// Hard ceiling on either bitrate bound (Kbps); above it a request is an
 /// out-of-range error rather than a silent clamp.
 pub(crate) const MAX_BITRATE_CEILING_KBPS: u32 = 100_000;
+
+/// The floor standby clamps both bounds to (Kbps): the stream keeps producing a
+/// non-zero SRT stream during standby, never below this, even when the session's
+/// own configured minimum is lower.
+pub(crate) const STANDBY_BITRATE_FLOOR_KBPS: u32 = 300;
 
 /// A complete, already-validated bitrate range in Kbps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +148,29 @@ pub(crate) fn resolve_reload_bounds(
         )));
     }
     Ok(Some(BitrateBounds::new(min_kbps, max_kbps)))
+}
+
+impl Session {
+    /// Enter the standby bitrate floor (Todo 7): save the pair currently in
+    /// force, then clamp both bounds to `max(session_min, STANDBY_BITRATE_FLOOR_KBPS)`
+    /// so the SRT stream keeps producing a non-zero feed while on standby.
+    /// Idempotent — a second call before the matching exit never overwrites the
+    /// already-saved pair with the clamped one.
+    pub(crate) fn enter_standby_bitrate_floor(&mut self) {
+        let current = self.bounds.get();
+        let saved = *self.standby_saved_bounds.get_or_insert(current);
+        let floor = saved.min_kbps.max(STANDBY_BITRATE_FLOOR_KBPS);
+        self.bounds.set(BitrateBounds::new(floor, floor));
+    }
+
+    /// Restore the pair standby saved — possibly reload-adjusted while standby
+    /// was active, see `reload.rs` — the moment standby exits. No-op outside
+    /// standby (nothing saved).
+    pub(crate) fn exit_standby_bitrate_floor(&mut self) {
+        if let Some(saved) = self.standby_saved_bounds.take() {
+            self.bounds.set(saved);
+        }
+    }
 }
 
 #[cfg(test)]

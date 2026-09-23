@@ -1,9 +1,26 @@
-# Composition has no primary-absent operating mode [DEFERRED: known gap, not scheduled]
+# Composition has no primary-absent operating mode [RESOLVED 2026-09-23 — host-verified, board row OWED (todo 17: no board access this execution)]
 
-**Status:** technical debt, recorded 2026-09-19. Nothing in this note is
-implemented. It exists so the next person who sees a composition session go
-dark during an HDMI camera swap knows the behaviour is understood, where the
-boundary of the two adjacent fixes sits, and what the intended repair looks like.
+**Status:** RESOLVED by the capture-failover-resilience effort, 2026-09-23,
+with a dated supersession recorded the SAME day at todo 17. The gap this note
+recorded on 2026-09-19 is implemented as a timed suspend to secondary-only
+streaming and a resume to PiP, latched by the SAME `mark_down`/`is_down` fault
+handler PR #182 introduced; the contract is
+[`capture-leg-resilience.md` §11](capture-leg-resilience.md#11-internal-transitions-and-suspensions).
+**An intermediate design (todo 11a) additionally built an in-graph black floor
+behind the compositor's primary pad, so the picture stayed black-with-overlay
+during the suspend grace period instead of going to zero output. Todo 17's
+board drill found that design's board-verification row (R-F) unambiguously
+OWED — `CERALIVE_BOARD_ENV_DIR` unset, no board reachable at all in this
+execution — and the plan's own FLOOR DECISION RULE required reverting it.** So
+the output during a primary absence is zero again (as this note's own "one-line
+version" below describes) for up to `COMPOSITION_SUSPEND_GRACE_MS`, after which
+the session suspends to the secondary alone. The resolution is host-verified
+against a stand-in compositor; the physical HDMI pull on a real `rgacompositor`
+session is still owed (todo 17's R-F row, now permanently OWED for the
+suspend-only design rather than the floor design) and no board has run either
+mechanism. The analysis below is kept verbatim as the record of WHY the gap
+existed and what the design had to answer; the table is corrected to the
+current, post-revert state.
 
 ## The one-line version
 
@@ -21,17 +38,22 @@ swap. Two are fixes to the recovery machinery; the third is this note's
 subject. Read their scopes carefully, because each one is easy to mistake for
 the others.
 
-| Piece | What it does | Where it stands (2026-09-19) |
+| Piece | What it does | Where it stands (updated 2026-09-23) |
 |---|---|---|
-| **Fault attribution + primary tracking** | A compositor refusal and a primary-leg error become ONE `CompositionFault`. The primary is degraded (so the existing rejoin loop owns recovery), the fault is latched for the episode so the untouched secondary is no longer torn out and blamed, and `Session::resume_composition` rebuilds the secondary when the primary rejoins. | [PR #182](https://github.com/CERALIVE/cerastream/pull/182), **OPEN, not merged**. Host-verified by nine tests; one real short disconnect observed on hardware (below). The long-pull case is untested. |
-| **Source-change wake-up** | Once the five-attempt rebind budget is spent, recovery is supposed to go dormant until the receiver relocks and the kernel raises `V4L2_EVENT_SOURCE_CHANGE`, which resets the budget. Today that watch dies on its first tick: `SourceChanges::take_changed` (`engine/capture/hdmirx/node.rs`) treats only `WouldBlock` as "no event pending", while the kernel's empty-queue answer to a non-blocking `VIDIOC_DQEVENT` is `ENOENT`. The watch is retired immediately (`HDMI source-change watch retired: device=/dev/video0 error=No such file or directory`), on every session, on the released `2026.9.5`. | **No PR yet.** A fix is being prepared on a separate branch. Until it lands, recovery past the budget does not happen at all. |
-| **Secondary-only fallback during primary absence** | Keep producing single-source output from the secondary while the primary is gone; re-compose to PiP when it returns. | **Not started. This note.** |
+| **Fault attribution + primary tracking** | A compositor refusal and a primary-leg error become ONE `CompositionFault`. The primary is degraded (so the existing rejoin loop owns recovery), the fault is latched for the episode so the untouched secondary is no longer torn out and blamed, and `Session::resume_composition` rebuilds the secondary when the primary rejoins. | [PR #182](https://github.com/CERALIVE/cerastream/pull/182), **merged** as `21f6173`. Host-verified by nine tests; one real short disconnect observed on hardware (below). The long-pull case remains untested on a board. |
+| **Source-change wake-up** | Once the five-attempt rebind budget is spent, recovery is supposed to go dormant until the receiver relocks and the kernel raises `V4L2_EVENT_SOURCE_CHANGE`, which resets the budget. That watch used to die on its first tick: `SourceChanges::take_changed` (`engine/capture/hdmirx/node.rs`) treated only `WouldBlock` as "no event pending", while the kernel's empty-queue answer to a non-blocking `VIDIOC_DQEVENT` is `ENOENT`. The watch was retired immediately (`HDMI source-change watch retired: device=/dev/video0 error=No such file or directory`), on every session, on the released `2026.9.5`. | **Merged** as `e0f0914` ([PR #183](https://github.com/CERALIVE/cerastream/pull/183)). `ENOENT` is accepted alongside `WouldBlock`; host-verified against a stubbed ioctl layer, no board ran it. The five-probe budget it reset is itself now only the fast lane of [`capture-leg-resilience.md` §10](capture-leg-resilience.md#10-recovery-lanes). |
+| **Secondary-only fallback during primary absence** | Keep producing single-source output from the secondary while the primary is gone; re-compose to PiP when it returns. | **Implemented** as the suspend mechanism of [`capture-leg-resilience.md` §11](capture-leg-resilience.md#11-internal-transitions-and-suspensions): `composition_suspend.rs` requests an internal transition to a secondary-only switching session after `COMPOSITION_SUSPEND_GRACE_MS` (2 s) of the compositor being down, and a stable primary return requests the resume to PiP. **An intermediate in-graph black floor that kept the compositor fed instead of down during that window was reverted at todo 17** (board row R-F OWED, no board access). Host-verified with a `fallbackswitch` stand-in for `rgacompositor` (not installed on the host); the physical R-F drill remains owed. |
 
-With the first two landed, a camera swap of any duration will eventually
-recover on its own: the primary is tracked, the budget is reset by the relock,
-and `resume_composition` puts the PiP back together. What they do **not**
-change is the output during the absence. That interval stays black, however
-long it is.
+With the two surviving pieces landed, a camera swap shows **zero output** for
+up to `COMPOSITION_SUSPEND_GRACE_MS` (the compositor genuinely refuses every
+frame while the primary is down — the "one-line version" above, unchanged),
+then the secondary full-frame, snapping back to PiP once the new camera is
+stable. That is the host-verified design as it stands after todo 17's revert.
+An earlier design additionally kept the output non-zero during the grace
+window via an in-graph black floor; it was reverted rather than shipped
+unverified. Whether the real `rgacompositor` behaves as expected — with or
+without a floor in front of it — remains the board question the R-F row
+exists to answer.
 
 Timing, for scale. The rejoin loop runs on the engine tick
 (`CERASTREAM_RUN_TICK_MS`, default 200 ms), a failed probe is bounded by
@@ -172,12 +194,15 @@ its own schema field.
 ## Cross-references
 
 - PR #182, fault attribution and primary tracking:
-  <https://github.com/CERALIVE/cerastream/pull/182>. Open at the time of
-  writing. Its documentation adds an AGENTS.md section and
-  `capture-leg-resilience.md` §8 that this note does not restate.
-- The `ENOENT`/`WouldBlock` wake-up fix has no PR yet; when it lands, link it
-  here and update the table above. Its scope is
-  `engine/capture/hdmirx/node.rs::take_changed` and nothing in this note.
+  <https://github.com/CERALIVE/cerastream/pull/182>, merged as `21f6173`. Its
+  documentation adds an AGENTS.md section and `capture-leg-resilience.md` §8
+  that this note does not restate.
+- The `ENOENT`/`WouldBlock` wake-up fix is PR #183
+  (<https://github.com/CERALIVE/cerastream/pull/183>), merged as `e0f0914`. Its
+  scope is `engine/capture/hdmirx/node.rs::take_changed` and nothing in this
+  note.
+- The resolution itself: `capture-leg-resilience.md` §11 and the AGENTS.md
+  section "CAPTURE LOSS NEVER STOPS THE PICTURE".
 - [`composition-lifecycle.md`](composition-lifecycle.md) for the transactional
   teardown/rebuild pattern any live graph change here would follow.
 - [`capture-leg-resilience.md`](capture-leg-resilience.md) for the degrade and
@@ -188,7 +213,14 @@ its own schema field.
 
 ## Not claimed
 
-No code changes accompany this note. No board was touched to write it. The
-09:41:39 event is one short disconnect on one board; it is not a qualification
-of PR #182, which remains unmerged and owes an operator-paced long pull. The
-secondary-only fallback is not scheduled.
+The 2026-09-19 text above was written with no code changes and no board
+touched. The 09:41:39 event is one short disconnect on one board; it is not a
+qualification of PR #182's long-pull case, which still owes an operator-paced
+pull. The 2026-09-23 resolution is host-verified only: no real `rgacompositor`
+has been fed by either the surviving suspend mechanism or the reverted floor
+design, and no physical HDMI pull has crossed a suspend and back. Todo 17 ran
+the board drill matrix this note's R-F row belongs to; the outcome was OWED
+(no board access at all in this execution — `CERALIVE_BOARD_ENV_DIR` unset),
+which per the plan's own floor decision rule required reverting the in-graph
+black floor described above. R-F remains owed for the suspend-only mechanism
+that replaced it.

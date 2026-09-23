@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::CaptureStatus;
+
 /// The engine's RESOLVED runtime encode state (`activeEncodeSchema`), reported on
 /// the `status` event as `active_encode`. Additive (0.4.0): the engine is the
 /// reporter of record — this is the encode actually running (realized graph), not
@@ -105,6 +107,9 @@ pub struct ActiveEncode {
     /// not loss-free delivery. Capacity eviction and disk-spool drops are excluded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_to_live: Option<u64>,
+    /// Additive (0.21.0): session capture health; absent on legacy emitters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureStatus>,
 }
 
 impl ActiveEncode {
@@ -135,6 +140,7 @@ impl ActiveEncode {
             encoder_restarts: None,
             kernel_faults: None,
             skip_to_live: None,
+            capture: None,
         }
     }
 }
@@ -162,6 +168,7 @@ mod tests {
             encoder_restarts: None,
             kernel_faults: None,
             skip_to_live: None,
+            capture: None,
         };
         let v = serde_json::to_value(&ae).unwrap();
         assert!(v.get("active_input").is_none());
@@ -196,6 +203,7 @@ mod tests {
             encoder_restarts: Some(1),
             kernel_faults: Some(4),
             skip_to_live: None,
+            capture: None,
         };
         let v = serde_json::to_value(&ae).unwrap();
         assert_eq!(v["encoder_restarts"], 1);
@@ -243,6 +251,7 @@ mod tests {
             encoder_restarts: None,
             kernel_faults: None,
             skip_to_live: None,
+            capture: None,
         };
         let v = serde_json::to_value(&ae).unwrap();
         assert_eq!(v["passthrough"], true);
@@ -284,6 +293,7 @@ mod tests {
             encoder_restarts: None,
             kernel_faults: None,
             skip_to_live: None,
+            capture: None,
         };
         let v = serde_json::to_value(&ae).unwrap();
         assert_eq!(v["frames_emitted"], 12_345);

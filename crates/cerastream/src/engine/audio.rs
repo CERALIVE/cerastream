@@ -610,11 +610,54 @@ pub(crate) fn attach_device_audio(
     )
 }
 
+/// Start an unavailable explicit target on the existing device/silence switch.
+/// Its real source factory remains installed for the actuator's ordinary
+/// device-present rebuild cadence; the initial placeholder never opens it.
+pub(crate) fn attach_lost_device_audio(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    device_id: &str,
+    device: &ResolvedAudioDevice,
+    branch: &NetworkAudioBranch,
+    delay_ms: i32,
+) -> Result<ProgramAudioBranch, EngineError> {
+    attach_device_audio_initial(
+        pipeline,
+        mux,
+        DeviceAudioAttach {
+            device_id,
+            device,
+            branch,
+            delay_ms,
+        },
+        Arc::new(realize_audio_source),
+        true,
+    )
+}
+
+fn pipewire_program_source() -> Result<gst::Element, EngineError> {
+    let source = make("interaudiosrc")?;
+    source
+        .set_property_checked("channel", PIPEWIRE_BRIDGE_CHANNEL)
+        .map_err(property_error)?;
+    Ok(source)
+}
+
 fn attach_device_audio_with_factory(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
     attach: DeviceAudioAttach<'_>,
     source_factory: Arc<AudioSourceFactory>,
+) -> Result<ProgramAudioBranch, EngineError> {
+    attach_device_audio_initial(pipeline, mux, attach, source_factory, false)
+}
+
+fn attach_device_audio_initial(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    attach: DeviceAudioAttach<'_>,
+    source_factory: Arc<AudioSourceFactory>,
+    initially_lost: bool,
 ) -> Result<ProgramAudioBranch, EngineError> {
     let (encoder, parser) = make_audio_encode_pair(attach.branch)?;
     let switch = make("fallbackswitch")?;
@@ -629,24 +672,29 @@ fn attach_device_audio_with_factory(
         .map_err(|e| EngineError::Internal(format!("add audio fallbackswitch: {e}")))?;
 
     let source_spec = program_audio_source_spec(attach.device.backend(), attach.device.target());
-    let (source, capture_bridge) = match attach.device.backend() {
-        AudioBackend::Alsa => (
-            source_factory(&source_spec).map_err(|_| {
-                audio_device_unavailable(attach.device.backend(), attach.device.selection())
-            })?,
-            None,
-        ),
-        AudioBackend::Pipewire => {
-            let source = make("interaudiosrc")?;
-            source
-                .set_property_checked("channel", PIPEWIRE_BRIDGE_CHANNEL)
-                .map_err(property_error)?;
-            let bridge = build_pipewire_capture_bridge(
-                attach.device.target(),
-                &source_spec,
-                Arc::clone(&source_factory),
-            )?;
-            (source, Some(bridge))
+    let (source, capture_bridge) = if initially_lost {
+        let source = match attach.device.backend() {
+            AudioBackend::Alsa => make_silence_source()?,
+            AudioBackend::Pipewire => pipewire_program_source()?,
+        };
+        (source, None)
+    } else {
+        match attach.device.backend() {
+            AudioBackend::Alsa => (
+                source_factory(&source_spec).map_err(|_| {
+                    audio_device_unavailable(attach.device.backend(), attach.device.selection())
+                })?,
+                None,
+            ),
+            AudioBackend::Pipewire => {
+                let source = pipewire_program_source()?;
+                let bridge = build_pipewire_capture_bridge(
+                    attach.device.target(),
+                    &source_spec,
+                    Arc::clone(&source_factory),
+                )?;
+                (source, Some(bridge))
+            }
         }
     };
     pipeline
@@ -664,7 +712,14 @@ fn attach_device_audio_with_factory(
     link(&silence, &silence_head)?;
 
     switch
-        .set_property_checked("active-pad", &device_pad)
+        .set_property_checked(
+            "active-pad",
+            if initially_lost {
+                &silence_pad
+            } else {
+                &device_pad
+            },
+        )
         .map_err(property_error)?;
     build_program_audio_tail(pipeline, mux, &switch, &encoder, &parser)?;
     set_audio_delay_signed(pipeline, attach.delay_ms)?;
@@ -681,13 +736,20 @@ fn attach_device_audio_with_factory(
         source,
         capture_bridge,
         source_factory,
-        active: AudioLeg::Device,
+        active: if initially_lost {
+            AudioLeg::Silence
+        } else {
+            AudioLeg::Device
+        },
         rebuild_failure_log: matches!(
             AlsaPcmSpec::classify(attach.device.selection()),
             AlsaPcmSpec::Opaque(_)
         )
         .then(FailureLogLimiter::default),
-        availability: AudioDeviceAvailability::default(),
+        availability: AudioDeviceAvailability {
+            rebuild_required: initially_lost,
+            delivery_floor: None,
+        },
         delivered_buffers,
     })
 }

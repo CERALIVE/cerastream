@@ -41,7 +41,7 @@ use cerastream_core::switching::SwitchEngine;
 use cerastream_hal::{BitrateUnit, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::{DeviceChange, Event};
+use cerastream_ipc::events::{DeviceChange, Event, RetimeCounters};
 use cerastream_ipc::messages::{
     AppliedBitrate, BitrateControl, ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult,
     ListDevicesParams, ListDevicesResult, MediaClass, PreviewAvailability, PreviewSessionParams,
@@ -77,9 +77,11 @@ mod build;
 mod capture;
 mod capture_rebind;
 mod capture_resilience;
+mod capture_state;
 mod catchup;
 mod change_policy;
 mod composition;
+mod composition_suspend;
 mod config_change;
 mod converter_preflight;
 mod devices;
@@ -90,12 +92,19 @@ mod encoder_health;
 #[cfg(test)]
 #[path = "engine/tests/encoder_health.rs"]
 mod encoder_health_tests;
+mod retime_watch;
+
 mod hardware;
 mod hdmirx;
 #[cfg(test)]
 #[path = "engine/tests/hdmirx_formats.rs"]
 mod hdmirx_formats_tests;
 mod held_devices;
+mod intent;
+mod internal_transition;
+#[cfg(test)]
+#[path = "engine/tests/internal_transition.rs"]
+mod internal_transition_tests;
 mod lifecycle;
 #[cfg(test)]
 #[path = "engine/tests/memory_cycles.rs"]
@@ -103,12 +112,23 @@ mod memory_cycles;
 mod meter_bridge;
 mod meter_select;
 mod network;
+mod passthrough_suspend;
+#[cfg(test)]
+#[path = "engine/tests/passthrough_suspend.rs"]
+mod passthrough_suspend_tests;
 mod pipeline;
 mod play_state;
 mod preview_encode;
 mod probe;
+mod rate_adapt;
+#[cfg(test)]
+#[path = "engine/tests/rate_adapt.rs"]
+mod rate_adapt_tests;
 mod reload;
 mod reporting;
+#[cfg(test)]
+#[path = "engine/tests/retime_watch.rs"]
+mod retime_watch_tests;
 mod retirement;
 mod state;
 mod teardown;
@@ -189,6 +209,17 @@ pub const CHANGE_CONFIG_ATTEMPT_BOUND_MS: u64 =
 pub const CHANGE_CONFIG_WORST_CASE_BOUND_MS: u64 =
     change_policy::ChangeDeadlines::PRODUCTION.worst_case_bound_ms();
 
+/// DECLARED WORST-CASE BOUND for an internal capture transition (Todo 10): the
+/// SAME shape as [`CHANGE_CONFIG_WORST_CASE_BOUND_MS`] — at most three ordered
+/// teardowns (the outgoing session, a failed primary candidate, a failed
+/// safe-harbor candidate) and two start attempts (primary, safe harbor) — so it
+/// is DERIVED from the identical [`change_policy::ChangeDeadlines`] formula
+/// rather than hardcoded, and a test asserts it equals both
+/// `CHANGE_CONFIG_WORST_CASE_BOUND_MS` and the `cerastream-ipc` published
+/// constant of the same name.
+pub const INTERNAL_TRANSITION_WORST_CASE_BOUND_MS: u64 =
+    change_policy::ChangeDeadlines::PRODUCTION.worst_case_bound_ms();
+
 // The engine facade's own production use of relocated helpers.
 use self::audio::ProgramAudioBranch;
 use self::bitrate_bounds::{BitrateBounds, LiveBitrateBounds, MAX_BITRATE_CEILING_KBPS};
@@ -248,6 +279,13 @@ const OUTPUT_CAPS: &str = "video/x-raw,format=I420,width=640,height=480,framerat
 const LEG_A: (&str, &str) = ("a", "ball");
 const LEG_B: (&str, &str) = ("b", "smpte");
 
+/// The passive black standby leg id (Todo 7): built alongside `LEG_A`/`LEG_B` for
+/// every non-composition, non-passthrough session, but excluded from
+/// `live_capture_ids`, `switchable_leg`/`switch_targets` and `switch-input`
+/// admission — it exists only as the `set_active_leg` target while every real
+/// capture input is lost.
+pub(crate) const STANDBY_LEG_ID: &str = "standby";
+
 /// GStreamer name of the `Role::AudioDelay` identity element (set by the graph
 /// builder via `identity_named("a_delay", Role::AudioDelay)`).
 const AUDIO_DELAY_ELEMENT: &str = "a_delay";
@@ -283,6 +321,7 @@ pub(crate) struct Leg {
     /// The device this leg holds open through libuvc — its v4l2 node is gone for
     /// the leg's life. `None` for v4l2-driven legs. See [`held_devices`].
     held_device: Option<Box<DiscoveredDevice>>,
+    source_mode: Option<capture::source_mode::SourceMode>,
 }
 
 /// A live, streaming session: pipeline + transport + control threads.
@@ -309,6 +348,11 @@ pub(crate) struct Session {
     /// watch — a passthrough session, a software encoder, or a Rockchip plugin
     /// predating the counters — and never a fabricated zero.
     encoder_health: Option<encoder_health::EncoderHealth>,
+    retime: Option<RetimeCounters>,
+    duplicated_advanced: bool,
+    capture_suspension: Option<cerastream_ipc::events::CaptureSuspension>,
+    failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy,
+    automatic_failover: Option<rate_adapt::AutomaticFailover>,
     bitrate_unit: BitrateUnit,
     /// The encoder's real GObject bitrate property name, resolved from the HAL
     /// at build time so every bitrate write targets the property the element
@@ -421,6 +465,15 @@ pub(crate) struct Session {
     /// `Some` only for a capture-leg transcode session, `None` for test-pattern,
     /// network, and passthrough sessions (which are never hotplug-reconciled).
     rebind: Option<capture_rebind::CaptureRebindCtx>,
+    /// Set the moment every real capture input is lost and the program falls
+    /// back to the passive [`STANDBY_LEG_ID`] leg; cleared the moment a real
+    /// camera rejoins. Wall-clock (not monotonic) so `CaptureStatus.standby_since_ms`
+    /// can report it directly as unix millis.
+    standby_since: Option<std::time::SystemTime>,
+    /// The `(min, max)` bitrate pair in force just before standby clamped
+    /// [`Self::bounds`] to the floor, restored verbatim (or reload-adjusted, see
+    /// `reload.rs`) the moment standby exits. `None` outside standby.
+    standby_saved_bounds: Option<BitrateBounds>,
     /// What this session's preview branch resolved its encoder to, and why. Fixed
     /// at build time — the graph pins the element, so it never changes mid-session.
     preview_encode: preview_encode::PreviewEncodeResolution,
@@ -453,6 +506,11 @@ impl Session {
             // `identity` exposes no `encoder-restarts`, so the watch is correctly
             // absent here — the same answer a software encoder gives in production.
             encoder_health: encoder_health::EncoderHealth::probe(&encoder),
+            retime: None,
+            duplicated_advanced: false,
+            capture_suspension: None,
+            failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy::Retime,
+            automatic_failover: None,
             encoder: Some(encoder),
             bitrate_unit: BitrateUnit::KilobitsPerSecond,
             // `identity` stands in for the encoder, and it has no `bitrate`: naming
@@ -497,6 +555,8 @@ impl Session {
             gop_probe_ms: None,
             degraded_inputs: Vec::new(),
             rebind: None,
+            standby_since: None,
+            standby_saved_bounds: None,
             preview_encode: preview_encode::PreviewEncodeResolution::default(),
             pixel_audit: None,
         }
@@ -572,11 +632,28 @@ pub(crate) struct Inner {
     current_params: Option<StartParams>,
     /// Monotonic counter behind `attempt_id` on the config-change transaction.
     change_counter: u64,
-    /// A `change-config` transaction is between its `applying` and its terminal
-    /// phase. Claimed BEFORE the lifecycle mutex is taken, so a second change
-    /// fails fast with the typed busy error instead of queueing behind the first
-    /// — queueing would double the worst-case bound the orchestrator sizes on.
+    /// A `change-config` OR internal transition is between its claim and its
+    /// terminal outcome. Claimed BEFORE the lifecycle mutex is taken, so a
+    /// second change fails fast with the typed busy error instead of queueing
+    /// behind the first — queueing would double the worst-case bound the
+    /// orchestrator sizes on. Shared by both transaction kinds (Todo 10).
     change_in_flight: bool,
+    /// Operator intent vs. the running projection, plus the queued
+    /// internal-transition request (Todo 10) — see `engine::intent`.
+    intent: intent::IntentState,
+    failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy,
+    rate_adapt_dwell: Option<rate_adapt::AdaptDwell>,
+    rate_adapt_projection: Option<StartParams>,
+    rate_adapt_origin: Option<capture_resilience::ActiveIntent>,
+    rate_adapt_restore_pending: bool,
+    /// The in-flight internal transition's cancellation flag, set by `stop`
+    /// BEFORE it waits on `lifecycle` so the transition halts at its next
+    /// phase boundary instead of racing a teardown against a fresh build.
+    /// `None` whenever no internal transition is executing.
+    transition_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// A tick already dispatched the pending request but its task has not yet
+    /// claimed `change_in_flight`; prevents duplicate tasks in that gap.
+    transition_scheduled: bool,
 }
 
 #[derive(Default)]
@@ -693,6 +770,14 @@ impl Engine {
                 current_params: None,
                 change_counter: 0,
                 change_in_flight: false,
+                intent: intent::IntentState::default(),
+                failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy::Retime,
+                rate_adapt_dwell: None,
+                rate_adapt_projection: None,
+                rate_adapt_origin: None,
+                rate_adapt_restore_pending: false,
+                transition_cancel: None,
+                transition_scheduled: false,
             })),
             bus: Arc::clone(&bus),
             origin: Instant::now(),
@@ -779,6 +864,15 @@ impl Engine {
     /// server is already stopped by the caller (shutdown ordering: IPC → pipeline
     /// NULL → transport close → notify).
     pub async fn shutdown(&self) {
+        {
+            let mut inner = self.inner.lock();
+            inner.intent.clear_transaction();
+            inner.intent.projection_diverged = false;
+            inner.transition_scheduled = false;
+            if let Some(cancel) = &inner.transition_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         // Hold `lifecycle` across the whole teardown so a start() still mid-build
         // finishes and commits its session BEFORE we take it down — otherwise the
         // late commit escapes teardown (C2). Same mutex start()/stop() hold.
@@ -957,7 +1051,9 @@ impl EngineControl for Engine {
             session.switch_engine = next_switch;
             session.active = params.input_id.clone();
             session.note_operator_switch(&params.input_id);
-            Arc::clone(&session.metrics)
+            let metrics = Arc::clone(&session.metrics);
+            inner.intent.on_switch_input(&params.input_id);
+            metrics
         };
         let gap_ms = tokio::task::spawn_blocking(move || wait_switch_gap(&metrics))
             .await
@@ -1114,6 +1210,14 @@ mod capture_source_tests;
 #[path = "engine/tests/capture_resilience.rs"]
 mod capture_resilience_tests;
 
+#[cfg(test)]
+#[path = "engine/tests/capture_failover.rs"]
+mod capture_failover;
+
+#[cfg(test)]
+#[path = "engine/tests/capture_failover_matrix.rs"]
+mod capture_failover_matrix;
+
 /// Todo 9 (device-quality wave 3) — the `change-config` transaction FSM: the pure
 /// policy half (deadlines, outcome gate, known-good, delta merge) and every path
 /// through the transaction against a planned fake-session factory.
@@ -1126,6 +1230,13 @@ mod config_change_tests;
 #[cfg(test)]
 #[path = "engine/tests/composition.rs"]
 mod composition_tests;
+
+/// Todo 11b — composition suspend/resume: the grace-then-suspend,
+/// stable-dwell-then-resume, max-attempts-then-stay-suspended state machine
+/// riding todo 10's internal-transition primitive.
+#[cfg(test)]
+#[path = "engine/tests/composition_suspend.rs"]
+mod composition_suspend_tests;
 
 /// `hdmirx.setEdidProfile` — the write/verify/persist transaction over a fake
 /// receiver, both independent capture-active refusals, restore-on-verify-failure,
