@@ -14,9 +14,10 @@ picture flicker between sources. Starting a stream with no working camera still
 fails with a typed error; this changes what happens after the stream is up.
 
 The two session modes that have no built-in fallback get one of their own. A
-picture-in-picture composition that loses its main HDMI source shows black with
-the overlay for two seconds, then streams the second camera full-frame until the
-main source is back and stable, at which point PiP resumes. A same-codec
+picture-in-picture composition that loses its main HDMI source selects its black
+floor explicitly when that source is retired, then shows black with the overlay
+for two seconds before streaming the second camera full-frame. The main source
+reclaims PiP after it is back and stable. A same-codec
 passthrough session that loses its camera switches to a black transcode session
 and returns to passthrough once the same camera has been stable for three
 seconds. Both are bounded (three attempts, then the fallback stays with a single

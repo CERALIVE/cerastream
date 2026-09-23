@@ -1635,7 +1635,11 @@ The three producers:
   the aggregator cascade of the previous section never starts. A vanish or an attributed primary-leg
   bus error records the floor active (`capture_rebind.rs::fault_composition_floor`,
   a SIBLING of `fault_composition`, which is untouched and still what a genuine
-  compositor-origin refusal takes). After `COMPOSITION_SUSPEND_GRACE_MS` (2000)
+  compositor-origin refusal takes). On an attributed loss the handler retires the
+  primary, disables the floor's auto-switch, and explicitly selects black: the
+  plugin ignores `active-pad` writes while auto-switch is enabled. Primary rejoin
+  restores auto-switch so its higher priority can reclaim the picture. After
+  `COMPOSITION_SUSPEND_GRACE_MS` (2000)
   without a rejoin the tick requests `Suspend`: a switching transcode session on
   the secondary alone, full-frame, `suspension.kind = composition_primary_absent`.
   A primary committed and stable for `RESUME_STABLE_DWELL_MS` (the 3000 ms
