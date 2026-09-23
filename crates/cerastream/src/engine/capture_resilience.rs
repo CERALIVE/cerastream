@@ -138,12 +138,13 @@ pub(crate) fn plan_capture_start_with_origin(
 }
 
 /// One mid-stream reconciliation verdict: which live capture legs to tear down
-/// (their device vanished) and which degraded devices to rebind-attempt (they
-/// returned and still have attempt budget).
+/// because their device vanished. (`plan_rejoins` — a separate function — is the
+/// live producer of rebind candidates; this type used to also carry a `rebind`
+/// list, but nothing ever consumed it — see the dead-code removal that dropped
+/// it.)
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct RebindActions {
     pub teardown: Vec<String>,
-    pub rebind: Vec<String>,
 }
 
 /// The bounded per-device rebind attempt budget: a device that returns but fails
@@ -152,28 +153,20 @@ pub(crate) struct RebindActions {
 /// supervision loop.
 pub(crate) const REBIND_ATTEMPT_BUDGET: u32 = 5;
 
-/// Reconcile the session's capture legs against the live registry for one tick.
-/// A live capture leg whose device is no longer present is torn down; a degraded
-/// device that is present again and still under budget is rebind-attempted. Pure:
-/// the caller performs the GStreamer teardown/re-splice and records the attempts.
+/// Reconcile the session's capture legs against the live registry for one tick:
+/// which live capture legs to tear down because their device is no longer
+/// present. Pure: the caller performs the GStreamer teardown and records the
+/// attempts. (Rebind candidates are planned separately by `plan_rejoins`.)
 pub(crate) fn reconcile_capture_legs(
     live_capture_ids: &[String],
-    degraded_ids: &[String],
     present_ids: &[String],
-    attempts: impl Fn(&str) -> u32,
 ) -> RebindActions {
     let teardown = live_capture_ids
         .iter()
         .filter(|id| !present_ids.iter().any(|p| p == *id))
         .cloned()
         .collect();
-    let rebind = degraded_ids
-        .iter()
-        .filter(|id| present_ids.iter().any(|p| p == *id))
-        .filter(|id| attempts(id) < REBIND_ATTEMPT_BUDGET)
-        .cloned()
-        .collect();
-    RebindActions { teardown, rebind }
+    RebindActions { teardown }
 }
 
 /// The operator's intended active capture source, tracked distinctly from
@@ -656,27 +649,18 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_flags_vanished_and_returned() {
+    fn reconcile_flags_vanished_legs_for_teardown() {
         let actions = reconcile_capture_legs(
             &["usb0".to_string(), "hdmi".to_string()],
-            &["cam2".to_string()],
             &["usb0".to_string(), "cam2".to_string()],
-            |_| 0,
         );
         assert_eq!(actions.teardown, vec!["hdmi".to_string()]);
-        assert_eq!(actions.rebind, vec!["cam2".to_string()]);
     }
 
     #[test]
-    fn reconcile_stops_rebinding_past_the_budget() {
-        let actions =
-            reconcile_capture_legs(&[], &["cam2".to_string()], &["cam2".to_string()], |_| {
-                REBIND_ATTEMPT_BUDGET
-            });
-        assert!(
-            actions.rebind.is_empty(),
-            "budget exhausted → no more attempts"
-        );
+    fn reconcile_reports_no_teardown_when_every_live_leg_is_present() {
+        let actions = reconcile_capture_legs(&["usb0".to_string()], &["usb0".to_string()]);
+        assert!(actions.teardown.is_empty());
     }
 
     #[test]

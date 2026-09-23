@@ -410,18 +410,7 @@ impl Engine {
                 .filter(|l| l.is_capture)
                 .map(|l| l.id.clone())
                 .collect();
-            let actions = reconcile_capture_legs(
-                &live_capture,
-                &session.degraded_inputs,
-                &present_ids,
-                |id| {
-                    session
-                        .rebind
-                        .as_ref()
-                        .and_then(|c| c.attempts.get(id).copied())
-                        .unwrap_or(0)
-                },
-            );
+            let actions = reconcile_capture_legs(&live_capture, &present_ids);
 
             for id in &actions.teardown {
                 session.degrade_capture_leg(id);
