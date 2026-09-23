@@ -209,15 +209,29 @@ impl Matrix {
             "watchdog unhealthy on {active}"
         );
         self.states.push(observed);
-        while let Ok(event) = self.rx.try_recv() {
-            assert!(
-                !matches!(event.params, Event::ConfigChange { .. }),
-                "internal capture transition published config-change"
-            );
+        self.assert_no_config_change();
+    }
+
+    /// No row issues `change-config`, so every published event must be checked.
+    /// A lagged receiver has skipped events unseen and fails rather than passes.
+    fn assert_no_config_change(&mut self) {
+        use tokio::sync::broadcast::error::TryRecvError;
+        loop {
+            match self.rx.try_recv() {
+                Ok(event) => assert!(
+                    !matches!(event.params, Event::ConfigChange { .. }),
+                    "internal capture transition published config-change"
+                ),
+                Err(TryRecvError::Empty | TryRecvError::Closed) => return,
+                Err(TryRecvError::Lagged(skipped)) => {
+                    panic!("event receiver lagged; {skipped} events went unchecked")
+                }
+            }
         }
     }
 
-    fn sequence(&self, expected: &[CaptureState]) {
+    fn sequence(&mut self, expected: &[CaptureState]) {
+        self.assert_no_config_change();
         assert_eq!(self.states, expected, "ordered capture.state sequence");
     }
 
@@ -484,8 +498,7 @@ fn matrix_v4l2_bus_error_b_then_a() {
 
 #[test]
 fn matrix_libuvc_bus_error_a_then_b() {
-    let mut held = camera("a-cam", "video/x-h264");
-    held.caps_summary.media_types = vec!["video/x-h264".into()];
+    let held = super::capture_resilience_tests::uvc_video("a-cam", "a-cam", "video/x-h264");
     let mut matrix = Matrix::streaming(vec![held, camera("b-cam", "image/jpeg")], "a-cam");
     assert!(matrix
         .engine
@@ -717,9 +730,6 @@ async fn matrix_operator_stop_during_standby() {
     assert!(matrix.engine.watchdog_healthy());
     assert!(matrix.engine.inner.lock().session.is_none());
     matrix.sequence(&[CaptureState::Normal, CaptureState::Standby]);
-    while let Ok(event) = matrix.rx.try_recv() {
-        assert!(!matches!(event.params, Event::ConfigChange { .. }));
-    }
 }
 
 #[tokio::test]

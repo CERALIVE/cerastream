@@ -1634,7 +1634,7 @@ fn a_bus_error_degraded_leg_rejoins_through_the_existing_rebind_tick() {
 /// A video device advertising a compressed UVC codec, so the capture family
 /// resolves to `InputKind::UvcH264`/`UvcH265` — i.e. a leg driven through libuvc,
 /// which detaches the kernel driver and takes the v4l2 node with it.
-fn uvc_video(display_name: &str, path: &str, media_type: &str) -> DiscoveredDevice {
+pub(super) fn uvc_video(display_name: &str, path: &str, media_type: &str) -> DiscoveredDevice {
     let mut d = DiscoveredDevice::video(display_name, path);
     d.caps_summary.media_types = vec![media_type.to_string()];
     d
