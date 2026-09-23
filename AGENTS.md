@@ -1,5 +1,16 @@
 # cerastream
 
+**Capture-failover IPC contract [PARTIAL].** Schema `0.21.0` / prepared bindings
+`2026.9.11` add optional `active_encode.capture`, per-target source dimensions/rate,
+and optional `failover_rate_policy` on start/reload/change. This is the contract
+seam, not an engine standby implementation or a published npm artifact: both new
+feature tokens are in the catalog but deliberately withheld from the running
+capability response until implemented. Inside capture status, TS token strings
+are open and malformed blocks fall back to absent without losing the event; input
+policy is closed. `INTERNAL_TRANSITION_WORST_CASE_BOUND_MS = 65_000` mirrors TS.
+See [`schema.md` 0.21.0](docs/adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes).
+Publish bindings before CeraUI consumes new fields; never shadow wire types.
+
 **Program-session retirement is retained [EXISTS].** A `change-config` teardown
 deadline is not a capture-release receipt. `engine/retirement.rs` owns one retained
 task in `Inner` before removing the live session from admission. The existing

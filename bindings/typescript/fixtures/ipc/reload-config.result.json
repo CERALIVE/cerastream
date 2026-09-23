@@ -8,7 +8,8 @@
       "backend": "pipewire",
       "delay_ms": 120
     },
-    "preview_encode": "hardware"
+    "preview_encode": "hardware",
+    "failover_rate_policy": "adapt"
   },
   "bitrate_control": "encoder",
   "applies": "next-session"

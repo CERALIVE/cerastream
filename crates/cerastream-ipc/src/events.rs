@@ -16,9 +16,14 @@ use crate::messages::{
 use crate::messages::REASON_TEARDOWN_TIMEOUT;
 
 mod active_encode;
+mod capture_status;
 mod preview_realized;
 
 pub use active_encode::ActiveEncode;
+pub use capture_status::{
+    ActiveSourceMode, CaptureState, CaptureStatus, CaptureSuspension, CaptureTransition,
+    DegradedInput, FailoverRatePolicy, RetimeCounters, SuspensionKind, TransitionKind,
+};
 pub use preview_realized::PreviewEncoderRealized;
 
 // Re-exported so the stable path `cerastream_ipc::events::{MeterOwner, …}` still
@@ -498,6 +503,7 @@ mod tests {
                 encoder_restarts: None,
                 kernel_faults: None,
                 skip_to_live: None,
+                capture: None,
             });
         }
         ev.set_seq(3);

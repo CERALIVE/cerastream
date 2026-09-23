@@ -24,8 +24,10 @@ use serde_json::{json, Value};
 use cerastream_ipc::constants::{PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VERSION};
 use cerastream_ipc::error::{CaptureCause, ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
 use cerastream_ipc::events::{
-    ActiveEncode, DeviceChange, Event, EventEnvelope, MeterOwner, MeterSourceIdentity,
-    PreviewEncoderRealized,
+    ActiveEncode, ActiveSourceMode, CaptureState, CaptureStatus, CaptureSuspension,
+    CaptureTransition, DegradedInput, DeviceChange, Event, EventEnvelope, FailoverRatePolicy,
+    MeterOwner, MeterSourceIdentity, PreviewEncoderRealized, RetimeCounters, SuspensionKind,
+    TransitionKind,
 };
 use cerastream_ipc::messages::{
     AppliedBitrate, AudioBackendWire, AudioBackendsCaps, AudioConfig, AudioMode, BalancerAlgorithm,
@@ -49,6 +51,12 @@ use cerastream_ipc::session_switch::{
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bindings/typescript/fixtures/ipc")
+}
+
+#[test]
+fn capture_failover_contract_advances_the_schema_without_changing_the_protocol() {
+    assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
+    assert_eq!(SCHEMA_VERSION, "0.21.0");
 }
 
 struct Emitter {
@@ -189,6 +197,7 @@ fn sample_start_params() -> StartParams {
             layout: CompositionLayout::PipBottomRight,
             alpha: Some(0.75),
         }),
+        failover_rate_policy: Some(FailoverRatePolicy::Retime),
     }
 }
 
@@ -285,10 +294,16 @@ fn emit_events(e: &mut Emitter) {
                     SessionSwitchTarget {
                         input_id: "video0".into(),
                         kind: SessionSwitchTargetKind::Capture,
+                        source_width: None,
+                        source_height: None,
+                        source_framerate: None,
                     },
                     SessionSwitchTarget {
                         input_id: "b".into(),
                         kind: SessionSwitchTargetKind::Synthetic,
+                        source_width: None,
+                        source_height: None,
+                        source_framerate: None,
                     },
                 ]),
                 decoder: Some("mppvideodec".into()),
@@ -301,6 +316,7 @@ fn emit_events(e: &mut Emitter) {
                 encoder_restarts: Some(1),
                 kernel_faults: Some(4),
                 skip_to_live: Some(3),
+                capture: None,
             }),
             preview_encoder_realized: Some(PreviewEncoderRealized {
                 selected_element: Some("mpph264enc".into()),
@@ -393,6 +409,86 @@ fn emit_events(e: &mut Emitter) {
     );
 }
 
+fn emit_capture_statuses(e: &mut Emitter) {
+    let standby = CaptureStatus {
+        state: CaptureState::Standby,
+        live_inputs: vec![],
+        degraded_inputs: vec![
+            DegradedInput {
+                input_id: "video0".into(),
+                cause: Some(CaptureCause::NoSignal),
+            },
+            DegradedInput {
+                input_id: "video1".into(),
+                cause: Some(CaptureCause::DeviceBusy),
+            },
+        ],
+        standby_since_ms: Some(1200),
+        suspension: None,
+        transition: None,
+        active_source: None,
+        retime: None,
+        failover_rate_policy: FailoverRatePolicy::Retime,
+    };
+    let suspended = CaptureStatus {
+        state: CaptureState::Degraded,
+        live_inputs: vec!["video1".into()],
+        degraded_inputs: vec![DegradedInput {
+            input_id: "video0".into(),
+            cause: None,
+        }],
+        standby_since_ms: None,
+        suspension: Some(CaptureSuspension {
+            kind: SuspensionKind::CompositionPrimaryAbsent,
+            since_ms: 1300,
+            resume_attempts: 1,
+        }),
+        transition: Some(CaptureTransition {
+            kind: TransitionKind::Resume,
+            since_ms: 1500,
+        }),
+        active_source: Some(ActiveSourceMode {
+            input_id: "video1".into(),
+            width: 1920,
+            height: 1080,
+            framerate: 30.0,
+            retimed: true,
+            rescaled: true,
+        }),
+        retime: Some(RetimeCounters {
+            input: 60,
+            output: 120,
+            dropped: 0,
+            duplicated: 60,
+        }),
+        failover_rate_policy: FailoverRatePolicy::Adapt,
+    };
+    for (name, capture) in [
+        ("event.status-capture-standby", standby),
+        ("event.status-capture-suspended", suspended),
+    ] {
+        let mut encode = ActiveEncode::new("h264".into(), "1920x1080".into(), 60.0);
+        encode.capture = Some(capture);
+        e.emit(
+            name,
+            json!({ "group": "event", "topic": "status" }),
+            &EventEnvelope::new(Event::Status {
+                seq: 10,
+                state: StreamState::Streaming,
+                streaming: true,
+                active_input: Some("video1".into()),
+                active_profile: None,
+                buffering: None,
+                spooled_bytes: None,
+                data_headroom_bytes: None,
+                disk_warning: None,
+                active_encode: Some(encode),
+                preview_encoder_realized: None,
+            }),
+        );
+    }
+}
+
 #[test]
 fn emit_and_round_trip_every_message_event_and_envelope() {
     let mut e = Emitter::new();
@@ -453,6 +549,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             meter_device: None,
         }),
         preview_encode: Some(PreviewEncodeMode::Hardware),
+        failover_rate_policy: Some(FailoverRatePolicy::Adapt),
     };
     e.method_params("reload-config", &reload);
     e.method_result(
@@ -488,10 +585,16 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 SessionSwitchTarget {
                     input_id: "a".into(),
                     kind: SessionSwitchTargetKind::Synthetic,
+                    source_width: Some(1920),
+                    source_height: Some(1080),
+                    source_framerate: Some(30.0),
                 },
                 SessionSwitchTarget {
                     input_id: "b".into(),
                     kind: SessionSwitchTargetKind::Synthetic,
+                    source_width: None,
+                    source_height: None,
+                    source_framerate: None,
                 },
             ],
         },
@@ -674,6 +777,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             resolution: Some("1280x720".into()),
             framerate: Some(30.0),
             composition: Some(None),
+            failover_rate_policy: Some(FailoverRatePolicy::Adapt),
             ..Default::default()
         },
     );
@@ -688,6 +792,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     );
 
     emit_events(&mut e);
+    emit_capture_statuses(&mut e);
 
     // ---- raw envelopes ----
     e.envelope(
@@ -726,8 +831,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
 
     let count = e.finish();
 
-    // 2 hello + 27 method (13×2 + 1 get-capabilities result) + 9 events + 3 envelopes = 41.
-    assert_eq!(count, 41, "fixture corpus count drifted");
+    assert_eq!(count, 43, "fixture corpus count drifted");
 }
 
 #[test]

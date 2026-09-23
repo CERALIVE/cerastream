@@ -1,5 +1,12 @@
 # cerastream
 
+The [capture-failover wire contract](docs/adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes)
+is prepared at schema `0.21.0` with npm bindings `2026.9.11`: optional capture
+health/status, real switch-target source modes, and a sender-owned retime/adapt
+policy. This is a contract preparation, not live standby behavior or a published
+binding. Runtime feature tokens remain withheld until the engine implements them;
+publish bindings before any consumer reads these fields.
+
 Session status exposes `active_encode.skip_to_live`, the existing count of aged
 RAM backlogs discarded to return to live. It remains available after missed
 heartbeats without counting journal lines; it is not a count of outages or lost

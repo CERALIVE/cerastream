@@ -220,6 +220,7 @@ fn race_start_params() -> StartParams {
         video_passthrough: None,
         input_mode: None,
         composition: None,
+        failover_rate_policy: None,
     }
 }
 
@@ -405,6 +406,7 @@ fn streaming_status_carries_active_encode_payload() {
         encoder_restarts: Some(0),
         kernel_faults: Some(0),
         skip_to_live: None,
+        capture: None,
     };
     match streaming_status(
         Some("b".to_string()),
@@ -1550,7 +1552,12 @@ fn the_feature_catalog_is_filtered_not_reordered() {
     let with = advertised_features(true, true);
     let without = advertised_features(false, true);
 
-    assert_eq!(with.len(), cerastream_ipc::constants::ENGINE_FEATURES.len());
+    assert_eq!(
+        with.len(),
+        cerastream_ipc::constants::ENGINE_FEATURES.len() - 2
+    );
+    assert!(!with.contains(&"capture-standby".to_string()));
+    assert!(!with.contains(&"failover-rate-policy".to_string()));
     assert_eq!(without.len(), with.len() - 1);
     assert!(with.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()));
     assert!(!without.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()));
@@ -2129,6 +2136,7 @@ async fn reload_config_clamps_audio_delay_in_applied() {
                 meter_device: None,
             }),
             preview_encode: None,
+            failover_rate_policy: None,
         })
         .await
         .expect("reload-config ok");
@@ -2153,6 +2161,7 @@ async fn reload_config_preserves_in_range_audio_delay() {
                 meter_device: None,
             }),
             preview_encode: None,
+            failover_rate_policy: None,
         })
         .await
         .expect("reload-config ok");
@@ -2178,6 +2187,7 @@ async fn reload_config_accepts_the_idle_meter_device_preference() {
                     meter_device: wanted.clone(),
                 }),
                 preview_encode: None,
+                failover_rate_policy: None,
             })
             .await
             .expect("reload-config is idle-safe");
@@ -3203,6 +3213,7 @@ async fn reload_config_bitrate_during_passthrough_is_typed_no_op() {
         srt: None,
         audio: None,
         preview_encode: None,
+        failover_rate_policy: None,
     };
     let res = engine.reload_config(params).await.expect("typed result");
     assert_eq!(res.bitrate_control, Some(BitrateControl::SourceFixed));

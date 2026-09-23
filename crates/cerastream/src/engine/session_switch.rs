@@ -44,6 +44,9 @@ impl Session {
                 SessionSwitchTarget {
                     input_id: leg.id.clone(),
                     kind,
+                    source_width: None,
+                    source_height: None,
+                    source_framerate: None,
                 }
             })
             .collect()

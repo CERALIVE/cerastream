@@ -276,6 +276,7 @@ fn reload(mode: PreviewEncodeMode) -> ReloadConfigParams {
         srt: None,
         audio: None,
         preview_encode: Some(mode),
+        failover_rate_policy: None,
     }
 }
 

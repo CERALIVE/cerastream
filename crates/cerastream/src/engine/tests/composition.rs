@@ -78,6 +78,7 @@ fn start_params(composition: CompositionConfig) -> StartParams {
         video_passthrough: None,
         input_mode: None,
         composition: Some(composition),
+        failover_rate_policy: None,
     }
 }
 

@@ -556,6 +556,8 @@ pub(crate) fn advertised_features(pipewire_capture: bool, composition: bool) -> 
         .filter(|feature| {
             (pipewire_capture || **feature != PIPEWIRE_CAPTURE_FEATURE)
                 && (composition || **feature != COMPOSITION_FEATURE)
+                // Schema availability precedes runtime implementation; never advertise early.
+                && !matches!(**feature, "capture-standby" | "failover-rate-policy")
         })
         .map(|feature| (*feature).to_owned())
         .collect()

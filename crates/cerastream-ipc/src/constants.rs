@@ -12,7 +12,12 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.20.0";
+pub const SCHEMA_VERSION: &str = "0.21.0";
+
+/// Internal recovery bound: 3 × teardown + 2 × (build + connect + play + gate)
+/// from `ChangeDeadlines::PRODUCTION` (5, 8, 8, 6, 3 seconds respectively).
+/// A later engine todo asserts its derived bound equals this published constant.
+pub const INTERNAL_TRANSITION_WORST_CASE_BOUND_MS: u64 = 65_000;
 
 /// Runtime dir holding both control + preview sockets. systemd provisions it via
 /// `RuntimeDirectory=cerastream`. Mirrors `DEFAULT_IPC_DIR`.
@@ -102,12 +107,14 @@ pub const COMPOSITION_FEATURE: &str = "composition";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 5] = [
+pub const ENGINE_FEATURES: [&str; 7] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
     PIPEWIRE_CAPTURE_FEATURE,
     COMPOSITION_FEATURE,
+    "capture-standby",
+    "failover-rate-policy",
 ];
 
 #[cfg(test)]

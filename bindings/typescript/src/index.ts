@@ -3,6 +3,7 @@
 // (ADR-0002 / schema.md); the client drives that contract over a Bun-native
 // NDJSON/UDS transport (Task 31).
 
+export * from './capture-status.js';
 export * from './client.js';
 export * from './config.js';
 export * from './constants.js';

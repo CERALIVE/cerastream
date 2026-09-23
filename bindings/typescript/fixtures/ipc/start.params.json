@@ -28,5 +28,6 @@
     "secondary_input_id": "video1",
     "layout": "pip-bottom-right",
     "alpha": 0.75
-  }
+  },
+  "failover_rate_policy": "retime"
 }

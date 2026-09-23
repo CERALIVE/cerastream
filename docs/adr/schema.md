@@ -1162,6 +1162,49 @@ pinned by the bindings impl (Task 31).
 
 ## Schema version history
 
+### 0.21.0 — capture standby, suspension and backup source modes
+
+`status.active_encode.capture?` is an additive, session-scoped health block with
+`state` (`normal`/`degraded`/`standby`), `live_inputs: string[]`,
+`degraded_inputs: {input_id, cause?}[]`, optional `standby_since_ms`,
+`suspension?: {kind, since_ms, resume_attempts}` (composition primary absent,
+passthrough source absent, or rate adapted), `transition?: {kind, since_ms}`
+(suspend/resume/adapt/restore/safe_harbor),
+`active_source?: {input_id, width, height, framerate, retimed, rescaled}`,
+`retime?: {in, out, drop, duplicate}` (monotonic `videorate` counters), and
+`failover_rate_policy` (`retime`/`adapt`). Absence means legacy/unknown, **not**
+normal; a standby report has no active source. Capture causes reuse the existing
+`CaptureCause` vocabulary without adding an error code or enum value.
+
+The three request surfaces gain optional `failover_rate_policy`: absent on `start`
+resolves to `retime`, while absence on `reload-config` or `change-config` leaves the
+selected policy unchanged. `change-config` treats a policy-only delta as nonempty;
+it is not composition-only. `list-switch-targets.result.switch_targets[]` and
+`status.active_encode.switch_targets[]` gain optional `source_width`,
+`source_height` and `source_framerate` for the real camera mode, separate from the
+program encode dimensions/rate. Missing source fields mean unknown, not native.
+
+Every token INSIDE the optional `capture` status block is open `z.string()` in the
+TypeScript decoder (including degraded causes) with exported known-value tuples and
+type guards. A future engine's unfamiliar value must retain the whole `status`
+event; a structurally invalid `capture` block is dropped in isolation via
+`captureStatusSchema.optional().catch(undefined)`, preserving the rest of
+`active_encode`. Sender-owned policy inputs remain a closed `z.enum` so an
+operator cannot send a value this engine has not implemented. Frozen 0.20.0 Zod
+schemas strip both the capture block and target source fields while preserving
+the envelope. The old-consumer and malformed-block tests pin these claims.
+
+`ENGINE_FEATURES` adds catalog tokens `capture-standby` and
+`failover-rate-policy`; the running engine does not advertise either until the
+corresponding implementation can honour it. Clients gate on the actual capability
+response, never the catalog. The internal transition budget is published as
+`INTERNAL_TRANSITION_WORST_CASE_BOUND_MS = 65_000` in both bindings and IPC,
+derived from `3 × teardown + 2 × (build + connect + play + gate)` of the declared
+production phase deadlines. Later engine work will assert the derived value.
+No `config-change` event field or phase, `V1_METHODS` entry, error code, existing
+field, or event topic changes. Prepared bindings version: `2026.9.11` — **not a
+publication receipt**. Publish/tag before a consumer reads the new fields.
+
 ### 0.20.0 — encoder restart/fault and egress discard observability
 
 `status.active_encode` gains two additive-optional `u64` counters read from the
@@ -1273,6 +1316,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 | Version | Change |
 |---------|--------|
+| `0.21.0` (prepared package `2026.9.11`) | Optional capture status/suspension/transition/active source/retime block with open output tokens and isolated malformed-block recovery; optional source-mode fields on switch targets; closed policy inputs; two new catalog tokens withheld until supported; shared 65 s internal-transition bound. |
 | `0.20.0` (package `2026.9.10`) | Encoder restart/fault observability: additive-optional `status.active_encode.{encoder_restarts,kernel_faults}`, polled from the Rockchip encoder element on the existing 2 s liveness heartbeat. Absent ≠ `0`; `kernel_faults: 0` is weak evidence because the plugin fault bridge is opt-in and ships off. Existing fields/methods/topics unchanged. |
 | `0.18.0` (package `2026.9.6`) | Authoritative `list-switch-targets` query and optional `active_encode.switch_targets`; producer-owned session target types and `client.listSwitchTargets()`. Existing fields/protocol unchanged. |
 | `0.1.0` | Initial v1 schema: 8 methods, 7 events, 2-tier error codes, binary preview format. |

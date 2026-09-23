@@ -346,6 +346,7 @@ fn capture_start_params() -> StartParams {
         video_passthrough: Some(VideoPassthrough::Off),
         input_mode: None,
         composition: None,
+        failover_rate_policy: None,
     }
 }
 

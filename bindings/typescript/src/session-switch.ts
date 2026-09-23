@@ -7,6 +7,9 @@ export type SessionSwitchTargetKind = z.infer<typeof sessionSwitchTargetKindSche
 export const sessionSwitchTargetSchema = z.object({
 	input_id: z.string(),
 	kind: sessionSwitchTargetKindSchema,
+	source_width: z.number().int().nonnegative().optional(),
+	source_height: z.number().int().nonnegative().optional(),
+	source_framerate: z.number().optional(),
 });
 export type SessionSwitchTarget = z.infer<typeof sessionSwitchTargetSchema>;
 
