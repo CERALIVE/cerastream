@@ -4,7 +4,10 @@
   "switch_targets": [
     {
       "input_id": "a",
-      "kind": "synthetic"
+      "kind": "synthetic",
+      "source_width": 1920,
+      "source_height": 1080,
+      "source_framerate": 30.0
     },
     {
       "input_id": "b",

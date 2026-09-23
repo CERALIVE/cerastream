@@ -88,7 +88,7 @@ pub(crate) fn streaming_status(
         spooled_bytes: None,
         data_headroom_bytes: None,
         disk_warning: None,
-        active_encode: Some(active_encode),
+        active_encode: Some(Box::new(active_encode)),
         preview_encoder_realized,
     }
 }

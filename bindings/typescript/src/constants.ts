@@ -13,7 +13,10 @@ export const PROTOCOL_VERSION = 'cerastream-ipc/1' as const;
  * additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); this value
  * only moves when the wire schema itself does, in lockstep across both languages.
  */
-export const SCHEMA_VERSION = '0.20.0' as const;
+export const SCHEMA_VERSION = '0.21.0' as const;
+
+/** Mirrors the Rust bound derived from 3 × teardown + 2 × (build + connect + play + gate). */
+export const INTERNAL_TRANSITION_WORST_CASE_BOUND_MS = 65_000;
 
 /** Runtime dir holding both control + preview sockets. systemd `RuntimeDirectory=cerastream`. */
 export const DEFAULT_IPC_DIR = '/run/cerastream' as const;
@@ -110,6 +113,8 @@ export const ENGINE_FEATURES = [
 	'audio-pcm-spec',
 	PIPEWIRE_CAPTURE_FEATURE,
 	COMPOSITION_FEATURE,
+	'capture-standby',
+	'failover-rate-policy',
 ] as const;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */

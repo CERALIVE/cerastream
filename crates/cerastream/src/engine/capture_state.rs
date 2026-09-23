@@ -1,0 +1,101 @@
+//! Builds the additive `CaptureStatus` IPC block (Todo 3's wire type) from live
+//! session state (Todo 7). Composition has its own projection; passthrough
+//! reports its live capture identity until an internal suspend replaces it.
+
+use std::time::UNIX_EPOCH;
+
+use cerastream_core::graph::config_mapping::framerate_to_wire;
+use cerastream_ipc::events::{ActiveSourceMode, CaptureState, CaptureStatus, DegradedInput};
+
+use super::capture::source_mode::SourceModeClass;
+use super::{Session, SessionMode, STANDBY_LEG_ID};
+
+impl Session {
+    pub(crate) fn capture_status(&self) -> Option<CaptureStatus> {
+        if self.mode == SessionMode::Passthrough {
+            return Some(CaptureStatus {
+                state: CaptureState::Normal,
+                live_inputs: vec![self.active.clone()],
+                degraded_inputs: Vec::new(),
+                standby_since_ms: None,
+                suspension: self.capture_suspension.clone(),
+                transition: None,
+                active_source: None,
+                retime: None,
+                failover_rate_policy: self.failover_rate_policy,
+            });
+        }
+        if self.mode != SessionMode::Transcode
+            || (self.rebind.is_none() && self.active != STANDBY_LEG_ID)
+        {
+            return None;
+        }
+        let state = if self.active == STANDBY_LEG_ID {
+            CaptureState::Standby
+        } else if self.degraded_inputs.is_empty() {
+            CaptureState::Normal
+        } else {
+            CaptureState::Degraded
+        };
+        let live_inputs = self
+            .legs
+            .iter()
+            .filter(|leg| leg.is_capture && leg.id != STANDBY_LEG_ID)
+            .map(|leg| leg.id.clone())
+            .collect();
+        let degraded_inputs = self
+            .degraded_inputs
+            .iter()
+            .map(|id| DegradedInput {
+                input_id: id.clone(),
+                cause: self
+                    .rebind
+                    .as_ref()
+                    .and_then(|ctx| ctx.capture_causes.get(id).copied()),
+            })
+            .collect();
+        let standby_since_ms = self.standby_since.and_then(|since| {
+            since
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|elapsed| elapsed.as_millis() as u64)
+        });
+        Some(CaptureStatus {
+            state,
+            live_inputs,
+            degraded_inputs,
+            standby_since_ms,
+            suspension: self.capture_suspension.clone(),
+            transition: None,
+            active_source: self.active_source_mode(),
+            retime: self.retime.clone(),
+            failover_rate_policy: self.failover_rate_policy,
+        })
+    }
+
+    /// The active leg's real source mode, when it is a real capture leg. Absent
+    /// for standby, synthetic and network legs (none of which carry a
+    /// [`super::capture::source_mode::SourceMode`]).
+    fn active_source_mode(&self) -> Option<ActiveSourceMode> {
+        let leg = self.legs.iter().find(|leg| leg.id == self.active)?;
+        if !leg.is_capture {
+            return None;
+        }
+        let mode = leg.source_mode?;
+        let (width, height) = mode.resolution.dims();
+        Some(ActiveSourceMode {
+            input_id: leg.id.clone(),
+            width,
+            height,
+            framerate: framerate_to_wire(mode.framerate),
+            retimed: matches!(
+                mode.class,
+                SourceModeClass::Retimed | SourceModeClass::RetimedRescaled
+            ),
+            rescaled: matches!(
+                mode.class,
+                SourceModeClass::Rescaled | SourceModeClass::RetimedRescaled
+            ),
+        })
+    }
+}

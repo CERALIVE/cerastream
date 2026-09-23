@@ -117,6 +117,7 @@ mod tests {
             video_passthrough: None,
             input_mode: None,
             composition: None,
+            failover_rate_policy: None,
         }
     }
 

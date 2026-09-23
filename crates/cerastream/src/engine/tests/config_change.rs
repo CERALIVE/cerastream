@@ -484,6 +484,7 @@ fn start_params() -> StartParams {
         video_passthrough: None,
         input_mode: None,
         composition: None,
+        failover_rate_policy: None,
     }
 }
 
@@ -492,6 +493,26 @@ fn delta_720p() -> ChangeConfigParams {
         resolution: Some("1280x720".to_string()),
         ..Default::default()
     }
+}
+
+#[test]
+fn failover_policy_delta_preserves_absence_and_overrides_explicit_selection() {
+    use cerastream_ipc::events::FailoverRatePolicy;
+
+    let mut base = start_params();
+    base.failover_rate_policy = Some(FailoverRatePolicy::Retime);
+    assert_eq!(
+        merge_delta(&base, &ChangeConfigParams::default()).failover_rate_policy,
+        Some(FailoverRatePolicy::Retime)
+    );
+    let delta = ChangeConfigParams {
+        failover_rate_policy: Some(FailoverRatePolicy::Adapt),
+        ..Default::default()
+    };
+    assert_eq!(
+        merge_delta(&base, &delta).failover_rate_policy,
+        Some(FailoverRatePolicy::Adapt)
+    );
 }
 
 /// Deadlines small enough that the FSM runs in milliseconds. Only `teardown` and

@@ -6,6 +6,9 @@ use cerastream_ipc::{error::CaptureCause, events::Event};
 
 use super::{CaptureRebindCtx, Session};
 use crate::engine::capture::hdmirx::node::SourceChanges;
+use crate::engine::capture_resilience::loss_policy::{
+    plan_capture_loss, LossDisposition, LossTrigger,
+};
 use crate::engine::capture_resilience::{capture_degraded_notice, OwnedCaptureLegBuild};
 
 impl CaptureRebindCtx {
@@ -74,6 +77,10 @@ impl Session {
 
     pub(crate) fn apply_source_changes(&mut self, changed: &[String]) -> Vec<Event> {
         let mut notices = Vec::new();
+        // Todo 7: route through the SAME `plan_capture_loss` bus-error and
+        // hotplug vanish use, so a signal change on the last real camera enters
+        // standby exactly like the other two triggers do.
+        let shape = super::session_shape(self);
         for id in changed {
             let owned = self
                 .rebind
@@ -82,18 +89,47 @@ impl Session {
             if !owned {
                 continue;
             }
-            self.degrade_capture_leg(id);
+            let live = self.live_capture_ids();
+            let disposition = plan_capture_loss(
+                LossTrigger::SourceChanged,
+                Some(id),
+                &shape,
+                &live,
+                &self.degraded_inputs,
+            );
+            // A new signal is a new recovery episode, not another retry of the
+            // old signal, regardless of where it lands.
             if let Some(ctx) = self.rebind.as_mut() {
-                // A new signal is a new recovery episode, not another retry of the old signal.
-                ctx.attempts.remove(id);
-                ctx.capture_causes
-                    .insert(id.clone(), CaptureCause::SourceChanged);
+                ctx.lanes.entry(id.clone()).or_default().reset();
             }
-            notices.push(capture_degraded_notice(
-                id,
-                "HDMI source changed; renegotiating capture",
-                Some(CaptureCause::SourceChanged),
-            ));
+            match disposition {
+                LossDisposition::EnterStandby => {
+                    notices.push(self.enter_standby(id, Some(CaptureCause::SourceChanged)));
+                }
+                LossDisposition::CompositionPrimaryLost => {
+                    if let Some(ctx) = self.rebind.as_mut() {
+                        ctx.capture_causes
+                            .insert(id.clone(), CaptureCause::SourceChanged);
+                    }
+                    if let Some(event) =
+                        self.fault_composition("HDMI source changed; renegotiating capture")
+                    {
+                        notices.push(event);
+                    }
+                }
+                _ => {
+                    self.degrade_capture_leg(id);
+                    if let Some(ctx) = self.rebind.as_mut() {
+                        ctx.capture_causes
+                            .insert(id.clone(), CaptureCause::SourceChanged);
+                    }
+                    notices.push(capture_degraded_notice(
+                        id,
+                        "HDMI source changed; renegotiating capture",
+                        Some(CaptureCause::SourceChanged),
+                    ));
+                }
+            }
         }
         notices
     }

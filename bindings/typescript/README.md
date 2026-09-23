@@ -1,5 +1,13 @@
 # @ceralive/cerastream
 
+Prepared `2026.9.11` / schema `0.21.0` adds an optional capture-status report
+and source-mode fields on switch targets plus a closed `retime`/`adapt` input
+policy. Capture status accepts future token strings without dropping a status
+event; malformed capture blocks become absent without hiding encode data.
+`INTERNAL_TRANSITION_WORST_CASE_BOUND_MS` is `65_000` in both IPC and bindings.
+This is not a published release or engine recovery implementation. Publish before
+consumer use; capability tokens are not advertised by the engine yet.
+
 Prepared `2026.9.10` / schema `0.20.0` carries optional
 `active_encode.skip_to_live` alongside encoder health counters. It counts
 age-based RAM backlog discards in the current session, not outages or lost frames.

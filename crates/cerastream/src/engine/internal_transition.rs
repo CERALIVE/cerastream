@@ -1,0 +1,406 @@
+//! Internal capture transitions: a SEPARATE transaction path from `change-config`
+//! (Todo 10).
+//!
+//! `change-config` is an OPERATOR transaction: it has an RPC caller waiting on
+//! the result, and its `run_change`/`rollback`/`terminal_idle` machinery is built
+//! around that (an `attempt_id`, a `ConfigChangeResult`, a rollback target that
+//! must have PROVEN itself under direct operator observation). An internal
+//! transition has none of that — nothing is waiting on it, its trigger is a
+//! capture-loss or -recovery signal (todo 7's standby leg, and later todos'
+//! composition/passthrough loss policies), and its "rollback" target when it
+//! fails is not the last known-good config but a black-screen SAFE HARBOR that
+//! keeps the stream itself alive while the operator's real intent stays
+//! unreachable. Reusing `run_change`/`rollback`/`terminal_idle` for this would
+//! either corrupt the known-good store with a projection the operator never
+//! asked for, or silently rely on machinery a `stop` mid-flight was never
+//! designed to preempt. So this is a genuinely separate transaction, sharing
+//! only the primitives that are safe to share: the SAME `change_in_flight`
+//! claim (a concurrent `change-config` must still be refused, and vice versa —
+//! there is exactly one `Engine.lifecycle`-guarded transaction at a time), the
+//! SAME `Engine.lifecycle` mutex, and the SAME `teardown_bounded`/`start_locked`
+//! primitives every other transaction is built from.
+//!
+//! ## The one invariant that most needs to survive a refactor
+//!
+//! `start_locked` is called as ONE attempt and its `Result` is awaited straight
+//! through — NEVER wrapped in a `timeout`/`select!`. [`super::change_policy`]'s
+//! doc already explains why (`build`/`connect`/`play` are declared to DOMINATE
+//! their own internal bounds rather than being timer-enforced a second time):
+//! abandoning a half-built GStreamer pipeline mid-`start_locked` would leave a
+//! PLAYING graph still holding the capture device with nothing left to tear it
+//! down — exactly the "the engine keeps a camera open until the operator
+//! power-cycles it" failure this whole plan exists to prevent. Cancellation is
+//! therefore checked ONLY BETWEEN phases (before the mandatory teardown that
+//! always precedes a transition attempt, and again before/after the
+//! primary/safe-harbor `start_locked` calls) — never during one.
+//!
+//! ## The five outcomes
+//!
+//! - **success**: the projection reached PLAYING and satisfied the outcome
+//!   gate. `suspension` is updated from the requested `kind`
+//!   ([`super::intent::suspension_after_success`]) and the queued transition
+//!   marker is cleared. No extra status frame beyond what `start_locked`'s own
+//!   commit already publishes.
+//! - **gate failure → safe harbor**: the projection failed (build, connect,
+//!   the PLAYING wait, or the outcome gate). The failed candidate is retired
+//!   FIRST (a committed-but-ungated session still holds a live pipeline), then
+//!   ONE attempt at [`super::intent::standby_only_projection`] — a transcode
+//!   session with no capture leg and the standby leg forced active, the same
+//!   encode/transport params as `intended`.
+//! - **cancelled**: an operator `stop` set the cancellation flag before the
+//!   NEXT phase boundary. Anything already committed is retired through the
+//!   NORMAL retained-retirement path (`Engine::retire_session` +
+//!   `teardown_bounded`) — there is no special stop-during-transition unwind.
+//! - **safe-harbor-also-fails**: the standby projection itself failed to reach
+//!   or hold PLAYING. Terminal.
+//! - **teardown-timeout / no-admission**: a `teardown_bounded` call in this
+//!   attempt overran its budget. Terminal.
+//!
+//! The three non-success terminals each publish EXACTLY ONE `Idle` status and
+//! run the persisted-audio-backend restore directly — `stop_locked`'s early
+//! return on an already-empty session (`lifecycle.rs`) would otherwise leave
+//! both silently unrun once this module has already cleared the session out
+//! from under it. The two FAILURE terminals (safe-harbor-also-fails,
+//! teardown-timeout/no-admission) additionally publish one
+//! `Event::Error { code: capture_video_error, .. }` — reusing the existing
+//! code, never inventing a new one. `Event::ConfigChange` is NEVER published
+//! from this module, for any outcome — that event belongs exclusively to the
+//! operator `change-config` transaction.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use cerastream_ipc::events::TransitionKind;
+use cerastream_ipc::messages::{StartParams, StreamState};
+
+use super::capture_resilience::StartOrigin;
+use super::change_policy::ChangeDeadlines;
+use super::intent::{standby_only_projection, suspension_after_success};
+use super::{Engine, Session};
+
+mod status;
+use status::{internal_transition_failed_error, publish_idle_and_restore, transition_status_event};
+
+/// How often the outcome gate re-samples the session — the same cadence
+/// `config_change.rs::await_gate` polls at. Duplicated rather than shared:
+/// that function is private to a module this todo may only touch for its
+/// "merge base", and the two transactions are deliberately independent
+/// machinery (see the module doc).
+const GATE_POLL_MS: u64 = 20;
+
+/// Releases the in-flight claim on EVERY exit path, including a panic —
+/// mirrors `config_change.rs::ChangeClaim` exactly: same `Inner.change_in_flight`
+/// field, same all-paths-release contract, so a concurrent operator
+/// `change-config` is refused `AlreadyStreaming` identically regardless of which
+/// transaction claimed first. A distinct type only because `ChangeClaim` itself
+/// is private to `config_change.rs`, which this todo may only touch for its
+/// "merge base" — not to widen that struct's visibility.
+struct InternalClaim {
+    inner: Arc<parking_lot::Mutex<super::Inner>>,
+}
+
+impl Drop for InternalClaim {
+    fn drop(&mut self) {
+        self.inner.lock().change_in_flight = false;
+    }
+}
+
+impl Engine {
+    /// Store a capture-loss/-recovery signal for the supervision loop to act on.
+    /// ONLY stores `pending` (latest-wins) — no execution, no lock ordering
+    /// beyond `inner` itself, so it is safe to call from any context, including
+    /// one that already holds `inner`.
+    pub(crate) fn request_internal_transition(
+        inner: &mut super::Inner,
+        kind: TransitionKind,
+        projection: StartParams,
+    ) {
+        inner.intent.set_pending(kind, projection);
+    }
+
+    /// Supervision-loop tick: promote a queued internal-transition request into
+    /// a spawned execution task. Never runs the transaction itself on this
+    /// thread and never `block_on`s — `handle` is the run loop's own
+    /// `tokio::runtime::Handle`, passed in exactly like
+    /// `memory_policy::maintenance::Maintenance::tick` already is.
+    pub(crate) fn internal_transition_tick(
+        self: &Arc<Self>,
+        handle: &tokio::runtime::Handle,
+    ) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.transition_scheduled
+            || inner.change_in_flight
+            || inner.retiring.is_some()
+            || inner.intent.pending.is_none()
+        {
+            return false;
+        }
+        inner.transition_scheduled = true;
+        drop(inner);
+        let engine = Arc::clone(self);
+        handle.spawn(run_internal_transition(engine));
+        true
+    }
+}
+
+/// Poll the live session's outcome gate to its deadline — the same PLAYING +
+/// advancing-frames + (waived-when-offline) egress requirement
+/// `config_change.rs`'s outcome gate uses, duplicated for the reason
+/// [`GATE_POLL_MS`] documents.
+async fn await_internal_gate(engine: &Engine, deadlines: ChangeDeadlines) -> bool {
+    let deadline = tokio::time::Instant::now() + deadlines.gate();
+    loop {
+        let sample = engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .map(Session::gate_sample);
+        match sample {
+            None => return false,
+            Some(sample) if sample.satisfied() => return true,
+            Some(_) => {}
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep_until(
+            deadline.min(now + tokio::time::Duration::from_millis(GATE_POLL_MS)),
+        )
+        .await;
+    }
+}
+
+/// Run `start_locked(projection, Internal)` as ONE attempt and, only if it
+/// reaches PLAYING, poll the outcome gate. Never wrapped in a timeout — see
+/// the module doc.
+async fn attempt_and_gate(
+    engine: &Engine,
+    projection: StartParams,
+    deadlines: ChangeDeadlines,
+    require_passthrough: bool,
+) -> bool {
+    match engine.start_locked(projection, StartOrigin::Internal).await {
+        Ok(_) => {
+            if require_passthrough
+                && !engine
+                    .inner
+                    .lock()
+                    .session
+                    .as_ref()
+                    .is_some_and(Session::is_passthrough)
+            {
+                return false;
+            }
+            await_internal_gate(engine, deadlines).await
+        }
+        Err(_) => false,
+    }
+}
+
+/// Retire whatever session is currently committed (a no-op when there is none)
+/// and wait for it under the bound — the SAME retained-retirement path every
+/// other transaction's teardown goes through. Returns `false` on a timeout.
+async fn retire_and_wait(engine: &Engine, deadlines: ChangeDeadlines) -> bool {
+    engine.known_good.lock().forget_candidate();
+    if engine.inner.lock().session.is_some() {
+        engine.audio_meter_stream_stopping();
+    }
+    engine.retire_session();
+    engine.teardown_bounded(deadlines.teardown()).await.is_ok()
+}
+
+/// The spawned execution task. See the module doc for the full outcome table.
+async fn run_internal_transition(engine: Arc<Engine>) {
+    let (request, cancel, claim) = {
+        let mut inner = engine.inner.lock();
+        inner.transition_scheduled = false;
+        if inner.change_in_flight || inner.retiring.is_some() {
+            return;
+        }
+        let Some(request) = inner.intent.take_pending() else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        inner.transition_cancel = Some(Arc::clone(&cancel));
+        inner.change_in_flight = true;
+        (
+            request,
+            cancel,
+            InternalClaim {
+                inner: Arc::clone(&engine.inner),
+            },
+        )
+    };
+    let _lifecycle = engine.lifecycle.lock().await;
+    if cancel.load(Ordering::SeqCst) {
+        engine.inner.lock().transition_cancel = None;
+        return;
+    }
+    // A stop() may have won the lifecycle race while we waited for it.
+    {
+        let inner = engine.inner.lock();
+        if inner.session.is_none() || inner.state != StreamState::Streaming {
+            drop(inner);
+            engine.inner.lock().transition_cancel = None;
+            drop(claim);
+            return;
+        }
+    }
+    let deadlines = *engine.change_deadlines.lock();
+    let since_ms = engine.now_ms();
+    if let Some(status) = transition_status_event(&engine, request.kind, since_ms) {
+        engine.publish(status);
+    }
+
+    // Phase boundary: the mandatory teardown of the CURRENT (about to be
+    // replaced) session always runs first, whether or not this attempt ends up
+    // cancelled or successful.
+    if !retire_and_wait(&engine, deadlines).await {
+        publish_idle_and_restore(&engine);
+        engine.publish(internal_transition_failed_error("teardown_timeout"));
+        drop(claim);
+        return;
+    }
+
+    // Phase boundary: between the teardown that just ran and the primary start
+    // attempt — the checkpoint the fast stop-during-transition path reaches.
+    if cancel.load(Ordering::SeqCst) {
+        publish_idle_and_restore(&engine);
+        drop(claim);
+        return;
+    }
+
+    let require_passthrough = request.kind == TransitionKind::Resume
+        && engine
+            .inner
+            .lock()
+            .intent
+            .intended
+            .as_ref()
+            .is_some_and(|p| {
+                p.video_passthrough != Some(cerastream_ipc::messages::VideoPassthrough::Off)
+                    && p.composition.is_none()
+            });
+    let primary_ok = attempt_and_gate(
+        &engine,
+        request.projection.clone(),
+        deadlines,
+        require_passthrough,
+    )
+    .await;
+
+    if cancel.load(Ordering::SeqCst) {
+        if engine.inner.lock().session.is_some() {
+            let _ = retire_and_wait(&engine, deadlines).await;
+        }
+        publish_idle_and_restore(&engine);
+        drop(claim);
+        return;
+    }
+
+    if primary_ok {
+        let mut inner = engine.inner.lock();
+        if request.kind == TransitionKind::Resume {
+            inner.intent.suspended_input_id = None;
+        }
+        inner.intent.suspension =
+            suspension_after_success(request.kind, since_ms, inner.intent.intended.as_ref());
+        let capture_suspension = inner
+            .intent
+            .suspension
+            .map(|s| s.on_wire(inner.intent.resume_attempts));
+        if let Some(session) = inner.session.as_mut() {
+            session.capture_suspension = capture_suspension;
+        }
+        inner.intent.projection_diverged = inner
+            .current_params
+            .as_ref()
+            .zip(inner.intent.intended.as_ref())
+            .is_some_and(|(running, intended)| running != intended);
+        inner.transition_cancel = None;
+        drop(inner);
+        drop(claim);
+        return;
+    }
+
+    // The primary attempt failed (build/connect/play or the outcome gate).
+    // Retire whatever it may have committed FIRST — a committed session that
+    // failed its gate is still a live pipeline holding the capture device.
+    if !retire_and_wait(&engine, deadlines).await {
+        publish_idle_and_restore(&engine);
+        engine.publish(internal_transition_failed_error("teardown_timeout"));
+        drop(claim);
+        return;
+    }
+    if cancel.load(Ordering::SeqCst) {
+        publish_idle_and_restore(&engine);
+        drop(claim);
+        return;
+    }
+
+    let intended = engine.inner.lock().intent.intended.clone();
+    let Some(intended) = intended else {
+        publish_idle_and_restore(&engine);
+        engine.publish(internal_transition_failed_error(
+            "no operator intent recorded",
+        ));
+        drop(claim);
+        return;
+    };
+    let harbor_params = standby_only_projection(&intended);
+    let harbor_ok = attempt_and_gate(&engine, harbor_params, deadlines, false).await;
+
+    if cancel.load(Ordering::SeqCst) {
+        if engine.inner.lock().session.is_some() {
+            let _ = retire_and_wait(&engine, deadlines).await;
+        }
+        publish_idle_and_restore(&engine);
+        drop(claim);
+        return;
+    }
+
+    if harbor_ok {
+        let mut inner = engine.inner.lock();
+        let previous_cause = inner.intent.suspension.map(|s| s.suspension_kind);
+        inner.intent.suspension = suspension_after_success(
+            TransitionKind::SafeHarbor,
+            since_ms,
+            inner.intent.intended.as_ref(),
+        )
+        .map(|mut suspension| {
+            if let Some(kind) = previous_cause {
+                suspension.suspension_kind = kind;
+            }
+            suspension
+        });
+        let capture_suspension = inner
+            .intent
+            .suspension
+            .map(|s| s.on_wire(inner.intent.resume_attempts));
+        if let Some(session) = inner.session.as_mut() {
+            session.capture_suspension = capture_suspension;
+        }
+        inner.intent.projection_diverged = inner
+            .current_params
+            .as_ref()
+            .zip(inner.intent.intended.as_ref())
+            .is_some_and(|(running, intended)| running != intended);
+        inner.transition_cancel = None;
+        drop(inner);
+        drop(claim);
+        return;
+    }
+
+    // The safe harbor also failed its gate. Retire it (a no-op if it never
+    // committed) and settle Idle with the typed notice.
+    let torn_down = retire_and_wait(&engine, deadlines).await;
+    publish_idle_and_restore(&engine);
+    engine.publish(internal_transition_failed_error(if torn_down {
+        "standby safe harbor failed to establish"
+    } else {
+        "teardown_timeout"
+    }));
+    drop(claim);
+}

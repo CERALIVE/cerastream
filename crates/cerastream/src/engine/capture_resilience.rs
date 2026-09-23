@@ -29,6 +29,10 @@ use super::devices::CaptureFamily;
 /// Which leg a start makes active once the degrade dropped the signal-less ones,
 /// and whether that choice must be reported as a degraded SELECTION.
 pub(crate) mod capture_start_policy;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod loss_policy;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod recovery_lanes;
 
 /// Whether a capture leg reached PLAYING readiness during pre-flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,10 +76,23 @@ pub(crate) enum CaptureStartPlan {
     Proceed,
     /// At least one leg is signal-less AND at least one other can play: drop the
     /// signal-less ids and keep the stream (the degraded placeholder path).
-    Degraded { degraded: Vec<CaptureCauseEntry> },
+    Degraded {
+        degraded: Vec<CaptureCauseEntry>,
+    },
     /// Every capture leg is signal-less — the requested real source is
     /// unavailable, so the start fails with the typed error (only-source-missing).
-    Fatal { unavailable: Vec<CaptureCauseEntry> },
+    Fatal {
+        unavailable: Vec<CaptureCauseEntry>,
+    },
+    StandbyStart {
+        unavailable: Vec<CaptureCauseEntry>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartOrigin {
+    Operator,
+    Internal,
 }
 
 /// Decide the start plan from each capture leg's pre-flight readiness. The rule:
@@ -83,7 +100,15 @@ pub(crate) enum CaptureStartPlan {
 /// it degrades. An empty set (no capture legs, e.g. the test-pattern path)
 /// proceeds. The always-present test-pattern fallback legs are NOT counted here:
 /// a stream that requested a real capture must not silently become colour bars.
+#[cfg(test)]
 pub(crate) fn plan_capture_start(outcomes: &[CaptureLegOutcome]) -> CaptureStartPlan {
+    plan_capture_start_with_origin(StartOrigin::Operator, outcomes)
+}
+
+pub(crate) fn plan_capture_start_with_origin(
+    origin: StartOrigin,
+    outcomes: &[CaptureLegOutcome],
+) -> CaptureStartPlan {
     let unavailable: Vec<CaptureCauseEntry> = outcomes
         .iter()
         .filter_map(|outcome| match outcome.readiness {
@@ -105,47 +130,42 @@ pub(crate) fn plan_capture_start(outcomes: &[CaptureLegOutcome]) -> CaptureStart
             degraded: unavailable,
         }
     } else {
-        CaptureStartPlan::Fatal { unavailable }
+        match origin {
+            StartOrigin::Operator => CaptureStartPlan::Fatal { unavailable },
+            StartOrigin::Internal => CaptureStartPlan::StandbyStart { unavailable },
+        }
     }
 }
 
 /// One mid-stream reconciliation verdict: which live capture legs to tear down
-/// (their device vanished) and which degraded devices to rebind-attempt (they
-/// returned and still have attempt budget).
+/// because their device vanished. (`plan_rejoins` — a separate function — is the
+/// live producer of rebind candidates; this type used to also carry a `rebind`
+/// list, but nothing ever consumed it — see the dead-code removal that dropped
+/// it.)
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct RebindActions {
     pub teardown: Vec<String>,
-    pub rebind: Vec<String>,
 }
 
-/// The bounded per-device rebind attempt budget: a device that returns but fails
-/// to reach readiness this many times is left degraded until the next genuine
-/// hotplug add, so a device flapping on the edge of readiness cannot spin the
-/// supervision loop.
+/// Five immediate attempts precede the slow recovery lane. A genuine hotplug add
+/// outside our own release window resets the lane; deduplicated rejoins then
+/// wait for stable re-promotion (except immediate standby exit).
 pub(crate) const REBIND_ATTEMPT_BUDGET: u32 = 5;
 
-/// Reconcile the session's capture legs against the live registry for one tick.
-/// A live capture leg whose device is no longer present is torn down; a degraded
-/// device that is present again and still under budget is rebind-attempted. Pure:
-/// the caller performs the GStreamer teardown/re-splice and records the attempts.
+/// Reconcile the session's capture legs against the live registry for one tick:
+/// which live capture legs to tear down because their device is no longer
+/// present. Pure: the caller performs the GStreamer teardown and records the
+/// attempts. (Rebind candidates are planned separately by `plan_rejoins`.)
 pub(crate) fn reconcile_capture_legs(
     live_capture_ids: &[String],
-    degraded_ids: &[String],
     present_ids: &[String],
-    attempts: impl Fn(&str) -> u32,
 ) -> RebindActions {
     let teardown = live_capture_ids
         .iter()
         .filter(|id| !present_ids.iter().any(|p| p == *id))
         .cloned()
         .collect();
-    let rebind = degraded_ids
-        .iter()
-        .filter(|id| present_ids.iter().any(|p| p == *id))
-        .filter(|id| attempts(id) < REBIND_ATTEMPT_BUDGET)
-        .cloned()
-        .collect();
-    RebindActions { teardown, rebind }
+    RebindActions { teardown }
 }
 
 /// The operator's intended active capture source, tracked distinctly from
@@ -212,11 +232,11 @@ pub(crate) fn match_renumbered_returns(
     degraded_ids: &[String],
     present: &[(String, Option<String>)],
     identity_of: impl Fn(&str) -> Option<String>,
-    attempts: impl Fn(&str) -> u32,
+    probe_due: impl Fn(&str) -> bool,
 ) -> Vec<RenumberedReturn> {
     let mut out = Vec::new();
     for degraded_id in degraded_ids {
-        if attempts(degraded_id) >= REBIND_ATTEMPT_BUDGET {
+        if !probe_due(degraded_id) {
             continue;
         }
         let Some(want) = identity_of(degraded_id) else {
@@ -246,24 +266,23 @@ pub(crate) struct Rejoin {
     pub cleared_degraded_id: Option<String>,
 }
 
-/// Plan every degraded leg's re-splice for one tick: same-id returns (present and
-/// under budget) plus renumbered returns (matched by reboot-stable identity).
+/// Plan every due degraded leg's re-splice: same-id and stable-identity returns.
 pub(crate) fn plan_rejoins(
     degraded_ids: &[String],
     present: &[(String, Option<String>)],
     identity_of: impl Fn(&str) -> Option<String>,
-    attempts: impl Fn(&str) -> u32,
+    probe_due: impl Fn(&str) -> bool,
 ) -> Vec<Rejoin> {
     let mut out: Vec<Rejoin> = degraded_ids
         .iter()
         .filter(|id| present.iter().any(|(pid, _)| pid == *id))
-        .filter(|id| attempts(id) < REBIND_ATTEMPT_BUDGET)
+        .filter(|id| probe_due(id))
         .map(|id| Rejoin {
             present_id: id.clone(),
             cleared_degraded_id: None,
         })
         .collect();
-    for r in match_renumbered_returns(degraded_ids, present, identity_of, attempts) {
+    for r in match_renumbered_returns(degraded_ids, present, identity_of, probe_due) {
         out.push(Rejoin {
             present_id: r.present_id,
             cleared_degraded_id: Some(r.degraded_id),
@@ -311,7 +330,15 @@ impl CaptureRebindCtx {
             source_changes: CaptureRebindCtx::watch_sources(
                 devices.iter().map(|device| (device, &build)),
             ),
-            attempts: BTreeMap::new(),
+            lanes: BTreeMap::new(),
+            previous_present: devices
+                .iter()
+                .map(|device| stable_identity(device).unwrap_or_else(|| device.id.clone()))
+                .collect(),
+            last_self_release: BTreeMap::new(),
+            committed_at: BTreeMap::new(),
+            #[cfg(test)]
+            test_clock: None,
             operator_active,
             identities: ordered.into_iter().collect(),
             degraded_selected: None,
@@ -336,6 +363,10 @@ impl CaptureRebindCtx {
             .iter()
             .map(|(device, _)| (device.id.clone(), stable_identity(device)))
             .collect();
+        let previous_present = routes
+            .iter()
+            .map(|(device, _)| stable_identity(device).unwrap_or_else(|| device.id.clone()))
+            .collect();
         let builds = routes
             .into_iter()
             .map(|(device, build)| (device.id, build))
@@ -343,7 +374,12 @@ impl CaptureRebindCtx {
         Self {
             builds,
             source_changes,
-            attempts: BTreeMap::new(),
+            lanes: BTreeMap::new(),
+            previous_present,
+            last_self_release: BTreeMap::new(),
+            committed_at: BTreeMap::new(),
+            #[cfg(test)]
+            test_clock: None,
             operator_active: None,
             identities,
             degraded_selected: None,
@@ -359,7 +395,9 @@ impl CaptureRebindCtx {
     ) {
         self.builds.remove(old_id);
         self.identities.remove(old_id);
-        self.attempts.remove(old_id);
+        self.lanes.remove(old_id);
+        self.lanes.entry(device.id.clone()).or_default().reset();
+        self.committed_at.remove(old_id);
         self.capture_causes.remove(old_id);
         self.builds.insert(device.id.clone(), build);
         self.identities
@@ -532,6 +570,56 @@ mod tests {
     }
 
     #[test]
+    fn operator_start_with_no_playable_camera_stays_fatal() {
+        let outcomes = [CaptureLegOutcome::signal_less("hdmi")];
+        let expected = CaptureStartPlan::Fatal {
+            unavailable: vec![CaptureCauseEntry {
+                device: "hdmi".to_string(),
+                cause: CaptureCause::NoSignal,
+            }],
+        };
+        assert_eq!(
+            plan_capture_start_with_origin(StartOrigin::Operator, &outcomes),
+            expected
+        );
+        assert_eq!(plan_capture_start(&outcomes), expected);
+    }
+
+    #[test]
+    fn internal_start_with_no_playable_camera_plans_standby() {
+        let outcomes = [CaptureLegOutcome::unavailable(
+            "hdmi",
+            CaptureCause::DeviceBusy,
+        )];
+        assert_eq!(
+            plan_capture_start_with_origin(StartOrigin::Internal, &outcomes),
+            CaptureStartPlan::StandbyStart {
+                unavailable: vec![CaptureCauseEntry {
+                    device: "hdmi".to_string(),
+                    cause: CaptureCause::DeviceBusy,
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn start_origin_only_changes_the_fatal_case() {
+        for outcomes in [
+            vec![],
+            vec![CaptureLegOutcome::playable("usb")],
+            vec![
+                CaptureLegOutcome::signal_less("hdmi"),
+                CaptureLegOutcome::playable("usb"),
+            ],
+        ] {
+            assert_eq!(
+                plan_capture_start_with_origin(StartOrigin::Internal, &outcomes),
+                plan_capture_start(&outcomes)
+            );
+        }
+    }
+
+    #[test]
     fn every_leg_signal_less_is_fatal_not_degraded() {
         let outcomes = [
             CaptureLegOutcome::signal_less("hdmi"),
@@ -578,27 +666,18 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_flags_vanished_and_returned() {
+    fn reconcile_flags_vanished_legs_for_teardown() {
         let actions = reconcile_capture_legs(
             &["usb0".to_string(), "hdmi".to_string()],
-            &["cam2".to_string()],
             &["usb0".to_string(), "cam2".to_string()],
-            |_| 0,
         );
         assert_eq!(actions.teardown, vec!["hdmi".to_string()]);
-        assert_eq!(actions.rebind, vec!["cam2".to_string()]);
     }
 
     #[test]
-    fn reconcile_stops_rebinding_past_the_budget() {
-        let actions =
-            reconcile_capture_legs(&[], &["cam2".to_string()], &["cam2".to_string()], |_| {
-                REBIND_ATTEMPT_BUDGET
-            });
-        assert!(
-            actions.rebind.is_empty(),
-            "budget exhausted → no more attempts"
-        );
+    fn reconcile_reports_no_teardown_when_every_live_leg_is_present() {
+        let actions = reconcile_capture_legs(&["usb0".to_string()], &["usb0".to_string()]);
+        assert!(actions.teardown.is_empty());
     }
 
     #[test]
@@ -651,7 +730,7 @@ mod tests {
             &["/dev/video1".to_string()],
             &present,
             |id| (id == "/dev/video1").then(|| "usb:19f7:0080".to_string()),
-            |_| 0,
+            |_| true,
         );
         assert_eq!(
             matches,
@@ -669,7 +748,7 @@ mod tests {
             &["/dev/video1".to_string()],
             &present,
             |_| Some("usb:19f7:0080".to_string()),
-            |_| 0,
+            |_| true,
         );
         assert!(matches.is_empty(), "a mismatched stable id is not a return");
     }

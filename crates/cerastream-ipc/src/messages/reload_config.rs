@@ -9,6 +9,7 @@ use super::preview_encode::PreviewEncodeMode;
 use super::AudioBackendWire;
 use super::BalancerAlgorithm;
 use super::BitrateControl;
+use crate::events::FailoverRatePolicy;
 
 /// Bitrate fields of `reload-config` (all optional — post-clamp partial update).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -96,6 +97,9 @@ pub struct ReloadConfigParams {
     /// swaps an encoder mid-stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_encode: Option<PreviewEncodeMode>,
+    /// Absent leaves the selected failover policy unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_rate_policy: Option<FailoverRatePolicy>,
 }
 
 /// `reload-config` result (`reloadConfigResultSchema`) — the post-clamp values

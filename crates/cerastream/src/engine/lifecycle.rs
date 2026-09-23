@@ -5,6 +5,7 @@
 //! the per-session control-thread spawn. As a child module it reaches the
 //! engine's private session state and the sibling concern helpers directly.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 
@@ -22,6 +23,7 @@ use cerastream_transport::PAYLOAD_FULL;
 use super::audio::audio_actuator_loop;
 use super::audio_meter::mode::meter_mode_for;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
+use super::capture_resilience::StartOrigin;
 use super::capture_resilience::{capture_degraded_notice, capture_degraded_selected_notice};
 use super::egress::{egress_loop, EgressWorker};
 use super::encode::{set_encoder_bitrate, streaming_status};
@@ -46,7 +48,21 @@ impl Engine {
         // (C2/C4). Held until start returns; legal across the spawn_blocking awaits
         // below because it is a tokio (not std) guard.
         let _lifecycle = self.lifecycle.lock().await;
-        self.start_locked(params).await
+        {
+            let mut inner = self.inner.lock();
+            if inner.session.is_none()
+                && inner.retiring.is_none()
+                && inner.state == StreamState::Idle
+            {
+                inner.intent.on_operator_start(params.clone());
+                inner.failover_rate_policy = params.failover_rate_policy.unwrap_or_default();
+                inner.rate_adapt_dwell = None;
+                inner.rate_adapt_projection = None;
+                inner.rate_adapt_origin = None;
+                inner.rate_adapt_restore_pending = false;
+            }
+        }
+        self.start_locked(params, StartOrigin::Operator).await
     }
 
     /// The `start` body, with the caller ALREADY holding `lifecycle`. Split out so
@@ -56,6 +72,7 @@ impl Engine {
     pub(crate) async fn start_locked(
         &self,
         params: StartParams,
+        origin: StartOrigin,
     ) -> Result<StartResult, EngineError> {
         {
             // Session presence AND state are claimed under ONE lock: a concurrent
@@ -71,7 +88,9 @@ impl Engine {
             }
             inner.state = StreamState::Starting;
         }
-        self.publish(Event::status(StreamState::Starting, false, None));
+        if origin == StartOrigin::Operator {
+            self.publish(Event::status(StreamState::Starting, false, None));
+        }
 
         let algo = params.bitrate.balancer;
         let fail_idle = |engine: &Self, err: EngineError| {
@@ -82,11 +101,15 @@ impl Engine {
             // Return the audio-meter sidecar to the device on every post-handoff
             // failure (a no-op/fenced when the handoff never advanced past idle).
             engine.audio_meter_confirm_stream(false);
-            if let Err(restore) = engine.restore_persisted_audio_backend() {
-                eprintln!("audio backend restore after failed start: {restore}");
+            if origin == StartOrigin::Operator {
+                if let Err(restore) = engine.restore_persisted_audio_backend() {
+                    eprintln!("audio backend restore after failed start: {restore}");
+                }
             }
             engine.inner.lock().state = StreamState::Idle;
-            engine.publish(Event::status(StreamState::Idle, false, None));
+            if origin == StartOrigin::Operator {
+                engine.publish(Event::status(StreamState::Idle, false, None));
+            }
             err
         };
         // Release the capture device from any idle-preview pipeline BEFORE the
@@ -107,7 +130,7 @@ impl Engine {
         if let Err(code) = self.audio_meter_begin_stream(&meter_mode_for(&params)) {
             return Err(fail_idle(self, EngineError::Internal(code.to_string())));
         }
-        let mut session = match self.make_session(&params, audio_backend) {
+        let mut session = match self.make_session(&params, audio_backend, origin) {
             Ok(s) => s,
             Err(e) => return Err(fail_idle(self, e)),
         };
@@ -233,6 +256,10 @@ impl Engine {
         let session_id;
         {
             let mut inner = self.inner.lock();
+            if origin == StartOrigin::Internal {
+                super::rate_adapt::preserve_intended_route(&inner, &mut session);
+            }
+            session.failover_rate_policy = inner.failover_rate_policy;
             inner.counter += 1;
             session_id = format!("cs-{}", inner.counter);
             session.session_id = session_id.clone();
@@ -243,7 +270,9 @@ impl Engine {
         // The committed params are a CANDIDATE, not yet a rollback target: they
         // become known-good only once the run loop sees this session satisfy the
         // outcome gate (`known_good_tick`).
-        self.known_good.lock().propose(params);
+        if origin == StartOrigin::Operator {
+            self.known_good.lock().propose(params);
+        }
 
         self.publish(streaming_status(
             Some(active),
@@ -301,6 +330,14 @@ impl Engine {
         &self,
         _params: Option<StopParams>,
     ) -> Result<StopResult, EngineError> {
+        {
+            let mut inner = self.inner.lock();
+            inner.intent.clear_transaction();
+            inner.intent.projection_diverged = false;
+            if let Some(cancel) = &inner.transition_cancel {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        }
         // Serialize against an in-flight start() for this whole call so we never
         // no-op on the transient Starting/session:None state and orphan the late
         // start's session (C2). Held until stop returns. A config change holds the

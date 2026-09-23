@@ -1,5 +1,6 @@
 {
   "resolution": "1280x720",
   "framerate": 30.0,
-  "composition": null
+  "composition": null,
+  "failover_rate_policy": "adapt"
 }

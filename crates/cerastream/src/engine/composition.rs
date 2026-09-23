@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::Arc;
+use std::time::Instant;
 
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
@@ -11,11 +12,13 @@ use parking_lot::Mutex;
 
 use cerastream_core::graph::properties::preflight_element;
 use cerastream_core::graph::{ElementSpec, Framerate, Overrides, Resolution};
-use cerastream_core::sources::{CapsEntry, DiscoveredDevice};
+use cerastream_core::sources::DiscoveredDevice;
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
 use cerastream_ipc::messages::CompositionConfig;
 
+#[cfg(test)]
+use super::capture::source_mode::resolve_source_mode;
 use super::capture::CaptureLegTarget;
 use super::capture_rebind::CaptureRebindCtx;
 use super::{Engine, Leg, SwitchMetrics};
@@ -46,14 +49,18 @@ pub(super) struct CompositionSession {
     pub(super) element: gst::Element,
     pub(super) primary_input_id: String,
     pub(super) secondary_input_id: String,
-    /// Latched when `rgacompositor` refuses a frame or its PRIMARY leg fails.
+    /// `Some(since)` when `rgacompositor` refuses a frame or its PRIMARY leg
+    /// fails; `None` while healthy.
     ///
     /// `gst_aggregator_aggregate_func` answers an `aggregate()` error by calling
     /// `gst_aggregator_pad_set_flushing` on EVERY sink pad
     /// (gstaggregator.c:1540-1551), so each surviving leg then posts its own
     /// `Internal data stream error`. The latch is what tells those consequences
-    /// apart from independent leg failures.
-    down: bool,
+    /// apart from independent leg failures. The timestamp exists for
+    /// `composition_suspend`'s grace timer: a primary loss that is not
+    /// rejoined within `COMPOSITION_SUSPEND_GRACE_MS` triggers an internal
+    /// transition to a secondary-only stream (see `engine/composition_suspend.rs`).
+    down_since: Option<Instant>,
     config: CompositionConfig,
     #[cfg(test)]
     property_writes: Option<Arc<Mutex<Vec<CompositionProperty>>>>,
@@ -81,7 +88,7 @@ impl CompositionSession {
             element,
             primary_input_id,
             secondary_input_id: config.secondary_input_id.clone(),
-            down: false,
+            down_since: None,
             config,
             #[cfg(test)]
             property_writes: None,
@@ -89,15 +96,28 @@ impl CompositionSession {
     }
 
     pub(super) const fn is_down(&self) -> bool {
-        self.down
+        self.down_since.is_some()
     }
 
-    pub(super) const fn mark_down(&mut self) {
-        self.down = true;
+    pub(super) fn mark_down(&mut self) {
+        self.down_since = Some(Instant::now());
     }
 
     pub(super) const fn mark_up(&mut self) {
-        self.down = false;
+        self.down_since = None;
+    }
+
+    /// When the primary/compositor was marked down, for `composition_suspend`'s
+    /// grace timer. `None` while up.
+    pub(super) const fn down_since(&self) -> Option<Instant> {
+        self.down_since
+    }
+
+    /// Test-only seam so a grace-period test can backdate the down latch
+    /// instead of sleeping real wall-clock time.
+    #[cfg(test)]
+    pub(super) fn mark_down_since(&mut self, since: Instant) {
+        self.down_since = Some(since);
     }
 
     #[cfg(test)]
@@ -111,7 +131,7 @@ impl CompositionSession {
             element,
             primary_input_id,
             secondary_input_id: config.secondary_input_id.clone(),
-            down: false,
+            down_since: None,
             config,
             property_writes: Some(property_writes),
         }
@@ -171,86 +191,18 @@ pub(crate) fn composition_caps(overrides: &Overrides, format: &str) -> String {
     )
 }
 
-const FRAMERATES_DESCENDING: [Framerate; 6] = [
-    Framerate::F60,
-    Framerate::F5994,
-    Framerate::F50,
-    Framerate::F30,
-    Framerate::F2997,
-    Framerate::F25,
-];
-
-fn rate_value(fraction: &str) -> Option<f64> {
-    let (num, den) = fraction.split_once('/').unwrap_or((fraction, "1"));
-    let num: f64 = num.trim().parse().ok()?;
-    let den: f64 = den.trim().parse().ok()?;
-    (den != 0.0).then_some(num / den)
-}
-
-/// The rate the composition SECONDARY's own capture is asked to produce.
-///
-/// The secondary is an overlay: `videorate` sits between its capture and
-/// `rgacompositor`'s sink pad, so the compositor's timeline belongs to the
-/// PRIMARY and the overlay only has to deliver frames at all. Its SOURCE caps,
-/// though, are pinned to the session's exact rate by the ordinary capture
-/// resolution (`resolve_input_kind` → `InputKind::*{ framerate }` → the
-/// `image/jpeg`/`video/x-h264`/raw capsfilter directly downstream of the source),
-/// and a camera that does not advertise that exact FRACTION refuses the leg at
-/// `v4l2src` — upstream of `videorate`, which never gets to absorb anything.
-///
-/// Board-proven on a Logitech BRIO at 3840×2160: its probed ladder is
-/// `image/jpeg … framerate={30/1,24/1,20/1,15/1,10/1,15/2,5/1}` and carries no
-/// `60000/1001` at ANY geometry, so every 59.94 session refused its secondary
-/// while every 30 fps session opened it.
-///
-/// So the session rate is a CEILING here, not a pin: the highest rate the device
-/// advertises at the session geometry that does not exceed it. Three properties
-/// follow, and each is why this is not simply an open range:
-///
-/// - a device that advertises the session rate itself gets byte-identical caps,
-///   so the already-working geometries cannot change behaviour;
-/// - the chosen rate is never ABOVE the session's, so a secondary can never cost
-///   more capture/decode bandwidth than it does today;
-/// - a device advertising no usable rate keeps the session rate, so the operator
-///   still gets the honest `negotiation_failed` rather than a silently different
-///   mode.
+#[cfg(test)]
 pub(super) fn secondary_source_framerate(
     device: &DiscoveredDevice,
     overrides: &Overrides,
 ) -> Option<Framerate> {
     let session = overrides.framerate?;
-    let ceiling = rate_value(session.fraction())?;
-    let geometry = overrides.resolution.map(Resolution::dims);
-    let rates_of = |entries: &mut dyn Iterator<Item = &CapsEntry>| -> Vec<String> {
-        entries
-            .flat_map(|entry| entry.framerates.iter().cloned())
-            .collect()
-    };
-    // Prefer the rates of the modes this session could actually select. The
-    // cached ladder cannot always answer that: `CapsEntry` holds ONE width, so a
-    // v4l2 structure advertising a LIST (the board's BRIO offers `image/jpeg
-    // width={4096,3840} height=2160`) contributes no entry at that geometry at
-    // all. Falling back to the whole device's ladder keeps the question the same
-    // one — "does this camera produce the session rate anywhere?" — instead of
-    // silently reinstating the pin whenever discovery could not spell a mode.
-    let mut advertised = rates_of(&mut device.caps_entries.iter().filter(|entry| {
-        geometry.is_some_and(|(w, h)| entry.width == Some(w) && entry.height == Some(h))
-    }));
-    if advertised.is_empty() {
-        advertised = rates_of(&mut device.caps_entries.iter());
-    }
-    if advertised.is_empty() {
+    let Some(media_type) = super::devices::capture_family_from_caps(&device.caps_summary)
+        .map(super::devices::family_media_type)
+    else {
         return Some(session);
-    }
-    FRAMERATES_DESCENDING
-        .into_iter()
-        .find(|candidate| {
-            rate_value(candidate.fraction()).is_some_and(|value| value <= ceiling)
-                && advertised
-                    .iter()
-                    .any(|rate| rate_value(rate) == rate_value(candidate.fraction()))
-        })
-        .or(Some(session))
+    };
+    Some(resolve_source_mode(device, media_type, overrides).framerate)
 }
 
 pub(super) fn available(platform: HardwareKind) -> bool {
@@ -365,6 +317,55 @@ pub(crate) fn validate_request_with(
             .ok_or_else(|| secondary_unavailable(&config.secondary_input_id))?,
     };
     Ok(CompositionSelection { primary, secondary })
+}
+
+impl super::Session {
+    /// Composition sessions' own `capture` block: `capture_state.rs`'s
+    /// `Session::capture_status` explicitly excludes composition sessions
+    /// (see its doc comment), and this is composition's: `Degraded` while the
+    /// primary/compositor is down or a secondary leg is degraded, `Normal`
+    /// otherwise. Composition never reports `CaptureState::Standby` here — a
+    /// session with BOTH cameras lost has already been rebuilt into an
+    /// ordinary (non-composition) session by `composition_suspend`'s Suspend
+    /// transition by the time that would apply, so this function's caller
+    /// sees `composition: None` and falls through to the ordinary
+    /// `capture_status` instead.
+    pub(super) fn composition_capture_status(
+        &self,
+    ) -> Option<cerastream_ipc::events::CaptureStatus> {
+        use cerastream_ipc::events::{CaptureState, CaptureStatus, DegradedInput};
+        let composition = self.composition.as_ref()?;
+        let state = if composition.is_down() || !self.degraded_inputs.is_empty() {
+            CaptureState::Degraded
+        } else {
+            CaptureState::Normal
+        };
+        let live_inputs = self
+            .legs
+            .iter()
+            .filter(|leg| leg.is_capture)
+            .map(|leg| leg.id.clone())
+            .collect();
+        let degraded_inputs = self
+            .degraded_inputs
+            .iter()
+            .map(|id| DegradedInput {
+                input_id: id.clone(),
+                cause: None,
+            })
+            .collect();
+        Some(CaptureStatus {
+            state,
+            live_inputs,
+            degraded_inputs,
+            standby_since_ms: None,
+            suspension: None,
+            transition: None,
+            active_source: None,
+            retime: None,
+            failover_rate_policy: self.failover_rate_policy,
+        })
+    }
 }
 
 pub(super) fn secondary_unavailable(input_id: &str) -> EngineError {

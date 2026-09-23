@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { failoverRatePolicyInputSchema } from './capture-status.js';
 import { AUDIO_DELAY_MAX_MS } from './constants.js';
 import { helloParamsSchema, helloResultSchema } from './envelope.js';
 import {
@@ -77,6 +78,7 @@ export const reloadConfigParamsSchema = z.object({
 	// session, and routing it through the transactional method would restart a live
 	// stream to change a preview setting.
 	preview_encode: previewEncodeModeSchema.optional(),
+	failover_rate_policy: failoverRatePolicyInputSchema.optional(),
 });
 export type ReloadConfigParams = z.infer<typeof reloadConfigParamsSchema>;
 
@@ -358,6 +360,7 @@ export const changeConfigParamsSchema = z
 		// rolls back honestly (reason: mode_barrier_timeout) if the barrier expires.
 		input_mode: captureDeviceKindSchema.optional(),
 		composition: compositionConfigSchema.nullable().optional(),
+		failover_rate_policy: failoverRatePolicyInputSchema.optional(),
 	})
 	.refine((delta) => Object.keys(delta).length > 0, {
 		message: 'change-config delta must carry at least one field',

@@ -78,6 +78,7 @@ fn start_params(composition: CompositionConfig) -> StartParams {
         video_passthrough: None,
         input_mode: None,
         composition: Some(composition),
+        failover_rate_policy: None,
     }
 }
 
@@ -629,6 +630,7 @@ fn composition_counts_session_held_devices_like_list_devices() {
         elements: vec![],
         is_capture: true,
         held_device: Some(Box::new(camera)),
+        source_mode: None,
     });
     engine.inner.lock().session = Some(session);
     // When both reports read presence, then the held camera counts in both.
@@ -683,6 +685,7 @@ fn composition_does_not_count_a_registry_and_held_duplicate_as_a_pair() {
         elements: vec![],
         is_capture: true,
         held_device: Some(Box::new(camera)),
+        source_mode: None,
     });
     engine.inner.lock().session = Some(session);
     // When capabilities are read, then one ID is still only one input.
@@ -718,6 +721,57 @@ fn composition_stays_offered_while_an_active_session_has_a_degraded_secondary() 
             .expect("active session")
             .degraded_inputs,
         ["/dev/video1"]
+    );
+}
+
+#[test]
+fn composition_capture_status_is_degraded_only_while_the_primary_is_down() {
+    // Given a composition session, its own `capture` block —
+    // `capture_state.rs`'s `capture_status` reports nothing for composition,
+    // by design, so this is what reaches `active_encode.capture` instead
+    // (`reporting.rs`'s `capture_status().or_else(composition_capture_status)`).
+    gstreamer::init().expect("GStreamer initializes");
+    let mut session = super::Session::fake(Arc::new(StubTransport));
+    session.mode = super::SessionMode::Composition;
+    session.composition = Some(super::composition::CompositionSession::new(
+        gstreamer::ElementFactory::make("identity")
+            .build()
+            .expect("stand-in compositor"),
+        "/dev/video0".to_string(),
+        composition("/dev/video1", CompositionLayout::PipTopRight),
+    ));
+
+    // When the primary is up, then the composition block reports Normal,
+    assert_eq!(
+        session
+            .composition_capture_status()
+            .expect("composition capture block")
+            .state,
+        cerastream_ipc::events::CaptureState::Normal
+    );
+
+    session.degraded_inputs.push("/dev/video1".into());
+    assert_eq!(
+        session
+            .composition_capture_status()
+            .expect("secondary-degraded composition capture block")
+            .state,
+        cerastream_ipc::events::CaptureState::Degraded
+    );
+    session.degraded_inputs.clear();
+
+    // and once the primary loss latches the compositor down, it reports Degraded.
+    session
+        .composition
+        .as_mut()
+        .expect("composition")
+        .mark_down();
+    assert_eq!(
+        session
+            .composition_capture_status()
+            .expect("composition capture block")
+            .state,
+        cerastream_ipc::events::CaptureState::Degraded
     );
 }
 

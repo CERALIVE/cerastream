@@ -1,5 +1,49 @@
 # cerastream
 
+**Losing a camera mid-stream no longer stops the stream (2026-09-23, host-verified).**
+If every real camera drops out during a live session, the engine switches to a
+black frame and keeps the SRT stream and any recording alive at a low bitrate
+instead of raising an error or restarting into idle. It never substitutes a
+test pattern. Status reports `capture.state = standby` and the moment any camera
+comes back the picture returns. A camera that is slow to return is no longer
+written off after five quick retries: the engine keeps probing on a slowing
+schedule (2, 4, 8, 16, then every 30 seconds) for the whole session, and a real
+replug restarts the quick retries. The camera you chose is put back on air only
+after it has been stable for three seconds, so a flapping cable cannot make the
+picture flicker between sources. Starting a stream with no working camera still
+fails with a typed error; this changes what happens after the stream is up.
+
+The two session modes that have no built-in fallback get one of their own. A
+picture-in-picture composition that loses its main HDMI source freezes its
+output for up to two seconds (the compositor genuinely has no primary frame
+during that window), then streams the second camera full-frame. The main
+source reclaims PiP after it is back and stable. A same-codec
+passthrough session that loses its camera switches to a black transcode session
+and returns to passthrough once the same camera has been stable for three
+seconds. Both are bounded (three attempts, then the fallback stays with a single
+notice), both leave your saved configuration untouched, and neither is reported
+as a config change. A backup camera that cannot match the session's resolution
+or frame rate now opens at the best mode it really has and is retimed into the
+stream, and status tells you so (`active_source`, `retime`). If you would rather
+the stream follow the backup's real mode, set `failover_rate_policy: "adapt"`;
+the engine will rebuild at that mode after five seconds on the backup and
+restore your configured mode when your camera returns. Manual switches never
+trigger this. All of it is host-tested against a 29-scenario failure matrix; no
+board has run any of it. An earlier design kept the composition picture
+black-with-overlay (instead of frozen) during that two-second window through an
+in-graph floor; its board-verification row came back OWED (no board access at
+all) and was reverted per the project's own floor decision rule — see
+[capture-leg resilience §11](docs/notes/capture-leg-resilience.md#11-internal-transitions-and-suspensions).
+See
+[capture-leg resilience §9 to §12](docs/notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
+
+The [capture-failover wire contract](docs/adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes)
+is prepared at schema `0.21.0` with npm bindings `2026.9.11`: optional capture
+health/status, real switch-target source modes, and a sender-owned retime/adapt
+policy. The engine advertises the `capture-standby` and `failover-rate-policy`
+feature tokens at runtime, but the binding is not yet published; publish it
+before any consumer reads these fields.
+
 Session status exposes `active_encode.skip_to_live`, the existing count of aged
 RAM backlogs discarded to return to live. It remains available after missed
 heartbeats without counting journal lines; it is not a count of outages or lost
@@ -352,8 +396,11 @@ element is named `capleg:<leg-id>:<n>`), torn out of the graph, and recorded in
 Without that record the leg was unrecoverable: the onboard HDMI-RX never leaves the
 device registry, so the hotplug teardown that used to be the list's only writer could
 never fire for it, and every `switch-input` to the crashed leg answered `device not
-found`. A leg that is the ONLY live capture source, and any error not scoped to a leg,
-still surface unchanged. See `AGENTS.md §CAPTURE-LEG BUS ERRORS` and
+found`. Any error not scoped to a leg still surfaces unchanged. A leg that is the
+ONLY live capture source used to surface too; since 2026-09-23 it enters black
+standby instead (see the top of this file and
+[capture-leg resilience §9](docs/notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture)).
+See `AGENTS.md §CAPTURE-LEG BUS ERRORS` and
 [`docs/notes/capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md) §6.
 
 **Typed capture-probe failures (schema 0.12.0):** a bounded pre-flight distinguishes
@@ -490,6 +537,13 @@ keeps the DMA-BUF proposal reachable when capture cadence before `videorate`
 differs from encode cadence. The memory-layout contract remains strict. See the
 [lifecycle repair evidence](docs/notes/composition-lifecycle.md).
 
+The secondary source now selects an advertised frame rate **and** resolution no
+higher than the configured session mode; a 1080p camera can overlay a 2160p
+program without asking its source for 2160p. The compositor output and primary
+capture remain pinned to the session. The device-wide fallback for width-list
+caps preserves the BRIO's known 4K30 offering; this generalization is host-tested,
+not newly board-qualified. See the [source-mode contract](docs/notes/source-mode-ceiling.md).
+
 Losing the composition PRIMARY — pulling the HDMI cable mid-session — is one
 fault, not one per leg. `rgacompositor` refuses the frame and GstAggregator then
 marks every sink pad failed, so the untouched secondary is forced to post its own
@@ -504,6 +558,20 @@ host-verified only: `snps_hdmirx` offers no software signal-loss trigger, so a
 real operator-performed unplug/replug is still the acceptance step. See
 [capture-leg resilience §8](docs/notes/capture-leg-resilience.md).
 
+Since 2026-09-23 the absence itself is covered too: after two seconds without
+the primary the session switches to the second camera full-frame, and PiP
+comes back once the primary has been stable for three seconds. During that
+two-second window the compositor genuinely produces zero output (the fault
+above is what it is); a genuine compositor fault still stops the composition
+the same way. **An in-graph black floor that kept the picture non-zero during
+that window was reverted at todo 17** — its board-verification row was OWED
+with no board access at all in this execution, and the project's own floor
+decision rule requires removing an OWED-or-failed floor rather than shipping
+it unverified. Neither the freeze-then-suspend mechanism nor the reverted
+floor has been exercised against a real `rgacompositor`; the host stands in
+with `fallbackswitch`, and that drill is still owed. See
+[capture-leg resilience §11](docs/notes/capture-leg-resilience.md#11-internal-transitions-and-suspensions).
+
 **Same-codec passthrough (Todo 16).** A compressed UVC capture whose codec matches
 the requested output can be muxed straight through with **no decoder and no encoder**
 (`graph::build_passthrough`: `source → h26xparse(config-interval=-1) → queue →
@@ -512,7 +580,10 @@ for the dual-codec `libuvch264src` device (eliminating cross-codec transcode), t
 per-stream `video_passthrough: "auto"|"force"|"off"` policy plus a measured
 keyframe-cadence preflight decides passthrough vs transcode. Passthrough removes
 encoder bitrate control, so `set-bitrate`/`switch-input` are typed no-ops/errors and
-adaptive bonded bitrate keeps re-encoding under `auto`. See `AGENTS.md §SAME-CODEC
+adaptive bonded bitrate keeps re-encoding under `auto`. Losing the passthrough
+camera mid-stream no longer ends the session: the engine switches to a black
+transcode session and resumes passthrough once the same camera has been stable
+for three seconds (host-verified, 2026-09-23). See `AGENTS.md §SAME-CODEC
 PASSTHROUGH`.
 
 ## Sources & device discovery

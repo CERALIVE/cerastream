@@ -29,8 +29,9 @@ use cerastream_transport::reconnect::ReconnectEpisode;
 use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
 
 use super::audio::{
-    attach_device_audio, attach_silence_audio, audio_device_unavailable, probe_audio_open,
-    resolve_audio_device, ProgramAudioBranch, AUDIO_SILENCE_LEG_ID,
+    attach_device_audio, attach_lost_device_audio, attach_silence_audio, audio_device_unavailable,
+    probe_audio_open, resolve_audio_device, ProgramAudioBranch, ResolvedAudioDevice,
+    AUDIO_SILENCE_LEG_ID,
 };
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::resolve::active_capture_kind;
@@ -39,6 +40,7 @@ use super::capture::{
 };
 use super::capture_rebind::CaptureRebindCtx;
 use super::capture_resilience::capture_start_policy::plan_initial_active;
+use super::capture_resilience::StartOrigin;
 use super::composition::CompositionSelection;
 use super::devices::capture_video_devices;
 use super::egress::EgressHandles;
@@ -56,7 +58,7 @@ use super::pipeline::{attach_appsink, attach_switch_metrics, build_leg};
 use super::preview_publish::attach_session_preview_publisher;
 use super::probe::NetworkCodecCell;
 use super::session::ResolvedEncode;
-use super::{Engine, Leg, Session, SessionMode, SwitchMetrics, LEG_A, LEG_B};
+use super::{Engine, Leg, Session, SessionMode, SwitchMetrics, LEG_A, LEG_B, STANDBY_LEG_ID};
 
 fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
     Leg {
@@ -65,7 +67,41 @@ fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
         elements: Vec::new(),
         is_capture: false,
         held_device: None,
+        source_mode: None,
     }
+}
+
+fn realized_program_elements(
+    graph: &RealizedGraph,
+) -> Result<(gst::Element, gst::Element), EngineError> {
+    let encoder = graph
+        .encoder()
+        .ok_or_else(|| EngineError::Internal("realized graph has no encoder".to_string()))?
+        .element()
+        .clone();
+    let sink = graph
+        .program_sink()
+        .ok_or_else(|| EngineError::Internal("realized graph has no program sink".to_string()))?
+        .element()
+        .clone();
+    Ok((encoder, sink))
+}
+
+/// The passive black standby leg (Todo 7): built the same way as LEG_A/LEG_B, so
+/// it shares their pipeline-clock synthetic timestamping (`pipeline::build_leg`).
+/// It exists only as the `set_active_leg` target while every real capture input
+/// is lost; `session_switch.rs::switchable_leg` excludes it from every
+/// operator-facing roster and admission surface.
+fn build_standby_leg(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    caps: gst::Caps,
+    index: usize,
+    platform: cerastream_hal::HardwareKind,
+) -> Result<gst::Pad, EngineError> {
+    let mut standby_caps = caps;
+    standby_caps.make_mut().set("colorimetry", "bt709");
+    build_leg(pipeline, switch, &standby_caps, index, "black", platform)
 }
 
 fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, EngineError> {
@@ -80,6 +116,57 @@ fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, En
         .switch_to(initial)
         .map_err(|e| EngineError::Internal(format!("initial switch: {e}")))?;
     Ok(engine)
+}
+
+fn initial_leg_for_origin(
+    origin: StartOrigin,
+    has_capture_context: bool,
+    legs: &[Leg],
+    planned: Option<String>,
+) -> String {
+    if origin == StartOrigin::Internal
+        && has_capture_context
+        && !legs.iter().any(|leg| leg.is_capture)
+    {
+        STANDBY_LEG_ID.to_string()
+    } else {
+        planned.unwrap_or_else(|| LEG_A.0.to_string())
+    }
+}
+
+fn degraded_selected_for_origin(
+    origin: StartOrigin,
+    has_playable_capture: bool,
+    selected: Option<String>,
+) -> Option<String> {
+    if origin == StartOrigin::Internal && !has_playable_capture {
+        None
+    } else {
+        selected
+    }
+}
+
+fn finish_standby_start(mut session: Session) -> Session {
+    if session.active == STANDBY_LEG_ID {
+        session.standby_since = Some(std::time::SystemTime::now());
+        session.enter_standby_bitrate_floor();
+    }
+    session
+}
+
+fn select_initial_pad(
+    switch: &gst::Element,
+    legs: &[Leg],
+    initial: &str,
+) -> Result<(), EngineError> {
+    let pad = legs
+        .iter()
+        .find(|leg| leg.id == initial)
+        .map(|leg| &leg.sink_pad)
+        .ok_or_else(|| EngineError::DeviceNotFound(initial.to_string()))?;
+    switch
+        .set_property_checked("active-pad", pad)
+        .map_err(super::encode::property_error)
 }
 
 impl Engine {
@@ -134,6 +221,7 @@ impl Engine {
         gop_probe_outcome: &'static str,
         gop_probe_ms: Option<u64>,
         composition_selection: Option<CompositionSelection>,
+        origin: StartOrigin,
     ) -> Result<Session, EngineError> {
         let ResolvedEncode {
             profile,
@@ -169,16 +257,7 @@ impl Engine {
         let bitrate_property = encoder_bitrate_property(self.platform, video);
         let (realized, pixel_audit) = self.realize_transcode_tail(&tail, profile, video)?;
         let pipeline = realized.pipeline().clone();
-        let encoder = realized
-            .encoder()
-            .ok_or_else(|| EngineError::Internal("realized graph has no encoder".to_string()))?
-            .element()
-            .clone();
-        let appsink = realized
-            .program_sink()
-            .ok_or_else(|| EngineError::Internal("realized graph has no program sink".to_string()))?
-            .element()
-            .clone();
+        let (encoder, appsink) = realized_program_elements(&realized)?;
         drop(realized);
         let mux = pipeline.by_name("mux").ok_or_else(|| {
             EngineError::Internal("realized graph has no program mux".to_string())
@@ -285,6 +364,7 @@ impl Engine {
                     input_mode,
                 };
                 let degraded_causes = self.splice_capture_legs(
+                    origin,
                     &pipeline,
                     &switch,
                     &build,
@@ -329,21 +409,22 @@ impl Engine {
                 )?;
                 legs.push(passive_leg(id.to_string(), pad));
             }
+            let standby_pad =
+                build_standby_leg(&pipeline, &switch, caps, legs.len(), self.platform)?;
+            legs.push(passive_leg(STANDBY_LEG_ID.to_string(), standby_pad));
             let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
             attach_switch_metrics(&switch, &metrics)?;
             let initial_active = plan_initial_active(&legs, params.input_id.as_deref(), &degraded);
             if let Some(ctx) = rebind.as_mut() {
-                ctx.degraded_selected = initial_active.degraded_selected;
+                ctx.degraded_selected = degraded_selected_for_origin(
+                    origin,
+                    legs.iter().any(|leg| leg.is_capture),
+                    initial_active.degraded_selected,
+                );
             }
-            let initial = initial_active.active.unwrap_or_else(|| LEG_A.0.to_string());
-            let initial_pad = legs
-                .iter()
-                .find(|leg| leg.id == initial)
-                .map(|leg| &leg.sink_pad)
-                .ok_or_else(|| EngineError::DeviceNotFound(initial.clone()))?;
-            switch
-                .set_property_checked("active-pad", initial_pad)
-                .map_err(super::encode::property_error)?;
+            let initial =
+                initial_leg_for_origin(origin, rebind.is_some(), &legs, initial_active.active);
+            select_initial_pad(&switch, &legs, &initial)?;
             let switch_engine = initial_switch_engine(&legs, &initial)?;
             (
                 Some(switch),
@@ -359,7 +440,6 @@ impl Engine {
         };
 
         let transport = self.make_transport_unconnected()?;
-        let transport_cfg = self.transport_config(params);
         set_encoder_bitrate(
             &encoder,
             bitrate_property,
@@ -386,18 +466,20 @@ impl Engine {
         // cost) until a WS consumer connects — the server flips `LegControl` then.
         self.attach_built_preview(&pipeline, preview_publisher);
 
-        let is_network = network_leg(intent).is_some();
         let (audio, active_audio) = self.build_program_audio(
             &pipeline,
             &mux,
             params.audio.as_ref(),
-            is_network,
+            network_leg(intent).is_some(),
             audio_backend,
+            origin,
         )?;
 
         preview_encode.report();
         let allocation_router = self.build_allocation_router(&pipeline, &encoder, &out_caps)?;
-        Ok(Session {
+        let session = Session {
+            failover_rate_policy: params.failover_rate_policy.unwrap_or_default(),
+            automatic_failover: None,
             pipeline,
             program_sink: appsink,
             allocation_router,
@@ -407,13 +489,16 @@ impl Engine {
             // Seeded against the freshly realized element, so a restart in the
             // PLAYING-to-first-heartbeat window still reads as a rise.
             encoder_health: EncoderHealth::probe(&encoder),
+            retime: None,
+            duplicated_advanced: false,
+            capture_suspension: None,
             encoder: Some(encoder),
             bitrate_unit,
             bitrate_property,
             legs,
             capture_targets,
             transport,
-            transport_cfg,
+            transport_cfg: self.transport_config(params),
             reconnect: ReconnectEpisode::default(),
             reconnect_request,
             egress,
@@ -450,9 +535,12 @@ impl Engine {
             gop_probe_ms,
             degraded_inputs: degraded,
             rebind,
+            standby_since: None,
+            standby_saved_bounds: None,
             preview_encode,
             pixel_audit,
-        })
+        };
+        Ok(finish_standby_start(session))
     }
 
     fn attach_built_preview(
@@ -506,6 +594,7 @@ impl Engine {
         audio: Option<&AudioConfig>,
         is_network: bool,
         backend: AudioBackend,
+        origin: StartOrigin,
     ) -> Result<(Option<Arc<Mutex<ProgramAudioBranch>>>, Option<String>), EngineError> {
         let plan = resolve_audio_plan(
             audio.and_then(|a| a.mode),
@@ -529,20 +618,30 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
-                let resolved = {
+                let resolved_result = {
                     let registry = self.device_registry_guard();
-                    resolve_audio_device(backend, &device, &registry)?
+                    resolve_audio_device(backend, &device, &registry)
                 };
-                probe_audio_open(backend, resolved.target())
-                    .map_err(|_| audio_device_unavailable(backend, resolved.selection()))?;
+                let missing = resolved_result.is_err()
+                    || resolved_result.as_ref().is_ok_and(|resolved| {
+                        probe_audio_open(backend, resolved.target()).is_err()
+                    });
+                if missing && origin == StartOrigin::Operator {
+                    return Err(audio_device_unavailable(backend, &device));
+                }
+                let resolved = resolved_result
+                    .unwrap_or_else(|_| ResolvedAudioDevice::new(backend, &device, &device));
                 let device_id = audio
                     .and_then(|a| a.device.as_deref())
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
                     .unwrap_or(device.as_str())
                     .to_string();
-                let branch =
-                    attach_device_audio(pipeline, mux, &device_id, &resolved, &enc, delay_ms)?;
+                let branch = if missing {
+                    attach_lost_device_audio(pipeline, mux, &device_id, &resolved, &enc, delay_ms)?
+                } else {
+                    attach_device_audio(pipeline, mux, &device_id, &resolved, &enc, delay_ms)?
+                };
                 let active = branch.active_id();
                 Ok((Some(Arc::new(Mutex::new(branch))), Some(active)))
             }

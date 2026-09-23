@@ -218,6 +218,10 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         crate::engine::CHANGE_CONFIG_WORST_CASE_BOUND_MS,
         crate::engine::CHANGE_CONFIG_ATTEMPT_BOUND_MS,
     );
+    eprintln!(
+        "internal capture transition worst-case transaction bound: {} ms",
+        crate::engine::INTERNAL_TRANSITION_WORST_CASE_BOUND_MS,
+    );
 
     let ping_default = env_u64(
         "CERASTREAM_WATCHDOG_PING_MS",
@@ -262,6 +266,10 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         engine.audio_meter_tick();
         engine.known_good_tick();
         engine.capture_rebind_tick();
+        engine.composition_suspend_tick();
+        engine.passthrough_suspend_tick();
+        engine.rate_adapt_tick();
+        engine.internal_transition_tick(runtime.handle());
         engine.preview_idle_vanish_tick();
         allocator_maintenance.tick(loop_origin.elapsed(), runtime.handle());
         thread::sleep(Duration::from_millis(loop_tick));
