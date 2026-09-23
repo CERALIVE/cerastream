@@ -1205,6 +1205,17 @@ No `config-change` event field or phase, `V1_METHODS` entry, error code, existin
 field, or event topic changes. Prepared bindings version: `2026.9.11` — **not a
 publication receipt**. Publish/tag before a consumer reads the new fields.
 
+**Engine status, 2026-09-23.** The wire shape above is unchanged; two sentences
+in it describe a state that has since passed. The engine now implements standby,
+the three suspension kinds and the opt-in adapt policy, so `advertised_features`
+no longer withholds `capture-standby` and `failover-rate-policy`: both tokens
+are emitted at runtime, and a test asserts them present. The derived
+`INTERNAL_TRANSITION_WORST_CASE_BOUND_MS` is asserted equal to both the
+`change-config` bound and the IPC constant by `engine/tests/internal_transition.rs`.
+Every producer of the `capture` block is host-verified only; the bindings remain
+prepared, not published. Contract per producer:
+[`capture-leg-resilience.md` §9 to §12](../notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
+
 ### 0.20.0 — encoder restart/fault and egress discard observability
 
 `status.active_encode` gains two additive-optional `u64` counters read from the

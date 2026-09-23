@@ -196,8 +196,9 @@ An active passthrough source omitted `capture` altogether; it now reports
 the transcode standby session. No wire shape or operator config event changed.
 
 **2026-09-23 integration supersession.** The historical preparation description
-below records the pure planner stage. The loss paths and the live rebind recovery
-lanes and internal-start/transition paths are now wired; rate adaptation remains unwired.
+below records the pure planner stage. The loss paths, the live rebind recovery
+lanes, the internal-start/transition paths and the opt-in rate adaptation are all
+wired as of this date; §9 to §12 below are the current contract for each.
 The three-phase tick snapshots under `inner`, probes outside it, and commits under
 a session-generation check. Five failed immediate probes schedule retries after
 2/4/8/16/30/30… seconds, rather than abandoning that camera. Only a registry
@@ -217,8 +218,9 @@ leg with another live real camera degrades; the last live real camera enters
 standby. A previously degraded leg is ignored; an unattributable or foreign error
 surfaces. Composition distinguishes primary and secondary faults and suppresses
 secondary fallout after its primary has gone down. Passthrough needs an attributed
-live leg. The planner is not wired into any running path yet: today's only-camera
-bus error still surfaces, and no black standby graph exists at this step.
+live leg. At the pure-planner stage this described, nothing was wired: the
+only-camera bus error still surfaced and no black standby graph existed. That is
+history; §9 records the wired behaviour.
 
 `plan_capture_start` still means an operator start; an origin-aware pure entry
 point plans a standby start only for an internal replacement with no playable
@@ -405,7 +407,7 @@ still be recognised or it would republish the raw error and undo the calm notice
 |---|---|
 | not attributable to a capture leg (encoder, mux, transport, audio) | `Surface` — the generic `CaptureVideoError` is published verbatim, as before |
 | attributable, and ANOTHER capture leg is still live | `Degrade` — teardown + `degraded_inputs` + the §4 calm notice; the raw error is suppressed |
-| attributable, but it is the ONLY live capture leg | `Surface` — the only-source failure is never silently degraded |
+| attributable, but it is the ONLY live capture leg | `Surface` — the only-source failure is never silently degraded. **Superseded 2026-09-23 for transcode switching sessions: see the note directly below.** |
 | attributable to a leg already in `degraded_inputs` | nothing is published — the calm notice is already out |
 
 The always-present test-pattern legs are NOT counted as live capture legs, so the
@@ -413,6 +415,20 @@ last real source dying can never be silently reduced to a colour-bars stream. An
 `Surface` means exactly what it meant before this change: the event is published and
 teardown/restart stays the supervisor's call (ADR-0002) — no new termination
 behaviour is introduced.
+
+**Superseded 2026-09-23 for transcode switching sessions.** The third row above and
+the "supervisor's call" sentence no longer describe what a transcode switching
+session does when its LAST live real camera fails mid-stream. That case is now a
+typed **standby**: the session switches to the always-built black standby leg,
+keeps the SRT stream alive, keeps the lost camera rejoinable, and leaves standby
+the moment any real camera returns. The raw error is not published, no supervisor
+restart is scheduled and no test pattern is promoted. §9 below is the contract.
+The `Surface` row is still exactly right for an error that cannot be attributed to
+any capture leg, and for a genuine compositor-origin refusal in a composition
+session (§8, §11). The operator START contract of §2 is untouched: a start with
+zero playable cameras still fails typed. The policy record is the root workspace's
+OpenSpec change
+[`openspec/changes/capture-failover-resilience/`](https://github.com/CERALIVE/ceralive/blob/master/openspec/changes/capture-failover-resilience/proposal.md).
 
 **Concurrency.** The bus watch runs on its own thread and previously touched no
 engine state. It now holds an `Arc<Mutex<Inner>>` — the SAME lock the run-loop ticks
@@ -422,11 +438,12 @@ in `degraded_inputs` and publishes nothing. The lock covers only the decision,
 teardown and bookkeeping; the notice is published after it is released, matching the
 extract-then-publish shape the ticks already use.
 
-**Known bound (unchanged by this change).** Recovery is governed by §3's existing
-`REBIND_ATTEMPT_BUDGET` (5 probes per device, reset only on a successful rejoin). A
-leg whose device is present but stays unplayable past that budget remains degraded
-for the rest of the session. That bound predates this change and is deliberately left
-alone here; widening it is a separate decision.
+**Known bound (unchanged by this change; superseded 2026-09-23).** Recovery was
+governed by §3's existing `REBIND_ATTEMPT_BUDGET` (5 probes per device, reset only
+on a successful rejoin). A leg whose device was present but stayed unplayable past
+that budget remained degraded for the rest of the session. The five probes are now
+only the FAST lane of a per-device recovery lane that keeps retrying on a slow
+schedule for the whole session; §10 below replaces this paragraph.
 
 **Operator-copy note (CeraUI-side, NOT fixed here).** CeraUI resolves a runtime error's
 user-facing message from its `code` alone (`cerastream-error-mapping.ts` →
@@ -588,11 +605,28 @@ non-vacuity control proving the allowance swallows nothing else). No board ran t
 
 ## Non-goals (explicit)
 
+These were the non-goals of the original decision (Todo 35) and its §5 to §8
+amendments. Several are **amended 2026-09-23** by the capture-failover effort
+(§9 to §12); each amendment is inline so the original scope stays readable.
+
 - **No new mixer features.** The `fallbackswitch` semantics, the switch engine,
   and pattern-fill behavior are untouched; degrade reuses the existing fallback,
   it does not add compositing, PiP, or any new switch mode.
+  **Amended 2026-09-23:** the switch engine and `fallbackswitch` are still
+  untouched, but three additions sit on top of them. A transcode switching
+  session always builds one passive BLACK standby leg beside `a`/`b` (§9); a
+  composition session always builds an in-graph black floor behind the
+  compositor's primary pad (§11); and composition can SUSPEND to a
+  secondary-only switching session and RESUME to PiP (§11). None of these is a
+  new switch mode an operator can select; all three are internal legs or
+  transitions the engine drives itself.
 - **No change to the only-source-missing failure semantics.** A single missing
   source still yields the typed start error.
+  **Amended 2026-09-23:** still true of an operator START (`StartOrigin::Operator`,
+  §2). No longer true MID-STREAM: losing the last live camera in a transcode
+  switching session enters standby instead of surfacing (§9), and an INTERNAL
+  start with zero playable cameras admits the standby leg instead of failing
+  (§11, the safe harbor).
 - **No physical mid-stream signal-return verification here.** Board QA proves the
   DEGRADED-START software behavior (health degraded-not-dead with a second live
   leg). Plugging a real signal back in mid-stream to confirm the physical rejoin
@@ -602,8 +636,18 @@ non-vacuity control proving the allowance swallows nothing else). No board ran t
   "degraded" from "capture fault" in the operator's toast is a CeraUI-side change.
 - **No change to the rebind attempt budget (§6).** A leg that stays unplayable past
   `REBIND_ATTEMPT_BUDGET` is still left degraded for the session.
+  **Superseded 2026-09-23:** `REBIND_ATTEMPT_BUDGET` is now the fast lane only.
+  After it is spent the device moves to a slow lane (2/4/8/16/30/30… s) and is
+  retried for the rest of the session; a genuine physical re-add resets the lane
+  (§10). Nothing is left permanently degraded any more.
 - **No schema/bindings change.** Degraded state rides existing events; the richer
   `degraded_inputs` field is deferred (see Decision §4).
+  **Amended 2026-09-23 (schema `0.21.0`):** the deferred field has landed, as
+  `active_encode.capture.degraded_inputs[]` inside the additive capture status
+  block (§12 and [`schema.md` 0.21.0](../adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes)).
+  Still field-additive on an existing event; the engine advertises
+  `capture-standby` and `failover-rate-policy` at runtime. Bindings `2026.9.11`
+  are prepared, not published.
   **Amended 2026-09-01:** still true of the degrade MECHANISM, no longer true of the
   wire. Schema `0.12.0` adds the optional `capture_cause` on the existing event and
   `error.data.capture_causes[]` on the existing start rejection (§1 amendment). Both
@@ -675,4 +719,389 @@ one error per leg plus the compositor's own.
   `capture_video_error` notice; no new event topic, method or `ProcessErrorCode`.
 - **No change to the rebind attempt budget.** Recovery past the budget still
   depends on the existing `V4L2_EVENT_SOURCE_CHANGE` reset in `source_change.rs`.
+  **Superseded 2026-09-23** by the slow lane of §10; the source-change reset is
+  still honoured, it is simply no longer the only way back.
 - **No change to the only-source or non-composition dispositions.**
+  **Superseded 2026-09-23** for the only-source case by §9, and for the
+  composition primary by the floor and suspend of §11. The `CompositionFault`
+  latch of this section is still what a genuine compositor-origin refusal takes.
+
+## §9 Standby — the last camera never stops the picture
+
+**Recorded 2026-09-23. Host-verified; no board has run it.**
+
+§6's third table row surfaced the only live camera's failure and left teardown to
+the supervisor; that row is superseded for transcode switching sessions by this
+section. A live broadcast does not want that answer: a raw error, a restart
+into Idle, or a silent switch to colour bars are all worse than a black frame that
+keeps the stream and its recording alive while the camera comes back. Every
+mid-stream loss of the last real camera in a transcode switching session is now
+ONE outcome, standby, whichever trigger reported it.
+
+### The standby leg
+
+`build_transcode_session` always builds a third passive leg beside the synthetic
+`a`/`b` legs (`engine/build.rs::build_standby_leg`, id `STANDBY_LEG_ID =
+"standby"`). It is black, not a pattern, and it goes through the same
+`pipeline::build_leg` path the synthetic legs use, so it inherits their
+pipeline-clock timestamping and their explicit `bt709` colorimetry for free. It
+is linked and pre-rolled like every other leg, and it is invisible: it is never a
+switch target (`session_switch.rs::switchable_leg` refuses it before any pad
+check, so a `switch-input` to it answers the same refusal as an unknown id), it is
+never ranked as a failover candidate (`rank_failover_candidates` orders it last
+and behind every real camera), and it never counts as a live capture leg.
+
+Composition sessions build no standby leg; their floor is §11's. Passthrough
+sessions have no `legs` at all, so standby is structurally unreachable there
+until §11's passthrough suspend turns the session into a transcode one.
+
+### One loss policy
+
+`capture_resilience/loss_policy.rs::plan_capture_loss` is the single pure
+classifier for every mid-stream loss trigger: a post-splice bus error (§6), a
+registry vanish (§3) and an HDMI-RX `SOURCE_CHANGE` (Consequence). It answers
+from the session shape and the live-leg set:
+
+| Trigger on a transcode switching session | Disposition |
+|---|---|
+| attributable leg, another real camera still live | `Degrade` (unchanged from §6) |
+| attributable leg, it was the LAST live real camera | `Standby` |
+| attributable to a leg already degraded | `AlreadyDegraded`, nothing published |
+| unattributable, or a foreign leg id | `Surface`, the raw error, unchanged |
+
+Composition answers `CompositionPrimaryLost` / `CompositionSecondaryLost` and
+suppresses secondary fallout once its primary is down (§8's episode latch);
+passthrough answers `PassthroughSourceLost` only for its own attributed input.
+`bus_error.rs` routes the non-composition arm with the real session shape and the
+real active id now, which is what made `PassthroughSourceLost` reachable at all.
+
+`Session::enter_standby` is the one writer for the standby outcome: it degrades
+the leg (so the id stays in `degraded_inputs` and stays rejoinable), moves the
+switch to the standby leg through the same pad-plus-FSM admission every automatic
+selection uses, records `standby_since`, and publishes exactly one
+`capture_video_error` notice whose reason names standby. Capture status
+(`capture_state.rs`) reports `state: standby`, `standby_since_ms`, no
+`active_source` and the degraded roster.
+
+### Bitrate floor
+
+A black frame encodes to almost nothing, and a balancer that sees an empty send
+buffer would ramp the encoder to its ceiling for nobody. `bitrate_bounds.rs`
+saves the live bounds on standby entry and clamps the ceiling to
+`STANDBY_BITRATE_FLOOR_KBPS` (300 kbps); a `reload-config` that lands while in
+standby updates the SAVED pair, and standby exit restores whichever pair is
+current. The stream stays connected at a rate the bond can hold trivially.
+
+### Leaving standby
+
+Standby ends the moment any real camera rejoins: the ordinary §3 rejoin commits
+the returning leg, the ranked selector promotes it, the bounds are restored and
+status reports `normal` or `degraded` again. Unlike §10's re-promotion dwell,
+standby exit is IMMEDIATE, because there is no other real camera whose picture a
+premature switch could disturb.
+
+### What is proven, and what is not
+
+- **Host-verified.** `engine/tests/capture_failover.rs` pins the leg's presence
+  and invisibility, the standby outcome for each of the three triggers (bus
+  error, vanish, HDMI source change on the last leg), the bitrate floor and its
+  restore, composition building no standby leg, and standby exit on rejoin.
+  `engine/tests/capture_failover_matrix.rs` drives the same outcomes through a
+  real `fallbackswitch` graph with a production `appsink` and asserts the frame
+  counter keeps advancing on the standby leg, that `config-change` is never
+  published, and that watchdog health holds. An all-links-down row proves the
+  in-graph standby switch needs no transport reconnect or rebuild.
+- **Board-verified: nothing.** No RK3588 board was reachable during this work
+  (`CERALIVE_BOARD_ENV_DIR` unset, no board contacted). A real USB or HDMI loss
+  on a live SRT session, the receiver-side continuity check, and the black-frame
+  luma check are todo 17's R-B/R-C rows and are OWED. Nothing here is a claim
+  about a physical camera, the MPP encoder's behaviour on a black source, or the
+  bond.
+
+## §10 Recovery lanes
+
+**Recorded 2026-09-23. Host-verified with a fake clock; no board has run it.**
+
+§6's known bound left a device that stayed unplayable past five probes degraded
+for the whole session. §3's budget reset only on a successful rejoin, so a camera
+that was slow to come back, or came back after a long swap, was gone until the
+operator restarted the stream. `capture_resilience/recovery_lanes.rs` is the pure
+policy that replaces the budget; `capture_rebind.rs` wires it into the existing
+three-phase tick (snapshot under `inner`, probe unlocked, commit under a
+session-generation check, F6).
+
+### Two lanes per device
+
+`CaptureRebindCtx.lanes: HashMap<String, RecoveryLane>` replaces the old attempt
+counter, keyed on the device's stable identity (falling back to the discovered
+id). A lane starts FAST: the five immediate probes of `REBIND_ATTEMPT_BUDGET`,
+one per tick, are unchanged. The fifth failure schedules the first SLOW probe two
+seconds out; later failures walk `SLOW_LANE_BACKOFF_MS = [2000, 4000, 8000,
+16000, 30000]` and then repeat at 30 s for the rest of the session. A device is
+never abandoned.
+
+### Only a genuine add resets a lane
+
+A lane resets on a registry ABSENT→PRESENT edge, computed by diffing the raw
+committed registry against `previous_present` each tick (seeded from the start
+routes, and deliberately NOT the libuvc held-device union, so the first normal
+tick cannot look like a hotplug and refill an exhausted lane). Two adds are
+ignored as self-caused: an add within `SELF_CAUSED_ADD_WINDOW_MS` (3000 ms) of
+our own leg teardown, and an add within that window of our own throwaway
+pre-flight probe's release. `libuvch264src` detaches `uvcvideo` and the node
+returns when the element lets go (§7), so a returning node after our own release
+is not evidence of a physical replug. `last_self_release` is recorded at both
+release sites; an add exactly at the window's edge is genuine, an add with a
+future release timestamp is not.
+
+Anti-livelock, measured on the fake clock: a self-caused remove/re-add cycle
+repeating every slow-lane interval produced exactly 10 probes in 60 simulated
+seconds (0×5 fast, then 2, 6, 14, 30, 60 s), with the next slow deadline at 90 s.
+The budget never refilled on our own churn. The matrix's 60-second flap row is
+the other bound: a GENUINE physical add every other second resets its lane each
+time, so that row is bounded by the 31 physical-add opportunities, not by the
+self-release schedule.
+
+### Dedupe and re-promotion dwell
+
+Rejoin routes that resolve to the same present device produce one job
+(`dedupe_rejoins`), so a renumbered device with two stale routes is probed once.
+An old renumbered route is retained in `degraded_inputs` through its probe and
+cleared only at a successful commit; clearing it first meant a failed probe could
+never be planned again.
+
+The operator's intended camera is re-promoted only after `REPROMOTE_DWELL_MS`
+(3000 ms) of continuous stability since its commit, checked every tick, while
+another real camera is carrying the picture. A further degrade of that camera
+restarts the dwell. Standby exit (§9) is exempt: there is nothing to protect.
+
+### What is proven, and what is not
+
+- **Host-verified.** `engine/tests/capture_resilience.rs` and
+  `engine/tests/capture_failover.rs` drive the lanes through the production tick
+  with an injected `test_clock` seam (`Option<Arc<dyn Fn() -> Instant>>`, `None`
+  is `Instant::now()` in production): the 0/2/4/8/16/30 schedule, the
+  self-release window on both release sites, the raw-registry diff, dedupe on a
+  present id, the dwell before general re-promotion and the immediate standby
+  exit. The 60-second churn count above is a test assertion, not an estimate.
+- **Board-verified: nothing.** The self-release window is sized from the libuvc
+  timing recorded in §7 and DELIVERABLE MODES (0.4 to 2.0 s node absence), not
+  re-measured here. Whether a real replug, an HDMI unbind/bind or a flapping
+  `authorized` toggle behaves like the fake clock says is todo 17's R-A/R-H rows,
+  OWED.
+
+## §11 Internal transitions and suspensions
+
+**Recorded 2026-09-23. Host-verified; no board has run it.**
+
+Standby (§9) keeps the picture alive without rebuilding anything. Three loss
+shapes cannot be answered inside the running graph: a composition whose primary
+is gone, a passthrough session whose only source is gone, and (opt-in) a backup
+camera whose real mode is far below the session's. Each is answered by an
+INTERNAL TRANSITION: the engine replaces its own session under the same
+`lifecycle` lock an operator `change-config` takes, with a projection derived
+from operator intent, and never on the operator's behalf. The top of this note
+("Capture-failover internal transaction") records the transaction's mechanics
+and the intent/projection separation; this section records what each producer
+asks it for.
+
+### The transaction, in one paragraph
+
+`engine/internal_transition.rs` claims the same `change_in_flight` flag as
+`change-config`, takes `lifecycle`, tears the outgoing session down through the
+retained retirement path, and makes ONE outcome-gated start attempt at the
+projection. On failure it retires that candidate and makes ONE more attempt at the
+standby-only safe harbor (`intent.rs::standby_only_projection`: the operator's
+codec, rate, audio and transport, no capture source, the black standby leg
+selected, never synthetic `a`/`b`). If even that cannot be admitted or gated it
+publishes ONE honest Idle plus one typed `capture_video_error` notice. `stop` and
+`shutdown` set `transition_cancel` BEFORE waiting on `lifecycle`; the task checks
+it only at phase boundaries and never races a timeout against a half-built
+GStreamer start. The worst case, three 5 s teardowns plus two 25 s start-and-gate
+sequences, is `INTERNAL_TRANSITION_WORST_CASE_BOUND_MS = 65_000`, asserted equal
+to the `change-config` bound and the IPC constant. It publishes capture
+`transition` status, never a `config-change` event, never a KnownGood proposal,
+and never a capture-geometry write.
+
+### Composition: black floor, then suspend, then resume
+
+Composition has no standby leg. `composition/build.rs::composition_floor_black_leg_spec`
+builds an in-graph black floor behind the compositor's primary pad, so the
+`rgacompositor` always has a `sink_0` frame and §8's aggregator cascade never
+starts. A vanish or an attributed primary-leg bus error records the floor active
+(`capture_rebind.rs::fault_composition_floor`, a sibling of §8's
+`fault_composition`, which is untouched and still what a genuine compositor-origin
+refusal takes). The stream never stops; the picture is black with the PiP
+overlay for `COMPOSITION_SUSPEND_GRACE_MS` (2000 ms). If the primary has not
+rejoined by then, `composition_suspend.rs` requests an internal `Suspend`: a
+switching transcode session on the secondary alone, full-frame. Capture status
+reports `suspension.kind = composition_primary_absent` with `since_ms` and
+`resume_attempts`.
+
+The primary's identity for resume purposes is `IntentState.intended.input_id`, the
+operator's explicit primary at composition start. When that device is committed
+and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell), `Resume` requests
+the original composition. A resume that fails takes the safe harbor and is
+followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice is
+published and the session stays suspended on the secondary. A primary the operator
+never named (auto-resolved) can be suspended but not resumed; that is recorded as
+a limit, not hidden. Losing only the SECONDARY still degrades it alone and now
+reports `degraded`, not `normal` (a matrix finding).
+
+### Passthrough: suspend to transcode standby, resume the same input
+
+Passthrough elements carry `passthrough:<input_id>:<n>` names (mux and appsink do
+not), so a source failure is attributable. An attributed error on the session's
+actual input queues an internal `Suspend` whose projection keeps codec, geometry,
+rate, audio and transport, sets `video_passthrough` to off and materializes the
+real input id if the operator had selected Auto. That start's ordinary
+zero-playable path admits the black standby leg (`StartOrigin::Internal`), so the
+stream continues black rather than dying. Capture status reports
+`suspension.kind = passthrough_source_absent`.
+
+`passthrough_suspend.rs` watches the transcode session's rebind clock: the SAME
+input committed for `RESUME_STABLE_DWELL_MS` requests `Resume` with the original
+passthrough policy. A resume is judged on the REALIZED mode after `start_locked`,
+before the outcome gate: an Auto request that resolves to transcode is a
+successful start but a failed resume, exactly like a force-mode GOP refusal.
+Three failed resumes end in one notice with the transcode session left suspended.
+An active, healthy passthrough session reports `normal` with its input id (a
+matrix finding; it reported no capture block before).
+
+### Adapt and Restore
+
+`rate_adapt.rs` is the third producer and is opt-in (§12 for the policy). It
+requests `Adapt` at the backup's real mode and `Restore` with the ENTIRE original
+operator request; both ride the same transaction, and a failed restore takes the
+safe harbor, re-establishes the backup projection and retries at most three
+times.
+
+### Honest Idle
+
+Every terminal branch of the transaction publishes Idle exactly once and restores
+the persisted audio backend explicitly, rather than relying on `stop_locked`'s
+early return when the session is already gone. A cancellation after a committed
+start never publishes Idle while that session still owns capture. A transition
+that cannot even reach the safe harbor tells the operator so with a typed notice;
+it does not spin.
+
+### What is proven, and what is not
+
+- **Host-verified.** `engine/tests/internal_transition.rs` (17 tests) pins the
+  claim ordering, the single un-timed start attempt, cancellation only at phase
+  boundaries, `inner` never held across an await, exactly one Idle per terminal
+  exit, no `config-change` ever, the intent/projection separation across a
+  reverted and an applied operator change, and the safe harbor selecting the
+  black leg. `engine/tests/composition_suspend.rs`, `passthrough_suspend.rs` and
+  `rate_adapt.rs` pin each producer's request, dwell, attempt cap and exhaustion
+  notice. The matrix drives composition through a host `fallbackswitch` standing
+  in for the compositor with a real black source on its floor, and passthrough
+  through a host-encoded H.264 source. `git diff` against the pre-effort
+  `config_change.rs` test file is empty: the operator transaction's own
+  regression suite is byte-unchanged.
+- **Board-verified: nothing.** `rgacompositor` and `rgaconvert` are not installed
+  on this host, so the floor's real `rgaconvert` leg has never been realized
+  (the realizer substitutes `videoconvert` only under `#[cfg(test)]` when the
+  factory is absent), and no real HDMI primary loss has crossed the floor into a
+  suspend. Todo 17's R-F row (start, floor, rejoin) is OWED, and its floor
+  decision rule (revert the floor commit alone if R-F fails or cannot run) is
+  recorded in the plan, not pre-empted here. The passthrough rows never opened a
+  real USB camera. Nothing here claims a physical camera swap, a real
+  `rgacompositor` refusal, or the encoder's behaviour across a live session
+  replacement.
+
+## §12 Backup source modes and retime reporting
+
+**Recorded 2026-09-23. Host-verified; no board has run it.**
+
+A backup camera is rarely the same camera. The session may be 2160p59.94 on
+HDMI while the only other real source is a 1080p30 webcam. Before this effort the
+backup leg asked its source for the session mode, refused `not-negotiated`, and
+was never available when it mattered (the composition secondary case is the
+board-measured instance: "THE SECONDARY'S SESSION RATE IS A CEILING, NOT A
+PIN"). Three pieces make a backup honest.
+
+### The source-mode ceiling applies to every backup leg
+
+`capture/source_mode.rs::resolve_source_mode` is the pure classifier: from the
+selected media family's cached `CapsEntry` ladder it picks the highest advertised
+rate at a chosen geometry and the highest advertised geometry no larger than the
+session's, answering `Native`, `Retimed`, `Rescaled`, `RetimedRescaled` or
+`Unusable`. A width-list structure that cannot spell its width keeps the session
+geometry at the known height and is judged device-wide for rate; a genuinely
+1080p-max ladder selects 1080p under a 2160p session; missing evidence keeps the
+session values so the existing refusal stays visible. `CaptureLegBuild::per_device`
+applies BOTH axes to every NON-selected capture leg at start and at rejoin
+(`capture_rebind.rs` recomputes the verdict from the freshly returned device and
+carries it through the unlocked probe into the generation-fenced commit). The
+SELECTED leg's overrides are never touched, so the honest refusal for a camera
+that cannot do what the operator asked survives; its `source_mode` reports the
+session mode as `Native` only if its ladder can reach it, else `Unusable`.
+`Leg.source_mode` is `None` for synthetic, network and composition legs. RK3588
+HDMI-RX is judged from queried DV timings, not `SourceSpec` caps.
+
+### Ranked failover, synthetic excluded
+
+`Session::select_failover_leg` (`session_switch.rs`) replaces the old
+`legs.first()` when the active leg is lost. `rank_failover_candidates` orders
+real capture legs by operator intent first, then `Native` mode, then descending
+source fps, then discovery order; synthetic and network legs are excluded while
+any real camera remains, and the standby leg is always last. An `Unusable` class
+is cached capability evidence, not proof of live failure, so an `Unusable` leg
+that made it into the live list is still ranked. With no real candidate the
+fallback tier selects `STANDBY_LEG_ID` (§9), never `a`/`b`.
+
+### Retime counters
+
+A retimed backup means the session's `videorate` is duplicating frames. That is
+now reported rather than inferred: `retime_watch.rs::read_retime_counters` reads
+the active capture leg's `videorate` `in`/`out`/`drop`/`duplicate` properties
+with the same checked read `encoder_health.rs` uses (name, `u64` type, READABLE;
+a missing counter makes the whole sample absent, never a fabricated zero).
+`Session::observe_retime` runs inside `liveness_status_tick`'s existing `inner`
+lock beside the encoder-health read; `duplicated_advanced` compares against the
+previous sample and is false until two polls exist. Status carries
+`active_source: {input_id, width, height, framerate, retimed, rescaled}` and
+`retime: {in, out, drop, duplicate}`; switch targets carry `source_width`,
+`source_height` and `source_framerate`. Absent means unknown, not native.
+
+### `failover_rate_policy`
+
+`start.failover_rate_policy` defaults to `retime`: the backup stays on the
+existing `videorate`/scaling path and nothing rebuilds; the receiver keeps seeing
+the session's mode with duplicated frames. `adapt` is opt-in and is `rate_adapt.rs`'s
+producer (§11): an AUTOMATICALLY selected backup (the successful automatic
+pad-actuation site records `(id, Instant)`; an operator `switch-input` writes
+`rebind.operator_active` and never that record) of `Retimed`/`Rescaled`/
+`RetimedRescaled` class, whose real mode does not exceed the operator's ceilings,
+held for `ADAPT_DWELL_MS` (5000 ms) of continuous dwell, requests `Adapt` at its
+real mode. A changed actuation instant or class restarts the dwell. Operator
+intent is unchanged and status reports `suspension.kind = rate_adapted`. The
+adapted session retains the missing intended camera's stable identity and rejoin
+route (`preserve_intended_route`) so its return can be seen; a stable
+three-second return requests `Restore` with the whole original request.
+`reload-config` changes the policy immediately, including while idle;
+`change-config` merges onto intent and stores the policy only after an applied
+transaction. Composition reports the stored policy and never adapts: its fixed
+pair has no ranked backup pool.
+
+### What is proven, and what is not
+
+- **Host-verified.** `capture/source_mode.rs`'s inline tests and
+  `engine/tests/composition.rs` pin the mode matrix including the BRIO
+  width-list case and the 1080p-only case, on the effective source capsfilter
+  and not only the classifier verdict; `engine/tests/capture_failover.rs` pins per-device application at start
+  and rejoin, the untouched selected leg, ranked capture-over-synthetic and the
+  standby last resort; `engine/tests/retime_watch.rs` runs a real `videotestsrc
+  → videorate` 30→60 pipeline to EOS and reads positive duplicates off the real
+  element, plus a counterless GLib subclass for the absent case;
+  `engine/tests/rate_adapt.rs` pins the automatic-versus-operator distinction
+  (an explicit mutation removing the exclusion turned the no-adapt test red),
+  the dwell reset, the retained rejoin route and the restore path. Both feature
+  tokens are asserted present in the advertised set.
+- **Board-verified: nothing.** The classifier's BRIO behaviour is derived from
+  the ladder recorded in the earlier composition-secondary board drill, not
+  re-measured. Whether a real 59.94 HDMI session fails over to a 30 fps BRIO
+  with `retimed: true` and an increasing `retime.duplicate` while the receiver
+  still sees 59.94, and whether `adapt` then rebuilds within its bound and
+  restores after the dwell, are todo 17's R-D/R-E rows, OWED.
