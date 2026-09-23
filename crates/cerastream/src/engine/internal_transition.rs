@@ -110,10 +110,6 @@ impl Engine {
     /// ONLY stores `pending` (latest-wins) — no execution, no lock ordering
     /// beyond `inner` itself, so it is safe to call from any context, including
     /// one that already holds `inner`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "capture-loss producers arrive in todos 11-13")
-    )]
     pub(crate) fn request_internal_transition(
         inner: &mut super::Inner,
         kind: TransitionKind,

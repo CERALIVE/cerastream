@@ -81,6 +81,7 @@ mod capture_state;
 mod catchup;
 mod change_policy;
 mod composition;
+mod composition_suspend;
 mod config_change;
 mod converter_preflight;
 mod devices;
@@ -1201,6 +1202,13 @@ mod config_change_tests;
 #[cfg(test)]
 #[path = "engine/tests/composition.rs"]
 mod composition_tests;
+
+/// Todo 11b — composition suspend/resume: the grace-then-suspend,
+/// stable-dwell-then-resume, max-attempts-then-stay-suspended state machine
+/// riding todo 10's internal-transition primitive.
+#[cfg(test)]
+#[path = "engine/tests/composition_suspend.rs"]
+mod composition_suspend_tests;
 
 /// `hdmirx.setEdidProfile` — the write/verify/persist transaction over a fake
 /// receiver, both independent capture-active refusals, restore-on-verify-failure,

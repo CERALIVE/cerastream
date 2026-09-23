@@ -130,10 +130,6 @@ impl IntentState {
     }
 
     /// Latest-wins internal-transition request.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "capture-loss producers arrive in todos 11-13")
-    )]
     pub(crate) fn set_pending(&mut self, kind: TransitionKind, projection: StartParams) {
         self.pending = Some(InternalRequest { kind, projection });
     }

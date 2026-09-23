@@ -76,7 +76,13 @@ impl Session {
             encoder_restarts: health.map(|h| h.restarts),
             kernel_faults: health.and_then(|h| h.kernel_faults),
             skip_to_live: Some(self.egress.ring.stats().skip_to_live),
-            capture: self.capture_status(),
+            // `capture_status` (switching sessions) explicitly excludes
+            // composition; `composition_capture_status` (todo 11) is its
+            // sibling. At most one of the two is ever `Some` for a given
+            // session mode.
+            capture: self
+                .capture_status()
+                .or_else(|| self.composition_capture_status()),
         }
     }
 

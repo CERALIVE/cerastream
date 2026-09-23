@@ -836,6 +836,47 @@ fn composition_stays_offered_while_an_active_session_has_a_degraded_secondary() 
 }
 
 #[test]
+fn composition_capture_status_is_degraded_only_while_the_floor_is_active() {
+    // Given a composition session, its own `capture` block (todo 11) —
+    // `capture_state.rs`'s `capture_status` reports nothing for composition,
+    // by design, so this is what reaches `active_encode.capture` instead
+    // (`reporting.rs`'s `capture_status().or_else(composition_capture_status)`).
+    gstreamer::init().expect("GStreamer initializes");
+    let mut session = super::Session::fake(Arc::new(StubTransport));
+    session.mode = super::SessionMode::Composition;
+    session.composition = Some(super::composition::CompositionSession::new(
+        gstreamer::ElementFactory::make("identity")
+            .build()
+            .expect("stand-in compositor"),
+        "/dev/video0".to_string(),
+        composition("/dev/video1", CompositionLayout::PipTopRight),
+    ));
+
+    // When the floor is inactive, then the composition block reports Normal,
+    assert_eq!(
+        session
+            .composition_capture_status()
+            .expect("composition capture block")
+            .state,
+        cerastream_ipc::events::CaptureState::Normal
+    );
+
+    // and once the primary loss latches the floor active, it reports Degraded.
+    session
+        .composition
+        .as_mut()
+        .expect("composition")
+        .mark_floor_active(Instant::now());
+    assert_eq!(
+        session
+            .composition_capture_status()
+            .expect("composition capture block")
+            .state,
+        cerastream_ipc::events::CaptureState::Degraded
+    );
+}
+
+#[test]
 fn composition_capture_causes_keep_the_exact_hyphenated_wire_tokens() {
     assert_eq!(
         serde_json::to_value(CaptureCause::CompositionUnsupported).expect("serialize"),

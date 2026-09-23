@@ -141,6 +141,12 @@ impl CompositionSession {
         self.floor_active_since.is_some()
     }
 
+    /// When the floor became active, for `composition_suspend`'s grace timer.
+    /// `None` while the floor is inactive.
+    pub(super) const fn floor_active_since(&self) -> Option<Instant> {
+        self.floor_active_since
+    }
+
     pub(super) fn mark_floor_active(&mut self, since: Instant) {
         self.floor_active_since = Some(since);
     }
@@ -347,6 +353,57 @@ pub(crate) fn validate_request_with(
             .ok_or_else(|| secondary_unavailable(&config.secondary_input_id))?,
     };
     Ok(CompositionSelection { primary, secondary })
+}
+
+impl super::Session {
+    /// Composition sessions' own `capture` block (todo 11): `capture_state.rs`'s
+    /// `Session::capture_status` explicitly excludes composition sessions
+    /// ("todos 11/12 give them their own" — see its doc comment), and this is
+    /// composition's: `Degraded` while the in-graph black floor is standing in
+    /// for the primary, `Normal` otherwise. Composition never reports
+    /// `CaptureState::Standby` here — a session with BOTH cameras lost has
+    /// already been rebuilt into an ordinary (non-composition) session by
+    /// `composition_suspend`'s Suspend transition by the time that would apply,
+    /// so this function's caller sees `composition: None` and falls through to
+    /// the ordinary `capture_status` instead.
+    pub(super) fn composition_capture_status(
+        &self,
+    ) -> Option<cerastream_ipc::events::CaptureStatus> {
+        use cerastream_ipc::events::{
+            CaptureState, CaptureStatus, DegradedInput, FailoverRatePolicy,
+        };
+        let composition = self.composition.as_ref()?;
+        let state = if composition.is_floor_active() {
+            CaptureState::Degraded
+        } else {
+            CaptureState::Normal
+        };
+        let live_inputs = self
+            .legs
+            .iter()
+            .filter(|leg| leg.is_capture)
+            .map(|leg| leg.id.clone())
+            .collect();
+        let degraded_inputs = self
+            .degraded_inputs
+            .iter()
+            .map(|id| DegradedInput {
+                input_id: id.clone(),
+                cause: None,
+            })
+            .collect();
+        Some(CaptureStatus {
+            state,
+            live_inputs,
+            degraded_inputs,
+            standby_since_ms: None,
+            suspension: None,
+            transition: None,
+            active_source: None,
+            retime: None,
+            failover_rate_policy: FailoverRatePolicy::Retime,
+        })
+    }
 }
 
 pub(super) fn secondary_unavailable(input_id: &str) -> EngineError {
