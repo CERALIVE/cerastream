@@ -211,6 +211,16 @@ impl Session {
     /// not a device-vanish event), so nothing else in this tick could ever see it
     /// as torn down. Surfacing the error instead left it in exactly the untracked
     /// limbo this module exists to abolish.
+    ///
+    /// Unchanged by todo 11 — this is `bus_error.rs`'s shared
+    /// `BusErrorDisposition::CompositionFault` handler, covering both a
+    /// primary-leg bus error AND a genuine compositor-origin refusal, and both
+    /// still need the cascade-suppression + rebuild-on-rejoin pair
+    /// ([`Self::resume_composition`]'s `is_down()` branch) exactly as todo 7/8
+    /// left it. [`Self::fault_composition_floor`] is the todo-11 sibling used
+    /// ONLY by the hotplug-vanish trigger below, which is a DIFFERENT signal (the
+    /// floor's `fallbackswitch` has, by construction, already reacted before this
+    /// runs — see that function's doc).
     fn fault_composition(&mut self, reason: &str) -> Option<Event> {
         let primary = self.composition.as_mut().map(|composition| {
             composition.mark_down();
@@ -224,25 +234,65 @@ impl Session {
         ))
     }
 
-    /// The composition primary rejoined: clear the latch and queue the secondary
-    /// for rebuild.
+    /// Todo 11's floor-aware sibling of [`Self::fault_composition`], used ONLY
+    /// by the [`LossDisposition::CompositionPrimaryLost`] hotplug-vanish
+    /// trigger: the in-graph black floor's `fallbackswitch`
+    /// (`composition/build.rs`) has ALREADY moved to its black pad by the time
+    /// this runs — that is what its `auto-switch=true` buys — so the compositor
+    /// keeps receiving frames and never refuses one. This records the floor as
+    /// ACTIVE rather than latching [`CompositionSession::mark_down`]: the
+    /// secondary rebuild [`Self::resume_composition`] performs for a genuine
+    /// compositor refusal exists to clear a GstAggregator flush the floor's
+    /// presence prevents for THIS trigger, so it must take the floor's own,
+    /// separate branch there instead.
+    fn fault_composition_floor(&mut self, reason: &str) -> Option<Event> {
+        let primary = self.composition.as_mut().map(|composition| {
+            composition.mark_floor_active(Instant::now());
+            composition.primary_input_id.clone()
+        })?;
+        self.degrade_capture_leg(&primary);
+        Some(capture_degraded_notice(
+            &primary,
+            &format!("composition primary lost: {reason}"),
+            None,
+        ))
+    }
+
+    /// The composition primary rejoined: clear whichever latch was active and,
+    /// only on the compositor-actually-refused path, queue the secondary for
+    /// rebuild.
     ///
-    /// The secondary is rebuilt even though it never failed. Its aggregator pad is
-    /// still latched at `NOT_NEGOTIATED` — only a freshly requested pad or a
-    /// `STREAM_START` clears one (gstaggregator.c:1965-1985) — and its own source
-    /// task already stopped on that flow return, so without a rebuild the
-    /// composition re-refuses the very next frame. It is degraded SILENTLY: this
-    /// is part of the primary's recovery, not an independent capture failure.
+    /// Todo 11 adds a FIRST branch and leaves the rest verbatim:
+    ///
+    /// - **The floor was active** (`fault_composition_floor`, the hotplug-vanish
+    ///   trigger): the `fallbackswitch` moves back to the primary on its first
+    ///   buffer by itself, and the compositor never flushed the secondary's
+    ///   aggregator pad, so there is nothing to rebuild — clear the floor and
+    ///   return.
+    /// - **The compositor genuinely refused** (`is_down()`, preserved verbatim
+    ///   from todo 7/8): its aggregator pad is still latched at
+    ///   `NOT_NEGOTIATED` — only a freshly requested pad or a `STREAM_START`
+    ///   clears one (gstaggregator.c:1965-1985) — and its own source task
+    ///   already stopped on that flow return, so without a rebuild the
+    ///   composition re-refuses the very next frame. It is degraded SILENTLY:
+    ///   this is part of the primary's recovery, not an independent capture
+    ///   failure.
     fn resume_composition(&mut self, rejoined: &str) {
-        let secondary = match self.composition.as_mut() {
-            Some(composition)
-                if composition.is_down() && composition.primary_input_id == rejoined =>
-            {
-                composition.mark_up();
-                composition.secondary_input_id.clone()
-            }
-            _ => return,
+        let Some(composition) = self.composition.as_mut() else {
+            return;
         };
+        if composition.primary_input_id != rejoined {
+            return;
+        }
+        if composition.is_floor_active() {
+            composition.mark_floor_inactive();
+            return;
+        }
+        if !composition.is_down() {
+            return;
+        }
+        composition.mark_up();
+        let secondary = composition.secondary_input_id.clone();
         if self.legs.iter().any(|leg| leg.id == secondary) {
             self.degrade_capture_leg(&secondary);
             if let Some(ctx) = self.rebind.as_mut() {
@@ -558,7 +608,9 @@ impl Engine {
                 if disposition == LossDisposition::EnterStandby {
                     notices.push(session.enter_standby(id, None));
                 } else if disposition == LossDisposition::CompositionPrimaryLost {
-                    if let Some(event) = session.fault_composition("device vanished mid-stream") {
+                    if let Some(event) =
+                        session.fault_composition_floor("device vanished mid-stream")
+                    {
                         notices.push(event);
                     }
                 } else {
