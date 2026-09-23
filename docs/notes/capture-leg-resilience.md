@@ -172,6 +172,29 @@ strips an unknown optional sibling. Never parse the human message for a cause.
 
 ### Capture-failover policy preparation [PARTIAL]
 
+**2026-09-23 host matrix follow-up [PARTIAL].** Twenty-nine named scenarios
+exercise ordered capture status, real appsink frame production, active identity,
+degraded roster, event-bus absence of internal `config-change`, and watchdog
+health across bus/registry/source-change loss, returns, slow-lane recovery,
+composition, passthrough, adaptation, safe harbor and transport loss. The
+composition floor is a real host `fallbackswitch` with a synthetic black source
+feeding a stand-in for the RK3588 compositor; the compressed UVC source in the
+passthrough rows is host-encoded, not a real USB device. An all-links-down row
+proves the in-graph standby switch needs no transport reconnect or rebuild;
+it does not claim indefinite watchdog health when no media can be delivered.
+The timeout row checks watchdog health only after retained retirement completes.
+No board or physical-camera acceptance is inferred.
+
+Three integration defects were exposed and corrected at their owners. An absent
+composition secondary was listed as degraded while `capture.state` remained
+`normal`; it now reports `degraded`. An attributed primary-leg bus error in a
+composition with the black floor took the old compositor-down path, bypassing
+the floor's suspension timer; it now records the floor active, while a genuine
+compositor-origin refusal and no-floor legacy sessions retain the down latch.
+An active passthrough source omitted `capture` altogether; it now reports
+`normal` with its actual input id until the internal Suspend replaces it with
+the transcode standby session. No wire shape or operator config event changed.
+
 **2026-09-23 integration supersession.** The historical preparation description
 below records the pure planner stage. The loss paths and the live rebind recovery
 lanes and internal-start/transition paths are now wired; rate adaptation remains unwired.

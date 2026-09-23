@@ -3,7 +3,11 @@
 Capture-failover recovery is [PARTIAL]: the live loss and rebind paths now use
 black standby, deduplicated five-fast-then-slow recovery probes, a guarded genuine
 re-plug reset, and three-second stable re-promotion. Standby exit stays immediate;
-operator starts with no playable camera still fail typed. The separate internal
+29 named host matrix cases check ordered capture states and actual frame production
+through loss and recovery. The matrix also corrected secondary composition status,
+floor-aware primary bus errors, and the missing Normal status on active passthrough.
+The host stand-ins are not hardware qualification. Operator starts with no playable
+camera still fail typed. The separate internal
 transaction is host-tested: it keeps operator intent independent of the running
 projection, cancels at phase boundaries on stop, and falls back to a black
 standby-only session on failure. Composition and passthrough suspension are

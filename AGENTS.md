@@ -2,7 +2,16 @@
 
 **Capture-failover recovery [PARTIAL].** Bus errors, vanish and HDMI source change
 share the loss policy; the last switching camera enters black standby. The live
-three-phase rebind tick uses five fast probes then 2/4/8/16/30/30-second slow
+29-row host matrix drives real frame production across loss/return, synthetic
+time-based recovery and internal replacement; it is serialized without retries.
+It found three cross-todo gaps: a composition secondary loss was reported Normal,
+an attributed composition primary bus error latched the compositor down even with
+the black floor installed, and an active passthrough capture lacked a Normal
+capture block. These now report Degraded, activate the installed floor (while a
+real compositor-origin refusal still latches down), and report the active input,
+respectively. The host compositor stand-in and encoded synthetic UVC source do
+not qualify RK3588 composition or a physical USB camera. The live three-phase
+rebind tick uses five fast probes then 2/4/8/16/30/30-second slow
 retries, deduplicates jobs, resets only on a genuine registry add outside the
 three-second self-release window, and waits three stable seconds before restoring
 the operator's intended camera. Exiting standby on a rejoin remains immediate.

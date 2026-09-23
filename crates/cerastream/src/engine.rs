@@ -1214,6 +1214,10 @@ mod capture_resilience_tests;
 #[path = "engine/tests/capture_failover.rs"]
 mod capture_failover;
 
+#[cfg(test)]
+#[path = "engine/tests/capture_failover_matrix.rs"]
+mod capture_failover_matrix;
+
 /// Todo 9 (device-quality wave 3) — the `change-config` transaction FSM: the pure
 /// policy half (deadlines, outcome gate, known-good, delta merge) and every path
 /// through the transaction against a planned fake-session factory.

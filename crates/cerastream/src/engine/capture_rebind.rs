@@ -212,15 +212,10 @@ impl Session {
     /// as torn down. Surfacing the error instead left it in exactly the untracked
     /// limbo this module exists to abolish.
     ///
-    /// Unchanged by todo 11 — this is `bus_error.rs`'s shared
-    /// `BusErrorDisposition::CompositionFault` handler, covering both a
-    /// primary-leg bus error AND a genuine compositor-origin refusal, and both
-    /// still need the cascade-suppression + rebuild-on-rejoin pair
-    /// ([`Self::resume_composition`]'s `is_down()` branch) exactly as todo 7/8
-    /// left it. [`Self::fault_composition_floor`] is the todo-11 sibling used
-    /// ONLY by the hotplug-vanish trigger below, which is a DIFFERENT signal (the
-    /// floor's `fallbackswitch` has, by construction, already reacted before this
-    /// runs — see that function's doc).
+    /// A genuine compositor-origin refusal still latches down so its flushed
+    /// secondary pad is rebuilt on rejoin. A primary-leg bus error takes this
+    /// path only in a graph without the floor; a floor-bearing graph records the
+    /// primary failure through [`Self::fault_composition_floor`] instead.
     fn fault_composition(&mut self, reason: &str) -> Option<Event> {
         let primary = self.composition.as_mut().map(|composition| {
             composition.mark_down();
@@ -234,9 +229,9 @@ impl Session {
         ))
     }
 
-    /// Todo 11's floor-aware sibling of [`Self::fault_composition`], used ONLY
-    /// by the [`LossDisposition::CompositionPrimaryLost`] hotplug-vanish
-    /// trigger: the in-graph black floor's `fallbackswitch`
+    /// Floor-aware sibling of [`Self::fault_composition`], used by hotplug
+    /// vanish and by an attributed primary-leg bus error when the floor is
+    /// installed. The in-graph black floor's `fallbackswitch`
     /// (`composition/build.rs`) has ALREADY moved to its black pad by the time
     /// this runs — that is what its `auto-switch=true` buys — so the compositor
     /// keeps receiving frames and never refuses one. This records the floor as
@@ -264,8 +259,8 @@ impl Session {
     ///
     /// Todo 11 adds a FIRST branch and leaves the rest verbatim:
     ///
-    /// - **The floor was active** (`fault_composition_floor`, the hotplug-vanish
-    ///   trigger): the `fallbackswitch` moves back to the primary on its first
+    /// - **The floor was active** (hotplug vanish or an attributed primary bus
+    ///   error): the `fallbackswitch` moves back to the primary on its first
     ///   buffer by itself, and the compositor never flushed the secondary's
     ///   aggregator pad, so there is nothing to rebuild — clear the floor and
     ///   return.

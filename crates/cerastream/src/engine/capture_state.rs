@@ -1,6 +1,6 @@
 //! Builds the additive `CaptureStatus` IPC block (Todo 3's wire type) from live
-//! session state (Todo 7). TRANSCODE SWITCHING sessions only — composition and
-//! passthrough report no capture block here; todos 11/12 give them their own.
+//! session state (Todo 7). Composition has its own projection; passthrough
+//! reports its live capture identity until an internal suspend replaces it.
 
 use std::time::UNIX_EPOCH;
 
@@ -12,6 +12,19 @@ use super::{Session, SessionMode, STANDBY_LEG_ID};
 
 impl Session {
     pub(crate) fn capture_status(&self) -> Option<CaptureStatus> {
+        if self.mode == SessionMode::Passthrough {
+            return Some(CaptureStatus {
+                state: CaptureState::Normal,
+                live_inputs: vec![self.active.clone()],
+                degraded_inputs: Vec::new(),
+                standby_since_ms: None,
+                suspension: self.capture_suspension.clone(),
+                transition: None,
+                active_source: None,
+                retime: None,
+                failover_rate_policy: self.failover_rate_policy,
+            });
+        }
         if self.mode != SessionMode::Transcode
             || (self.rebind.is_none() && self.active != STANDBY_LEG_ID)
         {

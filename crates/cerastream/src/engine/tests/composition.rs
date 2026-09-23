@@ -861,6 +861,16 @@ fn composition_capture_status_is_degraded_only_while_the_floor_is_active() {
         cerastream_ipc::events::CaptureState::Normal
     );
 
+    session.degraded_inputs.push("/dev/video1".into());
+    assert_eq!(
+        session
+            .composition_capture_status()
+            .expect("secondary-degraded composition capture block")
+            .state,
+        cerastream_ipc::events::CaptureState::Degraded
+    );
+    session.degraded_inputs.clear();
+
     // and once the primary loss latches the floor active, it reports Degraded.
     session
         .composition

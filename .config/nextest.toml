@@ -59,6 +59,13 @@ filter = '''
 '''
 test-group = "serial-integration"
 
+# Real GStreamer graph transitions share host plugins and are timing-sensitive;
+# the injected clocks make a retry unnecessary, so failures remain first-attempt red.
+[[profile.default.overrides]]
+filter = 'test(capture_failover_matrix)'
+test-group = "serial-integration"
+retries = 0
+
 # CI profile: report every failure in one run instead of stopping at the first, and
 # emit a JUnit report for the Actions summary. Selected in ci.yml with `-P ci`.
 # nextest `[test-groups]` are global, but per-profile `overrides` do NOT inherit
@@ -88,6 +95,11 @@ filter = '''
   | binary_id(=cerastream-core::meter_sidecar_live)
 '''
 test-group = "serial-integration"
+
+[[profile.ci.overrides]]
+filter = 'test(capture_failover_matrix)'
+test-group = "serial-integration"
+retries = 0
 
 [profile.ci.junit]
 path = "junit.xml"

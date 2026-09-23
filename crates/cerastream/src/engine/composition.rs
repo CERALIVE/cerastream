@@ -360,8 +360,9 @@ impl super::Session {
     /// `Session::capture_status` explicitly excludes composition sessions
     /// ("todos 11/12 give them their own" — see its doc comment), and this is
     /// composition's: `Degraded` while the in-graph black floor is standing in
-    /// for the primary, `Normal` otherwise. Composition never reports
-    /// `CaptureState::Standby` here — a session with BOTH cameras lost has
+    /// for the primary or a secondary leg is degraded, `Normal` otherwise.
+    /// Composition never reports `CaptureState::Standby` here — a session with
+    /// BOTH cameras lost has
     /// already been rebuilt into an ordinary (non-composition) session by
     /// `composition_suspend`'s Suspend transition by the time that would apply,
     /// so this function's caller sees `composition: None` and falls through to
@@ -371,7 +372,7 @@ impl super::Session {
     ) -> Option<cerastream_ipc::events::CaptureStatus> {
         use cerastream_ipc::events::{CaptureState, CaptureStatus, DegradedInput};
         let composition = self.composition.as_ref()?;
-        let state = if composition.is_floor_active() {
+        let state = if composition.is_floor_active() || !self.degraded_inputs.is_empty() {
             CaptureState::Degraded
         } else {
             CaptureState::Normal
