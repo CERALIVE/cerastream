@@ -1,5 +1,6 @@
 //! Session-owned roster shared by status, query and manual-switch admission.
 
+use cerastream_core::graph::config_mapping::framerate_to_wire;
 use cerastream_core::switching::SourceState;
 use cerastream_ipc::session_switch::{
     ListSwitchTargetsResult, SessionSwitchTarget, SessionSwitchTargetKind,
@@ -7,9 +8,37 @@ use cerastream_ipc::session_switch::{
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+use super::capture::source_mode::SourceModeClass;
+use super::capture_resilience::recovery_lanes::{rank_failover_candidates, FailoverCandidate};
 use super::{Leg, Session, LEG_A, LEG_B};
 
 impl Session {
+    pub(crate) fn select_failover_leg(&self) -> Option<String> {
+        let intent = self
+            .rebind
+            .as_ref()
+            .and_then(|ctx| ctx.operator_active.as_ref());
+        let candidates: Vec<_> = self
+            .legs
+            .iter()
+            .enumerate()
+            .map(|(discovery_index, leg)| FailoverCandidate {
+                id: leg.id.clone(),
+                is_intent: intent.is_some_and(|active| active.id == leg.id),
+                is_capture: leg.is_capture,
+                is_standby: false,
+                class: leg
+                    .source_mode
+                    .map_or(SourceModeClass::Unusable, |mode| mode.class),
+                source_fps: leg
+                    .source_mode
+                    .map_or(0.0, |mode| framerate_to_wire(mode.framerate)),
+                discovery_index,
+            })
+            .collect();
+        rank_failover_candidates(&candidates).into_iter().next()
+    }
+
     fn switchable_leg(&self, leg: &Leg) -> bool {
         let Some(switch) = &self.switch else {
             return false;
@@ -44,9 +73,11 @@ impl Session {
                 SessionSwitchTarget {
                     input_id: leg.id.clone(),
                     kind,
-                    source_width: None,
-                    source_height: None,
-                    source_framerate: None,
+                    source_width: leg.source_mode.map(|mode| mode.resolution.dims().0),
+                    source_height: leg.source_mode.map(|mode| mode.resolution.dims().1),
+                    source_framerate: leg
+                        .source_mode
+                        .map(|mode| framerate_to_wire(mode.framerate)),
                 }
             })
             .collect()

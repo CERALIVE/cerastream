@@ -283,6 +283,7 @@ pub(crate) struct Leg {
     /// The device this leg holds open through libuvc — its v4l2 node is gone for
     /// the leg's life. `None` for v4l2-driven legs. See [`held_devices`].
     held_device: Option<Box<DiscoveredDevice>>,
+    source_mode: Option<capture::source_mode::SourceMode>,
 }
 
 /// A live, streaming session: pipeline + transport + control threads.
@@ -1113,6 +1114,10 @@ mod capture_source_tests;
 #[cfg(test)]
 #[path = "engine/tests/capture_resilience.rs"]
 mod capture_resilience_tests;
+
+#[cfg(test)]
+#[path = "engine/tests/capture_failover.rs"]
+mod capture_failover;
 
 /// Todo 9 (device-quality wave 3) — the `change-config` transaction FSM: the pure
 /// policy half (deadlines, outcome gate, known-good, delta merge) and every path

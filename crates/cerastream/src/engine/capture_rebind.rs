@@ -224,10 +224,15 @@ impl Engine {
         let target = CaptureLegTarget::Switch(switch.clone());
         for device in devices {
             capture_targets.insert(device.id.clone(), target.clone());
+            let (overrides, source_mode) = build.per_device(device);
+            let device_build = CaptureLegBuild {
+                overrides: &overrides,
+                ..*build
+            };
             match self.realize_capture_leg_probed(
                 pipeline,
                 &target,
-                build,
+                &device_build,
                 device,
                 legs.len(),
                 START_PROBE_TIMEOUT,
@@ -238,7 +243,8 @@ impl Engine {
                         sink_pad: realized.sink_pad,
                         elements: realized.elements,
                         is_capture: true,
-                        held_device: held_for(build, device),
+                        held_device: held_for(&device_build, device),
+                        source_mode,
                     });
                     outcomes.push(CaptureLegOutcome::playable(device.id.clone()));
                 }
@@ -326,6 +332,7 @@ impl Engine {
                 pipeline: session.pipeline.clone(),
                 target,
                 build,
+                source_mode: None,
                 route_id,
                 index: super::composition::SECONDARY_PAD_INDEX as usize,
             }
@@ -458,6 +465,20 @@ impl Engine {
                 else {
                     continue;
                 };
+                let original = build.leg_build();
+                let selected = (original.selected == Some(route_id))
+                    .then_some(device.id.as_str())
+                    .or(original.selected);
+                let source_build = CaptureLegBuild {
+                    selected,
+                    ..original
+                };
+                let (overrides, source_mode) = source_build.per_device(device);
+                let adjusted_build = CaptureLegBuild {
+                    overrides: &overrides,
+                    ..source_build
+                };
+                let build = OwnedCaptureLegBuild::from_build(&adjusted_build);
                 let Some(target) = session.capture_targets.get(route_id).cloned() else {
                     continue;
                 };
@@ -467,6 +488,7 @@ impl Engine {
                     pipeline: session.pipeline.clone(),
                     target,
                     build,
+                    source_mode,
                     route_id: route_id.to_string(),
                     index: session.legs.len() + work.len(),
                 });
@@ -574,6 +596,7 @@ impl Engine {
             elements: leg.elements,
             is_capture: true,
             held_device: held_for(&job.build.leg_build(), &job.device),
+            source_mode: job.source_mode,
         });
         session
             .capture_targets
@@ -621,6 +644,7 @@ struct RebindJob {
     pipeline: gst::Pipeline,
     target: CaptureLegTarget,
     build: OwnedCaptureLegBuild,
+    source_mode: Option<super::capture::source_mode::SourceMode>,
     route_id: String,
     index: usize,
 }
@@ -647,10 +671,12 @@ fn discard_realized_leg(
 }
 
 impl Session {
-    /// Point the active input at the first still-present leg after the active leg
-    /// was torn down — the fallbackswitch fail-over the degrade relies on.
+    /// Prefer a ranked capture input; retain the historical fallback when none remains.
     pub(super) fn repoint_active_to_first_leg(&mut self) {
-        let Some(first) = self.legs.first().map(|l| l.id.clone()) else {
+        let Some(first) = self
+            .select_failover_leg()
+            .or_else(|| self.legs.first().map(|leg| leg.id.clone()))
+        else {
             return;
         };
         self.set_active_leg(&first);

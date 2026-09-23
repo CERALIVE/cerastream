@@ -93,6 +93,7 @@ impl Engine {
             elements: primary.elements,
             is_capture: true,
             held_device: held_for(&primary_build, &selection.primary),
+            source_mode: None,
         });
 
         let mut degraded_inputs = Vec::new();
@@ -111,6 +112,7 @@ impl Engine {
                 elements: secondary.elements,
                 is_capture: true,
                 held_device: held_for(&secondary_build, &selection.secondary),
+                source_mode: None,
             }),
             ProbedCaptureLeg::Unavailable(cause) => {
                 degraded_inputs.push(selection.secondary.id.clone());

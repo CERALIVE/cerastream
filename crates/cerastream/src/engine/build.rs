@@ -65,6 +65,7 @@ fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
         elements: Vec::new(),
         is_capture: false,
         held_device: None,
+        source_mode: None,
     }
 }
 

@@ -630,6 +630,7 @@ fn composition_counts_session_held_devices_like_list_devices() {
         elements: vec![],
         is_capture: true,
         held_device: Some(Box::new(camera)),
+        source_mode: None,
     });
     engine.inner.lock().session = Some(session);
     // When both reports read presence, then the held camera counts in both.
@@ -684,6 +685,7 @@ fn composition_does_not_count_a_registry_and_held_duplicate_as_a_pair() {
         elements: vec![],
         is_capture: true,
         held_device: Some(Box::new(camera)),
+        source_mode: None,
     });
     engine.inner.lock().session = Some(session);
     // When capabilities are read, then one ID is still only one input.

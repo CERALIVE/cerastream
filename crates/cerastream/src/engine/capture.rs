@@ -10,7 +10,9 @@ use cerastream_core::graph::properties::apply_properties;
 use cerastream_core::graph::{
     self, GraphError, GraphSpec, LegNormalization, Overrides, SourceKind, VideoCodec,
 };
-use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT};
+use cerastream_core::sources::{
+    CapsEntry, DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT,
+};
 use cerastream_hal::{DecoderCodec, HardwareKind};
 use cerastream_ipc::error::{CaptureCause, EngineError};
 
@@ -29,6 +31,7 @@ mod probe_caps;
 /// output codec and an explicit capture-MODE family.
 pub(crate) mod resolve;
 pub(crate) mod source_mode;
+use source_mode::{resolve_source_mode, SourceMode, SourceModeClass};
 
 #[cfg(test)]
 pub(crate) use resolve::{auto_input_kind, explicit_input_kind, libuvc_matched_kind};
@@ -448,6 +451,7 @@ fn classify_capture_probe_error(error: &gst::message::Error) -> CaptureCause {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct CaptureLegBuild<'a> {
     pub(crate) out_caps: &'a str,
     pub(crate) intent: CaptureIntent,
@@ -464,6 +468,68 @@ pub(crate) struct CaptureLegBuild<'a> {
 }
 
 impl CaptureLegBuild<'_> {
+    pub(crate) fn per_device(&self, device: &DiscoveredDevice) -> (Overrides, Option<SourceMode>) {
+        let mut overrides = self.overrides.clone();
+        let kind = match super::held_devices::leg_input_kind(self, device) {
+            Ok(kind) => kind,
+            Err(_) => return (overrides, None),
+        };
+        let mode = match &kind {
+            InputKind::HdmiV4l2 { device: path } if self.platform == HardwareKind::Rk3588 => {
+                hdmirx::node::probe(path).ok().map(|current| {
+                    let observed =
+                        device
+                            .clone()
+                            .with_caps_entries(vec![CapsEntry::new("video/x-raw")
+                                .dims(current.width, current.height)
+                                .framerate(&current.framerate)]);
+                    resolve_source_mode(&observed, "video/x-raw", self.overrides)
+                })
+            }
+            InputKind::HdmiV4l2 { .. } | InputKind::Camlink { .. } => {
+                Some(resolve_source_mode(device, "video/x-raw", self.overrides))
+            }
+            InputKind::Mjpeg { .. } => {
+                Some(resolve_source_mode(device, "image/jpeg", self.overrides))
+            }
+            InputKind::UvcH264 { .. } => {
+                Some(resolve_source_mode(device, "video/x-h264", self.overrides))
+            }
+            InputKind::UvcH265 { .. } => {
+                Some(resolve_source_mode(device, "video/x-h265", self.overrides))
+            }
+            InputKind::RtmpLocalhost
+            | InputKind::SrtIngest { .. }
+            | InputKind::TestPattern { .. }
+            | InputKind::Audio { .. } => None,
+        };
+        if matches!(kind, InputKind::HdmiV4l2 { .. }) {
+            return (overrides, mode);
+        }
+        if self.overrides.resolution.is_none() || self.overrides.framerate.is_none() {
+            return (overrides, None);
+        }
+        if self.selected == Some(device.id.as_str()) {
+            return (
+                overrides,
+                mode.map(|resolved| SourceMode {
+                    resolution: self.overrides.resolution.unwrap_or(resolved.resolution),
+                    framerate: self.overrides.framerate.unwrap_or(resolved.framerate),
+                    class: if resolved.class == SourceModeClass::Native {
+                        SourceModeClass::Native
+                    } else {
+                        SourceModeClass::Unusable
+                    },
+                }),
+            );
+        }
+        if let Some(resolved) = mode {
+            overrides.resolution = Some(resolved.resolution);
+            overrides.framerate = Some(resolved.framerate);
+        }
+        (overrides, mode)
+    }
+
     /// The mode override that applies to `device`: the operator's pick when this
     /// IS the selected device, else none.
     pub(crate) fn mode_for(&self, device: &DiscoveredDevice) -> Option<CaptureFamily> {
