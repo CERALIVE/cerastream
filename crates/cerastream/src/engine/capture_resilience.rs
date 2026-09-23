@@ -92,7 +92,6 @@ pub(crate) enum CaptureStartPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartOrigin {
     Operator,
-    #[cfg_attr(not(test), allow(dead_code))]
     Internal,
 }
 
@@ -101,6 +100,7 @@ pub(crate) enum StartOrigin {
 /// it degrades. An empty set (no capture legs, e.g. the test-pattern path)
 /// proceeds. The always-present test-pattern fallback legs are NOT counted here:
 /// a stream that requested a real capture must not silently become colour bars.
+#[cfg(test)]
 pub(crate) fn plan_capture_start(outcomes: &[CaptureLegOutcome]) -> CaptureStartPlan {
     plan_capture_start_with_origin(StartOrigin::Operator, outcomes)
 }

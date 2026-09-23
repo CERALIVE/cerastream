@@ -14,7 +14,9 @@ use super::{Session, SessionMode, STANDBY_LEG_ID};
 
 impl Session {
     pub(crate) fn capture_status(&self) -> Option<CaptureStatus> {
-        if self.mode != SessionMode::Transcode || self.rebind.is_none() {
+        if self.mode != SessionMode::Transcode
+            || (self.rebind.is_none() && self.active != STANDBY_LEG_ID)
+        {
             return None;
         }
         let state = if self.active == STANDBY_LEG_ID {

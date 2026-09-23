@@ -99,6 +99,11 @@ mod hdmirx;
 #[path = "engine/tests/hdmirx_formats.rs"]
 mod hdmirx_formats_tests;
 mod held_devices;
+mod intent;
+mod internal_transition;
+#[cfg(test)]
+#[path = "engine/tests/internal_transition.rs"]
+mod internal_transition_tests;
 mod lifecycle;
 #[cfg(test)]
 #[path = "engine/tests/memory_cycles.rs"]
@@ -193,6 +198,17 @@ pub const CHANGE_CONFIG_ATTEMPT_BOUND_MS: u64 =
 /// deadline from THIS number — it is a published contract, not an implementation
 /// detail, so changing any phase deadline changes it and must be re-published.
 pub const CHANGE_CONFIG_WORST_CASE_BOUND_MS: u64 =
+    change_policy::ChangeDeadlines::PRODUCTION.worst_case_bound_ms();
+
+/// DECLARED WORST-CASE BOUND for an internal capture transition (Todo 10): the
+/// SAME shape as [`CHANGE_CONFIG_WORST_CASE_BOUND_MS`] — at most three ordered
+/// teardowns (the outgoing session, a failed primary candidate, a failed
+/// safe-harbor candidate) and two start attempts (primary, safe harbor) — so it
+/// is DERIVED from the identical [`change_policy::ChangeDeadlines`] formula
+/// rather than hardcoded, and a test asserts it equals both
+/// `CHANGE_CONFIG_WORST_CASE_BOUND_MS` and the `cerastream-ipc` published
+/// constant of the same name.
+pub const INTERNAL_TRANSITION_WORST_CASE_BOUND_MS: u64 =
     change_policy::ChangeDeadlines::PRODUCTION.worst_case_bound_ms();
 
 // The engine facade's own production use of relocated helpers.
@@ -601,11 +617,23 @@ pub(crate) struct Inner {
     current_params: Option<StartParams>,
     /// Monotonic counter behind `attempt_id` on the config-change transaction.
     change_counter: u64,
-    /// A `change-config` transaction is between its `applying` and its terminal
-    /// phase. Claimed BEFORE the lifecycle mutex is taken, so a second change
-    /// fails fast with the typed busy error instead of queueing behind the first
-    /// — queueing would double the worst-case bound the orchestrator sizes on.
+    /// A `change-config` OR internal transition is between its claim and its
+    /// terminal outcome. Claimed BEFORE the lifecycle mutex is taken, so a
+    /// second change fails fast with the typed busy error instead of queueing
+    /// behind the first — queueing would double the worst-case bound the
+    /// orchestrator sizes on. Shared by both transaction kinds (Todo 10).
     change_in_flight: bool,
+    /// Operator intent vs. the running projection, plus the queued
+    /// internal-transition request (Todo 10) — see `engine::intent`.
+    intent: intent::IntentState,
+    /// The in-flight internal transition's cancellation flag, set by `stop`
+    /// BEFORE it waits on `lifecycle` so the transition halts at its next
+    /// phase boundary instead of racing a teardown against a fresh build.
+    /// `None` whenever no internal transition is executing.
+    transition_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// A tick already dispatched the pending request but its task has not yet
+    /// claimed `change_in_flight`; prevents duplicate tasks in that gap.
+    transition_scheduled: bool,
 }
 
 #[derive(Default)]
@@ -722,6 +750,9 @@ impl Engine {
                 current_params: None,
                 change_counter: 0,
                 change_in_flight: false,
+                intent: intent::IntentState::default(),
+                transition_cancel: None,
+                transition_scheduled: false,
             })),
             bus: Arc::clone(&bus),
             origin: Instant::now(),
@@ -808,6 +839,15 @@ impl Engine {
     /// server is already stopped by the caller (shutdown ordering: IPC → pipeline
     /// NULL → transport close → notify).
     pub async fn shutdown(&self) {
+        {
+            let mut inner = self.inner.lock();
+            inner.intent.clear_transaction();
+            inner.intent.projection_diverged = false;
+            inner.transition_scheduled = false;
+            if let Some(cancel) = &inner.transition_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         // Hold `lifecycle` across the whole teardown so a start() still mid-build
         // finishes and commits its session BEFORE we take it down — otherwise the
         // late commit escapes teardown (C2). Same mutex start()/stop() hold.
@@ -986,7 +1026,9 @@ impl EngineControl for Engine {
             session.switch_engine = next_switch;
             session.active = params.input_id.clone();
             session.note_operator_switch(&params.input_id);
-            Arc::clone(&session.metrics)
+            let metrics = Arc::clone(&session.metrics);
+            inner.intent.on_switch_input(&params.input_id);
+            metrics
         };
         let gap_ms = tokio::task::spawn_blocking(move || wait_switch_gap(&metrics))
             .await

@@ -6,8 +6,13 @@ three-phase rebind tick uses five fast probes then 2/4/8/16/30/30-second slow
 retries, deduplicates jobs, resets only on a genuine registry add outside the
 three-second self-release window, and waits three stable seconds before restoring
 the operator's intended camera. Exiting standby on a rejoin remains immediate.
-`StartOrigin::Operator` keeps fatal zero-playable-camera starts; the pure
-`Internal` standby-start plan is not wired yet. Host tests do not qualify a board. See
+`StartOrigin::Operator` keeps fatal zero-playable-camera starts; internal
+starts now admit the black standby leg instead. A separate, phase-cancellable
+internal transaction replaces a session under the lifecycle lock, uses the
+retained teardown and one outcome-gated start before a standby-only safe harbor,
+and never publishes `config-change` or proposes KnownGood. Operator intent is
+kept apart from the running projection. Composition, passthrough and rate-adapt
+loss triggers are still unwired (todos 11–13). Host tests do not qualify a board. See
 [`capture-leg-resilience.md`](docs/notes/capture-leg-resilience.md#capture-failover-policy-preparation).
 
 **Capture-failover IPC contract [PARTIAL].** Schema `0.21.0` / prepared bindings

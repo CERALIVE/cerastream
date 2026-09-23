@@ -3,7 +3,10 @@
 Capture-failover recovery is [PARTIAL]: the live loss and rebind paths now use
 black standby, deduplicated five-fast-then-slow recovery probes, a guarded genuine
 re-plug reset, and three-second stable re-promotion. Standby exit stays immediate;
-operator starts with no playable camera still fail typed. Internal transitions and
+operator starts with no playable camera still fail typed. The separate internal
+transaction is host-tested: it keeps operator intent independent of the running
+projection, cancels at phase boundaries on stop, and falls back to a black
+standby-only session on failure. Composition/passthrough/rate-adapt triggers and
 hardware qualification remain outstanding. See the
 [policy-preparation note](docs/notes/capture-leg-resilience.md#capture-failover-policy-preparation).
 

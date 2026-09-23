@@ -1,5 +1,47 @@
 # Note: capture-leg resilience — signal-less legs degrade, hotplug rebinds
 
+## Capture-failover internal transaction (2026-09-23) [PARTIAL]
+
+Operator starts remain fail-closed when no real capture input is playable,
+including an empty camera registry. An internal replacement instead commits the
+existing black standby leg as the active switching leg, records the standby
+timestamp and minimum bitrate floor, and keeps the unavailable device routes
+eligible to rejoin. The standby-only safe harbor retains the intended codec,
+rate and transport parameters but requires no capture source; it selects the
+black standby leg, never synthetic `a` or `b`.
+An unavailable explicit audio target uses the existing device/silence actuator:
+ALSA initially holds a silent placeholder until the real source can be rebuilt;
+PipeWire retains the stable `interaudiosrc` receiver and rebuilds only its
+capture bridge when the node returns. Neither substitutes a different microphone.
+
+An internal request is a latest-wins slot under the engine's short `inner` lock.
+The supervision loop spawns a transaction after capture rebind, only when there
+is no operator change in flight or retained retirement outstanding. The task
+claims the same in-flight flag as `change-config`, then takes the lifecycle
+mutex. A stop/shutdown marks cancellation before waiting for that mutex; the
+task checks it only between teardown, start and gate phases. It never races a
+timeout against a half-built GStreamer start. Failed committed candidates are
+retired through the ordinary bounded retirement before a safe-harbor attempt;
+if even that cannot be admitted or gated, the engine publishes one honest Idle
+and a `capture_video_error` notice. A cancellation also publishes exactly one
+Idle and explicitly restores the persisted audio backend rather than relying
+on `stop_locked`'s early return when its session is already gone.
+
+`Inner.intent.intended` keeps the operator's params separate from
+`current_params`, which always describes the running projection. Internal starts
+do not propose KnownGood or persist idle-preview geometry. The transaction
+publishes a capture transition status but never a `config-change` event. Its
+one scheduled flag prevents duplicate workers before the spawned task acquires
+the transaction claim. A reverted operator change leaves the previous intent
+untouched; an applied change that still runs a reduced projection keeps a
+separate divergence marker even after clearing the old suspension, so the next
+delta continues to merge onto the operator's intent instead of the projection.
+The computed worst-case bound is three 5 s teardowns plus two 25 s start/gate
+sequences, 65 s, matching the IPC constant. The current host tests prove this
+transaction and the real standby-start graph; composition/passthrough suspension
+producers and rate adaptation are later integration work, and no physical board
+qualification is implied.
+
 **Status:** decided (Todo 35, L6), extended by Decision §5 (PR #66), Decision §6
 (PR #80, post-splice bus errors) and Decision §7 (libuvc-held devices). Design gate ahead of implementation, per the
 plan's DESIGN-FIRST requirement. The characterization test

@@ -29,9 +29,9 @@ use super::capture_resilience::recovery_lanes::{
     dedupe_rejoins, repromote_due, should_reset_on_added, RecoveryLane,
 };
 use super::capture_resilience::{
-    capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice, plan_capture_start,
-    plan_rejoins, reconcile_capture_legs, ActiveIntent, CaptureLegOutcome, CaptureStartPlan,
-    LegReadiness, OwnedCaptureLegBuild,
+    capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice,
+    plan_capture_start_with_origin, plan_rejoins, reconcile_capture_legs, ActiveIntent,
+    CaptureLegOutcome, CaptureStartPlan, LegReadiness, OwnedCaptureLegBuild, StartOrigin,
 };
 use super::devices::capture_video_devices;
 use super::held_devices::{held_for, merge_held};
@@ -320,8 +320,13 @@ impl Engine {
     /// returned as the degraded set. A build failure of the explicitly-selected
     /// device stays fatal; when NO capture leg can play the typed
     /// `capture-source-unavailable` error is returned (only-source-missing).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "origin extends the existing capture-splice seam without reshaping prior recovery paths"
+    )]
     pub(crate) fn splice_capture_legs(
         &self,
+        origin: StartOrigin,
         pipeline: &gst::Pipeline,
         switch: &gst::Element,
         build: &CaptureLegBuild,
@@ -376,21 +381,25 @@ impl Engine {
                 Err(e) => eprintln!("capture device '{}' unavailable, skipping: {e}", device.id),
             }
         }
-        match plan_capture_start(&outcomes) {
-            CaptureStartPlan::Fatal { unavailable }
-            | CaptureStartPlan::StandbyStart { unavailable } => {
-                Err(EngineError::CaptureUnavailable {
-                    message: format!(
-                        "capture-source-unavailable: no capture input reached PLAYING ({})",
-                        unavailable
-                            .iter()
-                            .map(|entry| entry.device.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    capture_causes: unavailable,
-                })
-            }
+        if outcomes.is_empty() && origin == StartOrigin::Operator {
+            return Err(EngineError::CaptureUnavailable {
+                message: "capture-source-unavailable: no capture input reached PLAYING".to_string(),
+                capture_causes: Vec::new(),
+            });
+        }
+        match plan_capture_start_with_origin(origin, &outcomes) {
+            CaptureStartPlan::Fatal { unavailable } => Err(EngineError::CaptureUnavailable {
+                message: format!(
+                    "capture-source-unavailable: no capture input reached PLAYING ({})",
+                    unavailable
+                        .iter()
+                        .map(|entry| entry.device.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                capture_causes: unavailable,
+            }),
+            CaptureStartPlan::StandbyStart { unavailable } => Ok(unavailable),
             CaptureStartPlan::Degraded { degraded } => Ok(degraded),
             CaptureStartPlan::Proceed => Ok(Vec::new()),
         }

@@ -1,0 +1,323 @@
+//! Operator intent, separated from the running projection (Todo 10).
+//!
+//! Every prior transaction (`start`, `change-config`) conflated two things that
+//! this todo pulls apart: what the OPERATOR asked for, and what is actually
+//! RUNNING right now. They agree almost all the time — which is exactly why the
+//! distinction was invisible until an INTERNAL transition (todo 7's standby leg,
+//! and the safe-harbor path this file's sibling `internal_transition.rs` adds)
+//! needed to run the session through a temporarily reduced projection without
+//! forgetting what the operator actually configured.
+//!
+//! [`IntentState`] lives on `Inner` and is updated by exactly two kinds of
+//! writer, never a third:
+//!
+//! - **Operator transactions** (`start`/`stop`/`change-config`/`switch-input`,
+//!   driven from `lifecycle.rs` and `config_change.rs`) write [`Self::intended`]
+//!   and always clear [`Self::pending`]/[`Self::suspension`] — an operator action
+//!   is a fresh instruction that supersedes whatever an internal transition was
+//!   mid-flight on.
+//! - **The internal transition executor** (`internal_transition.rs`) writes
+//!   [`Self::pending`] (via [`Engine::request_internal_transition`]) and, on a
+//!   terminal outcome, [`Self::suspension`] — it NEVER touches [`Self::intended`].
+//!
+//! [`Self::intended`] is therefore always "what the operator would see running if
+//! nothing were suspended", and [`Self::suspension`] (when `Some`) is the honest
+//! record of why the RUNNING session currently differs from that.
+
+use cerastream_ipc::events::TransitionKind;
+use cerastream_ipc::messages::StartParams;
+
+/// A capture-loss internal transition still queued for execution. Storing a new
+/// request OVERWRITES any not-yet-executed prior one — latest-wins, because only
+/// the most recent projection reflects the operator's current
+/// [`IntentState::intended`] plus the most recent loss/recovery signal.
+#[derive(Debug, Clone)]
+pub(crate) struct InternalRequest {
+    pub(crate) kind: TransitionKind,
+    pub(crate) projection: StartParams,
+}
+
+/// Why the RUNNING session currently deviates from [`IntentState::intended`].
+/// `kind` mirrors the wire [`TransitionKind`] vocabulary so it can be reported
+/// verbatim on `status.active_encode.capture.suspension` (todo 11+ wires that
+/// projection; this todo only maintains the value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Suspension {
+    pub(crate) kind: TransitionKind,
+    pub(crate) since_ms: u64,
+}
+
+/// Operator intent vs. the running projection, plus the one internal-transition
+/// request slot every internal transaction is driven from.
+#[derive(Debug, Default)]
+pub(crate) struct IntentState {
+    /// What the operator most recently asked for, via `start` or `change-config`.
+    /// `None` only before the first `start` of this process. NEVER written by an
+    /// internal transition.
+    pub(crate) intended: Option<StartParams>,
+    /// `Some` while the running session is a REDUCED projection of `intended`
+    /// (e.g. the standby safe harbor), cleared the moment it is fully restored.
+    pub(crate) suspension: Option<Suspension>,
+    /// The latest not-yet-executed internal-transition request. Latest-wins:
+    /// [`Self::set_pending`] silently replaces whatever was queued.
+    pub(crate) pending: Option<InternalRequest>,
+    /// How many internal resume attempts have run since the operator's last
+    /// `start`. Reset by every operator transaction; internal-transition callers
+    /// (todo 11+) own incrementing it.
+    pub(crate) resume_attempts: u32,
+    /// The operator cleared the suspension with a new command, but its
+    /// accepted running projection still differs from `intended`. Keep future
+    /// deltas based on intent until a build actually restores that projection.
+    pub(crate) projection_diverged: bool,
+}
+
+impl IntentState {
+    /// Operator `start`: this is the ONLY writer of `intended` outside
+    /// `change-config`'s merge, and the first thing every operator transaction
+    /// does — clear whatever internal-transition state a PRIOR session left
+    /// behind, so a brand-new session never inherits a stale suspension.
+    pub(crate) fn on_operator_start(&mut self, params: StartParams) {
+        self.intended = Some(params);
+        self.pending = None;
+        self.suspension = None;
+        self.resume_attempts = 0;
+        self.projection_diverged = false;
+    }
+
+    /// Operator `stop`/`change-config`/`switch-input`: an operator action always
+    /// supersedes an in-flight or queued internal transition. `intended` is left
+    /// alone here — `stop` does not erase what the operator asked for, it just
+    /// means nothing is running right now to deviate from it.
+    pub(crate) fn clear_transaction(&mut self) {
+        self.pending = None;
+        self.suspension = None;
+    }
+
+    /// Operator `switch-input`: clears the transaction (as every operator action
+    /// does) AND rewrites `intended.input_id` to the new source, dropping any
+    /// composition — a manual source switch is a strictly simpler intent than
+    /// whatever composition the operator had configured.
+    pub(crate) fn on_switch_input(&mut self, input_id: &str) {
+        self.clear_transaction();
+        if let Some(intended) = self.intended.as_mut() {
+            intended.input_id = Some(input_id.to_string());
+            intended.composition = None;
+            self.projection_diverged = true;
+        }
+    }
+
+    /// The base a `change-config` delta merges onto: `intended` when one exists
+    /// (the normal case, and the only case that matters during a suspension —
+    /// merging onto the RUNNING params would bake the suspended projection's
+    /// narrowed fields into the operator's next intent), falling back to
+    /// `fallback` (the running params) only before any `intended` has ever been
+    /// recorded.
+    #[must_use]
+    pub(crate) fn merge_base(&self, fallback: &StartParams) -> StartParams {
+        if self.suspension.is_some() || self.projection_diverged {
+            self.intended.clone().unwrap_or_else(|| fallback.clone())
+        } else {
+            fallback.clone()
+        }
+    }
+
+    /// Record `merged` as the new intent and clear the transaction — every
+    /// operator `change-config` call, successful or not, is a fresh instruction.
+    pub(crate) fn set_intended(&mut self, merged: StartParams, applied: &StartParams) {
+        self.clear_transaction();
+        self.projection_diverged = merged != *applied;
+        self.intended = Some(merged);
+    }
+
+    /// Latest-wins internal-transition request.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "capture-loss producers arrive in todos 11-13")
+    )]
+    pub(crate) fn set_pending(&mut self, kind: TransitionKind, projection: StartParams) {
+        self.pending = Some(InternalRequest { kind, projection });
+    }
+
+    /// Take the queued request, if any — the supervision tick's admission read.
+    pub(crate) fn take_pending(&mut self) -> Option<InternalRequest> {
+        self.pending.take()
+    }
+}
+
+#[must_use]
+pub(crate) fn project(intended: &StartParams, suspension: Option<Suspension>) -> StartParams {
+    match suspension.map(|s| s.kind) {
+        None | Some(TransitionKind::Resume | TransitionKind::Restore) => intended.clone(),
+        Some(TransitionKind::SafeHarbor) => standby_only_projection(intended),
+        Some(TransitionKind::Suspend) => {
+            let mut projection = intended.clone();
+            projection.composition = None;
+            projection.video_passthrough = Some(cerastream_ipc::messages::VideoPassthrough::Off);
+            projection
+        }
+        Some(TransitionKind::Adapt) => intended.clone(),
+    }
+}
+
+/// The safe-harbor projection: `intended`'s encode/transport params verbatim,
+/// with every capture requirement stripped so the build attempts NO capture leg
+/// at all, and the standby leg forced active. Reusing the ordinary
+/// `input_id = STANDBY_LEG_ID` admission path (rather than inventing a new one)
+/// is what makes this "a transcode switching session with no capture
+/// requirement" — the test-pattern pipeline id keeps `capture_intent_from_pipeline`
+/// from ever attempting a real device, and `plan_initial_active` resolves an
+/// explicit, present `input_id` straight to that leg.
+#[must_use]
+pub(crate) fn standby_only_projection(intended: &StartParams) -> StartParams {
+    let mut projection = intended.clone();
+    projection.pipeline = super::hardware::TEST_PATTERN_ALIASES[2].to_string();
+    projection.input_id = Some(super::STANDBY_LEG_ID.to_string());
+    projection.composition = None;
+    projection.input_mode = None;
+    projection
+}
+
+/// Whether `kind`'s SUCCESS leaves the session suspended (`Suspend`/`Adapt`,
+/// and the safe-harbor fallback) or restored (`Resume`/`Restore`). A resume-class
+/// kind that succeeds clears [`IntentState::suspension`] outright rather than
+/// recording itself as a new suspension — the whole point of running it.
+#[must_use]
+pub(crate) fn suspension_after_success(kind: TransitionKind, since_ms: u64) -> Option<Suspension> {
+    match kind {
+        TransitionKind::Resume | TransitionKind::Restore => None,
+        TransitionKind::Suspend | TransitionKind::Adapt | TransitionKind::SafeHarbor => {
+            Some(Suspension { kind, since_ms })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(pipeline: &str) -> StartParams {
+        let mut base: StartParams = serde_json::from_value(serde_json::json!({
+            "pipeline": pipeline,
+            "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 200},
+            "bitrate": {"min_bitrate": 500, "max_bitrate": 6000},
+        }))
+        .expect("valid StartParams fixture");
+        base.composition = None;
+        base
+    }
+
+    #[test]
+    fn operator_start_resets_every_internal_transition_field() {
+        let mut intent = IntentState::default();
+        intent.set_pending(TransitionKind::Suspend, params("hdmi"));
+        intent.suspension = Some(Suspension {
+            kind: TransitionKind::Suspend,
+            since_ms: 10,
+        });
+        intent.resume_attempts = 3;
+
+        intent.on_operator_start(params("hdmi"));
+
+        assert!(intent.pending.is_none());
+        assert!(intent.suspension.is_none());
+        assert_eq!(intent.resume_attempts, 0);
+        assert_eq!(
+            intent.intended.as_ref().map(|p| p.pipeline.clone()),
+            Some("hdmi".to_string())
+        );
+    }
+
+    #[test]
+    fn switch_input_rewrites_intended_and_drops_composition() {
+        let mut intent = IntentState::default();
+        let mut started = params("hdmi");
+        started.composition = serde_json::from_value(serde_json::json!({
+            "secondary_input_id": "camera-b", "layout": "pip-top-right"
+        }))
+        .unwrap();
+        intent.on_operator_start(started);
+        intent.set_pending(TransitionKind::Suspend, params("hdmi"));
+        intent.suspension = Some(Suspension {
+            kind: TransitionKind::Suspend,
+            since_ms: 5,
+        });
+
+        intent.on_switch_input("video1");
+
+        assert!(intent.pending.is_none());
+        assert!(intent.suspension.is_none());
+        let intended = intent.intended.expect("intended survives");
+        assert_eq!(intended.input_id.as_deref(), Some("video1"));
+        assert!(intended.composition.is_none());
+    }
+
+    #[test]
+    fn merge_base_prefers_intended_over_the_running_params() {
+        let mut intent = IntentState::default();
+        intent.on_operator_start(params("hdmi"));
+        intent.suspension = Some(Suspension {
+            kind: TransitionKind::Suspend,
+            since_ms: 1,
+        });
+        let running = params("standby-projection");
+        assert_eq!(intent.merge_base(&running).pipeline, "hdmi");
+
+        intent.suspension = None;
+        assert_eq!(intent.merge_base(&running).pipeline, "standby-projection");
+        let empty = IntentState::default();
+        assert_eq!(empty.merge_base(&running).pipeline, "standby-projection");
+    }
+
+    #[test]
+    fn standby_only_projection_strips_capture_and_targets_the_standby_leg() {
+        let mut intended = params("hdmi");
+        intended.input_id = Some("video0".to_string());
+        intended.resolution = Some("1920x1080".to_string());
+
+        let projection = standby_only_projection(&intended);
+
+        assert_eq!(projection.pipeline, "test_pattern");
+        assert_eq!(
+            projection.input_id.as_deref(),
+            Some(super::super::STANDBY_LEG_ID)
+        );
+        assert!(projection.composition.is_none());
+        assert_eq!(
+            projection.resolution, intended.resolution,
+            "encode params are carried verbatim"
+        );
+        assert_eq!(projection.bitrate, intended.bitrate);
+        assert_eq!(projection.srt.host, intended.srt.host);
+    }
+
+    #[test]
+    fn resume_class_kinds_clear_suspension_on_success() {
+        assert_eq!(suspension_after_success(TransitionKind::Resume, 1), None);
+        assert_eq!(suspension_after_success(TransitionKind::Restore, 1), None);
+    }
+
+    #[test]
+    fn suspend_class_kinds_record_themselves_on_success() {
+        assert_eq!(
+            suspension_after_success(TransitionKind::Suspend, 7),
+            Some(Suspension {
+                kind: TransitionKind::Suspend,
+                since_ms: 7
+            })
+        );
+        assert_eq!(
+            suspension_after_success(TransitionKind::SafeHarbor, 9),
+            Some(Suspension {
+                kind: TransitionKind::SafeHarbor,
+                since_ms: 9
+            })
+        );
+        assert_eq!(
+            suspension_after_success(TransitionKind::Adapt, 3),
+            Some(Suspension {
+                kind: TransitionKind::Adapt,
+                since_ms: 3
+            })
+        );
+    }
+}

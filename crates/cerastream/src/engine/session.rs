@@ -31,6 +31,7 @@ use super::capture::{
     capture_input_codec_token, capture_intent_from_pipeline, network_leg, resolve_input_kind,
     CaptureIntent,
 };
+use super::capture_resilience::StartOrigin;
 use super::devices::capture_video_devices;
 use super::egress::EgressHandles;
 use super::encode::{map_graph_error, resolved_encode_wire, video_codec_label};
@@ -133,6 +134,7 @@ impl Engine {
         &self,
         params: &StartParams,
         audio_backend: AudioBackend,
+        origin: StartOrigin,
     ) -> Result<Session, EngineError> {
         #[cfg(test)]
         {
@@ -141,7 +143,7 @@ impl Engine {
                 return factory();
             }
         }
-        self.build_session_with_audio_backend(params, audio_backend)
+        self.build_session_with_origin(params, audio_backend, origin)
     }
 
     #[cfg(test)]
@@ -152,10 +154,20 @@ impl Engine {
     /// Build the live session, choosing a same-codec PASSTHROUGH graph or today's
     /// transcode graph per the layer-C decision (mode × adaptive × static gates ×
     /// GOP preflight). A `force`-ineligible request is a typed start failure.
+    #[cfg(test)]
     pub(crate) fn build_session_with_audio_backend(
         &self,
         params: &StartParams,
         audio_backend: AudioBackend,
+    ) -> Result<Session, EngineError> {
+        self.build_session_with_origin(params, audio_backend, StartOrigin::Operator)
+    }
+
+    pub(crate) fn build_session_with_origin(
+        &self,
+        params: &StartParams,
+        audio_backend: AudioBackend,
+        origin: StartOrigin,
     ) -> Result<Session, EngineError> {
         let resolved =
             resolve_session_encode_with_audio_backend(self.platform, params, audio_backend)?;
@@ -163,9 +175,11 @@ impl Engine {
         // — rather than after a successful start — is what lets the idle preview
         // follow the configuration even when the stream itself never connects, and
         // it leaves no second fallible resolve for a later caller to swallow.
-        self.preview_leg
-            .capture_geometry()
-            .record(&resolved.overrides);
+        if origin == StartOrigin::Operator {
+            self.preview_leg
+                .capture_geometry()
+                .record(&resolved.overrides);
+        }
         if let Some(selection) =
             self.resolve_composition(params.input_id.as_deref(), params.composition.as_ref())?
         {
@@ -186,11 +200,12 @@ impl Engine {
                 "skipped",
                 None,
                 Some(selection),
+                origin,
             );
         }
         match self.resolve_passthrough_decision(params, &resolved)? {
             PassthroughDecision::Passthrough { kind, gop_probe_ms } => {
-                self.build_passthrough_session(params, &resolved, kind, gop_probe_ms)
+                self.build_passthrough_session(params, &resolved, kind, gop_probe_ms, origin)
             }
             PassthroughDecision::Transcode {
                 gop_probe_outcome,
@@ -214,6 +229,7 @@ impl Engine {
                     gop_probe_outcome,
                     gop_probe_ms,
                     None,
+                    origin,
                 )
             }
         }
@@ -307,6 +323,7 @@ impl Engine {
         resolved: &ResolvedEncode,
         kind: InputKind,
         gop_probe_ms: u64,
+        origin: StartOrigin,
     ) -> Result<Session, EngineError> {
         let video = resolved.video;
         let (encode_resolution, encode_framerate) = resolved_encode_wire(&resolved.overrides);
@@ -369,6 +386,7 @@ impl Engine {
             params.audio.as_ref(),
             false,
             resolved.audio_backend,
+            origin,
         )?;
 
         Ok(Session {

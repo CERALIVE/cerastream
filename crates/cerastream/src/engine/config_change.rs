@@ -110,9 +110,10 @@ impl Engine {
             if inner.session.is_none() || inner.state != StreamState::Streaming {
                 return Err(EngineError::NotStreaming);
             }
-            let Some(base) = inner.current_params.clone() else {
+            let Some(running) = inner.current_params.as_ref() else {
                 return Err(EngineError::NotStreaming);
             };
+            let base = inner.intent.merge_base(running);
             inner.change_counter += 1;
             inner.change_in_flight = true;
             (format!("cc-{}", inner.change_counter), base)
@@ -122,11 +123,14 @@ impl Engine {
         };
 
         let merged = merge_delta(&base, &delta);
+        let suspension = self.inner.lock().intent.suspension;
+        let projection = super::intent::project(&merged, suspension);
         // Prevention first (the rollback is only the backstop): an unrealizable
         // request is refused with the stream STILL RUNNING and no `config-change`
         // event published at all, so a typo never costs a restart.
-        resolve_session_encode(self.platform, &merged)?;
-        let live_composition = delta.is_composition_only() && base.composition.is_some();
+        resolve_session_encode(self.platform, &projection)?;
+        let live_composition =
+            suspension.is_none() && delta.is_composition_only() && base.composition.is_some();
         let primary_input_id = if live_composition {
             self.inner
                 .lock()
@@ -135,9 +139,9 @@ impl Engine {
                 .and_then(|session| session.composition.as_ref())
                 .map(|composition| composition.primary_input_id.clone())
         } else {
-            merged.input_id.clone()
+            projection.input_id.clone()
         };
-        self.resolve_composition(primary_input_id.as_deref(), merged.composition.as_ref())?;
+        self.resolve_composition(primary_input_id.as_deref(), projection.composition.as_ref())?;
 
         let deadlines = *self.change_deadlines.lock();
         let _lifecycle = self.lifecycle.lock().await;
@@ -155,10 +159,21 @@ impl Engine {
         ));
         if live_composition {
             if let Some(Some(composition)) = delta.composition {
-                return Ok(self.run_live_composition_change(&attempt_id, merged, composition));
+                let result =
+                    self.run_live_composition_change(&attempt_id, projection.clone(), composition);
+                if result.phase == ConfigChangePhase::Applied {
+                    self.inner.lock().intent.set_intended(merged, &projection);
+                }
+                return Ok(result);
             }
         }
-        Ok(self.run_change(&attempt_id, merged, deadlines).await)
+        let result = self
+            .run_change(&attempt_id, projection.clone(), deadlines)
+            .await;
+        if result.phase == ConfigChangePhase::Applied {
+            self.inner.lock().intent.set_intended(merged, &projection);
+        }
+        Ok(result)
     }
 
     pub(crate) fn run_live_composition_change(
@@ -330,9 +345,12 @@ impl Engine {
         params: &StartParams,
         deadlines: ChangeDeadlines,
     ) -> Result<(), String> {
-        self.start_locked(params.clone())
-            .await
-            .map_err(|e| e.to_string())?;
+        self.start_locked(
+            params.clone(),
+            super::capture_resilience::StartOrigin::Operator,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         self.await_gate(deadlines).await
     }
 
