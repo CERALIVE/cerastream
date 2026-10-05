@@ -14,7 +14,7 @@
 //! The engine binary is deliberately NOT scanned — calling the HAL lookup with a
 //! resolved `HardwareKind` is the sanctioned wiring, not a violation.
 //!
-//! Only in-repo paths are read (AGENTS.md Rule D); comments are stripped before
+//! Only in-repo paths are read (docs/agents/anti-patterns.md Rule D); comments are stripped before
 //! matching, so a doc-comment reference to `HardwareKind` — which several of
 //! these modules legitimately carry — is not a violation. String literals are
 //! deliberately KEPT: a hardcoded `"mpph264enc"` is exactly what this catches.

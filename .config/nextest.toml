@@ -2,7 +2,7 @@
 #
 # nextest runs every test in its own process and schedules all test binaries in
 # parallel, which is the speed win over `cargo test` (one binary at a time, threads
-# within a binary). `cargo test` is kept as a documented fallback (CI + AGENTS.md):
+# within a binary). `cargo test` is kept as a documented fallback (CI + docs/agents/build.md):
 # nextest does NOT run doctests, so `cargo test --doc` remains the doctest path
 # (cerastream currently has none — the only doc fence is ```text in rtmp.rs).
 #

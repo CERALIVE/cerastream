@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// Repo-root-relative path to the fixtures dir. Climbs out of the crate but stays
-/// inside the repo (allowed by AGENTS.md Rule D — only paths *above* the repo root
+/// inside the repo (allowed by docs/agents/anti-patterns.md Rule D — only paths *above* the repo root
 /// are forbidden).
 fn pipelines_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
