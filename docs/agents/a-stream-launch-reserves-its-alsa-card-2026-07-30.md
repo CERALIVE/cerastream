@@ -1,0 +1,29 @@
+<!-- Moved verbatim from AGENTS.md on 2026-10-05 by lean-rules-docs-landing-latam -->
+
+## A STREAM LAUNCH RESERVES ITS ALSA CARD (2026-07-30) [EXISTS — ALSA ONLY]
+
+The ADR-0007 handoff released the idle sidecar before the program graph opened the
+device, synchronously and fail-closed — and starts still failed
+`audio-device-unavailable: ALSA capture device 'hw:CARD=DJIPocket3' is busy or
+unavailable` on the board (0/5 and 2/5 clean). Releasing a card orders the release,
+not the window after it: the §10/§11 selection layer reconciles every engine tick
+with no idea a start is in flight, so the meter could take the card straight back
+while the program's ALSA pre-flight was still opening it.
+
+`AudioMeter` now RESERVES the card a launch will open (`engine/lifecycle.rs`
+resolves it from the same `resolve_audio_plan` the builder uses, so the reserved and
+probed cards cannot diverge). A reserved card is not a candidate, is never opened by
+`build_live`, and is not re-entered by the parked-host recovery. Two non-obvious
+parts: the lease's 3 s `Acquiring` timeout is suppressed while the reservation
+stands — its action is `ReopenSidecar`, and every real board start runs past 3 s, so
+the timer was itself the re-acquirer — and the reservation carries a 30 s expiry as
+the liveness backstop for a caller that dies mid-launch. The FSM is unchanged; this
+is a rule in the layer above it. See ADR-0007 §5.2.
+
+`backend = "pipewire"` deliberately does none of this. PipeWire multiplexes the
+selected device, so `AudioMeter::begin_stream` creates no reservation and invokes no
+release handoff; `confirm_stream` selects the program-tail meter logically while the
+sidecar continues polling; stop clears that selection without a reacquire. A genuine
+device removal still closes and parks the sidecar — only stream-lifecycle exclusivity
+is retired. ADR-0010 §1.1 classifies every ADR-0007 rule on the two arms.
+

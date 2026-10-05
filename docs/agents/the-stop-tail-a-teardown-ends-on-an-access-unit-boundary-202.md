@@ -1,0 +1,83 @@
+<!-- Moved verbatim from AGENTS.md on 2026-10-05 by lean-rules-docs-landing-latam -->
+
+## THE STOP TAIL: A TEARDOWN ENDS ON AN ACCESS-UNIT BOUNDARY (2026-09-19) [EXISTS — Rock 5B+ A/B]
+
+A stopped stream ended mid-access-unit, so the final access unit of the recording
+was damaged: `ffmpeg -xerror` exits **183** (`AVERROR_INVALIDDATA`) with
+`corrupt input packet`, the H.264 decoder reports
+`error while decoding MB <x> <y>`, and an AAC tail reports
+`Input buffer exhausted before END element found`. Three sites in
+`Session::teardown` discarded already-encoded bytes at whatever offset the unwind
+landed on, and each now has a BOUNDED drain in front of it
+(`engine/teardown.rs`):
+
+| # | Discard site | Drain | Ceiling |
+|---|---|---|---|
+| 1 | `set_state(Null)` sent **no EOS**, so `mpegtsmux` never flushed its final packet | push EOS into the graph, wait for the program appsink to report EOS | `DRAIN_EOS_MS` = 600 |
+| 2 | `ring.close()` made the egress worker leave `next_unsent` at once, abandoning the queue | wait for the ring backlog to reach 0 | `DRAIN_RING_MS` = 150 |
+| 3 | `transport.stop()` closed the socket under libsrt's LIVE-mode `SRTO_LINGER = {0,0}` | poll `SRTO_SNDDATA` to 0 | `DRAIN_SEND_BUFFER_MS` = 300 |
+
+The requirement is a BOUNDARY, not byte-for-byte delivery: an AU-aligned
+truncation decodes clean. Six things are worth knowing before touching any of it.
+
+- **Every wait is bounded because this is the SAME unwind a live config change
+  runs.** `teardown_bounded` publishes a 5 000 ms budget CeraUI sizes its own
+  timeout from, and the pre-existing egress join already spends 2 500 ms of it.
+  `the_worst_case_stop_tail_still_fits_the_published_config_change_teardown_deadline`
+  fails the build if the three ceilings plus that join stop fitting.
+- **`SRTO_LINGER` is deliberately NOT set, and setting it is the obvious wrong
+  fix.** `l_linger` is an integer **seconds** field
+  (`srtcore/core.cpp::closeInternal` → `seconds_from(...)`), so its smallest
+  non-zero value is an order of magnitude past this budget; it applies to EVERY
+  `srt_close` including the reconnect path, where discarding the buffer is
+  CORRECT (the ring replays it) and a stall is actively harmful; and it waits on
+  exactly the `m_pSndBuffer->getCurrBufSize()` counter `SRTO_SNDDATA` reports, so
+  the explicit poll costs nothing new and buys millisecond granularity plus a
+  deadline this module owns. There is no GStreamer element property in play
+  either — egress is `appsink → libsrt FFI`, never an `srtsink`.
+- **The appsink is asked, never the bus.** `bus_loop` is the only party allowed
+  to pop the session bus (the audio-level tap rides the same drain), so a second
+  reader would race it for the EOS message. `gst_app_sink_is_eos` also answers
+  the stronger question: it is true only once no further sample can be pulled.
+  `Session::program_sink` exists for this and nothing else.
+- **The EOS flush is the whole cost, and the cost IS the recovered media.**
+  Measured on a Rock 5B+ across 1080p30/60 and 2160p30/60 × H.264/H.265, the
+  stage runs **136–304 ms** while the ring and send-buffer stages cost 0 ms on a
+  loopback rig. That time is the hardware encoder handing back frames it was
+  holding: mean delivered duration per stop rose **+82 ms** (H.264) and
+  **+107 ms** (H.265). The ceiling is ~2x the worst observed case — an earlier
+  iteration shipped 250 ms and the profile retired it, because sizing this at the
+  TYPICAL cost re-truncates exactly the configurations slowest to drain.
+- **The ring drain short-circuits when egress is already down or the reconnect
+  window is spent.** Nothing is leaving the socket in either state, so waiting
+  only spends the budget; this is what keeps a stop DURING AN OUTAGE exactly as
+  fast as it was before the drain existed.
+- **Video and audio failures are alternatives of ONE defect.** The cut lands in
+  whichever elementary stream owned the final partial packet, so a run shows
+  either a video `corrupt input packet` or an AAC `Input buffer exhausted`, never
+  reliably both — which is also why the defect reads as intermittent.
+
+Every teardown now logs one line, which is what makes this diagnosable in the
+field without a rebuild:
+
+```
+teardown: stop tail  eos=complete/165ms  ring=complete/0ms  sndbuf=complete/0ms
+```
+
+**Board A/B (2026-09-19, Rock 5B+, kernel `7.2.0-ceralive-rk3588`, slot B).**
+Before (`origin/main` `c80e0cc`, same cross toolchain): **11 of 24** sessions
+ended mid-AU — H.264 3/12, H.265 8/12. After: **0 of 20**, both codecs, zero
+`corrupt input packet` / `error while decoding MB` /
+`Input buffer exhausted`. The `change-config` resolution transaction, which runs
+this unwind plus a rebuild, moved from a 770 ms worst case to **939 ms** — 47 %
+of the 1.991 s live-disable/source-switch reference, so the fast-switch class is
+not regressed. Evidence, harness and its two corrected receiver-side confounds:
+`.omo/evidence/stop-tail-20260919/REPORT.md`.
+
+**Two limits, stated rather than implied.** The kill-mid-composition scenario was
+NOT reproduced — that board's HDMI-RX reads `Link has been severed` and no camera
+is attached, so there is no second video device to compose; the resolution-change
+transaction is the closest available proxy. And the rig is loopback, so the
+send-buffer drain measured 0 ms throughout: its 300 ms ceiling is sized for a
+real network's ACK round trip and is UNEXERCISED by this evidence.
+
