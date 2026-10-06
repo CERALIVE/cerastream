@@ -6,7 +6,7 @@
 node_modules/
 bindings/typescript/dist/
 
-# Repo-local test artifacts (NEVER escape the repo root — AGENTS.md Rule D)
+# Repo-local test artifacts (NEVER escape the repo root — docs/agents/anti-patterns.md Rule D)
 /test-results/
 
 # Local orchestration scratch (legitimately local; must appear in NO other tracked file)

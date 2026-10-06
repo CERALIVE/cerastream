@@ -1,5 +1,10 @@
 # cerastream
 
+Contributor contracts: [lean agent rules](AGENTS.md),
+[engine subsystem index](docs/agents/README.md), and
+[TypeScript binding contracts](bindings/typescript/docs/agents/README.md).
+The indexes preserve the detailed engineering obligations and qualification limits.
+
 **Losing a camera mid-stream no longer stops the stream (2026-09-23, host-verified).**
 If every real camera drops out during a live session, the engine switches to a
 black frame and keeps the SRT stream and any recording alive at a low bitrate

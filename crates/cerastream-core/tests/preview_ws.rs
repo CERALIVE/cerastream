@@ -1115,7 +1115,7 @@ impl LegControl for NoInitLeg {
 /// An MSE consumer whose init never arrives renders nothing for as long as it
 /// stays connected. Before this, the socket stayed open and completely quiet, so
 /// the client had no event to descend the tier ladder on and the operator sat on
-/// "Connecting…" indefinitely — the one preview outcome `AGENTS.md` forbids.
+/// "Connecting…" indefinitely — the one preview outcome `docs/agents/anti-patterns.md` forbids.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tier_whose_init_never_arrives_is_told_so_instead_of_being_left_silent() {
     let leg = Arc::new(NoInitLeg::default());

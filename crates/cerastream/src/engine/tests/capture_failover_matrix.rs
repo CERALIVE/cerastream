@@ -231,7 +231,7 @@ impl Matrix {
     /// down and the real compositor stand-in has stopped aggregating
     /// entirely — without the in-graph floor this branch's revert removed,
     /// that window is a genuine production freeze (matching pre-existing
-    /// `AGENTS.md` "A COMPOSITION PRIMARY LOSS IS ONE FAULT"), so it cannot
+    /// `docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md` "A COMPOSITION PRIMARY LOSS IS ONE FAULT"), so it cannot
     /// share `checkpoint`'s frame-advance requirement. Deliberately does not
     /// push into `self.states` — the sequence assertions below only track
     /// checkpoints taken while frames are actually flowing.

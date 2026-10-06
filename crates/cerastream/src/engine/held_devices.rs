@@ -3,7 +3,7 @@
 //!
 //! `libuvch264src` does not read `/dev/videoN` — it drives the USB device through
 //! libuvc, which detaches the kernel `uvcvideo` driver for the whole session (see
-//! `AGENTS.md` "UVC DEVICE SELECTION"). The node consequently DISAPPEARS the
+//! `docs/agents/uvc-device-selection-libuvch264src-index-2026-07-27.md` "UVC DEVICE SELECTION"). The node consequently DISAPPEARS the
 //! moment the leg opens the camera, and `GstDeviceMonitor` reports that as a
 //! device removal — indistinguishable, to the registry, from an unplug.
 //!

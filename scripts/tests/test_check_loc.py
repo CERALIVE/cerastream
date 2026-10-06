@@ -162,7 +162,7 @@ class ThresholdBoundaries(unittest.TestCase):
         self.assertEqual(check_loc.classify_pure(fail + 1), "fail")
 
     def test_thresholds_are_the_documented_values(self):
-        # The gate's numbers are a published contract (AGENTS.md, README.md, the
+        # The gate's numbers are a published contract (docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md, README.md, the
         # register header); pin them so a retune has to update the docs with it.
         self.assertEqual(check_loc.WARN_THRESHOLD, 750)
         self.assertEqual(check_loc.FAIL_THRESHOLD, 1000)

@@ -167,7 +167,7 @@ jobs:
       # path) the expression yields "" — the tests parse that as absent and run the
       # full-duration soak. Both invocations are preserved; coverage is unchanged.
       # Run set == `cargo test --all` (354 run / 3 ignored). `cargo test --all`
-      # stays the documented fallback runner (AGENTS.md BUILD) if nextest is ever
+      # stays the documented fallback runner (docs/agents/build.md) if nextest is ever
       # unavailable.
       # `--all` auto-discovers every `crates/*/tests/*.rs` integration binary, so
       # the Wave-E characterization suites run here with no extra step: the IPC

@@ -76,7 +76,7 @@ pub const SOAK_FULL_SECS: u64 = 60;
 /// PR-fast vs release-full soak length, in seconds. Reads the shared
 /// `CERASTREAM_E2E_SECS` knob: a parseable value shortens the soak (PR CI), an
 /// unset/blank/garbage value falls back to `full` (release CI). One knob, read by
-/// every soak test, so the two modes stay in lockstep. See AGENTS.md "Soak gating".
+/// every soak test, so the two modes stay in lockstep. See docs/agents/soak-gating-pr-fast-vs-release-full.md "Soak gating".
 pub fn soak_secs(full: u64) -> u64 {
     std::env::var("CERASTREAM_E2E_SECS")
         .ok()

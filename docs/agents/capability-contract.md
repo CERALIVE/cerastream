@@ -1,0 +1,129 @@
+<!-- Moved verbatim from AGENTS.md on 2026-10-05 by lean-rules-docs-landing-latam -->
+
+## CAPABILITY CONTRACT [PARTIAL]
+
+**Live switchability is session truth (schema 0.18.0).**
+`engine/session_switch.rs` shares one built/linked/program-switch/state predicate
+between `list-switch-targets`, session-derived `active_encode.switch_targets`, and
+manual `switch-input` admission. Never infer this roster from `sources[]` or capture
+discovery. Passthrough/composition return `[]`; absent roster means legacy/unknown.
+Capture rebind completes known-ID `Lost → Probing → Standby` under the commit lock
+before clearing degradation or reporting recovery. Automatic selection requires
+both an existing pad and an accepted FSM transition before changing the pad or
+`Session.active`; a refused transition must never produce a promotion notice.
+Bindings version `2026.9.6` replaces the unpublished `2026.9.6-rc.0` staging marker;
+no consumer may link this checkout to cross the publication boundary.
+Synthetic A/ball is explicitly `bt709`; B/SMPTE is explicitly `2:4:7:1`. The latter
+reaches the raw encoder boundary locally, but the Rockchip plugin's missing sRGB
+transfer case still blocks muxed-VUI U6 (todo 33). No hardware qualification is
+implied. Exact shape, regression evidence and limits:
+[`docs/notes/session-switch-targets.md`](../notes/session-switch-targets.md).
+
+`cerastream` is the authoritative capability emitter. `get-capabilities` is a distinct
+post-hello JSON-RPC method (one new dispatch arm — additive only; `hello` and
+`list-devices` are unchanged). The response is split into three tiers:
+
+- **Tier 1 — Platform caps.** SBC-level constraints from `PlatformProfile`
+  (`crates/cerastream-hal/src/types.rs`): max aggregate bitrate, supported
+  resolutions, supported framerates, board identifier.
+- **Tier 2 — Device caps.** Served by `list-devices` (registry-backed, wired to
+  `DeviceRegistry`). Not duplicated in `get-capabilities`. A DV-timings receiver's
+  `caps[]` carries the signal it is CURRENTLY carrying, not the driver's range
+  bounds — see "DV-TIMINGS RECEIVERS".
+- **Tier 3 — Encoder caps.** Per-board `bitrate_range` (`RangeInclusive<u32>`),
+  supported codecs, and `supported_source_kinds` expressed in the VideoSource-id
+  string space (`hdmi`, `libuvch264`, `usb_mjpeg`, `v4l_mjpeg`, `camlink`, `rtmp`,
+  `srt`, `test`). `usb_mjpeg` and `v4l_mjpeg` both map to `InputKind::Mjpeg`
+  (many-to-one). Generic H.265 is offered with a "software encode — high CPU"
+  warning badge.
+
+The additive `encoders[]` block is the per-codec engine truth consumed by CeraUI:
+`codec`, maximum pixel resolution, maximum whole framerate, normalized raw input
+`formats`, and `gates."4k60"`. Item 28 qualifies H.264 High and H.265 Main 8-bit
+on Orange Pi 5 Plus at 3840×2160 / 60000/1001 through Sony FX30 → `snps_hdmirx`
+NV16 → NV12. Those gates are `measured` only when the existing device-tree probe
+finds the exact `xunlong,orangepi-5-plus` compatible on the RK3588 platform.
+Rock, unknown identities and other platforms remain `untested`; a platform
+override alone is not board evidence. `max_framerate=60` remains a ceiling, not
+proof of exact 60/1. The golden and evidence limits live in
+[`docs/notes/4k60-qualification.md`](../notes/4k60-qualification.md); see also
+[`hardware-validation.md` §3.7](../notes/hardware-validation.md) for the
+underlying board drill. Unsupported requested codecs use the ParamsInvalid prefix
+`codec-unsupported`; an explicit capture mode absent from the selected device's
+media-type ladder uses `input-format-unsupported` and names the format.
+
+### SOURCE-ID VOCABULARY (advertise ⇒ accept) [EXISTS]
+
+**An id this engine ADVERTISES must be an id this engine ACCEPTS.** These are two
+different code paths that were free to drift, and did:
+
+| Stage | Table | Spelling |
+|-------|-------|----------|
+| advertise (`get-capabilities` `sources[].id`) | `cerastream-hal/src/source_kinds.rs` `*_SOURCE_KINDS` | `libuvch264`, `rtmp`, `srt`, `test` |
+| accept (`start.pipeline`) | `SourceKind::as_str` (`cerastream-core/src/graph/spec.rs`) | `libuvc_h264`, `rtmp_localhost`, `srt_port_4000`, `test_pattern` |
+
+`Engine::capabilities_impl` (`engine/devices.rs`) copies `VideoSourceDescriptor::id`
+onto the wire verbatim, and CeraUI builds its offered-pipeline registry from those
+ids and echoes the operator's pick straight back as `start.pipeline` — it never
+renames. So the HAL spelling IS the wire contract, and
+`source_kind_from_pipeline` matching only `as_str` meant the engine rejected its
+own advertised vocabulary with `unknown pipeline id '<id>'` (`-32602`) before ever
+opening a device. Live impact: every UVC-H.264/H.265 camera and both network
+ingests were unstartable on jetson, n100, and rk3588 (8 board/id pairs; `generic`
+was unaffected — it offers only already-matching ids).
+
+Bridged by `HAL_SOURCE_ID_ALIASES` (`engine/hardware.rs`), checked in
+`source_kind_from_pipeline` after `TEST_PATTERN_ALIASES` and before the `as_str`
+scan. Additive — canonical spellings keep resolving unchanged.
+
+`test` needs no alias row: `TEST_PATTERN_ALIASES` already carried it, which is why
+the test pattern was the one HAL id that always worked.
+
+**There is no `libuvch265` wire id.** CeraUI maps BOTH device kinds `uvc_h264` and
+`uvc_h265` to the single pipeline id `libuvch264`; the engine then picks the
+capture codec matching the requested output inside `libuvc_matched_kind`
+(`engine/capture.rs`). `SourceKind::UvcH265` / `libuvc_h265` is reachable only
+through the canonical spelling (`dump-pipeline`, golden fixtures), never from
+CeraUI.
+
+Drift is now a test failure, not a field report:
+`every_advertised_source_id_is_accepted_by_start` (`engine/tests/general.rs`) walks
+all four HAL boards and asserts each advertised id resolves — through both
+`source_kind_from_pipeline` and the production entry point
+`capture_intent_from_pipeline` — to the expected `SourceKind`, reporting every
+mismatch at once. Three companion tests pin the table from the other sides (no
+stale rows, no redundant alias rows, canonical spellings still resolve).
+
+### DV-TIMINGS RECEIVERS [EXISTS]
+
+A fixed-mode camera answers `VIDIOC_ENUM_FRAMESIZES` / `VIDIOC_ENUM_FRAMEINTERVALS`
+with its discrete modes, and GStreamer's v4l2 provider turns those into fixed caps.
+An HDMI **receiver** cannot — its mode is whatever the cable carries — so on
+`rk_hdmirx` both ioctls fail and the provider falls back to the driver's declared
+`[min, max]` bounds. What used to reach the wire was therefore not modes at all:
+
+```
+video/x-raw  32768x32768  framerate 0/1  |  2147483647/1
+video/x-raw  1920x1080    framerate 0/1  |  2147483647/1
+```
+
+CeraUI snaps a cap's resolution DOWN to a rung and its framerate to a rung within
+0.01 fps, so `32768x32768` became a `2160p` ceiling while `0/1` and `2147483647/1`
+matched no framerate rung at all — the operator saw `Device max: 4K (3840×2160) · —`
+with the FPS control `aria-invalid`. **Range bounds are not modes.** Never report
+them as such.
+
+`VIDIOC_QUERY_DV_TIMINGS` is the only ioctl that answers what the ranges cannot
+(`VIDIOC_G_PARM` also fails on `rk_hdmirx`), and it is fast enough to run per
+`list-devices` — ~1 ms, measured on the board. `sources::dv_timings` owns it:
+
+| Probe outcome | Projection |
+|---|---|
+| `Locked(mode)` | the degenerate entries collapse to ONE entry per media type carrying the real mode; frame rate snapped to the canonical fraction (`60000/1001` for 59.94) when within 0.05 fps, else reported as the exact reduced measurement |
+| `NoSignal` (`ENOLINK`/`ENOLCK`/`ERANGE`) | the degenerate entries are DROPPED — a receiver with nothing plugged in has no modes, which feeds Todo 35's signal-less/degraded path instead of a broken empty-framerate control |
+| `Unsupported` (`ENODATA`/`ENOTTY`, or the node will not open) | nothing changes; a UVC camera keeps exactly the caps it enumerated |
+
+The probe is gated on `any_degenerate` — a device with honest discrete caps is never
+opened. Entries that are already real modes are always preserved, so a device mixing
+discrete and range caps keeps everything it can legitimately report.
+

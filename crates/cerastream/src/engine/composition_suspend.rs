@@ -20,7 +20,7 @@
 //! mid-stream capture-loss supersession note. What remains, and is what this
 //! module now relies on SOLELY, is the mechanism below: the compositor
 //! genuinely refuses frames and GstAggregator flushes every sink pad for the
-//! grace window (documented in `AGENTS.md` "A COMPOSITION PRIMARY LOSS IS ONE
+//! grace window (documented in `docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md` "A COMPOSITION PRIMARY LOSS IS ONE
 //! FAULT"), then this suspend/resume transaction rebuilds a clean
 //! secondary-only stream. The grace clock is `CompositionSession::down_since`
 //! — the primary-loss latch's own timestamp — rather than a floor-specific

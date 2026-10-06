@@ -25,6 +25,7 @@
 **Checklist**
 
 - [ ] Docs updated if behavior or structure changed (Rule A: AGENTS.md, README, docs/, ARCHITECTURE.md)
+- [ ] User docs (Rule G): no user-visible change, OR ceralive-docs PR <link> updates English and Spanish, plus ceralive-website PR <link> if a landing claim changed
 - [ ] Started from updated main; branch rebased on latest `main` (Rule B)
 - [ ] Local orchestration scratch dir is referenced in no tracked file but `.gitignore` (Rule D); no `../`-escaping paths
 - [ ] Crate count still ≤ 6 — a 7th crate carries written justification here and updates `docs/CRATES.md` + `docs/ARCHITECTURE.md` §1

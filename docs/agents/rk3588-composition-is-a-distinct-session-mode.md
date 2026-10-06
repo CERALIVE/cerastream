@@ -1,0 +1,74 @@
+<!-- Moved verbatim from AGENTS.md on 2026-10-05 by lean-rules-docs-landing-latam -->
+
+## RK3588 COMPOSITION IS A DISTINCT SESSION MODE [EXISTS]
+
+`change-config.composition: null` now represents an explicit disable; omission
+still preserves the mode. Disable uses the existing bounded replacement and
+rollback transaction, never a property write. The nullable Zod/serde contract
+is prepared for bindings **2026.9.8**. Before consumer merge, publish
+`bindings-v2026.9.8` and verify its registry artifact. The npm package carries no
+Rust binary; device engine delivery is separate. OPi evidence and the related
+pre-videorate allocation correction:
+[`docs/notes/composition-lifecycle.md`](../notes/composition-lifecycle.md).
+
+`start.composition = { secondary_input_id, layout, alpha? }` selects a two-leg
+transcode graph instead of the default switching graph. Both device ids resolve
+through the same `DiscoveredDevice` → `InputKind` → `SourceSpec` →
+`build_capture_leg` path as ordinary capture. The primary normalizes to progressive
+NV12 DMA-BUF for `sink_0`; the secondary normalizes to progressive BGRA DMA-BUF for
+`sink_1`, matching the fork's asymmetric NV12-accumulator/BGRA-overlay contract.
+`rgacompositor` then feeds the unchanged queue → encoder → parser → MPEG-TS mux →
+appsink tail, so the preview tap and MPP direct-import decision still see native
+NV12 DMA-BUF.
+
+The mode is RK3588-only and fail-closed. `get-capabilities.features` includes
+`"composition"` only when `graph::properties::preflight_element` drives a real
+`rgacompositor` through NULL→READY successfully AND two distinct eligible video
+device ids are present (or a composition session is already active). Eligibility
+uses `capture_family_from_caps`, the same family resolver as `CaptureIntent::Auto`:
+audio, capless metadata nodes and unsupported media types do not count. Presence
+uses `Engine::present_devices`, shared with `list-devices`, including session-held
+and idle-preview-held libuvc devices with their retained mode ladders.
+
+The token is an offering snapshot, not a readiness or session-health verdict.
+A present receiver may have no current signal; only the capture probe establishes
+PLAYING with samples. An active composition retains the token when its secondary
+degrades or disappears, so consumers do not clear a running configuration as
+unsupported residue. Its existing degraded-input notices and bounded recovery
+remain authoritative. Re-read capabilities after inventory changes; do not cache
+the token as a permanent platform fact. No device is opened to test pair eligibility.
+A requested session without that trial returns `cerastream.params.invalid` with
+`capture_causes[].cause = "composition-unsupported"`. An unknown or duplicate
+secondary id returns `"secondary-unavailable"`.
+
+`change-config.composition` carries the complete object. On an already-composed
+session, a layout/alpha-only change writes `layout` on the running element and
+`alpha` on `sink_1`; it does not replace the pipeline. A changed secondary id runs
+through the existing capture-leg probe/realize/rebind path. Releasing `sink_1` on
+secondary loss leaves the compositor on its primary-only passthrough behavior, and
+the same bounded rejoin loop restores that exact leg. `sink_1` is an overlay, never
+a substitute program source, so a primary loss is never covered by the secondary
+INSIDE the composition graph — as of 2026-09-19 it is no longer FATAL ("A
+COMPOSITION PRIMARY LOSS IS ONE FAULT" below). **Suspend continuity (2026-09-23,
+host-verified):** a primary loss latches `CompositionSession::mark_down`
+(unchanged since before todo 11) and the compositor genuinely stops
+aggregating for the length of that latch — this is a real, visible output
+freeze, not covered by any in-graph fallback. If the primary has not rejoined
+within `COMPOSITION_SUSPEND_GRACE_MS` (2 s) the engine runs an internal
+transition to a secondary-only switching session (`capture.suspension.kind =
+composition_primary_absent`); a primary committed and stable for 3 s resumes
+the configured PiP, with three bounded resume attempts. The primary's resume
+identity is the operator's explicit `input_id`, so an auto-resolved primary
+suspends but does not resume. A genuine compositor-origin refusal takes the
+same down latch. **An earlier in-graph black floor design (todo 11a) that kept
+the picture black-with-overlay during this window instead of freezing it was
+reverted at todo 17** — its board-verification row was OWED with no board
+access, and the plan's own floor decision rule requires removing an
+OWED-or-failed floor; see `docs/notes/capture-leg-resilience.md` §11 for the
+dated supersession record. Neither the freeze-then-suspend mechanism nor a
+resume has run against a real `rgacompositor`; the host stands in with
+`fallbackswitch`. See "…STANDBY, SUSPENSIONS, INTERNAL
+TRANSITIONS" §3. The default no-composition path and its `fallbackswitch`
+semantics are unchanged. Schema `0.14.0`; bindings
+package prepared as `2026.9.3` for tag `bindings-v2026.9.3` after merge.
+

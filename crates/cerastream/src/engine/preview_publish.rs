@@ -45,7 +45,7 @@ const MSE_FALLBACK_FPS: (u64, u64) = (30, 1);
 /// den / num` of the source's own rate, so synthetic media time tracks wall clock
 /// and `mp4mux`'s media-time `fragment-duration` stops being a frame COUNT. A
 /// source that negotiates no usable framerate keeps the historical 30 fps step.
-/// (Why the timeline is synthetic at all: AGENTS.md "IDLE PREVIEW".)
+/// (Why the timeline is synthetic at all: docs/agents/idle-preview-post-probe-errors-framerate-aware-fmp4-fragment.md "IDLE PREVIEW".)
 fn mse_frame_step_us(framerate: Option<gst::Fraction>) -> u64 {
     let (num, den) = framerate
         .map(|f| (i64::from(f.numer()), i64::from(f.denom())))

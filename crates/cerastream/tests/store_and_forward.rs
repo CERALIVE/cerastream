@@ -31,7 +31,7 @@
 //! ring budget) and the spool dir is torn down at the end.
 //!
 //! The deliberate pre-/post-roll settle windows soak full in release CI and are
-//! trimmed in PR CI via `CERASTREAM_E2E_SECS` (`common::soak_settle`; see AGENTS.md
+//! trimmed in PR CI via `CERASTREAM_E2E_SECS` (`common::soak_settle`; see docs/agents/soak-gating-pr-fast-vs-release-full.md
 //! "Soak gating"). The `wait_until` budgets are safety ceilings that return early,
 //! so they are never gated — coverage is identical in both modes.
 

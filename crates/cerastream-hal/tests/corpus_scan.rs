@@ -6,7 +6,7 @@
 //! (`name=venc_bps` or `name=venc_kbps`); pure-audio fixtures are excluded.
 //!
 //! Fixtures are read from the in-repo golden corpus only
-//! (`tests/fixtures/pipelines/`); no path escapes the repo root (AGENTS.md Rule
+//! (`tests/fixtures/pipelines/`); no path escapes the repo root (docs/agents/anti-patterns.md Rule
 //! D). This couples the HAL's claims to ceracoder's known-good pipelines.
 
 use std::fs;
