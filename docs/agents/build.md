@@ -51,9 +51,9 @@ scripts/check_unwrap_audit.sh  # no production `.unwrap()`; cfg(test)-aware
 cd bindings/typescript && bun install && bun run lint && bun run typecheck && bun test && bun run build
 ```
 
-The npm-published TypeScript bindings pin Bun **1.4.0** in `packageManager`; use that
-runtime locally and in CI. `@types/bun` deliberately follows the newest published
-typings release rather than the runtime pin because its release cadence can lag Bun.
+The npm-published TypeScript bindings pin Bun **1.4.3** in `packageManager`; use that
+runtime locally and in CI. `@types/bun` follows the same **1.4.3** runtime pin,
+preserving the package's existing caret range style.
 
 **Test runner: cargo-nextest (Task 24).** `cargo nextest run --all` is the primary
 test runner; it executes each test in its own process and schedules all test
@@ -105,4 +105,3 @@ cargo build  -p cerastream            --features rist          # links librist i
 cargo clippy -p cerastream-transport  --features rist --all-targets -- -D warnings
 cargo test   -p cerastream-transport  --features rist          # sender↔receiver loopback round-trip
 ```
-
