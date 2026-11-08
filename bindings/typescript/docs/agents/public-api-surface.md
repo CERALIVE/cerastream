@@ -27,16 +27,15 @@ The last value identifies a source-event-triggered bounded capture renegotiation
 
 Full enumeration: [`API.md`](../../API.md) (the F1 audit reference). Summary:
 
-| Module | Exports |
-|--------|---------|
-| `constants.ts` | protocol/socket/version constants, config defaults, 1 MiB line cap |
-| `errors.ts` | `NotImplementedError`, `CerastreamRpcError`/`CerastreamConnectionError`/`CerastreamTimeoutError`, typed capture causes, Tier 1 RPC codes, Tier 2 runtime codes |
-| `envelope.ts` | JSON-RPC request/response/error/event + `hello` schemas |
-| `types.ts` | domain enums, unified `cerastreamConfigSchema`, device/stats |
-| `messages.ts` | the 8 v1 methods (params + result), the additive `switch-audio` / `get-capabilities` / `change-config` schemas, `requestSchemas`, `V1_METHODS` |
-| `events.ts` | the 9 event payloads (incl. additive `audio-level`, `config-change`), `eventParamsSchema`, `EVENT_TOPICS` |
-| `paths.ts` | socket-path + engine-exec helpers |
-| `config.ts` | persisted-config write/read/serialize/migrate helpers |
-| `client.ts` | `CerastreamClient` interface + `connect()` factory (Bun-native UDS) |
-| `transport.ts` | internal NDJSON/UDS line framing (not exported from index) |
-
+| Module         | Exports                                                                                                                                                        |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `constants.ts` | protocol/socket/version constants, config defaults, 1 MiB line cap                                                                                             |
+| `errors.ts`    | `NotImplementedError`, `CerastreamRpcError`/`CerastreamConnectionError`/`CerastreamTimeoutError`, typed capture causes, Tier 1 RPC codes, Tier 2 runtime codes |
+| `envelope.ts`  | JSON-RPC request/response/error/event + `hello` schemas                                                                                                        |
+| `types.ts`     | domain enums, unified `cerastreamConfigSchema`, device/stats                                                                                                   |
+| `messages.ts`  | the 8 v1 methods (params + result), the additive `switch-audio` / `get-capabilities` / `change-config` schemas, `requestSchemas`, `V1_METHODS`                 |
+| `events.ts`    | the 9 event payloads (incl. additive `audio-level`, `config-change`), `eventParamsSchema`, `EVENT_TOPICS`                                                      |
+| `paths.ts`     | socket-path + engine-exec helpers                                                                                                                              |
+| `config.ts`    | persisted-config write/read/serialize/migrate helpers                                                                                                          |
+| `client.ts`    | `CerastreamClient` interface + `connect()` factory (Bun-native UDS)                                                                                            |
+| `transport.ts` | internal NDJSON/UDS line framing (not exported from index)                                                                                                     |

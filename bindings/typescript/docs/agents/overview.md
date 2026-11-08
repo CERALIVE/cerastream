@@ -19,4 +19,3 @@ delivery. Reconnect preserves it, session replacement resets it. Tests:
 at the repository root. Publish before consumer use; nothing is published here.
 
 Parent: [../../AGENTS.md](../../../../AGENTS.md)
-

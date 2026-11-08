@@ -13,4 +13,3 @@ artifact is verified. Import the exported `ChangeConfigParams`, never shadow it.
 
 Message/event shapes here are matched byte-for-byte to `schema.md`. Change the
 schema there first, then mirror it here in the same change.
-

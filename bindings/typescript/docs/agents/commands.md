@@ -20,4 +20,3 @@ cd bindings/typescript && bun test                        # live suite now runs
 # or point at Task 29's real engine once its run-CLI is settled:
 CERASTREAM_TEST_ENGINE=/path/to/cerastream bun test
 ```
-

@@ -180,7 +180,7 @@ and positive/negative tests are documented in
 [`docs/notes/release-integrity.md`](docs/notes/release-integrity.md).
 
 The TypeScript bindings (`@ceralive/cerastream`, the public IPC contract) build and
-test with the exact Bun **1.4.3** runtime declared in their `packageManager` field:
+test with the exact Bun **1.4.4** runtime declared in their `packageManager` field:
 
 ```bash
 cd bindings/typescript

@@ -15,11 +15,11 @@ This package carries **two distinct version axes**; do not conflate them:
    the protocol major. It moves only in lockstep across both languages.
 
 2. **npm package version** — the `version` in `package.json`. This is the release
-   line of the bindings *library* and uses **CalVer** (`YYYY.MINOR.PATCH`),
+   line of the bindings _library_ and uses **CalVer** (`YYYY.MINOR.PATCH`),
    matching the cerastream workspace and the CeraUI APT convention. **SemVer
    intent applies within the CalVer string**: a backward-compatible feature is a
-   minor/patch (e.g. `2026.6.0` → `2026.6.1`), a breaking change to the *exported
-   TypeScript surface* bumps the CalVer minor/major and is called out here.
+   minor/patch (e.g. `2026.6.0` → `2026.6.1`), a breaking change to the _exported
+   TypeScript surface_ bumps the CalVer minor/major and is called out here.
    Release candidates use a `-rc.N` pre-release suffix and publish to the npm
    `next` dist-tag; stable releases publish to `latest`.
 
@@ -140,8 +140,8 @@ and every prior export is frozen.
 
 The engine can now encode the preview branch on hardware instead of software
 `x264enc`, on a board that publishes a preview-encoder capability. That is three
-separate facts for a consumer — *can this board do it*, *what did the running session
-actually build*, and *what did the operator ask for* — and they are carried on three
+separate facts for a consumer — _can this board do it_, _what did the running session
+actually build_, and _what did the operator ask for_ — and they are carried on three
 different channels chosen by **lifetime**, never conflated into one identity field.
 
 ### Added — `previewAvailabilitySchema.preview_hw_capability` (optional `boolean`)
@@ -176,13 +176,13 @@ whole field is absent when no preview branch is spliced.
 
 Read the two element names as a pair — that pairing is the informational content:
 
-| `selected_element` | `realized_element` | `mode` | `fallback_reason` | Means |
-|---|---|---|---|---|
-| absent | `x264enc` | software | absent | board publishes no preview encoder |
-| `<hw>` | `x264enc` | software | absent | operator chose software on a capable board |
-| `<hw>` | `<hw>` | hardware | absent | hardware asked for, hardware delivered |
-| `<hw>` | `x264enc` | software | `factory-missing` | the plugin is not in this image |
-| `<hw>` | `x264enc` | software | `property-failure` + `property` | the plugin rejected a declared property |
+| `selected_element` | `realized_element` | `mode`   | `fallback_reason`               | Means                                      |
+| ------------------ | ------------------ | -------- | ------------------------------- | ------------------------------------------ |
+| absent             | `x264enc`          | software | absent                          | board publishes no preview encoder         |
+| `<hw>`             | `x264enc`          | software | absent                          | operator chose software on a capable board |
+| `<hw>`             | `<hw>`             | hardware | absent                          | hardware asked for, hardware delivered     |
+| `<hw>`             | `x264enc`          | software | `factory-missing`               | the plugin is not in this image            |
+| `<hw>`             | `x264enc`          | software | `property-failure` + `property` | the plugin rejected a declared property    |
 
 `fallback_reason` is a tagged union keyed on `code` and is **absent whenever nothing
 fell back** — there is no `{code:"none"}` sentinel. `property-failure` always names
@@ -216,7 +216,7 @@ spare encode session when a stream starts. Not in this release.
 
 The single sanctioned publish for the device-platform wave-4 effort. `SCHEMA_VERSION`
 `0.10.0` → `0.11.0`, carrying one coherent capability — an operator can finally pick
-*which* mode a dual-format camera runs in — plus two honesty fields that stop the UI
+_which_ mode a dual-format camera runs in — plus two honesty fields that stop the UI
 from having to guess at a capture fault. All additive within protocol major
 `cerastream-ipc/1` (ADR-0002 §4): every prior export is frozen, `V1_METHODS` stays at
 eight, `EVENT_TOPICS` stays at nine, and a consumer that sends none of the new fields
@@ -259,7 +259,7 @@ is byte-compatible with 2026.7.4.
 - **`runtimeErrorEventSchema.selected`** (`boolean`, optional; absent ⇒ `false`) —
   the degraded input is the operator's OWN selection, so the stream is deliberately
   not going out on the camera they picked and will not move itself; only they can
-  choose another input. A degraded *non-selected* input is merely informational.
+  choose another input. A degraded _non-selected_ input is merely informational.
   The two notices already read differently, but prose is not a contract — this makes
   the distinction a field a consumer can branch on.
 
@@ -453,7 +453,7 @@ when absent).
   `"mjpeg"`). Populated for a compressed capture (static input-kind mapping) or a
   network leg (RTMP demuxed pad; SRT captured pre-decode via decodebin's
   `autoplug-continue`, never the raw pad). Absent for a raw capture or before a
-  network leg's caps resolve. Distinct from `decoder` (the runtime decode *element*
+  network leg's caps resolve. Distinct from `decoder` (the runtime decode _element_
   name); the two coexist. Rides the `status` event's `active_encode`.
 
 ## Unreleased — wire-schema `0.3.0-stub`

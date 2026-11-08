@@ -21,31 +21,31 @@ file is the F1 audit reference.
 
 ## `constants.ts`
 
-| Export | Kind | Value / Type |
-|--------|------|--------------|
-| `PROTOCOL_VERSION` | const | `"cerastream-ipc/1"` |
-| `SCHEMA_VERSION` | const | `"0.18.0"` (package `2026.9.6`) |
+| Export                | Kind  | Value / Type                                                 |
+| --------------------- | ----- | ------------------------------------------------------------ |
+| `PROTOCOL_VERSION`    | const | `"cerastream-ipc/1"`                                         |
+| `SCHEMA_VERSION`      | const | `"0.18.0"` (package `2026.9.6`)                              |
 | `COMPOSITION_FEATURE` | const | `"composition"` (catalog token; gate on the engine response) |
-| `DEFAULT_IPC_DIR` | const | `"/run/cerastream"` |
-| `IPC_DIR_ENV` | const | `"CERASTREAM_IPC_DIR"` |
-| `CONTROL_SOCKET_NAME` | const | `"control.sock"` |
-| `PREVIEW_SOCKET_NAME` | const | `"preview.sock"` |
-| `CONTROL_SOCKET_PATH` | const | `"/run/cerastream/control.sock"` |
-| `PREVIEW_SOCKET_PATH` | const | `"/run/cerastream/preview.sock"` |
-| `MAX_LINE_BYTES` | const | `1048576` (1 MiB per-line framing cap) |
-| `CERASTREAM_BIN` | const | `"cerastream"` |
-| `DEFAULT_MIN_BITRATE` | const | `300` (kbps) |
-| `DEFAULT_MAX_BITRATE` | const | `6000` (kbps) |
-| `DEFAULT_SRT_LATENCY` | const | `2000` (ms) |
-| `DEFAULT_BALANCER` | const | `"adaptive"` |
+| `DEFAULT_IPC_DIR`     | const | `"/run/cerastream"`                                          |
+| `IPC_DIR_ENV`         | const | `"CERASTREAM_IPC_DIR"`                                       |
+| `CONTROL_SOCKET_NAME` | const | `"control.sock"`                                             |
+| `PREVIEW_SOCKET_NAME` | const | `"preview.sock"`                                             |
+| `CONTROL_SOCKET_PATH` | const | `"/run/cerastream/control.sock"`                             |
+| `PREVIEW_SOCKET_PATH` | const | `"/run/cerastream/preview.sock"`                             |
+| `MAX_LINE_BYTES`      | const | `1048576` (1 MiB per-line framing cap)                       |
+| `CERASTREAM_BIN`      | const | `"cerastream"`                                               |
+| `DEFAULT_MIN_BITRATE` | const | `300` (kbps)                                                 |
+| `DEFAULT_MAX_BITRATE` | const | `6000` (kbps)                                                |
+| `DEFAULT_SRT_LATENCY` | const | `2000` (ms)                                                  |
+| `DEFAULT_BALANCER`    | const | `"adaptive"`                                                 |
 
 ## `session-switch.ts` (0.18.0, additive)
 
-| Export | Kind | Contract |
-|--------|------|----------|
-| `sessionSwitchTargetKindSchema` / `SessionSwitchTargetKind` | schema / inferred type | `capture` / `synthetic` / `network` |
-| `sessionSwitchTargetSchema` / `SessionSwitchTarget` | schema / inferred type | `{input_id, kind}` |
-| `listSwitchTargetsParamsSchema` / `ListSwitchTargetsParams` | schema / inferred type | `{}` |
+| Export                                                      | Kind                   | Contract                                         |
+| ----------------------------------------------------------- | ---------------------- | ------------------------------------------------ |
+| `sessionSwitchTargetKindSchema` / `SessionSwitchTargetKind` | schema / inferred type | `capture` / `synthetic` / `network`              |
+| `sessionSwitchTargetSchema` / `SessionSwitchTarget`         | schema / inferred type | `{input_id, kind}`                               |
+| `listSwitchTargetsParamsSchema` / `ListSwitchTargetsParams` | schema / inferred type | `{}`                                             |
 | `listSwitchTargetsResultSchema` / `ListSwitchTargetsResult` | schema / inferred type | `{session_id?, active_input?, switch_targets[]}` |
 
 `CerastreamClient.listSwitchTargets()` returns `Promise<ListSwitchTargetsResult>`.
@@ -54,73 +54,73 @@ Both root exports and `dist/session-switch.js` are generated from this module.
 
 ## `errors.ts`
 
-| Export | Kind | Notes |
-|--------|------|-------|
-| `NotImplementedError` | class | Frozen marker (no longer thrown by any path) |
-| `CerastreamRpcError` | class | Thrown on a JSON-RPC error response: `.code` (numeric), `.dataCode` (string), `.requestId`, additive `.data`, and typed `.captureCauses()` |
-| `CerastreamConnectionError` | class | Thrown when the control connection can't be reached / is lost; `.cause` |
-| `CerastreamTimeoutError` | class | Thrown when a request exceeds `requestTimeoutMs` |
-| `rpcErrorCodeSchema` | Zod enum | Tier 1 string codes (9; `audio.device_not_found` added with `switch-audio`) |
-| `RpcErrorCode` | type | `z.infer<typeof rpcErrorCodeSchema>` |
-| `RPC_ERROR_NUMERIC` | const record | `RpcErrorCode → number` (JSON-RPC numeric) |
-| `processErrorCodeSchema` | Zod enum | Tier 2 runtime codes (7) — 1:1 with CeraUI `PROCESS_ERROR_CODES` |
-| `ProcessErrorCode` | type | `z.infer<typeof processErrorCodeSchema>` |
-| `captureCauseSchema` / `CaptureCause` | schema + type | Capture refusal detail, including `composition-unsupported` and `secondary-unavailable` |
-| `processErrorSourceSchema` | Zod enum | `"srtla" \| "engine"` |
-| `ProcessErrorSource` | type | inferred |
+| Export                                | Kind          | Notes                                                                                                                                      |
+| ------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `NotImplementedError`                 | class         | Frozen marker (no longer thrown by any path)                                                                                               |
+| `CerastreamRpcError`                  | class         | Thrown on a JSON-RPC error response: `.code` (numeric), `.dataCode` (string), `.requestId`, additive `.data`, and typed `.captureCauses()` |
+| `CerastreamConnectionError`           | class         | Thrown when the control connection can't be reached / is lost; `.cause`                                                                    |
+| `CerastreamTimeoutError`              | class         | Thrown when a request exceeds `requestTimeoutMs`                                                                                           |
+| `rpcErrorCodeSchema`                  | Zod enum      | Tier 1 string codes (9; `audio.device_not_found` added with `switch-audio`)                                                                |
+| `RpcErrorCode`                        | type          | `z.infer<typeof rpcErrorCodeSchema>`                                                                                                       |
+| `RPC_ERROR_NUMERIC`                   | const record  | `RpcErrorCode → number` (JSON-RPC numeric)                                                                                                 |
+| `processErrorCodeSchema`              | Zod enum      | Tier 2 runtime codes (7) — 1:1 with CeraUI `PROCESS_ERROR_CODES`                                                                           |
+| `ProcessErrorCode`                    | type          | `z.infer<typeof processErrorCodeSchema>`                                                                                                   |
+| `captureCauseSchema` / `CaptureCause` | schema + type | Capture refusal detail, including `composition-unsupported` and `secondary-unavailable`                                                    |
+| `processErrorSourceSchema`            | Zod enum      | `"srtla" \| "engine"`                                                                                                                      |
+| `ProcessErrorSource`                  | type          | inferred                                                                                                                                   |
 
 ## `envelope.ts`
 
-| Export | Kind | Notes |
-|--------|------|-------|
-| `jsonrpcVersion` | Zod literal | `"2.0"` |
-| `requestId` | Zod union | `number \| string` |
-| `RequestId` | type | inferred |
-| `rpcRequestSchema` / `RpcRequest` | schema + type | client → server request |
-| `rpcResponseSchema` / `RpcResponse` | schema + type | success response |
-| `rpcErrorSchema` / `RpcError` | schema + type | error response |
-| `rpcEventSchema` / `RpcEvent` | schema + type | generic event notification envelope |
-| `helloParamsSchema` / `HelloParams` | schema + type | handshake params |
-| `helloResultSchema` / `HelloResult` | schema + type | handshake result |
+| Export                              | Kind          | Notes                               |
+| ----------------------------------- | ------------- | ----------------------------------- |
+| `jsonrpcVersion`                    | Zod literal   | `"2.0"`                             |
+| `requestId`                         | Zod union     | `number \| string`                  |
+| `RequestId`                         | type          | inferred                            |
+| `rpcRequestSchema` / `RpcRequest`   | schema + type | client → server request             |
+| `rpcResponseSchema` / `RpcResponse` | schema + type | success response                    |
+| `rpcErrorSchema` / `RpcError`       | schema + type | error response                      |
+| `rpcEventSchema` / `RpcEvent`       | schema + type | generic event notification envelope |
+| `helloParamsSchema` / `HelloParams` | schema + type | handshake params                    |
+| `helloResultSchema` / `HelloResult` | schema + type | handshake result                    |
 
 ## `types.ts`
 
-| Export | Kind | Notes |
-|--------|------|-------|
-| `streamStateSchema` / `StreamState` | enum + type | `idle \| starting \| streaming \| stopping` |
-| `inputModeSchema` / `InputMode` | enum + type | `manual \| auto` |
-| `balancerAlgorithmSchema` / `BalancerAlgorithm` | enum + type | `adaptive \| fixed \| aimd` |
-| `mediaClassSchema` / `MediaClass` | enum + type | `video \| audio` |
-| `previewTierSchema` / `PreviewTier` | enum + type | `webcodecs \| webrtc` |
-| `srtConfigSchema` / `SrtConfig` | schema + type | SRT transport config |
-| `bitrateConfigSchema` / `BitrateConfig` | schema + type | bitrate / balancer config |
-| `compositionLayoutSchema` / `CompositionLayout` | enum + type | Six exact `rgacompositor` PiP/PbP enum nicks |
-| `compositionConfigSchema` / `CompositionConfig` | schema + type | `{ secondary_input_id, layout, alpha? }` |
-| `cerastreamConfigSchema` / `CerastreamConfig` | schema + type | **unified engine config** (= `start` params) |
-| `PartialCerastreamConfig` | type | `z.input<typeof cerastreamConfigSchema>` |
-| `DEFAULT_BITRATE_CONFIG` | const | convenience default |
-| `DEFAULT_SRT_LATENCY_MS` | const | convenience default |
-| `captureCapSchema` / `CaptureCap` | schema + type | device capability |
-| `captureDeviceSchema` / `CaptureDevice` | schema + type | capture device |
-| `configChangePhaseSchema` / `ConfigChangePhase` | schema + type | `change-config` transaction phase |
-| `srtStatsSchema` / `SrtStats` | schema + type | transport stats |
+| Export                                          | Kind          | Notes                                        |
+| ----------------------------------------------- | ------------- | -------------------------------------------- |
+| `streamStateSchema` / `StreamState`             | enum + type   | `idle \| starting \| streaming \| stopping`  |
+| `inputModeSchema` / `InputMode`                 | enum + type   | `manual \| auto`                             |
+| `balancerAlgorithmSchema` / `BalancerAlgorithm` | enum + type   | `adaptive \| fixed \| aimd`                  |
+| `mediaClassSchema` / `MediaClass`               | enum + type   | `video \| audio`                             |
+| `previewTierSchema` / `PreviewTier`             | enum + type   | `webcodecs \| webrtc`                        |
+| `srtConfigSchema` / `SrtConfig`                 | schema + type | SRT transport config                         |
+| `bitrateConfigSchema` / `BitrateConfig`         | schema + type | bitrate / balancer config                    |
+| `compositionLayoutSchema` / `CompositionLayout` | enum + type   | Six exact `rgacompositor` PiP/PbP enum nicks |
+| `compositionConfigSchema` / `CompositionConfig` | schema + type | `{ secondary_input_id, layout, alpha? }`     |
+| `cerastreamConfigSchema` / `CerastreamConfig`   | schema + type | **unified engine config** (= `start` params) |
+| `PartialCerastreamConfig`                       | type          | `z.input<typeof cerastreamConfigSchema>`     |
+| `DEFAULT_BITRATE_CONFIG`                        | const         | convenience default                          |
+| `DEFAULT_SRT_LATENCY_MS`                        | const         | convenience default                          |
+| `captureCapSchema` / `CaptureCap`               | schema + type | device capability                            |
+| `captureDeviceSchema` / `CaptureDevice`         | schema + type | capture device                               |
+| `configChangePhaseSchema` / `ConfigChangePhase` | schema + type | `change-config` transaction phase            |
+| `srtStatsSchema` / `SrtStats`                   | schema + type | transport stats                              |
 
 ## `messages.ts` — the eight v1 methods (plus the additive ones)
 
 Each method exports `<name>ParamsSchema` + `<name>Params` and
 `<name>ResultSchema` + `<name>Result`.
 
-| Method | Params schema | Result schema |
-|--------|---------------|---------------|
-| `start` | `startParamsSchema` (= `cerastreamConfigSchema`) | `startResultSchema` |
-| `stop` | `stopParamsSchema` | `stopResultSchema` |
-| `reload-config` | `reloadConfigParamsSchema` | `reloadConfigResultSchema` |
-| `set-bitrate` | `setBitrateParamsSchema` | `setBitrateResultSchema` |
-| `request-keyframe` | `requestKeyframeParamsSchema` | `requestKeyframeResultSchema` |
-| `switch-input` | `switchInputParamsSchema` | `switchInputResultSchema` |
-| `list-devices` | `listDevicesParamsSchema` | `listDevicesResultSchema` |
-| `subscribe-events` | `subscribeEventsParamsSchema` | `subscribeEventsResultSchema` |
-| `preview-session` | `previewSessionParamsSchema` | `previewSessionResultSchema` |
+| Method             | Params schema                                    | Result schema                 |
+| ------------------ | ------------------------------------------------ | ----------------------------- |
+| `start`            | `startParamsSchema` (= `cerastreamConfigSchema`) | `startResultSchema`           |
+| `stop`             | `stopParamsSchema`                               | `stopResultSchema`            |
+| `reload-config`    | `reloadConfigParamsSchema`                       | `reloadConfigResultSchema`    |
+| `set-bitrate`      | `setBitrateParamsSchema`                         | `setBitrateResultSchema`      |
+| `request-keyframe` | `requestKeyframeParamsSchema`                    | `requestKeyframeResultSchema` |
+| `switch-input`     | `switchInputParamsSchema`                        | `switchInputResultSchema`     |
+| `list-devices`     | `listDevicesParamsSchema`                        | `listDevicesResultSchema`     |
+| `subscribe-events` | `subscribeEventsParamsSchema`                    | `subscribeEventsResultSchema` |
+| `preview-session`  | `previewSessionParamsSchema`                     | `previewSessionResultSchema`  |
 
 Plus: `eventTopicSchema` / `EventTopic`, `V1_METHODS` (the eight), `V1Method`,
 and `requestSchemas` (method → `{ params, result }`, includes `hello`).
@@ -181,11 +181,11 @@ frames actually advancing", never merely "PLAYING".
 
 ## `paths.ts` — path/exec helpers
 
-| Export | Signature | Notes |
-|--------|-----------|-------|
-| `resolveIpcDir` | `(override?: string) => string` | override → `CERASTREAM_IPC_DIR` → `/run/cerastream` |
-| `controlSocketPath` | `(dir?: string) => string` | `<ipcDir>/control.sock` |
-| `previewSocketPath` | `(dir?: string) => string` | `<ipcDir>/preview.sock` |
+| Export              | Signature                       | Notes                                                        |
+| ------------------- | ------------------------------- | ------------------------------------------------------------ |
+| `resolveIpcDir`     | `(override?: string) => string` | override → `CERASTREAM_IPC_DIR` → `/run/cerastream`          |
+| `controlSocketPath` | `(dir?: string) => string`      | `<ipcDir>/control.sock`                                      |
+| `previewSocketPath` | `(dir?: string) => string`      | `<ipcDir>/preview.sock`                                      |
 | `getCerastreamExec` | `(execPath?: string) => string` | file → dir+bin → `which` → `/usr/bin/cerastream` → bare name |
 
 (re-exports `DEFAULT_IPC_DIR`, `CONTROL_SOCKET_NAME`, `PREVIEW_SOCKET_NAME`.)
@@ -195,23 +195,23 @@ frames actually advancing", never merely "PLAYING".
 The unified engine config IS the `start` params, so a written config is exactly
 what `client.start()` accepts.
 
-| Export | Signature | Notes |
-|--------|-----------|-------|
-| `DEFAULT_CONFIG_PATH` | const | `/var/lib/cerastream/config.json` |
-| `serializeCerastreamConfig` | `(config) => string` | validate + canonical JSON |
-| `writeCerastreamConfig` | `(config, path?) => string` | validate + write; returns path |
-| `readCerastreamConfig` | `(path?) => CerastreamConfig` | read + validate |
-| `migrateCerastreamConfig` | `(input: unknown) => CerastreamConfig` | fill omitted bitrate/srt/balancer defaults, then validate |
+| Export                      | Signature                              | Notes                                                     |
+| --------------------------- | -------------------------------------- | --------------------------------------------------------- |
+| `DEFAULT_CONFIG_PATH`       | const                                  | `/var/lib/cerastream/config.json`                         |
+| `serializeCerastreamConfig` | `(config) => string`                   | validate + canonical JSON                                 |
+| `writeCerastreamConfig`     | `(config, path?) => string`            | validate + write; returns path                            |
+| `readCerastreamConfig`      | `(path?) => CerastreamConfig`          | read + validate                                           |
+| `migrateCerastreamConfig`   | `(input: unknown) => CerastreamConfig` | fill omitted bitrate/srt/balancer defaults, then validate |
 
 ## `client.ts` — IPC client surface
 
-| Export | Kind | Notes |
-|--------|------|-------|
-| `ConnectOptions` | interface | all fields optional (`connect({})` is valid): `socketPath`, `client`, `requestTimeoutMs`, `autoReconnect`, `reconnectInitialDelayMs`, `reconnectMaxDelayMs` |
-| `EventHandler` | type | `(event: EventParams) => void` |
-| `Subscription` | interface | `{ result, close() }` |
-| `CerastreamClient` | interface | the settled method surface |
-| `connect` | function | `(options?: ConnectOptions) => Promise<CerastreamClient>` — opens the UDS, runs `hello`, returns a live client |
+| Export             | Kind      | Notes                                                                                                                                                       |
+| ------------------ | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ConnectOptions`   | interface | all fields optional (`connect({})` is valid): `socketPath`, `client`, `requestTimeoutMs`, `autoReconnect`, `reconnectInitialDelayMs`, `reconnectMaxDelayMs` |
+| `EventHandler`     | type      | `(event: EventParams) => void`                                                                                                                              |
+| `Subscription`     | interface | `{ result, close() }`                                                                                                                                       |
+| `CerastreamClient` | interface | the settled method surface                                                                                                                                  |
+| `connect`          | function  | `(options?: ConnectOptions) => Promise<CerastreamClient>` — opens the UDS, runs `hello`, returns a live client                                              |
 
 `CerastreamClient` members: `hello` (readonly), `start`, `stop`, `reloadConfig`,
 `setBitrate`, `requestKeyframe`, `setEdidProfile`, `switchInput`, `listDevices`,
