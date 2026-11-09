@@ -51,8 +51,8 @@ scripts/check_unwrap_audit.sh  # no production `.unwrap()`; cfg(test)-aware
 cd bindings/typescript && bun install && bun run lint && bun run typecheck && bun test && bun run build
 ```
 
-The npm-published TypeScript bindings pin Bun **1.4.3** in `packageManager`; use that
-runtime locally and in CI. `@types/bun` follows the same **1.4.3** runtime pin,
+The npm-published TypeScript bindings pin Bun **1.4.4** in `packageManager`; use that
+runtime locally and in CI. `@types/bun` follows the same **1.4.4** runtime pin,
 preserving the package's existing caret range style.
 
 **Test runner: cargo-nextest (Task 24).** `cargo nextest run --all` is the primary

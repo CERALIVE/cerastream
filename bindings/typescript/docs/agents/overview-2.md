@@ -18,4 +18,3 @@ over a Bun-native NDJSON/UDS transport (no native deps). `NotImplementedError`
 stays exported (frozen surface) but guards nothing. npm version is CalVer
 (`2026.9.7`); the wire-schema version (`SCHEMA_VERSION`) is a separate,
 cross-language-pinned axis — see `CHANGELOG.md` "Versioning".
-

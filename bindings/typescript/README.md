@@ -67,12 +67,12 @@ bun add @ceralive/cerastream
 The schemas validate any control message on either side of the wire:
 
 ```ts
-import { startParamsSchema, eventParamsSchema } from "@ceralive/cerastream";
+import { startParamsSchema, eventParamsSchema } from '@ceralive/cerastream';
 
 const params = startParamsSchema.parse({
-  pipeline: "h264_camlink_1080p",
-  srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
-  bitrate: { min_bitrate: 500, max_bitrate: 6000 }, // balancer defaults to "adaptive"
+	pipeline: 'h264_camlink_1080p',
+	srt: { host: 'relay.example.com', port: 8890, latency_ms: 2000 },
+	bitrate: { min_bitrate: 500, max_bitrate: 6000 }, // balancer defaults to "adaptive"
 });
 
 const event = eventParamsSchema.parse(incomingNotification.params); // typed by `type`
@@ -81,24 +81,24 @@ const event = eventParamsSchema.parse(incomingNotification.params); // typed by 
 Drive the engine through the control plane:
 
 ```ts
-import { connect } from "@ceralive/cerastream";
+import { connect } from '@ceralive/cerastream';
 
 const client = await connect({ autoReconnect: true }); // hello handshake runs here
 console.log(client.hello.engine_version);
 const capabilities = await client.getCapabilities();
 console.log(capabilities.preview?.bound);
 
-const sub = await client.subscribeEvents({ topics: ["status", "bitrate"] }, (ev) => {
-  if (ev.type === "bitrate") console.log("bitrate", ev.current_bitrate);
+const sub = await client.subscribeEvents({ topics: ['status', 'bitrate'] }, (ev) => {
+	if (ev.type === 'bitrate') console.log('bitrate', ev.current_bitrate);
 });
 
 await client.start({
-  pipeline: "h264_camlink_1080p",
-  srt: { host: "relay.example.com", port: 8890, latency_ms: 2000 },
-  bitrate: { min_bitrate: 500, max_bitrate: 6000 },
+	pipeline: 'h264_camlink_1080p',
+	srt: { host: 'relay.example.com', port: 8890, latency_ms: 2000 },
+	bitrate: { min_bitrate: 500, max_bitrate: 6000 },
 });
 await client.setBitrate({ max_bitrate: 4500 });
-await client.switchInput({ input_id: "video0" });
+await client.switchInput({ input_id: 'video0' });
 await client.stop();
 
 sub.close();

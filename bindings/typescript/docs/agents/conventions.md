@@ -10,4 +10,3 @@
 - **No `any`.** Strict TS (`noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`).
 - **Bun-native runtime.** The client/transport use Bun sockets only — no
   node-gyp/native deps, no `gst`/FFI. Keep the published surface dependency-free.
-
