@@ -284,14 +284,20 @@ fn encoder_bitrate_property_is_the_real_gobject_name_per_platform() {
     ];
     for (platform, property) in expected {
         assert_eq!(
-            encoder_bitrate_property(*platform, VideoCodec::H264),
+            encoder_bitrate_property(
+                super::platform_plan::PlatformPlan::new(*platform),
+                VideoCodec::H264,
+            ),
             *property,
             "{platform:?} h264"
         );
     }
     for platform in [HardwareKind::Rk3588, HardwareKind::N100] {
         assert_eq!(
-            encoder_bitrate_property(platform, VideoCodec::H265),
+            encoder_bitrate_property(
+                super::platform_plan::PlatformPlan::new(platform),
+                VideoCodec::H265,
+            ),
             "bitrate",
             "{platform:?} h265"
         );

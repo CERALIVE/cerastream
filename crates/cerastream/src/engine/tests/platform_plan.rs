@@ -8,6 +8,33 @@ use super::platform_plan::PlatformPlan;
 use super::{resolve_board, Engine, HardwareProbes};
 
 #[test]
+fn default_video_codec_matches_the_platform_chain_for_every_hardware_kind() {
+    for kind in [
+        HardwareKind::Generic,
+        HardwareKind::Jetson,
+        HardwareKind::N100,
+        HardwareKind::Rk3588,
+    ] {
+        for board in [None, Some(BoardId::OrangePi5Plus)] {
+            let chain = cerastream_hal::platform::chain_for(kind, board);
+            let default = chain
+                .specific
+                .iter()
+                .chain(chain.general)
+                .find_map(|layer| layer.default_codec);
+            let codec = match super::default_video_codec(super::hardware::platform_profile(kind)) {
+                cerastream_core::graph::VideoCodec::H264 => Codec::H264,
+                cerastream_core::graph::VideoCodec::H265 => Codec::H265,
+                cerastream_core::graph::VideoCodec::X264 => {
+                    panic!("the default codec must name a platform encoder")
+                }
+            };
+            assert_eq!(Some(codec), default, "{kind:?}/{board:?}");
+        }
+    }
+}
+
+#[test]
 fn board_quirk_changes_hdmi_capture_route_without_changing_providers() {
     static CHIP: Layer = Layer {
         quirks: &[],

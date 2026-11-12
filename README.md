@@ -105,7 +105,9 @@ encoder specs, defaults, capture converter factories and optional preview encode
 Decoder preferences and strictness also read the chain. Engine assembly reads
 Normalize for synthetic/network converters and scaler insertion, NetworkDecode
 for declared decode versus autoplug, and Compose for compositor availability.
-The remaining probe, bitrate-property and pixel-path reporting migration is incomplete.
+Encoder preflight uses Encode-provider provenance, runtime bitrate properties
+come from the selected Encode provider (generic H.264 for forced x264), and
+pixel-path reporting reads the plan's sealed policy.
 
 ## Build & test
 

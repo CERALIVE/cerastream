@@ -10,12 +10,14 @@ use cerastream_core::graph::{
     Resolution, Role, VideoCodec,
 };
 use cerastream_core::switching::DEFAULT_FAILOVER_TIMEOUT_MS;
+use cerastream_hal::platform::{Provider, Slot};
 use cerastream_hal::{BitrateUnit, Codec, HardwareKind};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::{ActiveEncode, Event, PreviewEncoderRealized};
 use cerastream_ipc::messages::{CompositionLayout, StreamState};
 
 use super::hardware::VIDEO_SWITCH_NAME;
+use super::platform_plan::PlatformPlan;
 use super::AUDIO_DELAY_ELEMENT;
 
 pub(super) const VIDEO_COMPOSITOR_NAME: &str = "video_compositor";
@@ -110,16 +112,22 @@ pub(crate) fn encoder_bitrate_unit(base: &GraphSpec) -> BitrateUnit {
 /// property the bitrate loop `set_property`s each tick. The name and unit remain
 /// independently HAL-owned even where multiple encoder families use `bitrate`.
 /// Resolved from the HAL [`BitrateProperty`](cerastream_hal::BitrateProperty)
-/// (the single source of truth), keyed by the active platform + graph codec.
+/// (the single source of truth), keyed by the session plan + graph codec.
 /// Distinct from the element *instance* name (`venc_bps`/`venc_kbps`) that
 /// [`encoder_bitrate_unit`] reads.
-pub(crate) fn encoder_bitrate_property(platform: HardwareKind, video: VideoCodec) -> &'static str {
-    let profile = cerastream_hal::profile(platform);
-    let spec = match video {
-        VideoCodec::H265 => profile.h265_encoder(),
-        VideoCodec::X264 | VideoCodec::H264 => profile.h264_encoder(),
+pub(crate) fn encoder_bitrate_property(plan: PlatformPlan, video: VideoCodec) -> &'static str {
+    let (plan, codec) = match video {
+        VideoCodec::H265 => (plan, Codec::H265),
+        VideoCodec::H264 => (plan, Codec::H264),
+        VideoCodec::X264 => (PlatformPlan::new(HardwareKind::Generic), Codec::H264),
     };
-    spec.bitrate.gobject_property
+    match plan.provider(Slot::Encode(codec)) {
+        Ok(Provider::Element(decl)) => match decl.bitrate {
+            Some(bitrate) => bitrate.gobject_property,
+            None => unreachable!("every built-in Encode slot declares a bitrate property"),
+        },
+        _ => unreachable!("every built-in Encode slot declares an element"),
+    }
 }
 
 pub(crate) fn video_parser_spec(video: VideoCodec) -> ElementSpec {
