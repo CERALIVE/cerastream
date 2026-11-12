@@ -25,6 +25,10 @@ pub(crate) mod modes;
 mod qualification_tests;
 
 #[cfg(test)]
+#[path = "devices/tests/capability_snapshots.rs"]
+mod capability_snapshots_tests;
+
+#[cfg(test)]
 mod classification_tests;
 
 use super::encode::{bitrate_unit_str, codec_str};

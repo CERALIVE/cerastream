@@ -1,0 +1,119 @@
+{
+  "audio_live_switch": true,
+  "encoder": {
+    "bitrate_range": {
+      "max": 20000000,
+      "min": 500000,
+      "unit": "bps"
+    },
+    "codecs": [
+      "h265",
+      "h264"
+    ]
+  },
+  "encoders": [
+    {
+      "codec": "h265",
+      "formats": [
+        "NV12"
+      ],
+      "gates": {
+        "4k60": "untested",
+        "reason": "board drill todo 36 pending"
+      },
+      "max_framerate": 60,
+      "max_resolution": "3840x2160"
+    },
+    {
+      "codec": "h264",
+      "formats": [
+        "NV12"
+      ],
+      "gates": {
+        "4k60": "untested",
+        "reason": "board drill todo 36 pending"
+      },
+      "max_framerate": 60,
+      "max_resolution": "3840x2160"
+    }
+  ],
+  "features": [
+    "video-passthrough",
+    "input-mode",
+    "audio-pcm-spec",
+    "capture-standby",
+    "failover-rate-policy"
+  ],
+  "fec_capable": true,
+  "latency_range": {
+    "default": 1500,
+    "max": 5000,
+    "min": 100
+  },
+  "network_embedded_audio": true,
+  "platform": {
+    "hardware_accelerated": true,
+    "hardware_kind": "jetson",
+    "max_resolution": "3840x2160",
+    "source": "detected",
+    "supports_h265": true
+  },
+  "profile_catalog_version": "1.0.0",
+  "sources": [
+    {
+      "default_framerate": 30,
+      "default_resolution": "1080p",
+      "id": "camlink",
+      "supports_audio": true,
+      "supports_framerate_override": true,
+      "supports_resolution_override": true
+    },
+    {
+      "default_framerate": 30,
+      "default_resolution": "1080p",
+      "id": "libuvch264",
+      "supports_audio": true,
+      "supports_framerate_override": true,
+      "supports_resolution_override": true
+    },
+    {
+      "default_framerate": 30,
+      "default_resolution": "1080p",
+      "id": "v4l_mjpeg",
+      "supports_audio": true,
+      "supports_framerate_override": true,
+      "supports_resolution_override": true
+    },
+    {
+      "default_framerate": 25,
+      "default_resolution": "1080p",
+      "id": "rtmp",
+      "supports_audio": true,
+      "supports_framerate_override": true,
+      "supports_resolution_override": false
+    },
+    {
+      "default_framerate": 30,
+      "default_resolution": "1080p",
+      "id": "srt",
+      "supports_audio": true,
+      "supports_framerate_override": true,
+      "supports_resolution_override": false
+    },
+    {
+      "default_framerate": 30,
+      "default_resolution": "1080p",
+      "id": "test",
+      "supports_audio": true,
+      "supports_framerate_override": true,
+      "supports_resolution_override": true
+    }
+  ],
+  "supported_profiles": [
+    "balanced",
+    "low-latency",
+    "resilient",
+    "classic",
+    "low-latency-fec"
+  ]
+}
