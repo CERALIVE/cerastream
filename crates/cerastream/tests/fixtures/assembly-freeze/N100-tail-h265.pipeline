@@ -1,0 +1,13 @@
+# elements (index: factory [name=…] [role=…] props…)
+#0 fallbackswitch name=video_switch auto-switch=false timeout=200000000
+#1 queue
+#2 qsvh265enc name=venc_kbps role=encoder gop-size=60 rate-control=1 target-usage=7 low-latency=true
+#3 h265parse config-interval=-1
+#4 mpegtsmux name=mux role=mux alignment=7
+#5 appsink name=appsink role=program_sink
+# links (from[:pad] -> to[:pad])
+0 -> 1
+1 -> 2
+2 -> 3
+3 -> 4
+4 -> 5

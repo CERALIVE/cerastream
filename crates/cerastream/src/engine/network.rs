@@ -5,11 +5,11 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use super::encode::property_error;
-use cerastream_core::graph::properties::CheckedPropertyExt;
+use cerastream_core::graph::properties::{apply_properties, CheckedPropertyExt};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use cerastream_core::graph::{self, AudioCodec};
+use cerastream_core::graph::{self, AudioCodec, ElementSpec};
 use cerastream_core::sources::{srt_ingest_uri, InputKind};
 use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
 use cerastream_hal::HardwareKind;
@@ -19,7 +19,7 @@ use cerastream_ipc::messages::AudioConfig;
 use crate::audio::{resolve_audio_plan, AudioPlan};
 
 use super::audio::{make_program_level, resolve_audio_codec};
-use super::encode::{link, make};
+use super::encode::{link, make, make_from_spec};
 use super::probe::{network_input_codec_token, NetworkCodecCell};
 mod declared;
 
@@ -148,6 +148,23 @@ fn network_source_elements_with(
     }
 }
 
+pub(crate) fn network_video_branch_plan(caps: &str, platform: HardwareKind) -> Vec<ElementSpec> {
+    let convert = ElementSpec::new(if platform == HardwareKind::Rk3588 {
+        "rgaconvert"
+    } else {
+        "videoconvert"
+    });
+    let scale = (platform != HardwareKind::Rk3588).then(|| ElementSpec::new("videoscale"));
+    let mut chain = vec![convert];
+    chain.extend(scale);
+    chain.extend([
+        ElementSpec::new("videorate"),
+        ElementSpec::caps(caps),
+        ElementSpec::new("queue"),
+    ]);
+    chain
+}
+
 /// Pre-build the network video branch into a fresh `fallbackswitch` sink pad
 /// (`videoconvert → videoscale → videorate → capsfilter → queue`), returning the
 /// branch head's sink pad (where the demux video pad links, after a decode step
@@ -159,37 +176,22 @@ pub(crate) fn build_network_video_branch(
     index: usize,
     platform: HardwareKind,
 ) -> Result<(gst::Pad, gst::Pad), EngineError> {
-    let convert = make(if platform == HardwareKind::Rk3588 {
-        "rgaconvert"
-    } else {
-        "videoconvert"
-    })?;
-    let scale = (platform != HardwareKind::Rk3588)
-        .then(|| make("videoscale"))
-        .transpose()?;
-    let rate = make("videorate")?;
-    let capsfilter = make("capsfilter")?;
-    capsfilter
-        .set_property_checked("caps", caps)
-        .map_err(property_error)?;
-    let queue = make("queue")?;
-
-    let mut chain = vec![&convert];
-    chain.extend(scale.iter());
-    chain.extend([&rate, &capsfilter, &queue]);
-    for e in chain {
+    let chain = network_video_branch_plan(&caps.to_string(), platform)
+        .iter()
+        .map(|spec| {
+            let element = make_from_spec(spec)?;
+            apply_properties(&element, spec).map_err(property_error)?;
+            Ok(element)
+        })
+        .collect::<Result<Vec<_>, EngineError>>()?;
+    for e in &chain {
         pipeline
             .add(e)
             .map_err(|err| EngineError::Internal(format!("add network video element: {err}")))?;
     }
-    if let Some(scale) = &scale {
-        link(&convert, scale)?;
-        link(scale, &rate)?;
-    } else {
-        link(&convert, &rate)?;
+    for pair in chain.windows(2) {
+        link(&pair[0], &pair[1])?;
     }
-    link(&rate, &capsfilter)?;
-    link(&capsfilter, &queue)?;
 
     let sink_pad = switch.request_pad_simple("sink_%u").ok_or_else(|| {
         EngineError::Internal("fallbackswitch denied a network video sink pad".to_string())
@@ -197,14 +199,14 @@ pub(crate) fn build_network_video_branch(
     sink_pad
         .set_property_checked("priority", u32::try_from(index).unwrap_or(u32::MAX))
         .map_err(property_error)?;
-    let queue_src = queue
+    let queue_src = chain[chain.len() - 1]
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("network video queue has no src pad".to_string()))?;
     queue_src
         .link(&sink_pad)
         .map_err(|e| EngineError::Internal(format!("link network video into switch: {e}")))?;
 
-    let head_sink = convert
+    let head_sink = chain[0]
         .static_pad("sink")
         .ok_or_else(|| EngineError::Internal("videoconvert has no sink pad".to_string()))?;
     Ok((head_sink, sink_pad))

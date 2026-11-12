@@ -1163,6 +1163,10 @@ impl EngineControl for Engine {
 mod tests;
 
 #[cfg(test)]
+#[path = "engine/tests/assembly_freeze.rs"]
+mod assembly_freeze_tests;
+
+#[cfg(test)]
 #[path = "engine/tests/session_switch.rs"]
 mod session_switch_tests;
 
