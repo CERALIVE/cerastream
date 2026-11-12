@@ -125,7 +125,7 @@ pub(crate) fn caps_for(entries: &[CapsEntry]) -> Option<Vec<CaptureCap>> {
                     width: entry.width,
                     height: entry.height,
                     framerate: None,
-                    media_type: media_type.clone(),
+                    media_type,
                 },
             );
         } else {
