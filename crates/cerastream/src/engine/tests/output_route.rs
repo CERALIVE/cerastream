@@ -8,7 +8,80 @@ use super::session::resolve_session_encode;
 use super::Engine;
 use super::{decide_passthrough, GopProbe, PassthroughDecision, PassthroughIneligible};
 use cerastream_core::sources::InputKind;
+use cerastream_ipc::constants::ROUTE_REASONS;
+use cerastream_ipc::events::{Event, EventEnvelope};
 use cerastream_ipc::messages::VideoPassthrough;
+use cerastream_ipc::EventBus;
+use gstreamer::prelude::*;
+
+fn reported_reason(session: &super::Session) -> String {
+    let wire = serde_json::to_value(session.active_encode()).unwrap();
+    let reason = wire["route_reason"].as_str().expect("route reason");
+    assert!(ROUTE_REASONS.contains(&reason), "unlisted reason {reason}");
+    reason.to_owned()
+}
+
+#[test]
+fn route_reason_composition_mode_is_reported_on_the_wire() {
+    gstreamer::init().expect("GStreamer");
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let mut session = super::Session::fake(engine.make_transport_unconnected().unwrap());
+    session.mode = super::SessionMode::Composition;
+    assert_eq!(reported_reason(&session), "composition");
+}
+
+#[test]
+fn route_reason_passthrough_mode_is_reported_on_the_wire() {
+    gstreamer::init().expect("GStreamer");
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let mut session = super::Session::fake(engine.make_transport_unconnected().unwrap());
+    session.mode = super::SessionMode::Passthrough;
+    assert_eq!(reported_reason(&session), "passthrough");
+}
+
+#[test]
+fn route_reason_survives_the_real_network_codec_announcement() {
+    gstreamer::init().expect("GStreamer");
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let bus = EventBus::new();
+    let mut events = bus.subscribe();
+    engine.set_bus(bus);
+    let params: StartParams = serde_json::from_value(json!({
+        "pipeline": "srt",
+        "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 200},
+        "bitrate": {"min_bitrate": 500, "max_bitrate": 6000},
+        "audio": {"mode": "none"}
+    }))
+    .unwrap();
+    let session = engine.build_session(&params).expect("network session");
+    let demux = session
+        .pipeline
+        .children()
+        .into_iter()
+        .find(|element| {
+            element
+                .factory()
+                .is_some_and(|factory| factory.name() == "decodebin")
+        })
+        .expect("production network decodebin");
+    let source = gstreamer::ElementFactory::make("identity").build().unwrap();
+    let pad = source.static_pad("src").unwrap();
+    let caps = gstreamer::Caps::builder("video/x-h264").build();
+    assert!(demux.emit_by_name::<bool>("autoplug-continue", &[&pad, &caps]));
+    let event = events
+        .try_recv()
+        .expect("codec announcement")
+        .params
+        .clone();
+    assert!(matches!(event, Event::Status { .. }));
+    let wire = serde_json::to_value(EventEnvelope::new(event)).unwrap();
+    assert_eq!(
+        wire["params"]["active_encode"]["route_reason"],
+        "not-compressed"
+    );
+    assert_eq!(wire["params"]["active_encode"]["input_codec"], "h264");
+    assert_eq!(reported_reason(&session), "not-compressed");
+}
 
 #[test]
 fn default_codec_reports_the_engine_default_per_platform() {
@@ -120,13 +193,14 @@ fn route_reason_matrix_reaches_active_encode_without_changing_probe_telemetry() 
                 &params,
                 resolve_session_encode(HardwareKind::Generic, &params).unwrap(),
                 (gop_probe_outcome, gop_probe_ms),
-                log_reason,
+                Some(log_reason),
                 None,
                 StartOrigin::Operator,
             )
             .expect("real transcode session with a synthetic source");
         let report = session.active_encode();
         assert_eq!(report.route_reason.as_deref(), Some(expected));
+        assert_eq!(reported_reason(&session), expected);
         assert_eq!(report.gop_probe_outcome.as_deref(), Some(gop_probe_outcome));
         assert_eq!(report.gop_probe_ms, gop_probe_ms);
         eprintln!("route_reason={expected}, probe={gop_probe_outcome}, ms={gop_probe_ms:?}");
@@ -171,5 +245,6 @@ fn route_reason_for_a_passthrough_suspend_projection_is_distinct_from_operator_o
             session.active_encode().route_reason.as_deref(),
             Some(expected)
         );
+        assert_eq!(reported_reason(&session), expected);
     }
 }

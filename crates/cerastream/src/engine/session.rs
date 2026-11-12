@@ -204,7 +204,7 @@ impl Engine {
                 params,
                 resolved,
                 ("skipped", None),
-                "composition",
+                None,
                 Some(selection),
                 origin,
             );
@@ -241,7 +241,7 @@ impl Engine {
                     params,
                     resolved,
                     (gop_probe_outcome, gop_probe_ms),
-                    route_reason,
+                    Some(route_reason),
                     None,
                     origin,
                 )
@@ -456,7 +456,7 @@ impl Engine {
             draining: false,
             drain_first_packet: false,
             gop_probe_outcome: "eligible",
-            route_reason: "passthrough",
+            transcode_reason: None,
             gop_probe_ms: Some(gop_probe_ms),
             degraded_inputs: Vec::new(),
             rebind: None,

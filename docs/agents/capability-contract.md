@@ -13,8 +13,9 @@ across reconnects. Known tokens are exported as `ROUTE_REASONS` in Rust and
 TypeScript: `passthrough`, `passthrough-off`, `adaptive-active`, `gop-too-long`,
 `gop-unknown`, `not-compressed`, `cross-codec`, `overlay-enabled`, `caps-change`,
 `composition`, and `passthrough-suspended`. The last names the transcode session
-that replaces a lost passthrough source. Composition reports `composition`;
-ordinary transcode reports the existing passthrough decision's reason. Network
+that replaces a lost passthrough source. Composition and passthrough tokens
+are projected from the realized session mode;
+ordinary transcode retains the existing passthrough decision's reason. Network
 codec announcements carry the same reason as the session's status heartbeats.
 Both fields are optional open strings: legacy payloads omit them, and a future
 codec or reason must not cause a binding to reject an otherwise valid report.

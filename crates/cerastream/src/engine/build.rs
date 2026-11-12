@@ -219,7 +219,7 @@ impl Engine {
         params: &StartParams,
         resolved: ResolvedEncode,
         gop_probe: (&'static str, Option<u64>),
-        route_reason: &'static str,
+        transcode_reason: Option<&'static str>,
         composition_selection: Option<CompositionSelection>,
         origin: StartOrigin,
     ) -> Result<Session, EngineError> {
@@ -324,7 +324,7 @@ impl Engine {
                         passthrough: Some(false),
                         gop_probe_outcome: Some(gop_probe_outcome.to_string()),
                         gop_probe_ms,
-                        route_reason: Some(route_reason.to_owned()),
+                        route_reason: transcode_reason.map(str::to_owned),
                         ..ActiveEncode::new(
                             encode_codec.clone(),
                             encode_resolution.clone(),
@@ -534,7 +534,7 @@ impl Engine {
             draining: false,
             drain_first_packet: false,
             gop_probe_outcome,
-            route_reason,
+            transcode_reason,
             gop_probe_ms,
             degraded_inputs: degraded,
             rebind,

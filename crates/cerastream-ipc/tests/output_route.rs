@@ -1,6 +1,6 @@
 use cerastream_ipc::constants::ROUTE_REASONS;
 use cerastream_ipc::events::ActiveEncode;
-use cerastream_ipc::messages::GetCapabilitiesResult;
+use cerastream_ipc::messages::{GetCapabilitiesResult, VideoCodec};
 use serde_json::json;
 
 fn capabilities() -> serde_json::Value {
@@ -16,6 +16,21 @@ fn capabilities() -> serde_json::Value {
         },
         "sources": []
     })
+}
+
+#[test]
+fn every_ipc_video_codec_variant_has_its_exact_wire_token() {
+    for (codec, token) in [
+        (VideoCodec::H264, "h264"),
+        (VideoCodec::H265, "h265"),
+        (VideoCodec::Av1, "av1"),
+    ] {
+        assert_eq!(serde_json::to_value(codec).unwrap(), token);
+        assert_eq!(
+            serde_json::from_value::<VideoCodec>(json!(token)).unwrap(),
+            codec
+        );
+    }
 }
 
 #[test]
