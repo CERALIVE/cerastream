@@ -15,6 +15,7 @@
 
 mod capture_normalization;
 mod decoder_selection;
+pub mod platform;
 mod preview_capability;
 mod profiles;
 mod source_kinds;
