@@ -1,0 +1,45 @@
+# elements (index: factory [name=…] [role=…] props…)
+#0 mpegtsmux name=mux role=mux
+#1 appsink name=appsink role=program_sink
+#2 libuvch264src role=video_source
+#3 capsfilter caps=video/x-h264,framerate=60/1
+#4 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
+#5 nvv4l2decoder
+#6 nvvidconv interpolation-method=5
+#7 capsfilter caps=video/x-raw,width=1920,height=1080
+#8 identity name=v_delay role=v_delay signal-handoffs=TRUE
+#9 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
+#10 queue
+#11 nvvidconv interpolation-method=5
+#12 nvv4l2h265enc name=venc_bps role=encoder control-rate=1 qp-range=28,50:0,38:0,50 iframeinterval=60 preset-level=4 maxperf-enable=true EnableTwopassCBR=true insert-sps-pps=true
+#13 h265parse config-interval=-1
+#14 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
+#15 alsasrc role=audio_source device=hw:2
+#16 identity name=a_delay role=a_delay signal-handoffs=TRUE
+#17 volume volume=1.0
+#18 audioconvert
+#19 voaacenc role=audio_encoder bitrate=128000
+#20 aacparse
+#21 queue max-size-time=10000000000 max-size-buffers=1000
+# links (from[:pad] -> to[:pad])
+0 -> 1
+2 -> 3
+3 -> 4
+4 -> 5
+5 -> 6
+6 -> 7
+7 -> 8
+8 -> 9
+9 -> 10
+10 -> 11
+11 -> 12
+12 -> 13
+13 -> 14
+14 -> 0
+15 -> 16
+16 -> 17
+17 -> 18
+18 -> 19
+19 -> 20
+20 -> 21
+21 -> 0

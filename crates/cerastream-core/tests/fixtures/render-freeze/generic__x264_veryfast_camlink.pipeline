@@ -1,0 +1,35 @@
+# elements (index: factory [name=…] [role=…] props…)
+#0 mpegtsmux name=mux role=mux
+#1 appsink name=appsink role=program_sink
+#2 v4l2src role=video_source
+#3 identity name=v_delay role=v_delay signal-handoffs=TRUE
+#4 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
+#5 queue
+#6 videoconvert
+#7 x264enc name=venc_kbps role=encoder speed-preset=3 key-int-max=60
+#8 h264parse config-interval=-1
+#9 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
+#10 alsasrc role=audio_source device=hw:2
+#11 identity name=a_delay role=a_delay signal-handoffs=TRUE
+#12 volume volume=1.0
+#13 audioconvert
+#14 avenc_aac role=audio_encoder bitrate=131072
+#15 aacparse
+#16 queue max-size-time=10000000000 max-size-buffers=1000
+# links (from[:pad] -> to[:pad])
+0 -> 1
+2 -> 3
+3 -> 4
+4 -> 5
+5 -> 6
+6 -> 7
+7 -> 8
+8 -> 9
+9 -> 0
+10 -> 11
+11 -> 12
+12 -> 13
+13 -> 14
+14 -> 15
+15 -> 16
+16 -> 0
