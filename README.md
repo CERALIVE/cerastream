@@ -98,9 +98,11 @@ Six crates (the approved set — see [`docs/CRATES.md`](docs/CRATES.md)):
 | `cerastream` | bin | Entry point: wires the crates, runs `cerastream.service` |
 
 The HAL's static [platform layer model](docs/adding-a-platform.md#staged-layer-model)
-is staged [PARTIAL]: its pure resolver and equivalence tests exist alongside the
-current profiles. Production profiles and engine assembly still use the existing
-paths.
+is [PARTIAL]: the four production profiles delegate through private adapters for
+encoder specs, defaults, capture converter factories and optional preview encoders.
+Decoder preferences and strictness also read the chain. Engine assembly still
+selects synthetic/network converters, network decode and compositor availability
+directly; those paths have not yet migrated to slot lookups.
 
 ## Build & test
 
