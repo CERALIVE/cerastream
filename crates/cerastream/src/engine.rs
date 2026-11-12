@@ -117,6 +117,10 @@ mod passthrough_suspend;
 #[path = "engine/tests/passthrough_suspend.rs"]
 mod passthrough_suspend_tests;
 mod pipeline;
+mod platform_plan;
+#[cfg(test)]
+#[path = "engine/tests/platform_plan.rs"]
+mod platform_plan_tests;
 mod play_state;
 mod preview_encode;
 mod probe;
@@ -196,7 +200,10 @@ pub(crate) use self::types::{
 };
 
 // Public API surface preserved for `run.rs` (crate::engine::…).
-pub use self::hardware::{hardware_override_warning, resolve_hardware_kind, HardwareProbes};
+pub use self::hardware::{
+    hardware_override_warning, resolve_board, resolve_hardware_kind, HardwareProbes,
+};
+use self::platform_plan::PlatformPlan;
 
 /// Upper bound on ONE `change-config` attempt, in ms (Todo 9).
 pub const CHANGE_CONFIG_ATTEMPT_BOUND_MS: u64 =
@@ -666,6 +673,7 @@ struct BufferingState {
 pub struct Engine {
     cfg: Mutex<Config>,
     platform: HardwareKind,
+    plan: PlatformPlan,
     inner: Arc<Mutex<Inner>>,
     bus: Arc<OnceLock<EventBus>>,
     origin: Instant,
@@ -762,6 +770,7 @@ impl Engine {
         Self {
             cfg: Mutex::new(cfg),
             platform,
+            plan: PlatformPlan::new(platform),
             inner: Arc::new(Mutex::new(Inner {
                 session: None,
                 retiring: None,
@@ -804,6 +813,18 @@ impl Engine {
             #[cfg(test)]
             test_leg_realizer: Mutex::new(None),
         }
+    }
+
+    /// Build an idle engine with the board's quirks in its session plan.
+    #[must_use]
+    pub fn with_board(
+        cfg: Config,
+        platform: HardwareKind,
+        board: Option<cerastream_hal::platform::BoardId>,
+    ) -> Self {
+        let mut engine = Self::new(cfg, platform);
+        engine.plan = PlatformPlan::with_board(platform, board);
+        engine
     }
 
     /// Attach the IPC event bus so the engine can publish runtime events. Called

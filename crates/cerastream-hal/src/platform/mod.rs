@@ -10,6 +10,7 @@ mod board;
 mod chain;
 mod decl;
 mod layer;
+mod plan;
 mod resolve;
 mod slot;
 
@@ -35,5 +36,6 @@ pub use board::{board_from_compatible, BoardId, BoardLayer};
 pub use chain::{chain_for, Chain};
 pub use decl::{Decl, ElementDecl, Provider};
 pub use layer::{Layer, Quirk};
+pub use plan::PlatformPlan;
 pub use resolve::{resolve, Resolution};
 pub use slot::Slot;

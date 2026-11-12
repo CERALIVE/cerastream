@@ -1,4 +1,4 @@
-use super::super::{Decl, ElementDecl, Layer, Provider, Slot};
+use super::super::{Decl, ElementDecl, Layer, Provider, Quirk, Slot};
 use crate::DecoderCodec;
 
 /// Required Rockchip decode, normalization, composition and network providers.
@@ -54,6 +54,6 @@ pub static LAYER: Layer = Layer {
             })),
         ),
     ],
-    quirks: &[],
+    quirks: &[Quirk::AllocationRouter, Quirk::MppFormatTap],
     default_codec: None,
 };

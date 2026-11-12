@@ -1,4 +1,4 @@
-use super::super::{Decl, ElementDecl, Layer, Provider, Slot};
+use super::super::{Decl, ElementDecl, Layer, Provider, Quirk, Slot};
 use crate::profiles::MPP_BPS;
 use crate::{BitrateProperty, BitrateUnit, Codec};
 
@@ -47,6 +47,6 @@ pub static LAYER: Layer = Layer {
             })),
         ),
     ],
-    quirks: &[],
+    quirks: &[Quirk::SnpsHdmirx],
     default_codec: Some(Codec::H265),
 };

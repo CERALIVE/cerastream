@@ -4,6 +4,7 @@
 
 use cerastream_core::config::Config;
 use cerastream_core::graph::{PlatformProfile, SourceKind, VideoCodec};
+use cerastream_hal::platform::{board_from_compatible, BoardId};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::VideoCodec as WireVideoCodec;
@@ -36,6 +37,14 @@ impl HardwareProbes {
             dmi_product_name: Box::new(|| read_probe_file("/sys/class/dmi/id/product_name")),
         }
     }
+}
+
+/// Resolve only exact board-compatible tokens; chip detection stays separate.
+#[must_use]
+pub fn resolve_board(probes: &HardwareProbes) -> Option<BoardId> {
+    (probes.device_tree_compatible)()
+        .as_deref()
+        .and_then(board_from_compatible)
 }
 
 /// Read a hardware-identity sysfs/procfs file, trimming the trailing NUL that

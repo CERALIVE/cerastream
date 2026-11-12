@@ -260,7 +260,7 @@ fn assembly_freeze_capture_legs() {
             let actual = render_capture(build_capture_leg_spec_with_probes(
                 &kind,
                 &output_caps(platform),
-                platform,
+                super::platform_plan::PlatformPlan::new(platform),
                 true,
                 &detected,
             ));
@@ -276,7 +276,7 @@ fn assembly_freeze_missing_capture_decoders() {
             let actual = render_capture(build_capture_leg_spec_with_probes(
                 &kind,
                 &output_caps(platform),
-                platform,
+                super::platform_plan::PlatformPlan::new(platform),
                 true,
                 &[],
             ));

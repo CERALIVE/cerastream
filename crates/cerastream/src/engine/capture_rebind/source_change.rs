@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use cerastream_core::sources::{DiscoveredDevice, InputKind};
-use cerastream_hal::HardwareKind;
+use cerastream_hal::platform::Quirk;
 use cerastream_ipc::{error::CaptureCause, events::Event};
 
 use super::{CaptureRebindCtx, Session};
@@ -18,7 +18,7 @@ impl CaptureRebindCtx {
         routes
             .filter_map(|(device, recipe)| {
                 let build = recipe.leg_build();
-                if build.platform != HardwareKind::Rk3588 {
+                if !build.plan.quirk(Quirk::SnpsHdmirx) {
                     return None;
                 }
                 let InputKind::HdmiV4l2 { device: path } =

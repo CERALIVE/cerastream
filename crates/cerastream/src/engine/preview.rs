@@ -90,12 +90,12 @@ impl Engine {
     pub fn set_preview_publisher(&self, publisher: broadcast::Sender<PreviewEvent>) {
         let registry = Arc::clone(&self.device_registry);
         let geometry = self.preview_leg.capture_geometry();
-        let platform = self.platform;
+        let plan = self.plan;
         let builder_publisher = publisher.clone();
         self.preview_leg.set_idle_builder(Box::new(move |input_id| {
             build_idle_preview_pipeline(
                 &registry,
-                platform,
+                plan,
                 &builder_publisher,
                 input_id,
                 &geometry.current(),

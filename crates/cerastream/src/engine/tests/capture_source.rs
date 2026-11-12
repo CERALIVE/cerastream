@@ -134,7 +134,7 @@ fn explicit_mjpeg_applies_only_to_selected_device_in_mixed_registry() {
         intent: CaptureIntent::Explicit(SourceKind::UsbMjpeg),
         selected: Some(selected),
         overrides: &overrides,
-        platform: HardwareKind::Generic,
+        plan: super::platform_plan::PlatformPlan::new(HardwareKind::Generic),
         video: VideoCodec::H264,
         input_mode: None,
     };
@@ -592,7 +592,7 @@ fn rk3588_prefers_rgaconvert_when_trial_passes() {
             device: "/dev/video0".to_string(),
         },
         &out,
-        HardwareKind::Rk3588,
+        super::platform_plan::PlatformPlan::new(HardwareKind::Rk3588),
         true,
     )
     .expect("rk3588 hdmi leg builds");
@@ -623,7 +623,7 @@ fn refuses_capture_when_island_converter_is_absent() {
             device: "/dev/video2".to_string(),
         },
         &out,
-        HardwareKind::Rk3588,
+        super::platform_plan::PlatformPlan::new(HardwareKind::Rk3588),
         false,
     );
 
@@ -642,7 +642,7 @@ fn refuses_software_converter_on_rk3588() {
             device: "/dev/video2".to_string(),
         },
         &out,
-        HardwareKind::Rk3588,
+        super::platform_plan::PlatformPlan::new(HardwareKind::Rk3588),
         false,
     );
 
@@ -665,7 +665,7 @@ fn a_software_platform_keeps_the_historical_leg_shape() {
             device: "/dev/video0".to_string(),
         },
         &out,
-        HardwareKind::Generic,
+        super::platform_plan::PlatformPlan::new(HardwareKind::Generic),
     )
     .expect("generic hdmi leg builds");
     let factories: Vec<&str> = leg.elements.iter().map(|e| e.factory.as_str()).collect();
@@ -1057,7 +1057,7 @@ fn a_mode_applies_only_to_the_selected_device() {
         intent: CaptureIntent::Auto,
         selected: Some(selected),
         overrides: &overrides,
-        platform: HardwareKind::Generic,
+        plan: super::platform_plan::PlatformPlan::new(HardwareKind::Generic),
         video: VideoCodec::H264,
         input_mode: Some(CaptureFamily::Mjpeg),
     };
