@@ -184,7 +184,9 @@ impl Engine {
     > {
         let realized =
             RealizedGraph::realize(tail).map_err(|error| map_graph_error(error, profile, video))?;
-        let audit = (self.platform == cerastream_hal::HardwareKind::Rk3588)
+        let audit = self
+            .plan
+            .sealed()
             .then(|| cerastream_core::graph::Rk3588PipelineAudit::install(realized.pipeline()));
         Ok((realized, audit))
     }
@@ -207,7 +209,7 @@ impl Engine {
             splice_preview(tail, &preview_encode.leg_spec(self.platform))
                 .map_err(|error| EngineError::Internal(format!("preview leg splice: {error}")))?;
         }
-        if self.platform == cerastream_hal::HardwareKind::Rk3588 {
+        if self.plan.sealed() {
             cerastream_core::graph::audit_rk3588_graph(tail)
                 .map_err(|error| EngineError::ParamsInvalid(error.to_string()))?;
         }
@@ -359,7 +361,7 @@ impl Engine {
                     intent,
                     selected,
                     overrides,
-                    platform: self.platform,
+                    plan: self.plan,
                     video,
                     input_mode,
                 };
@@ -384,7 +386,7 @@ impl Engine {
                     intent,
                     selected.map(str::to_string),
                     overrides.clone(),
-                    self.platform,
+                    self.plan,
                     video,
                     input_mode,
                     &devices,
@@ -566,7 +568,9 @@ impl Engine {
         encoder: &gst::Element,
         caps: &str,
     ) -> Result<Option<super::allocation_router::AllocationRouter>, EngineError> {
-        if self.platform != cerastream_hal::HardwareKind::Rk3588
+        if !self
+            .plan
+            .quirk(cerastream_hal::platform::Quirk::AllocationRouter)
             || pipeline.by_name(VIDEO_SWITCH_NAME).is_none()
         {
             return Ok(None);

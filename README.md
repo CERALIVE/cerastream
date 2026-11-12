@@ -7,7 +7,9 @@ The indexes preserve the detailed engineering obligations and qualification limi
 
 HAL profiles and decoder selection now delegate to the
 [static layer chain](docs/adding-a-platform.md#staged-layer-model), preserving
-their existing results; engine assembly migration remains incomplete.
+their existing results. The engine's board-aware platform plan also supplies
+audit gating and allocation/HDMI-RX quirks; provider assembly migration remains
+incomplete.
 
 **Losing a camera mid-stream no longer stops the stream (2026-09-23, host-verified).**
 If every real camera drops out during a live session, the engine switches to a

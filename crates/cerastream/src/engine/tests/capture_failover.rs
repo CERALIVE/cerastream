@@ -82,7 +82,7 @@ fn leg_build<'a>(selected: &'a str, overrides: &'a Overrides) -> CaptureLegBuild
         intent: CaptureIntent::Auto,
         selected: Some(selected),
         overrides,
-        platform: HardwareKind::Generic,
+        plan: super::platform_plan::PlatformPlan::new(HardwareKind::Generic),
         video: VideoCodec::X264,
         input_mode: None,
     }

@@ -16,8 +16,21 @@ specs, defaults, capture converter factories and optional preview encoders throu
 this chain. Decoder hints come from its Decode slots, and sealed chains require
 their declared decoder instead of ranking other detected candidates. Public
 profile signatures, capture memory contracts and preview contracts are unchanged.
+The engine keeps one board-aware `PlatformPlan`, exposed through
+`crates/cerastream/src/engine/platform_plan.rs`. Startup resolves the exact board
+compatible token separately from chip detection. Audit gating reads the plan's
+sealed policy; allocation routing and HDMI-RX routing read its quirks. Capture
+rebuilds retain the board plan, and idle preview uses the same audit policy.
 Engine assembly still selects its other providers directly; the full platform
 migration remains incomplete.
+
+`PlatformPlan` is public in the HAL library so its slot API can be staged before
+engine assembly consumes it without unused binary methods or lint suppression.
+`provider` returns the selected provider or the resolver's typed `Resolution`
+refusal; an engine consumer owns conversion to `EngineError`. `from_specific`
+reports whether the first declaration in the specific chain provides the slot,
+stopping at a refusal. `from_chain` accepts a static policy for isolated checks;
+it neither registers providers nor probes hardware.
 
 `chain_for` selects one immutable chain by hardware kind and optional board id.
 `resolve` walks its specific layers first: a provider selects, a refusal stops,
@@ -27,6 +40,9 @@ Selection does no probing and never replaces a provider after a runtime failure.
 Board layers contain only quirks and never participate in provider resolution;
 the Orange Pi 5 Plus layer currently declares none. Architecture layers are
 empty because today's provider data has no CPU-specific differences.
+The Rockchip MPP layer declares `AllocationRouter` and `MppFormatTap`; the RK3588
+chip layer declares `SnpsHdmirx`. Quirks are collected from the board and all
+specific and general layers, independently of provider resolution.
 
 `cargo nextest run -p cerastream-hal` checks every slot against today's profiles
 and decoder hints, with and without a board, and exercises inheritance, explicit

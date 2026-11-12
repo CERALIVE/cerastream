@@ -5,6 +5,7 @@ use cerastream_hal::HardwareKind;
 use gstreamer as gst;
 
 use super::super::encode::leg_output_caps;
+use super::super::platform_plan::PlatformPlan;
 use super::{
     build_capture_leg_spec, build_capture_leg_spec_with_converter_probe, probe_capture_leg_spec,
 };
@@ -19,9 +20,13 @@ fn encoderless_probe_requests_dmabuf_without_changing_the_live_graph() {
         device: "/dev/fixture-hdmi".into(),
     };
 
-    let graph =
-        build_capture_leg_spec_with_converter_probe(&source, output, HardwareKind::Rk3588, true)
-            .expect("capture graph");
+    let graph = build_capture_leg_spec_with_converter_probe(
+        &source,
+        output,
+        PlatformPlan::new(HardwareKind::Rk3588),
+        true,
+    )
+    .expect("capture graph");
     let original = graph.clone();
 
     // When adapted for an appsink with no encoder pool.
@@ -71,7 +76,7 @@ fn encoderless_probe_keeps_software_caps_unchanged() {
             device: "/dev/fixture".into(),
         },
         &output,
-        HardwareKind::Generic,
+        PlatformPlan::new(HardwareKind::Generic),
     )
     .expect("software graph");
 
@@ -123,7 +128,7 @@ fn hdmi_capture_probe_produces_a_frame_without_an_encoder_pool() {
     let graph = build_capture_leg_spec(
         &InputKind::HdmiV4l2 { device },
         &output,
-        HardwareKind::Rk3588,
+        PlatformPlan::new(HardwareKind::Rk3588),
     )
     .expect("real HDMI graph");
     assert!(graph.factories().contains_key("rgaconvert"));

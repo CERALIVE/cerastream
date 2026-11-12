@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 
 use cerastream_core::graph::{Overrides, VideoCodec};
 use cerastream_core::sources::{stable_identity, DiscoveredDevice};
-use cerastream_hal::HardwareKind;
 use cerastream_ipc::error::{
     CaptureCause, CaptureCauseEntry, ProcessErrorCode, ProcessErrorSource,
 };
@@ -25,6 +24,7 @@ use cerastream_ipc::events::Event;
 use super::capture::{CaptureIntent, CaptureLegBuild};
 use super::capture_rebind::CaptureRebindCtx;
 use super::devices::CaptureFamily;
+use super::platform_plan::PlatformPlan;
 
 /// Which leg a start makes active once the degrade dropped the signal-less ones,
 /// and whether that choice must be reported as a degraded SELECTION.
@@ -300,7 +300,7 @@ impl CaptureRebindCtx {
         intent: CaptureIntent,
         selected: Option<String>,
         overrides: Overrides,
-        platform: HardwareKind,
+        plan: PlatformPlan,
         video: VideoCodec,
         input_mode: Option<CaptureFamily>,
         devices: &[DiscoveredDevice],
@@ -318,7 +318,7 @@ impl CaptureRebindCtx {
             intent,
             selected,
             overrides,
-            platform,
+            plan,
             video,
             input_mode,
         };
@@ -412,7 +412,7 @@ pub(crate) struct OwnedCaptureLegBuild {
     intent: CaptureIntent,
     selected: Option<String>,
     overrides: Overrides,
-    platform: HardwareKind,
+    plan: PlatformPlan,
     video: VideoCodec,
     input_mode: Option<CaptureFamily>,
 }
@@ -424,7 +424,7 @@ impl OwnedCaptureLegBuild {
             intent: build.intent,
             selected: build.selected.map(str::to_string),
             overrides: build.overrides.clone(),
-            platform: build.platform,
+            plan: build.plan,
             video: build.video,
             input_mode: build.input_mode,
         }
@@ -443,7 +443,7 @@ impl OwnedCaptureLegBuild {
             intent: self.intent,
             selected: self.selected.as_deref(),
             overrides: &self.overrides,
-            platform: self.platform,
+            plan: self.plan,
             video: self.video,
             input_mode: self.input_mode,
         }

@@ -13,6 +13,7 @@ use cerastream_core::graph::{
 use cerastream_core::sources::{
     CapsEntry, DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT,
 };
+use cerastream_hal::platform::Quirk;
 use cerastream_hal::{DecoderCodec, HardwareKind};
 use cerastream_ipc::error::{CaptureCause, EngineError};
 
@@ -20,11 +21,15 @@ use super::capture_resilience::LegReadiness;
 use super::devices::CaptureFamily;
 use super::encode::{link, make, make_from_spec};
 use super::hardware::{source_kind_from_pipeline, TEST_PATTERN_ALIASES};
+use super::platform_plan::PlatformPlan;
 use super::probe::resolve_leg_decoder;
 
 #[cfg(test)]
 #[path = "capture/tests/allocation_tests.rs"]
 mod allocation_tests;
+#[cfg(test)]
+#[path = "capture/tests/audit_tests.rs"]
+mod capture_source_audit_tests;
 pub(crate) mod hdmirx;
 mod probe_caps;
 /// Which concrete ingest [`InputKind`] a device resolves to under an intent, an
@@ -96,21 +101,37 @@ pub(crate) fn decoder_codec_token(codec: DecoderCodec) -> &'static str {
         DecoderCodec::Mjpeg => "mjpeg",
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HdmiCaptureRoute {
+    Hdmirx,
+    Generic,
+}
+
+pub(crate) fn hdmi_capture_route(plan: PlatformPlan, kind: &InputKind) -> HdmiCaptureRoute {
+    if plan.quirk(Quirk::SnpsHdmirx) && matches!(kind, InputKind::HdmiV4l2 { .. }) {
+        HdmiCaptureRoute::Hdmirx
+    } else {
+        HdmiCaptureRoute::Generic
+    }
+}
+
 pub(crate) fn build_capture_leg_spec(
     kind: &InputKind,
     out_caps: &str,
-    platform: HardwareKind,
+    plan: PlatformPlan,
 ) -> Result<GraphSpec, CaptureLegSpecError> {
-    if let (HardwareKind::Rk3588, InputKind::HdmiV4l2 { device }) = (platform, kind) {
+    if let (HdmiCaptureRoute::Hdmirx, InputKind::HdmiV4l2 { device }) =
+        (hdmi_capture_route(plan, kind), kind)
+    {
         let current = hdmirx::node::probe(device).map_err(CaptureLegSpecError::Unavailable)?;
-        let profile = cerastream_hal::profile(platform);
+        let profile = cerastream_hal::profile(plan.kind);
         return hdmirx::build(device, out_caps, &current, || {
             super::converter_preflight::resolve(profile.capture_normalization())
         })
         .map_err(CaptureLegSpecError::Unavailable);
     }
     build_capture_leg_spec_with(
-        platform,
+        plan,
         kind,
         out_caps,
         super::converter_preflight::resolve,
@@ -119,7 +140,7 @@ pub(crate) fn build_capture_leg_spec(
 }
 
 fn build_capture_leg_spec_with(
-    platform: HardwareKind,
+    plan: PlatformPlan,
     kind: &InputKind,
     out_caps: &str,
     resolve_converter: impl FnOnce(
@@ -131,14 +152,14 @@ fn build_capture_leg_spec_with(
     resolve_decoder: impl FnOnce(&InputKind, HardwareKind) -> Result<Option<String>, EngineError>,
 ) -> Result<GraphSpec, CaptureLegSpecError> {
     let source = SourceSpec::build(kind.clone());
-    let decoder = resolve_decoder(kind, platform).map_err(|error| {
-        if platform == HardwareKind::Rk3588 && input_kind_decoder_codec(kind).is_some() {
+    let decoder = resolve_decoder(kind, plan.kind).map_err(|error| {
+        if plan.sealed() && input_kind_decoder_codec(kind).is_some() {
             CaptureLegSpecError::Unavailable(CaptureCause::DecoderUnavailable)
         } else {
             CaptureLegSpecError::Engine(error)
         }
     })?;
-    let profile = cerastream_hal::profile(platform);
+    let profile = cerastream_hal::profile(plan.kind);
     let normalization = resolve_converter(profile.capture_normalization()).map_err(|cause| {
         let readiness = classify_capture_probe_outcome(CaptureProbeOutcome::NoSiliconConverter);
         let classified = match readiness {
@@ -157,7 +178,7 @@ fn build_capture_leg_spec_with(
             out_caps,
         },
     );
-    if platform == HardwareKind::Rk3588 {
+    if plan.sealed() {
         graph::audit_rk3588_graph(&graph).map_err(|error| match error {
             GraphError::SoftwarePixelPathRejected { .. } => {
                 CaptureLegSpecError::Unavailable(CaptureCause::SoftwarePixelPathRejected)
@@ -172,11 +193,11 @@ fn build_capture_leg_spec_with(
 pub(crate) fn build_capture_leg_spec_with_converter_probe(
     kind: &InputKind,
     out_caps: &str,
-    platform: HardwareKind,
+    plan: PlatformPlan,
     rgaconvert_ready: bool,
 ) -> Result<GraphSpec, CaptureCause> {
     build_capture_leg_spec_with(
-        platform,
+        plan,
         kind,
         out_caps,
         |preferred| super::converter_preflight::resolve_from_probe(preferred, rgaconvert_ready),
@@ -194,12 +215,12 @@ pub(crate) fn build_capture_leg_spec_with_converter_probe(
 pub(crate) fn build_capture_leg_spec_with_probes(
     kind: &InputKind,
     out_caps: &str,
-    platform: HardwareKind,
+    plan: PlatformPlan,
     rgaconvert_ready: bool,
     detected: &[cerastream_hal::DetectedDecoder],
 ) -> Result<GraphSpec, CaptureLegSpecError> {
     build_capture_leg_spec_with(
-        platform,
+        plan,
         kind,
         out_caps,
         |preferred| super::converter_preflight::resolve_from_probe(preferred, rgaconvert_ready),
@@ -480,7 +501,7 @@ pub(crate) struct CaptureLegBuild<'a> {
     pub(crate) intent: CaptureIntent,
     pub(crate) selected: Option<&'a str>,
     pub(crate) overrides: &'a Overrides,
-    pub(crate) platform: HardwareKind,
+    pub(crate) plan: PlatformPlan,
     /// The requested output codec, so the capture codec is codec-matched (layer A).
     pub(crate) video: VideoCodec,
     /// The operator's `start.input_mode` capture-family pick, applied to the
@@ -498,7 +519,7 @@ impl CaptureLegBuild<'_> {
             Err(_) => return (overrides, None),
         };
         let mode = match &kind {
-            InputKind::HdmiV4l2 { device: path } if self.platform == HardwareKind::Rk3588 => {
+            InputKind::HdmiV4l2 { device: path } if self.plan.quirk(Quirk::SnpsHdmirx) => {
                 hdmirx::node::probe(path).ok().map(|current| {
                     let observed =
                         device
@@ -571,7 +592,7 @@ pub(crate) fn capture_leg_spec(
     device: &DiscoveredDevice,
 ) -> Result<GraphSpec, CaptureLegSpecError> {
     let kind = super::held_devices::leg_input_kind(build, device)?;
-    build_capture_leg_spec(&kind, build.out_caps, build.platform)
+    build_capture_leg_spec(&kind, build.out_caps, build.plan)
 }
 
 pub(crate) fn capture_intent_for_device(

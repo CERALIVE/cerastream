@@ -1332,7 +1332,7 @@ fn the_probed_leg_spec_seam_always_stamps_the_names() {
         intent: CaptureIntent::Explicit(SourceKind::Hdmi),
         selected: Some("/dev/video0"),
         overrides: &overrides,
-        platform: HardwareKind::Generic,
+        plan: super::platform_plan::PlatformPlan::new(HardwareKind::Generic),
         video: VideoCodec::X264,
         input_mode: None,
     };

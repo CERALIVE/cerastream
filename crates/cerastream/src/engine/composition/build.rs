@@ -44,7 +44,7 @@ impl Engine {
             intent: resolved.intent,
             selected: Some(&selection.primary.id),
             overrides: &resolved.overrides,
-            platform: self.platform,
+            plan: self.plan,
             video: resolved.video,
             input_mode,
         };
@@ -55,7 +55,7 @@ impl Engine {
             intent: CaptureIntent::Auto,
             selected: Some(&selection.secondary.id),
             overrides: &secondary_overrides,
-            platform: self.platform,
+            plan: self.plan,
             video: resolved.video,
             input_mode: None,
         };

@@ -24,11 +24,13 @@ use cerastream_core::preview::{
     PreviewEvent, PreviewLeg, PreviewSourceFailure,
 };
 use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, SourceSpec};
+#[cfg(test)]
 use cerastream_hal::HardwareKind;
 
 use super::capture::{resolve_input_kind, CaptureIntent};
 use super::devices::capture_video_devices;
 use super::held_devices::releases_v4l2_node;
+use super::platform_plan::PlatformPlan;
 use super::preview_encode::{preview_capability, resolve_preview_encode};
 use super::preview_leg::{describe_geometry, IdleBuildOutcome};
 use super::probe::resolve_leg_decoder;
@@ -269,7 +271,7 @@ pub(crate) fn select_idle_device<'a>(
 /// failure frame, never a silent first-device fallback.
 pub(crate) fn build_idle_preview_pipeline(
     registry: &std::sync::Mutex<DeviceRegistry>,
-    platform: HardwareKind,
+    plan: PlatformPlan,
     publisher: &broadcast::Sender<PreviewEvent>,
     input_id: &str,
     geometry: &Overrides,
@@ -282,7 +284,7 @@ pub(crate) fn build_idle_preview_pipeline(
         Ok(device) => device,
         Err(failure) => return IdleBuildOutcome::Failed(failure),
     };
-    let (spec, held_kind) = match plan_idle_preview(device, platform, geometry) {
+    let (spec, held_kind) = match plan_idle_preview(device, plan, geometry) {
         Ok(plan) => plan,
         Err(failure) => return IdleBuildOutcome::Failed(failure),
     };
@@ -324,7 +326,7 @@ pub(crate) fn build_idle_preview_pipeline(
 /// element actually negotiates against.
 fn plan_idle_preview(
     device: &DiscoveredDevice,
-    platform: HardwareKind,
+    plan: PlatformPlan,
     geometry: &Overrides,
 ) -> Result<
     (
@@ -338,7 +340,7 @@ fn plan_idle_preview(
     let kind = resolve_input_kind(CaptureIntent::Auto, device, geometry, VideoCodec::H264)
         .map_err(|_| PreviewSourceFailure::SourceUnavailable)?;
     let decoder =
-        resolve_leg_decoder(&kind, platform).map_err(|_| PreviewSourceFailure::PipelineFailed)?;
+        resolve_leg_decoder(&kind, plan.kind).map_err(|_| PreviewSourceFailure::PipelineFailed)?;
     eprintln!(
         "idle preview on {}: capture geometry {}",
         device.id,
@@ -346,7 +348,7 @@ fn plan_idle_preview(
     );
     let source = SourceSpec::build(kind.clone());
     let resolution = resolve_preview_encode(
-        preview_capability(platform),
+        preview_capability(plan.kind),
         cerastream_ipc::messages::PreviewEncodeMode::Hardware,
         IdlePreviewSpec::default().key_int_max,
     );
@@ -355,7 +357,7 @@ fn plan_idle_preview(
         ..IdlePreviewSpec::default()
     };
     let graph = build_idle_preview_spec(&source, decoder.as_deref(), &options);
-    if platform == HardwareKind::Rk3588 {
+    if plan.sealed() {
         cerastream_core::graph::audit_rk3588_graph(&graph)
             .map_err(|_| PreviewSourceFailure::PipelineFailed)?;
     }
@@ -552,8 +554,12 @@ mod tests {
             ..Default::default()
         };
 
-        let (spec, _) = plan_idle_preview(&h264_camera(), HardwareKind::Generic, &configured)
-            .expect("H.264 camera plans");
+        let (spec, _) = plan_idle_preview(
+            &h264_camera(),
+            PlatformPlan::new(HardwareKind::Generic),
+            &configured,
+        )
+        .expect("H.264 camera plans");
 
         let caps = capture_constraint(&spec)
             .expect("a configured geometry MUST emit a capsfilter on the capture source");
@@ -573,9 +579,12 @@ mod tests {
     #[test]
     fn idle_preview_without_configuration_leaves_the_device_to_choose() {
         let _ = gst::init();
-        let (spec, _) =
-            plan_idle_preview(&h264_camera(), HardwareKind::Generic, &Overrides::default())
-                .expect("H.264 camera plans");
+        let (spec, _) = plan_idle_preview(
+            &h264_camera(),
+            PlatformPlan::new(HardwareKind::Generic),
+            &Overrides::default(),
+        )
+        .expect("H.264 camera plans");
         assert_eq!(capture_constraint(&spec), None);
     }
 
@@ -619,8 +628,12 @@ mod tests {
 
         store.record(&resolve_overrides(&params).expect("720p30 is realizable"));
 
-        let (spec, _) = plan_idle_preview(&h264_camera(), HardwareKind::Generic, &store.current())
-            .expect("H.264 camera plans");
+        let (spec, _) = plan_idle_preview(
+            &h264_camera(),
+            PlatformPlan::new(HardwareKind::Generic),
+            &store.current(),
+        )
+        .expect("H.264 camera plans");
         let caps =
             capture_constraint(&spec).expect("the configured geometry reaches the capsfilter");
         assert!(
