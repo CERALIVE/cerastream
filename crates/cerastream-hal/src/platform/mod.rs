@@ -3,8 +3,8 @@
 //! Selection walks chip/accelerator layers before architecture/generic layers.
 //! Sealed chains never select a general provider. Boards carry only quirks;
 //! resolution neither probes hardware nor replaces a provider after failure.
-//! HAL profiles and decoder selection consume this model; engine assembly still
-//! selects its other providers directly.
+//! HAL profiles, decoder selection and engine normalization, network decode and
+//! compositor availability consume this model; the remaining migration is staged.
 
 mod board;
 mod chain;

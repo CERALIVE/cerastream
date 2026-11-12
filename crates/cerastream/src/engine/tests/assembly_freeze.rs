@@ -308,7 +308,11 @@ fn render_plan(plan: &[ElementSpec]) -> String {
 fn assembly_freeze_synthetic_legs() {
     for platform in PLATFORMS {
         for pattern in ["smpte", "black"] {
-            let plan = synthetic_leg_plan(&output_caps(platform), pattern, platform);
+            let plan = synthetic_leg_plan(
+                &output_caps(platform),
+                pattern,
+                super::platform_plan::PlatformPlan::new(platform),
+            );
             assert_snapshot(
                 &format!("{platform:?}-synthetic-{pattern}"),
                 &render_plan(&plan),
@@ -327,7 +331,10 @@ fn assembly_freeze_network_video_branches() {
             },
         ] {
             // Both network heads feed the same normalized video branch.
-            let plan = network_video_branch_plan(&output_caps(platform), platform);
+            let plan = network_video_branch_plan(
+                &output_caps(platform),
+                super::platform_plan::PlatformPlan::new(platform),
+            );
             assert_snapshot(
                 &format!("{platform:?}-network-{}", kind.tag()),
                 &render_plan(&plan),

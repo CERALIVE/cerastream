@@ -12,7 +12,7 @@ use gstreamer::prelude::*;
 use cerastream_core::graph::{self, AudioCodec, ElementSpec};
 use cerastream_core::sources::{srt_ingest_uri, InputKind};
 use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
-use cerastream_hal::HardwareKind;
+use cerastream_hal::platform::{Provider, Slot};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::AudioConfig;
 
@@ -20,18 +20,30 @@ use crate::audio::{resolve_audio_plan, AudioPlan};
 
 use super::audio::{make_program_level, resolve_audio_codec};
 use super::encode::{link, make, make_from_spec};
+use super::platform_plan::PlatformPlan;
 use super::probe::{network_input_codec_token, NetworkCodecCell};
 mod declared;
 
-type PadLinker = fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>;
+type PadLinker = dyn Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>;
 
-fn decode_path(platform: HardwareKind) -> (&'static str, PadLinker) {
-    match platform {
-        HardwareKind::Rk3588 => ("tsdemux", declared::link_pad),
-        HardwareKind::Generic | HardwareKind::N100 | HardwareKind::Jetson => {
-            ("decodebin", link_dynamic_source_pad)
+fn decode_path(
+    plan: PlatformPlan,
+) -> (
+    &'static str,
+    impl Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>,
+) {
+    let (demux, declared) = match plan.provider(Slot::NetworkDecode) {
+        Ok(Provider::Element(decl)) => (decl.factory, true),
+        Ok(Provider::Autoplug) => ("decodebin", false),
+        _ => unreachable!("every built-in NetworkDecode slot declares a demuxer or autoplug"),
+    };
+    (demux, move |pipeline, pad, dest| {
+        if declared {
+            declared::link_pad(pipeline, pad, dest, plan)
+        } else {
+            link_dynamic_source_pad(pipeline, pad, dest)
         }
-    }
+    })
 }
 
 /// Whether to route a network source's embedded audio into the program mux — the
@@ -148,13 +160,15 @@ fn network_source_elements_with(
     }
 }
 
-pub(crate) fn network_video_branch_plan(caps: &str, platform: HardwareKind) -> Vec<ElementSpec> {
-    let convert = ElementSpec::new(if platform == HardwareKind::Rk3588 {
-        "rgaconvert"
-    } else {
-        "videoconvert"
-    });
-    let scale = (platform != HardwareKind::Rk3588).then(|| ElementSpec::new("videoscale"));
+pub(crate) fn network_video_branch_plan(caps: &str, plan: PlatformPlan) -> Vec<ElementSpec> {
+    let normalize = match plan.provider(Slot::Normalize) {
+        Ok(Provider::Element(decl)) => decl,
+        _ => unreachable!("every built-in Normalize slot declares an element"),
+    };
+    let convert = ElementSpec::new(normalize.factory);
+    let scale = normalize
+        .needs_scaler
+        .then(|| ElementSpec::new("videoscale"));
     let mut chain = vec![convert];
     chain.extend(scale);
     chain.extend([
@@ -174,9 +188,9 @@ pub(crate) fn build_network_video_branch(
     switch: &gst::Element,
     caps: &gst::Caps,
     index: usize,
-    platform: HardwareKind,
+    plan: PlatformPlan,
 ) -> Result<(gst::Pad, gst::Pad), EngineError> {
-    let chain = network_video_branch_plan(&caps.to_string(), platform)
+    let chain = network_video_branch_plan(&caps.to_string(), plan)
         .iter()
         .map(|spec| {
             let element = make_from_spec(spec)?;
@@ -231,7 +245,7 @@ pub(crate) fn attach_embedded_audio(
     branch: &NetworkAudioBranch,
     src_pad: &gst::Pad,
 ) -> Result<gst::Pad, EngineError> {
-    attach_embedded_audio_with(pipeline, mux, branch, src_pad, link_dynamic_source_pad)
+    attach_embedded_audio_with(pipeline, mux, branch, src_pad, &link_dynamic_source_pad)
 }
 
 fn attach_embedded_audio_with(
@@ -239,7 +253,7 @@ fn attach_embedded_audio_with(
     mux: &gst::Element,
     branch: &NetworkAudioBranch,
     src_pad: &gst::Pad,
-    link_pad: PadLinker,
+    link_pad: &PadLinker,
 ) -> Result<gst::Pad, EngineError> {
     let convert = make("audioconvert")?;
     let resample = make("audioresample")?;
@@ -334,9 +348,9 @@ pub(crate) fn splice_network_leg(
     index: usize,
     audio: Option<NetworkAudioBranch>,
     codec_cell: Option<Arc<NetworkCodecCell>>,
-    platform: HardwareKind,
+    plan: PlatformPlan,
 ) -> Result<gst::Pad, EngineError> {
-    let (srt_demux, link_pad) = decode_path(platform);
+    let (srt_demux, link_pad) = decode_path(plan);
     let (source, demux) = network_source_elements_with(kind, srt_demux)?;
     for e in [&source, &demux] {
         pipeline
@@ -354,8 +368,7 @@ pub(crate) fn splice_network_leg(
         }
     }
 
-    let (video_head, switch_pad) =
-        build_network_video_branch(pipeline, switch, caps, index, platform)?;
+    let (video_head, switch_pad) = build_network_video_branch(pipeline, switch, caps, index, plan)?;
 
     let pipeline_weak = pipeline.downgrade();
     let mux = mux.clone();
@@ -384,7 +397,7 @@ pub(crate) fn splice_network_leg(
             NetworkMedia::Audio => {
                 if let Some(branch) = audio.as_ref() {
                     if let Err(e) =
-                        attach_embedded_audio_with(&pipeline, &mux, branch, pad, link_pad)
+                        attach_embedded_audio_with(&pipeline, &mux, branch, pad, &link_pad)
                     {
                         eprintln!("embedded audio pad link failed: {e}");
                         if srt_demux == "tsdemux" {

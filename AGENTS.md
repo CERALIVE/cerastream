@@ -58,7 +58,7 @@ and read the contract for the subsystem you touch. This index routes every prese
 | Code path or task | Contract |
 |---|---|
 | Build and platform prerequisites | [BUILD](docs/agents/build.md) |
-| Static HAL layer model [PARTIAL; profiles, audit gating and quirks delegate] | [Staged layer model](docs/adding-a-platform.md#staged-layer-model) |
+| Static HAL layer model [PARTIAL; profiles, audit gating, quirks and engine assembly slots delegate] | [Staged layer model](docs/adding-a-platform.md#staged-layer-model) |
 | Release packaging / suite | [THE RELEASE `.deb` IS BUILT IN THE TARGET SUITE [EXISTS]](docs/agents/the-release-deb-is-built-in-the-target-suite.md) |
 | LOC thresholds / legacy ceilings | [PURE-LOC GATE + LEGACY DEBT REGISTER (Todo 6)](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |
 | Golden fixture byte renders | [Builder freeze contracts](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |

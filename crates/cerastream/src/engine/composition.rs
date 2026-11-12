@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use cerastream_core::graph::properties::preflight_element;
 use cerastream_core::graph::{ElementSpec, Framerate, Overrides, Resolution};
 use cerastream_core::sources::DiscoveredDevice;
-use cerastream_hal::HardwareKind;
+use cerastream_hal::platform::Slot;
 use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
 use cerastream_ipc::messages::CompositionConfig;
 
@@ -21,6 +21,7 @@ use cerastream_ipc::messages::CompositionConfig;
 use super::capture::source_mode::resolve_source_mode;
 use super::capture::CaptureLegTarget;
 use super::capture_rebind::CaptureRebindCtx;
+use super::platform_plan::PlatformPlan;
 use super::{Engine, Leg, SwitchMetrics};
 use cerastream_core::switching::SwitchEngine;
 
@@ -205,32 +206,26 @@ pub(super) fn secondary_source_framerate(
     Some(resolve_source_mode(device, media_type, overrides).framerate)
 }
 
-pub(super) fn available(platform: HardwareKind) -> bool {
-    available_with(platform, |spec| {
+pub(super) fn available(plan: PlatformPlan) -> bool {
+    available_with(plan, |spec| {
         gst::init().is_ok() && preflight_element(spec).is_ok()
     })
 }
 
 pub(crate) fn available_with(
-    platform: HardwareKind,
+    plan: PlatformPlan,
     ready_trial: impl FnOnce(&ElementSpec) -> bool,
 ) -> bool {
-    platform == HardwareKind::Rk3588 && ready_trial(&ElementSpec::new(COMPOSITOR_FACTORY))
+    plan.provider(Slot::Compose).is_ok() && ready_trial(&ElementSpec::new(COMPOSITOR_FACTORY))
 }
 
 pub(super) fn validate_request(
-    platform: HardwareKind,
+    plan: PlatformPlan,
     primary_input_id: Option<&str>,
     config: &CompositionConfig,
     devices: &[DiscoveredDevice],
 ) -> Result<CompositionSelection, EngineError> {
-    validate_request_with(
-        platform,
-        primary_input_id,
-        config,
-        devices,
-        available(platform),
-    )
+    validate_request_with(plan, primary_input_id, config, devices, available(plan))
 }
 
 impl Engine {
@@ -243,7 +238,7 @@ impl Engine {
             return Ok(None);
         };
         let devices = super::devices::capture_video_devices(&self.device_registry_guard());
-        validate_request(self.platform, primary_input_id, config, &devices).map(Some)
+        validate_request(self.plan, primary_input_id, config, &devices).map(Some)
     }
 }
 
@@ -272,13 +267,13 @@ pub(super) fn secondary_capture_unavailable(device: &str, cause: CaptureCause) -
 }
 
 pub(crate) fn validate_request_with(
-    platform: HardwareKind,
+    plan: PlatformPlan,
     primary_input_id: Option<&str>,
     config: &CompositionConfig,
     devices: &[DiscoveredDevice],
     ready: bool,
 ) -> Result<CompositionSelection, EngineError> {
-    if platform != HardwareKind::Rk3588 || !ready {
+    if plan.provider(Slot::Compose).is_err() || !ready {
         return Err(capture_refusal(
             "composition-unsupported: rgacompositor did not pass its READY backend trial",
             "composition",

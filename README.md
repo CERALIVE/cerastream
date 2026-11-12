@@ -8,8 +8,8 @@ The indexes preserve the detailed engineering obligations and qualification limi
 HAL profiles and decoder selection now delegate to the
 [static layer chain](docs/adding-a-platform.md#staged-layer-model), preserving
 their existing results. The engine's board-aware platform plan also supplies
-audit gating and allocation/HDMI-RX quirks; provider assembly migration remains
-incomplete.
+audit gating, allocation/HDMI-RX quirks, synthetic/network normalization, network
+decode and compositor availability; the remaining provider migration is incomplete.
 
 **Losing a camera mid-stream no longer stops the stream (2026-09-23, host-verified).**
 If every real camera drops out during a live session, the engine switches to a
@@ -102,9 +102,10 @@ Six crates (the approved set — see [`docs/CRATES.md`](docs/CRATES.md)):
 The HAL's static [platform layer model](docs/adding-a-platform.md#staged-layer-model)
 is [PARTIAL]: the four production profiles delegate through private adapters for
 encoder specs, defaults, capture converter factories and optional preview encoders.
-Decoder preferences and strictness also read the chain. Engine assembly still
-selects synthetic/network converters, network decode and compositor availability
-directly; those paths have not yet migrated to slot lookups.
+Decoder preferences and strictness also read the chain. Engine assembly reads
+Normalize for synthetic/network converters and scaler insertion, NetworkDecode
+for declared decode versus autoplug, and Compose for compositor availability.
+The remaining probe, bitrate-property and pixel-path reporting migration is incomplete.
 
 ## Build & test
 

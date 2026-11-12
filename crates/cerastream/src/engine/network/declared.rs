@@ -1,15 +1,16 @@
-use super::super::{encode::make, probe::detect_decoders};
-use cerastream_hal::{select_decoder, DecoderCodec, HardwareKind};
+use super::super::{encode::make, platform_plan::PlatformPlan, probe::detect_decoders};
+use cerastream_hal::{select_decoder, DecoderCodec};
 use cerastream_ipc::error::EngineError;
 use gst::prelude::*;
 use gstreamer as gst;
 
-fn plan(caps: &gst::Caps) -> Result<(&'static str, String), EngineError> {
-    plan_with(caps, detect_decoders)
+fn plan(caps: &gst::Caps, platform: PlatformPlan) -> Result<(&'static str, String), EngineError> {
+    plan_with(caps, platform, detect_decoders)
 }
 
 fn plan_with(
     caps: &gst::Caps,
+    platform: PlatformPlan,
     detect: impl FnOnce(DecoderCodec) -> Vec<cerastream_hal::DetectedDecoder>,
 ) -> Result<(&'static str, String), EngineError> {
     let structure = caps
@@ -28,7 +29,7 @@ fn plan_with(
             )))
         }
     };
-    let decoder = select_decoder(codec, &detect(codec), HardwareKind::Rk3588)
+    let decoder = select_decoder(codec, &detect(codec), platform.kind)
         .map_err(|error| EngineError::ParamsInvalid(format!("decoder-unavailable: {error}")))?;
     Ok((parser, decoder.element))
 }
@@ -37,9 +38,10 @@ pub(super) fn link_pad(
     pipeline: &gst::Pipeline,
     pad: &gst::Pad,
     dest: &gst::Pad,
+    platform: PlatformPlan,
 ) -> Result<(), EngineError> {
     let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-    let (parser, decoder) = plan(&caps)?;
+    let (parser, decoder) = plan(&caps, platform)?;
     let parser = make(parser)?;
     let decoder = make(&decoder)?;
     let sink = parser
@@ -77,6 +79,7 @@ pub(super) fn link_pad(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cerastream_hal::HardwareKind;
     use std::str::FromStr;
 
     #[test]
@@ -90,24 +93,20 @@ mod tests {
         ] {
             let caps = gst::Caps::from_str(caps).unwrap();
             assert_eq!(
-                plan_with(&caps, |_| vec![DetectedDecoder::new(
-                    factory,
-                    DecoderClass::Hardware,
-                    64
-                )])
+                plan_with(&caps, PlatformPlan::new(HardwareKind::Rk3588), |_| vec![
+                    DetectedDecoder::new(factory, DecoderClass::Hardware, 64)
+                ])
                 .unwrap(),
                 (parser, factory.into())
             );
             assert!(matches!(
-                plan_with(&caps, |_| vec![DetectedDecoder::new(
-                    "software",
-                    DecoderClass::Software,
-                    512
-                )]),
+                plan_with(&caps, PlatformPlan::new(HardwareKind::Rk3588), |_| vec![
+                    DetectedDecoder::new("software", DecoderClass::Software, 512)
+                ]),
                 Err(EngineError::ParamsInvalid(_))
             ));
             assert!(matches!(
-                plan_with(&caps, |_| vec![]),
+                plan_with(&caps, PlatformPlan::new(HardwareKind::Rk3588), |_| vec![]),
                 Err(EngineError::ParamsInvalid(_))
             ));
         }
@@ -118,14 +117,20 @@ mod tests {
         gst::init().unwrap();
         for version in [2, 4] {
             assert_eq!(
-                plan(&gst::Caps::from_str(&format!("audio/mpeg,mpegversion={version}")).unwrap())
-                    .unwrap(),
+                plan(
+                    &gst::Caps::from_str(&format!("audio/mpeg,mpegversion={version}")).unwrap(),
+                    PlatformPlan::new(HardwareKind::Rk3588)
+                )
+                .unwrap(),
                 ("aacparse", "avdec_aac".into())
             );
         }
         for caps in ["audio/mpeg,mpegversion=1", "audio/x-opus", "audio/x-raw"] {
             assert!(matches!(
-                plan(&gst::Caps::from_str(caps).unwrap()),
+                plan(
+                    &gst::Caps::from_str(caps).unwrap(),
+                    PlatformPlan::new(HardwareKind::Rk3588)
+                ),
                 Err(EngineError::ParamsInvalid(_))
             ));
         }
@@ -141,7 +146,7 @@ mod tests {
             HardwareKind::Jetson,
             HardwareKind::Rk3588,
         ] {
-            let (demux, _) = super::super::decode_path(platform);
+            let (demux, _) = super::super::decode_path(PlatformPlan::new(platform));
             let (source, element) =
                 super::super::network_source_elements_with(&kind, demux).unwrap();
             assert_eq!(source.factory().unwrap().name(), "srtsrc");
