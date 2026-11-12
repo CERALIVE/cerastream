@@ -93,6 +93,11 @@ Six crates (the approved set — see [`docs/CRATES.md`](docs/CRATES.md)):
 | `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON control plane + preview socket (ADR-0002) |
 | `cerastream` | bin | Entry point: wires the crates, runs `cerastream.service` |
 
+The HAL's static [platform layer model](docs/adding-a-platform.md#staged-layer-model)
+is staged [PARTIAL]: its pure resolver and equivalence tests exist alongside the
+current profiles. Production profiles and engine assembly still use the existing
+paths.
+
 ## Build & test
 
 ```bash

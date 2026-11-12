@@ -8,6 +8,25 @@ conformance harness validates the new profile automatically.
 Worked example: the N100 profile (`crates/cerastream-hal/src/profiles/n100.rs`)
 is the smallest complete reference — hardware encoder, kbps unit, 1080p cap.
 
+## Staged layer model
+
+[PARTIAL] `crates/cerastream-hal/src/platform/` declares static chip, accelerator,
+CPU architecture and generic layers alongside the existing profiles. Production
+profiles and engine assembly still follow the procedures below.
+
+`chain_for` selects one immutable chain by hardware kind and optional board id.
+`resolve` walks its specific layers first: a provider selects, a refusal stops,
+and an absent slot continues. An unsealed chain then visits the general layers.
+RK3588 is sealed, so its picture providers never come from a general layer.
+Selection does no probing and never replaces a provider after a runtime failure.
+Board layers contain only quirks and never participate in provider resolution;
+the Orange Pi 5 Plus layer currently declares none. Architecture layers are
+empty because today's provider data has no CPU-specific differences.
+
+`cargo nextest run -p cerastream-hal` checks every slot against today's profiles
+and decoder hints, with and without a board, and exercises inheritance, explicit
+refusals, sealing and board independence. This adds no hardware qualification.
+
 ## The seven steps
 
 1. **Variant** — add the SoC to `HardwareKind` in
