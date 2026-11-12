@@ -26,11 +26,11 @@ webrtc = ["cerastream-core/webrtc"]
 
 [dependencies]
 cerastream-core.workspace = true
-cerastream-hal.workspace = true
-cerastream-transport.workspace = true
-cerastream-bitrate.workspace = true
-cerastream-ipc.workspace = true
-clap.workspace = true
+cerastream-hal = { path = "../cerastream-hal", version = "2026.8.0" }
+cerastream-transport = { path = "../cerastream-transport", version = "2026.8.0" }
+cerastream-bitrate = { path = "../cerastream-bitrate", version = "2026.8.0" }
+cerastream-ipc = { path = "../cerastream-ipc", version = "2026.8.0" }
+clap = { version = "4", features = ["derive"] }
 # sd_notify over $NOTIFY_SOCKET: pure-Rust (libc-only, no libsystemd C linkage) so
 # it cross-compiles to the aarch64 Jetson image. Chosen over `libsystemd` — we need
 # only the notify + watchdog-interval surface (ADR-0005). MSRV 1.82 <= 1.85.
@@ -45,12 +45,12 @@ signal-hook = "0.4"
 # API features for the device image ABI).
 gstreamer = { version = "0.25", features = ["v1_22"] }
 gstreamer-app = { version = "0.25", features = ["v1_22"] }
-gstreamer-video.workspace = true
+gstreamer-video = { version = "0.25", features = ["v1_22"] }
 # The IPC server is async (Tokio); the bin owns the runtime that serves control.sock.
-tokio = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 async-trait = "0.1"
 # Parse the browser `RTCIceCandidateInit` carried in `preview-session` `signal`.
-serde_json = { workspace = true }
+serde_json = "1"
 # Poison-free engine-state locks: a panic while a guard is held releases the lock
 # on unwind instead of poisoning it, so one bad frame can't cascade-panic the
 # watchdog gate via a later `.lock().expect(...)`. `send_guard` keeps the guards
@@ -68,7 +68,7 @@ libc = "0.2"
 gstreamer-allocators = { version = "0.25", features = ["v1_22"] }
 # E2E lifecycle test drives the real binary over control.sock with a small blocking
 # JSON-RPC client and validates the received SRT stream with ffprobe.
-serde_json = { workspace = true }
+serde_json = "1"
 # Re-declared from `[dependencies]` so the integration-test crate can link them: a
 # bin crate exposes no library, so the spool stress test `#[path]`-includes the real
 # `src/spool/mod.rs` (needs `parking_lot` + `libc`) and drives the real
