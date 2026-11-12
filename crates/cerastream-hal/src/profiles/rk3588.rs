@@ -1,11 +1,7 @@
 //! Rockchip RK3588 profile — `mpp*` encoders, in-encoder scaling, bits/second.
 
-use super::{MPP_BPS, MPP_PREVIEW_BPS};
 use crate::capture_normalization::{CaptureInputMemory, CaptureNormalization, CaptureOutput};
-use crate::preview_capability::{
-    HeaderEmission, KeyframeIntervalUnit, PreviewCapsContract, PreviewDimensionSource,
-    PreviewEncoderSpec, PreviewFramerateHandling, PreviewKeyframeContract,
-};
+use crate::preview_capability::PreviewEncoderSpec;
 use crate::source_kinds::RK3588_SOURCE_KINDS;
 use crate::types::{
     BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
@@ -21,28 +17,13 @@ impl PlatformProfile for Rk3588 {
         HardwareKind::Rk3588
     }
     fn h265_encoder(&self) -> EncoderSpec {
-        EncoderSpec {
-            element: "mpph265enc",
-            codec: Codec::H265,
-            bitrate: MPP_BPS,
-            static_properties: &[
-                ("zero-copy-pkt", "0"),
-                ("qp-max", "51"),
-                ("gop", "120"),
-                ("width", "1920"),
-                ("height", "1080"),
-            ],
-            input_formats: &["NV12"],
-        }
+        super::encoder(self.hardware(), Codec::H265)
     }
     fn h264_encoder(&self) -> EncoderSpec {
-        EncoderSpec {
-            element: "mpph264enc",
-            codec: Codec::H264,
-            bitrate: MPP_BPS,
-            static_properties: &[("zero-copy-pkt", "0"), ("qp-max", "51"), ("gop", "120")],
-            input_formats: &["NV12"],
-        }
+        super::encoder(self.hardware(), Codec::H264)
+    }
+    fn default_encoder(&self) -> EncoderSpec {
+        super::default_encoder(self.hardware())
     }
     fn convert_chain(&self) -> &'static [&'static str] {
         // RK3588 scales inside the encoder (width/height properties); no
@@ -54,7 +35,7 @@ impl PlatformProfile for Rk3588 {
     }
     fn capture_normalization(&self) -> CaptureNormalization {
         CaptureNormalization::Rga {
-            element: "rgaconvert",
+            element: super::normalization_element(self.hardware()),
             input_memory: CaptureInputMemory::DmaBuf,
             output: CaptureOutput::Nv12DmaBuf,
         }
@@ -88,22 +69,6 @@ impl PlatformProfile for Rk3588 {
     /// program path uses for in-encoder scaling: the preview branch downscales
     /// through the silicon `rgaconvert` path before the capsfilter.
     fn preview_encoder(&self) -> Option<PreviewEncoderSpec> {
-        Some(PreviewEncoderSpec {
-            element: "mpph264enc",
-            codec: Codec::H264,
-            bitrate: MPP_PREVIEW_BPS,
-            keyframe: PreviewKeyframeContract {
-                interval_property: "gop",
-                interval_unit: KeyframeIntervalUnit::Frames,
-                headers: HeaderEmission::ParserRepeatsHeaders,
-            },
-            caps: PreviewCapsContract {
-                input_format: "NV12",
-                dimensions: PreviewDimensionSource::SinkCaps,
-                framerate: PreviewFramerateHandling::InheritUpstream,
-                dimension_alignment: 2,
-            },
-            static_properties: &[("rc-mode", "cbr"), ("zero-copy-pkt", "0")],
-        })
+        super::preview_encoder(self.hardware())
     }
 }

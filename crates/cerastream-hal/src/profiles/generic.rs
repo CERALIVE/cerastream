@@ -1,6 +1,7 @@
 //! Software fallback profile — `x26x` encoders, no hardware accel, kbit/second.
 
-use super::VENC_KBPS;
+use crate::capture_normalization::CaptureNormalization;
+use crate::preview_capability::PreviewEncoderSpec;
 use crate::source_kinds::GENERIC_SOURCE_KINDS;
 use crate::types::{
     BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
@@ -16,27 +17,19 @@ impl PlatformProfile for Generic {
         HardwareKind::Generic
     }
     fn h265_encoder(&self) -> EncoderSpec {
-        EncoderSpec {
-            element: "x265enc",
-            codec: Codec::H265,
-            bitrate: VENC_KBPS,
-            static_properties: &[("speed-preset", "2"), ("key-int-max", "60")],
-            input_formats: &["I420"],
-        }
+        super::encoder(self.hardware(), Codec::H265)
     }
     fn h264_encoder(&self) -> EncoderSpec {
-        EncoderSpec {
-            element: "x264enc",
-            codec: Codec::H264,
-            bitrate: VENC_KBPS,
-            static_properties: &[("speed-preset", "2"), ("key-int-max", "60")],
-            input_formats: &["I420"],
-        }
+        super::encoder(self.hardware(), Codec::H264)
     }
     fn default_encoder(&self) -> EncoderSpec {
-        // The generic corpus is software H.264 (`x264enc`); x265enc has no
-        // fixture, so the default encode path is H.264.
-        self.h264_encoder()
+        super::default_encoder(self.hardware())
+    }
+    fn capture_normalization(&self) -> CaptureNormalization {
+        super::software_capture_normalization(self.hardware())
+    }
+    fn preview_encoder(&self) -> Option<PreviewEncoderSpec> {
+        super::preview_encoder(self.hardware())
     }
     fn convert_chain(&self) -> &'static [&'static str] {
         &["videoconvert"]

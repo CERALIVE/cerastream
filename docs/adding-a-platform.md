@@ -11,8 +11,13 @@ is the smallest complete reference — hardware encoder, kbps unit, 1080p cap.
 ## Staged layer model
 
 [PARTIAL] `crates/cerastream-hal/src/platform/` declares static chip, accelerator,
-CPU architecture and generic layers alongside the existing profiles. Production
-profiles and engine assembly still follow the procedures below.
+CPU architecture and generic layers. The four production profiles resolve encoder
+specs, defaults, capture converter factories and optional preview encoders through
+this chain. Decoder hints come from its Decode slots, and sealed chains require
+their declared decoder instead of ranking other detected candidates. Public
+profile signatures, capture memory contracts and preview contracts are unchanged.
+Engine assembly still selects its other providers directly; the full platform
+migration remains incomplete.
 
 `chain_for` selects one immutable chain by hardware kind and optional board id.
 `resolve` walks its specific layers first: a provider selects, a refusal stops,

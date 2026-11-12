@@ -31,6 +31,7 @@
 //! - Selection is pure and idempotent; the consumer is expected to run
 //!   detection once per process and cache the result.
 
+use crate::platform::{chain_for, resolve, Provider, Resolution, Slot};
 use crate::types::HardwareKind;
 
 /// Codec family a decoder consumes.
@@ -167,22 +168,16 @@ impl std::error::Error for DecoderSelectionError {}
 /// selection function should make silently on the operator's behalf.
 #[must_use]
 pub fn preference_hint(codec: DecoderCodec, platform: HardwareKind) -> &'static [&'static str] {
-    match (codec, platform) {
-        // H.264
-        (DecoderCodec::H264, HardwareKind::Rk3588) => &["mppvideodec"],
-        (DecoderCodec::H264, HardwareKind::N100) => &["qsvh264dec", "vah264dec", "avdec_h264"],
-        (DecoderCodec::H264, HardwareKind::Jetson) => &["nvv4l2decoder", "avdec_h264"],
-        (DecoderCodec::H264, HardwareKind::Generic) => &["avdec_h264", "openh264dec"],
-        // H.265
-        (DecoderCodec::H265, HardwareKind::Rk3588) => &["mppvideodec"],
-        (DecoderCodec::H265, HardwareKind::N100) => &["qsvh265dec", "vah265dec", "avdec_h265"],
-        (DecoderCodec::H265, HardwareKind::Jetson) => &["nvv4l2decoder", "avdec_h265"],
-        (DecoderCodec::H265, HardwareKind::Generic) => &["avdec_h265"],
-        // MJPEG
-        (DecoderCodec::Mjpeg, HardwareKind::Rk3588) => &["mppjpegdec"],
-        (DecoderCodec::Mjpeg, HardwareKind::N100) => &["vajpegdec", "jpegdec"],
-        (DecoderCodec::Mjpeg, HardwareKind::Jetson) => &["jpegdec"],
-        (DecoderCodec::Mjpeg, HardwareKind::Generic) => &["jpegdec"],
+    match resolve(chain_for(platform, None), Slot::Decode(codec)) {
+        Resolution::Selected {
+            provider: Provider::Detected { hint },
+            ..
+        } => hint,
+        Resolution::Selected {
+            provider: Provider::Element(_) | Provider::Ladder(_) | Provider::Autoplug,
+            ..
+        }
+        | Resolution::Unsupported { .. } => &[],
     }
 }
 
@@ -198,7 +193,7 @@ pub fn select_decoder(
     detected: &[DetectedDecoder],
     platform: HardwareKind,
 ) -> Result<DecoderSpec, DecoderSelectionError> {
-    if platform == HardwareKind::Rk3588 {
+    if chain_for(platform, None).sealed {
         let declared = preference_hint(codec, platform);
         return detected
             .iter()

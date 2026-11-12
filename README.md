@@ -5,6 +5,10 @@ Contributor contracts: [lean agent rules](AGENTS.md),
 [TypeScript binding contracts](bindings/typescript/docs/agents/README.md).
 The indexes preserve the detailed engineering obligations and qualification limits.
 
+HAL profiles and decoder selection now delegate to the
+[static layer chain](docs/adding-a-platform.md#staged-layer-model), preserving
+their existing results; engine assembly migration remains incomplete.
+
 **Losing a camera mid-stream no longer stops the stream (2026-09-23, host-verified).**
 If every real camera drops out during a live session, the engine switches to a
 black frame and keeps the SRT stream and any recording alive at a low bitrate
