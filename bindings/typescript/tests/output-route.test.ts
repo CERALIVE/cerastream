@@ -11,6 +11,22 @@ const encoder = {
 };
 const active = { codec: 'h264', resolution: '1920x1080', framerate: 30 };
 
+test('route reason catalog preserves every engine wire token', () => {
+	expect(ROUTE_REASONS).toEqual([
+		'passthrough',
+		'passthrough-off',
+		'adaptive-active',
+		'gop-too-long',
+		'gop-unknown',
+		'not-compressed',
+		'cross-codec',
+		'overlay-enabled',
+		'caps-change',
+		'composition',
+		'passthrough-suspended',
+	]);
+});
+
 test('default codec preserves open strings and leaves legacy capabilities unchanged', () => {
 	expect(encoderCapsSchema.parse(encoder)).toEqual(encoder);
 	for (const codec of ['h264', 'h265', 'future-codec']) {
