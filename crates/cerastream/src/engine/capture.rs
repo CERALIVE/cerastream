@@ -27,6 +27,9 @@ use super::probe::resolve_leg_decoder;
 #[cfg(test)]
 #[path = "capture/tests/allocation_tests.rs"]
 mod allocation_tests;
+#[cfg(test)]
+#[path = "capture/tests/audit_tests.rs"]
+mod capture_source_audit_tests;
 pub(crate) mod hdmirx;
 mod probe_caps;
 /// Which concrete ingest [`InputKind`] a device resolves to under an intent, an
