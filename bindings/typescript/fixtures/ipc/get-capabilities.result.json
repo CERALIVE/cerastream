@@ -12,6 +12,7 @@
       "h265",
       "h264"
     ],
+    "default_codec": "h265",
     "bitrate_range": {
       "min": 500,
       "max": 50000,

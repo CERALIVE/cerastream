@@ -452,6 +452,8 @@ pub(crate) struct Session {
     /// The GOP-preflight outcome (`"eligible"`/`"ineligible"`/`"unknown"`/
     /// `"skipped"`) reported as `active_encode.gop_probe_outcome`.
     gop_probe_outcome: &'static str,
+    /// The session-build decision, retained across reconnects for status reports.
+    route_reason: &'static str,
     /// The GOP-preflight duration in ms when a probe ran; `None` when skipped.
     /// Reported as `active_encode.gop_probe_ms`.
     gop_probe_ms: Option<u64>,
@@ -552,6 +554,7 @@ impl Session {
             draining: false,
             drain_first_packet: false,
             gop_probe_outcome: "skipped",
+            route_reason: "not-compressed",
             gop_probe_ms: None,
             degraded_inputs: Vec::new(),
             rebind: None,
@@ -590,6 +593,7 @@ impl Session {
     fn fake_passthrough(transport: Arc<dyn Transport>) -> Session {
         let mut session = Self::fake(transport);
         session.mode = SessionMode::Passthrough;
+        session.route_reason = "passthrough";
         session.switch = None;
         session.encoder = None;
         session.encoder_health = None;
@@ -1161,6 +1165,10 @@ impl EngineControl for Engine {
 #[cfg(test)]
 #[path = "engine/tests/general.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "engine/tests/output_route.rs"]
+mod output_route_tests;
 
 #[cfg(test)]
 #[path = "engine/tests/session_switch.rs"]

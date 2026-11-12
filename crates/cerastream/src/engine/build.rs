@@ -218,11 +218,12 @@ impl Engine {
         &self,
         params: &StartParams,
         resolved: ResolvedEncode,
-        gop_probe_outcome: &'static str,
-        gop_probe_ms: Option<u64>,
+        gop_probe: (&'static str, Option<u64>),
+        route_reason: &'static str,
         composition_selection: Option<CompositionSelection>,
         origin: StartOrigin,
     ) -> Result<Session, EngineError> {
+        let (gop_probe_outcome, gop_probe_ms) = gop_probe;
         let ResolvedEncode {
             profile,
             video,
@@ -323,6 +324,7 @@ impl Engine {
                         passthrough: Some(false),
                         gop_probe_outcome: Some(gop_probe_outcome.to_string()),
                         gop_probe_ms,
+                        route_reason: Some(route_reason.to_owned()),
                         ..ActiveEncode::new(
                             encode_codec.clone(),
                             encode_resolution.clone(),
@@ -532,6 +534,7 @@ impl Engine {
             draining: false,
             drain_first_packet: false,
             gop_probe_outcome,
+            route_reason,
             gop_probe_ms,
             degraded_inputs: degraded,
             rebind,

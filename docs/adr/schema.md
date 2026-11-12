@@ -590,6 +590,7 @@ export const latencyRangeCapsSchema = z.object({  // SRT latency slider bounds (
 
 export const encoderCapsSchema = z.object({
   codecs: z.array(z.string()),            // e.g. ["h264", "h265"]
+  default_codec: z.string().optional(),   // additive (0.22.0): existing automatic output codec
   bitrate_range: bitrateRangeCapsSchema,
 });
 
@@ -926,6 +927,7 @@ export const activeEncodeSchema = z.object({
   decoder: z.string().optional(),         // runtime-selected decode element when transcoding
   input_codec: z.string().optional(),     // incoming pre-decode codec token: "h264"/"h265"/"mjpeg"
   passthrough: z.boolean().optional(),    // additive (0.5.0): true when a same-codec passthrough graph is live (no decode/re-encode)
+  route_reason: z.string().optional(),    // additive (0.22.0): session decision, open for future tokens
   gop_probe_outcome: z.string().optional(), // additive (0.5.0): GOP preflight outcome: "eligible"|"ineligible"|"unknown"|"skipped"
   gop_probe_ms: z.number().int().nonnegative().optional(), // additive (0.5.0): GOP preflight duration in ms when a probe ran
   frames_emitted: z.number().int().nonnegative().optional(), // additive (0.7.0): monotonic egress-buffer counter; advances across status heartbeats while frames flow
@@ -1162,6 +1164,24 @@ pinned by the bindings impl (Task 31).
 
 ## Schema version history
 
+### 0.22.0 — automatic output codec and session route reason
+
+`get-capabilities.encoder.default_codec?: string` reports the existing default
+used when `start.codec` is absent: `h264` on Generic, `h265` on Jetson, N100 and
+RK3588. It does not change the offered codec list or rewrite saved settings.
+
+`status.active_encode.route_reason?: string` records why the session chose its
+route: `passthrough`, `passthrough-off`, `adaptive-active`, `gop-too-long`,
+`gop-unknown`, `not-compressed`, `cross-codec`, `overlay-enabled`, `caps-change`,
+`composition`, or `passthrough-suspended`. Ordinary transcode reuses the existing
+passthrough decision's reason; composition and the suspended passthrough transcode
+session have their own tokens. Network codec announcements preserve the reason.
+`ROUTE_REASONS` lists the known values in Rust and TypeScript; the wire decoders
+accept plain strings so newer values remain readable by older consumers.
+Both fields default to absent and are omitted when unset. No feature token,
+existing field, method, event topic or passthrough policy changes.
+Bindings `2026.11.0` are prepared and require publication before consumer use.
+
 ### 0.21.0 — capture standby, suspension and backup source modes
 
 `status.active_encode.capture?` is an additive, session-scoped health block with
@@ -1327,6 +1347,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 | Version | Change |
 |---------|--------|
+| `0.22.0` (prepared package `2026.11.0`) | Optional open-string `encoder.default_codec` and `active_encode.route_reason`; known `ROUTE_REASONS` mirrored in Rust and TypeScript. Existing fields and features unchanged. |
 | `0.21.0` (prepared package `2026.9.11`) | Optional capture status/suspension/transition/active source/retime block with open output tokens and isolated malformed-block recovery; optional source-mode fields on switch targets; closed policy inputs; two new catalog tokens withheld until supported; shared 65 s internal-transition bound. |
 | `0.20.0` (package `2026.9.10`) | Encoder restart/fault observability: additive-optional `status.active_encode.{encoder_restarts,kernel_faults}`, polled from the Rockchip encoder element on the existing 2 s liveness heartbeat. Absent ≠ `0`; `kernel_faults: 0` is weak evidence because the plugin fault bridge is opt-in and ships off. Existing fields/methods/topics unchanged. |
 | `0.18.0` (package `2026.9.6`) | Authoritative `list-switch-targets` query and optional `active_encode.switch_targets`; producer-owned session target types and `client.listSwitchTargets()`. Existing fields/protocol unchanged. |

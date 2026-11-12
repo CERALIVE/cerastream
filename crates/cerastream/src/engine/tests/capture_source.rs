@@ -345,6 +345,7 @@ fn srt_predecode_sniffer_captures_both_codecs_not_raw() {
         decoder: None,
         input_codec: None,
         passthrough: Some(false),
+        route_reason: None,
         gop_probe_outcome: Some("skipped".to_string()),
         gop_probe_ms: None,
         frames_emitted: None,

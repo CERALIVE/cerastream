@@ -69,6 +69,7 @@ impl Session {
             decoder: self.encode_decoder.clone(),
             input_codec: self.input_codec.lock().clone(),
             passthrough: Some(self.is_passthrough()),
+            route_reason: Some(self.route_reason.to_owned()),
             gop_probe_outcome: Some(self.gop_probe_outcome.to_string()),
             gop_probe_ms: self.gop_probe_ms,
             frames_emitted: Some(self.produced.load(Ordering::Relaxed)),
