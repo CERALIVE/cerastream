@@ -114,6 +114,7 @@ pub(crate) fn build_capture_leg_spec(
         kind,
         out_caps,
         super::converter_preflight::resolve,
+        resolve_leg_decoder,
     )
 }
 
@@ -127,9 +128,10 @@ fn build_capture_leg_spec_with(
         super::converter_preflight::ResolvedCaptureNormalization,
         CaptureCause,
     >,
+    resolve_decoder: impl FnOnce(&InputKind, HardwareKind) -> Result<Option<String>, EngineError>,
 ) -> Result<GraphSpec, CaptureLegSpecError> {
     let source = SourceSpec::build(kind.clone());
-    let decoder = resolve_leg_decoder(kind, platform).map_err(|error| {
+    let decoder = resolve_decoder(kind, platform).map_err(|error| {
         if platform == HardwareKind::Rk3588 && input_kind_decoder_codec(kind).is_some() {
             CaptureLegSpecError::Unavailable(CaptureCause::DecoderUnavailable)
         } else {
@@ -173,15 +175,36 @@ pub(crate) fn build_capture_leg_spec_with_converter_probe(
     platform: HardwareKind,
     rgaconvert_ready: bool,
 ) -> Result<GraphSpec, CaptureCause> {
-    build_capture_leg_spec_with(platform, kind, out_caps, |preferred| {
-        super::converter_preflight::resolve_from_probe(preferred, rgaconvert_ready)
-    })
+    build_capture_leg_spec_with(
+        platform,
+        kind,
+        out_caps,
+        |preferred| super::converter_preflight::resolve_from_probe(preferred, rgaconvert_ready),
+        resolve_leg_decoder,
+    )
     .map_err(|error| match error {
         CaptureLegSpecError::Unavailable(cause) => cause,
         CaptureLegSpecError::Engine(error) => {
             panic!("test converter probe reached an unrelated engine error: {error}")
         }
     })
+}
+
+#[cfg(test)]
+pub(crate) fn build_capture_leg_spec_with_probes(
+    kind: &InputKind,
+    out_caps: &str,
+    platform: HardwareKind,
+    rgaconvert_ready: bool,
+    detected: &[cerastream_hal::DetectedDecoder],
+) -> Result<GraphSpec, CaptureLegSpecError> {
+    build_capture_leg_spec_with(
+        platform,
+        kind,
+        out_caps,
+        |preferred| super::converter_preflight::resolve_from_probe(preferred, rgaconvert_ready),
+        |kind, platform| super::probe::resolve_leg_decoder_from(kind, platform, detected),
+    )
 }
 
 /// Map a [`GraphError`] raised while applying a capture-leg element's declared

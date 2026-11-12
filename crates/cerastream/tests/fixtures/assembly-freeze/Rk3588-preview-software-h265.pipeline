@@ -1,0 +1,33 @@
+# elements (index: factory [name=…] [role=…] props…)
+#0 fallbackswitch name=video_switch auto-switch=false timeout=200000000
+#1 queue
+#2 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=60
+#3 h265parse config-interval=-1
+#4 mpegtsmux name=mux role=mux alignment=7
+#5 appsink name=appsink role=program_sink
+#6 tee name=preview_tee allow-not-linked=true
+#7 valve name=preview_valve drop=true
+#8 queue name=preview_q leaky=downstream max-size-buffers=4 max-size-bytes=0 max-size-time=0 silent=true
+#9 videoscale name=preview_scale
+#10 capsfilter name=preview_caps caps=video/x-raw,width=640,height=360
+#11 x264enc name=preview_enc speed-preset=ultrafast tune=zerolatency key-int-max=15 bitrate=1500
+#12 videoconvert name=preview_convert
+#13 h264parse name=preview_parse config-interval=-1
+#14 capsfilter name=preview_annexb caps=video/x-h264,stream-format=byte-stream,alignment=au
+#15 appsink name=preview_sink sync=false max-buffers=8 drop=true
+# links (from[:pad] -> to[:pad])
+0 -> 1
+1 -> 6
+2 -> 3
+3 -> 4
+4 -> 5
+6 -> 2
+6 -> 7
+7 -> 8
+8 -> 9
+9 -> 10
+10 -> 12
+12 -> 11
+11 -> 13
+13 -> 14
+14 -> 15

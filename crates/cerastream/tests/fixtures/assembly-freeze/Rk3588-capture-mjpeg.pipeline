@@ -1,0 +1,17 @@
+# elements (index: factory [name=…] [role=…] props…)
+#0 v4l2src role=video_source device=/dev/video2 io-mode=dmabuf
+#1 capsfilter caps=image/jpeg,width=1920,height=1080,framerate=30/1
+#2 jpegparse
+#3 mppjpegdec
+#4 rgaconvert
+#5 videorate
+#6 capsfilter caps=video/x-raw,format=NV12,width=1920,height=1080,framerate=30/1
+#7 queue
+# links (from[:pad] -> to[:pad])
+0 -> 1
+1 -> 2
+2 -> 3
+3 -> 4
+4 -> 5
+5 -> 6
+6 -> 7

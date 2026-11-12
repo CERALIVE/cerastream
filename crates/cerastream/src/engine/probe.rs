@@ -256,7 +256,18 @@ pub(crate) fn resolve_leg_decoder(
         return Ok(None);
     };
     let detected = detect_decoders(codec);
-    let spec = select_decoder(codec, &detected, platform)
+    resolve_leg_decoder_from(kind, platform, &detected)
+}
+
+pub(crate) fn resolve_leg_decoder_from(
+    kind: &InputKind,
+    platform: HardwareKind,
+    detected: &[DetectedDecoder],
+) -> Result<Option<String>, EngineError> {
+    let Some(codec) = input_kind_decoder_codec(kind) else {
+        return Ok(None);
+    };
+    let spec = select_decoder(codec, detected, platform)
         .map_err(|e| EngineError::Internal(format!("decoder selection for {}: {e}", kind.tag())))?;
     Ok(Some(spec.element))
 }

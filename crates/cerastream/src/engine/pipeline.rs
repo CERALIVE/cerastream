@@ -17,7 +17,8 @@ use cerastream_bitrate::{
     AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig, LinkStats,
 };
 use cerastream_core::config::Config;
-use cerastream_core::graph::properties::CheckedPropertyExt;
+use cerastream_core::graph::properties::{apply_properties, CheckedPropertyExt};
+use cerastream_core::graph::ElementSpec;
 use cerastream_core::preview::AudioLevel;
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::error::EngineError;
@@ -31,7 +32,7 @@ use crate::spool::DiskSpool;
 use super::bitrate_bounds::LiveBitrateBounds;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::catchup::CatchUpRing;
-use super::encode::{floor_bitrate_kbps, link, make};
+use super::encode::{floor_bitrate_kbps, link, make_from_spec};
 use super::meter_bridge::StreamingLevelTap;
 use super::SwitchMetrics;
 
@@ -43,6 +44,30 @@ mod fallback_timing;
 #[path = "tests/transport_bitrate.rs"]
 mod transport_bitrate;
 
+pub(crate) fn synthetic_leg_plan(
+    caps: &str,
+    pattern: &str,
+    platform: HardwareKind,
+) -> Vec<ElementSpec> {
+    let src = ElementSpec::new("videotestsrc")
+        .prop("is-live", "true")
+        .prop("pattern", pattern);
+    let convert = ElementSpec::new(if platform == HardwareKind::Rk3588 {
+        "rgaconvert"
+    } else {
+        "videoconvert"
+    });
+    let scale = (platform != HardwareKind::Rk3588).then(|| ElementSpec::new("videoscale"));
+    let mut chain = vec![src, convert];
+    chain.extend(scale);
+    chain.extend([
+        ElementSpec::new("videorate"),
+        ElementSpec::caps(caps),
+        ElementSpec::new("queue"),
+    ]);
+    chain
+}
+
 pub(crate) fn build_leg(
     pipeline: &gst::Pipeline,
     switch: &gst::Element,
@@ -51,20 +76,15 @@ pub(crate) fn build_leg(
     pattern: &str,
     platform: HardwareKind,
 ) -> Result<gst::Pad, EngineError> {
-    let src = make("videotestsrc")?;
-    src.set_property_checked("is-live", true)
-        .map_err(property_error)?;
-    src.set_property_from_str_checked("pattern", pattern)
-        .map_err(property_error)?;
-    let convert = make(if platform == HardwareKind::Rk3588 {
-        "rgaconvert"
-    } else {
-        "videoconvert"
-    })?;
-    let scale = (platform != HardwareKind::Rk3588)
-        .then(|| make("videoscale"))
-        .transpose()?;
-    let rate = make("videorate")?;
+    let chain = synthetic_leg_plan(&caps.to_string(), pattern, platform)
+        .iter()
+        .map(|spec| {
+            let element = make_from_spec(spec)?;
+            apply_properties(&element, spec).map_err(property_error)?;
+            Ok(element)
+        })
+        .collect::<Result<Vec<_>, EngineError>>()?;
+    let rate = &chain[chain.len() - 3];
     let clock = pipeline.downgrade();
     rate.static_pad("sink")
         .ok_or_else(|| EngineError::Internal("videorate has no sink pad".to_string()))?
@@ -87,29 +107,14 @@ pub(crate) fn build_leg(
             }
             gst::PadProbeReturn::Ok
         });
-    let capsfilter = make("capsfilter")?;
-    capsfilter
-        .set_property_checked("caps", caps)
-        .map_err(property_error)?;
-    let queue = make("queue")?;
-
-    let mut chain = vec![&src, &convert];
-    chain.extend(scale.iter());
-    chain.extend([&rate, &capsfilter, &queue]);
-    for e in chain {
+    for e in &chain {
         pipeline
             .add(e)
             .map_err(|err| EngineError::Internal(format!("add leg element: {err}")))?;
     }
-    link(&src, &convert)?;
-    if let Some(scale) = &scale {
-        link(&convert, scale)?;
-        link(scale, &rate)?;
-    } else {
-        link(&convert, &rate)?;
+    for pair in chain.windows(2) {
+        link(&pair[0], &pair[1])?;
     }
-    link(&rate, &capsfilter)?;
-    link(&capsfilter, &queue)?;
 
     let sink_pad = switch
         .request_pad_simple("sink_%u")
@@ -117,7 +122,7 @@ pub(crate) fn build_leg(
     sink_pad
         .set_property_checked("priority", u32::try_from(index).unwrap_or(u32::MAX))
         .map_err(property_error)?;
-    let queue_src = queue
+    let queue_src = chain[chain.len() - 1]
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("queue has no src pad".to_string()))?;
     queue_src

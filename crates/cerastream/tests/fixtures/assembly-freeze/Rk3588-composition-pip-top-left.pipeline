@@ -1,0 +1,15 @@
+# elements (index: factory [name=…] [role=…] props…)
+#0 rgacompositor name=video_compositor layout=pip-top-left
+#1 capsfilter name=video_compositor_caps caps=video/x-raw(memory:DMABuf),format=NV12,width=640,height=480,framerate=30/1,interlace-mode=progressive
+#2 queue
+#3 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=60
+#4 h265parse config-interval=-1
+#5 mpegtsmux name=mux role=mux alignment=7
+#6 appsink name=appsink role=program_sink
+# links (from[:pad] -> to[:pad])
+0 -> 1
+1 -> 2
+2 -> 3
+3 -> 4
+4 -> 5
+5 -> 6
