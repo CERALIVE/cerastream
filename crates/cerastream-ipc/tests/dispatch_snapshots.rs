@@ -189,6 +189,7 @@ impl EngineControl for ScriptedEngine {
                 converter: Some(PlatformConverter::Librga),
             },
             encoder: EncoderCaps {
+                default_codec: None,
                 codecs: vec!["h265".into(), "h264".into()],
                 bitrate_range: BitrateRangeCaps {
                     min: 500,

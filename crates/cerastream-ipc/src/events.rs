@@ -499,6 +499,7 @@ mod tests {
                 decoder: Some("mppvideodec".into()),
                 input_codec: Some("h264".into()),
                 passthrough: None,
+                route_reason: None,
                 gop_probe_outcome: None,
                 gop_probe_ms: None,
                 frames_emitted: None,

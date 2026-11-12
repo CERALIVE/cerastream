@@ -95,6 +95,9 @@ pub struct LatencyRangeCaps {
 pub struct EncoderCaps {
     /// Codec id strings the platform can encode (e.g. `"h264"`, `"h265"`).
     pub codecs: Vec<String>,
+    /// Schema 0.22.0: output codec selected when `start.codec` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_codec: Option<String>,
     /// The encoder's supported bitrate range.
     pub bitrate_range: BitrateRangeCaps,
 }

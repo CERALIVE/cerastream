@@ -51,6 +51,10 @@ pub struct ActiveEncode {
     /// "camera controls bitrate" and disable the bitrate slider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passthrough: Option<bool>,
+    /// Schema 0.22.0: why this session selected its route. Open token vocabulary;
+    /// known values are listed in [`crate::constants::ROUTE_REASONS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_reason: Option<String>,
     /// Additive (0.5.0): the outcome of the GOP preflight probe that gated
     /// passthrough eligibility — `"eligible"`, `"ineligible"` (`gop-too-long`),
     /// `"unknown"` (`gop-unknown`), or `"skipped"` (`off` / transcode). Absent on
@@ -133,6 +137,7 @@ impl ActiveEncode {
             decoder: None,
             input_codec: None,
             passthrough: None,
+            route_reason: None,
             gop_probe_outcome: None,
             gop_probe_ms: None,
             frames_emitted: None,
@@ -162,6 +167,7 @@ mod tests {
             input_codec: None,
             passthrough: None,
             gop_probe_outcome: None,
+            route_reason: None,
             gop_probe_ms: None,
             frames_emitted: None,
             pipeline_playing: None,
@@ -196,6 +202,7 @@ mod tests {
             decoder: None,
             input_codec: None,
             passthrough: Some(false),
+            route_reason: None,
             gop_probe_outcome: Some("skipped".into()),
             gop_probe_ms: None,
             frames_emitted: Some(7_110),
@@ -244,6 +251,7 @@ mod tests {
             decoder: None,
             input_codec: Some("h265".into()),
             passthrough: Some(true),
+            route_reason: None,
             gop_probe_outcome: Some("eligible".into()),
             gop_probe_ms: Some(1200),
             frames_emitted: None,
@@ -287,6 +295,7 @@ mod tests {
             input_codec: None,
             passthrough: Some(false),
             gop_probe_outcome: Some("skipped".into()),
+            route_reason: None,
             gop_probe_ms: None,
             frames_emitted: Some(12_345),
             pipeline_playing: Some(true),

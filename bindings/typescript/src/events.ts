@@ -34,6 +34,7 @@ export const activeEncodeSchema = z.object({
 	decoder: z.string().optional(), // runtime-selected decode element when transcoding
 	input_codec: z.string().optional(), // incoming pre-decode codec token: "h264"/"h265"/"mjpeg"
 	passthrough: z.boolean().optional(), // 0.5.0: true when a same-codec passthrough graph is live (no decode/re-encode)
+	route_reason: z.string().optional(), // 0.22.0: engine's session route decision; open for future tokens
 	gop_probe_outcome: z.string().optional(), // 0.5.0: GOP preflight outcome: "eligible"|"ineligible"|"unknown"|"skipped"
 	gop_probe_ms: z.number().int().nonnegative().optional(), // 0.5.0: GOP preflight duration in ms when a probe ran
 	frames_emitted: z.number().int().nonnegative().optional(), // 0.7.0: monotonic egress-buffer counter; advances across status heartbeats while frames flow

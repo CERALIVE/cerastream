@@ -9,7 +9,8 @@
     "codecs": [
       "h265",
       "h264"
-    ]
+    ],
+    "default_codec": "h264"
   },
   "encoders": [
     {

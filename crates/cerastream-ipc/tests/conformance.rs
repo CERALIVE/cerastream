@@ -56,7 +56,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn capture_failover_contract_advances_the_schema_without_changing_the_protocol() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.21.0");
+    assert_eq!(SCHEMA_VERSION, "0.22.0");
 }
 
 struct Emitter {
@@ -309,6 +309,7 @@ fn emit_events(e: &mut Emitter) {
                 decoder: Some("mppvideodec".into()),
                 input_codec: Some("h264".into()),
                 passthrough: Some(false),
+                route_reason: Some("cross-codec".into()),
                 gop_probe_outcome: Some("skipped".into()),
                 gop_probe_ms: None,
                 frames_emitted: Some(1234),
@@ -718,6 +719,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 converter: Some(PlatformConverter::Librga),
             },
             encoder: EncoderCaps {
+                default_codec: Some("h265".into()),
                 codecs: vec!["h265".into(), "h264".into()],
                 bitrate_range: BitrateRangeCaps {
                     min: 500,
