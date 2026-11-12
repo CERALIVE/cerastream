@@ -66,6 +66,14 @@ legacy platforms retain their defaults), and `graph/render.rs`
 and the fixture matrix both go through. All template + selection modules sit well inside
 the default gate (unregistered); the 64-cell `tests/fixtures/pipeline-matrix/` corpus is
 the byte-freeze tripwire. Builder unit tests live in `graph/builder/tests.rs`.
+The additional `tests/fixtures/render-freeze/` corpus [EXISTS] pins every byte of
+the builder render for all 126 golden fixture inputs, with unsupported builds
+recorded as `UNSUPPORTED: <error>`. `tests/fixture_decode/mod.rs` supplies the
+same inputs to `golden_fixtures` and `fixture_render_freeze`; the former's
+signature assertions remain unchanged. Run
+`cargo nextest run -p cerastream-core --test fixture_render_freeze --test golden_fixtures`.
+Only `UPDATE_FIXTURES=1` rewrites the new snapshots; normal runs compare them
+and report the first differing line.
 [`docs/PIPELINES.md`](../PIPELINES.md) is generated from real builder graphs,
 with one-line shapes plus the lossless renderer output; `pipelines_doc` fails on
 byte drift. Phase-7 retirement decisions and scope are in

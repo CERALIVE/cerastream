@@ -1,0 +1,41 @@
+# elements (index: factory [name=…] [role=…] props…)
+#0 mpegtsmux name=mux role=mux
+#1 appsink name=appsink role=program_sink
+#2 v4l2src role=video_source device=/dev/usb_capture io-mode=dmabuf
+#3 capsfilter caps=image/jpeg
+#4 identity name=v_delay role=v_delay signal-handoffs=TRUE
+#5 mppjpegdec
+#6 rgaconvert
+#7 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
+#8 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
+#9 queue
+#10 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#11 h265parse config-interval=-1
+#12 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
+#13 alsasrc role=audio_source device=hw:CARD=usbaudio
+#14 identity name=a_delay role=a_delay signal-handoffs=TRUE
+#15 volume volume=1.0
+#16 audioconvert
+#17 voaacenc role=audio_encoder bitrate=128000
+#18 aacparse
+#19 queue max-size-time=10000000000 max-size-buffers=1000
+# links (from[:pad] -> to[:pad])
+0 -> 1
+2 -> 3
+3 -> 4
+4 -> 5
+5 -> 6
+6 -> 7
+7 -> 8
+8 -> 9
+9 -> 10
+10 -> 11
+11 -> 12
+12 -> 0
+13 -> 14
+14 -> 15
+15 -> 16
+16 -> 17
+17 -> 18
+18 -> 19
+19 -> 0

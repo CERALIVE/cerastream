@@ -104,6 +104,12 @@ cargo fmt --check
 scripts/check_unwrap_audit.sh  # cfg(test)-aware production unwrap gate
 ```
 
+The `fixture_render_freeze` integration test [EXISTS] pins the byte-exact builder
+render for all 126 golden fixture inputs, including unsupported results. Run it
+with `cargo nextest run -p cerastream-core --test fixture_render_freeze --test golden_fixtures`.
+Its snapshots live in `crates/cerastream-core/tests/fixtures/render-freeze/`;
+`UPDATE_FIXTURES=1` deliberately rewrites them and is never set in CI.
+
 The [host memory-cycle gate](docs/notes/host-memory-cycles.md) checks creation/free
 balance after every synthetic stream stop and must reject planted retention.
 `python3 scripts/check_memory_cycles.py check <fresh-output-dir>` runs the CI

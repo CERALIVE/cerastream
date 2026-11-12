@@ -1,0 +1,45 @@
+# elements (index: factory [name=…] [role=…] props…)
+#0 mpegtsmux name=mux role=mux
+#1 appsink name=appsink role=program_sink
+#2 libuvch264src role=video_source index=0
+#3 capsfilter caps=video/x-h264,width=1920,height=1080,framerate=60/1
+#4 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
+#5 h264parse
+#6 mppvideodec
+#7 identity name=v_delay role=v_delay signal-handoffs=TRUE
+#8 rgaconvert
+#9 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
+#10 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
+#11 queue
+#12 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#13 h265parse config-interval=-1
+#14 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
+#15 alsasrc role=audio_source device=hw:5
+#16 identity name=a_delay role=a_delay signal-handoffs=TRUE
+#17 volume volume=1.0
+#18 audioconvert
+#19 voaacenc role=audio_encoder bitrate=128000
+#20 aacparse
+#21 queue max-size-time=10000000000 max-size-buffers=1000
+# links (from[:pad] -> to[:pad])
+0 -> 1
+2 -> 3
+3 -> 4
+4 -> 5
+5 -> 6
+6 -> 7
+7 -> 8
+8 -> 9
+9 -> 10
+10 -> 11
+11 -> 12
+12 -> 13
+13 -> 14
+14 -> 0
+15 -> 16
+16 -> 17
+17 -> 18
+18 -> 19
+19 -> 20
+20 -> 21
+21 -> 0

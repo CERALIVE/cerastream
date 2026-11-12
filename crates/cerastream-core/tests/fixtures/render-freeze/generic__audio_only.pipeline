@@ -1,0 +1,17 @@
+# elements (index: factory [name=…] [role=…] props…)
+#0 mpegtsmux name=mux role=mux
+#1 appsink name=appsink role=program_sink
+#2 alsasrc role=audio_source device=hw:2
+#3 volume volume=1.0
+#4 audioconvert
+#5 voaacenc role=audio_encoder bitrate=128000
+#6 aacparse
+#7 queue max-size-time=10000000000 max-size-buffers=1000
+# links (from[:pad] -> to[:pad])
+0 -> 1
+2 -> 3
+3 -> 4
+4 -> 5
+5 -> 6
+6 -> 7
+7 -> 0

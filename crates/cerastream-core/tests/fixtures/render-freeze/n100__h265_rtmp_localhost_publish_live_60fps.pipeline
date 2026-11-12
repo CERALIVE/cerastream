@@ -1,0 +1,44 @@
+# elements (index: factory [name=…] [role=…] props…)
+#0 mpegtsmux name=mux role=mux
+#1 appsink name=appsink role=program_sink
+#2 rtmpsrc role=video_source location=rtmp://127.0.0.1/publish/live
+#3 flvdemux name=demux role=demux
+#4 identity name=v_delay role=v_delay signal-handoffs=TRUE
+#5 h264parse
+#6 qsvh264dec
+#7 videorate
+#8 capsfilter caps=video/x-raw,framerate=60/1,format=NV12
+#9 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
+#10 queue
+#11 qsvh265enc name=venc_kbps role=encoder gop-size=120 rate-control=1 target-usage=7 low-latency=true
+#12 h265parse config-interval=-1
+#13 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
+#14 aacparse
+#15 avdec_aac
+#16 identity name=a_delay role=a_delay signal-handoffs=TRUE
+#17 audioconvert
+#18 voaacenc role=audio_encoder bitrate=128000
+#19 aacparse
+#20 queue max-size-time=10000000000 max-size-buffers=1000
+# links (from[:pad] -> to[:pad])
+0 -> 1
+2 -> 3
+3:video -> 4
+4 -> 5
+5 -> 6
+6 -> 7
+7 -> 8
+8 -> 9
+9 -> 10
+10 -> 11
+11 -> 12
+12 -> 13
+13 -> 0
+3:audio -> 14
+14 -> 15
+15 -> 16
+16 -> 17
+17 -> 18
+18 -> 19
+19 -> 20
+20 -> 0
