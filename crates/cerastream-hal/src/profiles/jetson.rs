@@ -1,6 +1,7 @@
 //! NVIDIA Jetson profile — `nvv4l2*` encoders, NVMM memory, bits/second.
 
-use super::VENC_BPS;
+use crate::capture_normalization::CaptureNormalization;
+use crate::preview_capability::PreviewEncoderSpec;
 use crate::source_kinds::JETSON_SOURCE_KINDS;
 use crate::types::{
     BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
@@ -16,34 +17,19 @@ impl PlatformProfile for Jetson {
         HardwareKind::Jetson
     }
     fn h265_encoder(&self) -> EncoderSpec {
-        EncoderSpec {
-            element: "nvv4l2h265enc",
-            codec: Codec::H265,
-            bitrate: VENC_BPS,
-            static_properties: &[
-                ("control-rate", "1"),
-                ("qp-range", "28,50:0,36:0,50"),
-                ("iframeinterval", "60"),
-                ("preset-level", "4"),
-                ("maxperf-enable", "true"),
-                ("EnableTwopassCBR", "true"),
-                ("insert-sps-pps", "true"),
-            ],
-            input_formats: &["NV12"],
-        }
+        super::encoder(self.hardware(), Codec::H265)
     }
     fn h264_encoder(&self) -> EncoderSpec {
-        EncoderSpec {
-            element: "nvv4l2h264enc",
-            codec: Codec::H264,
-            bitrate: VENC_BPS,
-            static_properties: &[
-                ("control-rate", "1"),
-                ("maxperf-enable", "true"),
-                ("insert-sps-pps", "true"),
-            ],
-            input_formats: &["NV12"],
-        }
+        super::encoder(self.hardware(), Codec::H264)
+    }
+    fn default_encoder(&self) -> EncoderSpec {
+        super::default_encoder(self.hardware())
+    }
+    fn capture_normalization(&self) -> CaptureNormalization {
+        super::software_capture_normalization(self.hardware())
+    }
+    fn preview_encoder(&self) -> Option<PreviewEncoderSpec> {
+        super::preview_encoder(self.hardware())
     }
     fn convert_chain(&self) -> &'static [&'static str] {
         &["nvvidconv"]

@@ -1,6 +1,7 @@
 //! Intel N100 profile — `qsv*` encoders, NV12, kilobits/second.
 
-use super::VENC_KBPS;
+use crate::capture_normalization::CaptureNormalization;
+use crate::preview_capability::PreviewEncoderSpec;
 use crate::source_kinds::N100_SOURCE_KINDS;
 use crate::types::{
     BitrateRange, BitrateUnit, Capabilities, Codec, EncoderSpec, HardwareKind, PlatformProfile,
@@ -16,31 +17,19 @@ impl PlatformProfile for N100 {
         HardwareKind::N100
     }
     fn h265_encoder(&self) -> EncoderSpec {
-        EncoderSpec {
-            element: "qsvh265enc",
-            codec: Codec::H265,
-            bitrate: VENC_KBPS,
-            static_properties: &[
-                ("gop-size", "60"),
-                ("rate-control", "1"),
-                ("target-usage", "7"),
-                ("low-latency", "true"),
-            ],
-            input_formats: &["NV12"],
-        }
+        super::encoder(self.hardware(), Codec::H265)
     }
     fn h264_encoder(&self) -> EncoderSpec {
-        EncoderSpec {
-            element: "qsvh264enc",
-            codec: Codec::H264,
-            bitrate: VENC_KBPS,
-            static_properties: &[
-                ("rate-control", "1"),
-                ("target-usage", "7"),
-                ("low-latency", "true"),
-            ],
-            input_formats: &["NV12"],
-        }
+        super::encoder(self.hardware(), Codec::H264)
+    }
+    fn default_encoder(&self) -> EncoderSpec {
+        super::default_encoder(self.hardware())
+    }
+    fn capture_normalization(&self) -> CaptureNormalization {
+        super::software_capture_normalization(self.hardware())
+    }
+    fn preview_encoder(&self) -> Option<PreviewEncoderSpec> {
+        super::preview_encoder(self.hardware())
     }
     fn convert_chain(&self) -> &'static [&'static str] {
         &["videoconvert"]

@@ -24,8 +24,16 @@ pub use jetson::Jetson;
 pub use n100::N100;
 pub use rk3588::Rk3588;
 
-use crate::preview_capability::{PreviewBitrateProperty, PreviewEncoderSpec};
-use crate::types::{BitrateProperty, BitrateUnit, HardwareKind, PlatformProfile, UnknownPlatform};
+use crate::capture_normalization::{CaptureInputMemory, CaptureNormalization, CaptureOutput};
+use crate::platform::{chain_for, resolve, ElementDecl, Provider, Resolution, Slot};
+use crate::preview_capability::{
+    HeaderEmission, KeyframeIntervalUnit, PreviewBitrateProperty, PreviewCapsContract,
+    PreviewDimensionSource, PreviewEncoderSpec, PreviewFramerateHandling, PreviewKeyframeContract,
+};
+use crate::types::{
+    BitrateProperty, BitrateUnit, Codec, EncoderSpec, HardwareKind, PlatformProfile,
+    UnknownPlatform,
+};
 
 /// Bitrate property for encoder elements that expose runtime rate control through
 /// the GObject `bitrate` property in bits/second. The `gobject_property` field
@@ -45,16 +53,6 @@ pub(crate) const MPP_BPS: BitrateProperty = BitrateProperty {
     element_name: "venc_bps",
     gobject_property: "bitrate",
     unit: BitrateUnit::BitsPerSecond,
-};
-
-/// RK3588 `mpp*` PREVIEW bitrate property: the same GObject `bitrate` in
-/// bits/second the program path writes, minus the `venc_bps` instance handle —
-/// the preview branch reaches its encoder by the preview leg's own name. The
-/// `scale_divisor` of 1 records that a bits/second target is written verbatim.
-pub(crate) const MPP_PREVIEW_BPS: PreviewBitrateProperty = PreviewBitrateProperty {
-    property: "bitrate",
-    unit: BitrateUnit::BitsPerSecond,
-    scale_divisor: 1,
 };
 
 /// Software/QSV-encoder bitrate property: the GObject `bitrate` (in
@@ -109,6 +107,98 @@ pub fn resolve_preview_encoder(profile: &dyn PlatformProfile) -> Option<PreviewE
 #[must_use]
 pub fn preview_encoder_for(kind: HardwareKind) -> Option<PreviewEncoderSpec> {
     resolve_preview_encoder(profile(kind).as_ref())
+}
+
+fn element(kind: HardwareKind, slot: Slot) -> Option<&'static ElementDecl> {
+    match resolve(chain_for(kind, None), slot) {
+        Resolution::Selected {
+            provider: Provider::Element(decl),
+            ..
+        } => Some(decl),
+        Resolution::Selected {
+            provider: Provider::Ladder(_) | Provider::Detected { .. } | Provider::Autoplug,
+            ..
+        }
+        | Resolution::Unsupported { .. } => None,
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "Every built-in Encode slot declares an element with a bitrate property"
+)]
+fn encoder(kind: HardwareKind, codec: Codec) -> EncoderSpec {
+    let decl = element(kind, Slot::Encode(codec)).expect("built-in encoder declaration");
+    EncoderSpec {
+        element: decl.factory,
+        codec,
+        bitrate: decl.bitrate.expect("encoder bitrate declaration"),
+        static_properties: decl.static_props,
+        input_formats: decl.input_formats,
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "Every built-in chain declares its default codec"
+)]
+fn default_encoder(kind: HardwareKind) -> EncoderSpec {
+    let chain = chain_for(kind, None);
+    let codec = chain
+        .specific
+        .iter()
+        .chain(chain.general)
+        .find_map(|layer| layer.default_codec)
+        .expect("built-in default codec declaration");
+    encoder(kind, codec)
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "Every built-in Normalize slot declares an element"
+)]
+fn normalization_element(kind: HardwareKind) -> &'static str {
+    element(kind, Slot::Normalize)
+        .expect("built-in normalization declaration")
+        .factory
+}
+
+fn software_capture_normalization(kind: HardwareKind) -> CaptureNormalization {
+    CaptureNormalization::Software {
+        element: normalization_element(kind),
+        input_memory: CaptureInputMemory::SystemMemory,
+        output: CaptureOutput::I420SystemMemory,
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "The declared preview encoder has a bitrate property and an input format"
+)]
+fn preview_encoder(kind: HardwareKind) -> Option<PreviewEncoderSpec> {
+    let decl = element(kind, Slot::PreviewEncode)?;
+    let bitrate = decl.bitrate.expect("preview bitrate declaration");
+    Some(PreviewEncoderSpec {
+        element: decl.factory,
+        codec: Codec::H264,
+        bitrate: PreviewBitrateProperty {
+            property: bitrate.gobject_property,
+            unit: bitrate.unit,
+            scale_divisor: 1,
+        },
+        keyframe: PreviewKeyframeContract {
+            interval_property: "gop",
+            interval_unit: KeyframeIntervalUnit::Frames,
+            headers: HeaderEmission::ParserRepeatsHeaders,
+        },
+        caps: PreviewCapsContract {
+            input_format: decl.input_formats.first().expect("preview input format"),
+            dimensions: PreviewDimensionSource::SinkCaps,
+            framerate: PreviewFramerateHandling::InheritUpstream,
+            dimension_alignment: 2,
+        },
+        static_properties: decl.static_props,
+    })
 }
 
 #[cfg(test)]
