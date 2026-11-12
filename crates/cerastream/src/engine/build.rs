@@ -55,6 +55,7 @@ use super::network::{
     network_embedded_audio_enabled, resolve_network_audio_branch, splice_network_leg,
 };
 use super::pipeline::{attach_appsink, attach_switch_metrics, build_leg};
+use super::platform_plan::PlatformPlan;
 use super::preview_publish::attach_session_preview_publisher;
 use super::probe::NetworkCodecCell;
 use super::session::ResolvedEncode;
@@ -97,11 +98,11 @@ fn build_standby_leg(
     switch: &gst::Element,
     caps: gst::Caps,
     index: usize,
-    platform: cerastream_hal::HardwareKind,
+    plan: PlatformPlan,
 ) -> Result<gst::Pad, EngineError> {
     let mut standby_caps = caps;
     standby_caps.make_mut().set("colorimetry", "bt709");
-    build_leg(pipeline, switch, &standby_caps, index, "black", platform)
+    build_leg(pipeline, switch, &standby_caps, index, "black", plan)
 }
 
 fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, EngineError> {
@@ -342,7 +343,7 @@ impl Engine {
                     legs.len(),
                     audio_branch,
                     Some(codec_cell),
-                    self.platform,
+                    self.plan,
                 ) {
                     Ok(pad) => legs.push(passive_leg(source_kind.as_str().to_string(), pad)),
                     Err(e) => eprintln!(
@@ -407,12 +408,11 @@ impl Engine {
                     &synthetic_caps,
                     legs.len(),
                     pattern,
-                    self.platform,
+                    self.plan,
                 )?;
                 legs.push(passive_leg(id.to_string(), pad));
             }
-            let standby_pad =
-                build_standby_leg(&pipeline, &switch, caps, legs.len(), self.platform)?;
+            let standby_pad = build_standby_leg(&pipeline, &switch, caps, legs.len(), self.plan)?;
             legs.push(passive_leg(STANDBY_LEG_ID.to_string(), standby_pad));
             let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
             attach_switch_metrics(&switch, &metrics)?;

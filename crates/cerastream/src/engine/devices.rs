@@ -9,6 +9,7 @@ use cerastream_core::sources::{
     DeliverableModes, DeviceIdentity, DeviceKind, DeviceRegistry, DiscoveredDevice, DvProbe,
     Transport,
 };
+use cerastream_hal::platform::Slot;
 use cerastream_ipc::constants::{COMPOSITION_FEATURE, ENGINE_FEATURES, PIPEWIRE_CAPTURE_FEATURE};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
@@ -347,7 +348,7 @@ impl Engine {
     pub(crate) fn capabilities_impl(&self) -> Result<GetCapabilitiesResult, EngineError> {
         let compatible = (super::hardware::HardwareProbes::real().device_tree_compatible)();
         self.capabilities_impl_with_composition(
-            super::composition::available(self.platform),
+            super::composition::available(self.plan),
             compatible.as_deref(),
         )
     }
@@ -477,7 +478,7 @@ impl Engine {
     }
 
     fn composition_available(&self, backend_ready: bool) -> bool {
-        if self.platform != cerastream_hal::HardwareKind::Rk3588 || !backend_ready {
+        if self.plan.provider(Slot::Compose).is_err() || !backend_ready {
             return false;
         }
         // A lost secondary degrades a running composition, not its support.

@@ -20,7 +20,7 @@ use cerastream_core::config::Config;
 use cerastream_core::graph::properties::{apply_properties, CheckedPropertyExt};
 use cerastream_core::graph::ElementSpec;
 use cerastream_core::preview::AudioLevel;
-use cerastream_hal::HardwareKind;
+use cerastream_hal::platform::{Provider, Slot};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{BalancerAlgorithm, StreamState};
@@ -34,6 +34,7 @@ use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::catchup::CatchUpRing;
 use super::encode::{floor_bitrate_kbps, link, make_from_spec};
 use super::meter_bridge::StreamingLevelTap;
+use super::platform_plan::PlatformPlan;
 use super::SwitchMetrics;
 
 #[cfg(test)]
@@ -47,17 +48,19 @@ mod transport_bitrate;
 pub(crate) fn synthetic_leg_plan(
     caps: &str,
     pattern: &str,
-    platform: HardwareKind,
+    plan: PlatformPlan,
 ) -> Vec<ElementSpec> {
     let src = ElementSpec::new("videotestsrc")
         .prop("is-live", "true")
         .prop("pattern", pattern);
-    let convert = ElementSpec::new(if platform == HardwareKind::Rk3588 {
-        "rgaconvert"
-    } else {
-        "videoconvert"
-    });
-    let scale = (platform != HardwareKind::Rk3588).then(|| ElementSpec::new("videoscale"));
+    let normalize = match plan.provider(Slot::Normalize) {
+        Ok(Provider::Element(decl)) => decl,
+        _ => unreachable!("every built-in Normalize slot declares an element"),
+    };
+    let convert = ElementSpec::new(normalize.factory);
+    let scale = normalize
+        .needs_scaler
+        .then(|| ElementSpec::new("videoscale"));
     let mut chain = vec![src, convert];
     chain.extend(scale);
     chain.extend([
@@ -74,9 +77,9 @@ pub(crate) fn build_leg(
     caps: &gst::Caps,
     index: usize,
     pattern: &str,
-    platform: HardwareKind,
+    plan: PlatformPlan,
 ) -> Result<gst::Pad, EngineError> {
-    let chain = synthetic_leg_plan(&caps.to_string(), pattern, platform)
+    let chain = synthetic_leg_plan(&caps.to_string(), pattern, plan)
         .iter()
         .map(|spec| {
             let element = make_from_spec(spec)?;

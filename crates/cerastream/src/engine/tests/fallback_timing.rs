@@ -34,7 +34,7 @@ impl Fixture {
             &caps.parse().unwrap(),
             1,
             pattern,
-            HardwareKind::Generic,
+            PlatformPlan::new(cerastream_hal::HardwareKind::Generic),
         )
         .unwrap();
         switch.set_property("active-pad", switch.static_pad("sink_0").unwrap());

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-const MAX_RK3588_BRANCHES: usize = 11;
+const MAX_RK3588_BRANCHES: usize = 2;
 const PLATFORM_BRANCHES: &[&str] = &["HardwareKind::Rk3588", "PlatformProfile::Rk3588"];
 
 /// Remove only the item gated by each attribute, preserving production code

@@ -24,6 +24,7 @@ use super::composition::{
     apply_live_change_with, available_with, composition_caps, validate_request_with,
     CompositionProperty,
 };
+use super::platform_plan::PlatformPlan;
 use super::{advertised_features, build_composition_tail_spec, build_encode_tail_spec, Engine};
 
 struct StubTransport;
@@ -453,7 +454,7 @@ fn composition_refusals_are_typed_for_backend_and_secondary_absence() {
     let config = composition("/dev/video1", CompositionLayout::PipBottomRight);
 
     let unsupported = validate_request_with(
-        HardwareKind::Rk3588,
+        PlatformPlan::new(HardwareKind::Rk3588),
         Some("/dev/video0"),
         &config,
         std::slice::from_ref(&primary),
@@ -466,7 +467,7 @@ fn composition_refusals_are_typed_for_backend_and_secondary_absence() {
     );
 
     let missing_secondary = validate_request_with(
-        HardwareKind::Rk3588,
+        PlatformPlan::new(HardwareKind::Rk3588),
         Some("/dev/video0"),
         &config,
         &[primary],
@@ -479,7 +480,7 @@ fn composition_refusals_are_typed_for_backend_and_secondary_absence() {
     );
 
     let duplicate = validate_request_with(
-        HardwareKind::Rk3588,
+        PlatformPlan::new(HardwareKind::Rk3588),
         Some("/dev/video0"),
         &composition("/dev/video0", CompositionLayout::PipTopLeft),
         &[DiscoveredDevice::video("HDMI-RX", "/dev/video0")],
@@ -491,12 +492,12 @@ fn composition_refusals_are_typed_for_backend_and_secondary_absence() {
 
 #[test]
 fn composition_feature_is_emitted_only_for_an_rk3588_ready_trial() {
-    let ready = available_with(HardwareKind::Rk3588, |spec| {
+    let ready = available_with(PlatformPlan::new(HardwareKind::Rk3588), |spec| {
         assert_eq!(spec.factory, "rgacompositor");
         true
     });
-    let failed_trial = available_with(HardwareKind::Rk3588, |_| false);
-    let wrong_platform = available_with(HardwareKind::Generic, |_| true);
+    let failed_trial = available_with(PlatformPlan::new(HardwareKind::Rk3588), |_| false);
+    let wrong_platform = available_with(PlatformPlan::new(HardwareKind::Generic), |_| true);
 
     assert!(advertised_features(false, ready).contains(&COMPOSITION_FEATURE.to_string()));
     assert!(!advertised_features(false, failed_trial).contains(&COMPOSITION_FEATURE.to_string()));

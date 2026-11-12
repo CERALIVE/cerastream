@@ -21,11 +21,16 @@ The engine keeps one board-aware `PlatformPlan`, exposed through
 compatible token separately from chip detection. Audit gating reads the plan's
 sealed policy; allocation routing and HDMI-RX routing read its quirks. Capture
 rebuilds retain the board plan, and idle preview uses the same audit policy.
-Engine assembly still selects its other providers directly; the full platform
-migration remains incomplete.
+Synthetic and network video branches read the Normalize provider's factory and
+scaler requirement. NetworkDecode selects an explicit demuxer and declared
+decoders using the session's platform, or the existing decodebin autoplug path.
+Composition readiness, request admission and capability reporting require a
+Compose provider, retaining the same READY trial and typed refusal causes.
+The composition tail still builds `rgacompositor` directly. Probe skipping,
+bitrate properties and pixel-path reporting have not yet migrated.
 
-`PlatformPlan` is public in the HAL library so its slot API can be staged before
-engine assembly consumes it without unused binary methods or lint suppression.
+`PlatformPlan` is public in the HAL library; engine assembly now consumes its
+slot API without unused binary methods or lint suppression.
 `provider` returns the selected provider or the resolver's typed `Resolution`
 refusal; an engine consumer owns conversion to `EngineError`. `from_specific`
 reports whether the first declaration in the specific chain provides the slot,
