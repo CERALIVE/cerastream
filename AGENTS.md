@@ -77,6 +77,7 @@ and read the contract for the subsystem you touch. This index routes every prese
 | Capture-leg degradation / recovery | [CAPTURE-LEG BUS ERRORS (post-splice degrade, 2026-07-27) [EXISTS]](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
 | RK3588 normalization | [RK3588 CAPTURE NORMALIZATION REQUIRES THE ISLAND [EXISTS]](docs/agents/rk3588-capture-normalization-requires-the-island.md) |
 | Composition graph | [RK3588 COMPOSITION IS A DISTINCT SESSION MODE [EXISTS]](docs/agents/rk3588-composition-is-a-distinct-session-mode.md) |
+| Custom composition geometry at start and live [EXISTS; recorder only] | [Geometry contract](docs/notes/composition-geometry.md) |
 | Composition primary loss | [A COMPOSITION PRIMARY LOSS IS ONE FAULT, NOT ONE PER LEG (2026-09-19) [EXISTS — host-verified, physical cable test still owed]](docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md) |
 | Live capture loss / standby | [CAPTURE LOSS NEVER STOPS THE PICTURE: STANDBY, SUSPENSIONS, INTERNAL TRANSITIONS [EXISTS — host-verified; board rows per todo 17, all 16 OWED, no board access this execution]](docs/agents/capture-loss-never-stops-the-picture-standby-suspensions-int.md) |
 | UVC selectors | [UVC DEVICE SELECTION (`libuvch264src` index, 2026-07-27) [EXISTS]](docs/agents/uvc-device-selection-libuvch264src-index-2026-07-27.md) |

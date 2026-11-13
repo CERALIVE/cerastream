@@ -29,7 +29,7 @@ const capabilities = {
 	sources: [],
 };
 
-test('audio mix constants pin the Rust contract without advertising support', () => {
+test('audio mix constants stay reserved while geometry joins the feature catalog', () => {
 	expect([
 		bindings.AUDIO_MIX_MAX_INPUTS,
 		bindings.AUDIO_MIX_MAX_TRACKS,
@@ -40,7 +40,7 @@ test('audio mix constants pin the Rust contract without advertising support', ()
 		bindings.COMPOSITION_GEOMETRY_FEATURE,
 	]).toEqual([4, 4, -60, 12, 0.125, 'audio-mix', 'composition-geometry']);
 	expect([...bindings.ENGINE_FEATURES]).not.toContain('audio-mix');
-	expect([...bindings.ENGINE_FEATURES]).not.toContain('composition-geometry');
+	expect([...bindings.ENGINE_FEATURES]).toContain('composition-geometry');
 });
 
 test('audio input config preserves every Rust field through the root and browser-safe module', () => {

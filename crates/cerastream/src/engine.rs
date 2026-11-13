@@ -1263,6 +1263,12 @@ mod capture_failover_matrix;
 #[path = "engine/tests/config_change.rs"]
 mod config_change_tests;
 
+#[cfg(test)]
+#[path = "engine/tests/composition_geometry_native.rs"]
+mod composition_geometry_native_tests;
+#[cfg(test)]
+#[path = "engine/tests/composition_geometry.rs"]
+mod composition_geometry_tests;
 /// Media-island composition mode — graph shape, property-only layout changes,
 /// secondary rebind routing, typed refusals, and READY-trial feature gating.
 #[cfg(test)]

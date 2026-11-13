@@ -14,19 +14,23 @@ with `COMPOSITION_RECT_MIN = 0.125`; mix constants declare four inputs and four
 tracks, and gain bounds of -60 to +12 dB. Existing six layout nicks stay exact;
 `custom` is additional.
 
-This schema step enables no engine mixing or geometry behavior.
+Engine mixing remains unsupported. Custom geometry is implemented at start and
+live; see [the geometry contract](../notes/composition-geometry.md).
 `set-audio-mix` takes input updates and returns fully applied input state when
 supported; today it returns ParamsInvalid `audio-mix-inactive`.
 A start with `audio.inputs`, even empty, returns ParamsInvalid
-`audio-mix-unsupported`. `custom` returns ParamsInvalid
-`composition-geometry-unsupported` before applying properties.
+`audio-mix-unsupported`. Invalid rectangles return ParamsInvalid with
+`composition-rect-missing`, `composition-rect-unexpected` or
+`composition-rect-range` before applying properties.
 Malformed values such as `gain_db: "loud"` return typed
 `cerastream.params.invalid` (`-32602`) at dispatch decoding.
 `AUDIO_MIX_FEATURE = "audio-mix"` and
 `COMPOSITION_GEOMETRY_FEATURE = "composition-geometry"` are declared constants
-only: neither is in `ENGINE_FEATURES` or runtime advertisements, and `audio_mix`
-is not emitted. Unset optional fields and empty level inputs stay off the wire,
-so all nine runtime capability snapshots remain byte-identical.
+for negotiation. Only geometry joins `ENGINE_FEATURES`; it is advertised when
+composition is available and a second trial finds both the compositor's `custom`
+layout nick and sink-pad `xpos`. Audio mix remains unadvertised and `audio_mix`
+is not emitted. The nine existing capability fixtures inject only composition
+readiness, so they do not gain the geometry token and remain byte-identical.
 The package version remains `2026.11.0`; schema `0.23.0` is unpublished.
 Consumers must wait for a versioned registry release before using these types.
 

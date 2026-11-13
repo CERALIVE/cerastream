@@ -185,6 +185,27 @@ fn assembly_freeze_preview_tails() {
     }
 }
 
+#[test]
+fn assembly_freeze_custom_composition_tail() {
+    let resolved = resolve_session_encode_with_audio_backend(
+        HardwareKind::Rk3588,
+        &params("h265"),
+        AudioBackend::Alsa,
+    )
+    .expect("RK3588 encode inputs");
+    let tail = build_composition_tail_spec(
+        &resolved.base,
+        resolved.video,
+        CompositionLayout::Custom,
+        &resolved.overrides,
+    )
+    .expect("custom composition tail");
+    assert_snapshot(
+        "Rk3588-composition-custom",
+        &graph::render_launch_string(&tail),
+    );
+}
+
 fn output_caps(platform: HardwareKind) -> String {
     leg_output_caps(
         &Overrides {

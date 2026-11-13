@@ -1611,7 +1611,11 @@ fn the_feature_catalog_is_filtered_not_reordered() {
     let with = advertised_features(true, true);
     let without = advertised_features(false, true);
 
-    assert_eq!(with.len(), cerastream_ipc::constants::ENGINE_FEATURES.len());
+    assert_eq!(
+        with.len() + 1,
+        cerastream_ipc::constants::ENGINE_FEATURES.len()
+    );
+    assert!(!with.contains(&"composition-geometry".to_string()));
     assert!(with.contains(&"capture-standby".to_string()));
     assert!(with.contains(&"failover-rate-policy".to_string()));
     assert_eq!(without.len(), with.len() - 1);

@@ -64,7 +64,7 @@ export const AUDIO_GAIN_DB_MIN = -60;
 export const AUDIO_GAIN_DB_MAX = 12;
 export const COMPOSITION_RECT_MIN = 0.125;
 
-/** Declared for negotiation, not advertised until the engine implements them. */
+/** Negotiated feature tokens; audio mix remains reserved. */
 export const AUDIO_MIX_FEATURE = 'audio-mix' as const;
 export const COMPOSITION_GEOMETRY_FEATURE = 'composition-geometry' as const;
 
@@ -141,6 +141,7 @@ export const ENGINE_FEATURES = [
 	COMPOSITION_FEATURE,
 	'capture-standby',
 	'failover-rate-policy',
+	COMPOSITION_GEOMETRY_FEATURE,
 ] as const;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */

@@ -105,7 +105,7 @@ fn set_audio_mix_round_trips_partial_updates_and_full_applied_state() {
 }
 
 #[test]
-fn audio_geometry_limits_and_reserved_feature_tokens_are_literal_and_unadvertised() {
+fn audio_geometry_limits_and_feature_catalog_preserve_negotiation_tokens() {
     assert_eq!(AUDIO_MIX_MAX_INPUTS, 4);
     assert_eq!(AUDIO_MIX_MAX_TRACKS, 4);
     assert_eq!(AUDIO_GAIN_DB_MIN, -60.0);
@@ -114,7 +114,7 @@ fn audio_geometry_limits_and_reserved_feature_tokens_are_literal_and_unadvertise
     assert_eq!(AUDIO_MIX_FEATURE, "audio-mix");
     assert_eq!(COMPOSITION_GEOMETRY_FEATURE, "composition-geometry");
     assert!(!ENGINE_FEATURES.contains(&"audio-mix"));
-    assert!(!ENGINE_FEATURES.contains(&"composition-geometry"));
+    assert!(ENGINE_FEATURES.contains(&"composition-geometry"));
 }
 
 #[test]

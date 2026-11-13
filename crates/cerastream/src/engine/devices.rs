@@ -2,6 +2,7 @@
 //! and the `get-capabilities` report, extracted from the engine facade (E5, no
 //! behavior change).
 
+use super::composition::CompositionReadiness;
 use cerastream_core::config::AudioBackend;
 use cerastream_core::graph;
 use cerastream_core::sources::{
@@ -10,7 +11,9 @@ use cerastream_core::sources::{
     Transport,
 };
 use cerastream_hal::platform::Slot;
-use cerastream_ipc::constants::{COMPOSITION_FEATURE, ENGINE_FEATURES, PIPEWIRE_CAPTURE_FEATURE};
+use cerastream_ipc::constants::{
+    COMPOSITION_FEATURE, COMPOSITION_GEOMETRY_FEATURE, ENGINE_FEATURES, PIPEWIRE_CAPTURE_FEATURE,
+};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
     AudioBackendsCaps, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind, CaptureMode,
@@ -348,17 +351,18 @@ impl Engine {
     pub(crate) fn capabilities_impl(&self) -> Result<GetCapabilitiesResult, EngineError> {
         let compatible = (super::hardware::HardwareProbes::real().device_tree_compatible)();
         self.capabilities_impl_with_composition(
-            super::composition::available(self.plan),
+            super::composition::readiness(self.plan),
             compatible.as_deref(),
         )
     }
 
     fn capabilities_impl_with_composition(
         &self,
-        composition_backend_ready: bool,
+        readiness: impl Into<CompositionReadiness>,
         compatible: Option<&str>,
     ) -> Result<GetCapabilitiesResult, EngineError> {
-        let composition = self.composition_available(composition_backend_ready);
+        let readiness = readiness.into();
+        let composition = self.composition_available(readiness.composition);
         let profile = cerastream_hal::profile(self.platform);
         let caps = profile.capabilities();
         let encoders: Vec<_> = [profile.h265_encoder(), profile.h264_encoder()]
@@ -472,7 +476,10 @@ impl Engine {
             network_embedded_audio: Some(true),
             features: Some(advertised_features(
                 self.pipewire_capture_available(),
-                composition,
+                CompositionReadiness {
+                    composition,
+                    geometry: readiness.geometry,
+                },
             )),
             pixel_paths: self.plan.sealed().then_some(PixelPaths::SiliconOnly),
         })
@@ -526,7 +533,7 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn capabilities_with_composition_for_test(
         &self,
-        composition: bool,
+        composition: impl Into<CompositionReadiness>,
     ) -> Result<GetCapabilitiesResult, EngineError> {
         self.capabilities_impl_with_composition(composition, None)
     }
@@ -556,12 +563,18 @@ fn encoder_4k60_gate(
 /// A consumer gates fail-closed on the wire array, so an unconditional catalog
 /// would invite a call the engine refuses — the same failure the token exists to
 /// prevent, inverted.
-pub(crate) fn advertised_features(pipewire_capture: bool, composition: bool) -> Vec<String> {
+pub(crate) fn advertised_features(
+    pipewire_capture: bool,
+    readiness: impl Into<CompositionReadiness>,
+) -> Vec<String> {
+    let readiness = readiness.into();
     ENGINE_FEATURES
         .iter()
         .filter(|feature| {
             (pipewire_capture || **feature != PIPEWIRE_CAPTURE_FEATURE)
-                && (composition || **feature != COMPOSITION_FEATURE)
+                && (readiness.composition || **feature != COMPOSITION_FEATURE)
+                && ((readiness.composition && readiness.geometry)
+                    || **feature != COMPOSITION_GEOMETRY_FEATURE)
         })
         .map(|feature| (*feature).to_owned())
         .collect()

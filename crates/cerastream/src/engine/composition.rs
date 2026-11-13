@@ -15,7 +15,7 @@ use cerastream_core::graph::{ElementSpec, Framerate, Overrides, Resolution};
 use cerastream_core::sources::DiscoveredDevice;
 use cerastream_hal::platform::Slot;
 use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
-use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
+use cerastream_ipc::messages::CompositionConfig;
 
 #[cfg(test)]
 use super::capture::source_mode::resolve_source_mode;
@@ -26,10 +26,14 @@ use super::{Engine, Leg, SwitchMetrics};
 use cerastream_core::switching::SwitchEngine;
 
 mod build;
+pub(crate) mod geometry;
 mod live;
+mod readiness;
 #[cfg(test)]
 pub(crate) use live::apply_live_change_with;
 pub(crate) use live::CompositionProperty;
+pub(super) use readiness::probe as readiness;
+pub(crate) use readiness::CompositionReadiness;
 
 pub(super) const COMPOSITOR_FACTORY: &str = "rgacompositor";
 pub(super) const PRIMARY_PAD_INDEX: u32 = 0;
@@ -159,6 +163,14 @@ impl CompositionSession {
             pad.check_property_writable("alpha")
                 .map_err(super::encode::property_error)?;
         }
+        for name in ["sink_0", "sink_1"] {
+            if let Some(pad) = self.element.static_pad(name) {
+                for property in ["xpos", "ypos", "width", "height"] {
+                    pad.check_property_writable(property)
+                        .map_err(super::encode::property_error)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -177,6 +189,27 @@ impl CompositionSession {
                 if let Some(pad) = self.element.static_pad("sink_1") {
                     pad.set_property_checked("alpha", alpha)
                         .map_err(super::encode::property_error)?;
+                }
+            }
+            CompositionProperty::Rect {
+                pad,
+                xpos,
+                ypos,
+                width,
+                height,
+            } => {
+                if let Some(pad) = self.element.static_pad(&format!("sink_{pad}")) {
+                    for (name, value) in [
+                        ("xpos", xpos),
+                        ("ypos", ypos),
+                        ("width", width),
+                        ("height", height),
+                    ] {
+                        if let Some(value) = value {
+                            pad.set_property_checked(name, value)
+                                .map_err(super::encode::property_error)?;
+                        }
+                    }
                 }
             }
         }
@@ -267,12 +300,7 @@ pub(super) fn secondary_capture_unavailable(device: &str, cause: CaptureCause) -
 }
 
 pub(super) fn validate_geometry_support(config: &CompositionConfig) -> Result<(), EngineError> {
-    if config.layout == CompositionLayout::Custom {
-        return Err(EngineError::ParamsInvalid(
-            "composition-geometry-unsupported: custom layout is not supported yet".to_string(),
-        ));
-    }
-    Ok(())
+    geometry::validate(config)
 }
 
 pub(crate) fn validate_request_with(

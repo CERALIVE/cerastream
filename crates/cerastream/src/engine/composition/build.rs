@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gstreamer as gst;
 use parking_lot::Mutex;
 
-use cerastream_core::graph::{Overrides, VideoCodec};
+use cerastream_core::graph::{Overrides, Resolution, VideoCodec};
 use cerastream_core::sources::{DiscoveredDevice, InputKind};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_ipc::error::EngineError;
@@ -59,15 +59,21 @@ impl Engine {
             video: resolved.video,
             input_mode: None,
         };
+        let frame = resolved
+            .overrides
+            .resolution
+            .map_or((640, 480), Resolution::dims);
         let primary_target = CaptureLegTarget::Compositor {
             element: compositor.clone(),
             pad_index: PRIMARY_PAD_INDEX,
             alpha: None,
+            rectangle: super::geometry::pad_rectangle(config, PRIMARY_PAD_INDEX, frame),
         };
         let secondary_target = CaptureLegTarget::Compositor {
             element: compositor.clone(),
             pad_index: SECONDARY_PAD_INDEX,
             alpha: config.alpha,
+            rectangle: super::geometry::pad_rectangle(config, SECONDARY_PAD_INDEX, frame),
         };
 
         let mut legs = Vec::with_capacity(2);
