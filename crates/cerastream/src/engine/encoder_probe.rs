@@ -38,9 +38,12 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use cerastream_core::graph::{config_mapping, Framerate, Resolution, VideoCodec};
-use cerastream_hal::HardwareKind;
+use cerastream_hal::platform::Slot;
+use cerastream_hal::{Codec, HardwareKind};
 use cerastream_ipc::error::EngineError;
 use parking_lot::Mutex;
+
+use super::platform_plan::PlatformPlan;
 
 /// How long a child gets to reach encoder init and exit.
 ///
@@ -107,8 +110,16 @@ fn cache() -> &'static Mutex<HashMap<EncoderProbeRequest, EncoderProbeVerdict>> 
 /// [`EngineError::ParamsInvalid`] naming the encoder and the observed failure,
 /// so a caller can degrade to the other codec instead of watching the service
 /// restart.
-pub(crate) fn ensure_encoder_survives(req: EncoderProbeRequest) -> Result<(), EngineError> {
-    if req.platform == HardwareKind::Generic || req.codec == VideoCodec::X264 {
+pub(crate) fn ensure_encoder_survives(
+    plan: PlatformPlan,
+    req: EncoderProbeRequest,
+) -> Result<(), EngineError> {
+    let codec = match req.codec {
+        VideoCodec::H264 => Codec::H264,
+        VideoCodec::H265 => Codec::H265,
+        VideoCodec::X264 => return Ok(()),
+    };
+    if !plan.from_specific(Slot::Encode(codec)) {
         return Ok(());
     }
     let verdict = cached_verdict(req, run_probe);
@@ -223,8 +234,34 @@ mod tests {
         // When the preflight runs,
         // Then it permits without spawning anything — x264enc has no vendor
         // library or kernel driver to disagree with.
-        assert!(ensure_encoder_survives(request(HardwareKind::Generic, VideoCodec::H264)).is_ok());
-        assert!(ensure_encoder_survives(request(HardwareKind::Rk3588, VideoCodec::X264)).is_ok());
+        assert!(ensure_encoder_survives(
+            PlatformPlan::new(HardwareKind::Generic),
+            request(HardwareKind::Generic, VideoCodec::H264),
+        )
+        .is_ok());
+        assert!(ensure_encoder_survives(
+            PlatformPlan::new(HardwareKind::Rk3588),
+            request(HardwareKind::Rk3588, VideoCodec::X264),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_general_layer_encoder_is_not_probed_on_a_hardware_platform() {
+        static CHAIN: cerastream_hal::platform::Chain = cerastream_hal::platform::Chain {
+            board: None,
+            specific: &[],
+            general: &[&cerastream_hal::platform::layers::generic::LAYER],
+            sealed: false,
+        };
+        let req = request(HardwareKind::N100, VideoCodec::H264);
+        cache().lock().insert(req, EncoderProbeVerdict::Crashed);
+        let plan = PlatformPlan::from_chain(req.platform, &CHAIN);
+
+        assert!(
+            ensure_encoder_survives(plan, req).is_ok(),
+            "a general-layer encoder must bypass the hardware probe verdict"
+        );
     }
 
     #[test]
@@ -235,7 +272,7 @@ mod tests {
         let req = request(HardwareKind::Rk3588, VideoCodec::H265);
         let verdict = cached_verdict(req, |_| EncoderProbeVerdict::Crashed);
         assert_eq!(verdict, EncoderProbeVerdict::Crashed);
-        match ensure_encoder_survives(req) {
+        match ensure_encoder_survives(PlatformPlan::new(req.platform), req) {
             Err(EngineError::ParamsInvalid(message)) => {
                 assert!(message.contains("H265"), "{message}");
                 assert!(message.contains("3840x2160"), "{message}");

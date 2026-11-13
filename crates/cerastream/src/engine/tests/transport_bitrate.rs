@@ -33,6 +33,21 @@ impl Transport for SimulatedTransport {
 }
 
 #[test]
+fn resolved_encoder_bitrate_property_writes_the_real_encoder() {
+    gst::init().unwrap();
+    let encoder = gst::ElementFactory::make("x264enc").build().unwrap();
+    let property = crate::engine::encode::encoder_bitrate_property(
+        PlatformPlan::new(cerastream_hal::HardwareKind::Generic),
+        cerastream_core::graph::VideoCodec::H264,
+    );
+
+    set_encoder_bitrate(&encoder, property, BitrateUnit::KilobitsPerSecond, 2_550)
+        .expect("the resolved bitrate property must be writable");
+
+    assert_eq!(encoder.property::<u32>("bitrate"), 2_550);
+}
+
+#[test]
 fn encoder_bitrate_falls_when_transport_pressure_is_sustained() {
     // Given: the real adaptive runner and encoder, with a congested local socket.
     let transport = Arc::new(SimulatedTransport(Mutex::new(pressure())));

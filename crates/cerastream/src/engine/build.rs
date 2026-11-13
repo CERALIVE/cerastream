@@ -258,7 +258,7 @@ impl Engine {
         // which the tail always has, so a failure is a real internal error.
         let (preview_publisher, preview_encode) = self.prepare_preview_tail(&mut tail)?;
         let bitrate_unit = encoder_bitrate_unit(base);
-        let bitrate_property = encoder_bitrate_property(self.platform, video);
+        let bitrate_property = encoder_bitrate_property(self.plan, video);
         let (realized, pixel_audit) = self.realize_transcode_tail(&tail, profile, video)?;
         let pipeline = realized.pipeline().clone();
         let (encoder, appsink) = realized_program_elements(&realized)?;

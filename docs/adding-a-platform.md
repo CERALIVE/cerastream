@@ -26,8 +26,11 @@ scaler requirement. NetworkDecode selects an explicit demuxer and declared
 decoders using the session's platform, or the existing decodebin autoplug path.
 Composition readiness, request admission and capability reporting require a
 Compose provider, retaining the same READY trial and typed refusal causes.
-The composition tail still builds `rgacompositor` directly. Probe skipping,
-bitrate properties and pixel-path reporting have not yet migrated.
+The composition tail still builds `rgacompositor` directly. Encoder preflight
+skips general-layer encoders and forced x264; runtime bitrate properties read the
+selected Encode provider, with forced x264 using generic H.264. Pixel-path
+reporting reads the plan's sealed policy. The engine's default codec remains
+unchanged and is checked against every platform chain's declared default.
 
 `PlatformPlan` is public in the HAL library; engine assembly now consumes its
 slot API without unused binary methods or lint suppression.

@@ -194,12 +194,15 @@ impl Engine {
                     "video_passthrough=force cannot be combined with composition".to_string(),
                 ));
             }
-            ensure_encoder_survives(EncoderProbeRequest {
-                platform: self.platform,
-                codec: resolved.video,
-                resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
-                framerate: resolved.overrides.framerate.unwrap_or(Framerate::F30),
-            })?;
+            ensure_encoder_survives(
+                self.plan,
+                EncoderProbeRequest {
+                    platform: self.platform,
+                    codec: resolved.video,
+                    resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
+                    framerate: resolved.overrides.framerate.unwrap_or(Framerate::F30),
+                },
+            )?;
             return self.build_transcode_session(
                 params,
                 resolved,
@@ -223,12 +226,15 @@ impl Engine {
                 }
                 // Only the transcode path has an encoder to survive; a passthrough
                 // session never initializes one.
-                ensure_encoder_survives(EncoderProbeRequest {
-                    platform: self.platform,
-                    codec: resolved.video,
-                    resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
-                    framerate: resolved.overrides.framerate.unwrap_or(Framerate::F30),
-                })?;
+                ensure_encoder_survives(
+                    self.plan,
+                    EncoderProbeRequest {
+                        platform: self.platform,
+                        codec: resolved.video,
+                        resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
+                        framerate: resolved.overrides.framerate.unwrap_or(Framerate::F30),
+                    },
+                )?;
                 let route_reason = if origin == StartOrigin::Internal
                     && params.video_passthrough == Some(VideoPassthrough::Off)
                     && self.inner.lock().intent.suspended_input_id.is_some()

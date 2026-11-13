@@ -52,7 +52,8 @@ Five properties, each regression-locked:
   would strand a working board, so `Inconclusive` PERMITS — and is deliberately
   NOT cached, so a lost spawn race cannot permanently mask a real answer.
 - **Software encoders are never probed.** `x264enc` has no vendor library or
-  kernel driver to disagree with, and `HardwareKind::Generic` returns early.
+  kernel driver to disagree with. The session plan skips encoders supplied by
+  general layers, and forced x264 returns early on every platform.
 - **Transcode path only.** A passthrough session never initializes an encoder, so
   the preflight sits inside the `Transcode` arm of `build_session` — hoisting it
   to the top of that function would wrongly block every passthrough start.

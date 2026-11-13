@@ -469,8 +469,7 @@ impl Engine {
                 self.pipewire_capture_available(),
                 composition,
             )),
-            pixel_paths: (self.platform == cerastream_hal::HardwareKind::Rk3588)
-                .then_some(PixelPaths::SiliconOnly),
+            pixel_paths: self.plan.sealed().then_some(PixelPaths::SiliconOnly),
         })
     }
 
