@@ -31,6 +31,23 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
+## [2026.11.1] — 2026-11-13 — schema 0.23.0 (prepared)
+
+- Carry optional audio input configs with per-input gain, mute, delay and track
+  routing, audio mix capability bounds, and per-input `audio-level.inputs`.
+  Export the audio input, track and level types and their Zod schemas.
+- Add `set-audio-mix` params/results and `client.setAudioMix()` for live input
+  gain, mute and delay; track assignments remain start-time configuration.
+- Carry the additional `custom` layout and optional `composition.rect` frame
+  fractions, preserving all six existing preset nicks.
+- Export `AUDIO_MIX_FEATURE = "audio-mix"` and
+  `COMPOSITION_GEOMETRY_FEATURE = "composition-geometry"` in the mirrored
+  `ENGINE_FEATURES` catalog, with the shared mix limits and rectangle minimum.
+  Consumers negotiate support from the running engine's capabilities.
+- Schema `0.23.0` and its generated IPC fixtures are already committed.
+  This prepares the package only: publish after owner authorization and verify
+  the registry artifact before consumer upgrades.
+
 ## [2026.11.0] — 2026-11-12 — schema 0.22.0 (prepared)
 
 - Add optional `encoder.default_codec` and `active_encode.route_reason` as open

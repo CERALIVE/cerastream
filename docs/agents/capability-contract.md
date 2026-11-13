@@ -36,8 +36,12 @@ composition is available and a second trial finds both the compositor's `custom`
 layout nick and sink-pad `xpos`. Audio mix and its bounds are emitted only when
 both `audiomixer` and `volume` factories exist. The capability snapshots remove
 this host-dependent key and token before comparison; their bytes stay unchanged.
-The package version remains `2026.11.0`; schema `0.23.0` is unpublished.
-Consumers must wait for a versioned registry release before using these types.
+Bindings `2026.11.1` prepare schema `0.23.0`; this package is not published by
+the preparation PR. Consumers must wait for the owner's separate publication
+authorization and a verified versioned registry artifact before using these types.
+Gate audio inputs and live mix controls on the emitted `audio-mix` token and
+`audio_mix` bounds; gate a free rectangle on the emitted `composition-geometry`
+token. The exported catalog alone is not evidence that either feature is available.
 
 **Automatic output and route reporting (schema 0.22.0) [EXISTS].**
 `encoder.default_codec` is the codec selected when `start.codec` is absent:

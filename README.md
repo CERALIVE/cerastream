@@ -8,8 +8,8 @@ and physical capture checks remain owed. See the
 [program audio contract](docs/agents/audio-switching-phase-1-5.md).
 Custom geometry works
 at start and live when the composition and geometry trials pass; clients gate it
-on `composition-geometry`. The bindings package version
-is unchanged and this schema is unpublished. See the
+on `composition-geometry`. Bindings `2026.11.1` prepare this schema and remain
+unpublished; the owner must authorize publication separately. See the
 [capability contract](docs/agents/capability-contract.md) before consumer use.
 
 Contributor contracts: [lean agent rules](AGENTS.md),
