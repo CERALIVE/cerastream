@@ -18,7 +18,7 @@ use cerastream_ipc::messages::VideoCodec as WireVideoCodec;
 pub struct HardwareProbes {
     /// `/proc/device-tree/compatible` contents (the SoC `compatible` string list,
     /// NUL-separated), or `None`. This is the RELIABLE SoC marker — it always
-    /// carries `rockchip,rk3588` on an RK3588 board even when `model` omits it.
+    /// carries `rockchip,rk3588` (or `rockchip,rk3588s`) even when `model` omits it.
     pub device_tree_compatible: Box<dyn Fn() -> Option<String>>,
     /// `/proc/device-tree/model` contents (NUL/whitespace-trimmed), or `None`.
     pub device_tree_model: Box<dyn Fn() -> Option<String>>,
@@ -82,7 +82,7 @@ pub(crate) fn detect_hardware_kind(probes: &HardwareProbes) -> HardwareKind {
     for probe in [&probes.device_tree_compatible, &probes.device_tree_model] {
         if let Some(id) = probe() {
             let id = id.to_ascii_lowercase();
-            if id.contains("rockchip") || id.contains("rk3588") {
+            if id.contains("rk3588") {
                 return HardwareKind::Rk3588;
             }
             if id.contains("jetson") || id.contains("tegra") {

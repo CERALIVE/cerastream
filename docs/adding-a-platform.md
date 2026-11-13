@@ -130,8 +130,8 @@ Example: another Rockchip chip that uses the MPP and RGA stack.
    `crates/cerastream-hal/src/types.rs`, its token to
    `HardwareKind::from_identity` and `HardwareKind::as_str`, and its detection to
    `detect_hardware_kind` in `crates/cerastream/src/engine/hardware.rs`. Detection
-   checks for `rockchip` and resolves RK3588 on any hit, so a new Rockchip chip
-   must be detected ahead of that check.
+   selects RK3588 only when the identity contains `rk3588` (including
+   `rk3588s`); other Rockchip chips need their own detection rule.
 2. **Chip layer.** Add one file for the chip in
    `crates/cerastream-hal/src/platform/layers/` that lists only how the chip differs from its stack: its own encode and
    preview-encode declarations, a `Forbid` for every slot the stack provides that
@@ -224,3 +224,10 @@ startup warning naming the forced token and the detected kind. The board comes
 only from an exact compatible token, through `resolve_board`. The resolved kind
 and its source are reported in `get-capabilities` as `platform.hardware_kind`
 and `platform.source`.
+
+RK3588 detection requires the case-insensitive substring `rk3588` in compatible
+or model. This includes `rockchip,rk3588s` (Orange Pi 5) and `rockchip,rk3588`
+(ROCK 5B, ROCK 5B+ and Orange Pi 5 Plus). A model such as `Rockchip RK3588 EVB`
+also works without compatible. The vendor name `rockchip` alone is insufficient:
+RK3576 (ROCK 4D) and RK3568 resolve to `Generic`. These identity matches do not
+qualify a board or add a board layer.
