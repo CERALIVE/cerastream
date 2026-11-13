@@ -61,7 +61,9 @@ case) and the engine auto-detects the board at start: it probes
 ROCK 5B+) — then `/proc/device-tree/model` as a fallback for boards that name the
 SoC there, and finally DMI (`/sys/class/dmi/id/product_name`) for N100. It fails
 safe to the `generic` (software `x264enc`) profile on an unknown or unreadable
-host — it never guesses a hardware profile. Set it only to override detection;
+host — it never guesses a hardware profile. RK3588 requires the case-insensitive
+`rk3588` substring in compatible or model, including `rk3588s`; `rockchip` alone,
+RK3576 and RK3568 resolve to `generic`. Set it only to override detection;
 when the override is active the engine logs a startup warning naming both the
 forced token and the auto-detected kind. The accepted tokens
 (`rk3588 | n100 | generic`; `jetson` DEFERRED — not currently planned, case-insensitive) mirror CeraUI's `setup.hw`

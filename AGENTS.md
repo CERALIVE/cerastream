@@ -58,6 +58,7 @@ and read the contract for the subsystem you touch. This index routes every prese
 | Code path or task | Contract |
 |---|---|
 | Build and platform prerequisites | [BUILD](docs/agents/build.md) |
+| Hardware identity detection [EXISTS] | [Identity detection](docs/adding-a-platform.md#identity-detection-exists) |
 | Static HAL layer model [PARTIAL; profiles, assembly slots, probe policy, bitrate properties and pixel-path reports delegate] | [Staged layer model](docs/adding-a-platform.md#staged-layer-model) |
 | Codec parser, media type and wire identity [EXISTS] | `crates/cerastream-core/src/graph/codec.rs`; use `VideoCodec::info()` for codec mappings |
 | Preview splice scaler [EXISTS] | HAL `PreviewEncoderSpec.scaler` flows through `engine/preview_encode.rs` to core `PreviewLegSpec.scaler` |

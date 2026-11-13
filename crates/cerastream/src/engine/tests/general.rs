@@ -3545,6 +3545,52 @@ fn autodetect_rk3588_from_compatible_when_model_omits_soc() {
 }
 
 #[test]
+fn autodetect_orangepi5plus_from_compatible_when_model_omits_soc() {
+    let resolved = resolve_hardware_kind(
+        &Config::default(),
+        &probes_full(
+            Some("xunlong,orangepi-5-plus\0rockchip,rk3588"),
+            Some("Xunlong Orange Pi 5 Plus"),
+            None,
+        ),
+    );
+    assert_eq!(resolved, HardwareKind::Rk3588);
+}
+
+#[test]
+fn autodetect_rk3588s_from_compatible_resolves_rk3588() {
+    for compatible in ["rockchip,rk3588s", "xunlong,orangepi-5\0rockchip,rk3588s"] {
+        let resolved = resolve_hardware_kind(
+            &Config::default(),
+            &probes_full(Some(compatible), Some("Xunlong Orange Pi 5"), None),
+        );
+        assert_eq!(resolved, HardwareKind::Rk3588, "{compatible:?}");
+    }
+}
+
+#[test]
+fn autodetect_rk3576_resolves_generic() {
+    let resolved = resolve_hardware_kind(
+        &Config::default(),
+        &probes_full(
+            Some("radxa,rock-4d\0rockchip,rk3576"),
+            Some("Radxa ROCK 4D"),
+            None,
+        ),
+    );
+    assert_eq!(resolved, HardwareKind::Generic);
+}
+
+#[test]
+fn autodetect_rk3568_resolves_generic() {
+    let resolved = resolve_hardware_kind(
+        &Config::default(),
+        &probes_full(Some("rockchip,rk3568"), None, None),
+    );
+    assert_eq!(resolved, HardwareKind::Generic);
+}
+
+#[test]
 fn autodetect_jetson_device_tree_resolves_jetson() {
     let p = probes(Some("NVIDIA Jetson Orin Nano Developer Kit"), None);
     assert_eq!(detect_hardware_kind(&p), HardwareKind::Jetson);
