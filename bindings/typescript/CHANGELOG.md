@@ -31,6 +31,14 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
+## [2026.11.0] — 2026-11-12 — schema 0.22.0 (prepared)
+
+- Add optional `encoder.default_codec` and `active_encode.route_reason` as open
+  strings, with the known `ROUTE_REASONS` catalog exported from the package.
+  Legacy payloads remain valid and future codec/reason tokens remain readable.
+- Advance both schema constants to `0.22.0` and regenerate Rust IPC fixtures.
+  Publish this prepared version before consumer upgrades.
+
 ## [2026.9.8] — 2026-09-17 — schema 0.18.0
 
 - Preserve explicit `composition: null` in `changeConfigParamsSchema` and its

@@ -12,7 +12,23 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.21.0";
+pub const SCHEMA_VERSION: &str = "0.22.0";
+
+/// Known session route reasons. Output strings stay open for newer engines.
+/// Mirrored by `ROUTE_REASONS` in the TypeScript bindings.
+pub const ROUTE_REASONS: [&str; 11] = [
+    "passthrough",
+    "passthrough-off",
+    "adaptive-active",
+    "gop-too-long",
+    "gop-unknown",
+    "not-compressed",
+    "cross-codec",
+    "overlay-enabled",
+    "caps-change",
+    "composition",
+    "passthrough-suspended",
+];
 
 /// Internal recovery bound: 3 × teardown + 2 × (build + connect + play + gate)
 /// from `ChangeDeadlines::PRODUCTION` (5, 8, 8, 6, 3 seconds respectively).

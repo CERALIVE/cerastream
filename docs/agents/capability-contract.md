@@ -2,6 +2,26 @@
 
 ## CAPABILITY CONTRACT [PARTIAL]
 
+**Automatic output and route reporting (schema 0.22.0) [EXISTS].**
+`encoder.default_codec` is the codec selected when `start.codec` is absent:
+`h264` on Generic, `h265` on Jetson, N100 and RK3588. This reports the engine's
+existing default; it changes neither `encoder.codecs` nor a saved codec.
+Absence means an older producer did not report its default.
+
+`status.active_encode.route_reason` records the session-build decision, retained
+across reconnects. Known tokens are exported as `ROUTE_REASONS` in Rust and
+TypeScript: `passthrough`, `passthrough-off`, `adaptive-active`, `gop-too-long`,
+`gop-unknown`, `not-compressed`, `cross-codec`, `overlay-enabled`, `caps-change`,
+`composition`, and `passthrough-suspended`. The last names the transcode session
+that replaces a lost passthrough source. Composition and passthrough tokens
+are projected from the realized session mode;
+ordinary transcode retains the existing passthrough decision's reason. Network
+codec announcements carry the same reason as the session's status heartbeats.
+Both fields are optional open strings: legacy payloads omit them, and a future
+codec or reason must not cause a binding to reject an otherwise valid report.
+Bindings `2026.11.0` carry these fields and must be published before consumer use.
+Host tests do not qualify any hardware tuple.
+
 **Live switchability is session truth (schema 0.18.0).**
 `engine/session_switch.rs` shares one built/linked/program-switch/state predicate
 between `list-switch-targets`, session-derived `active_encode.switch_targets`, and

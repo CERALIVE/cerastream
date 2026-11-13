@@ -60,6 +60,11 @@ impl Session {
         // the engine mutex, and a counter that is one heartbeat stale is a
         // faithful report of a value that changes a handful of times a year.
         let health = self.encoder_health.as_ref().map(EncoderHealth::latest);
+        let route_reason = match self.mode {
+            SessionMode::Composition => Some("composition"),
+            SessionMode::Passthrough => Some("passthrough"),
+            SessionMode::Transcode => self.transcode_reason,
+        };
         ActiveEncode {
             codec: self.encode_codec.clone(),
             resolution: self.encode_resolution.clone(),
@@ -69,6 +74,7 @@ impl Session {
             decoder: self.encode_decoder.clone(),
             input_codec: self.input_codec.lock().clone(),
             passthrough: Some(self.is_passthrough()),
+            route_reason: route_reason.map(str::to_owned),
             gop_probe_outcome: Some(self.gop_probe_outcome.to_string()),
             gop_probe_ms: self.gop_probe_ms,
             frames_emitted: Some(self.produced.load(Ordering::Relaxed)),

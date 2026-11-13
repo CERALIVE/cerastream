@@ -206,7 +206,7 @@ impl Engine {
             return self.build_transcode_session(
                 params,
                 resolved,
-                "skipped",
+                ("skipped", None),
                 None,
                 Some(selection),
                 origin,
@@ -235,11 +235,19 @@ impl Engine {
                         framerate: resolved.overrides.framerate.unwrap_or(Framerate::F30),
                     },
                 )?;
+                let route_reason = if origin == StartOrigin::Internal
+                    && params.video_passthrough == Some(VideoPassthrough::Off)
+                    && self.inner.lock().intent.suspended_input_id.is_some()
+                {
+                    "passthrough-suspended"
+                } else {
+                    log_reason
+                };
                 self.build_transcode_session(
                     params,
                     resolved,
-                    gop_probe_outcome,
-                    gop_probe_ms,
+                    (gop_probe_outcome, gop_probe_ms),
+                    Some(route_reason),
                     None,
                     origin,
                 )
@@ -454,6 +462,7 @@ impl Engine {
             draining: false,
             drain_first_packet: false,
             gop_probe_outcome: "eligible",
+            transcode_reason: None,
             gop_probe_ms: Some(gop_probe_ms),
             degraded_inputs: Vec::new(),
             rebind: None,

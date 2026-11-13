@@ -398,6 +398,12 @@ impl Engine {
                 )),
             },
             encoder: EncoderCaps {
+                default_codec: Some(
+                    super::encode::video_codec_label(super::hardware::default_video_codec(
+                        super::hardware::platform_profile(self.platform),
+                    ))
+                    .to_owned(),
+                ),
                 codecs: vec![
                     codec_str(profile.h265_encoder().codec).to_owned(),
                     codec_str(profile.h264_encoder().codec).to_owned(),

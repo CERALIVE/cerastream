@@ -405,6 +405,7 @@ fn streaming_status_carries_active_encode_payload() {
         decoder: Some("mppvideodec".to_string()),
         input_codec: Some("h264".to_string()),
         passthrough: Some(false),
+        route_reason: None,
         gop_probe_outcome: Some("skipped".to_string()),
         gop_probe_ms: None,
         frames_emitted: Some(42),
