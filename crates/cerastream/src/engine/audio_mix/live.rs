@@ -1,0 +1,94 @@
+//! Live writes use the admitted input membership and retain values for rebuilds.
+use cerastream_core::graph::properties::CheckedPropertyExt;
+use cerastream_ipc::error::EngineError;
+use cerastream_ipc::messages::{AudioMixState, SetAudioMixParams, SetAudioMixResult};
+use gst::prelude::*;
+use gstreamer as gst;
+
+use super::super::encode::property_error;
+use super::super::Engine;
+use super::{invalid, source_pad, validate};
+
+impl Engine {
+    pub(crate) fn set_audio_mix_impl(
+        &self,
+        params: SetAudioMixParams,
+    ) -> Result<SetAudioMixResult, EngineError> {
+        let mut inner = self.inner.lock();
+        let session = inner
+            .session
+            .as_ref()
+            .filter(|session| session.audio_mix.is_some())
+            .ok_or_else(|| invalid("audio-mix-inactive"))?;
+        let mut audio = inner
+            .current_params
+            .as_ref()
+            .and_then(|saved| saved.audio.clone())
+            .ok_or_else(|| EngineError::Internal("active mix has no audio params".into()))?;
+        let mut writes = Vec::with_capacity(params.inputs.len());
+        // Admit the whole batch before touching the live graph or stored params.
+        for update in &params.inputs {
+            let inputs = audio
+                .inputs
+                .as_mut()
+                .ok_or_else(|| EngineError::Internal("active mix has no input params".into()))?;
+            let index = inputs
+                .iter()
+                .position(|input| input.input_id == update.input_id)
+                .ok_or_else(|| EngineError::AudioDeviceNotFound(update.input_id.clone()))?;
+            let input = &mut inputs[index];
+            if let Some(gain) = update.gain_db {
+                input.gain_db = Some(gain);
+            }
+            if let Some(mute) = update.mute {
+                input.mute = Some(mute);
+            }
+            if let Some(delay) = update.delay_ms {
+                input.delay_ms = Some(delay);
+            }
+            let volume = element(&session.pipeline, &format!("a_in_vol_{index}"))?;
+            let delay = element(&session.pipeline, &format!("a_in_delay_{index}"))?;
+            writes.push((
+                volume,
+                source_pad(&delay)?,
+                AudioMixState {
+                    input_id: input.input_id.clone(),
+                    gain_db: input.gain_db.unwrap_or(0.0),
+                    mute: input.mute.unwrap_or(false),
+                    delay_ms: input.delay_ms.unwrap_or(0),
+                },
+            ));
+            // Check each update, so a later duplicate cannot hide an invalid value.
+            validate(Some(&audio), true)?;
+        }
+        let mut applied = Vec::with_capacity(writes.len());
+        for (volume, delay, state) in writes {
+            volume
+                .set_property_checked("volume", 10.0f64.powf(state.gain_db / 20.0))
+                .map_err(property_error)?;
+            volume
+                .set_property_checked("mute", state.mute)
+                .map_err(property_error)?;
+            delay.set_offset(i64::from(state.delay_ms) * 1_000_000);
+            applied.push(state);
+        }
+        let super::super::Inner {
+            current_params,
+            intent,
+            ..
+        } = &mut *inner;
+        for saved in [current_params.as_mut(), intent.intended.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            saved.audio = Some(audio.clone());
+        }
+        Ok(SetAudioMixResult { inputs: applied })
+    }
+}
+
+fn element(pipeline: &gst::Pipeline, name: &str) -> Result<gst::Element, EngineError> {
+    pipeline
+        .by_name(name)
+        .ok_or_else(|| EngineError::Internal(format!("active mix is missing {name}")))
+}

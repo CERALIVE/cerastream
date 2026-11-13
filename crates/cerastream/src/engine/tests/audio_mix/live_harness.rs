@@ -1,0 +1,128 @@
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use cerastream_core::preview::AudioLevel;
+use cerastream_ipc::events::Event;
+use cerastream_ipc::messages::{
+    BalancerAlgorithm, SetAudioMixParams, SetAudioMixResult, StreamState,
+};
+use gst::prelude::*;
+use gstreamer as gst;
+use serde_json::{json, Value};
+
+use super::super::super::{audio_meter::mode::MeterMode, Session};
+use super::super::{harness::*, params};
+
+pub struct Live {
+    pub h: Harness,
+    levels: mpsc::Receiver<(String, AudioLevel)>,
+    events: tokio::sync::broadcast::Receiver<std::sync::Arc<cerastream_ipc::events::EventEnvelope>>,
+}
+
+impl Live {
+    pub fn new(audio: Value) -> Self {
+        let h = Harness::new(audio.clone());
+        let bus = cerastream_ipc::EventBus::new();
+        let events = bus.subscribe();
+        h.engine.set_bus(bus);
+        h.engine
+            .audio_meter_begin_stream(&MeterMode::ProgramAudio)
+            .unwrap();
+        h.engine.audio_meter_confirm_stream(true);
+        let (tx, levels) = mpsc::channel();
+        h.pipeline
+            .bus()
+            .unwrap()
+            .set_sync_handler(move |_, message| {
+                if let (Some(source), Some(level)) = (
+                    message.src(),
+                    message.structure().and_then(AudioLevel::from_structure),
+                ) {
+                    let _ = tx.send((source.name().to_string(), level));
+                }
+                gst::BusSyncReply::Pass
+            });
+        let mut session = Session::fake(std::sync::Arc::new(NullTransport));
+        session.pipeline = h.pipeline.clone();
+        session.encoder = None;
+        session.audio_mix = Some(h.mix.clone());
+        h.engine
+            .spawn_threads(&mut session, BalancerAlgorithm::Fixed);
+        {
+            let mut inner = h.engine.inner.lock();
+            let start = params(audio);
+            inner.current_params = Some(start.clone());
+            inner.intent.on_operator_start(start);
+            inner.session = Some(session);
+            inner.state = StreamState::Streaming;
+        }
+        h.play();
+        Self { h, levels, events }
+    }
+
+    pub async fn update(&self, inputs: Value) -> SetAudioMixResult {
+        use cerastream_ipc::engine::EngineControl;
+        self.h
+            .engine
+            .set_audio_mix(
+                serde_json::from_value::<SetAudioMixParams>(json!({"inputs": inputs})).unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    pub fn level(&self, name: &str, accepts: impl Fn(&AudioLevel) -> bool) -> AudioLevel {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let (source, level) = self
+                .levels
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("requested live level within two seconds");
+            if source == name && accepts(&level) {
+                return level;
+            }
+        }
+    }
+
+    pub fn event(&mut self, accepts: impl Fn(&Event) -> bool) -> Event {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            self.levels
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("audio-level event within two seconds of live level signals");
+            self.h.engine.audio_meter_tick();
+            while let Ok(envelope) = self.events.try_recv() {
+                let event = &envelope.params;
+                if accepts(event) {
+                    return event.clone();
+                }
+            }
+        }
+    }
+
+    pub fn same_pipeline(&self) {
+        assert_eq!(
+            self.h
+                .engine
+                .inner
+                .lock()
+                .session
+                .as_ref()
+                .unwrap()
+                .pipeline,
+            self.h.pipeline,
+            "a live audio control must keep the pipeline instance"
+        );
+        self.h.assert_no_error();
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let session = self.h.engine.inner.lock().session.take();
+        if let Some(mut session) = session {
+            session.teardown();
+        }
+        self.h.pipeline.bus().unwrap().unset_sync_handler();
+    }
+}

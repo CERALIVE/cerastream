@@ -20,9 +20,22 @@ stereo caps and encoded audio tail. Track 1 retains `program_level` and
 `a_delay`; later tracks suffix those names with their track number. The global
 delay moves every track together. No `audio.inputs` means today's graph, live
 source switch and meter stay unchanged. `switch-audio` on a mix session returns
-`audio-mix-active`; live per-input updates and per-input IPC meter reporting are
-the next implementation step, and `set-audio-mix` still returns
-`audio-mix-inactive`.
+`audio-mix-active`. `set-audio-mix` changes each named input's gain, mute and
+source-pad delay without replacing the pipeline or changing track assignments.
+Omitted values stay as applied; the reply includes all three applied values for
+each updated input. The whole batch is validated before any write. Unknown inputs
+return `cerastream.audio.device_not_found`; idle and select-one sessions return
+`audio-mix-inactive`. Applied values are retained in both current session params
+and operator intent for rebuilds and reconnects.
+
+The bus routes `a_in_level_<i>` readings by configured input id and keeps
+`program_level` exclusively for Track 1. At the existing meter cadence,
+`audio-level.inputs` carries each input's channels, RMS and peak after gain and
+mute; silence uses the wire floor sentinel. Mix reporting does not require an
+idle capture sidecar. The idle meter coordinator is unchanged. Raising a live
+input delay takes effect after already queued audio (at most its previous delay),
+then inserts silence equal to the difference on that input; lowering it drops
+the difference.
 On a mix start the first input takes the existing program-meter lease; an
 embedded primary takes the program-audio row. The idle meter coordinator stays
 unchanged.
@@ -77,6 +90,7 @@ Where to look:
 |------|----------|
 | Audio switcher graph | `crates/cerastream-core/src/switching/audio_graph.rs` |
 | Program mix builder and actuator | `crates/cerastream/src/engine/audio_mix.rs` |
+| Live input writes and meter aggregation | `crates/cerastream/src/engine/audio_mix/{live,levels}.rs` |
 | Synthetic live mix measurements | `crates/cerastream/src/engine/tests/audio_mix.rs` |
 | Audio switch IPC dispatch | `crates/cerastream-ipc/src/dispatch.rs` (`switch-audio` arm) |
 | Audio switch engine wiring | `crates/cerastream/src/engine.rs` (`drive_audio_switch`, `Session.audio_switch`) |

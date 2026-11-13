@@ -6,39 +6,20 @@
 //! concern: the coordinator owns the lease + device policy, this module owns how
 //! the engine feeds it and how its observations reach the IPC bus.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
 
 use cerastream_core::preview::{
-    AudioLevel, AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar, UnavailableReason,
+    AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar, UnavailableReason,
 };
 use cerastream_ipc::events::{
     Event, MeterOwner as WireOwner, MeterUnavailableReason as WireReason,
 };
 
 use super::audio_meter::mode::MeterMode;
+pub(crate) use super::audio_mix::levels::StreamingLevelTap;
 use super::Engine;
-
-/// The latest program-audio `level` sample, handed from the session's GStreamer bus
-/// thread to the engine tick that drives the meter.
-///
-/// Latest-wins rather than a queue: a meter is a live reading, so a backlog of stale
-/// samples is worthless and an unbounded one is a leak. The bus thread never blocks
-/// on the reader.
-#[derive(Clone, Default)]
-pub(crate) struct StreamingLevelTap(Arc<Mutex<Option<AudioLevel>>>);
-
-impl StreamingLevelTap {
-    pub(crate) fn note(&self, level: AudioLevel) {
-        *self.0.lock() = Some(level);
-    }
-
-    pub(crate) fn take(&self) -> Option<AudioLevel> {
-        self.0.lock().take()
-    }
-}
 
 pub(super) fn drain_events<S: MeterSidecar>(
     host: &mut AudioMeterHost<S>,
@@ -102,13 +83,42 @@ impl Engine {
     /// periodic ticks.
     pub fn audio_meter_tick(&self) {
         let now = Instant::now();
+        let mix_primary = self
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .and_then(|session| session.audio_mix.as_ref())
+            .and_then(|mix| mix.input_ids.first().cloned());
         let registry = self.device_registry_guard();
         let mut meter = self.audio_meter.lock();
         let mut events = meter.tick(&registry, now);
         // AFTER the tick, so the tick's own reconcile has already resolved this
         // session's streaming identity for the sample about to be published.
-        if let Some(level) = self.streaming_levels.take() {
-            events.extend(meter.note_streaming_level(level, now));
+        let reading = self.streaming_levels.take();
+        if let Some(primary) = mix_primary {
+            // A live mix owns its meters even when no idle capture sidecar exists.
+            events.clear();
+            if let Some((level, inputs)) = reading {
+                let identity = registry
+                    .list()
+                    .into_iter()
+                    .find(|device| device.id == primary)
+                    .and_then(cerastream_core::sources::stable_identity);
+                let mut event = Event::audio_level(
+                    WireOwner::Streaming,
+                    identity,
+                    &level.rms_db,
+                    &level.peak_db,
+                );
+                if let Event::AudioLevel { inputs: target, .. } = &mut event {
+                    *target = inputs;
+                }
+                events.push(event);
+            }
+        } else if let Some((level, _)) = reading {
+            let mut program_events = meter.note_streaming_level(level, now);
+            events.append(&mut program_events);
         }
         drop(meter);
         drop(registry);

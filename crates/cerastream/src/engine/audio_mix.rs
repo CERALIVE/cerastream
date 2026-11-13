@@ -32,9 +32,13 @@ use super::network::resolve_network_audio_branch;
 use super::{Engine, AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 
+pub(super) mod levels;
+mod live;
+
 #[derive(Clone, Default)]
 pub(super) struct ProgramAudioMix {
     devices: Vec<Arc<Mutex<ProgramAudioBranch>>>,
+    pub input_ids: Vec<String>,
 }
 
 pub(super) struct ProgramAudioBuild<'a> {
@@ -272,6 +276,7 @@ pub(super) fn build_program_mix_with_factory(
     }
     let mut mix = ProgramAudioMix::default();
     for (index, input) in inputs.iter().enumerate() {
+        mix.input_ids.push(input.input_id.clone());
         let head = if input.input_id == "embedded" {
             build_embedded_switch(build.pipeline)?
         } else {

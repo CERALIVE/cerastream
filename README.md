@@ -1,7 +1,12 @@
 # cerastream
 
 Schema `0.23.0` adds audio-input, track, per-input level and free-layout wire
-types [PARTIAL]. Mixing is still refused with typed errors. Custom geometry works
+types [PARTIAL]. Optional audio inputs mix into up to four program tracks;
+gain, mute and delay change live without replacing the pipeline, and each input
+reports its own level. This is verified with synthetic live sources only; board
+and physical capture checks remain owed. See the
+[program audio contract](docs/agents/audio-switching-phase-1-5.md).
+Custom geometry works
 at start and live when the composition and geometry trials pass; clients gate it
 on `composition-geometry`. The bindings package version
 is unchanged and this schema is unpublished. See the

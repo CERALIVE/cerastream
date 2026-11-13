@@ -932,6 +932,13 @@ impl Engine {
 
 #[async_trait]
 impl EngineControl for Engine {
+    async fn set_audio_mix(
+        &self,
+        params: cerastream_ipc::messages::SetAudioMixParams,
+    ) -> Result<cerastream_ipc::messages::SetAudioMixResult, EngineError> {
+        self.set_audio_mix_impl(params)
+    }
+
     async fn start(&self, params: StartParams) -> Result<StartResult, EngineError> {
         self.start_impl(params).await
     }

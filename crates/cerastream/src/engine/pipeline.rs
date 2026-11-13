@@ -19,7 +19,6 @@ use cerastream_bitrate::{
 use cerastream_core::config::Config;
 use cerastream_core::graph::properties::{apply_properties, CheckedPropertyExt};
 use cerastream_core::graph::ElementSpec;
-use cerastream_core::preview::AudioLevel;
 use cerastream_hal::platform::{Provider, Slot};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
@@ -412,9 +411,7 @@ pub(crate) fn bus_loop(
             // This loop already owns the session bus, so it is the only place those
             // element messages can be read without a second, competing popper.
             gst::MessageView::Element(_) => {
-                if let Some(level) = msg.structure().and_then(AudioLevel::from_structure) {
-                    levels.note(level);
-                }
+                levels.note_message(&msg);
             }
             _ => {}
         }
