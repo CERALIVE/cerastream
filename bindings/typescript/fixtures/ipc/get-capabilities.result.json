@@ -1,4 +1,11 @@
 {
+  "audio_mix": {
+    "max_inputs": 4,
+    "max_tracks": 4,
+    "gain_db_min": -60.0,
+    "gain_db_max": 12.0,
+    "delay_ms_max": 2000
+  },
   "platform": {
     "supports_h265": true,
     "hardware_accelerated": true,

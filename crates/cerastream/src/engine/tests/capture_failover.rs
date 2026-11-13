@@ -918,6 +918,7 @@ fn composition_sessions_build_no_standby_leg() {
         .add(&compositor)
         .expect("add the stand-in compositor");
     let config = CompositionConfig {
+        rect: None,
         secondary_input_id: "secondary".to_string(),
         layout: CompositionLayout::PipTopRight,
         alpha: Some(0.5),

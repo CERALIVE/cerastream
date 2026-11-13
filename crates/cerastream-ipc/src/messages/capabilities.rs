@@ -197,6 +197,9 @@ pub struct PreviewAvailability {
 /// CeraUI can gate which presets it shows and detect a catalog it does not know.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetCapabilitiesResult {
+    /// Additive (0.23.0): audio-mix bounds, absent until mixing is supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mix: Option<super::AudioMixCaps>,
     /// Tier-1 platform-level capabilities.
     pub platform: PlatformCaps,
     /// Tier-3 encoder capabilities.

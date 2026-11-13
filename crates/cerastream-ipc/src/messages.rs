@@ -6,6 +6,12 @@
 
 use serde::{Deserialize, Serialize};
 
+mod audio_mix;
+pub use audio_mix::{
+    AudioInputConfig, AudioMixCaps, AudioMixState, AudioMixUpdate, SetAudioMixParams,
+    SetAudioMixResult,
+};
+
 pub use crate::capture_device::{
     CaptureCap, CaptureDevice, CaptureMode, ListDevicesParams, ListDevicesResult,
 };
@@ -96,8 +102,8 @@ pub enum VideoPassthrough {
 }
 
 /// Hardware-compositor layout preset (`compositionLayoutSchema`). The wire
-/// values are the exact `rgacompositor.layout` enum nicks; free-form `custom`
-/// geometry is deliberately absent from the v1 control surface.
+/// values are the exact `rgacompositor.layout` enum nicks. `custom` is accepted
+/// on the wire but requires separately negotiated geometry support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CompositionLayout {
@@ -107,6 +113,7 @@ pub enum CompositionLayout {
     PipBottomLeft,
     PbpLeftRight,
     PbpTopBottom,
+    Custom,
 }
 
 impl CompositionLayout {
@@ -120,6 +127,7 @@ impl CompositionLayout {
             Self::PipBottomLeft => "pip-bottom-left",
             Self::PbpLeftRight => "pbp-left-right",
             Self::PbpTopBottom => "pbp-top-bottom",
+            Self::Custom => "custom",
         }
     }
 }
@@ -135,6 +143,18 @@ pub struct CompositionConfig {
     /// Secondary-pad global alpha. Absent uses the element default (`1.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha: Option<f64>,
+    /// Free inset geometry; fractions of the output frame, absent on legacy callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<CompositionRect>,
+}
+
+/// Free inset position and size as fractions of the output frame from 0 to 1.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompositionRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 /// Which control surface owns the running bitrate, reported additively on a
@@ -309,6 +329,9 @@ pub enum AudioBackendWire {
 /// ([`clamp_audio_delay_ms_signed`]) when applied.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct AudioConfig {
+    /// Additive (0.23.0): explicit mix inputs; absent keeps select-one audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<AudioInputConfig>>,
     /// Additive: per-start backend override. Absent delegates to the engine's
     /// persisted `[audio] backend` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1090,6 +1113,7 @@ mod tests {
     #[test]
     fn get_capabilities_result_serializes_tiers() {
         let r = GetCapabilitiesResult {
+            audio_mix: None,
             platform: PlatformCaps {
                 supports_h265: true,
                 hardware_accelerated: true,
@@ -1197,6 +1221,7 @@ mod tests {
     #[test]
     fn get_capabilities_result_has_no_tier2_or_tier4() {
         let r = GetCapabilitiesResult {
+            audio_mix: None,
             platform: PlatformCaps {
                 supports_h265: false,
                 hardware_accelerated: false,
@@ -1258,6 +1283,7 @@ mod tests {
     #[test]
     fn get_capabilities_audio_live_switch_is_additive() {
         let r = GetCapabilitiesResult {
+            audio_mix: None,
             platform: PlatformCaps {
                 supports_h265: true,
                 hardware_accelerated: true,
@@ -1320,6 +1346,7 @@ mod tests {
     #[test]
     fn get_capabilities_network_embedded_audio_is_additive() {
         let r = GetCapabilitiesResult {
+            audio_mix: None,
             platform: PlatformCaps {
                 supports_h265: true,
                 hardware_accelerated: true,

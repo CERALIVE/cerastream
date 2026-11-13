@@ -29,7 +29,7 @@ pub mod server;
 pub mod session_switch;
 
 pub use audio_level::{
-    MeterOwner, MeterSourceIdentity, MeterUnavailableReason, AUDIO_LEVEL_FLOOR_DB,
+    AudioInputLevel, MeterOwner, MeterSourceIdentity, MeterUnavailableReason, AUDIO_LEVEL_FLOOR_DB,
 };
 pub use bus::EventBus;
 pub use dispatch::{handle_method, Dispatch, DispatchError, HandshakeConfig};

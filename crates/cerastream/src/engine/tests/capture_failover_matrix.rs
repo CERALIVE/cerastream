@@ -338,6 +338,7 @@ impl Matrix {
         compositor.set_property("auto-switch", false);
         compositor.set_property("active-pad", Some(&primary_pad));
         let config = CompositionConfig {
+            rect: None,
             secondary_input_id: "b-cam".into(),
             layout: CompositionLayout::PipTopRight,
             alpha: None,

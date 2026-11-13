@@ -29,7 +29,7 @@ pub use preview_realized::PreviewEncoderRealized;
 // Re-exported so the stable path `cerastream_ipc::events::{MeterOwner, …}` still
 // resolves after the audio-level wire types moved to `crate::audio_level`.
 pub use crate::audio_level::{
-    MeterOwner, MeterSourceIdentity, MeterUnavailableReason, AUDIO_LEVEL_FLOOR_DB,
+    AudioInputLevel, MeterOwner, MeterSourceIdentity, MeterUnavailableReason, AUDIO_LEVEL_FLOOR_DB,
 };
 
 /// A `device` hotplug change direction.
@@ -160,6 +160,9 @@ pub enum Event {
     /// level fields.
     AudioLevel {
         seq: u64,
+        /// Additive (0.23.0): per-input channel levels; omitted for select-one audio.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inputs: Vec<AudioInputLevel>,
         /// The sampling owner + its stable identity; absent on an unavailable event.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<MeterSourceIdentity>,

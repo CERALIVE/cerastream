@@ -173,6 +173,15 @@ export const previewEventSchema = z.object({
 /** Payload of a {@link previewEventSchema} event. */
 export type PreviewEvent = z.infer<typeof previewEventSchema>;
 
+/** Per-input channel levels in dBFS. */
+export const audioInputLevelSchema = z.object({
+	input_id: z.string(),
+	channels: z.number().int().min(0).max(255),
+	rms_db: z.array(z.number()),
+	peak_db: z.array(z.number()),
+});
+export type AudioInputLevel = z.infer<typeof audioInputLevelSchema>;
+
 /**
  * `audio-level` event — the always-on audio level meter (ADR-0007, additive Todo
  * 21). Either a real per-channel level from the current owner (the idle
@@ -198,6 +207,7 @@ export const audioLevelEventSchema = z.object({
 	floor_db: z.number().optional(),
 	unavailable: z.literal(true).optional(),
 	reason: z.enum(['device_busy', 'no_device', 'mode_none', 'handoff']).optional(),
+	inputs: z.array(audioInputLevelSchema).optional(),
 });
 /** Payload of a {@link audioLevelEventSchema} event. */
 export type AudioLevelEvent = z.infer<typeof audioLevelEventSchema>;

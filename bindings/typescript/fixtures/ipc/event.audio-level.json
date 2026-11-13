@@ -4,6 +4,20 @@
   "params": {
     "type": "audio-level",
     "seq": 8,
+    "inputs": [
+      {
+        "input_id": "embedded",
+        "channels": 2,
+        "rms_db": [
+          -14.0,
+          -18.0
+        ],
+        "peak_db": [
+          -6.0,
+          -9.0
+        ]
+      }
+    ],
     "source": {
       "identity": "usb:19f7:0003:SN-A",
       "owner": "sidecar"

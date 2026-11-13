@@ -26,6 +26,8 @@ import {
 	requestKeyframeParamsSchema,
 	requestKeyframeResultSchema,
 	requestSchemas,
+	setAudioMixParamsSchema,
+	setAudioMixResultSchema,
 	setEdidProfileParamsSchema,
 	setEdidProfileResultSchema,
 	switchAudioParamsSchema,
@@ -40,6 +42,10 @@ import {
 // Additive methods (post-V1, deliberately outside the frozen requestSchemas
 // count — mirrors get-capabilities). Their conformance fixtures resolve here.
 const additiveMethodSchemas: Record<string, { params: z.ZodTypeAny; result: z.ZodTypeAny }> = {
+	'set-audio-mix': {
+		params: setAudioMixParamsSchema,
+		result: setAudioMixResultSchema,
+	},
 	'list-switch-targets': {
 		params: listSwitchTargetsParamsSchema,
 		result: listSwitchTargetsResultSchema,
@@ -124,8 +130,8 @@ describe('Rust IPC fixtures conform to the TS Zod contract', () => {
 	test('manifest is well-formed and protocol-pinned', () => {
 		expect(manifest.protocol).toBe('cerastream-ipc/1');
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
-		// 2 hello + 25 method (12×2 + 1 get-capabilities result) + 9 events + 3 envelopes.
-		expect(manifest.fixtures.length).toBe(43);
+		// 31 method fixtures (including hello), 11 event cases and 3 envelopes.
+		expect(manifest.fixtures.length).toBe(45);
 	});
 
 	test('every fixture parses against its schema and re-encodes stably', () => {

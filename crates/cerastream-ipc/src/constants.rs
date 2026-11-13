@@ -12,7 +12,19 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.22.0";
+pub const SCHEMA_VERSION: &str = "0.23.0";
+
+/// Reserved mix limits; runtime support must be negotiated separately.
+pub const AUDIO_MIX_MAX_INPUTS: u8 = 4;
+pub const AUDIO_MIX_MAX_TRACKS: u8 = 4;
+/// Input gain bounds in dB.
+pub const AUDIO_GAIN_DB_MIN: f64 = -60.0;
+pub const AUDIO_GAIN_DB_MAX: f64 = 12.0;
+/// Minimum free-inset side as a fraction of the output frame.
+pub const COMPOSITION_RECT_MIN: f64 = 0.125;
+/// Reserved feature tokens; deliberately absent from `ENGINE_FEATURES`.
+pub const AUDIO_MIX_FEATURE: &str = "audio-mix";
+pub const COMPOSITION_GEOMETRY_FEATURE: &str = "composition-geometry";
 
 /// Known session route reasons. Output strings stay open for newer engines.
 /// Mirrored by `ROUTE_REASONS` in the TypeScript bindings.

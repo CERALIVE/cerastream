@@ -47,6 +47,7 @@ impl Transport for StubTransport {
 
 fn composition(secondary_input_id: &str, layout: CompositionLayout) -> CompositionConfig {
     CompositionConfig {
+        rect: None,
         secondary_input_id: secondary_input_id.to_string(),
         layout,
         alpha: Some(0.65),
@@ -418,6 +419,7 @@ fn secondary_change_routes_through_the_capture_rebind_seam() {
         secondary_input_id: "secondary-b".to_string(),
         layout: CompositionLayout::PipBottomLeft,
         alpha: Some(0.25),
+        rect: None,
     };
     let writes = RefCell::new(Vec::new());
     let rebinds = RefCell::new(Vec::new());

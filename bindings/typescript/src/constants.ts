@@ -13,7 +13,7 @@ export const PROTOCOL_VERSION = 'cerastream-ipc/1' as const;
  * additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); this value
  * only moves when the wire schema itself does, in lockstep across both languages.
  */
-export const SCHEMA_VERSION = '0.22.0' as const;
+export const SCHEMA_VERSION = '0.23.0' as const;
 
 /** Known session route reasons; the wire schema accepts future strings too. */
 export const ROUTE_REASONS = [
@@ -56,6 +56,17 @@ export const MAX_LINE_BYTES = 1024 * 1024; // 1 MiB
 
 /** Upper bound (ms) for `reload-config.audio.delay_ms`. Mirrors the Rust `AUDIO_DELAY_MAX_MS` and CeraUI's `AUDIO_DELAY_MAX`. */
 export const AUDIO_DELAY_MAX_MS = 2000;
+
+/** Audio mix policy constants; wire schemas retain the Rust primitive ranges. */
+export const AUDIO_MIX_MAX_INPUTS = 4;
+export const AUDIO_MIX_MAX_TRACKS = 4;
+export const AUDIO_GAIN_DB_MIN = -60;
+export const AUDIO_GAIN_DB_MAX = 12;
+export const COMPOSITION_RECT_MIN = 0.125;
+
+/** Declared for negotiation, not advertised until the engine implements them. */
+export const AUDIO_MIX_FEATURE = 'audio-mix' as const;
+export const COMPOSITION_GEOMETRY_FEATURE = 'composition-geometry' as const;
 
 /**
  * SRT receive-latency capability range (ms) reported by `get-capabilities`

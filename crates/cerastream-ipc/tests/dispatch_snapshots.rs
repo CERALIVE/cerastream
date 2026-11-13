@@ -180,6 +180,7 @@ impl EngineControl for ScriptedEngine {
             return Err(e);
         }
         Ok(GetCapabilitiesResult {
+            audio_mix: None,
             platform: PlatformCaps {
                 supports_h265: true,
                 hardware_accelerated: true,

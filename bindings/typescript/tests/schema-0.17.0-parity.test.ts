@@ -61,9 +61,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, '..', 'fixtures', 'ipc');
 
-describe('schema version is 0.22.0 in lockstep across languages', () => {
-	test('the TS constant is 0.22.0', () => {
-		expect(SCHEMA_VERSION).toBe('0.22.0');
+describe('schema version is 0.23.0 in lockstep across languages', () => {
+	test('the TS constant is 0.23.0', () => {
+		expect(SCHEMA_VERSION).toBe('0.23.0');
 	});
 
 	test('the Rust-emitted conformance manifest agrees', () => {
@@ -138,7 +138,7 @@ describe('0.14.0 composition contract', () => {
 		expect(cerastreamConfigSchema.shape.composition.parse(undefined)).toBeUndefined();
 	});
 
-	test('layout is closed over the six usable rgacompositor presets', () => {
+	test('layout is closed over six rgacompositor presets and custom geometry', () => {
 		for (const layout of [
 			'pip-top-right',
 			'pip-top-left',
@@ -146,10 +146,10 @@ describe('0.14.0 composition contract', () => {
 			'pip-bottom-left',
 			'pbp-left-right',
 			'pbp-top-bottom',
+			'custom',
 		] as const) {
 			expect(compositionLayoutSchema.parse(layout)).toBe(layout);
 		}
-		expect(() => compositionLayoutSchema.parse('custom')).toThrow();
 		expect(() => compositionLayoutSchema.parse('pip-tr')).toThrow();
 	});
 
@@ -217,9 +217,9 @@ describe('TS Zod field set matches the Rust serde field set (0.4.0 additions)', 
 		expect(Object.keys(captureDeviceSchema.shape)).toContain('kind');
 	});
 
-	test('AudioConfig carries the historical fields plus mode and backend', () => {
+	test('AudioConfig carries the historical fields plus mode, backend and inputs', () => {
 		expect(Object.keys(audioConfigSchema.shape).sort()).toEqual(
-			[...ADDED_0_4_0_FIELDS.audio, 'mode', 'backend'].sort(),
+			[...ADDED_0_4_0_FIELDS.audio, 'mode', 'backend', 'inputs'].sort(),
 		);
 	});
 

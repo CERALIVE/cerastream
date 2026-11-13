@@ -123,6 +123,7 @@ mod tests {
 
     fn audio(mode: Option<AudioMode>, device: Option<&str>) -> AudioConfig {
         AudioConfig {
+            inputs: None,
             backend: None,
             mode,
             device: device.map(str::to_string),
