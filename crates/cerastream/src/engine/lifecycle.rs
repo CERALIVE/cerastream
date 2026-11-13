@@ -480,6 +480,13 @@ impl Engine {
         if let Some(gst_bus) = session.pipeline.bus() {
             let bus = self.bus.get().cloned();
             let levels = self.streaming_levels.clone();
+            levels.configure(
+                session
+                    .audio_mix
+                    .as_ref()
+                    .map(|mix| mix.input_ids.as_slice())
+                    .unwrap_or_default(),
+            );
             // The bus thread's only reach into engine state, and it degrades a leg
             // under the SAME lock the run-loop ticks take — so a bus-error degrade
             // and a hotplug degrade can never double-process one leg.

@@ -16,6 +16,9 @@ use super::Engine;
 mod harness;
 use harness::*;
 
+#[path = "audio_mix/live.rs"]
+mod live;
+
 fn engine() -> Engine {
     gstreamer::init().unwrap();
     let engine = Engine::new(Config::default(), HardwareKind::Generic);

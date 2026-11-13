@@ -17,8 +17,9 @@ tracks, and gain bounds of -60 to +12 dB. Existing six layout nicks stay exact;
 Start-time mixing is implemented for up to four inputs and four tracks; see
 [program audio](audio-switching-phase-1-5.md). Custom geometry is implemented at
 start and live; see [the geometry contract](../notes/composition-geometry.md).
-`set-audio-mix` takes input updates and returns fully applied input state when
-supported; today it returns ParamsInvalid `audio-mix-inactive`.
+`set-audio-mix` changes gain, mute and delay on a running mix and returns the
+applied state; idle and select-one sessions return ParamsInvalid
+`audio-mix-inactive`. Per-input levels accompany Track 1's program meter.
 A start with empty `audio.inputs` returns ParamsInvalid `audio-mix-empty`.
 Mix validation rejects duplicate inputs, invalid or gapped tracks, gain or delay
 outside the capability bounds, a simultaneous device selection, disabled audio,
