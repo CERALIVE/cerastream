@@ -18,7 +18,6 @@ use cerastream_ipc::messages::{CompositionLayout, StreamState};
 
 use super::hardware::VIDEO_SWITCH_NAME;
 use super::platform_plan::PlatformPlan;
-use super::AUDIO_DELAY_ELEMENT;
 
 pub(super) const VIDEO_COMPOSITOR_NAME: &str = "video_compositor";
 
@@ -319,13 +318,7 @@ pub(crate) fn clamp_audio_delay_ms(delay_ms: u32) -> u32 {
 /// identity's source pad (in nanoseconds). A no-op when the active graph
 /// has no audio-delay element.
 pub(crate) fn set_audio_delay(pipeline: &gst::Pipeline, delay_ms: u32) -> Result<(), EngineError> {
-    if let Some(a_delay) = pipeline.by_name(AUDIO_DELAY_ELEMENT) {
-        let src = a_delay
-            .static_pad("src")
-            .ok_or_else(|| EngineError::Internal("a_delay has no src pad".into()))?;
-        src.set_offset(i64::from(delay_ms) * 1_000_000);
-    }
-    Ok(())
+    super::audio_mix::set_track_delays(pipeline, i64::from(delay_ms) * 1_000_000)
 }
 
 /// Signed variant of [`set_audio_delay`] for the start-path `AudioConfig.delay_ms`:
@@ -335,13 +328,7 @@ pub(crate) fn set_audio_delay_signed(
     pipeline: &gst::Pipeline,
     delay_ms: i32,
 ) -> Result<(), EngineError> {
-    if let Some(a_delay) = pipeline.by_name(AUDIO_DELAY_ELEMENT) {
-        let src = a_delay
-            .static_pad("src")
-            .ok_or_else(|| EngineError::Internal("a_delay has no src pad".into()))?;
-        src.set_offset(i64::from(delay_ms) * 1_000_000);
-    }
-    Ok(())
+    super::audio_mix::set_track_delays(pipeline, i64::from(delay_ms) * 1_000_000)
 }
 
 pub(crate) fn property_error(error: cerastream_core::graph::GraphError) -> EngineError {

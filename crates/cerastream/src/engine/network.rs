@@ -57,6 +57,9 @@ pub(crate) fn network_embedded_audio_enabled(
     audio: Option<&AudioConfig>,
 ) -> bool {
     let is_network = matches!(kind, InputKind::RtmpLocalhost | InputKind::SrtIngest { .. });
+    if let Some(inputs) = audio.and_then(|audio| audio.inputs.as_ref()) {
+        return is_network && inputs.iter().any(|input| input.input_id == "embedded");
+    }
     matches!(
         resolve_audio_plan(
             audio.and_then(|a| a.mode),
@@ -266,6 +269,9 @@ fn attach_embedded_audio_with(
     delay_ms: i32,
     link_pad: &PadLinker,
 ) -> Result<gst::Pad, EngineError> {
+    if pipeline.by_name("a_in_embedded_switch").is_some() {
+        return super::audio_mix::attach_embedded_mix_audio(pipeline, src_pad, link_pad);
+    }
     let convert = make("audioconvert")?;
     let resample = make("audioresample")?;
     let capsfilter = make("capsfilter")?;

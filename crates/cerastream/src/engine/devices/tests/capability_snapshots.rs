@@ -1,5 +1,5 @@
 //! Freeze the platform capability wire report before the platform-layer refactor.
-//! Only audio backends, the converter probe and PipeWire availability depend on
+//! Audio backends, mix factories, the converter probe and PipeWire availability depend on
 //! the host; every other field stays in the byte-exact snapshot.
 
 use std::fs;
@@ -12,7 +12,7 @@ use cerastream_core::sources::{
     CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink, PlatformHints,
 };
 use cerastream_hal::HardwareKind;
-use cerastream_ipc::constants::{COMPOSITION_FEATURE, PIPEWIRE_CAPTURE_FEATURE};
+use cerastream_ipc::constants::{AUDIO_MIX_FEATURE, COMPOSITION_FEATURE, PIPEWIRE_CAPTURE_FEATURE};
 
 use super::Engine;
 
@@ -67,12 +67,15 @@ fn capability_snapshots_match_each_platform_board_and_composition_state() {
                 .expect("capabilities");
             let mut value = serde_json::to_value(caps).expect("capability JSON");
             value.as_object_mut().unwrap().remove("audio_backends");
+            value.as_object_mut().unwrap().remove("audio_mix");
             value["platform"]
                 .as_object_mut()
                 .unwrap()
                 .remove("converter");
             let features = value["features"].as_array_mut().expect("feature array");
-            features.retain(|feature| feature != PIPEWIRE_CAPTURE_FEATURE);
+            features.retain(|feature| {
+                feature != PIPEWIRE_CAPTURE_FEATURE && feature != AUDIO_MIX_FEATURE
+            });
             assert_eq!(
                 features
                     .iter()

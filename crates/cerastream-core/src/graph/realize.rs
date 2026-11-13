@@ -430,7 +430,7 @@ fn factory_media_kind(factory: &str) -> Option<MediaKind> {
         | "qsvh265dec" | "videotestsrc" | "textoverlay" => Some(MediaKind::Video),
         "audioconvert" | "audiorate" | "audioresample" | "audiochannelmix" | "voaacenc"
         | "avenc_aac" | "opusenc" | "aacparse" | "opusparse" | "avdec_aac" | "volume"
-        | "alsasrc" | "audiotestsrc" => Some(MediaKind::Audio),
+        | "alsasrc" | "audiotestsrc" | "audiomixer" => Some(MediaKind::Audio),
         _ => None,
     }
 }

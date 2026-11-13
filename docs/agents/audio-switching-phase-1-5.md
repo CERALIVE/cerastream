@@ -2,6 +2,39 @@
 
 ## AUDIO SWITCHING (Phase 1.5)
 
+**Program audio mixing [EXISTS; synthetic live sources only].**
+`engine/audio_mix.rs` owns the opt-in `audio.inputs` path. Up to four inputs
+feed up to four contiguous tracks, starting at Track 1. Every input has gain
+(-60 to +12 dB), mute and a 0 to 2000 ms delay. Device inputs reuse
+`ProgramAudioBranch` and its source factory, normalization and device/silence
+switch. Each PipeWire input has its own interaudio channel, retained on rebuild.
+The actuator checks every device independently; loss of one input leaves the
+others running. An `embedded` input starts on silence and receives the selected
+network source's audio when its pad arrives.
+
+After each switch, `volume -> level -> identity -> tee` feeds a queue for each
+assigned track. Input delay is a running-time offset on the identity's source
+pad. Each queue holds the maximum configured input delay plus one second, with
+buffer and byte limits disabled. Each `audiomixer` feeds today's S16LE/48 kHz/
+stereo caps and encoded audio tail. Track 1 retains `program_level` and
+`a_delay`; later tracks suffix those names with their track number. The global
+delay moves every track together. No `audio.inputs` means today's graph, live
+source switch and meter stay unchanged. `switch-audio` on a mix session returns
+`audio-mix-active`; live per-input updates and per-input IPC meter reporting are
+the next implementation step, and `set-audio-mix` still returns
+`audio-mix-inactive`.
+On a mix start the first input takes the existing program-meter lease; an
+embedded primary takes the program-audio row. The idle meter coordinator stays
+unchanged.
+
+The `audio-mix` feature and `audio_mix` bounds are advertised only when
+`audiomixer` and `volume` exist. Live synthetic capture tests use Goertzel
+measurements at each track's caps filter, decode muxed tracks, inspect stream
+counts and A/V origin with ffprobe, and exercise device loss and late embedded
+audio. No board, physical capture device, PipeWire hardware throughput or
+receiver handling of additional tracks is qualified by these tests. Most
+receivers play Track 1.
+
 Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
 
 - **`AudioSwitchGraph`** (`crates/cerastream-core/src/switching/audio_graph.rs`): caps-locked
@@ -43,6 +76,8 @@ Where to look:
 | Task | Location |
 |------|----------|
 | Audio switcher graph | `crates/cerastream-core/src/switching/audio_graph.rs` |
+| Program mix builder and actuator | `crates/cerastream/src/engine/audio_mix.rs` |
+| Synthetic live mix measurements | `crates/cerastream/src/engine/tests/audio_mix.rs` |
 | Audio switch IPC dispatch | `crates/cerastream-ipc/src/dispatch.rs` (`switch-audio` arm) |
 | Audio switch engine wiring | `crates/cerastream/src/engine.rs` (`drive_audio_switch`, `Session.audio_switch`) |
 | A/V-sync harness | `crates/cerastream-core/tests/avsync_audio_switch.rs` |

@@ -49,10 +49,16 @@ async fn refusal(method: &str, params: Value, token: &str) {
 
 #[tokio::test]
 async fn audio_mix_start_returns_typed_unsupported_even_for_empty_inputs() {
-    for inputs in [json!([]), json!([{"input_id": "embedded", "tracks": [1]}])] {
+    for (inputs, token) in [
+        (json!([]), "audio-mix-empty"),
+        (
+            json!([{"input_id": "embedded", "tracks": [1]}]),
+            "audio-mix-embedded-without-network-source",
+        ),
+    ] {
         let mut params = start();
         params["audio"] = json!({"inputs": inputs});
-        refusal("start", params, "audio-mix-unsupported").await;
+        refusal("start", params, token).await;
     }
 }
 

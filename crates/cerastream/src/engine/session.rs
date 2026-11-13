@@ -401,14 +401,14 @@ impl Engine {
         let mux = pipeline.by_name("mux").ok_or_else(|| {
             EngineError::Internal("passthrough graph has no program mux".to_string())
         })?;
-        let (audio, active_audio) = self.build_program_audio(
-            &pipeline,
-            &mux,
-            params.audio.as_ref(),
-            false,
-            resolved.audio_backend,
+        let audio = self.build_session_audio(super::audio_mix::ProgramAudioBuild {
+            pipeline: &pipeline,
+            mux: &mux,
+            audio: params.audio.as_ref(),
+            is_network: false,
+            backend: resolved.audio_backend,
             origin,
-        )?;
+        })?;
 
         Ok(Session {
             failover_rate_policy: params.failover_rate_policy.unwrap_or_default(),
@@ -439,11 +439,12 @@ impl Engine {
             liveness,
             produced,
             origin: self.origin,
-            audio,
+            audio: audio.legacy,
+            audio_mix: audio.mix,
             audio_delay_ms: Arc::new(Mutex::new(initial_audio_delay_ms(params.audio.as_ref()))),
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
-            active_audio,
+            active_audio: audio.active,
             input_codec: Arc::new(Mutex::new(input_token)),
             bounds: Arc::new(LiveBitrateBounds::new(BitrateBounds::new(
                 params.bitrate.min_bitrate,
