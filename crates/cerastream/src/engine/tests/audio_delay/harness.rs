@@ -1,5 +1,6 @@
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,81 @@ pub(super) struct PipelineStop(pub gst::Pipeline);
 
 impl Drop for PipelineStop {
     fn drop(&mut self) {
-        self.0.set_state(gst::State::Null).unwrap();
+        let pipeline = self.0.clone();
+        bounded_teardown(
+            self.0.clone(),
+            move || {
+                if pipeline.current_state() != gst::State::Null {
+                    pipeline.send_event(gst::event::FlushStart::new());
+                    pipeline.set_state(gst::State::Ready).unwrap();
+                }
+                pipeline.set_state(gst::State::Null).unwrap();
+            },
+            Duration::from_secs(5),
+        );
     }
+}
+
+fn bounded_teardown<T>(
+    quarantine: T,
+    teardown: impl FnOnce() + Send + 'static,
+    timeout: Duration,
+) -> bool {
+    let (done, finished) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        teardown();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(timeout) {
+        Ok(()) => {
+            worker
+                .join()
+                .expect("audio_delay PipelineStop worker panicked");
+            true
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!("WARNING audio_delay PipelineStop teardown timed out after {timeout:?}; quarantining native pipeline and worker");
+            // Keep native references alive while the blocked transition still owns them.
+            std::mem::forget(quarantine);
+            std::mem::forget(worker);
+            false
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            worker
+                .join()
+                .expect("audio_delay PipelineStop worker panicked");
+            unreachable!("audio_delay PipelineStop worker exited without acknowledgement");
+        }
+    }
+}
+
+#[test]
+fn pipeline_stop_quarantines_a_native_transition_that_never_returns() {
+    struct FakePipeline(mpsc::Sender<()>);
+    impl FakePipeline {
+        fn set_state(&self) {
+            self.0.send(()).unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+    let (entered, started) = mpsc::channel();
+    let pipeline = Arc::new(FakePipeline(entered));
+    let retained = Arc::downgrade(&pipeline);
+    let blocked = pipeline.clone();
+    let (returned, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let completed = bounded_teardown(
+            pipeline,
+            move || blocked.set_state(),
+            Duration::from_millis(1),
+        );
+        returned.send(completed).unwrap();
+    });
+    started.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(!result.recv_timeout(Duration::from_secs(1)).unwrap());
+    assert_eq!(retained.strong_count(), 2);
 }
 
 pub(super) fn make(factory: &str) -> gst::Element {
@@ -451,7 +525,8 @@ impl Transport for NoopTransport {
 
 pub(super) struct SrtReceiver {
     pub port: u16,
-    _stop: PipelineStop,
+    child: Option<Child>,
+    status: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SrtReceiver {
@@ -459,19 +534,68 @@ impl SrtReceiver {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = socket.local_addr().unwrap().port();
         drop(socket);
-        let pipeline = gst::Pipeline::new();
-        let source = make("srtsrc");
-        source.set_property("uri", format!("srt://127.0.0.1:{port}?mode=listener"));
-        source.set_property("wait-for-connection", false);
-        source.set_property("keep-listening", true);
-        let sink = make("fakesink");
-        sink.set_property("sync", false);
-        pipeline.add_many([&source, &sink]).unwrap();
-        source.link(&sink).unwrap();
-        pipeline.set_state(gst::State::Playing).unwrap();
-        Self {
+        // Preserve the receiver graph, but isolate its potentially blocking native shutdown.
+        let mut child = Command::new("gst-launch-1.0")
+            .args(["-m", "srtsrc", "name=audio_delay_receiver"])
+            .arg(format!("uri=srt://127.0.0.1:{port}?mode=listener"))
+            .args([
+                "wait-for-connection=false",
+                "keep-listening=true",
+                "!",
+                "fakesink",
+                "sync=false",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("audio_delay SrtReceiver: start isolated listener");
+        let (ready, listening) = mpsc::channel();
+        let output = child.stdout.take().unwrap();
+        let status = std::thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let line = line.expect("audio_delay SrtReceiver: read listener status");
+                if line.contains("from element \"audio_delay_receiver\"")
+                    && line.contains("new-state=(GstState)playing")
+                {
+                    let _ = ready.send(());
+                }
+            }
+        });
+        let receiver = Self {
             port,
-            _stop: PipelineStop(pipeline),
+            child: Some(child),
+            status: Some(status),
+        };
+        listening
+            .recv_timeout(Duration::from_secs(5))
+            .expect("audio_delay SrtReceiver: listener did not reach PLAYING within 5 s");
+        receiver
+    }
+}
+
+impl Drop for SrtReceiver {
+    fn drop(&mut self) {
+        let mut child = self.child.take().unwrap();
+        if child.try_wait().unwrap().is_none() {
+            child
+                .kill()
+                .expect("audio_delay SrtReceiver: kill listener");
         }
+        let (done, finished) = mpsc::channel();
+        let status = self.status.take().unwrap();
+        let worker = std::thread::spawn(move || {
+            let result = child.wait();
+            status
+                .join()
+                .expect("audio_delay SrtReceiver status worker panicked");
+            let _ = done.send(result);
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("audio_delay SrtReceiver teardown: killed listener was not reaped within 5 s")
+            .expect("audio_delay SrtReceiver teardown: reap listener");
+        worker
+            .join()
+            .expect("audio_delay SrtReceiver teardown worker panicked");
     }
 }
