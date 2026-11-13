@@ -6,7 +6,9 @@ Status: [PARTIAL] — two measured OPi media rows, not fleet qualification.
 
 `get-capabilities.encoders[].gates."4k60"` is `measured` for H.264 and H.265
 only on RK3588 with the exact Orange Pi 5 Plus device-tree compatible. The
-existing read-only hardware-identity probe supplies that value. A missing,
+existing read-only hardware-identity probe supplies that value. The HAL's
+`platform::qualification` selects the historical row in `platform/boards/opi5plus.rs`;
+the engine projects its verdict and reason onto the existing wire fields. A missing,
 unreadable or unknown identity, Rock 5B+, and every other platform retain
 `untested`. No config override can manufacture board identity.
 
