@@ -26,6 +26,7 @@ use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{BalancerAlgorithm, StartParams, VideoPassthrough};
 use cerastream_transport::reconnect::ReconnectEpisode;
 
+use super::audio::initial_audio_delay_ms;
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::{
     capture_input_codec_token, capture_intent_from_pipeline, network_leg, resolve_input_kind,
@@ -439,6 +440,7 @@ impl Engine {
             produced,
             origin: self.origin,
             audio,
+            audio_delay_ms: Arc::new(Mutex::new(initial_audio_delay_ms(params.audio.as_ref()))),
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
             active_audio,

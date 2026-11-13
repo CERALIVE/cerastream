@@ -315,29 +315,31 @@ pub(crate) fn clamp_audio_delay_ms(delay_ms: u32) -> u32 {
     delay_ms.min(cerastream_ipc::constants::AUDIO_DELAY_MAX_MS)
 }
 
-/// Apply the A/V-sync audio delay live by shifting the `a_delay` identity's
-/// buffer timestamps (`ts-offset`, in nanoseconds). A no-op when the active graph
-/// has no audio-delay element (e.g. the generic test-pattern profile).
+/// Apply the A/V-sync audio delay live by shifting running time at the `a_delay`
+/// identity's source pad (in nanoseconds). A no-op when the active graph
+/// has no audio-delay element.
 pub(crate) fn set_audio_delay(pipeline: &gst::Pipeline, delay_ms: u32) -> Result<(), EngineError> {
     if let Some(a_delay) = pipeline.by_name(AUDIO_DELAY_ELEMENT) {
-        a_delay
-            .set_property_checked("ts-offset", i64::from(delay_ms) * 1_000_000)
-            .map_err(property_error)?;
+        let src = a_delay
+            .static_pad("src")
+            .ok_or_else(|| EngineError::Internal("a_delay has no src pad".into()))?;
+        src.set_offset(i64::from(delay_ms) * 1_000_000);
     }
     Ok(())
 }
 
 /// Signed variant of [`set_audio_delay`] for the start-path `AudioConfig.delay_ms`:
-/// a negative `ts-offset` (i64 ns) shifts audio earlier. No-op without an
+/// a negative source-pad offset (i64 ns) shifts audio earlier. No-op without an
 /// `a_delay` element, same as its sibling.
 pub(crate) fn set_audio_delay_signed(
     pipeline: &gst::Pipeline,
     delay_ms: i32,
 ) -> Result<(), EngineError> {
     if let Some(a_delay) = pipeline.by_name(AUDIO_DELAY_ELEMENT) {
-        a_delay
-            .set_property_checked("ts-offset", i64::from(delay_ms) * 1_000_000)
-            .map_err(property_error)?;
+        let src = a_delay
+            .static_pad("src")
+            .ok_or_else(|| EngineError::Internal("a_delay has no src pad".into()))?;
+        src.set_offset(i64::from(delay_ms) * 1_000_000);
     }
     Ok(())
 }

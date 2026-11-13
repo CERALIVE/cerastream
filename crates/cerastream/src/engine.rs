@@ -400,6 +400,8 @@ pub(crate) struct Session {
     /// embedded plans mux audio without a runtime-driven switch, and `none` builds
     /// no audio at all. A session-owned actuator thread drives its `active-pad`.
     audio: Option<Arc<Mutex<ProgramAudioBranch>>>,
+    /// Serialize live delay writes with the network pad handler's late tail build.
+    audio_delay_ms: Arc<Mutex<i32>>,
     audio_stop: Arc<AtomicBool>,
     audio_thread: Option<JoinHandle<()>>,
     active_audio: Option<String>,
@@ -542,6 +544,7 @@ impl Session {
             produced: Arc::new(AtomicU64::new(0)),
             origin: Instant::now(),
             audio: None,
+            audio_delay_ms: Arc::new(Mutex::new(0)),
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
             active_audio: None,
@@ -1199,6 +1202,10 @@ mod output_route_tests;
 #[cfg(test)]
 #[path = "engine/tests/audio_mix_wire.rs"]
 mod audio_mix_wire_tests;
+
+#[cfg(test)]
+#[path = "engine/tests/audio_delay.rs"]
+mod audio_delay_tests;
 
 #[cfg(test)]
 #[path = "engine/tests/session_switch.rs"]

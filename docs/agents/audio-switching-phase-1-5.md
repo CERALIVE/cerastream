@@ -15,9 +15,16 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
   `"audio"`); absent on legacy emitters. `switch-audio` emits `Some(Audio)`;
   `switch-input` emits `None` (behavior unchanged).
 - **`reload-config.audio.delay_ms`** (additive): live A/V-sync delay on `Role::AudioDelay`
-  (`identity name=a_delay`), applied as `ts-offset = ms × 1_000_000` ns. Clamped to
-  `AUDIO_DELAY_MAX_MS` (2000 ms). No-op on the generic test-pattern path (no `a_delay`
-  element).
+  (`identity name=a_delay`), applied as a source-pad running-time offset of
+  `ms × 1_000_000` ns. Clamped to
+  `AUDIO_DELAY_MAX_MS` (2000 ms). No-op on a graph without an `a_delay`
+  element. A live raise leaves an audio gap equal to the difference; lowering
+  drops the difference. Device, silence and embedded network audio use this
+  delay; a late network audio pad and a session rebuild retain the last live
+  value. Previously the unsynchronized identity's `ts-offset` moved no audio,
+  so an existing nonzero saved delay starts shifting audio with this fix.
+  Verified with synthetic live sources only; physical capture and board checks
+  remain owed.
 - **`get-capabilities.audio_live_switch`** flag: `Some(true)` when the audio switcher is
   present. CeraUI gates live-audio UI on this flag (G2 guardrail — never on version string).
 - **A/V-sync harness** (`crates/cerastream-core/tests/avsync_audio_switch.rs`): three tests

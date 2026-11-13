@@ -133,9 +133,26 @@ impl Engine {
             }
             if let Some(delay_ms) = audio.delay_ms.as_mut() {
                 let clamped = clamp_audio_delay_ms(*delay_ms);
-                let inner = self.inner.lock();
+                let mut inner = self.inner.lock();
                 if let Some(session) = inner.session.as_ref() {
+                    let mut current_delay = session.audio_delay_ms.lock();
                     set_audio_delay(&session.pipeline, clamped)?;
+                    let signed = i32::try_from(clamped).map_err(|error| {
+                        EngineError::Internal(format!("clamped audio delay: {error}"))
+                    })?;
+                    *current_delay = signed;
+                    drop(current_delay);
+                    let super::Inner {
+                        current_params,
+                        intent,
+                        ..
+                    } = &mut *inner;
+                    for saved in [current_params.as_mut(), intent.intended.as_mut()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        saved.audio.get_or_insert_with(Default::default).delay_ms = Some(signed);
+                    }
                 }
                 *delay_ms = clamped;
             }

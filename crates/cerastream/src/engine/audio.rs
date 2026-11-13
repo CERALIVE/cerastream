@@ -23,6 +23,7 @@ use cerastream_core::graph::{properties::apply_properties, AudioCodec, ElementSp
 use cerastream_core::sources::{spec::audio_capture_source, AlsaPcmSpec, DeviceRegistry};
 use cerastream_core::switching::{DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS};
 use cerastream_ipc::error::EngineError;
+use cerastream_ipc::messages::{clamp_audio_delay_ms_signed, AudioConfig};
 
 use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 
@@ -38,17 +39,22 @@ pub(crate) use preflight::{audio_device_unavailable, probe_audio_open};
 /// actuator names it on failover).
 pub(crate) const AUDIO_SILENCE_LEG_ID: &str = "silence";
 
+pub(super) fn initial_audio_delay_ms(audio: Option<&AudioConfig>) -> i32 {
+    clamp_audio_delay_ms_signed(audio.and_then(|audio| audio.delay_ms).unwrap_or(0))
+}
+
 const OPAQUE_REBUILD_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const PIPEWIRE_BRIDGE_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 const PIPEWIRE_BRIDGE_CHANNEL: &str = "cerastream-program-audio";
 
-type AudioSourceFactory = dyn Fn(&ElementSpec) -> Result<gst::Element, EngineError> + Send + Sync;
+pub(super) type AudioSourceFactory =
+    dyn Fn(&ElementSpec) -> Result<gst::Element, EngineError> + Send + Sync;
 
-struct DeviceAudioAttach<'a> {
-    device_id: &'a str,
-    device: &'a ResolvedAudioDevice,
-    branch: &'a NetworkAudioBranch,
-    delay_ms: i32,
+pub(super) struct DeviceAudioAttach<'a> {
+    pub(super) device_id: &'a str,
+    pub(super) device: &'a ResolvedAudioDevice,
+    pub(super) branch: &'a NetworkAudioBranch,
+    pub(super) delay_ms: i32,
 }
 
 /// One persisted selection resolved onto the backend target used for this open.
@@ -643,7 +649,7 @@ fn pipewire_program_source() -> Result<gst::Element, EngineError> {
     Ok(source)
 }
 
-fn attach_device_audio_with_factory(
+pub(super) fn attach_device_audio_with_factory(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
     attach: DeviceAudioAttach<'_>,

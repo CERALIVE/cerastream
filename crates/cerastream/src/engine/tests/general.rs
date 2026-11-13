@@ -2162,14 +2162,14 @@ fn audio_delay_sets_ts_offset_and_clamps_on_a_delay() {
     pipeline.add(&a_delay).expect("add a_delay");
 
     super::set_audio_delay(&pipeline, 120).expect("audio delay");
-    assert_eq!(a_delay.property::<i64>("ts-offset"), 120 * 1_000_000);
+    assert_eq!(a_delay.static_pad("src").unwrap().offset(), 120 * 1_000_000);
 
     let max = cerastream_ipc::constants::AUDIO_DELAY_MAX_MS;
     let clamped = super::clamp_audio_delay_ms(max + 5_000);
     assert_eq!(clamped, max);
     super::set_audio_delay(&pipeline, clamped).expect("audio delay");
     assert_eq!(
-        a_delay.property::<i64>("ts-offset"),
+        a_delay.static_pad("src").unwrap().offset(),
         i64::from(max) * 1_000_000
     );
 }
@@ -2336,7 +2336,10 @@ fn program_audio_device_branch_muxes_device_and_silence_legs() {
     let a_delay = pipeline
         .by_name(super::AUDIO_DELAY_ELEMENT)
         .expect("a_delay identity present on the program pipeline");
-    assert_eq!(a_delay.property::<i64>("ts-offset"), -120 * 1_000_000);
+    assert_eq!(
+        a_delay.static_pad("src").unwrap().offset(),
+        -120 * 1_000_000
+    );
 
     // switch-audio drives device⇄silence by id; an unknown id is typed.
     assert_eq!(branch.set_active_by_id("silence").unwrap(), "silence");
@@ -2475,7 +2478,7 @@ fn every_program_audio_shape_carries_the_meter_level_tap() {
                     .expect("audiotestsrc");
                 pipeline.add(&src).expect("add fake ingest audio source");
                 let src_pad = src.static_pad("src").expect("audiotestsrc src pad");
-                super::attach_embedded_audio(&pipeline, &mux, &enc, &src_pad)
+                super::attach_embedded_audio(&pipeline, &mux, &enc, &src_pad, 0)
                     .map(|_| ())
                     .expect("embedded branch builds");
             }
@@ -2603,7 +2606,7 @@ fn embedded_audio_pad_links_into_mpegtsmux_request_pad() {
         encoder: "opusenc",
         parser: "opusparse",
     };
-    let mux_sink = super::attach_embedded_audio(&pipeline, &mux, &branch, &audio_pad)
+    let mux_sink = super::attach_embedded_audio(&pipeline, &mux, &branch, &audio_pad, 0)
         .expect("embedded audio splices into the mux");
 
     assert_eq!(
@@ -2722,7 +2725,10 @@ fn audio_delay_signed_sets_ts_offset_and_clamps() {
     pipeline.add(&a_delay).expect("add a_delay");
 
     super::set_audio_delay_signed(&pipeline, -120).expect("signed delay");
-    assert_eq!(a_delay.property::<i64>("ts-offset"), -120 * 1_000_000);
+    assert_eq!(
+        a_delay.static_pad("src").unwrap().offset(),
+        -120 * 1_000_000
+    );
 
     let max = i32::try_from(cerastream_ipc::constants::AUDIO_DELAY_MAX_MS).unwrap();
 
@@ -2730,7 +2736,7 @@ fn audio_delay_signed_sets_ts_offset_and_clamps() {
     assert_eq!(over, max);
     super::set_audio_delay_signed(&pipeline, over).expect("signed delay");
     assert_eq!(
-        a_delay.property::<i64>("ts-offset"),
+        a_delay.static_pad("src").unwrap().offset(),
         i64::from(max) * 1_000_000
     );
 

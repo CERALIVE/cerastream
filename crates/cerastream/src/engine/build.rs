@@ -23,15 +23,15 @@ use cerastream_core::preview::{splice_preview, PreviewLeg};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::ActiveEncode;
-use cerastream_ipc::messages::{clamp_audio_delay_ms_signed, AudioConfig, StartParams};
+use cerastream_ipc::messages::{AudioConfig, StartParams};
 use cerastream_transport::reconnect::ReconnectEpisode;
 
 use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
 
 use super::audio::{
     attach_device_audio, attach_lost_device_audio, attach_silence_audio, audio_device_unavailable,
-    probe_audio_open, resolve_audio_device, ProgramAudioBranch, ResolvedAudioDevice,
-    AUDIO_SILENCE_LEG_ID,
+    initial_audio_delay_ms, probe_audio_open, resolve_audio_device, ProgramAudioBranch,
+    ResolvedAudioDevice, AUDIO_SILENCE_LEG_ID,
 };
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::resolve::active_capture_kind;
@@ -244,6 +244,7 @@ impl Engine {
         // statically for a compressed capture, resolved asynchronously for a
         // network leg, absent for a raw capture.
         let input_codec: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let audio_delay_ms = Arc::new(Mutex::new(initial_audio_delay_ms(params.audio.as_ref())));
 
         let mut tail = match params.composition.as_ref() {
             Some(composition) => {
@@ -344,6 +345,7 @@ impl Engine {
                     &caps,
                     legs.len(),
                     audio_branch,
+                    Arc::clone(&audio_delay_ms),
                     Some(codec_cell),
                     self.plan,
                 ) {
@@ -513,6 +515,7 @@ impl Engine {
             produced,
             origin: self.origin,
             audio,
+            audio_delay_ms,
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
             active_audio,
@@ -613,7 +616,7 @@ impl Engine {
                 "audio-device-unavailable: audio.mode=device requires an audio.device".to_string(),
             )
         })?;
-        let delay_ms = clamp_audio_delay_ms_signed(audio.and_then(|a| a.delay_ms).unwrap_or(0));
+        let delay_ms = initial_audio_delay_ms(audio);
         let enc = resolve_network_audio_branch(audio);
         match plan {
             AudioPlan::Disabled | AudioPlan::NetworkEmbedded => Ok((None, None)),

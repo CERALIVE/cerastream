@@ -1,0 +1,477 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use cerastream_core::config::AudioBackend;
+use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+use gst::prelude::*;
+use gstreamer as gst;
+
+use super::super::audio::{
+    attach_device_audio_with_factory, build_program_audio_tail, DeviceAudioAttach,
+    ResolvedAudioDevice,
+};
+use super::super::network::{attach_embedded_audio, NetworkAudioBranch};
+use super::super::AUDIO_DELAY_ELEMENT;
+
+pub(super) struct PipelineStop(pub gst::Pipeline);
+
+impl Drop for PipelineStop {
+    fn drop(&mut self) {
+        self.0.set_state(gst::State::Null).unwrap();
+    }
+}
+
+pub(super) fn make(factory: &str) -> gst::Element {
+    gst::ElementFactory::make(factory).build().unwrap()
+}
+
+pub(super) fn live_source() -> gst::Element {
+    let source = make("audiotestsrc");
+    source.set_property("is-live", true);
+    source.set_property_from_str("wave", "ticks");
+    source.set_property("samplesperbuffer", 960i32);
+    source
+}
+
+pub(super) struct Harness {
+    pub pipeline: gst::Pipeline,
+    observer: Observer,
+    _stop: PipelineStop,
+}
+
+impl Harness {
+    pub fn tail() -> Self {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let mux = make("mpegtsmux");
+        let sink = make("fakesink");
+        sink.set_property("sync", false);
+        let source = live_source();
+        pipeline.add_many([&mux, &sink, &source]).unwrap();
+        mux.link(&sink).unwrap();
+        let audio = make("opusenc");
+        let parse = make("opusparse");
+        let pad = build_program_audio_tail(&pipeline, &mux, &source, &audio, &parse).unwrap();
+        let observer = Observer::new(&pipeline, &pad);
+        Self {
+            _stop: PipelineStop(pipeline.clone()),
+            pipeline,
+            observer,
+        }
+    }
+
+    pub fn embedded(delay: i32) -> Self {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let mux = make("mpegtsmux");
+        let sink = make("fakesink");
+        sink.set_property("sync", false);
+        let source = live_source();
+        pipeline.add_many([&mux, &sink, &source]).unwrap();
+        mux.link(&sink).unwrap();
+        let branch = NetworkAudioBranch {
+            encoder: "opusenc",
+            parser: "opusparse",
+        };
+        let pad = attach_embedded_audio(
+            &pipeline,
+            &mux,
+            &branch,
+            &source.static_pad("src").unwrap(),
+            delay,
+        )
+        .unwrap();
+        let observer = Observer::new(&pipeline, &pad);
+        Self {
+            _stop: PipelineStop(pipeline.clone()),
+            pipeline,
+            observer,
+        }
+    }
+
+    pub fn play(&self) {
+        self.pipeline.set_state(gst::State::Playing).unwrap();
+    }
+
+    pub fn wait_delay(&self, expected: i32, bound: Duration) {
+        self.observer.wait_delay(expected, bound);
+    }
+
+    pub fn drain(&self) {
+        while self.observer.samples.try_recv().is_ok() {}
+        while self.observer.segments.try_recv().is_ok() {}
+    }
+
+    pub fn wait_segment_delay(&self, expected: i32) {
+        let started = Instant::now();
+        let bound = Duration::from_secs(2);
+        self.observer
+            .segments
+            .recv_timeout(bound)
+            .expect("new mux audio segment after live delay write");
+        self.wait_delay(expected, bound.saturating_sub(started.elapsed()));
+    }
+
+    pub fn assert_no_error(&self) {
+        assert!(
+            self.pipeline
+                .bus()
+                .unwrap()
+                .pop_filtered(&[gst::MessageType::Error])
+                .is_none(),
+            "live delay must not post a bus error"
+        );
+    }
+}
+
+pub(super) fn audio_mux_pad(pipeline: &gst::Pipeline) -> gst::Pad {
+    let delay = pipeline
+        .by_name(AUDIO_DELAY_ELEMENT)
+        .expect("audio delay anchor");
+    let encoder = delay
+        .static_pad("src")
+        .unwrap()
+        .peer()
+        .unwrap()
+        .parent_element()
+        .unwrap();
+    let parser = encoder
+        .static_pad("src")
+        .unwrap()
+        .peer()
+        .unwrap()
+        .parent_element()
+        .unwrap();
+    parser.static_pad("src").unwrap().peer().unwrap()
+}
+
+fn running_time(pad: &gst::Pad) -> u64 {
+    let event = pad
+        .sticky_event::<gst::event::Segment>(0)
+        .expect("sticky segment");
+    let segment = event.segment().downcast_ref::<gst::ClockTime>().unwrap();
+    segment
+        .to_running_time(gst::ClockTime::from_seconds(5))
+        .unwrap()
+        .nseconds()
+}
+
+pub(super) struct Observer {
+    samples: mpsc::Receiver<i64>,
+    segments: mpsc::Receiver<()>,
+    pad: gst::Pad,
+    probe: Option<gst::PadProbeId>,
+}
+
+impl Observer {
+    pub fn new(pipeline: &gst::Pipeline, mux_pad: &gst::Pad) -> Self {
+        let delay = pipeline
+            .by_name(AUDIO_DELAY_ELEMENT)
+            .expect("audio delay anchor");
+        let input = delay.static_pad("sink").unwrap();
+        let (tx, samples) = mpsc::channel();
+        let (segment_tx, segments) = mpsc::channel();
+        let probe = mux_pad.add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |pad, info| {
+                if let Some(event) = info.event() {
+                    if matches!(event.view(), gst::EventView::Segment(..))
+                        && segment_tx.send(()).is_err()
+                    {
+                        return gst::PadProbeReturn::Remove;
+                    }
+                    return gst::PadProbeReturn::Ok;
+                }
+                let measured = i64::try_from(running_time(pad)).unwrap()
+                    - i64::try_from(running_time(&input)).unwrap();
+                if tx.send(measured).is_err() {
+                    return gst::PadProbeReturn::Remove;
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+        Self {
+            samples,
+            segments,
+            pad: mux_pad.clone(),
+            probe,
+        }
+    }
+
+    pub fn next_delay(&self, bound: Duration) -> i64 {
+        self.samples
+            .recv_timeout(bound)
+            .expect("audio buffer at mux within bound")
+    }
+
+    pub fn wait_delay(&self, expected: i32, bound: Duration) {
+        let deadline = Instant::now() + bound;
+        let mut measured = self.next_delay(bound);
+        while measured.abs_diff(i64::from(expected) * 1_000_000) > 1_000_000 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match self.samples.recv_timeout(remaining) {
+                Ok(next) => measured = next,
+                Err(_) => break,
+            }
+        }
+        assert_delay(measured, expected);
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        if let Some(probe) = self.probe.take() {
+            self.pad.remove_probe(probe);
+        }
+    }
+}
+
+pub(super) fn assert_delay(measured: i64, expected: i32) {
+    eprintln!("audio_delay requested={expected}ms measured={measured}ns");
+    assert!(
+        measured.abs_diff(i64::from(expected) * 1_000_000) <= 1_000_000,
+        "requested {expected}ms, measured {measured}ns"
+    );
+}
+
+pub(super) struct Capture {
+    pub first_audio_minus_video_ms: f64,
+    pub interior_tick_ms: f64,
+    pub video_packets: usize,
+}
+
+struct CaptureFile(PathBuf);
+
+impl Drop for CaptureFile {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).unwrap();
+    }
+}
+
+pub(super) fn capture(delay: i32, live_delay: Option<u32>) -> Capture {
+    gst::init().unwrap();
+    let path = std::env::temp_dir().join(format!("audio-delay-{}-{delay}.ts", std::process::id()));
+    std::fs::File::create(&path).unwrap();
+    let _file = CaptureFile(path.clone());
+    let pipeline = gst::Pipeline::new();
+    let _stop = PipelineStop(pipeline.clone());
+    let mux = make("mpegtsmux");
+    let sink = make("filesink");
+    sink.set_property("location", path.to_str().unwrap());
+    sink.set_property("sync", false);
+    pipeline.add_many([&mux, &sink]).unwrap();
+    mux.link(&sink).unwrap();
+    let video = make("videotestsrc");
+    video.set_property("is-live", true);
+    video.set_property("num-buffers", 120i32);
+    let caps = make("capsfilter");
+    caps.set_property(
+        "caps",
+        "video/x-raw,format=I420,width=320,height=180,framerate=30/1"
+            .parse::<gst::Caps>()
+            .unwrap(),
+    );
+    let encoder = make("x264enc");
+    encoder.set_property("name", "venc_kbps");
+    encoder.set_property_from_str("tune", "zerolatency");
+    encoder.set_property_from_str("speed-preset", "ultrafast");
+    let parser = make("h264parse");
+    let queue = make("queue");
+    pipeline
+        .add_many([&video, &caps, &encoder, &parser, &queue])
+        .unwrap();
+    gst::Element::link_many([&video, &caps, &encoder, &parser, &queue, &mux]).unwrap();
+
+    let source = live_source();
+    let (change_tx, change_rx) = mpsc::channel();
+    source
+        .static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if info.buffer().unwrap().pts().unwrap() >= gst::ClockTime::from_mseconds(1500) {
+                if change_tx.send(()).is_err() {
+                    return gst::PadProbeReturn::Remove;
+                }
+                return gst::PadProbeReturn::Remove;
+            }
+            gst::PadProbeReturn::Ok
+        });
+    let stop_pipeline = pipeline.downgrade();
+    // End on the source's 4 s timestamp, before the silence companion can extend it.
+    source
+        .static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if info.buffer().unwrap().pts().unwrap() >= gst::ClockTime::from_seconds(4) {
+                let pipeline = stop_pipeline.upgrade().unwrap();
+                pipeline.call_async(|p| {
+                    p.send_event(gst::event::Eos::new());
+                });
+                return gst::PadProbeReturn::Remove;
+            }
+            gst::PadProbeReturn::Ok
+        });
+    let device = ResolvedAudioDevice::new(AudioBackend::Alsa, "synthetic", "synthetic");
+    let branch = NetworkAudioBranch {
+        encoder: "opusenc",
+        parser: "opusparse",
+    };
+    let injected = source;
+    let _audio = attach_device_audio_with_factory(
+        &pipeline,
+        &mux,
+        DeviceAudioAttach {
+            device_id: "synthetic",
+            device: &device,
+            branch: &branch,
+            delay_ms: delay,
+        },
+        Arc::new(move |_| Ok(injected.clone())),
+    )
+    .unwrap();
+    let engine = super::engine_for_pipeline(&pipeline, super::params("test", delay));
+    pipeline.set_state(gst::State::Playing).unwrap();
+    if let Some(delay) = live_delay {
+        change_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("source reached live update point");
+        engine.reload_config_impl(super::reload(delay)).unwrap();
+    }
+    let message = pipeline
+        .bus()
+        .unwrap()
+        .timed_pop_filtered(
+            gst::ClockTime::from_seconds(10),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        )
+        .expect("4 s capture completes");
+    assert!(
+        matches!(message.view(), gst::MessageView::Eos(..)),
+        "{message:?}"
+    );
+    pipeline.set_state(gst::State::Null).unwrap();
+    probe_capture(&path)
+}
+
+fn probe_capture(path: &Path) -> Capture {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-show_packets", "-of", "json"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packets = data["packets"].as_array().unwrap();
+    let times = |kind| {
+        packets
+            .iter()
+            .filter(|p| p["codec_type"] == kind)
+            .map(|p| p["pts_time"].as_str().unwrap().parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let video = times("video");
+    let audio = times("audio");
+    let decoded = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(decoded.status.success(), "{:?}", decoded.stderr);
+    // The tick near 2 s is clear of codec priming and either signed start cut.
+    let samples: Vec<i16> = decoded
+        .stdout
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|s| i16::from_le_bytes([s[0], s[1]]))
+        .collect();
+    let index = (72_000..samples.len())
+        .find(|&i| samples[i].unsigned_abs() > 6_000)
+        .expect("decoded interior tick");
+    let frames_output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_frames",
+            "-show_entries",
+            "frame=pts_time,nb_samples",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(frames_output.status.success());
+    let frames: serde_json::Value = serde_json::from_slice(&frames_output.stdout).unwrap();
+    let mut cursor = 0;
+    let tick_time = frames["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|frame| {
+            let count = usize::try_from(frame["nb_samples"].as_u64().unwrap()).unwrap();
+            let local = index.checked_sub(cursor);
+            cursor += count;
+            local.filter(|&local| local < count).map(|local| {
+                frame["pts_time"].as_str().unwrap().parse::<f64>().unwrap()
+                    + f64::from(u32::try_from(local).unwrap()) / 48_000.0
+            })
+        })
+        .expect("decoded tick frame timestamp");
+    Capture {
+        first_audio_minus_video_ms: (audio[0] - video[0]) * 1_000.0,
+        interior_tick_ms: (tick_time - video[0]) * 1_000.0,
+        video_packets: video.len(),
+    }
+}
+
+pub(super) struct NoopTransport;
+impl Transport for NoopTransport {
+    fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
+        Ok(())
+    }
+    fn send(&self, bytes: &[u8]) -> Result<usize, TransportError> {
+        Ok(bytes.len())
+    }
+    fn stats(&self) -> Result<TransportStats, TransportError> {
+        Ok(TransportStats::default())
+    }
+    fn stop(&self) {}
+}
+
+pub(super) struct SrtReceiver {
+    pub port: u16,
+    _stop: PipelineStop,
+}
+
+impl SrtReceiver {
+    pub fn new() -> Self {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+        let pipeline = gst::Pipeline::new();
+        let source = make("srtsrc");
+        source.set_property("uri", format!("srt://127.0.0.1:{port}?mode=listener"));
+        source.set_property("wait-for-connection", false);
+        source.set_property("keep-listening", true);
+        let sink = make("fakesink");
+        sink.set_property("sync", false);
+        pipeline.add_many([&source, &sink]).unwrap();
+        source.link(&sink).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        Self {
+            port,
+            _stop: PipelineStop(pipeline),
+        }
+    }
+}
