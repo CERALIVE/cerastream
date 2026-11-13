@@ -183,22 +183,36 @@ cargo nextest run -p cerastream-hal       # chains, resolver, profiles, qualific
 cargo nextest run -p cerastream --test platform_branch_ratchet
 cargo test -p cerastream-core graph::device_selection
 cargo clippy --workspace --all-targets -- -D warnings
-tests/hw-smoke.sh <platform>              # on the board (exit 77 elsewhere)
-bash tests/boot-parity.sh                 # on the board
+tests/hw-smoke.sh <platform>              # generic runs here; others exit 77 off their board
+bash tests/boot-parity.sh                 # on the board, after cargo build
 ```
+
+`tests/boot-parity.sh` uses `target/release/cerastream` or
+`target/debug/cerastream`, or the binary named by `BOOT_PARITY_BIN`. Its
+stream checks need a working stream start, so a dev host isn't proof.
 
 ## Checking device strings without a stream
 
-`cerastream dump-pipeline` prints the launch string `graph::build` selects for a
-platform, source and codec, without starting a stream. Use it to compare device
-defaults before and after a change:
+`cerastream dump-pipeline` prints the element list `graph::build` selects for a
+platform, source and codec, without starting a stream or probing devices. Use it
+to compare a build before and after a change. From a checkout:
 
 ```bash
-cerastream dump-pipeline --platform rk3588 --source hdmi --codec h265 > before.txt
+cargo run -q -p cerastream -- dump-pipeline --platform rk3588 --source test_pattern --codec h265 > before.txt
 # apply the change, rebuild
-cerastream dump-pipeline --platform rk3588 --source hdmi --codec h265 > after.txt
-diff before.txt after.txt   # empty means the device strings didn't move
+cargo run -q -p cerastream -- dump-pipeline --platform rk3588 --source test_pattern --codec h265 > after.txt
+diff before.txt after.txt   # empty means the build didn't move
 ```
+
+On a device the installed binary takes the same arguments
+(`cerastream dump-pipeline ...`).
+
+RK3588 capture sources (`hdmi`, `usb_mjpeg`, `libuvc_h264`, `libuvc_h265`) have
+no fixed device default, so without a probe they don't build: the command exits
+1, prints `does not build` on stderr and writes nothing to stdout. That's true on
+the board too, so an empty diff of two failed runs proves nothing. On RK3588 use
+`test_pattern`, `rtmp_localhost` or `srt_port_4000`, and check that both files
+are non-empty before you diff them.
 
 ## Identity detection [EXISTS]
 
