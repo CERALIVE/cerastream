@@ -361,6 +361,10 @@ impl Engine {
         let composition = self.composition_available(composition_backend_ready);
         let profile = cerastream_hal::profile(self.platform);
         let caps = profile.capabilities();
+        let encoders: Vec<_> = [profile.h265_encoder(), profile.h264_encoder()]
+            .into_iter()
+            .filter(|encoder| self.plan.provider(Slot::Encode(encoder.codec)).is_ok())
+            .collect();
         let source = if self.cfg.lock().platform.hardware.is_some() {
             "override"
         } else {
@@ -404,17 +408,17 @@ impl Engine {
                     ))
                     .to_owned(),
                 ),
-                codecs: vec![
-                    codec_str(profile.h265_encoder().codec).to_owned(),
-                    codec_str(profile.h264_encoder().codec).to_owned(),
-                ],
+                codecs: encoders
+                    .iter()
+                    .map(|encoder| codec_str(encoder.codec).to_owned())
+                    .collect(),
                 bitrate_range: BitrateRangeCaps {
                     min: caps.bitrate_range.min,
                     max: caps.bitrate_range.max,
                     unit: bitrate_unit_str(caps.bitrate_range.unit).to_owned(),
                 },
             },
-            encoders: [profile.h265_encoder(), profile.h264_encoder()]
+            encoders: encoders
                 .into_iter()
                 .map(|encoder| EncoderCapability {
                     codec: codec_str(encoder.codec).to_owned(),

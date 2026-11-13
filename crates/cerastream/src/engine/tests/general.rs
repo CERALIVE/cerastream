@@ -452,6 +452,31 @@ fn generic_h265_is_typed_reject_not_silent_h264() {
     }
 }
 
+#[tokio::test]
+async fn generic_capabilities_offer_only_h264_and_start_rejects_h265() {
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let caps = engine.get_capabilities().await.expect("get-capabilities");
+
+    assert!(!caps.platform.supports_h265, "supports_h265 == true");
+    assert_eq!(caps.encoder.codecs, ["h264"]);
+    assert_eq!(caps.encoders.len(), 1);
+    assert_eq!(caps.encoders[0].codec, "h264");
+
+    let mut params = race_start_params();
+    params.codec = Some(WireVideoCodec::H265);
+    let error = engine
+        .start(params)
+        .await
+        .expect_err("Generic refuses H.265");
+    assert!(
+        matches!(error, EngineError::ParamsInvalid(ref message)
+            if message.starts_with("codec-unsupported:")
+                && message.contains("generic")
+                && message.contains("h265")),
+        "expected typed codec-unsupported for Generic H.265, got {error:?}"
+    );
+}
+
 #[test]
 fn pipeline_reverse_map_resolves_aliases_and_typed_rejects_garbage() {
     for alias in ["", "test", "test_pattern", "generic_test_pattern"] {
@@ -1478,19 +1503,46 @@ async fn get_capabilities_emits_profiles_fec_and_latency_range() {
 #[test]
 fn encoder_capability_ladder_is_engine_owned_and_unmeasured_4k60_stays_untested() {
     let expected = [
-        (HardwareKind::Jetson, "3840x2160", "NV12"),
-        (HardwareKind::Rk3588, "3840x2160", "NV12"),
-        (HardwareKind::N100, "1920x1080", "NV12"),
-        (HardwareKind::Generic, "1920x1080", "I420"),
+        (
+            HardwareKind::Jetson,
+            "3840x2160",
+            "NV12",
+            &["h265", "h264"][..],
+        ),
+        (
+            HardwareKind::Rk3588,
+            "3840x2160",
+            "NV12",
+            &["h265", "h264"][..],
+        ),
+        (
+            HardwareKind::N100,
+            "1920x1080",
+            "NV12",
+            &["h265", "h264"][..],
+        ),
+        (HardwareKind::Generic, "1920x1080", "I420", &["h264"][..]),
     ];
 
-    for (hardware, max_resolution, format) in expected {
+    for (hardware, max_resolution, format, codecs) in expected {
         let engine = Engine::new(Config::default(), hardware);
         let caps = engine
             .capabilities_with_composition_for_test(false)
             .expect("get-capabilities");
 
-        assert_eq!(caps.encoders.len(), 2, "{hardware:?} codec ladder");
+        assert_eq!(
+            caps.encoders.len(),
+            codecs.len(),
+            "{hardware:?} codec ladder"
+        );
+        assert_eq!(
+            caps.encoders
+                .iter()
+                .map(|encoder| encoder.codec.as_str())
+                .collect::<Vec<_>>(),
+            codecs,
+            "{hardware:?} codec ladder"
+        );
         for encoder in caps.encoders {
             assert_eq!(encoder.max_resolution, max_resolution, "{hardware:?}");
             assert_eq!(encoder.max_framerate, 60, "{hardware:?}");

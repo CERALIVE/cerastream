@@ -7,24 +7,11 @@
       "unit": "kbps"
     },
     "codecs": [
-      "h265",
       "h264"
     ],
     "default_codec": "h264"
   },
   "encoders": [
-    {
-      "codec": "h265",
-      "formats": [
-        "I420"
-      ],
-      "gates": {
-        "4k60": "untested",
-        "reason": "board drill todo 36 pending"
-      },
-      "max_framerate": 60,
-      "max_resolution": "1920x1080"
-    },
     {
       "codec": "h264",
       "formats": [
@@ -57,7 +44,7 @@
     "hardware_kind": "generic",
     "max_resolution": "1920x1080",
     "source": "detected",
-    "supports_h265": true
+    "supports_h265": false
   },
   "profile_catalog_version": "1.0.0",
   "sources": [
