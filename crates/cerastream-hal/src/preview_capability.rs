@@ -138,6 +138,8 @@ pub struct PreviewCapsContract {
 pub struct PreviewEncoderSpec {
     /// GStreamer encoder factory name, e.g. `mpph264enc`.
     pub element: &'static str,
+    /// GStreamer scaler factory preparing the preview encoder's input.
+    pub scaler: &'static str,
     /// Codec produced by this element.
     pub codec: Codec,
     /// Runtime bitrate property, unit, and scale.

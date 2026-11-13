@@ -158,8 +158,5 @@ pub(crate) fn platform_video_encoder(ctx: &Ctx, with_dims: bool) -> ElementSpec 
 /// The elementary-stream parser that follows the video encoder — `h264parse`
 /// for H.264 (both software and hardware) and `h265parse` for H.265.
 pub(crate) fn video_parser(ctx: &Ctx) -> ElementSpec {
-    match ctx.video {
-        VideoCodec::X264 | VideoCodec::H264 => super::h264parse(),
-        VideoCodec::H265 => super::h265parse(),
-    }
+    ElementSpec::new(ctx.video.info().parser_factory).prop("config-interval", "-1")
 }

@@ -81,6 +81,8 @@ pub struct PreviewLegSpec {
     /// keyframe wait dominates preview time-to-first-frame.
     pub key_int_max: u32,
     pub encode: PreviewEncode,
+    /// Scaler factory supplied by the preview encoder's descriptor.
+    pub scaler: &'static str,
     /// Initial valve state: `true` drops everything (idle), the default.
     pub idle: bool,
     /// Whether the capture leg already hands the program encoder its native
@@ -97,6 +99,7 @@ impl Default for PreviewLegSpec {
             height: PREVIEW_HEIGHT,
             key_int_max: 15,
             encode: PreviewEncode::default(),
+            scaler: "videoscale",
             idle: true,
             program_input_is_encoder_native: false,
         }
@@ -192,11 +195,7 @@ pub fn splice_preview(spec: &mut GraphSpec, opts: &PreviewLegSpec) -> Result<(),
     spec.link(tee, valve);
     let queue = spec.push(leaky_queue(names::QUEUE));
     spec.link(valve, queue);
-    let transform_factory = match &opts.encode {
-        PreviewEncode::Hardware { .. } => "rgaconvert",
-        PreviewEncode::X264 { .. } => "videoscale",
-    };
-    let scale = spec.push(named(transform_factory, names::SCALE));
+    let scale = spec.push(named(opts.scaler, names::SCALE));
     spec.link(queue, scale);
     let caps = spec.push({
         let format = matches!(&opts.encode, PreviewEncode::Hardware { .. })

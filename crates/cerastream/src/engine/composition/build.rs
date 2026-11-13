@@ -178,8 +178,8 @@ fn secondary_source_overrides(
     let media_type = resolve_input_kind(CaptureIntent::Auto, device, requested, video)
         .ok()
         .and_then(|kind| match kind {
-            InputKind::UvcH265 { .. } => Some("video/x-h265"),
-            InputKind::UvcH264 { .. } => Some("video/x-h264"),
+            InputKind::UvcH265 { .. } => Some(VideoCodec::H265.info().media_type),
+            InputKind::UvcH264 { .. } => Some(VideoCodec::H264.info().media_type),
             InputKind::Mjpeg { .. } => Some("image/jpeg"),
             InputKind::HdmiV4l2 { .. } | InputKind::Camlink { .. } => Some("video/x-raw"),
             InputKind::RtmpLocalhost

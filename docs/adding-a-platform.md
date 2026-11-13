@@ -32,6 +32,21 @@ selected Encode provider, with forced x264 using generic H.264. Pixel-path
 reporting reads the plan's sealed policy. The engine's default codec remains
 unchanged and is checked against every platform chain's declared default.
 
+[EXISTS] `crates/cerastream-core/src/graph/codec.rs` owns each video codec's parser
+factory, GStreamer media type and wire token through `VideoCodec::info()`.
+Encoder templates, passthrough assembly, GOP probes, declared network decode,
+capture reports and decoder sink caps consume that table. Platform additions
+reuse these identities; parser properties remain owned by their graph sites.
+Forced x264 produces the H.264 stream identity, while its encoder-probe CLI still
+uses the distinct `x264` request token.
+
+The optional `PreviewEncoderSpec` includes `scaler` alongside its encoder
+contract. The RK3588 profile supplies `rgaconvert`. The engine's
+`crates/cerastream/src/engine/preview_encode.rs` carries that value into core's
+`PreviewLegSpec.scaler`, so `crates/cerastream-core/src/preview/leg.rs` builds the
+named scaler without choosing a vendor. Software selection and software fallback
+keep `videoscale`. The standalone idle-preview normalization is unchanged.
+
 `PlatformPlan` is public in the HAL library; engine assembly now consumes its
 slot API without unused binary methods or lint suppression.
 `provider` returns the selected provider or the resolver's typed `Resolution`

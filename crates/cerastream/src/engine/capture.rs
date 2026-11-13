@@ -96,8 +96,8 @@ pub(crate) fn capture_input_codec_token(kind: &InputKind) -> Option<String> {
 
 pub(crate) fn decoder_codec_token(codec: DecoderCodec) -> &'static str {
     match codec {
-        DecoderCodec::H264 => "h264",
-        DecoderCodec::H265 => "h265",
+        DecoderCodec::H264 => VideoCodec::H264.info().wire_token,
+        DecoderCodec::H265 => VideoCodec::H265.info().wire_token,
         DecoderCodec::Mjpeg => "mjpeg",
     }
 }

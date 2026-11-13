@@ -18,7 +18,9 @@ pub(crate) mod n100;
 pub(crate) mod rk3588;
 
 use crate::graph::builder::{audio_encoder_element, Ctx, Seq};
-use crate::graph::spec::{AudioCodec, ElementSpec, Framerate, GraphSpec, Resolution, Role};
+use crate::graph::spec::{
+    AudioCodec, ElementSpec, Framerate, GraphSpec, Resolution, Role, VideoCodec,
+};
 use crate::sources::spec::audio_capture_source;
 
 // --- shared element constructors -------------------------------------------
@@ -62,11 +64,11 @@ pub(crate) fn drop_identity() -> ElementSpec {
 }
 
 pub(crate) fn h264parse() -> ElementSpec {
-    ElementSpec::new("h264parse").prop("config-interval", "-1")
+    ElementSpec::new(VideoCodec::H264.info().parser_factory).prop("config-interval", "-1")
 }
 
 pub(crate) fn h265parse() -> ElementSpec {
-    ElementSpec::new("h265parse").prop("config-interval", "-1")
+    ElementSpec::new(VideoCodec::H265.info().parser_factory).prop("config-interval", "-1")
 }
 
 pub(crate) fn aac_decoder() -> ElementSpec {
@@ -115,7 +117,7 @@ pub(crate) fn h264_caps(
     if res.is_none() && fps.is_none() {
         return None;
     }
-    let mut caps = String::from("video/x-h264");
+    let mut caps = String::from(VideoCodec::H264.info().media_type);
     if let Some(res) = res {
         let (w, h) = res.dims();
         caps.push_str(&format!(",width={w},height={h}"));
@@ -135,7 +137,7 @@ pub(crate) fn h265_caps(res: Option<Resolution>, fps: Option<Framerate>) -> Opti
     if res.is_none() && fps.is_none() {
         return None;
     }
-    let mut caps = String::from("video/x-h265");
+    let mut caps = String::from(VideoCodec::H265.info().media_type);
     if let Some(res) = res {
         let (w, h) = res.dims();
         caps.push_str(&format!(",width={w},height={h}"));

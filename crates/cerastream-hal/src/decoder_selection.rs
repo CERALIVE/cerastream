@@ -58,8 +58,8 @@ impl DecoderCodec {
     #[must_use]
     pub const fn sink_caps(self) -> &'static str {
         match self {
-            Self::H264 => "video/x-h264",
-            Self::H265 => "video/x-h265",
+            Self::H264 => cerastream_core::graph::VideoCodec::H264.info().media_type,
+            Self::H265 => cerastream_core::graph::VideoCodec::H265.info().media_type,
             Self::Mjpeg => "image/jpeg",
         }
     }

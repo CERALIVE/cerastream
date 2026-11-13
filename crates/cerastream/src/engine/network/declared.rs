@@ -1,4 +1,5 @@
 use super::super::{encode::make, platform_plan::PlatformPlan, probe::detect_decoders};
+use cerastream_core::graph::VideoCodec;
 use cerastream_hal::{select_decoder, DecoderCodec};
 use cerastream_ipc::error::EngineError;
 use gst::prelude::*;
@@ -17,8 +18,12 @@ fn plan_with(
         .structure(0)
         .ok_or_else(|| EngineError::ParamsInvalid("network input has no codec caps".into()))?;
     let (parser, codec) = match structure.name().as_str() {
-        "video/x-h264" => ("h264parse", DecoderCodec::H264),
-        "video/x-h265" => ("h265parse", DecoderCodec::H265),
+        name if name == VideoCodec::H264.info().media_type => {
+            (VideoCodec::H264.info().parser_factory, DecoderCodec::H264)
+        }
+        name if name == VideoCodec::H265.info().media_type => {
+            (VideoCodec::H265.info().parser_factory, DecoderCodec::H265)
+        }
         "image/jpeg" | "video/mjpeg" => ("jpegparse", DecoderCodec::Mjpeg),
         "audio/mpeg" if matches!(structure.get::<i32>("mpegversion"), Ok(2 | 4)) => {
             return Ok(("aacparse", "avdec_aac".into()));

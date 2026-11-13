@@ -13,6 +13,7 @@
 //! ceracoder magic element names.
 
 pub mod builder;
+pub mod codec;
 pub mod config_mapping;
 pub mod device_selection;
 pub mod error;
