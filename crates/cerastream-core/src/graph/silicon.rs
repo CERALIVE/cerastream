@@ -39,6 +39,7 @@ pub const RK3588_PIXEL_FACTORIES: &[&str] = &[
     "pipewiresrc",
     "audiotestsrc",
     "audioconvert",
+    "audiomixer",
     "audioresample",
     "audiorate",
     "audiochannelmix",

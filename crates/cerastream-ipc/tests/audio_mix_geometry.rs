@@ -113,7 +113,7 @@ fn audio_geometry_limits_and_feature_catalog_preserve_negotiation_tokens() {
     assert_eq!(COMPOSITION_RECT_MIN, 0.125);
     assert_eq!(AUDIO_MIX_FEATURE, "audio-mix");
     assert_eq!(COMPOSITION_GEOMETRY_FEATURE, "composition-geometry");
-    assert!(!ENGINE_FEATURES.contains(&"audio-mix"));
+    assert!(ENGINE_FEATURES.contains(&"audio-mix"));
     assert!(ENGINE_FEATURES.contains(&"composition-geometry"));
 }
 

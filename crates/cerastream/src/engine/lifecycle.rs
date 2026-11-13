@@ -77,15 +77,14 @@ impl Engine {
         params: StartParams,
         origin: StartOrigin,
     ) -> Result<StartResult, EngineError> {
-        if params
-            .audio
-            .as_ref()
-            .is_some_and(|audio| audio.inputs.is_some())
-        {
-            return Err(EngineError::ParamsInvalid(
-                "audio-mix-unsupported: audio inputs are not supported yet".to_string(),
-            ));
-        }
+        let is_network = super::capture::capture_intent_from_pipeline(&params.pipeline)
+            .is_ok_and(|intent| super::capture::network_leg(intent).is_some());
+        super::audio_mix::validate(params.audio.as_ref(), is_network)?;
+        super::audio_mix::validate_devices(
+            params.audio.as_ref(),
+            &self.device_registry_guard(),
+            origin,
+        )?;
         if let Some(composition) = &params.composition {
             super::composition::validate_geometry_support(composition)?;
         }
@@ -153,7 +152,8 @@ impl Engine {
         // ALSA releases and reserves the meter sidecar before program open
         // (ADR-0007); PipeWire deliberately leaves it running as a concurrent
         // consumer (ADR-0010). The coordinator owns that backend distinction.
-        if let Err(code) = self.audio_meter_begin_stream(&meter_mode_for(&params)) {
+        let meter_mode = meter_mode_for(&params);
+        if let Err(code) = self.audio_meter_begin_stream(&meter_mode) {
             return Err(fail_idle(self, EngineError::Internal(code.to_string())));
         }
         let mut session = match self.make_session(&params, audio_backend, origin) {
@@ -256,7 +256,14 @@ impl Engine {
             session
                 .audio
                 .as_ref()
-                .map(|branch| branch.lock().device().to_string()),
+                .map(|branch| branch.lock().device().to_string())
+                .or_else(|| {
+                    session
+                        .audio_mix
+                        .as_ref()
+                        .and(meter_mode.alsa_device())
+                        .map(str::to_string)
+                }),
         );
         self.audio_meter_confirm_stream(true);
 
@@ -488,6 +495,13 @@ impl Engine {
             let registry = self.device_registry();
             session.audio_thread = Some(thread::spawn(move || {
                 audio_actuator_loop(branch, registry, stop);
+            }));
+        }
+        if let Some(mix) = session.audio_mix.clone() {
+            let stop = Arc::clone(&session.audio_stop);
+            let registry = self.device_registry();
+            session.audio_thread = Some(thread::spawn(move || {
+                super::audio_mix::mix_actuator_loop(mix, registry, stop);
             }));
         }
 

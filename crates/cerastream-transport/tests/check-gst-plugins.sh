@@ -32,6 +32,8 @@ ELEMENTS=(
     "fallbackswitch|switching|required"
     "interaudiosrc|audio-bridge|required"
     "interaudiosink|audio-bridge|required"
+    "audiomixer|program-audio|required"
+    "volume|program-audio|required"
     "srtsrc|srt-ingest|optional"
     "x264enc|encode-video|optional"
     "nvv4l2h264enc|encode-video|optional"

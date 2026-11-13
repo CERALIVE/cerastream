@@ -361,6 +361,15 @@ impl Engine {
         readiness: impl Into<CompositionReadiness>,
         compatible: Option<&str>,
     ) -> Result<GetCapabilitiesResult, EngineError> {
+        self.capabilities_impl_with_audio_mix(readiness, compatible, super::audio_mix::available())
+    }
+
+    pub(super) fn capabilities_impl_with_audio_mix(
+        &self,
+        readiness: impl Into<CompositionReadiness>,
+        compatible: Option<&str>,
+        audio_mix_ready: bool,
+    ) -> Result<GetCapabilitiesResult, EngineError> {
         let readiness = readiness.into();
         let composition = self.composition_available(readiness.composition);
         let profile = cerastream_hal::profile(self.platform);
@@ -392,7 +401,13 @@ impl Engine {
             .map(super::audio_backend::backend_to_wire)
             .collect();
         Ok(GetCapabilitiesResult {
-            audio_mix: None,
+            audio_mix: audio_mix_ready.then_some(cerastream_ipc::messages::AudioMixCaps {
+                max_inputs: cerastream_ipc::constants::AUDIO_MIX_MAX_INPUTS,
+                max_tracks: cerastream_ipc::constants::AUDIO_MIX_MAX_TRACKS,
+                gain_db_min: cerastream_ipc::constants::AUDIO_GAIN_DB_MIN,
+                gain_db_max: cerastream_ipc::constants::AUDIO_GAIN_DB_MAX,
+                delay_ms_max: cerastream_ipc::constants::AUDIO_DELAY_MAX_MS,
+            }),
             platform: PlatformCaps {
                 supports_h265: caps.supports_h265,
                 hardware_accelerated: caps.hardware_accelerated,
@@ -474,13 +489,20 @@ impl Engine {
             ),
             preview: self.preview_capability_report(),
             network_embedded_audio: Some(true),
-            features: Some(advertised_features(
-                self.pipewire_capture_available(),
-                CompositionReadiness {
-                    composition,
-                    geometry: readiness.geometry,
-                },
-            )),
+            features: Some(
+                advertised_features(
+                    self.pipewire_capture_available(),
+                    CompositionReadiness {
+                        composition,
+                        geometry: readiness.geometry,
+                    },
+                )
+                .into_iter()
+                .filter(|feature| {
+                    audio_mix_ready || feature != cerastream_ipc::constants::AUDIO_MIX_FEATURE
+                })
+                .collect(),
+            ),
             pixel_paths: self.plan.sealed().then_some(PixelPaths::SiliconOnly),
         })
     }

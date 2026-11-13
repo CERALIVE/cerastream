@@ -14,23 +14,27 @@ with `COMPOSITION_RECT_MIN = 0.125`; mix constants declare four inputs and four
 tracks, and gain bounds of -60 to +12 dB. Existing six layout nicks stay exact;
 `custom` is additional.
 
-Engine mixing remains unsupported. Custom geometry is implemented at start and
-live; see [the geometry contract](../notes/composition-geometry.md).
+Start-time mixing is implemented for up to four inputs and four tracks; see
+[program audio](audio-switching-phase-1-5.md). Custom geometry is implemented at
+start and live; see [the geometry contract](../notes/composition-geometry.md).
 `set-audio-mix` takes input updates and returns fully applied input state when
 supported; today it returns ParamsInvalid `audio-mix-inactive`.
-A start with `audio.inputs`, even empty, returns ParamsInvalid
-`audio-mix-unsupported`. Invalid rectangles return ParamsInvalid with
+A start with empty `audio.inputs` returns ParamsInvalid `audio-mix-empty`.
+Mix validation rejects duplicate inputs, invalid or gapped tracks, gain or delay
+outside the capability bounds, a simultaneous device selection, disabled audio,
+and embedded audio without a network source. Unknown inputs keep the existing
+`cerastream.audio.device_not_found` error. Invalid rectangles return ParamsInvalid with
 `composition-rect-missing`, `composition-rect-unexpected` or
 `composition-rect-range` before applying properties.
 Malformed values such as `gain_db: "loud"` return typed
 `cerastream.params.invalid` (`-32602`) at dispatch decoding.
 `AUDIO_MIX_FEATURE = "audio-mix"` and
 `COMPOSITION_GEOMETRY_FEATURE = "composition-geometry"` are declared constants
-for negotiation. Only geometry joins `ENGINE_FEATURES`; it is advertised when
+for negotiation. Both join `ENGINE_FEATURES`; geometry is advertised when
 composition is available and a second trial finds both the compositor's `custom`
-layout nick and sink-pad `xpos`. Audio mix remains unadvertised and `audio_mix`
-is not emitted. The nine existing capability fixtures inject only composition
-readiness, so they do not gain the geometry token and remain byte-identical.
+layout nick and sink-pad `xpos`. Audio mix and its bounds are emitted only when
+both `audiomixer` and `volume` factories exist. The capability snapshots remove
+this host-dependent key and token before comparison; their bytes stay unchanged.
 The package version remains `2026.11.0`; schema `0.23.0` is unpublished.
 Consumers must wait for a versioned registry release before using these types.
 

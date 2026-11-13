@@ -472,14 +472,14 @@ impl Engine {
         // cost) until a WS consumer connects — the server flips `LegControl` then.
         self.attach_built_preview(&pipeline, preview_publisher);
 
-        let (audio, active_audio) = self.build_program_audio(
-            &pipeline,
-            &mux,
-            params.audio.as_ref(),
-            network_leg(intent).is_some(),
-            audio_backend,
+        let audio = self.build_session_audio(super::audio_mix::ProgramAudioBuild {
+            pipeline: &pipeline,
+            mux: &mux,
+            audio: params.audio.as_ref(),
+            is_network: network_leg(intent).is_some(),
+            backend: audio_backend,
             origin,
-        )?;
+        })?;
 
         preview_encode.report();
         let allocation_router = self.build_allocation_router(&pipeline, &encoder, &out_caps)?;
@@ -514,11 +514,12 @@ impl Engine {
             liveness,
             produced,
             origin: self.origin,
-            audio,
+            audio: audio.legacy,
+            audio_mix: audio.mix,
             audio_delay_ms,
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
-            active_audio,
+            active_audio: audio.active,
             input_codec,
             bounds: Arc::new(LiveBitrateBounds::new(BitrateBounds::new(
                 params.bitrate.min_bitrate,

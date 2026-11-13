@@ -39,7 +39,7 @@ test('audio mix constants stay reserved while geometry joins the feature catalog
 		bindings.AUDIO_MIX_FEATURE,
 		bindings.COMPOSITION_GEOMETRY_FEATURE,
 	]).toEqual([4, 4, -60, 12, 0.125, 'audio-mix', 'composition-geometry']);
-	expect([...bindings.ENGINE_FEATURES]).not.toContain('audio-mix');
+	expect([...bindings.ENGINE_FEATURES]).toContain('audio-mix');
 	expect([...bindings.ENGINE_FEATURES]).toContain('composition-geometry');
 });
 

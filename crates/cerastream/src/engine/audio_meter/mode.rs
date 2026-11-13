@@ -64,6 +64,9 @@ impl MeterMode {
 /// [`MeterMode::ModeNone`] and performs no handoff.
 pub(crate) fn meter_mode_for(params: &StartParams) -> MeterMode {
     let audio = params.audio.as_ref();
+    if let Some(mode) = super::super::audio_mix::mix_meter_mode(audio) {
+        return mode;
+    }
     let plan = resolve_audio_plan(
         audio.and_then(|a| a.mode),
         audio.and_then(|a| a.device.as_deref()),

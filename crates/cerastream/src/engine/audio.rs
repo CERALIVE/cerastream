@@ -105,7 +105,7 @@ pub(crate) fn resolve_audio_device(
     Ok(ResolvedAudioDevice::new(backend, selection, &target))
 }
 
-fn realize_audio_source(spec: &ElementSpec) -> Result<gst::Element, EngineError> {
+pub(super) fn realize_audio_source(spec: &ElementSpec) -> Result<gst::Element, EngineError> {
     let source = make_from_spec(spec)?;
     apply_properties(&source, spec).map_err(|error| {
         EngineError::Internal(format!("configure program audio source: {error}"))
@@ -150,6 +150,7 @@ pub(crate) struct ProgramAudioBranch {
     source_spec: ElementSpec,
     source: gst::Element,
     capture_bridge: Option<gst::Pipeline>,
+    bridge_channel: String,
     source_factory: Arc<AudioSourceFactory>,
     active: AudioLeg,
     rebuild_failure_log: Option<FailureLogLimiter>,
@@ -213,7 +214,7 @@ impl ProgramAudioBranch {
         self.device_pad.property::<bool>("is-healthy")
     }
 
-    fn device_present(&self, registry: &DeviceRegistry) -> bool {
+    pub(super) fn device_present(&self, registry: &DeviceRegistry) -> bool {
         match self.device.backend() {
             AudioBackend::Alsa => match AlsaPcmSpec::classify(self.device.selection()) {
                 AlsaPcmSpec::Card { card_id, .. } => registry.list().iter().any(|device| {
@@ -228,7 +229,7 @@ impl ProgramAudioBranch {
         }
     }
 
-    fn observed_healthy(&mut self, registry: &DeviceRegistry) -> bool {
+    pub(super) fn observed_healthy(&mut self, registry: &DeviceRegistry) -> bool {
         let present = self.device_present(registry);
         if self.device.backend() == AudioBackend::Pipewire {
             if let Some(target) = registry.pipewire_target(self.device.selection()) {
@@ -259,7 +260,7 @@ impl ProgramAudioBranch {
 
     /// Point `active-pad` at `leg` and record it (so reporting/`switch-audio`
     /// agree with the actuator).
-    fn select(&mut self, leg: AudioLeg) -> Result<(), EngineError> {
+    pub(super) fn select(&mut self, leg: AudioLeg) -> Result<(), EngineError> {
         let pad = match leg {
             AudioLeg::Device => &self.device_pad,
             AudioLeg::Silence => &self.silence_pad,
@@ -300,7 +301,7 @@ impl ProgramAudioBranch {
 
     /// Recreate the backend source, re-link it into the leg head, and sync its
     /// state — the explicit recovery a starved/errored source cannot do itself.
-    fn rebuild(&mut self) -> Result<(), EngineError> {
+    pub(super) fn rebuild(&mut self) -> Result<(), EngineError> {
         if self.device.backend() == AudioBackend::Pipewire {
             return self.rebuild_pipewire_bridge();
         }
@@ -335,6 +336,7 @@ impl ProgramAudioBranch {
             self.device.target(),
             &self.source_spec,
             Arc::clone(&self.source_factory),
+            &self.bridge_channel,
         )?;
         self.capture_bridge = Some(bridge);
         self.availability
@@ -342,7 +344,7 @@ impl ProgramAudioBranch {
         Ok(())
     }
 
-    fn report_rebuild_failure(&mut self, error: &EngineError, now: Instant) {
+    pub(super) fn report_rebuild_failure(&mut self, error: &EngineError, now: Instant) {
         let emit = self
             .rebuild_failure_log
             .as_mut()
@@ -350,6 +352,10 @@ impl ProgramAudioBranch {
         if emit {
             eprintln!("audio device rebuild failed: {error}");
         }
+    }
+
+    pub(super) fn output(&self) -> &gst::Element {
+        &self.switch
     }
 }
 
@@ -385,7 +391,21 @@ pub(crate) fn build_audio_leg_chain(
     switch: &gst::Element,
     priority: u32,
 ) -> Result<(gst::Element, gst::Pad), EngineError> {
+    build_audio_leg_chain_named(pipeline, switch, priority, None)
+}
+
+pub(super) fn build_audio_leg_chain_named(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    priority: u32,
+    name: Option<&str>,
+) -> Result<(gst::Element, gst::Pad), EngineError> {
     let convert = make("audioconvert")?;
+    if let Some(name) = name {
+        convert
+            .set_property_checked("name", name)
+            .map_err(property_error)?;
+    }
     let resample = make("audioresample")?;
     let capsfilter = make("capsfilter")?;
     let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS)
@@ -435,6 +455,7 @@ fn build_pipewire_capture_bridge(
     target: &str,
     source_spec: &ElementSpec,
     source_factory: Arc<AudioSourceFactory>,
+    channel: &str,
 ) -> Result<gst::Pipeline, EngineError> {
     let pipeline = gst::Pipeline::new();
     let source = source_factory(source_spec)?;
@@ -447,7 +468,7 @@ fn build_pipewire_capture_bridge(
         .set_property_checked("caps", &caps)
         .map_err(property_error)?;
     let sink = make("interaudiosink")?;
-    sink.set_property_checked("channel", PIPEWIRE_BRIDGE_CHANNEL)
+    sink.set_property_checked("channel", channel)
         .map_err(property_error)?;
     pipeline
         .add_many([&source, &convert, &resample, &capsfilter, &sink])
@@ -490,11 +511,34 @@ pub(crate) fn build_program_audio_tail(
     encoder: &gst::Element,
     parser: &gst::Element,
 ) -> Result<gst::Pad, EngineError> {
+    build_program_audio_tail_named(
+        pipeline,
+        mux,
+        head,
+        encoder,
+        parser,
+        PROGRAM_LEVEL_ELEMENT,
+        AUDIO_DELAY_ELEMENT,
+    )
+}
+
+pub(super) fn build_program_audio_tail_named(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    head: &gst::Element,
+    encoder: &gst::Element,
+    parser: &gst::Element,
+    level_name: &str,
+    delay_name: &str,
+) -> Result<gst::Pad, EngineError> {
     let queue = make("queue")?;
     let level = make_program_level()?;
+    level
+        .set_property_checked("name", level_name)
+        .map_err(property_error)?;
     let a_delay = make("identity")?;
     a_delay
-        .set_property_checked("name", AUDIO_DELAY_ELEMENT)
+        .set_property_checked("name", delay_name)
         .map_err(property_error)?;
     for e in [&queue, &level, &a_delay, encoder, parser] {
         pipeline
@@ -641,10 +685,10 @@ pub(crate) fn attach_lost_device_audio(
     )
 }
 
-fn pipewire_program_source() -> Result<gst::Element, EngineError> {
+fn pipewire_program_source(channel: &str) -> Result<gst::Element, EngineError> {
     let source = make("interaudiosrc")?;
     source
-        .set_property_checked("channel", PIPEWIRE_BRIDGE_CHANNEL)
+        .set_property_checked("channel", channel)
         .map_err(property_error)?;
     Ok(source)
 }
@@ -666,6 +710,27 @@ fn attach_device_audio_initial(
     initially_lost: bool,
 ) -> Result<ProgramAudioBranch, EngineError> {
     let (encoder, parser) = make_audio_encode_pair(attach.branch)?;
+    let branch = build_device_audio_source(
+        pipeline,
+        attach.device_id,
+        attach.device,
+        source_factory,
+        initially_lost,
+        PIPEWIRE_BRIDGE_CHANNEL,
+    )?;
+    build_program_audio_tail(pipeline, mux, branch.output(), &encoder, &parser)?;
+    set_audio_delay_signed(pipeline, attach.delay_ms)?;
+    Ok(branch)
+}
+
+pub(super) fn build_device_audio_source(
+    pipeline: &gst::Pipeline,
+    device_id: &str,
+    device: &ResolvedAudioDevice,
+    source_factory: Arc<AudioSourceFactory>,
+    initially_lost: bool,
+    channel: &str,
+) -> Result<ProgramAudioBranch, EngineError> {
     let switch = make("fallbackswitch")?;
     switch
         .set_property_checked("auto-switch", false)
@@ -677,27 +742,27 @@ fn attach_device_audio_initial(
         .add(&switch)
         .map_err(|e| EngineError::Internal(format!("add audio fallbackswitch: {e}")))?;
 
-    let source_spec = program_audio_source_spec(attach.device.backend(), attach.device.target());
+    let source_spec = program_audio_source_spec(device.backend(), device.target());
     let (source, capture_bridge) = if initially_lost {
-        let source = match attach.device.backend() {
+        let source = match device.backend() {
             AudioBackend::Alsa => make_silence_source()?,
-            AudioBackend::Pipewire => pipewire_program_source()?,
+            AudioBackend::Pipewire => pipewire_program_source(channel)?,
         };
         (source, None)
     } else {
-        match attach.device.backend() {
+        match device.backend() {
             AudioBackend::Alsa => (
-                source_factory(&source_spec).map_err(|_| {
-                    audio_device_unavailable(attach.device.backend(), attach.device.selection())
-                })?,
+                source_factory(&source_spec)
+                    .map_err(|_| audio_device_unavailable(device.backend(), device.selection()))?,
                 None,
             ),
             AudioBackend::Pipewire => {
-                let source = pipewire_program_source()?;
+                let source = pipewire_program_source(channel)?;
                 let bridge = build_pipewire_capture_bridge(
-                    attach.device.target(),
+                    device.target(),
                     &source_spec,
                     Arc::clone(&source_factory),
+                    channel,
                 )?;
                 (source, Some(bridge))
             }
@@ -727,20 +792,19 @@ fn attach_device_audio_initial(
             },
         )
         .map_err(property_error)?;
-    build_program_audio_tail(pipeline, mux, &switch, &encoder, &parser)?;
-    set_audio_delay_signed(pipeline, attach.delay_ms)?;
 
     Ok(ProgramAudioBranch {
         pipeline: pipeline.clone(),
         switch,
-        device_id: attach.device_id.to_string(),
-        device: attach.device.clone(),
+        device_id: device_id.to_string(),
+        device: device.clone(),
         device_pad,
         silence_pad,
         device_head,
         source_spec,
         source,
         capture_bridge,
+        bridge_channel: channel.to_string(),
         source_factory,
         active: if initially_lost {
             AudioLeg::Silence
@@ -748,7 +812,7 @@ fn attach_device_audio_initial(
             AudioLeg::Device
         },
         rebuild_failure_log: matches!(
-            AlsaPcmSpec::classify(attach.device.selection()),
+            AlsaPcmSpec::classify(device.selection()),
             AlsaPcmSpec::Opaque(_)
         )
         .then(FailureLogLimiter::default),

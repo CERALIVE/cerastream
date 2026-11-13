@@ -1,0 +1,471 @@
+//! Program audio mix admission is checked before any pipeline is opened.
+use cerastream_core::config::Config;
+use cerastream_core::sources::{DiscoveredDevice, NullSink};
+use cerastream_hal::HardwareKind;
+use cerastream_ipc::engine::EngineControl;
+use cerastream_ipc::error::EngineError;
+use cerastream_ipc::messages::{StartParams, StreamState};
+use gstreamer::prelude::*;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::Engine;
+
+#[path = "audio_mix/harness.rs"]
+mod harness;
+use harness::*;
+
+fn engine() -> Engine {
+    gstreamer::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let mut registry =
+        cerastream_core::sources::DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+    let now = Instant::now();
+    for id in ["A", "B", "C", "D", "E"] {
+        let selection = format!("hw:CARD={id}");
+        registry.observe_added(
+            DiscoveredDevice::audio(id, &selection).with_alsa_card_id(id),
+            now,
+        );
+    }
+    registry.flush(now);
+    *engine.device_registry.lock().unwrap() = registry;
+    engine
+}
+
+fn params(audio: Value) -> StartParams {
+    serde_json::from_value(json!({
+        "pipeline": "test",
+        "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 200},
+        "bitrate": {"min_bitrate": 500, "max_bitrate": 6000, "balancer": "fixed"},
+        "audio": audio
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn audio_mix_validation_rejects_each_invalid_contract_before_building() {
+    let a = json!({"input_id": "hw:CARD=A", "tracks": [1]});
+    let too_many = ["A", "B", "C", "D", "E"]
+        .map(|id| json!({"input_id": format!("hw:CARD={id}"), "tracks": [1]}));
+    let cases = [
+        (json!({"inputs": []}), "audio-mix-empty"),
+        (json!({"inputs": too_many}), "audio-mix-too-many-inputs"),
+        (
+            json!({"inputs": [a.clone(), a.clone()]}),
+            "audio-mix-duplicate-input",
+        ),
+        (
+            json!({"inputs": [{"input_id": "hw:CARD=A", "tracks": []}]}),
+            "audio-tracks-invalid",
+        ),
+        (
+            json!({"inputs": [{"input_id": "hw:CARD=A", "tracks": [0]}]}),
+            "audio-tracks-invalid",
+        ),
+        (
+            json!({"inputs": [{"input_id": "hw:CARD=A", "tracks": [5]}]}),
+            "audio-tracks-invalid",
+        ),
+        (
+            json!({"inputs": [{"input_id": "hw:CARD=A", "tracks": [1, 1]}]}),
+            "audio-tracks-invalid",
+        ),
+        (
+            json!({"inputs": [{"input_id": "hw:CARD=A", "tracks": [2]}]}),
+            "audio-tracks-gap",
+        ),
+        (
+            json!({"inputs": [a.clone(), {"input_id": "hw:CARD=B", "tracks": [3]}]}),
+            "audio-tracks-gap",
+        ),
+        (
+            json!({"inputs": [{"input_id": "hw:CARD=A", "tracks": [1], "gain_db": -60.1}]}),
+            "audio-gain-range",
+        ),
+        (
+            json!({"inputs": [{"input_id": "hw:CARD=A", "tracks": [1], "gain_db": 12.1}]}),
+            "audio-gain-range",
+        ),
+        (
+            json!({"inputs": [{"input_id": "hw:CARD=A", "tracks": [1], "delay_ms": 2001}]}),
+            "audio-delay-range",
+        ),
+        (
+            json!({"inputs": [a.clone()], "device": "hw:CARD=A"}),
+            "audio-mix-with-device",
+        ),
+        (
+            json!({"inputs": [a], "mode": "none"}),
+            "audio-mix-with-mode-none",
+        ),
+        (
+            json!({"inputs": [{"input_id": "embedded", "tracks": [1]}]}),
+            "audio-mix-embedded-without-network-source",
+        ),
+    ];
+    for (audio, token) in cases {
+        let engine = engine();
+        let error = engine.start(params(audio)).await.unwrap_err();
+        let EngineError::ParamsInvalid(message) = error else {
+            panic!("{token}: {error:?}");
+        };
+        assert_eq!(message.split(':').next().unwrap(), token);
+        assert_eq!(engine.inner.lock().state, StreamState::Idle);
+        assert!(engine.inner.lock().session.is_none());
+    }
+}
+
+#[tokio::test]
+async fn audio_mix_unknown_input_keeps_existing_device_not_found_error() {
+    let engine = engine();
+    let error = engine
+        .start(params(json!({
+            "inputs": [{"input_id": "missing", "tracks": [1]}]
+        })))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EngineError::AudioDeviceNotFound(id) if id == "missing"));
+    assert!(engine.inner.lock().session.is_none());
+}
+
+#[test]
+fn audio_mix_available_plugins_advertise_the_contract() {
+    let caps = engine().capabilities_impl().unwrap();
+    let mix = caps
+        .audio_mix
+        .expect("installed mixer and volume enable audio mix");
+    assert_eq!(mix.max_inputs, 4);
+    assert_eq!(mix.max_tracks, 4);
+    assert_eq!(mix.gain_db_min, -60.0);
+    assert_eq!(mix.gain_db_max, 12.0);
+    assert_eq!(mix.delay_ms_max, 2000);
+    assert!(caps.features.unwrap().contains(&"audio-mix".into()));
+}
+
+#[test]
+fn audio_mix_two_tones_share_track_one() {
+    let h = Harness::new(json!({"inputs": [
+        {"input_id": "hw:CARD=A", "tracks": [1]},
+        {"input_id": "hw:CARD=B", "tracks": [1]}
+    ]}));
+    h.play();
+    let samples = h.window(1, 200, 1200);
+    for tone in [440.0, 1000.0] {
+        let db = goertzel(&samples, tone);
+        eprintln!("audio_mix Track 1 {tone}Hz={db:.2}dBFS");
+        assert!(db > -30.0, "{tone}Hz={db}");
+    }
+    h.finish_capture().assert_streams_and_av_origin(1);
+}
+
+#[test]
+fn audio_mix_muted_input_is_inaudible_after_its_volume() {
+    let h = Harness::new(json!({"inputs": [
+        {"input_id": "hw:CARD=A", "tracks": [1]},
+        {"input_id": "hw:CARD=B", "tracks": [1], "mute": true}
+    ]}));
+    h.play();
+    let samples = h.window(1, 200, 1200);
+    assert!(goertzel(&samples, 440.0) > -30.0);
+    let db = goertzel(&samples, 1000.0);
+    eprintln!("audio_mix muted 1000Hz={db:.2}dBFS");
+    assert!(db < -70.0, "{db}");
+}
+
+#[test]
+fn audio_mix_minus_twenty_db_reduces_that_tone_by_twenty_db() {
+    let measure = |gain| {
+        let h = Harness::new(json!({"inputs": [
+            {"input_id": "hw:CARD=A", "tracks": [1], "gain_db": gain},
+            {"input_id": "hw:CARD=B", "tracks": [1]}
+        ]}));
+        h.play();
+        let samples = h.window(1, 200, 1200);
+        assert!(goertzel(&samples, 1000.0) > -30.0);
+        goertzel(&samples, 440.0)
+    };
+    let difference = measure(-20.0) - measure(0.0);
+    eprintln!("audio_mix gain delta={difference:.2}dB");
+    assert!((difference + 20.0).abs() <= 2.0, "{difference}");
+}
+
+#[test]
+fn audio_mix_two_muxed_tracks_are_isolated_and_keep_av_origin() {
+    let h = Harness::new(json!({"inputs": [
+        {"input_id": "hw:CARD=A", "tracks": [1]},
+        {"input_id": "hw:CARD=B", "tracks": [2]}
+    ]}));
+    h.play();
+    let one = h.window(1, 200, 1200);
+    let two = h.window(2, 200, 1200);
+    assert!(goertzel(&one, 440.0) > -30.0);
+    assert!(goertzel(&one, 1000.0) < -70.0);
+    assert!(goertzel(&two, 1000.0) > -30.0);
+    assert!(goertzel(&two, 440.0) < -70.0);
+    let capture = h.finish_capture();
+    capture.assert_streams_and_av_origin(2);
+    let decoded = capture.decode_track(0);
+    assert!(goertzel(&decoded, 440.0) > -30.0);
+    assert!(goertzel(&decoded, 1000.0) < -60.0);
+}
+
+#[test]
+fn audio_mix_one_input_can_feed_both_muxed_tracks() {
+    let h = Harness::new(json!({"inputs": [
+        {"input_id": "hw:CARD=A", "tracks": [1, 2]}
+    ]}));
+    h.play();
+    for track in [1, 2] {
+        assert!(goertzel(&h.window(track, 200, 1200), 440.0) > -30.0);
+    }
+    let capture = h.finish_capture();
+    capture.assert_streams_and_av_origin(2);
+    for track in [0, 1] {
+        assert!(goertzel(&capture.decode_track(track), 440.0) > -30.0);
+    }
+}
+
+#[test]
+fn audio_mix_delayed_input_starts_at_three_hundred_ms() {
+    let h = Harness::new(json!({"inputs": [
+        {"input_id": "hw:CARD=A", "tracks": [1]},
+        {"input_id": "hw:CARD=B", "tracks": [1], "delay_ms": 300}
+    ]}));
+    h.play();
+    let samples = h.window(1, 0, 1000);
+    assert!(goertzel(&samples[..2400], 440.0) > -30.0);
+    let onset = samples
+        .as_chunks::<960>()
+        .0
+        .iter()
+        .position(|window| goertzel(window, 1000.0) > -30.0)
+        .expect("delayed tone arrives")
+        * 20;
+    eprintln!("audio_mix delayed 1000Hz onset={onset}ms");
+    assert!((270..=330).contains(&onset), "{onset}ms");
+}
+
+#[test]
+fn audio_mix_global_delay_reaches_every_track() {
+    let h = Harness::new(json!({"delay_ms": -120, "inputs": [
+        {"input_id": "hw:CARD=A", "tracks": [1, 2]}
+    ]}));
+    for name in ["a_delay", "a_delay_2"] {
+        assert_eq!(
+            h.pipeline
+                .by_name(name)
+                .unwrap()
+                .static_pad("src")
+                .unwrap()
+                .offset(),
+            -120_000_000
+        );
+    }
+    for (delay, expected) in [(800, 800_000_000), (0, 0)] {
+        super::encode::set_audio_delay(&h.pipeline, delay).unwrap();
+        for name in ["a_delay", "a_delay_2"] {
+            assert_eq!(
+                h.pipeline
+                    .by_name(name)
+                    .unwrap()
+                    .static_pad("src")
+                    .unwrap()
+                    .offset(),
+                expected
+            );
+        }
+    }
+    super::encode::set_audio_delay_signed(&h.pipeline, -120).unwrap();
+    for name in ["a_delay", "a_delay_2"] {
+        assert_eq!(
+            h.pipeline
+                .by_name(name)
+                .unwrap()
+                .static_pad("src")
+                .unwrap()
+                .offset(),
+            -120_000_000
+        );
+    }
+}
+
+#[test]
+fn audio_mix_device_two_loss_keeps_device_one_audible() {
+    let h = Harness::new(json!({"inputs": [
+        {"input_id": "hw:CARD=A", "tracks": [1]},
+        {"input_id": "hw:CARD=B", "tracks": [1]}
+    ]}));
+    h.play();
+    assert!(goertzel(&h.window(1, 200, 1200), 1000.0) > -30.0);
+    let _actuator = h.actuator();
+    let now = Instant::now();
+    let registry_handle = h.engine.device_registry();
+    let mut registry = registry_handle.lock().unwrap();
+    registry.observe_removed("hw:CARD=B", now);
+    registry.flush(now);
+    drop(registry);
+    h.stop_source("B");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let samples = h.next_second(1, deadline);
+        assert!(goertzel(&samples, 440.0) > -30.0, "unaffected input lost");
+        if goertzel(&samples, 1000.0) < -70.0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "lost input did not become silence"
+        );
+    }
+}
+
+#[test]
+fn audio_mix_embedded_pad_becomes_audible_after_arrival() {
+    let h = Harness::new(json!({"inputs": [
+        {"input_id": "embedded", "tracks": [1]}
+    ]}));
+    h.play();
+    assert!(goertzel(&h.window(1, 0, 200), 1000.0) < -70.0);
+    h.attach_embedded_tone();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if goertzel(&h.next_second(1, deadline), 1000.0) > -30.0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "embedded input stayed silent");
+    }
+}
+
+#[test]
+fn audio_mix_absent_inputs_keep_the_legacy_graph() {
+    let engine = engine();
+    let session = engine
+        .build_session(&params(json!({"codec": "opus"})))
+        .unwrap();
+    let _stop = PipelineStop(session.pipeline.clone());
+    for element in session.pipeline.iterate_recurse().into_iter() {
+        let element = element.unwrap();
+        assert!(!element.name().starts_with("a_mix_"));
+        assert!(!element.name().starts_with("a_in_"));
+        assert_ne!(element.factory().unwrap().name(), "audiomixer");
+    }
+}
+
+#[tokio::test]
+async fn audio_mix_switch_audio_refuses_a_running_mix() {
+    let h = Harness::new(json!({"inputs": [
+        {"input_id": "hw:CARD=A", "tracks": [1]}
+    ]}));
+    let mut session = super::Session::fake(Arc::new(NullTransport));
+    session.pipeline = h.pipeline.clone();
+    session.audio_mix = Some(h.mix.clone());
+    h.engine.inner.lock().session = Some(session);
+    let error = h
+        .engine
+        .switch_audio(
+            serde_json::from_value(json!({
+                "audio_input_id": "hw:CARD=A"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EngineError::ParamsInvalid(message) if
+        message.split(':').next() == Some("audio-mix-active")));
+}
+
+#[test]
+fn audio_mix_capability_requires_both_factories() {
+    for (mixer, volume) in [(false, false), (true, false), (false, true), (true, true)] {
+        let ready = super::audio_mix::available_with(|name| match name {
+            "audiomixer" => mixer,
+            "volume" => volume,
+            _ => panic!("unexpected factory"),
+        });
+        let caps = engine()
+            .capabilities_impl_with_audio_mix(false, None, ready)
+            .unwrap();
+        assert_eq!(caps.audio_mix.is_some(), mixer && volume);
+        assert_eq!(
+            caps.features.unwrap().contains(&"audio-mix".into()),
+            mixer && volume
+        );
+    }
+}
+
+#[test]
+fn audio_mix_production_network_session_keeps_embedded_audio_in_the_mix() {
+    let engine = engine();
+    let mut start = params(json!({"codec": "opus", "inputs": [
+        {"input_id": "embedded", "tracks": [1, 2]}
+    ]}));
+    start.pipeline = "srt".into();
+    let session = engine.build_session(&start).unwrap();
+    let _stop = PipelineStop(session.pipeline.clone());
+    assert!(session.audio.is_none());
+    assert!(session.audio_mix.is_some());
+    for name in [
+        "a_mix_1",
+        "a_mix_2",
+        "a_in_embedded_head",
+        "program_level",
+        "a_delay",
+        "a_delay_2",
+    ] {
+        assert!(session.pipeline.by_name(name).is_some(), "{name}");
+    }
+    assert!(super::network::network_embedded_audio_enabled(
+        &cerastream_core::sources::InputKind::SrtIngest { port: 9000 },
+        start.audio.as_ref()
+    ));
+    start.audio.as_mut().unwrap().inputs.as_mut().unwrap()[0].input_id = "hw:CARD=A".into();
+    assert!(!super::network::network_embedded_audio_enabled(
+        &cerastream_core::sources::InputKind::SrtIngest { port: 9000 },
+        start.audio.as_ref()
+    ));
+}
+
+#[test]
+fn audio_mix_four_tracks_carry_one_input_without_a_gap() {
+    let h = Harness::new(json!({"inputs": [
+        {"input_id": "hw:CARD=A", "tracks": [1, 2, 3, 4]}
+    ]}));
+    h.play();
+    for track in 1..=4 {
+        assert!(goertzel(&h.window(track, 200, 1200), 440.0) > -30.0);
+    }
+    h.finish_capture().assert_streams_and_av_origin(4);
+}
+
+#[test]
+fn audio_mix_gain_rejects_nonfinite_values_and_accepts_exact_bounds() {
+    let mut start = params(json!({"inputs": [{"input_id": "hw:CARD=A", "tracks": [1]}]}));
+    for gain in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -60.0, 12.0] {
+        start.audio.as_mut().unwrap().inputs.as_mut().unwrap()[0].gain_db = Some(gain);
+        let result = super::audio_mix::validate(start.audio.as_ref(), false);
+        if gain.is_finite() {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(EngineError::ParamsInvalid(message)) if
+                message.split(':').next() == Some("audio-gain-range")));
+        }
+    }
+}
+
+#[test]
+fn audio_mix_program_meter_leases_the_primary_input() {
+    use super::audio_meter::mode::{meter_mode_for, MeterMode};
+    let start = params(json!({"inputs": [
+        {"input_id": "hw:CARD=A", "tracks": [1]},
+        {"input_id": "hw:CARD=B", "tracks": [1]}
+    ]}));
+    assert_eq!(
+        meter_mode_for(&start),
+        MeterMode::Device("hw:CARD=A".into())
+    );
+    let mut embedded = params(json!({"inputs": [{"input_id": "embedded", "tracks": [1]}]}));
+    embedded.pipeline = "srt".into();
+    assert_eq!(meter_mode_for(&embedded), MeterMode::ProgramAudio);
+}
