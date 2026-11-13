@@ -250,6 +250,10 @@ pub(super) fn build_program_mix_with_factory(
     let branch = resolve_network_audio_branch(Some(build.audio));
     for track in 1..=track_count {
         let mixer = named("audiomixer", &format!("a_mix_{track}"))?;
+        // A live delay segment must not also release a hidden timestamp discontinuity.
+        mixer
+            .set_property_checked("discont-wait", 0u64)
+            .map_err(property_error)?;
         let caps = named("capsfilter", &format!("a_mix_caps_{track}"))?;
         set_caps(&caps)?;
         build

@@ -36,6 +36,12 @@ idle capture sidecar. The idle meter coordinator is unchanged. Raising a live
 input delay takes effect after already queued audio (at most its previous delay),
 then inserts silence equal to the difference on that input; lowering it drops
 the difference.
+Mixers set `discont-wait` to zero: a source timestamp discontinuity is handled
+when it arrives, rather than hidden until a later delay segment resynchronizes
+the input. Live pad-offset changes add `new_delay - previous_delay` to the
+current offset, so queued audio is not counted as another copy of the old delay.
+Synthetic tests cover increases after both 1000 and 2500 ms of flowing output
+and an 800 to 300 ms decrease measured with source-time markers in mixed PCM.
 On a mix start the first input takes the existing program-meter lease; an
 embedded primary takes the program-audio row. The idle meter coordinator stays
 unchanged.

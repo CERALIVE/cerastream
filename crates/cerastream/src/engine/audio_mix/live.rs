@@ -37,6 +37,7 @@ impl Engine {
                 .position(|input| input.input_id == update.input_id)
                 .ok_or_else(|| EngineError::AudioDeviceNotFound(update.input_id.clone()))?;
             let input = &mut inputs[index];
+            let previous_delay_ms = input.delay_ms.unwrap_or(0);
             if let Some(gain) = update.gain_db {
                 input.gain_db = Some(gain);
             }
@@ -51,6 +52,7 @@ impl Engine {
             writes.push((
                 volume,
                 source_pad(&delay)?,
+                i64::from(input.delay_ms.unwrap_or(0)) - i64::from(previous_delay_ms),
                 AudioMixState {
                     input_id: input.input_id.clone(),
                     gain_db: input.gain_db.unwrap_or(0.0),
@@ -62,14 +64,14 @@ impl Engine {
             validate(Some(&audio), true)?;
         }
         let mut applied = Vec::with_capacity(writes.len());
-        for (volume, delay, state) in writes {
+        for (volume, delay, delay_change_ms, state) in writes {
             volume
                 .set_property_checked("volume", 10.0f64.powf(state.gain_db / 20.0))
                 .map_err(property_error)?;
             volume
                 .set_property_checked("mute", state.mute)
                 .map_err(property_error)?;
-            delay.set_offset(i64::from(state.delay_ms) * 1_000_000);
+            delay.set_offset(delay.offset() + delay_change_ms * 1_000_000);
             applied.push(state);
         }
         let super::super::Inner {

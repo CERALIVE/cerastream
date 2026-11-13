@@ -76,9 +76,17 @@ async fn audio_mix_live_mute_silences_only_that_input_and_its_meter() {
 
 #[tokio::test]
 async fn audio_mix_live_delay_increase_inserts_only_the_difference_on_that_input() {
+    assert_delay_increase(2000, 2500).await;
+}
+
+#[tokio::test]
+async fn audio_mix_live_delay_early_increase_inserts_only_the_difference() {
+    assert_delay_increase(500, 1000).await;
+}
+
+async fn assert_delay_increase(from_ms: u64, to_ms: u64) {
     let live = Live::new(two_inputs());
-    // Let the live switch's startup timestamp alignment settle on real samples.
-    let before = live.h.window(1, 2000, 2500);
+    let before = live.h.window(1, from_ms, to_ms);
     assert!(goertzel(&before, 1000.0) > -30.0);
     let applied = live
         .update(json!([{"input_id": "hw:CARD=B", "delay_ms": 800}]))
@@ -104,10 +112,64 @@ async fn audio_mix_live_delay_increase_inserts_only_the_difference_on_that_input
             break;
         }
     }
-    let gap_ms =
-        (returned.expect("delayed tone returns") - silence.expect("delay inserts silence")) * 20;
+    let silence = silence.expect("delay inserts silence");
+    assert!(
+        silence * 20 <= 350,
+        "change exceeded the previous 300 ms delay"
+    );
+    let gap_ms = (returned.expect("delayed tone returns") - silence) * 20;
     eprintln!("audio_mix_live delay 300 -> 800 gap={gap_ms}ms");
     assert!((450..=550).contains(&gap_ms), "{gap_ms}ms");
+    live.same_pipeline();
+}
+
+#[tokio::test]
+async fn audio_mix_live_delay_decrease_drops_only_the_difference_without_silence() {
+    let mut audio = two_inputs();
+    audio["inputs"][1]["delay_ms"] = json!(800);
+    let live = Live::new(audio);
+    // Encode source time in PCM so skipped audio is observable after the mixer.
+    live.h
+        .pipeline
+        .by_name("a_in_vol_1")
+        .unwrap()
+        .static_pad("sink")
+        .unwrap()
+        .add_probe(gstreamer::PadProbeType::BUFFER, |_, info| {
+            if let Some(gstreamer::PadProbeData::Buffer(ref mut buffer)) = info.data {
+                let buffer = buffer.make_mut();
+                let marker = i16::try_from(buffer.pts().unwrap().mseconds() * 4).unwrap();
+                let mut map = buffer.map_writable().unwrap();
+                for sample in map.as_mut_slice().as_chunks_mut::<2>().0 {
+                    sample.copy_from_slice(&marker.to_le_bytes());
+                }
+            }
+            gstreamer::PadProbeReturn::Ok
+        });
+    let before = live.h.window(1, 2500, 3000);
+    let mean_source_ms = |samples: &[f64]| {
+        samples.iter().sum::<f64>() * 8192.0 / f64::from(u32::try_from(samples.len()).unwrap())
+    };
+    let old_origin = mean_source_ms(&before) - 2750.0;
+    let applied = live
+        .update(json!([{"input_id": "hw:CARD=B", "delay_ms": 300}]))
+        .await;
+    assert_eq!(applied.inputs[0].delay_ms, 300);
+    let after = live.h.window(1, 3000, 4500);
+    let mut first_new_delay = None;
+    for (index, window) in after.as_chunks::<2400>().0.iter().enumerate() {
+        assert!(goertzel(window, 440.0) > -30.0, "unaffected input dropped");
+        assert!(mean_source_ms(window) > 1000.0, "delayed input fell silent");
+        let output_ms = 3025.0 + f64::from(u32::try_from(index).unwrap()) * 50.0;
+        if (mean_source_ms(window) - output_ms - old_origin - 500.0).abs() < 50.0 {
+            first_new_delay.get_or_insert(index * 50);
+        }
+    }
+    assert!(first_new_delay.expect("new delay reaches the mix") <= 850);
+    let new_origin = mean_source_ms(&after[48_000..]) - 4250.0;
+    let dropped_ms = new_origin - old_origin;
+    eprintln!("audio_mix_live delay 800 -> 300 dropped={dropped_ms:.2}ms");
+    assert!((450.0..=550.0).contains(&dropped_ms), "{dropped_ms}ms");
     live.same_pipeline();
 }
 
