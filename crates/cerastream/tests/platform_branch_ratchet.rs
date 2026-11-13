@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-const MAX_RK3588_BRANCHES: usize = 0;
 const PLATFORM_BRANCHES: &[&str] = &["HardwareKind::Rk3588", "PlatformProfile::Rk3588"];
 
 /// Remove only the item gated by each attribute, preserving production code
@@ -48,21 +47,34 @@ fn without_test_items(source: &str) -> String {
                 _ => {}
             }
         }
+        // Keep line breaks so reported line numbers match the source file.
+        production.extend(remaining[..end].chars().filter(|&ch| ch == '\n'));
         remaining = &remaining[end..];
     }
     production.push_str(remaining);
     production
 }
 
-fn branch_count(source: &str) -> usize {
-    let production = without_test_items(source);
-    PLATFORM_BRANCHES
-        .iter()
-        .map(|needle| production.matches(needle).count())
-        .sum()
+/// One-based source line of every platform branch, once per match.
+fn branch_lines(source: &str) -> Vec<usize> {
+    without_test_items(source)
+        .lines()
+        .enumerate()
+        .flat_map(|(index, line)| {
+            let hits: usize = PLATFORM_BRANCHES
+                .iter()
+                .map(|needle| line.matches(needle).count())
+                .sum();
+            std::iter::repeat_n(index + 1, hits)
+        })
+        .collect()
 }
 
-fn collect_counts(dir: &Path, root: &Path, counts: &mut BTreeMap<String, usize>) {
+fn branch_count(source: &str) -> usize {
+    branch_lines(source).len()
+}
+
+fn collect_counts(dir: &Path, root: &Path, counts: &mut BTreeMap<String, Vec<usize>>) {
     for entry in fs::read_dir(dir).unwrap_or_else(|error| panic!("read {dir:?}: {error}")) {
         let path = entry.expect("engine source entry").path();
         if path.file_name().is_some_and(|name| name == "tests") {
@@ -77,14 +89,14 @@ fn collect_counts(dir: &Path, root: &Path, counts: &mut BTreeMap<String, usize>)
         {
             let source =
                 fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path:?}: {error}"));
-            let count = branch_count(&source);
-            if count > 0 {
+            let lines = branch_lines(&source);
+            if !lines.is_empty() {
                 let label = path
                     .strip_prefix(root)
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
-                counts.insert(label, count);
+                counts.insert(label, lines);
             }
         }
     }
@@ -95,12 +107,17 @@ fn platform_branch_ratchet_limits_rk3588_decisions_in_engine_assembly() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
     let mut counts = BTreeMap::new();
     collect_counts(&root, &root, &mut counts);
-    let total: usize = counts.values().sum();
-    println!("RK3588 branches: {total}; per file: {counts:#?}");
-    assert!(
-        total == MAX_RK3588_BRANCHES,
-        "{total} RK3588 branches exceeds the ceiling {MAX_RK3588_BRANCHES}; \
-         move platform questions into the HAL instead of adding engine branches:\n{counts:#?}"
+    let offenders: Vec<String> = counts
+        .iter()
+        .flat_map(|(file, lines)| lines.iter().map(move |line| format!("{file}:{line}")))
+        .collect();
+    println!("RK3588 branches: {}; {offenders:#?}", offenders.len());
+    assert_eq!(
+        offenders.len(),
+        0,
+        "engine assembly must not branch on RK3588; ask the platform plan \
+         (engine/platform_plan.rs) instead:\n{}",
+        offenders.join("\n")
     );
 }
 
@@ -135,5 +152,16 @@ fn branches_inside_a_gated_inline_module_are_excluded() {
              fn production() {}"
         ),
         0
+    );
+}
+
+#[test]
+fn a_reported_line_matches_the_source_after_a_removed_test_module() {
+    assert_eq!(
+        branch_lines(
+            "#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n\
+             fn production() { let _ = HardwareKind::Rk3588; }"
+        ),
+        vec![5]
     );
 }

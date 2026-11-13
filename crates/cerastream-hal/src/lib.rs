@@ -10,8 +10,8 @@
 //! ceracoder `PipelineBuilder` builders and verified against the 126 golden
 //! pipeline fixtures under `tests/fixtures/pipelines/`.
 //!
-//! GUARDRAIL: trait objects + `match` only. No registry, no dynamic plugin
-//! loading, no capability-negotiation protocol (`docs/ARCHITECTURE.md` §8).
+//! GUARDRAIL: static layers chosen by one `match`; no runtime registration, no
+//! dynamic plugin loading, no capability negotiation (`docs/ARCHITECTURE.md` §8).
 
 mod capture_normalization;
 mod decoder_selection;

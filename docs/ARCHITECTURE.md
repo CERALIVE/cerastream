@@ -26,7 +26,7 @@ The workspace contains at most six crates. Each owns a single, named concern.
 | Crate | Kind | Responsibility |
 |-------|------|----------------|
 | `cerastream-core` | lib | Pipeline orchestration: builds the GStreamer graph programmatically (no `gst_parse_launch`), owns the reusable source-leg builders used by the default `fallbackswitch` path and RK3588 `rgacompositor` mode, the `sources` module (`GstDeviceMonitor` hotplug discovery), and the appsink callback. |
-| `cerastream-hal` | lib | Hardware abstraction: selects the encoder element at startup (`nvv4l2h265enc`, `v4l2h264enc`, `x264enc`, …) via a `match`-only dispatch table. No dynamic plugin loading. |
+| `cerastream-hal` | lib | Hardware abstraction: selects the encoder element at startup (`mpph265enc`, `nvv4l2h265enc`, `qsvh265enc`, `x264enc`, …) from static layers chosen by one `match`; no runtime registration, no dynamic plugin loading, no capability negotiation. |
 | `cerastream-transport` | lib | The `Transport` trait and its concrete impls (`SrtDirect`, `SrtlaFeed`, `Rtmp`, and `Rist` — a librist simple-profile sender behind the non-default `rist` feature, uninhabited otherwise). Owns the hand-rolled `bindgen` libsrt + librist FFI. See ADR-0001. |
 | `cerastream-bitrate` | lib | The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder. Reads `TransportStats` from `dyn Transport`; writes `bitrate` back to the encoder element. |
 | `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON server over `/run/cerastream/control.sock` and the binary preview socket at `/run/cerastream/preview.sock`. Tokio async runtime lives here. See ADR-0002. |
@@ -387,5 +387,5 @@ Each links to its authoritative source.
 | IPC schema is additive-only within a protocol major | ADR-0002 §Versioning rule |
 | CeraUI must never respawn the engine | ADR-0002 §Reconnect semantics |
 | Boot-parity gate must pass before ceracoder leaves `REPOS` | learnings.md + ADR-0002 §SIGHUP Disposition |
-| No dynamic plugin loading in HAL (trait objects + match only) | learnings.md |
+| HAL platform policy is static layers chosen by one `match`; no runtime registration, no dynamic plugin loading, no capability negotiation | `docs/adding-a-platform.md`; `crates/cerastream-hal/src/platform/chain.rs` |
 | No path above repo root in any tracked file | AGENTS.md Rule D |
