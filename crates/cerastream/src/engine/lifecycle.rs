@@ -77,6 +77,18 @@ impl Engine {
         params: StartParams,
         origin: StartOrigin,
     ) -> Result<StartResult, EngineError> {
+        if params
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.inputs.is_some())
+        {
+            return Err(EngineError::ParamsInvalid(
+                "audio-mix-unsupported: audio inputs are not supported yet".to_string(),
+            ));
+        }
+        if let Some(composition) = &params.composition {
+            super::composition::validate_geometry_support(composition)?;
+        }
         {
             // Session presence AND state are claimed under ONE lock: a concurrent
             // start that already moved to Starting (but has not committed its

@@ -101,12 +101,38 @@ export const inputModeSchema = z.enum(["manual", "auto"]);
 export const balancerAlgorithmSchema = z.enum(["adaptive", "fixed", "aimd"]); // re-used from ceracoder
 export const compositionLayoutSchema = z.enum([
   "pip-top-right", "pip-top-left", "pip-bottom-right", "pip-bottom-left",
-  "pbp-left-right", "pbp-top-bottom",
+  "pbp-left-right", "pbp-top-bottom", "custom",
 ]);
+export const compositionRectSchema = z.object({
+  x: z.number(), y: z.number(), width: z.number(), height: z.number(),
+}); // fractions of the output frame; geometry application is not enabled yet
 export const compositionConfigSchema = z.object({
   secondary_input_id: z.string(),
   layout: compositionLayoutSchema,
   alpha: z.number().min(0).max(1).optional(),
+  rect: compositionRectSchema.optional(),
+});
+export const audioInputConfigSchema = z.object({
+  input_id: z.string(),                    // "embedded" reserves selected network-source audio
+  tracks: z.array(z.number().int().min(0).max(255)),
+  gain_db: z.number().optional(),           // dB gain, distinct from measured dBFS
+  mute: z.boolean().optional(),
+  delay_ms: z.number().int().min(0).max(4294967295).optional(),
+});
+export const audioMixUpdateSchema = audioInputConfigSchema.omit({ tracks: true });
+export const audioMixStateSchema = z.object({
+  input_id: z.string(), gain_db: z.number(), mute: z.boolean(),
+  delay_ms: z.number().int().min(0).max(4294967295),
+});
+export const audioMixCapsSchema = z.object({
+  max_inputs: z.number().int().min(0).max(255),
+  max_tracks: z.number().int().min(0).max(255),
+  gain_db_min: z.number(), gain_db_max: z.number(),
+  delay_ms_max: z.number().int().min(0).max(4294967295),
+});
+export const audioInputLevelSchema = z.object({
+  input_id: z.string(), channels: z.number().int().min(0).max(255),
+  rms_db: z.array(z.number()), peak_db: z.array(z.number()), // per-channel dBFS
 });
 ```
 
@@ -142,6 +168,7 @@ export const startParamsSchema = z.object({
     device: z.string().optional(),        // ALSA capture device id; absent ⇒ test-tone fallback
     codec: z.string().optional(),         // audio encoder codec id, e.g. "aac", "opus"
     delay_ms: z.number().int().optional(),// signed A/V-sync delay; clamped to ±AUDIO_DELAY_MAX_MS at apply
+    inputs: z.array(audioInputConfigSchema).optional(), // additive (0.23.0); currently refused
   }).optional(),
   video_passthrough: z.enum(["auto", "force", "off"]).optional(), // additive (0.5.0): same-codec passthrough policy; absent ⇒ "auto"
   composition: compositionConfigSchema.optional(), // additive (0.14.0): absent preserves switching mode
@@ -621,6 +648,7 @@ export const getCapabilitiesResultSchema = z.object({
   encoders: z.array(encoderCapabilitySchema).optional(), // additive (0.16.0): per-codec engine truth
   sources: z.array(videoSourceCapSchema),
   audio_live_switch: z.boolean().optional(),        // additive (0.3.0): live audio switch support
+  audio_mix: audioMixCapsSchema.optional(),         // additive (0.23.0); not emitted yet
   audio_backends: z.object({                        // additive (0.13.0): installed + effective backend
     supported: z.array(z.enum(["alsa", "pipewire"])),
     active: z.enum(["alsa", "pipewire"]),
@@ -1024,6 +1052,7 @@ export const audioLevelEventSchema = z.object({
   floor_db: z.number().optional(),          // -1e6 sentinel (JSON has no -Infinity)
   unavailable: z.literal(true).optional(),  // set only on an unavailable event
   reason: z.enum(["device_busy", "no_device", "mode_none", "handoff"]).optional(),
+  inputs: z.array(audioInputLevelSchema).optional(), // additive (0.23.0); omitted when empty
 });
 ```
 
@@ -1163,6 +1192,50 @@ pinned by the bindings impl (Task 31).
 ---
 
 ## Schema version history
+
+### 0.23.0 — audio inputs, tracks, levels and a free layout rectangle
+
+```ts
+export const setAudioMixParamsSchema = z.object({
+  inputs: z.array(audioMixUpdateSchema),
+});
+export const setAudioMixResultSchema = z.object({
+  inputs: z.array(audioMixStateSchema),
+});
+```
+
+Wire types only [PARTIAL]. `audio.inputs?` contains `AudioInputConfig` entries:
+`input_id`, `tracks` (track numbers), optional `gain_db` (dB), `mute` and
+`delay_ms` (unsigned milliseconds). The reserved `embedded` input names audio
+inside the selected network source. Existing signed global `audio.delay_ms`
+and select-one audio semantics are unchanged.
+
+The additive `set-audio-mix` method takes `{ inputs: AudioMixUpdate[] }` and
+returns `{ inputs: AudioMixState[] }`. Updates contain `input_id` and optional
+`gain_db`, `mute`, `delay_ms`; applied state contains all four fields.
+`get-capabilities.audio_mix?` carries `max_inputs`, `max_tracks`, `gain_db_min`,
+`gain_db_max`, `delay_ms_max`. `audio-level.inputs` contains `input_id`,
+`channels`, `rms_db`, `peak_db` per input and is omitted when empty.
+
+`composition.layout` additionally accepts `custom`; optional `composition.rect`
+contains `x`, `y`, `width`, `height` as fractions of the output frame from 0 to 1.
+The other six layout nicks retain their meaning. Bounds for future application
+are declared in both languages: `AUDIO_MIX_MAX_INPUTS = 4`,
+`AUDIO_MIX_MAX_TRACKS = 4`, `AUDIO_GAIN_DB_MIN = -60.0`,
+`AUDIO_GAIN_DB_MAX = 12.0`, `COMPOSITION_RECT_MIN = 0.125`.
+These wire types do not enable mixing or geometry application.
+
+`AUDIO_MIX_FEATURE = "audio-mix"` and
+`COMPOSITION_GEOMETRY_FEATURE = "composition-geometry"` are reserved constants,
+absent from `ENGINE_FEATURES` and runtime capabilities. `audio_mix` is not
+emitted. A start carrying `audio.inputs` (including an empty array) returns
+ParamsInvalid with `audio-mix-unsupported`; `set-audio-mix` returns ParamsInvalid
+with `audio-mix-inactive`; custom layout returns ParamsInvalid with
+`composition-geometry-unsupported`. A string `gain_db`, such as `"loud"`,
+fails parameter decoding with the same typed `cerastream.params.invalid`
+code (`-32602`). No field becomes required on an existing payload.
+Package `2026.11.0` is unchanged; schema `0.23.0` is unpublished and requires
+a later versioned bindings release before consumer use.
 
 ### 0.22.0 — automatic output codec and session route reason
 
@@ -1347,6 +1420,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 | Version | Change |
 |---------|--------|
+| `0.23.0` (unpublished; package unchanged) | Optional audio inputs, mix capability bounds, per-input levels and a free layout rectangle; additive `set-audio-mix` and `custom` layout. Reserved features remain unadvertised and unsupported operations return typed refusals. |
 | `0.22.0` (prepared package `2026.11.0`) | Optional open-string `encoder.default_codec` and `active_encode.route_reason`; known `ROUTE_REASONS` mirrored in Rust and TypeScript. Existing fields and features unchanged. |
 | `0.21.0` (prepared package `2026.9.11`) | Optional capture status/suspension/transition/active source/retime block with open output tokens and isolated malformed-block recovery; optional source-mode fields on switch targets; closed policy inputs; two new catalog tokens withheld until supported; shared 65 s internal-transition bound. |
 | `0.20.0` (package `2026.9.10`) | Encoder restart/fault observability: additive-optional `status.active_encode.{encoder_restarts,kernel_faults}`, polled from the Rockchip encoder element on the existing 2 s liveness heartbeat. Absent ≠ `0`; `kernel_faults: 0` is weak evidence because the plugin fault bridge is opt-in and ships off. Existing fields/methods/topics unchanged. |

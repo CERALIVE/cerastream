@@ -60,7 +60,7 @@ export type VideoCodec = z.infer<typeof videoCodecSchema>;
 export const videoPassthroughSchema = z.enum(['auto', 'force', 'off']);
 export type VideoPassthrough = z.infer<typeof videoPassthroughSchema>;
 
-/** Exact preset nicks accepted by the first-party `rgacompositor` element. */
+/** Composition presets and free geometry, gated by engine capability. */
 export const compositionLayoutSchema = z.enum([
 	'pip-top-right',
 	'pip-top-left',
@@ -68,14 +68,25 @@ export const compositionLayoutSchema = z.enum([
 	'pip-bottom-left',
 	'pbp-left-right',
 	'pbp-top-bottom',
+	'custom',
 ]);
 export type CompositionLayout = z.infer<typeof compositionLayoutSchema>;
+
+/** Fractions of the output frame; geometry policy is enforced by the engine. */
+export const compositionRectSchema = z.object({
+	x: z.number(),
+	y: z.number(),
+	width: z.number(),
+	height: z.number(),
+});
+export type CompositionRect = z.infer<typeof compositionRectSchema>;
 
 /** One secondary capture leg composited with the primary session input. */
 export const compositionConfigSchema = z.object({
 	secondary_input_id: z.string().min(1),
 	layout: compositionLayoutSchema,
 	alpha: z.number().min(0).max(1).optional(),
+	rect: compositionRectSchema.optional(),
 });
 export type CompositionConfig = z.infer<typeof compositionConfigSchema>;
 
@@ -178,12 +189,23 @@ export type AudioMode = z.infer<typeof audioModeSchema>;
 export const audioBackendSchema = z.enum(['alsa', 'pipewire']);
 export type AudioBackend = z.infer<typeof audioBackendSchema>;
 
+/** `embedded` names the selected network source's audio. Tracks are one-based IDs. */
+export const audioInputConfigSchema = z.object({
+	input_id: z.string(),
+	tracks: z.array(z.number().int().min(0).max(255)),
+	gain_db: z.number().optional(),
+	mute: z.boolean().optional(),
+	delay_ms: z.number().int().min(0).max(4_294_967_295).optional(),
+});
+export type AudioInputConfig = z.infer<typeof audioInputConfigSchema>;
+
 export const audioConfigSchema = z.object({
 	backend: audioBackendSchema.optional(),
 	mode: audioModeSchema.optional(),
 	device: z.string().optional(), // ALSA capture device id; absent ⇒ test-tone fallback
 	codec: z.string().optional(), // audio encoder codec id (e.g. "aac", "opus")
 	delay_ms: z.number().int().optional(), // signed A/V-sync delay (clamped at apply)
+	inputs: z.array(audioInputConfigSchema).optional(),
 });
 export type AudioConfig = z.infer<typeof audioConfigSchema>;
 

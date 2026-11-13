@@ -2,6 +2,34 @@
 
 ## CAPABILITY CONTRACT [PARTIAL]
 
+**Audio mix and free geometry wire types (schema 0.23.0) [PARTIAL].**
+The wire accepts optional `audio.inputs` entries (`input_id`, `tracks`,
+`gain_db?`, `mute?`, `delay_ms?`), `get-capabilities.audio_mix` bounds, per-input
+`audio-level.inputs` (`input_id`, `channels`, `rms_db`, `peak_db`) and optional
+`composition.rect` (`x`, `y`, `width`, `height`). `embedded` reserves the selected
+network source's audio. Gain is dB, meter arrays are dBFS, per-input delay is
+unsigned milliseconds; existing global `audio.delay_ms` remains signed.
+Rectangle coordinates and size are fractions of the output frame from 0 to 1,
+with `COMPOSITION_RECT_MIN = 0.125`; mix constants declare four inputs and four
+tracks, and gain bounds of -60 to +12 dB. Existing six layout nicks stay exact;
+`custom` is additional.
+
+This schema step enables no engine mixing or geometry behavior.
+`set-audio-mix` takes input updates and returns fully applied input state when
+supported; today it returns ParamsInvalid `audio-mix-inactive`.
+A start with `audio.inputs`, even empty, returns ParamsInvalid
+`audio-mix-unsupported`. `custom` returns ParamsInvalid
+`composition-geometry-unsupported` before applying properties.
+Malformed values such as `gain_db: "loud"` return typed
+`cerastream.params.invalid` (`-32602`) at dispatch decoding.
+`AUDIO_MIX_FEATURE = "audio-mix"` and
+`COMPOSITION_GEOMETRY_FEATURE = "composition-geometry"` are declared constants
+only: neither is in `ENGINE_FEATURES` or runtime advertisements, and `audio_mix`
+is not emitted. Unset optional fields and empty level inputs stay off the wire,
+so all nine runtime capability snapshots remain byte-identical.
+The package version remains `2026.11.0`; schema `0.23.0` is unpublished.
+Consumers must wait for a versioned registry release before using these types.
+
 **Automatic output and route reporting (schema 0.22.0) [EXISTS].**
 `encoder.default_codec` is the codec selected when `start.codec` is absent:
 `h264` on Generic, `h265` on Jetson, N100 and RK3588. This reports the engine's

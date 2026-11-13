@@ -1197,6 +1197,10 @@ mod assembly_freeze_tests;
 mod output_route_tests;
 
 #[cfg(test)]
+#[path = "engine/tests/audio_mix_wire.rs"]
+mod audio_mix_wire_tests;
+
+#[cfg(test)]
 #[path = "engine/tests/session_switch.rs"]
 mod session_switch_tests;
 

@@ -388,6 +388,7 @@ impl Engine {
             .map(super::audio_backend::backend_to_wire)
             .collect();
         Ok(GetCapabilitiesResult {
+            audio_mix: None,
             platform: PlatformCaps {
                 supports_h265: caps.supports_h265,
                 hardware_accelerated: caps.hardware_accelerated,

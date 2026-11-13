@@ -24,25 +24,27 @@ use serde_json::{json, Value};
 use cerastream_ipc::constants::{PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VERSION};
 use cerastream_ipc::error::{CaptureCause, ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
 use cerastream_ipc::events::{
-    ActiveEncode, ActiveSourceMode, CaptureState, CaptureStatus, CaptureSuspension,
-    CaptureTransition, DegradedInput, DeviceChange, Event, EventEnvelope, FailoverRatePolicy,
-    MeterOwner, MeterSourceIdentity, PreviewEncoderRealized, RetimeCounters, SuspensionKind,
-    TransitionKind,
+    ActiveEncode, ActiveSourceMode, AudioInputLevel, CaptureState, CaptureStatus,
+    CaptureSuspension, CaptureTransition, DegradedInput, DeviceChange, Event, EventEnvelope,
+    FailoverRatePolicy, MeterOwner, MeterSourceIdentity, PreviewEncoderRealized, RetimeCounters,
+    SuspensionKind, TransitionKind,
 };
 use cerastream_ipc::messages::{
-    AppliedBitrate, AudioBackendWire, AudioBackendsCaps, AudioConfig, AudioMode, BalancerAlgorithm,
-    BitrateConfig, BitrateControl, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind,
-    ChangeConfigParams, ChangeConfigResult, CompositionConfig, CompositionLayout,
+    AppliedBitrate, AudioBackendWire, AudioBackendsCaps, AudioConfig, AudioInputConfig,
+    AudioMixCaps, AudioMixState, AudioMixUpdate, AudioMode, BalancerAlgorithm, BitrateConfig,
+    BitrateControl, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind,
+    ChangeConfigParams, ChangeConfigResult, CompositionConfig, CompositionLayout, CompositionRect,
     ConfigChangePhase, EdidProfile, EdidSettleOutcome, EncoderCapability, EncoderCaps,
     EncoderGateStatus, EncoderGates, EventTopic, GetCapabilitiesResult, HelloParams, HelloResult,
     InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
     PlatformConverter, PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode,
     PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadApplies,
     ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult,
-    RequestKeyframeResult, SetBitrateParams, SetBitrateResult, SetEdidProfileParams,
-    SetEdidProfileResult, SrtConfig, StartParams, StartResult, StopParams, StopResult, StreamState,
-    SubscribeEventsParams, SubscribeEventsResult, SwitchAudioParams, SwitchAudioResult,
-    SwitchInputParams, SwitchInputResult, VideoPassthrough, VideoSourceCap,
+    RequestKeyframeResult, SetAudioMixParams, SetAudioMixResult, SetBitrateParams,
+    SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult, SrtConfig, StartParams,
+    StartResult, StopParams, StopResult, StreamState, SubscribeEventsParams, SubscribeEventsResult,
+    SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough,
+    VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 use cerastream_ipc::session_switch::{
@@ -56,7 +58,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn capture_failover_contract_advances_the_schema_without_changing_the_protocol() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.22.0");
+    assert_eq!(SCHEMA_VERSION, "0.23.0");
 }
 
 struct Emitter {
@@ -184,6 +186,13 @@ fn sample_start_params() -> StartParams {
         resolution: None,
         framerate: None,
         audio: Some(AudioConfig {
+            inputs: Some(vec![AudioInputConfig {
+                input_id: "embedded".into(),
+                tracks: vec![1, 2],
+                gain_db: Some(-12.5),
+                mute: Some(false),
+                delay_ms: Some(250),
+            }]),
             backend: Some(AudioBackendWire::Pipewire),
             mode: Some(AudioMode::Device),
             device: Some("usbaudio".into()),
@@ -194,8 +203,14 @@ fn sample_start_params() -> StartParams {
         input_mode: None,
         composition: Some(CompositionConfig {
             secondary_input_id: "video1".into(),
-            layout: CompositionLayout::PipBottomRight,
+            layout: CompositionLayout::Custom,
             alpha: Some(0.75),
+            rect: Some(CompositionRect {
+                x: 0.45,
+                y: 0.05,
+                width: 0.5,
+                height: 0.5,
+            }),
         }),
         failover_rate_policy: Some(FailoverRatePolicy::Retime),
     }
@@ -387,6 +402,12 @@ fn emit_events(e: &mut Emitter) {
         EventTopic::AudioLevel,
         &EventEnvelope::new(Event::AudioLevel {
             seq: 8,
+            inputs: vec![AudioInputLevel {
+                input_id: "embedded".into(),
+                channels: 2,
+                rms_db: vec![-14.0, -18.0],
+                peak_db: vec![-6.0, -9.0],
+            }],
             source: Some(MeterSourceIdentity {
                 identity: Some("usb:19f7:0003:SN-A".into()),
                 owner: MeterOwner::Sidecar,
@@ -710,6 +731,13 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     e.method_result(
         "get-capabilities",
         &GetCapabilitiesResult {
+            audio_mix: Some(AudioMixCaps {
+                max_inputs: 4,
+                max_tracks: 4,
+                gain_db_min: -60.0,
+                gain_db_max: 12.0,
+                delay_ms_max: 2000,
+            }),
             platform: PlatformCaps {
                 supports_h265: true,
                 hardware_accelerated: true,
@@ -797,9 +825,16 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         },
     );
 
+    emit_audio_mix_method(&mut e);
     emit_events(&mut e);
     emit_capture_statuses(&mut e);
+    emit_envelopes(&mut e);
 
+    let count = e.finish();
+    assert_eq!(count, 45, "fixture corpus count drifted");
+}
+
+fn emit_envelopes(e: &mut Emitter) {
     // ---- raw envelopes ----
     e.envelope(
         "envelope.request",
@@ -834,10 +869,31 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             })),
         ),
     );
+}
 
-    let count = e.finish();
-
-    assert_eq!(count, 43, "fixture corpus count drifted");
+fn emit_audio_mix_method(e: &mut Emitter) {
+    e.method_params(
+        "set-audio-mix",
+        &SetAudioMixParams {
+            inputs: vec![AudioMixUpdate {
+                input_id: "embedded".into(),
+                gain_db: Some(-12.5),
+                mute: Some(false),
+                delay_ms: Some(250),
+            }],
+        },
+    );
+    e.method_result(
+        "set-audio-mix",
+        &SetAudioMixResult {
+            inputs: vec![AudioMixState {
+                input_id: "embedded".into(),
+                gain_db: -12.5,
+                mute: false,
+                delay_ms: 250,
+            }],
+        },
+    );
 }
 
 #[test]

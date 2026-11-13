@@ -15,7 +15,7 @@ use cerastream_core::graph::{ElementSpec, Framerate, Overrides, Resolution};
 use cerastream_core::sources::DiscoveredDevice;
 use cerastream_hal::platform::Slot;
 use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
-use cerastream_ipc::messages::CompositionConfig;
+use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
 
 #[cfg(test)]
 use super::capture::source_mode::resolve_source_mode;
@@ -266,6 +266,15 @@ pub(super) fn secondary_capture_unavailable(device: &str, cause: CaptureCause) -
     }
 }
 
+pub(super) fn validate_geometry_support(config: &CompositionConfig) -> Result<(), EngineError> {
+    if config.layout == CompositionLayout::Custom {
+        return Err(EngineError::ParamsInvalid(
+            "composition-geometry-unsupported: custom layout is not supported yet".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_request_with(
     plan: PlatformPlan,
     primary_input_id: Option<&str>,
@@ -273,6 +282,7 @@ pub(crate) fn validate_request_with(
     devices: &[DiscoveredDevice],
     ready: bool,
 ) -> Result<CompositionSelection, EngineError> {
+    validate_geometry_support(config)?;
     if plan.provider(Slot::Compose).is_err() || !ready {
         return Err(capture_refusal(
             "composition-unsupported: rgacompositor did not pass its READY backend trial",

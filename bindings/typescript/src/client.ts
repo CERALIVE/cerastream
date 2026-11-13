@@ -31,6 +31,8 @@ import {
 	type RequestKeyframeResult,
 	requestKeyframeResultSchema,
 	requestSchemas,
+	type SetAudioMixParams,
+	type SetAudioMixResult,
 	type SetBitrateParams,
 	type SetBitrateResult,
 	type SetEdidProfileParams,
@@ -43,6 +45,7 @@ import {
 	type SubscribeEventsResult,
 	type SwitchInputParams,
 	type SwitchInputResult,
+	setAudioMixResultSchema,
 	setEdidProfileResultSchema,
 } from './messages.js';
 import { controlSocketPath } from './paths.js';
@@ -120,6 +123,9 @@ export interface CerastreamClient {
 	 */
 	setBitrate(params: SetBitrateParams): Promise<SetBitrateResult>;
 	requestKeyframe(): Promise<RequestKeyframeResult>;
+
+	/** Apply partial per-input gain (dB), mute and delay (ms) updates. */
+	setAudioMix(params: SetAudioMixParams): Promise<SetAudioMixResult>;
 
 	/**
 	 * Switch the HDMI-RX EDID profile transactionally: write, byte-verify,
@@ -281,6 +287,9 @@ class ClientImpl implements CerastreamClient {
 	}
 	async requestKeyframe(): Promise<RequestKeyframeResult> {
 		return requestKeyframeResultSchema.parse(await this.rawRequest('request-keyframe', {}));
+	}
+	async setAudioMix(params: SetAudioMixParams): Promise<SetAudioMixResult> {
+		return setAudioMixResultSchema.parse(await this.rawRequest('set-audio-mix', params));
 	}
 	async setEdidProfile(params: SetEdidProfileParams): Promise<SetEdidProfileResult> {
 		return setEdidProfileResultSchema.parse(await this.rawRequest('hdmirx.setEdidProfile', params));

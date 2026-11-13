@@ -166,6 +166,33 @@ export const switchAudioResultSchema = z.object({
 });
 export type SwitchAudioResult = z.infer<typeof switchAudioResultSchema>;
 
+// Additive mix method, outside the frozen v1 method registry.
+export const audioMixUpdateSchema = z.object({
+	input_id: z.string(),
+	gain_db: z.number().optional(),
+	mute: z.boolean().optional(),
+	delay_ms: z.number().int().min(0).max(4_294_967_295).optional(),
+});
+export type AudioMixUpdate = z.infer<typeof audioMixUpdateSchema>;
+
+export const setAudioMixParamsSchema = z.object({
+	inputs: z.array(audioMixUpdateSchema),
+});
+export type SetAudioMixParams = z.infer<typeof setAudioMixParamsSchema>;
+
+export const audioMixStateSchema = z.object({
+	input_id: z.string(),
+	gain_db: z.number(),
+	mute: z.boolean(),
+	delay_ms: z.number().int().min(0).max(4_294_967_295),
+});
+export type AudioMixState = z.infer<typeof audioMixStateSchema>;
+
+export const setAudioMixResultSchema = z.object({
+	inputs: z.array(audioMixStateSchema),
+});
+export type SetAudioMixResult = z.infer<typeof setAudioMixResultSchema>;
+
 // ---- 6. list-devices ----
 export const listDevicesParamsSchema = z
 	.object({
@@ -316,12 +343,22 @@ export const previewAvailabilitySchema = z.object({
 });
 export type PreviewAvailability = z.infer<typeof previewAvailabilitySchema>;
 
+export const audioMixCapsSchema = z.object({
+	max_inputs: z.number().int().min(0).max(255),
+	max_tracks: z.number().int().min(0).max(255),
+	gain_db_min: z.number(),
+	gain_db_max: z.number(),
+	delay_ms_max: z.number().int().min(0).max(4_294_967_295),
+});
+export type AudioMixCaps = z.infer<typeof audioMixCapsSchema>;
+
 export const getCapabilitiesResultSchema = z.object({
 	platform: platformCapsSchema,
 	encoder: encoderCapsSchema,
 	encoders: z.array(encoderCapabilitySchema).optional(),
 	sources: z.array(videoSourceCapSchema),
 	audio_live_switch: z.boolean().optional(),
+	audio_mix: audioMixCapsSchema.optional(),
 	audio_backends: z
 		.object({
 			supported: z.array(audioBackendSchema),

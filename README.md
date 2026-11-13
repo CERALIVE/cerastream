@@ -1,5 +1,11 @@
 # cerastream
 
+Schema `0.23.0` adds audio-input, track, per-input level and free-layout wire
+types [PARTIAL]. Mixing and custom geometry are still refused with typed errors;
+their reserved feature tokens are not advertised. The bindings package version
+is unchanged and this schema is unpublished. See the
+[capability contract](docs/agents/capability-contract.md) before consumer use.
+
 Contributor contracts: [lean agent rules](AGENTS.md),
 [engine subsystem index](docs/agents/README.md), and
 [TypeScript binding contracts](bindings/typescript/docs/agents/README.md).

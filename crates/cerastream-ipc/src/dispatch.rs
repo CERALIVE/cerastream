@@ -16,8 +16,9 @@ use crate::error::{
 };
 use crate::messages::{
     ChangeConfigParams, EventTopic, HelloParams, HelloResult, ListDevicesParams,
-    PreviewSessionParams, ReloadConfigParams, SetBitrateParams, SetEdidProfileParams, StartParams,
-    StopParams, SubscribeEventsParams, SwitchAudioParams, SwitchInputParams,
+    PreviewSessionParams, ReloadConfigParams, SetAudioMixParams, SetBitrateParams,
+    SetEdidProfileParams, StartParams, StopParams, SubscribeEventsParams, SwitchAudioParams,
+    SwitchInputParams,
 };
 use crate::protocol::{ErrorResponse, RequestId};
 
@@ -220,6 +221,15 @@ pub async fn handle_method(
     }
 
     match method {
+        "set-audio-mix" => {
+            let p: SetAudioMixParams = required(params)?;
+            engine
+                .set_audio_mix(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
         "start" => {
             let p: StartParams = required(params)?;
             validate_start_params(&p)?;
@@ -495,6 +505,7 @@ mod tests {
         }
         async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError> {
             Ok(GetCapabilitiesResult {
+                audio_mix: None,
                 platform: PlatformCaps {
                     supports_h265: true,
                     hardware_accelerated: false,

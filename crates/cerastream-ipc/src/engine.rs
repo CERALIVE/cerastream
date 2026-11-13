@@ -16,9 +16,10 @@ use crate::error::EngineError;
 use crate::messages::{
     ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult, ListDevicesParams,
     ListDevicesResult, PreviewSessionParams, PreviewSessionResult, ReloadConfigParams,
-    ReloadConfigResult, RequestKeyframeResult, SetBitrateParams, SetBitrateResult,
-    SetEdidProfileParams, SetEdidProfileResult, StartParams, StartResult, StopParams, StopResult,
-    SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult,
+    ReloadConfigResult, RequestKeyframeResult, SetAudioMixParams, SetAudioMixResult,
+    SetBitrateParams, SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult, StartParams,
+    StartResult, StopParams, StopResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    SwitchInputResult,
 };
 
 /// The control surface the IPC server drives. Implementations carry the real
@@ -28,6 +29,16 @@ use crate::messages::{
 /// corresponding Tier-1 RPC error (`error.rpc_code`).
 #[async_trait]
 pub trait EngineControl: Send + Sync + 'static {
+    /// Change a running mix's gain, mute and delay; refused until mixing is supported.
+    async fn set_audio_mix(
+        &self,
+        _params: SetAudioMixParams,
+    ) -> Result<SetAudioMixResult, EngineError> {
+        Err(EngineError::ParamsInvalid(
+            "audio-mix-inactive: no audio mix is active".to_string(),
+        ))
+    }
+
     /// Start the streaming pipeline (encode → bond → SRT).
     async fn start(&self, params: StartParams) -> Result<StartResult, EngineError>;
 

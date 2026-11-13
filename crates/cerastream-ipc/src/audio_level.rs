@@ -12,6 +12,15 @@ use crate::events::Event;
 /// maps it back to "floor".
 pub const AUDIO_LEVEL_FLOOR_DB: f64 = -1.0e6;
 
+/// Per-input channel levels in dBFS; `embedded` names network-source audio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioInputLevel {
+    pub input_id: String,
+    pub channels: u8,
+    pub rms_db: Vec<f64>,
+    pub peak_db: Vec<f64>,
+}
+
 /// Which owner produced an always-on audio-level sample (ADR-0007 §8). The idle
 /// sidecar owns the device while idle (`IdleMeter`); the streaming audio leg owns
 /// it while a session runs (`Active`).
@@ -72,6 +81,7 @@ impl Event {
         };
         let channels = u8::try_from(rms_db.len().max(peak_db.len())).unwrap_or(u8::MAX);
         Self::AudioLevel {
+            inputs: vec![],
             seq: 0,
             source: Some(MeterSourceIdentity { identity, owner }),
             channels: Some(channels),
@@ -88,6 +98,7 @@ impl Event {
     #[must_use]
     pub fn audio_level_unavailable(reason: MeterUnavailableReason) -> Self {
         Self::AudioLevel {
+            inputs: vec![],
             seq: 0,
             source: None,
             channels: None,

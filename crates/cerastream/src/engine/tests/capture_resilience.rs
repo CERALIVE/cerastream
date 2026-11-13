@@ -2383,6 +2383,7 @@ fn make_composition(engine: &Engine, primary: &str, secondary: &str) -> gst::Ele
         compositor.clone(),
         primary.to_string(),
         CompositionConfig {
+            rect: None,
             secondary_input_id: secondary.to_string(),
             layout: CompositionLayout::PipTopRight,
             alpha: None,

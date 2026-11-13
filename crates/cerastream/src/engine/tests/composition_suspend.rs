@@ -58,6 +58,7 @@ fn composition_params(primary: &str, secondary: &str) -> StartParams {
     .expect("valid params");
     params.input_id = Some(primary.to_string());
     params.composition = Some(CompositionConfig {
+        rect: None,
         secondary_input_id: secondary.to_string(),
         layout: CompositionLayout::PipTopRight,
         alpha: None,
@@ -79,6 +80,7 @@ fn composition_session(primary: &str, secondary: &str, down_since: Instant) -> S
         compositor,
         primary.to_string(),
         CompositionConfig {
+            rect: None,
             secondary_input_id: secondary.to_string(),
             layout: CompositionLayout::PipTopRight,
             alpha: None,
