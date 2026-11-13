@@ -29,7 +29,7 @@ impl PlatformProfile for Generic {
         super::software_capture_normalization(self.hardware())
     }
     fn preview_encoder(&self) -> Option<PreviewEncoderSpec> {
-        super::preview_encoder(self.hardware())
+        super::preview_encoder(self.hardware(), "videoscale")
     }
     fn convert_chain(&self) -> &'static [&'static str] {
         &["videoconvert"]

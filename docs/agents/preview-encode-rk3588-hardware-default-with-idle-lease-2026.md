@@ -17,7 +17,7 @@ publishes one (`mpph264enc`); every other board and the `generic` profile return
 `None` through the trait's default, so on them the feature is structurally absent
 rather than conditionally disabled.
 
-The descriptor is COMPLETE on purpose — factory name, codec, the bitrate property
+The descriptor is COMPLETE on purpose — factory name, scaler factory, codec, the bitrate property
 AND its unit AND its scale divisor, the keyframe property and its unit, who repeats
 SPS/PPS, the input-caps contract, and the static properties that must be pinned
 (`rc-mode=cbr`, `zero-copy-pkt=0`). A bare factory name leaves the consumer guessing
@@ -28,6 +28,11 @@ descriptor into the property writes the element actually needs — without that
 flattening `PreviewEncode::Hardware` realizes a BARE element that inherits whatever
 rate control `gstreamer1.0-rockchip1` happens to default to, and that package is
 versioned independently of this engine.
+
+The live splice receives the descriptor's scaler through
+`PreviewEncodeResolution` and `PreviewLegSpec.scaler`. RK3588 declares
+`rgaconvert` in its profile; software selection retains `videoscale`. The core
+splice makes no vendor choice. Standalone idle normalization is unchanged.
 
 `cerastream-core` never sees any of it as platform data; it receives an opaque list
 of `(property, value)` pairs. It cannot do otherwise — `cerastream-core` does not

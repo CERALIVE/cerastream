@@ -370,11 +370,12 @@ fn push_decoder(s: &mut Seq, decoder: Option<&str>) {
 /// this — a `None` here is a programmer error, never a silent transcode.
 #[must_use]
 pub fn build_passthrough(source: &SourceSpec) -> Option<GraphSpec> {
-    let parser = match &source.kind {
-        InputKind::UvcH264 { .. } => h264parse(),
-        InputKind::UvcH265 { .. } => h265parse(),
+    let codec = match &source.kind {
+        InputKind::UvcH264 { .. } => VideoCodec::H264,
+        InputKind::UvcH265 { .. } => VideoCodec::H265,
         _ => return None,
     };
+    let parser = ElementSpec::new(codec.info().parser_factory).prop("config-interval", "-1");
     let mut g = GraphSpec::new();
     let mux = g.push(
         ElementSpec::new("mpegtsmux")

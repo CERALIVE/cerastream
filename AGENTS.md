@@ -59,6 +59,8 @@ and read the contract for the subsystem you touch. This index routes every prese
 |---|---|
 | Build and platform prerequisites | [BUILD](docs/agents/build.md) |
 | Static HAL layer model [PARTIAL; profiles, assembly slots, probe policy, bitrate properties and pixel-path reports delegate] | [Staged layer model](docs/adding-a-platform.md#staged-layer-model) |
+| Codec parser, media type and wire identity [EXISTS] | `crates/cerastream-core/src/graph/codec.rs`; use `VideoCodec::info()` for codec mappings |
+| Preview splice scaler [EXISTS] | HAL `PreviewEncoderSpec.scaler` flows through `engine/preview_encode.rs` to core `PreviewLegSpec.scaler` |
 | Release packaging / suite | [THE RELEASE `.deb` IS BUILT IN THE TARGET SUITE [EXISTS]](docs/agents/the-release-deb-is-built-in-the-target-suite.md) |
 | LOC thresholds / legacy ceilings | [PURE-LOC GATE + LEGACY DEBT REGISTER (Todo 6)](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |
 | Golden fixture byte renders | [Builder freeze contracts](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |

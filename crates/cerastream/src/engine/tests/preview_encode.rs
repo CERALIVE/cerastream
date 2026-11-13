@@ -40,6 +40,7 @@ fn descriptor(
 ) -> PreviewEncoderSpec {
     PreviewEncoderSpec {
         element,
+        scaler: "rgaconvert",
         codec: Codec::H264,
         bitrate: PreviewBitrateProperty {
             property: bitrate_property,

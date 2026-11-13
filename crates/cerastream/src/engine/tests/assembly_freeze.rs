@@ -160,6 +160,7 @@ fn assembly_freeze_preview_tails() {
             previews.push((
                 "hardware",
                 PreviewLegSpec {
+                    scaler: spec.scaler,
                     encode: PreviewEncode::Hardware {
                         factory: spec.element.to_string(),
                         properties,

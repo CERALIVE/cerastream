@@ -10,6 +10,11 @@ HAL profiles and decoder selection now delegate to the
 their existing results. The engine's board-aware platform plan also supplies
 audit gating, allocation/HDMI-RX quirks, synthetic/network normalization, network
 decode and compositor availability; the remaining provider migration is incomplete.
+Graph assembly, decoder caps and engine codec reports share the elementary-stream
+table in `crates/cerastream-core/src/graph/codec.rs`. Forced x264 keeps its H.264
+stream identity and its distinct encoder-probe request token.
+The live preview splice also takes its scaler from the HAL preview descriptor:
+RK3588 supplies `rgaconvert`; software preview retains `videoscale`.
 
 Schema `0.22.0` adds the engine's automatic output codec
 (`encoder.default_codec`) and its session decision (`active_encode.route_reason`).

@@ -11,7 +11,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use parking_lot::Mutex;
 
-use cerastream_core::graph::{ElementSpec, GraphSpec, RealizedGraph, Role};
+use cerastream_core::graph::{ElementSpec, GraphSpec, RealizedGraph, Role, VideoCodec};
 use cerastream_core::sources::{InputKind, SourceSpec};
 use cerastream_hal::{select_decoder, DecoderClass, DecoderCodec, DetectedDecoder, HardwareKind};
 use cerastream_ipc::error::EngineError;
@@ -42,8 +42,8 @@ pub(crate) fn probe_gop(kind: &InputKind) -> GopProbe {
     };
 
     let parser = match kind {
-        InputKind::UvcH264 { .. } => "h264parse",
-        InputKind::UvcH265 { .. } => "h265parse",
+        InputKind::UvcH264 { .. } => VideoCodec::H264.info().parser_factory,
+        InputKind::UvcH265 { .. } => VideoCodec::H265.info().parser_factory,
         _ => return unknown(started),
     };
 
@@ -148,11 +148,11 @@ pub(crate) fn classify_gop(keyframe_ns: &[u64], seen_any: bool, duration_ms: u64
 /// mistaken for a codec. Reported as `active_encode.input_codec`.
 pub(crate) fn network_input_codec_token(caps: &gst::Caps) -> Option<String> {
     let name = caps.structure(0)?.name();
-    if name.starts_with("video/x-h264") {
-        return Some("h264".to_string());
+    if name.starts_with(VideoCodec::H264.info().media_type) {
+        return Some(VideoCodec::H264.info().wire_token.to_string());
     }
-    if name.starts_with("video/x-h265") {
-        return Some("h265".to_string());
+    if name.starts_with(VideoCodec::H265.info().media_type) {
+        return Some(VideoCodec::H265.info().wire_token.to_string());
     }
     if name.starts_with("image/jpeg") || name.starts_with("video/mjpeg") {
         return Some("mjpeg".to_string());

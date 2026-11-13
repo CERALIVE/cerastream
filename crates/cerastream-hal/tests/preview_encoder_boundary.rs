@@ -25,6 +25,7 @@ use cerastream_hal::{
 /// whose only job is to be *some* declared capability.
 const FIXTURE: PreviewEncoderSpec = PreviewEncoderSpec {
     element: "qsvh264enc",
+    scaler: "rgaconvert",
     codec: Codec::H264,
     bitrate: PreviewBitrateProperty {
         property: "bitrate",

@@ -210,8 +210,8 @@ fn classify_exit(status: &std::process::ExitStatus) -> EncoderProbeVerdict {
 pub(crate) fn codec_token(codec: VideoCodec) -> &'static str {
     match codec {
         VideoCodec::X264 => "x264",
-        VideoCodec::H264 => "h264",
-        VideoCodec::H265 => "h265",
+        VideoCodec::H264 => VideoCodec::H264.info().wire_token,
+        VideoCodec::H265 => VideoCodec::H265.info().wire_token,
     }
 }
 

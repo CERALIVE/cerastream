@@ -175,11 +175,12 @@ fn software_capture_normalization(kind: HardwareKind) -> CaptureNormalization {
     clippy::expect_used,
     reason = "The declared preview encoder has a bitrate property and an input format"
 )]
-fn preview_encoder(kind: HardwareKind) -> Option<PreviewEncoderSpec> {
+fn preview_encoder(kind: HardwareKind, scaler: &'static str) -> Option<PreviewEncoderSpec> {
     let decl = element(kind, Slot::PreviewEncode)?;
     let bitrate = decl.bitrate.expect("preview bitrate declaration");
     Some(PreviewEncoderSpec {
         element: decl.factory,
+        scaler,
         codec: Codec::H264,
         bitrate: PreviewBitrateProperty {
             property: bitrate.gobject_property,

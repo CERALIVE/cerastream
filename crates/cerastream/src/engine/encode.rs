@@ -131,12 +131,7 @@ pub(crate) fn encoder_bitrate_property(plan: PlatformPlan, video: VideoCodec) ->
 }
 
 pub(crate) fn video_parser_spec(video: VideoCodec) -> ElementSpec {
-    match video {
-        VideoCodec::X264 | VideoCodec::H264 => {
-            ElementSpec::new("h264parse").prop("config-interval", "-1")
-        }
-        VideoCodec::H265 => ElementSpec::new("h265parse").prop("config-interval", "-1"),
-    }
+    ElementSpec::new(video.info().parser_factory).prop("config-interval", "-1")
 }
 
 /// Assemble the field-driven encode tail: the switcher output feeds the
@@ -243,10 +238,7 @@ pub(crate) fn map_graph_error(
 }
 
 pub(crate) fn video_codec_label(video: VideoCodec) -> &'static str {
-    match video {
-        VideoCodec::X264 | VideoCodec::H264 => "h264",
-        VideoCodec::H265 => "h265",
-    }
+    video.info().wire_token
 }
 
 pub(crate) fn make(factory: &str) -> Result<gst::Element, EngineError> {
@@ -360,8 +352,8 @@ mod property_writes;
 
 pub(crate) fn codec_str(codec: Codec) -> &'static str {
     match codec {
-        Codec::H265 => "h265",
-        Codec::H264 => "h264",
+        Codec::H265 => VideoCodec::H265.info().wire_token,
+        Codec::H264 => VideoCodec::H264.info().wire_token,
     }
 }
 

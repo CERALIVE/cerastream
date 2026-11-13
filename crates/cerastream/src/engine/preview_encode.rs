@@ -51,6 +51,8 @@ pub(crate) struct PreviewEncodeResolution {
     pub requested: PreviewEncodeMode,
     /// The encoder the session graph is actually built with.
     pub encode: PreviewEncode,
+    /// Scaler paired with the selected preview encoder.
+    pub scaler: &'static str,
     /// Set only when a `hardware` request could not be honoured.
     pub fallback: Option<PreviewEncodeFallback>,
     /// The element this platform's HAL descriptor publishes for preview, or
@@ -104,6 +106,7 @@ impl PreviewEncodeResolution {
     pub(crate) fn leg_spec(&self, platform: HardwareKind) -> PreviewLegSpec {
         PreviewLegSpec {
             encode: self.encode.clone(),
+            scaler: self.scaler,
             program_input_is_encoder_native: cerastream_hal::profile(platform)
                 .capture_normalization()
                 .feeds_encoder_natively(),
@@ -132,6 +135,7 @@ impl PreviewEncodeResolution {
         Self {
             requested,
             encode: PreviewEncode::default(),
+            scaler: "videoscale",
             fallback: None,
             selected,
             spliced: false,
@@ -146,6 +150,7 @@ impl PreviewEncodeResolution {
         Self {
             requested,
             encode: PreviewEncode::default(),
+            scaler: "videoscale",
             fallback: Some(fallback),
             selected: Some(selected),
             spliced: false,
@@ -184,6 +189,7 @@ pub(crate) fn resolve_preview_encode(
                 factory: spec.element.to_string(),
                 properties: element.props,
             },
+            scaler: spec.scaler,
             fallback: None,
             selected: Some(spec.element),
             spliced: false,
@@ -210,6 +216,10 @@ pub(crate) fn resolve_preview_encode(
         ),
     }
 }
+
+#[cfg(test)]
+#[path = "tests/preview_scaler.rs"]
+mod scaler_tests;
 
 /// Flatten a platform's preview descriptor into the element spec the preview
 /// branch should build: its static properties, its keyframe cadence, and its

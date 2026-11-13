@@ -227,8 +227,8 @@ const MODE_PRECEDENCE: [CaptureFamily; 3] = [
 /// The GStreamer media type a selectable capture family is carried by.
 pub(crate) fn family_media_type(family: CaptureFamily) -> &'static str {
     match family {
-        CaptureFamily::UvcH265 => "video/x-h265",
-        CaptureFamily::UvcH264 => "video/x-h264",
+        CaptureFamily::UvcH265 => graph::VideoCodec::H265.info().media_type,
+        CaptureFamily::UvcH264 => graph::VideoCodec::H264.info().media_type,
         CaptureFamily::Mjpeg => "image/jpeg",
         CaptureFamily::Raw => "video/x-raw",
     }

@@ -69,6 +69,6 @@ impl PlatformProfile for Rk3588 {
     /// program path uses for in-encoder scaling: the preview branch downscales
     /// through the silicon `rgaconvert` path before the capsfilter.
     fn preview_encoder(&self) -> Option<PreviewEncoderSpec> {
-        super::preview_encoder(self.hardware())
+        super::preview_encoder(self.hardware(), "rgaconvert")
     }
 }
