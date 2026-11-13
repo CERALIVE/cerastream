@@ -8,6 +8,7 @@ use super::encode::property_error;
 use cerastream_core::graph::properties::{apply_properties, CheckedPropertyExt};
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use parking_lot::Mutex;
 
 use cerastream_core::graph::{self, AudioCodec, ElementSpec};
 use cerastream_core::sources::{srt_ingest_uri, InputKind};
@@ -19,9 +20,10 @@ use cerastream_ipc::messages::AudioConfig;
 use crate::audio::{resolve_audio_plan, AudioPlan};
 
 use super::audio::{make_program_level, resolve_audio_codec};
-use super::encode::{link, make, make_from_spec};
+use super::encode::{link, make, make_from_spec, set_audio_delay_signed};
 use super::platform_plan::PlatformPlan;
 use super::probe::{network_input_codec_token, NetworkCodecCell};
+use super::AUDIO_DELAY_ELEMENT;
 mod declared;
 
 type PadLinker = dyn Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>;
@@ -228,7 +230,7 @@ pub(crate) fn build_network_video_branch(
 
 /// Splice the embedded-audio encode chain into the program mux when a network
 /// source's audio pad appears: `(decode when compressed →) audioconvert →
-/// audioresample → capsfilter → level → encoder → parser → mpegtsmux.sink_%d`. Built
+/// audioresample → capsfilter → level → a_delay → encoder → parser → mpegtsmux.sink_%d`. Built
 /// lazily on pad-added so a video-only publish never leaves the mux a stalled,
 /// buffer-less audio request pad. Returns the mux request sink pad.
 ///
@@ -244,8 +246,16 @@ pub(crate) fn attach_embedded_audio(
     mux: &gst::Element,
     branch: &NetworkAudioBranch,
     src_pad: &gst::Pad,
+    delay_ms: i32,
 ) -> Result<gst::Pad, EngineError> {
-    attach_embedded_audio_with(pipeline, mux, branch, src_pad, &link_dynamic_source_pad)
+    attach_embedded_audio_with(
+        pipeline,
+        mux,
+        branch,
+        src_pad,
+        delay_ms,
+        &link_dynamic_source_pad,
+    )
 }
 
 fn attach_embedded_audio_with(
@@ -253,6 +263,7 @@ fn attach_embedded_audio_with(
     mux: &gst::Element,
     branch: &NetworkAudioBranch,
     src_pad: &gst::Pad,
+    delay_ms: i32,
     link_pad: &PadLinker,
 ) -> Result<gst::Pad, EngineError> {
     let convert = make("audioconvert")?;
@@ -264,10 +275,22 @@ fn attach_embedded_audio_with(
         .set_property_checked("caps", &caps)
         .map_err(property_error)?;
     let level = make_program_level()?;
+    let a_delay = make("identity")?;
+    a_delay
+        .set_property_checked("name", AUDIO_DELAY_ELEMENT)
+        .map_err(property_error)?;
     let encoder = make(branch.encoder)?;
     let parser = make(branch.parser)?;
 
-    for e in [&convert, &resample, &capsfilter, &level, &encoder, &parser] {
+    for e in [
+        &convert,
+        &resample,
+        &capsfilter,
+        &level,
+        &a_delay,
+        &encoder,
+        &parser,
+    ] {
         pipeline
             .add(e)
             .map_err(|err| EngineError::Internal(format!("add embedded audio element: {err}")))?;
@@ -277,7 +300,9 @@ fn attach_embedded_audio_with(
     link(&convert, &resample)?;
     link(&resample, &capsfilter)?;
     link(&capsfilter, &level)?;
-    link(&level, &encoder)?;
+    set_audio_delay_signed(pipeline, delay_ms)?;
+    link(&level, &a_delay)?;
+    link(&a_delay, &encoder)?;
     link(&encoder, &parser)?;
 
     let mux_sink = mux.request_pad_simple("sink_%d").ok_or_else(|| {
@@ -347,6 +372,7 @@ pub(crate) fn splice_network_leg(
     caps: &gst::Caps,
     index: usize,
     audio: Option<NetworkAudioBranch>,
+    audio_delay_ms: Arc<Mutex<i32>>,
     codec_cell: Option<Arc<NetworkCodecCell>>,
     plan: PlatformPlan,
 ) -> Result<gst::Pad, EngineError> {
@@ -396,9 +422,10 @@ pub(crate) fn splice_network_leg(
             }
             NetworkMedia::Audio => {
                 if let Some(branch) = audio.as_ref() {
-                    if let Err(e) =
-                        attach_embedded_audio_with(&pipeline, &mux, branch, pad, &link_pad)
-                    {
+                    let delay_ms = audio_delay_ms.lock();
+                    if let Err(e) = attach_embedded_audio_with(
+                        &pipeline, &mux, branch, pad, *delay_ms, &link_pad,
+                    ) {
                         eprintln!("embedded audio pad link failed: {e}");
                         if srt_demux == "tsdemux" {
                             gst::element_error!(pipeline, gst::StreamError::Decode, ("{e}"));
