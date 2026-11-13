@@ -48,6 +48,7 @@ fn expected(kind: HardwareKind, slot: Slot) -> Option<Provider> {
         Slot::Decode(codec) => Some(Provider::Detected {
             hint: preference_hint(codec, kind),
         }),
+        Slot::Encode(Codec::H265) if kind == HardwareKind::Generic => None,
         Slot::Encode(codec) => {
             let spec = match codec {
                 Codec::H264 => profile.h264_encoder(),

@@ -1,4 +1,4 @@
-//! Software fallback profile — `x26x` encoders, no hardware accel, kbit/second.
+//! Software H.264 profile — no hardware accel, kbit/second.
 
 use crate::capture_normalization::CaptureNormalization;
 use crate::preview_capability::PreviewEncoderSpec;
@@ -8,7 +8,16 @@ use crate::types::{
     Resolution, VideoSourceDescriptor,
 };
 
-/// Software fallback profile — `x26x` encoders, no hardware accel, kbit/second.
+// Kept for the trait; H.265 is not offered on Generic.
+const H265_ENCODER: EncoderSpec = EncoderSpec {
+    element: "x265enc",
+    codec: Codec::H265,
+    bitrate: super::VENC_KBPS,
+    static_properties: &[("speed-preset", "2"), ("key-int-max", "60")],
+    input_formats: &["I420"],
+};
+
+/// Software H.264 profile — no hardware accel, kbit/second.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Generic;
 
@@ -17,7 +26,7 @@ impl PlatformProfile for Generic {
         HardwareKind::Generic
     }
     fn h265_encoder(&self) -> EncoderSpec {
-        super::encoder(self.hardware(), Codec::H265)
+        H265_ENCODER
     }
     fn h264_encoder(&self) -> EncoderSpec {
         super::encoder(self.hardware(), Codec::H264)
@@ -39,7 +48,7 @@ impl PlatformProfile for Generic {
     }
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            supports_h265: true,
+            supports_h265: false,
             hardware_accelerated: false,
             max_resolution: Resolution::HD_1080P,
             max_framerate: 60,

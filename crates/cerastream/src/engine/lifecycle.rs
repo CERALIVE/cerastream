@@ -13,6 +13,8 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 
 use cerastream_bitrate::BalancerRunner;
+use cerastream_core::graph::VideoCodec;
+use cerastream_hal::{platform::Slot, Codec};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
@@ -26,7 +28,8 @@ use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::capture_resilience::StartOrigin;
 use super::capture_resilience::{capture_degraded_notice, capture_degraded_selected_notice};
 use super::egress::{egress_loop, EgressWorker};
-use super::encode::{set_encoder_bitrate, streaming_status};
+use super::encode::{codec_str, set_encoder_bitrate, streaming_status};
+use super::hardware::{platform_profile, resolve_video_codec};
 use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
 use super::preview_leg::CaptureLeaseError;
 use super::{teardown_off_worker, Engine, Session};
@@ -86,6 +89,17 @@ impl Engine {
             {
                 return Err(EngineError::AlreadyStreaming);
             }
+            let codec = match resolve_video_codec(params.codec, platform_profile(self.platform))? {
+                VideoCodec::H264 | VideoCodec::X264 => Codec::H264,
+                VideoCodec::H265 => Codec::H265,
+            };
+            self.plan.provider(Slot::Encode(codec)).map_err(|_| {
+                EngineError::ParamsInvalid(format!(
+                    "codec-unsupported: codec '{}' is not available on platform '{}'",
+                    codec_str(codec),
+                    self.platform.as_str()
+                ))
+            })?;
             inner.state = StreamState::Starting;
         }
         if origin == StartOrigin::Operator {

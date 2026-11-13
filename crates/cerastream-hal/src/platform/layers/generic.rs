@@ -42,16 +42,6 @@ pub static LAYER: Layer = Layer {
                 needs_scaler: false,
             })),
         ),
-        (
-            Slot::Encode(Codec::H265),
-            Decl::Provide(Provider::Element(ElementDecl {
-                factory: "x265enc",
-                static_props: &[("speed-preset", "2"), ("key-int-max", "60")],
-                bitrate: Some(VENC_KBPS),
-                input_formats: &["I420"],
-                needs_scaler: false,
-            })),
-        ),
         (Slot::NetworkDecode, Decl::Provide(Provider::Autoplug)),
     ],
     quirks: &[],

@@ -54,8 +54,8 @@ post-hello JSON-RPC method (one new dispatch arm — additive only; `hello` and
   supported codecs, and `supported_source_kinds` expressed in the VideoSource-id
   string space (`hdmi`, `libuvch264`, `usb_mjpeg`, `v4l_mjpeg`, `camlink`, `rtmp`,
   `srt`, `test`). `usb_mjpeg` and `v4l_mjpeg` both map to `InputKind::Mjpeg`
-  (many-to-one). Generic H.265 is offered with a "software encode — high CPU"
-  warning badge.
+  (many-to-one). Generic offers only H.264 through resolved encode slots;
+  an H.265 start request retains the typed `codec-unsupported` refusal.
 
 The additive `encoders[]` block is the per-codec engine truth consumed by CeraUI:
 `codec`, maximum pixel resolution, maximum whole framerate, normalized raw input
