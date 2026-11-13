@@ -451,6 +451,13 @@ impl Engine {
                 element: composition.element.clone(),
                 pad_index: super::composition::SECONDARY_PAD_INDEX,
                 alpha,
+                rectangle: session
+                    .capture_targets
+                    .get(&route_id)
+                    .and_then(|target| match target {
+                        CaptureLegTarget::Compositor { rectangle, .. } => *rectangle,
+                        CaptureLegTarget::Switch(_) => None,
+                    }),
             };
             session.degrade_capture_leg(&route_id);
             RebindJob {

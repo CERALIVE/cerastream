@@ -333,6 +333,7 @@ impl Matrix {
                 element: compositor.clone(),
                 pad_index: super::composition::PRIMARY_PAD_INDEX,
                 alpha: None,
+                rectangle: None,
             },
         );
         compositor.set_property("auto-switch", false);

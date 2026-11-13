@@ -1,5 +1,6 @@
+use cerastream_core::graph::Resolution;
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
+use cerastream_ipc::messages::{CompositionConfig, CompositionLayout, StartParams};
 
 use crate::engine::capture::CaptureLegTarget;
 use crate::engine::Engine;
@@ -8,6 +9,13 @@ use crate::engine::Engine;
 pub(crate) enum CompositionProperty {
     Layout(CompositionLayout),
     Alpha(f64),
+    Rect {
+        pad: u32,
+        xpos: Option<i32>,
+        ypos: Option<i32>,
+        width: Option<i32>,
+        height: Option<i32>,
+    },
 }
 
 pub(crate) fn apply_live_change_with(
@@ -20,7 +28,11 @@ pub(crate) fn apply_live_change_with(
         rebind_secondary(&next.secondary_input_id, next.alpha)?;
     }
     write_property(CompositionProperty::Layout(next.layout));
-    write_property(CompositionProperty::Alpha(next.alpha.unwrap_or(1.0)));
+    if current.alpha != next.alpha
+        || (current.layout != CompositionLayout::Custom && next.layout != CompositionLayout::Custom)
+    {
+        write_property(CompositionProperty::Alpha(next.alpha.unwrap_or(1.0)));
+    }
     Ok(())
 }
 
@@ -28,7 +40,11 @@ impl Engine {
     pub(in crate::engine) fn apply_live_composition(
         &self,
         next: CompositionConfig,
+        params: &StartParams,
     ) -> Result<(), EngineError> {
+        super::validate_geometry_support(&next)?;
+        let overrides = crate::engine::session::resolve_overrides(params)?;
+        let frame = overrides.resolution.map_or((640, 480), Resolution::dims);
         let current = self
             .inner
             .lock()
@@ -40,11 +56,18 @@ impl Engine {
                 Ok(composition.config().clone())
             })
             .ok_or_else(|| EngineError::ParamsInvalid("composition is not active".to_string()))??;
-        let mut properties = Vec::with_capacity(2);
+        let mut properties = Vec::with_capacity(8);
         apply_live_change_with(
             &current,
             &next,
-            |property| properties.push(property),
+            |property| {
+                if matches!(property, CompositionProperty::Layout(_)) {
+                    super::geometry::write_live_rectangles((&current, &next), frame, |rectangle| {
+                        properties.push(rectangle)
+                    });
+                }
+                properties.push(property);
+            },
             |input_id, alpha| self.rebind_composition_secondary(input_id, alpha),
         )?;
         let mut inner = self.inner.lock();
@@ -65,10 +88,22 @@ impl Engine {
                     element: composition.element.clone(),
                     pad_index: super::SECONDARY_PAD_INDEX,
                     alpha,
+                    rectangle: super::geometry::pad_rectangle(composition.config(), 1, frame),
                 },
             )
         };
         session.capture_targets.insert(secondary_input_id, target);
+        if let Some(composition) = &session.composition {
+            session.capture_targets.insert(
+                composition.primary_input_id.clone(),
+                CaptureLegTarget::Compositor {
+                    element: composition.element.clone(),
+                    pad_index: super::PRIMARY_PAD_INDEX,
+                    alpha: None,
+                    rectangle: super::geometry::pad_rectangle(composition.config(), 0, frame),
+                },
+            );
+        }
         Ok(())
     }
 }

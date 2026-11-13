@@ -77,11 +77,11 @@ async fn audio_mix_loud_gain_returns_typed_params_decode_error() {
 }
 
 #[tokio::test]
-async fn composition_custom_returns_typed_geometry_unsupported() {
+async fn composition_custom_returns_typed_rect_range() {
     let mut params = start();
     params["composition"] = json!({
         "secondary_input_id": "camera-b", "layout": "custom",
-        "rect": {"x": 0.25, "y": 0.125, "width": 0.5, "height": 0.5}
+        "rect": {"x": 0.25, "y": 0.125, "width": 0.05, "height": 0.5}
     });
-    refusal("start", params, "composition-geometry-unsupported").await;
+    refusal("start", params, "composition-rect-range").await;
 }

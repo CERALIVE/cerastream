@@ -186,7 +186,7 @@ impl Engine {
         merged: StartParams,
         composition: cerastream_ipc::messages::CompositionConfig,
     ) -> ChangeConfigResult {
-        match self.apply_live_composition(composition) {
+        match self.apply_live_composition(composition, &merged) {
             Ok(()) => {
                 if let Some(current) = self.inner.lock().current_params.as_mut() {
                     *current = merged;

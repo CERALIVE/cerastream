@@ -11,7 +11,7 @@ Rust binary; device engine delivery is separate. OPi evidence and the related
 pre-videorate allocation correction:
 [`docs/notes/composition-lifecycle.md`](../notes/composition-lifecycle.md).
 
-`start.composition = { secondary_input_id, layout, alpha? }` selects a two-leg
+`start.composition = { secondary_input_id, layout, alpha?, rect? }` selects a two-leg
 transcode graph instead of the default switching graph. Both device ids resolve
 through the same `DiscoveredDevice` → `InputKind` → `SourceSpec` →
 `build_capture_leg` path as ordinary capture. The primary normalizes to progressive
@@ -71,4 +71,10 @@ resume has run against a real `rgacompositor`; the host stands in with
 TRANSITIONS" §3. The default no-composition path and its `fallbackswitch`
 semantics are unchanged. Schema `0.14.0`; bindings
 package prepared as `2026.9.3` for tag `bindings-v2026.9.3` after merge.
+
+Schema 0.23.0 additionally accepts `custom` with a validated `rect`. It pins
+`sink_0` to the full output and places `sink_1` in even output pixels, including
+after pad rejoin. Live moves shrink before moving and grow afterwards.
+`composition-geometry` requires its own property trial as well as composition
+availability. [Geometry details and host proof limits](../notes/composition-geometry.md).
 

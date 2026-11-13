@@ -259,6 +259,7 @@ pub(crate) enum CaptureLegTarget {
         element: gst::Element,
         pad_index: u32,
         alpha: Option<f64>,
+        rectangle: Option<super::composition::geometry::PixelRect>,
     },
 }
 
@@ -287,6 +288,7 @@ impl CaptureLegTarget {
                 element,
                 pad_index,
                 alpha,
+                rectangle,
             } => {
                 let name = format!("sink_{pad_index}");
                 let pad = element.request_pad_simple(&name).ok_or_else(|| {
@@ -296,6 +298,14 @@ impl CaptureLegTarget {
                     if let Err(error) = pad.set_property_checked("alpha", alpha.unwrap_or(1.0)) {
                         element.release_request_pad(&pad);
                         return Err(capture_property_error(error));
+                    }
+                }
+                if let Some(rectangle) = rectangle {
+                    for (property, value) in rectangle.properties() {
+                        if let Err(error) = pad.set_property_checked(property, value) {
+                            element.release_request_pad(&pad);
+                            return Err(capture_property_error(error));
+                        }
                     }
                 }
                 Ok(pad)

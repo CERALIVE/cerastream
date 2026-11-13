@@ -1,8 +1,9 @@
 # cerastream
 
 Schema `0.23.0` adds audio-input, track, per-input level and free-layout wire
-types [PARTIAL]. Mixing and custom geometry are still refused with typed errors;
-their reserved feature tokens are not advertised. The bindings package version
+types [PARTIAL]. Mixing is still refused with typed errors. Custom geometry works
+at start and live when the composition and geometry trials pass; clients gate it
+on `composition-geometry`. The bindings package version
 is unchanged and this schema is unpublished. See the
 [capability contract](docs/agents/capability-contract.md) before consumer use.
 
@@ -563,7 +564,10 @@ RK3588 also supports an optional two-source composition session. Supplying
 DMA-BUF leg through the same capture resolver, combines them in the first-party
 `rgacompositor`, and keeps the existing encode/mux/transport tail. The six
 PiP/PbP presets and optional secondary alpha mirror the element's real property
-contract. `change-config.composition` changes layout/alpha directly on the live
+contract. The additional `custom` layout takes an output-frame fraction `rect`;
+the primary stays full-frame and the secondary uses even output pixels.
+See [custom geometry](docs/notes/composition-geometry.md) for validation and live
+write ordering. `change-config.composition` changes layout/alpha/rect directly on the live
 element and rebinds a changed secondary through the existing capture recovery
 path. Clients offer this only when `get-capabilities.features` contains
 `composition`, which requires a real `rgacompositor` READY trial plus two distinct

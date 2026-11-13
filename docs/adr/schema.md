@@ -105,7 +105,7 @@ export const compositionLayoutSchema = z.enum([
 ]);
 export const compositionRectSchema = z.object({
   x: z.number(), y: z.number(), width: z.number(), height: z.number(),
-}); // fractions of the output frame; geometry application is not enabled yet
+}); // output-frame fractions; application requires composition-geometry
 export const compositionConfigSchema = z.object({
   secondary_input_id: z.string(),
   layout: compositionLayoutSchema,
@@ -1219,19 +1219,26 @@ returns `{ inputs: AudioMixState[] }`. Updates contain `input_id` and optional
 
 `composition.layout` additionally accepts `custom`; optional `composition.rect`
 contains `x`, `y`, `width`, `height` as fractions of the output frame from 0 to 1.
-The other six layout nicks retain their meaning. Bounds for future application
+The other six layout nicks retain their meaning. Application bounds
 are declared in both languages: `AUDIO_MIX_MAX_INPUTS = 4`,
 `AUDIO_MIX_MAX_TRACKS = 4`, `AUDIO_GAIN_DB_MIN = -60.0`,
 `AUDIO_GAIN_DB_MAX = 12.0`, `COMPOSITION_RECT_MIN = 0.125`.
-These wire types do not enable mixing or geometry application.
+Mixing remains unsupported. Custom geometry is implemented at start and live.
 
 `AUDIO_MIX_FEATURE = "audio-mix"` and
-`COMPOSITION_GEOMETRY_FEATURE = "composition-geometry"` are reserved constants,
-absent from `ENGINE_FEATURES` and runtime capabilities. `audio_mix` is not
+`COMPOSITION_GEOMETRY_FEATURE = "composition-geometry"` are negotiation constants.
+Geometry joins `ENGINE_FEATURES`, but the runtime advertises it only when
+composition is available and the geometry trial finds the `custom` layout nick
+and sink-pad `xpos`. Audio mix remains reserved and unadvertised; `audio_mix` is not
 emitted. A start carrying `audio.inputs` (including an empty array) returns
 ParamsInvalid with `audio-mix-unsupported`; `set-audio-mix` returns ParamsInvalid
-with `audio-mix-inactive`; custom layout returns ParamsInvalid with
-`composition-geometry-unsupported`. A string `gain_db`, such as `"loud"`,
+with `audio-mix-inactive`. Custom layout requires `rect`; presets forbid it.
+Rectangle values must be finite and nonnegative, fit within the frame and have
+width and height at least 0.125. Failures return ParamsInvalid tokens
+`composition-rect-missing`, `composition-rect-unexpected`, and
+`composition-rect-range`. Pixels floor to even integers; the primary stays
+full-frame. [Geometry application and write order](../notes/composition-geometry.md).
+A string `gain_db`, such as `"loud"`,
 fails parameter decoding with the same typed `cerastream.params.invalid`
 code (`-32602`). No field becomes required on an existing payload.
 Package `2026.11.0` is unchanged; schema `0.23.0` is unpublished and requires
@@ -1420,7 +1427,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 | Version | Change |
 |---------|--------|
-| `0.23.0` (unpublished; package unchanged) | Optional audio inputs, mix capability bounds, per-input levels and a free layout rectangle; additive `set-audio-mix` and `custom` layout. Reserved features remain unadvertised and unsupported operations return typed refusals. |
+| `0.23.0` (unpublished; package unchanged) | Optional audio inputs, mix capability bounds, per-input levels and a free layout rectangle; additive `set-audio-mix` and `custom` layout. Geometry works at start and live with a trial-gated feature; mixing remains unadvertised and returns typed refusals. |
 | `0.22.0` (prepared package `2026.11.0`) | Optional open-string `encoder.default_codec` and `active_encode.route_reason`; known `ROUTE_REASONS` mirrored in Rust and TypeScript. Existing fields and features unchanged. |
 | `0.21.0` (prepared package `2026.9.11`) | Optional capture status/suspension/transition/active source/retime block with open output tokens and isolated malformed-block recovery; optional source-mode fields on switch targets; closed policy inputs; two new catalog tokens withheld until supported; shared 65 s internal-transition bound. |
 | `0.20.0` (package `2026.9.10`) | Encoder restart/fault observability: additive-optional `status.active_encode.{encoder_restarts,kernel_faults}`, polled from the Rockchip encoder element on the existing 2 s liveness heartbeat. Absent ≠ `0`; `kernel_faults: 0` is weak evidence because the plugin fault bridge is opt-in and ships off. Existing fields/methods/topics unchanged. |

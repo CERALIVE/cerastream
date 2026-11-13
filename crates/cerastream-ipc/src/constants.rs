@@ -22,7 +22,7 @@ pub const AUDIO_GAIN_DB_MIN: f64 = -60.0;
 pub const AUDIO_GAIN_DB_MAX: f64 = 12.0;
 /// Minimum free-inset side as a fraction of the output frame.
 pub const COMPOSITION_RECT_MIN: f64 = 0.125;
-/// Reserved feature tokens; deliberately absent from `ENGINE_FEATURES`.
+/// Negotiated feature tokens; audio mix remains reserved.
 pub const AUDIO_MIX_FEATURE: &str = "audio-mix";
 pub const COMPOSITION_GEOMETRY_FEATURE: &str = "composition-geometry";
 
@@ -135,7 +135,7 @@ pub const COMPOSITION_FEATURE: &str = "composition";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 7] = [
+pub const ENGINE_FEATURES: [&str; 8] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
@@ -143,6 +143,7 @@ pub const ENGINE_FEATURES: [&str; 7] = [
     COMPOSITION_FEATURE,
     "capture-standby",
     "failover-rate-policy",
+    COMPOSITION_GEOMETRY_FEATURE,
 ];
 
 #[cfg(test)]
