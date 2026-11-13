@@ -1,9 +1,8 @@
 //! The concrete [`PlatformProfile`] implementations — one file per platform —
 //! and the `match`-based selector.
 //!
-//! GUARDRAIL: selection is trait objects + `match` ONLY. No registry, no
-//! dynamic plugin loading, no capability-negotiation protocol
-//! (`docs/ARCHITECTURE.md` §8).
+//! GUARDRAIL: static layers chosen by one `match`; no runtime registration, no
+//! dynamic plugin loading, no capability negotiation (`docs/ARCHITECTURE.md` §8).
 //!
 //! Per-platform data is sourced from the ceracoder `PipelineBuilder` builders
 //! (retired 2026-06-11; preserved at github.com/CERALIVE/ceracoder) and verified
@@ -11,8 +10,8 @@
 //! representative static properties are the 1080p variant's values (see the
 //! fixture cited in the per-platform expectation tests).
 //!
-//! ADDING A PLATFORM: one new file + one `match` arm + one identity-parse arm —
-//! the full runbook with validation steps is `docs/adding-a-platform.md`.
+//! ADDING A PLATFORM: the runbook with every file to touch is
+//! `docs/adding-a-platform.md`.
 
 mod generic;
 mod jetson;

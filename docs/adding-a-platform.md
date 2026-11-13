@@ -1,173 +1,212 @@
 # Adding a hardware platform
 
-The HAL is deliberately boring: **trait objects + one `match`** (guardrail,
-`docs/ARCHITECTURE.md` §8 — no registry, no dynamic plugin loading, no
-capability negotiation). Adding a SoC is one new file plus two match arms; the
-conformance harness validates the new profile automatically.
+Platform policy is static data: layers chosen by one `match`. There's no runtime
+registration, no dynamic plugin loading and no capability negotiation
+(`docs/ARCHITECTURE.md` §8). Adding a board or a chip means adding declarations
+and match arms; the compiler points at every arm a new variant needs, so never
+bypass it with a `_` arm.
 
-Worked example: the N100 profile (`crates/cerastream-hal/src/profiles/n100.rs`)
-is the smallest complete reference — hardware encoder, kbps unit, 1080p cap.
+Nothing on this page qualifies a board or a chip. Qualification is a measurement
+on real hardware, recorded in `docs/notes/hardware-validation.md`.
 
 ## Staged layer model
 
-[PARTIAL] `crates/cerastream-hal/src/platform/` declares static chip, accelerator,
-CPU architecture and generic layers. The four production profiles resolve encoder
-specs, defaults, capture converter factories and optional preview encoders through
-this chain. Decoder hints come from its Decode slots, and sealed chains require
-their declared decoder instead of ranking other detected candidates. Public
-profile signatures, capture memory contracts and preview contracts are unchanged.
-The engine keeps one board-aware `PlatformPlan`, exposed through
-`crates/cerastream/src/engine/platform_plan.rs`. Startup resolves the exact board
-compatible token separately from chip detection. Audit gating reads the plan's
-sealed policy; allocation routing and HDMI-RX routing read its quirks. Capture
-rebuilds retain the board plan, and idle preview uses the same audit policy.
-Synthetic and network video branches read the Normalize provider's factory and
-scaler requirement. NetworkDecode selects an explicit demuxer and declared
-decoders using the session's platform, or the existing decodebin autoplug path.
-Composition readiness, request admission and capability reporting require a
-Compose provider, retaining the same READY trial and typed refusal causes.
-The composition tail still builds `rgacompositor` directly. Encoder preflight
-skips general-layer encoders and forced x264; runtime bitrate properties read the
-selected Encode provider, with forced x264 using generic H.264. Pixel-path
-reporting reads the plan's sealed policy. The engine's default codec remains
-unchanged and is checked against every platform chain's declared default.
+[EXISTS] The model lives in `crates/cerastream-hal/src/platform/`.
 
-[EXISTS] `crates/cerastream-core/src/graph/codec.rs` owns each video codec's parser
-factory, GStreamer media type and wire token through `VideoCodec::info()`.
-Encoder templates, passthrough assembly, GOP probes, declared network decode,
-capture reports and decoder sink caps consume that table. Platform additions
-reuse these identities; parser properties remain owned by their graph sites.
-Forced x264 produces the H.264 stream identity, while its encoder-probe CLI still
-uses the distinct `x264` request token.
+- A **slot** (`slot.rs`) is one picture capability: `Decode(codec)`,
+  `Normalize`, `Compose`, `Encode(codec)`, `PreviewEncode` and `NetworkDecode`.
+- A **layer** (`layer.rs`) is an immutable `Layer` with an id, a list of
+  `(Slot, Decl)` pairs, a list of quirks and an optional default codec. A `Decl`
+  (`decl.rs`) either provides a `Provider` (one element, an ordered ladder, a
+  detected-decoder hint or autoplug) or forbids the slot with a reason.
+- Layers come in four kinds. Chip layers (`layers/rk3588.rs`, `layers/n100.rs`,
+  `layers/jetson.rs`) hold what one chip does differently. Accelerator-stack
+  layers (`layers/rockchip_mpp.rs`, `layers/intel_qsv.rs`,
+  `layers/nvidia_nvmm.rs`) hold what a vendor stack provides. Architecture layers
+  (`layers/arm64.rs`, `layers/amd64.rs`) are empty today, because no provider
+  depends on the CPU architecture. The generic layer (`layers/generic.rs`) holds
+  the portable software providers.
+- A **chain** (`chain.rs`) lists the specific layers (chip, then accelerator
+  stack), the general layers (architecture, then generic), an optional board
+  layer and a `sealed` flag. `chain_for(kind, board)` picks one static chain with
+  a single `match`. RK3588 is sealed; N100, Jetson and Generic aren't.
+- A **board layer** (`board.rs`, `boards/opi5plus.rs`) carries quirks only. It
+  can't declare a provider.
 
-The optional `PreviewEncoderSpec` includes `scaler` alongside its encoder
-contract. The RK3588 profile supplies `rgaconvert`. The engine's
-`crates/cerastream/src/engine/preview_encode.rs` carries that value into core's
-`PreviewLegSpec.scaler`, so `crates/cerastream-core/src/preview/leg.rs` builds the
-named scaler without choosing a vendor. Software selection and software fallback
-keep `videoscale`. The standalone idle-preview normalization is unchanged.
+### How a slot resolves
 
-`PlatformPlan` is public in the HAL library; engine assembly now consumes its
-slot API without unused binary methods or lint suppression.
-`provider` returns the selected provider or the resolver's typed `Resolution`
-refusal; an engine consumer owns conversion to `EngineError`. `from_specific`
-reports whether the first declaration in the specific chain provides the slot,
-stopping at a refusal. `from_chain` accepts a static policy for isolated checks;
-it neither registers providers nor probes hardware.
+`resolve(chain, slot)` in `resolve.rs` walks the specific layers in order. The
+first layer that declares the slot decides it: a provider is selected, and a
+`Forbid` stops the walk with that layer's reason. A layer that doesn't mention
+the slot passes it on. An unsealed chain then walks the general layers the same
+way. A sealed chain never does, so picture capabilities on a sealed chain never
+come from a general layer; a slot no specific layer declares is refused with
+`sealed: no specific provider`.
 
-`chain_for` selects one immutable chain by hardware kind and optional board id.
-`resolve` walks its specific layers first: a provider selects, a refusal stops,
-and an absent slot continues. An unsealed chain then visits the general layers.
-RK3588 is sealed, so its picture providers never come from a general layer.
-Selection does no probing and never replaces a provider after a runtime failure.
-Board layers never participate in provider resolution. The Orange Pi 5 Plus
-layer declares no quirks; its board module holds the historical per-codec 4K60
-measurement. `platform::qualification(kind, board, codec)` returns that measurement
-only for RK3588 with `BoardId::OrangePi5Plus`, and returns `Untested` with the
-existing reason for every other combination. The engine maps this verdict to
-the unchanged capability wire report after parsing the probed compatible token
-with `board_from_compatible`. Architecture layers are empty because today's
-provider data has no CPU-specific differences.
-The Rockchip MPP layer declares `AllocationRouter` and `MppFormatTap`; the RK3588
-chip layer declares `SnpsHdmirx`. Quirks are collected from the board and all
-specific and general layers, independently of provider resolution.
+Resolution never probes hardware, never reads the board layer and never swaps a
+provider after a runtime failure.
 
-`cargo nextest run -p cerastream-hal` checks every slot against today's profiles
-and decoder hints, with and without a board, and exercises inheritance, explicit
-refusals, sealing and board independence. This adds no hardware qualification.
+The chain's default codec is the first `default_codec` found across the specific
+and general layers (`crates/cerastream-hal/src/profiles/mod.rs`).
 
-## The seven steps
+Quirks are collected separately: `PlatformPlan::quirk` is true when the board
+layer or any specific or general layer lists it. Today `rockchip_mpp` lists
+`AllocationRouter` and `MppFormatTap`, `rk3588` lists `SnpsHdmirx`, and the
+Orange Pi 5 Plus board layer lists none.
 
-1. **Variant** — add the SoC to `HardwareKind` in
-   `crates/cerastream-hal/src/types.rs`. The compiler now errors on every match
-   that must learn about it (this is the extension mechanism — do not bypass it
-   with a `_` arm).
+### Providers belong to chips, measurements belong to boards
 
-2. **Identity parse** — add the canonical identity string (lowercase, e.g.
-   `"rk3588"`) to `HardwareKind::from_identity` in `types.rs`. Unknown strings
-   must keep returning `UnknownPlatform` — never a silent generic fallback.
+Providers are declared per chip or per accelerator stack, never per board. Two
+boards with the same chip get the same elements.
 
-3. **Profile file** — create `crates/cerastream-hal/src/profiles/<soc>.rs`: a
-   zero-sized struct implementing `PlatformProfile` (8 methods). Source the
-   encoder elements, bitrate unit (`venc_bps` = bits/s for `nvv4l2*`/`mpp*`
-   class encoders, `venc_kbps` = kbit/s for `qsv*`/`x26x`), static properties,
-   convert chain, source caps, and capabilities from the vendor's GStreamer
-   stack — and from a real captured pipeline, not guesswork.
+Qualification is separate from selection. `qualification(kind, board, codec)` in
+`qualification.rs` returns `Measured` only for a row a board file records; today
+that's RK3588 on `BoardId::OrangePi5Plus`. Everything else returns `Untested`.
+A provider a chip inherits from its accelerator stack or a general layer reports
+`Untested` too, until someone measures it on that hardware and adds the row.
 
-4. **Selector** — add the `mod`/`pub use` in `profiles/mod.rs` and the match
-   arm in `profile()`. (Steps 1 and 2 already made the compiler demand this.)
+### How the engine uses it
 
-4a. **Capture-device defaults** — if the platform has fixed capture nodes or
-   ALSA cards, add its rows to `device_defaults()` in
-   `crates/cerastream-core/src/graph/device_selection.rs`. That function is the
-   SINGLE SITE for every device node / ALSA card the templates emit — the
-   pipeline templates carry NO device literals; they read the resolved string
-   from `Ctx`. Selection precedence is **operator override → probe → this
-   default**: at build time `graph::build` (`probe: None`) uses the default here,
-   and `graph::build_probed(…, Some(&[ProbedDevice]))` resolves the real device
-   by STABLE IDENTITY — the HDMI-RX kernel-driver marker for a raw HDMI leg, and
-   the ALSA `card id` → `hw:CARD=<id>` for USB audio (never a reorder-fragile
-   `hw:<index>`). A probe that finds no matching device surfaces a typed
-   `DeviceSelectionError` (mapped to the wire `cerastream.device.not_found` /
-   `cerastream.audio.device_not_found` codes) — never a silent fall back to the
-   default. Cover the new rows with `device_selection` unit tests: the frozen
-   default, a probe-resolved device, and a missing-device typed error.
+At startup `crates/cerastream/src/run.rs` resolves the chip with
+`resolve_hardware_kind` and the board with `resolve_board`, both in
+`crates/cerastream/src/engine/hardware.rs`, and builds the engine with
+`Engine::with_board`. The engine holds one `PlatformPlan`
+(`crates/cerastream-hal/src/platform/plan.rs`, re-exported to the engine by
+`crates/cerastream/src/engine/platform_plan.rs`).
 
-5. **Fixtures + expectation tests** — add representative golden pipeline
-   fixtures under `tests/fixtures/pipelines/` and per-platform expectation
-   tests in `crates/cerastream-hal/tests/platform_profiles.rs` (exact element
-   names + the load-bearing static properties). The cross-platform invariants
-   (round-trips, unit/name consistency, duplicate properties, default-codec
-   sanity) come for free once the platform is in the `ALL` table of
-   `tests/profile_conformance.rs` — extend that table; the exhaustiveness
-   witness fails until you do.
+Engine code asks the plan its platform questions: `sealed()` for audit gating and
+pixel-path reporting, `quirk(..)` for allocation and HDMI-RX routing,
+`provider(slot)` for the converter, network decode, compositor and bitrate
+property, and `from_specific(slot)` for the encoder preflight skip. It doesn't
+compare against `HardwareKind::Rk3588` or `PlatformProfile::Rk3588`;
+`crates/cerastream/tests/platform_branch_ratchet.rs` fails if engine assembly
+outside `hardware.rs` and `platform_plan.rs` names either one.
 
-6. **Hardware smoke row** — add the platform to `tests/hw-smoke.sh`: a
-   `board_present()` probe (e.g. a device-tree compatible string) plus the real
-   encode check. Board absent must `exit 77` (skip), never false-pass. Document
-   the board in `docs/notes/hardware-validation.md`.
+Each video codec's parser, media type and wire token come from one table,
+`crates/cerastream-core/src/graph/codec.rs`. A platform reuses those identities
+and adds none.
 
-7. **Boot parity** — add a hardware-gated profile row to
-   `tests/boot-parity.sh` and the matrix in `docs/notes/hardware-validation.md`.
-   The profile ships only after the gate passes on the real board.
+## A new board on a known chip
+
+Example: a second RK3588 board.
+
+1. **Board id.** Add a variant to `BoardId` in
+   `crates/cerastream-hal/src/platform/board.rs`.
+2. **Compatible token.** Teach `board_from_compatible` in the same file to map
+   the board's exact device-tree compatible token to the new variant. Match the
+   whole token, never a prefix.
+3. **Board layer.** Add one file for the board in
+   `crates/cerastream-hal/src/platform/boards/`, shaped like `opi5plus.rs`, with a
+   `pub static LAYER: BoardLayer` that lists this board's quirks (an empty
+   list is fine), and declare the module under `pub mod boards` in
+   `crates/cerastream-hal/src/platform/mod.rs`.
+4. **Chain arm.** Add a static chain in
+   `crates/cerastream-hal/src/platform/chain.rs` that sets `board` and copies the
+   chip's chain (`..RK3588`), plus one `chain_for` arm for `(kind, Some(board))`.
+   The compiler asks for the RK3588 arm. The N100, Jetson and Generic arms match
+   any board with `_`, so a board on one of those chips needs its arm added by
+   hand.
+5. **Qualification.** `qualification` in
+   `crates/cerastream-hal/src/platform/qualification.rs` also needs an arm for
+   the new pair. Return `Untested` with the existing reason unless the board has
+   been measured. Only a measured board gets a `qualification(codec)` function in
+   its board file, with the exact measurement as the reason text.
+6. **Tests.** Add the board to `BOARDS` in
+   `crates/cerastream-hal/tests/chain_equivalence.rs` and to the board loops in
+   `crates/cerastream-hal/tests/qualification.rs` and
+   `crates/cerastream/src/engine/tests/platform_plan.rs`.
+7. **Hardware smoke.** `tests/hw-smoke.sh` has rows per chip, not per board. Run
+   the chip's row on the board and record the result as a row in the matrix of
+   `docs/notes/hardware-validation.md`.
+
+No provider changes. If the board seems to need a different element, that's a
+chip or stack difference, or a quirk.
+
+## A new chip on a known accelerator stack
+
+Example: another Rockchip chip that uses the MPP and RGA stack.
+
+1. **Variant and token.** Add a variant to `HardwareKind` in
+   `crates/cerastream-hal/src/types.rs`, its token to
+   `HardwareKind::from_identity` and `HardwareKind::as_str`, and its detection to
+   `detect_hardware_kind` in `crates/cerastream/src/engine/hardware.rs`. Detection
+   checks for `rockchip` and resolves RK3588 on any hit, so a new Rockchip chip
+   must be detected ahead of that check.
+2. **Chip layer.** Add one file for the chip in
+   `crates/cerastream-hal/src/platform/layers/` that lists only how the chip differs from its stack: its own encode and
+   preview-encode declarations, a `Forbid` for every slot the stack provides that
+   this chip can't, its quirks and its default codec. Declare the module under
+   `pub mod layers` in `crates/cerastream-hal/src/platform/mod.rs`. The profile
+   helpers expect the chain to declare a default codec and to resolve each
+   `Encode` slot, and `PreviewEncode` when present, to one element with a
+   bitrate property and an input format.
+3. **Chain arm.** Add a static chain in
+   `crates/cerastream-hal/src/platform/chain.rs` with the chip layer, then the
+   stack layer, then the architecture and generic layers, and one `chain_for`
+   arm. Seal it when every picture slot must come from the vendor stack.
+4. **Qualification arm.** Add the chip to an `Untested` arm in
+   `crates/cerastream-hal/src/platform/qualification.rs`.
+5. **HAL profile.** Add one file for the chip in
+   `crates/cerastream-hal/src/profiles/` implementing `PlatformProfile` (the existing ones read their encoders, default
+   encoder and preview encoder from the chain), and its arm in `profile()` in
+   `crates/cerastream-hal/src/profiles/mod.rs`. Its source list lives in
+   `crates/cerastream-hal/src/source_kinds.rs`.
+6. **Core profile.** Add the matching variant to `PlatformProfile` in
+   `crates/cerastream-core/src/graph/spec.rs` (with its `as_str` arm), the
+   encoder-table arms in `video_encoder_factory` in the same file and in
+   `platform_video_encoder` in
+   `crates/cerastream-core/src/graph/templates/encoders.rs`, and the source rows
+   in `crates/cerastream-core/src/graph/builder.rs`. That table refuses any pair
+   it doesn't list, so a chip with no rows builds nothing. Add device defaults in
+   `crates/cerastream-core/src/graph/device_selection.rs` if the chip has fixed
+   capture nodes or ALSA cards.
+7. **Mapping.** Add the arm to `platform_profile` in
+   `crates/cerastream/src/engine/hardware.rs`, and the platform token to the
+   parsers in `crates/cerastream/src/dump_pipeline.rs` and
+   `crates/cerastream/src/probe_encoder.rs`.
+8. **Tests.** Add the chip to `KINDS` in
+   `crates/cerastream-hal/tests/chain_equivalence.rs` and to `ALL` in
+   `crates/cerastream-hal/tests/profile_conformance.rs` (its exhaustiveness
+   witness fails until you do), with per-platform expectations in
+   `crates/cerastream-hal/tests/platform_profiles.rs`.
+9. **Hardware smoke.** Add the chip's rows to `hal_spec`, `hal_prop_values` and
+   `encoder_infeed` in `tests/hw-smoke.sh`, and to its `all` loop. With the
+   element absent the script exits 77, never a pass.
+
+A chip on a new accelerator stack also needs a stack layer. That's a larger
+change than this page covers.
 
 ## Validation
 
 ```bash
-cargo test -p cerastream-hal          # conformance + expectations + corpus scan
-cargo test -p cerastream-core graph::device_selection   # device defaults + probe resolution
-cargo clippy --all-targets -- -D warnings
-tests/hw-smoke.sh <soc>               # on the board (exit 77 elsewhere)
-bash tests/boot-parity.sh             # on the board, full 6-check gate
+cargo nextest run -p cerastream-hal       # chains, resolver, profiles, qualification
+cargo nextest run -p cerastream --test platform_branch_ratchet
+cargo test -p cerastream-core graph::device_selection
+cargo clippy --workspace --all-targets -- -D warnings
+tests/hw-smoke.sh <platform>              # on the board (exit 77 elsewhere)
+bash tests/boot-parity.sh                 # on the board
 ```
 
-## Verifying selected device strings (no stream needed)
+## Checking device strings without a stream
 
-`cerastream dump-pipeline` echoes the SELECTED launch string for a
-`(platform, source, codec)` build without starting a stream — the byte-stable
-`graph::render_launch_string` output of `graph::build` (default profile). Use it
-to confirm a platform's device defaults, or as the board byte-comparison when a
-selection-mechanism change must leave the device strings unchanged:
+`cerastream dump-pipeline` prints the launch string `graph::build` selects for a
+platform, source and codec, without starting a stream. Use it to compare device
+defaults before and after a change:
 
 ```bash
-# On the board, before and after the change — the diff must be empty.
 cerastream dump-pipeline --platform rk3588 --source hdmi --codec h265 > before.txt
-# … apply change, rebuild …
+# apply the change, rebuild
 cerastream dump-pipeline --platform rk3588 --source hdmi --codec h265 > after.txt
-diff before.txt after.txt   # zero difference = device defaults frozen
+diff before.txt after.txt   # empty means the device strings didn't move
 ```
 
-## Identity auto-detection (implemented)
+## Identity detection [EXISTS]
 
-Deriving `HardwareKind` from the boot probes — instead of requiring the identity
-string in config — is live (PR #38). `resolve_hardware_kind()` in
-`crates/cerastream/src/engine.rs` probes `/proc/device-tree/compatible` first (the
-reliable SoC marker, the same probe `boot-parity.sh`'s `board_present()` uses),
-then `/proc/device-tree/model`, then DMI for N100, and fails safe to `Generic` on
-an unreadable or unknown host. An explicit `[platform] hardware` config key
-overrides the probes; when it is set the engine logs a startup warning naming both
-the forced token and the auto-detected kind, and the typed `UnknownPlatform` error
-is preserved for a token that names no known platform. The resolved kind and its
-source (`detected` vs `override`) are exposed over IPC in `get-capabilities`
-(`platform.hardware_kind` / `platform.source`). The Jetson probe is DEFERRED — not
-currently planned for launch hardware.
+`resolve_hardware_kind` in `crates/cerastream/src/engine/hardware.rs` uses the
+`[platform] hardware` config key when it's set and otherwise probes
+`/proc/device-tree/compatible`, then `/proc/device-tree/model`, then DMI for
+N100. An unreadable or unknown host resolves to `Generic`. An override logs a
+startup warning naming the forced token and the detected kind. The board comes
+only from an exact compatible token, through `resolve_board`. The resolved kind
+and its source are reported in `get-capabilities` as `platform.hardware_kind`
+and `platform.source`.
