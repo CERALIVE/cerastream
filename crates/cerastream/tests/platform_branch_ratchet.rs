@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-const MAX_RK3588_BRANCHES: usize = 1;
+const MAX_RK3588_BRANCHES: usize = 0;
 const PLATFORM_BRANCHES: &[&str] = &["HardwareKind::Rk3588", "PlatformProfile::Rk3588"];
 
 /// Remove only the item gated by each attribute, preserving production code
@@ -98,7 +98,7 @@ fn platform_branch_ratchet_limits_rk3588_decisions_in_engine_assembly() {
     let total: usize = counts.values().sum();
     println!("RK3588 branches: {total}; per file: {counts:#?}");
     assert!(
-        total <= MAX_RK3588_BRANCHES,
+        total == MAX_RK3588_BRANCHES,
         "{total} RK3588 branches exceeds the ceiling {MAX_RK3588_BRANCHES}; \
          move platform questions into the HAL instead of adding engine branches:\n{counts:#?}"
     );

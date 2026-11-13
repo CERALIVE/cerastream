@@ -532,26 +532,17 @@ fn encoder_4k60_gate(
     codec: cerastream_hal::Codec,
     compatible: Option<&str>,
 ) -> EncoderGates {
-    let measured_board = platform == cerastream_hal::HardwareKind::Rk3588
-        && compatible.is_some_and(|ids| ids.split('\0').any(|id| id == "xunlong,orangepi-5-plus"));
-    let profile = match codec {
-        cerastream_hal::Codec::H264 => "H.264 High",
-        cerastream_hal::Codec::H265 => "H.265 Main",
-    };
-    if measured_board {
-        EncoderGates {
+    use cerastream_hal::platform::{board_from_compatible, qualification, Qualification};
+
+    match qualification(platform, compatible.and_then(board_from_compatible), codec) {
+        Qualification::Measured { reason } => EncoderGates {
             four_k_60: EncoderGateStatus::Measured,
-            reason: Some(format!(
-                "OPi 5 Plus: Sony FX30/snps_hdmirx NV16 -> NV12, {profile} 8-bit, \
-                 3840x2160@60000/1001; 31-minute independent decode PASS (item 28); \
-                 harness TIMEOUT/124; 60/1 and other boards untested"
-            )),
-        }
-    } else {
-        EncoderGates {
+            reason: Some(reason),
+        },
+        Qualification::Untested { reason } => EncoderGates {
             four_k_60: EncoderGateStatus::Untested,
-            reason: Some("board drill todo 36 pending".to_owned()),
-        }
+            reason: Some(reason),
+        },
     }
 }
 

@@ -45,9 +45,14 @@ it neither registers providers nor probes hardware.
 and an absent slot continues. An unsealed chain then visits the general layers.
 RK3588 is sealed, so its picture providers never come from a general layer.
 Selection does no probing and never replaces a provider after a runtime failure.
-Board layers contain only quirks and never participate in provider resolution;
-the Orange Pi 5 Plus layer currently declares none. Architecture layers are
-empty because today's provider data has no CPU-specific differences.
+Board layers never participate in provider resolution. The Orange Pi 5 Plus
+layer declares no quirks; its board module holds the historical per-codec 4K60
+measurement. `platform::qualification(kind, board, codec)` returns that measurement
+only for RK3588 with `BoardId::OrangePi5Plus`, and returns `Untested` with the
+existing reason for every other combination. The engine maps this verdict to
+the unchanged capability wire report after parsing the probed compatible token
+with `board_from_compatible`. Architecture layers are empty because today's
+provider data has no CPU-specific differences.
 The Rockchip MPP layer declares `AllocationRouter` and `MppFormatTap`; the RK3588
 chip layer declares `SnpsHdmirx`. Quirks are collected from the board and all
 specific and general layers, independently of provider resolution.

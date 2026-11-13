@@ -1,7 +1,7 @@
 //! Static platform declarations [EXISTS], staged alongside the existing profiles.
 //!
 //! Selection walks chip/accelerator layers before architecture/generic layers.
-//! Sealed chains never select a general provider. Boards carry only quirks;
+//! Sealed chains never select a general provider. Boards carry quirks and measurements;
 //! resolution neither probes hardware nor replaces a provider after failure.
 //! HAL profiles, decoder selection and engine normalization, network decode and
 //! compositor availability consume this model; the remaining migration is staged.
@@ -11,6 +11,7 @@ mod chain;
 mod decl;
 mod layer;
 mod plan;
+mod qualification;
 mod resolve;
 mod slot;
 
@@ -27,7 +28,7 @@ pub mod layers {
     pub mod rockchip_mpp;
 }
 
-/// Board-specific quirks, separate from chip providers.
+/// Board-specific quirks and measurements, separate from chip providers.
 pub mod boards {
     pub mod opi5plus;
 }
@@ -37,5 +38,6 @@ pub use chain::{chain_for, Chain};
 pub use decl::{Decl, ElementDecl, Provider};
 pub use layer::{Layer, Quirk};
 pub use plan::PlatformPlan;
+pub use qualification::{qualification, Qualification};
 pub use resolve::{resolve, Resolution};
 pub use slot::Slot;

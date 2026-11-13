@@ -231,7 +231,8 @@ selection still fails typed; no ALSA fallback is attempted.
 
 `get-capabilities.encoders[]` is the engine-owned per-codec encode ladder. Each
 entry states its maximum resolution/framerate, accepted normalized pixel formats,
-and the `4k60` qualification gate. On an identified Orange Pi 5 Plus, H.264 High
+and the `4k60` qualification gate supplied by the HAL board module. On an
+identified Orange Pi 5 Plus, H.264 High
 and H.265 Main are `measured` for the item-28 31-minute Sony FX30 HDMI recordings:
 3840×2160 at 60000/1001, normalized NV12, 8-bit encode. Exact 60/1, Rock and other
 boards are not qualified; unknown board identities and other platforms remain
