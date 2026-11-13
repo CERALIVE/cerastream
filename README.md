@@ -11,6 +11,12 @@ their existing results. The engine's board-aware platform plan also supplies
 audit gating, allocation/HDMI-RX quirks, synthetic/network normalization, network
 decode and compositor availability; the remaining provider migration is incomplete.
 
+Schema `0.22.0` adds the engine's automatic output codec
+(`encoder.default_codec`) and its session decision (`active_encode.route_reason`).
+Bindings `2026.11.0` are prepared for publication; publish them before consumers
+use these fields. Existing codec offers and passthrough settings are unchanged.
+See the [capability contract](docs/agents/capability-contract.md).
+
 **Losing a camera mid-stream no longer stops the stream (2026-09-23, host-verified).**
 If every real camera drops out during a live session, the engine switches to a
 black frame and keeps the SRT stream and any recording alive at a low bitrate

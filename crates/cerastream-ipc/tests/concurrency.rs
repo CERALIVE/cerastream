@@ -107,6 +107,7 @@ impl EngineControl for NoopEngine {
                 converter: None,
             },
             encoder: EncoderCaps {
+                default_codec: None,
                 codecs: vec!["h264".into()],
                 bitrate_range: BitrateRangeCaps {
                     min: 500,

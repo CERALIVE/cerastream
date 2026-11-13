@@ -13,7 +13,22 @@ export const PROTOCOL_VERSION = 'cerastream-ipc/1' as const;
  * additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); this value
  * only moves when the wire schema itself does, in lockstep across both languages.
  */
-export const SCHEMA_VERSION = '0.21.0' as const;
+export const SCHEMA_VERSION = '0.22.0' as const;
+
+/** Known session route reasons; the wire schema accepts future strings too. */
+export const ROUTE_REASONS = [
+	'passthrough',
+	'passthrough-off',
+	'adaptive-active',
+	'gop-too-long',
+	'gop-unknown',
+	'not-compressed',
+	'cross-codec',
+	'overlay-enabled',
+	'caps-change',
+	'composition',
+	'passthrough-suspended',
+] as const;
 
 /** Mirrors the Rust bound derived from 3 × teardown + 2 × (build + connect + play + gate). */
 export const INTERNAL_TRANSITION_WORST_CASE_BOUND_MS = 65_000;

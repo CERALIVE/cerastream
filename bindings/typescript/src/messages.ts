@@ -263,6 +263,7 @@ export type LatencyRangeCaps = z.infer<typeof latencyRangeCapsSchema>;
 
 export const encoderCapsSchema = z.object({
 	codecs: z.array(z.string()),
+	default_codec: z.string().optional(),
 	bitrate_range: bitrateRangeCapsSchema,
 });
 export type EncoderCaps = z.infer<typeof encoderCapsSchema>;
