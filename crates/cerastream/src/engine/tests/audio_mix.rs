@@ -299,6 +299,32 @@ fn audio_mix_device_two_loss_keeps_device_one_audible() {
     ]}));
     h.play();
     assert!(goertzel(&h.window(1, 200, 1200), 1000.0) > -30.0);
+    let second_switch = h
+        .pipeline
+        .by_name("a_in_vol_1")
+        .unwrap()
+        .static_pad("sink")
+        .unwrap()
+        .peer()
+        .unwrap()
+        .parent_element()
+        .unwrap();
+    assert!(!second_switch.property::<bool>("auto-switch"));
+    assert_eq!(
+        second_switch
+            .property::<gstreamer::Pad>("active-pad")
+            .property::<u32>("priority"),
+        0
+    );
+    let (selected_silence, silence_selected) = std::sync::mpsc::channel();
+    let notify = second_switch.connect_notify(Some("active-pad"), move |switch, _| {
+        if switch
+            .property::<Option<gstreamer::Pad>>("active-pad")
+            .is_some_and(|pad| pad.property::<u32>("priority") == 1)
+        {
+            let _ = selected_silence.send(());
+        }
+    });
     let _actuator = h.actuator();
     let now = Instant::now();
     let registry_handle = h.engine.device_registry();
@@ -319,6 +345,17 @@ fn audio_mix_device_two_loss_keeps_device_one_audible() {
             "lost input did not become silence"
         );
     }
+    silence_selected
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .expect("input 2 actuator must select its silence pad after device loss");
+    second_switch.disconnect(notify);
+    assert_eq!(
+        second_switch
+            .property::<gstreamer::Pad>("active-pad")
+            .property::<u32>("priority"),
+        1
+    );
+    eprintln!("audio_mix input 2 actuator selected its silence pad");
 }
 
 #[test]
