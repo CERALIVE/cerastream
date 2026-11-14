@@ -7,6 +7,21 @@ characterizes capture drivers and sample age at the engine's existing interaudio
 hand-over [EXISTS; host virtual source and synthetic PCM only]. It makes no
 clocking or buffering behavior change.
 
+**Synthetic live-mix fixture admission [EXISTS].**
+The engine unit-test fixture admits one test thread's live mix graphs at a time
+within a libtest process. Independent synthetic graphs otherwise compete for
+real-time mixer deadlines and can insert silence under CPU load. The lifetime
+guard is reentrant because a rebuild test retains one graph while constructing
+another on the same thread, and it is released only after fixture teardown.
+This changes test resource admission, not production clocks or buffering.
+All input concurrency, gain/mute checks, spectral thresholds, live-delay bounds,
+observation deadlines and pipeline-identity assertions remain unchanged.
+
+The companion bridge-reuse unit regression observes final teardown through a
+GObject finalization notification, bounded to three seconds, before its unchanged
+zero-live-weak-references assertion. Requesting NULL does not by itself mean every
+GStreamer task has released its final object reference.
+
 **Program audio mixing [EXISTS; synthetic live sources only].**
 `engine/audio_mix.rs` owns the opt-in `audio.inputs` path. Up to four inputs
 feed up to four contiguous tracks, starting at Track 1. Every input has gain

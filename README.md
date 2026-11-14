@@ -20,6 +20,9 @@ The indexes preserve the detailed engineering obligations and qualification limi
 The opt-in [real PipeWire audio characterization](docs/notes/audio-clock-characterization.md)
 records capture drivers and delayed program sample age in a private daemon pair.
 It runs with `CERASTREAM_RUN_REAL_PIPEWIRE=required cargo test -p cerastream --test real_pipewire -- --nocapture`.
+Raw Cargo unit tests also serialize independent synthetic live-mix fixture
+lifetimes; the [audio test contract](docs/agents/audio-switching-phase-1-5.md)
+describes their resource admission and unchanged assertions.
 
 HAL profiles and decoder selection now delegate to the
 [static layer chain](docs/adding-a-platform.md#staged-layer-model), preserving

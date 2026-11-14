@@ -964,7 +964,18 @@ mod failure_log_tests {
                 .expect("new target bridge")
                 .downgrade(),
         );
+        let (final_tx, final_rx) = std::sync::mpsc::channel();
+        branch
+            .capture_bridge
+            .as_ref()
+            .expect("final bridge")
+            .add_weak_ref_notify(move || {
+                let _ = final_tx.send(());
+            });
         drop(branch);
+        final_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("capture bridge finalized");
         assert!(weak.iter().all(|w| w.upgrade().is_none()));
     }
 
