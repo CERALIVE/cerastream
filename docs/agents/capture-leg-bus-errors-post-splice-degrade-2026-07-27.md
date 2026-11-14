@@ -90,10 +90,12 @@ error. Committing that leg and selecting it then leaves the program frozen.
 The pre-flight probe cannot protect this separate activation of the live leg.
 
 `engine/tests/capture_rebind_start.rs`, included by the capture-failover matrix,
-lets the source's first push finish before the control thread continues. It
-requires an actual buffer at the returned leg's output within the matrix's
-unchanged 750 ms bound, then checks program production, capture status and bus
-errors. This is synthetic host coverage, not physical-camera qualification.
+requires acknowledgement of the source's first push within two seconds before
+accepting an actual buffer at the returned leg's output within the matrix's
+unchanged 750 ms bound. A missing acknowledgement fails on the test thread,
+including when a delayed push later delivers a buffer. The test then checks
+program production, capture status and bus errors. This is synthetic host
+coverage, not physical-camera qualification.
 
 ### CAPTURE-CAUSE TAXONOMY (schema 0.12.0) [EXISTS]
 
