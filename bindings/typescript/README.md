@@ -1,5 +1,13 @@
 # @ceralive/cerastream
 
+Prepared **2026.11.1 / schema 0.23.0** carries audio input configs, track routing,
+per-input levels, `client.setAudioMix()`, and a free `composition.rect` with the
+additional `custom` layout. The shared limits and the `audio-mix` and
+`composition-geometry` feature tokens are exported. Gate use on the running
+engine's capabilities, not the exported catalog. This preparation does not
+publish the package; verify the separately authorized registry release before
+consumer upgrades.
+
 Prepared `2026.9.11` / schema `0.21.0` adds an optional capture-status report
 and source-mode fields on switch targets plus a closed `retime`/`adapt` input
 policy. Capture status accepts future token strings without dropping a status
