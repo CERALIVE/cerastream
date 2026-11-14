@@ -119,7 +119,8 @@ pub(crate) fn after_session_drop() {
         return;
     }
     let report = trim_free_pages();
-    eprintln!(
+    cerastream_core::jlog!(
+        Info,
         "allocator-trim: trigger=session-drop released={} elapsed_us={}",
         report.released,
         report.elapsed.as_micros(),

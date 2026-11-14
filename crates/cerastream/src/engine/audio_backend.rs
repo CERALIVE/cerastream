@@ -181,7 +181,7 @@ impl super::Engine {
             EngineError::Internal(format!("device monitor reconfigure: {error}"))
         })?;
         if !enumerated {
-            eprintln!(
+            cerastream_core::jlog!(Info,
                 "device enumeration did not settle within {} ms after audio backend changed to {backend}",
                 INITIAL_ENUMERATION_BOUND.as_millis()
             );

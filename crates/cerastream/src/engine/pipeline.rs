@@ -265,7 +265,7 @@ pub(crate) fn egress_chunk(
                 // caught up): the ring is empty, so fall through and send live.
                 Ok(None) => {}
                 Err(e) => {
-                    eprintln!("spool write failed: {e}");
+                    cerastream_core::jlog!(Error, "spool write failed: {e}");
                     return EgressOutcome::Absorbed;
                 }
             }
@@ -349,7 +349,7 @@ pub(crate) fn bitrate_loop(
         let out = runner.step(&input);
         let target_kbps = floor_bitrate_kbps((out.new_bitrate / 1000).max(0) as u32, min_kbps);
         if let Err(error) = apply_bitrate(target_kbps) {
-            eprintln!("bitrate control disabled: {error}");
+            cerastream_core::jlog!(Error, "bitrate control disabled: {error}");
             break;
         }
 
@@ -391,7 +391,12 @@ pub(crate) fn bus_loop(
             // else — including a leg that is the only remaining real source —
             // still surfaces the generic error unchanged.
             gst::MessageView::Error(err) => {
-                eprintln!("pipeline error: {} ({:?})", err.error(), err.debug());
+                cerastream_core::jlog!(
+                    Error,
+                    "pipeline error: {} ({:?})",
+                    err.error(),
+                    err.debug()
+                );
                 let publish = capture_errors.route(msg.src(), &err.error().to_string());
                 if let (Some(bus), Some(event)) = (&bus, publish) {
                     bus.publish(event);
@@ -402,7 +407,7 @@ pub(crate) fn bus_loop(
             // stop waiting on a feed that produces no further frames. Emit-only —
             // teardown/reconnect stays the supervisor's call (ADR-0002).
             gst::MessageView::Eos(_) => {
-                eprintln!("pipeline EOS: active source ended");
+                cerastream_core::jlog!(Info, "pipeline EOS: active source ended");
                 if let Some(bus) = &bus {
                     bus.publish(Event::status(StreamState::Idle, false, None));
                 }

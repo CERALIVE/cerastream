@@ -74,7 +74,8 @@ impl ReconnectArm<'_> {
                             .is_some_and(|depth| depth >= 0 && depth < depth_at_alarm)
                         {
                             self.episode.succeeded();
-                            eprintln!(
+                            cerastream_core::jlog!(
+                                Info,
                                 "egress reconnect cancelled: original socket connected and \
                                  backlog reduced; alarm_depth={depth_at_alarm} \
                                  deadline_depth={:?}",

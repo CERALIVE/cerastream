@@ -407,7 +407,7 @@ impl LegControl for SharedPreviewLeg {
         // init — so hand back the one it already emitted.
         if let Some(leg) = state.leg.as_mut() {
             if let Err(error) = leg.activate() {
-                eprintln!("preview activation refused: {error}");
+                cerastream_core::jlog!(Error, "preview activation refused: {error}");
                 state.last_failure = Some(PreviewSourceFailure::PipelineFailed);
                 return PreviewActivation::Failed(PreviewSourceFailure::PipelineFailed);
             }
@@ -424,7 +424,7 @@ impl LegControl for SharedPreviewLeg {
         state.active = false;
         if let Some(leg) = state.leg.as_mut() {
             if let Err(error) = leg.deactivate() {
-                eprintln!("preview deactivation refused: {error}");
+                cerastream_core::jlog!(Error, "preview deactivation refused: {error}");
                 state.last_failure = Some(PreviewSourceFailure::PipelineFailed);
             }
         }

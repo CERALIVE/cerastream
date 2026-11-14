@@ -133,7 +133,8 @@ fn read_geometry(path: &PathBuf) -> Overrides {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Overrides::default(),
         Err(e) => {
-            eprintln!(
+            cerastream_core::jlog!(
+                Error,
                 "idle-preview geometry: cannot read {}: {e}; using device default",
                 path.display()
             );
@@ -143,7 +144,8 @@ fn read_geometry(path: &PathBuf) -> Overrides {
     match parse_geometry(&raw) {
         Ok(geometry) => geometry,
         Err(reason) => {
-            eprintln!(
+            cerastream_core::jlog!(
+                Error,
                 "idle-preview geometry: ignoring {} ({reason}); using device default",
                 path.display()
             );
@@ -212,7 +214,8 @@ fn write_geometry(path: &PathBuf, geometry: &Overrides) {
         std::fs::write(&tmp, format!("{doc}\n")).and_then(|()| std::fs::rename(&tmp, path));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
-        eprintln!(
+        cerastream_core::jlog!(
+            Error,
             "idle-preview geometry: cannot persist to {}: {e}; keeping it in memory only",
             path.display()
         );

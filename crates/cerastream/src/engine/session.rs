@@ -223,7 +223,10 @@ impl Engine {
                 log_reason,
             } => {
                 if log_reason != "passthrough-off" {
-                    eprintln!("video passthrough resolved to transcode: {log_reason}");
+                    cerastream_core::jlog!(
+                        Info,
+                        "video passthrough resolved to transcode: {log_reason}"
+                    );
                 }
                 // Only the transcode path has an encoder to survive; a passthrough
                 // session never initializes one.

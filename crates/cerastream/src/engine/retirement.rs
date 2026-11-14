@@ -29,7 +29,8 @@ impl SessionRetirement {
                     self.failed_session = Some(session);
                 }
                 self.failed = true;
-                eprintln!(
+                cerastream_core::jlog!(
+                    Error,
                     "session retirement failed; capture remains fenced until service restart"
                 );
                 false

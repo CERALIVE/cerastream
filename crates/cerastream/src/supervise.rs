@@ -96,7 +96,7 @@ pub fn run<N: Notifier>(notifier: &N) -> ExitCode {
     let ready = watchdog::ready(true, true);
     if ready && !term.load(Ordering::Relaxed) {
         let _ = notifier.notify(State::Ready);
-        eprintln!("READY=1 (control plane up, daemon healthy)");
+        cerastream_core::jlog!(Info, "READY=1 (control plane up, daemon healthy)");
     }
 
     let watchdog_usec = notify::watchdog_usec();
@@ -104,7 +104,8 @@ pub fn run<N: Notifier>(notifier: &N) -> ExitCode {
         cfg.ping_default_ms,
         watchdog_usec,
     ));
-    eprintln!(
+    cerastream_core::jlog!(
+        Info,
         "watchdog: ping every {} ms (WatchdogSec usec = {:?})",
         ping_interval.as_millis(),
         watchdog_usec
@@ -115,7 +116,10 @@ pub fn run<N: Notifier>(notifier: &N) -> ExitCode {
         if let Some(after) = cfg.stall_after_ms {
             if now_ms() >= after && !stall.is_engaged() {
                 stall.engage();
-                eprintln!("debug: stall injected after {after} ms (frame production halted)");
+                cerastream_core::jlog!(
+                    Info,
+                    "debug: stall injected after {after} ms (frame production halted)"
+                );
             }
         }
 
@@ -124,10 +128,15 @@ pub fn run<N: Notifier>(notifier: &N) -> ExitCode {
             match watchdog::tick(&liveness, &stall, now_ms()) {
                 Tick::Ping => {
                     let _ = notifier.notify(State::Watchdog);
-                    eprintln!("WATCHDOG=1 (frames advancing, count={})", liveness.count());
+                    cerastream_core::jlog!(
+                        Info,
+                        "WATCHDOG=1 (frames advancing, count={})",
+                        liveness.count()
+                    );
                 }
                 Tick::Withhold(reason) => {
-                    eprintln!(
+                    cerastream_core::jlog!(
+                        Info,
                         "WATCHDOG withheld: {} (count={})",
                         reason.as_str(),
                         liveness.count()
@@ -141,7 +150,7 @@ pub fn run<N: Notifier>(notifier: &N) -> ExitCode {
     }
 
     let _ = notifier.notify(State::Stopping);
-    eprintln!("STOPPING=1 (SIGTERM received, shutting down)");
+    cerastream_core::jlog!(Info, "STOPPING=1 (SIGTERM received, shutting down)");
     let _ = producer.join();
     ExitCode::SUCCESS
 }

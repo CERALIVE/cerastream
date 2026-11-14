@@ -420,7 +420,7 @@ pub(crate) fn splice_network_leg(
                     }
                 }
                 if let Err(e) = link_pad(&pipeline, pad, &video_head) {
-                    eprintln!("network video pad link failed: {e}");
+                    cerastream_core::jlog!(Error, "network video pad link failed: {e}");
                     if srt_demux == "tsdemux" {
                         gst::element_error!(pipeline, gst::StreamError::Decode, ("{e}"));
                     }
@@ -432,7 +432,7 @@ pub(crate) fn splice_network_leg(
                     if let Err(e) = attach_embedded_audio_with(
                         &pipeline, &mux, branch, pad, *delay_ms, &link_pad,
                     ) {
-                        eprintln!("embedded audio pad link failed: {e}");
+                        cerastream_core::jlog!(Error, "embedded audio pad link failed: {e}");
                         if srt_demux == "tsdemux" {
                             gst::element_error!(pipeline, gst::StreamError::Decode, ("{e}"));
                         }

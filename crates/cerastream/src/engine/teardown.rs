@@ -301,7 +301,8 @@ impl Session {
             Duration::from_millis(DRAIN_SEND_BUFFER_MS),
         );
         let sndbuf_ms = sndbuf_started.elapsed().as_millis();
-        eprintln!(
+        cerastream_core::jlog!(
+            Info,
             "teardown: stop tail  eos={}/{eos_ms}ms  ring={}/{ring_ms}ms  sndbuf={}/{sndbuf_ms}ms",
             eos.label(),
             ring.label(),

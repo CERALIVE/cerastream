@@ -131,7 +131,7 @@ impl LinkEdgeLog {
     pub(crate) fn note_down(&mut self, now_ms: u64, why: &str) -> bool {
         let due = !self.down || now_ms.saturating_sub(self.last_ms) >= LINK_DOWN_LOG_REPEAT_MS;
         if due {
-            eprintln!("egress link down: {why}");
+            cerastream_core::jlog!(Info, "egress link down: {why}");
             self.down = true;
             self.last_ms = now_ms;
         }
@@ -143,7 +143,7 @@ impl LinkEdgeLog {
         if !self.down {
             return false;
         }
-        eprintln!("egress link up: transport resumed");
+        cerastream_core::jlog!(Info, "egress link up: transport resumed");
         self.down = false;
         self.last_ms = now_ms;
         true

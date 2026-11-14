@@ -327,7 +327,7 @@ mod imp {
         if destroy_rc == 0 {
             free_logging();
         } else {
-            eprintln!(
+            cerastream_core::jlog!(Error,
                 "cerastream-transport: rist_destroy failed (code {destroy_rc}); leaking logging settings to avoid use-after-free"
             );
         }

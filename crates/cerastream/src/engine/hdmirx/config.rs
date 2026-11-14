@@ -26,7 +26,7 @@ pub(crate) const EDID_CONFIG_MAX_BYTES: u64 = 64 * 1024;
 pub(crate) fn read_profile(path: &Path) -> EdidProfile {
     match std::fs::metadata(path) {
         Ok(meta) if meta.len() > EDID_CONFIG_MAX_BYTES => {
-            eprintln!(
+            cerastream_core::jlog!(Info,
                 "hdmirx: {} is {} bytes (cap {EDID_CONFIG_MAX_BYTES}); treating the EDID profile as unset",
                 path.display(),
                 meta.len()

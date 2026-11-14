@@ -146,7 +146,8 @@ impl EdidTransaction<'_> {
 
     fn restore(&self, previous: EdidProfile) {
         if let Err(error) = self.writer.write(previous) {
-            eprintln!(
+            cerastream_core::jlog!(
+                Error,
                 "hdmirx: cannot restore EDID profile '{}' after a failed switch: {error:?}",
                 previous.as_str()
             );

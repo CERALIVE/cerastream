@@ -237,7 +237,8 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 if worker.handles.ring.backlog_aged(now_ms) {
                     spool.set_engaged(true);
                     spool_absorbing = true;
-                    eprintln!(
+                    cerastream_core::jlog!(
+                        Info,
                         "egress backlog aged past the catch-up window; \
                          the disk spool behind the ring is absorbing it"
                     );
@@ -250,7 +251,10 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
 
         // §6.5 — evaluated on EVERY iteration, never on a timer.
         if !spool_absorbing && worker.handles.ring.skip_to_live(now_ms) {
-            eprintln!("egress backlog aged past the catch-up window; resuming at live");
+            cerastream_core::jlog!(
+                Info,
+                "egress backlog aged past the catch-up window; resuming at live"
+            );
         }
 
         // §9.1 — the reconnect window is spent. Stop attempting sends and stop
@@ -427,7 +431,7 @@ fn absorb_into_spool_tail(worker: &EgressWorker, spool: &DiskSpool, buf: &mut Ve
             Ok(Some(_)) => worker.handles.ring.commit_absorbed(pending.seq),
             Ok(None) => return,
             Err(e) => {
-                eprintln!("spool write failed: {e}");
+                cerastream_core::jlog!(Error, "spool write failed: {e}");
                 worker.handles.ring.commit_absorbed(pending.seq);
             }
         }
@@ -444,7 +448,10 @@ pub(crate) fn join_bounded(
     let start = Instant::now();
     while !finished.load(Ordering::Acquire) {
         if start.elapsed() >= deadline {
-            eprintln!("egress worker did not finish within {deadline:?}; detaching");
+            cerastream_core::jlog!(
+                Info,
+                "egress worker did not finish within {deadline:?}; detaching"
+            );
             return false;
         }
         thread::sleep(Duration::from_millis(2));

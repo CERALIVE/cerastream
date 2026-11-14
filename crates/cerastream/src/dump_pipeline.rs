@@ -84,6 +84,6 @@ pub fn dump(platform: &str, source: &str, codec: &str) -> ExitCode {
 }
 
 fn fail(msg: &str) -> ExitCode {
-    eprintln!("error: {msg}");
+    cerastream_core::jlog!(Error, "error: {msg}");
     ExitCode::FAILURE
 }

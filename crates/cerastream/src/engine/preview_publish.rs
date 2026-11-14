@@ -304,7 +304,7 @@ pub(crate) fn build_idle_preview_pipeline(
         src
     });
     if let Err(error) = attach_preview_publisher(&sink, publisher.clone(), mse_src) {
-        eprintln!("idle preview publisher refused: {error}");
+        cerastream_core::jlog!(Error, "idle preview publisher refused: {error}");
         return IdleBuildOutcome::CleanupRequired(pipeline, PreviewSourceFailure::PipelineFailed);
     }
     // Recorded only once the pipeline is actually PLAYING: a device we failed to
@@ -341,7 +341,8 @@ fn plan_idle_preview(
         .map_err(|_| PreviewSourceFailure::SourceUnavailable)?;
     let decoder =
         resolve_leg_decoder(&kind, plan.kind).map_err(|_| PreviewSourceFailure::PipelineFailed)?;
-    eprintln!(
+    cerastream_core::jlog!(
+        Info,
         "idle preview on {}: capture geometry {}",
         device.id,
         describe_geometry(geometry)
@@ -411,7 +412,8 @@ fn watch_post_probe_errors(
     bus.set_sync_handler(move |_, msg| {
         if let gst::MessageView::Error(err) = msg.view() {
             let failure = failure_from_bus_error(err);
-            eprintln!(
+            cerastream_core::jlog!(
+                Error,
                 "idle preview error after PLAYING ({}): {} ({:?})",
                 failure.as_str(),
                 err.error(),

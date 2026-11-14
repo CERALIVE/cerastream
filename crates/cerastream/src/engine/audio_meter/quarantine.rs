@@ -147,7 +147,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if health.consecutive_failures >= MAX_CONSECUTIVE_RELEASE_FAILURES {
             let blocked_until = now + RELEASE_BACKOFF_WINDOW;
             health.blocked_until = Some(blocked_until);
-            eprintln!(
+            cerastream_core::jlog!(
+                Info,
                 "WARN meter-sidecar-backoff: {target} failed to release cleanly \
                  {} times in a row — pausing retries for {RELEASE_BACKOFF_WINDOW:?}",
                 health.consecutive_failures,

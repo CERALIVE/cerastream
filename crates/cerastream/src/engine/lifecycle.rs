@@ -129,7 +129,10 @@ impl Engine {
             engine.audio_meter_confirm_stream(false);
             if origin == StartOrigin::Operator {
                 if let Err(restore) = engine.restore_persisted_audio_backend() {
-                    eprintln!("audio backend restore after failed start: {restore}");
+                    cerastream_core::jlog!(
+                        Error,
+                        "audio backend restore after failed start: {restore}"
+                    );
                 }
             }
             engine.inner.lock().state = StreamState::Idle;
@@ -422,7 +425,7 @@ impl Engine {
             self.audio_meter_stream_released();
         }
         if let Err(error) = self.restore_persisted_audio_backend() {
-            eprintln!("audio backend restore after stop: {error}");
+            cerastream_core::jlog!(Error, "audio backend restore after stop: {error}");
         }
         // Drop the now-dead program preview leg and leave session mode: the device
         // is released, so re-arm the idle preview pipeline if a consumer is still
