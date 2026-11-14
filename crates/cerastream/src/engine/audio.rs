@@ -37,6 +37,8 @@ pub(crate) use preflight::{
     audio_device_unavailable, can_reprobe, probe_audio_open, probe_audio_open_with_timeout,
     resolve_selected_audio,
 };
+#[cfg(test)]
+pub(crate) use preflight::{resolve_with_reprobe, Reprobe};
 
 /// Switch-pad id of the silence companion leg (`switch-audio` targets it, and the
 /// actuator names it on failover).

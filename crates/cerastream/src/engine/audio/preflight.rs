@@ -41,6 +41,8 @@ mod reprobe_tests;
 
 use alsa_retry::{retry_while_unavailable, ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_WINDOW};
 pub(crate) use reprobe::can_reprobe;
+#[cfg(test)]
+pub(crate) use reprobe::{resolve_with_reprobe, Reprobe};
 
 const PROGRAM_AUDIO_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 

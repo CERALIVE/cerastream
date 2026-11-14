@@ -92,6 +92,7 @@ impl Harness {
                 audio: &audio,
                 backend: AudioBackend::Alsa,
                 origin: StartOrigin::Operator,
+                recovered: &std::collections::BTreeSet::new(),
             },
             &engine.device_registry,
             Arc::new(|spec| {

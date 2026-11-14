@@ -3,10 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::properties::CheckedPropertyExt;
+use cerastream_core::graph::ElementSpec;
 use cerastream_core::sources::{DeviceKind, DeviceRegistry};
 use cerastream_core::switching::{DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS};
 use cerastream_ipc::constants::{
@@ -42,6 +43,25 @@ pub(super) struct ProgramAudioMix {
     pub input_ids: Vec<String>,
 }
 
+#[cfg(test)]
+impl ProgramAudioMix {
+    pub(super) fn active_ids(&self) -> Vec<String> {
+        self.devices
+            .iter()
+            .map(|device| device.lock().active_id())
+            .collect()
+    }
+}
+
+/// Card recovery for one input: `None` when the input cannot be recovered,
+/// otherwise the returned node target and the remaining open budget.
+pub(super) type AudioRecovery<'a> =
+    dyn Fn(&str) -> Option<Result<(String, Duration), EngineError>> + 'a;
+
+/// Open one input source for its target, with any remaining recovery budget.
+pub(super) type AudioOpen =
+    dyn Fn(&ElementSpec, &str, Option<Duration>) -> Result<gst::Element, EngineError> + Send + Sync;
+
 pub(super) struct ProgramAudioBuild<'a> {
     pub pipeline: &'a gst::Pipeline,
     pub mux: &'a gst::Element,
@@ -63,6 +83,8 @@ pub(super) struct MixBuild<'a> {
     pub audio: &'a AudioConfig,
     pub backend: AudioBackend,
     pub origin: StartOrigin,
+    /// Inputs whose card re-probe returned a node; only these bypass the listing check.
+    pub recovered: &'a BTreeSet<String>,
 }
 
 pub(super) fn available_with(has_factory: impl Fn(&str) -> bool) -> bool {
@@ -143,6 +165,7 @@ pub(super) fn validate_devices(
     audio: Option<&AudioConfig>,
     registry: &DeviceRegistry,
     origin: StartOrigin,
+    admitted: &dyn Fn(&str) -> bool,
 ) -> Result<(), EngineError> {
     if origin == StartOrigin::Operator {
         for input in audio
@@ -154,7 +177,7 @@ pub(super) fn validate_devices(
                     .list()
                     .iter()
                     .any(|device| device.kind == DeviceKind::Audio && device.id == input.input_id)
-                && !can_reprobe(&input.input_id)
+                && !admitted(&input.input_id)
             {
                 return Err(EngineError::AudioDeviceNotFound(input.input_id.clone()));
             }
@@ -167,6 +190,32 @@ impl Engine {
     pub(super) fn build_session_audio(
         &self,
         build: ProgramAudioBuild<'_>,
+    ) -> Result<SessionAudio, EngineError> {
+        let backend = build.backend;
+        let registry = &self.device_registry;
+        self.build_session_audio_with(
+            build,
+            &|input_id| {
+                can_reprobe(input_id).then(|| {
+                    resolve_selected_audio(backend, input_id, registry)
+                        .map(|(resolved, remaining)| (resolved.target().to_string(), remaining))
+                })
+            },
+            Arc::new(move |spec, target, budget| {
+                match budget {
+                    Some(budget) => probe_audio_open_with_timeout(backend, target, budget)?,
+                    None => probe_audio_open(backend, target)?,
+                }
+                realize_audio_source(spec)
+            }),
+        )
+    }
+
+    pub(super) fn build_session_audio_with(
+        &self,
+        build: ProgramAudioBuild<'_>,
+        recover: &AudioRecovery<'_>,
+        open: Arc<AudioOpen>,
     ) -> Result<SessionAudio, EngineError> {
         let Some(audio) = build.audio.filter(|audio| audio.inputs.is_some()) else {
             let (legacy, active) = self.build_program_audio(
@@ -187,7 +236,9 @@ impl Engine {
         let backend = build.backend;
         // Missing kernel-backed inputs need a node before the pure mix builder
         // can resolve them. Keep the registry unlocked throughout recovery.
+        // A failed or unproductive recovery leaves the input on today's path.
         let mut recovery_deadlines = BTreeMap::new();
+        let mut recovered = BTreeSet::new();
         if backend == AudioBackend::Pipewire {
             for input in audio.inputs.as_deref().unwrap_or_default() {
                 let missing = input.input_id != "embedded"
@@ -195,32 +246,27 @@ impl Engine {
                         .device_registry_guard()
                         .pipewire_target(&input.input_id)
                         .is_none();
-                if missing && can_reprobe(&input.input_id) {
-                    let (resolved, remaining) =
-                        resolve_selected_audio(backend, &input.input_id, &self.device_registry)?;
-                    recovery_deadlines
-                        .insert(resolved.target().to_string(), Instant::now() + remaining);
+                if missing {
+                    if let Some(Ok((target, remaining))) = recover(&input.input_id) {
+                        recovery_deadlines.insert(target, Instant::now() + remaining);
+                        recovered.insert(input.input_id.clone());
+                    }
                 }
             }
         }
         let recovery_deadlines = Mutex::new(recovery_deadlines);
-        let factory = Arc::new(move |spec: &cerastream_core::graph::ElementSpec| {
+        let factory = Arc::new(move |spec: &ElementSpec| {
             let target = spec
                 .prop_value(match backend {
                     AudioBackend::Alsa => "device",
                     AudioBackend::Pipewire => "target-object",
                 })
                 .ok_or_else(|| EngineError::Internal("audio source has no target".into()))?;
-            let deadline = recovery_deadlines.lock().remove(target);
-            match deadline {
-                Some(deadline) => probe_audio_open_with_timeout(
-                    backend,
-                    target,
-                    deadline.saturating_duration_since(Instant::now()),
-                )?,
-                None => probe_audio_open(backend, target)?,
-            }
-            realize_audio_source(spec)
+            let budget = recovery_deadlines
+                .lock()
+                .remove(target)
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            open(spec, target, budget)
         });
         let mix = build_program_mix_with_factory(
             MixBuild {
@@ -229,6 +275,7 @@ impl Engine {
                 audio,
                 backend,
                 origin: build.origin,
+                recovered: &recovered,
             },
             &self.device_registry,
             factory,
@@ -257,6 +304,7 @@ pub(super) fn build_program_mix_with_factory(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
         build.origin,
+        &|input_id| build.recovered.contains(input_id),
     )?;
     if !available() {
         return Err(invalid("audio-mix-unsupported"));

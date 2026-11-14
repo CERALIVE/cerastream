@@ -737,9 +737,10 @@ preflight requests one re-enumeration through the image's executable
 `/usr/libexec/ceralive/ceralive-audio-reprobe`. This addresses cards whose profile
 set was created without an input signal. It waits on registry notifications and
 uses the remainder of the existing three-second budget to probe the returned node.
-Missing helpers, refused requests and absent nodes keep the same
-`audio-device-unavailable:` error. Existing nodes and non-kernel selections do not
-invoke the helper. The image throttles attempts per card for 30 seconds.
+Missing helpers, refused requests and absent nodes keep exactly the previous outcome:
+an operator start returns the same `audio-device-unavailable:` (or device-not-found)
+error, and an internal start keeps its lost-source fallback. Existing nodes and
+non-kernel selections do not invoke the helper. The image throttles attempts per card for 30 seconds.
 Host tests cover this path; physical recovery after a no-signal boot remains unqualified.
 
 The GStreamer PipeWire provider exposes each Node's proplist but not the parent

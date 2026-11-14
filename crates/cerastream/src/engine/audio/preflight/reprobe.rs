@@ -16,11 +16,11 @@ const HELPER: &str = "/usr/libexec/ceralive/ceralive-audio-reprobe";
 
 type CommandRunner<'a> = dyn Fn(&Path, &str, Duration) -> std::io::Result<()> + 'a;
 
-pub(super) struct Reprobe<'a> {
-    pub(super) cards: &'a str,
-    pub(super) helper: &'a Path,
-    pub(super) runner: &'a CommandRunner<'a>,
-    pub(super) deadline: Instant,
+pub(crate) struct Reprobe<'a> {
+    pub(crate) cards: &'a str,
+    pub(crate) helper: &'a Path,
+    pub(crate) runner: &'a CommandRunner<'a>,
+    pub(crate) deadline: Instant,
 }
 
 fn candidate_id(selection: &str, cards: &str, helper: &Path) -> Option<String> {
@@ -60,7 +60,7 @@ pub(super) fn resolve(
     )
 }
 
-pub(super) fn resolve_with_reprobe(
+pub(crate) fn resolve_with_reprobe(
     selection: &str,
     registry: &Mutex<DeviceRegistry>,
     reprobe: &Reprobe<'_>,

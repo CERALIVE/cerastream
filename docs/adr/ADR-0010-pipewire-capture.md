@@ -21,7 +21,8 @@ exact kernel card id, never a shell command or a device-specific name.
 The helper process and the subsequent registry-notification wait share the
 existing three-second open budget with the final source probe. No polling loop
 or alternate source is introduced. A missing or failed helper, or a node still
-absent at the deadline, fails with the existing `audio-device-unavailable:` prefix.
+absent at the deadline, leaves the selection on its existing path: an operator start
+keeps its existing typed error, and an internal start keeps its lost-source fallback.
 The image owns the per-card 30-second attempt throttle and bounded udev commands.
 Host tests cover refusal, late publication and command failures; physical
 no-signal-boot recovery remains unqualified. The
