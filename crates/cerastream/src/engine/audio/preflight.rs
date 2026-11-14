@@ -4,7 +4,8 @@
 //! Split out of [`super`] so the program-audio module keeps only what its own doc
 //! names — the device⇄silence branch, leg assembly, and the health actuator. This
 //! is a different question from all three: it runs BEFORE any program pipeline
-//! exists, it mutates nothing, and its whole output is one verdict.
+//! exists and returns a verdict. A missing kernel-backed PipeWire node can
+//! request one bounded card re-enumeration before that verdict.
 //!
 //! The verdict is a published contract, which is why it lives with the probe rather
 //! than beside the graph builders: `audio-device-unavailable:` is the stable prefix
@@ -33,8 +34,13 @@ use cerastream_core::config::AudioBackend;
 use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
 
 mod alsa_retry;
+mod reprobe;
+#[cfg(test)]
+#[path = "preflight/reprobe_tests.rs"]
+mod reprobe_tests;
 
 use alsa_retry::{retry_while_unavailable, ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_WINDOW};
+pub(crate) use reprobe::can_reprobe;
 
 const PROGRAM_AUDIO_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -42,15 +48,43 @@ const fn program_audio_preflight_timeout(_backend: AudioBackend) -> Duration {
     PROGRAM_AUDIO_PREFLIGHT_TIMEOUT
 }
 
+/// Resolve a selection, optionally re-enumerating its kernel card, and return
+/// the remaining open budget for the source probe.
+pub(crate) fn resolve_selected_audio(
+    backend: AudioBackend,
+    selection: &str,
+    registry: &std::sync::Mutex<cerastream_core::sources::DeviceRegistry>,
+) -> Result<(super::ResolvedAudioDevice, Duration), EngineError> {
+    let (target, timeout) = match backend {
+        AudioBackend::Alsa => (
+            selection.to_string(),
+            program_audio_preflight_timeout(backend),
+        ),
+        AudioBackend::Pipewire => reprobe::resolve(selection, registry)?,
+    };
+    Ok((
+        super::ResolvedAudioDevice::new(backend, selection, &target),
+        timeout,
+    ))
+}
+
 /// Pre-flight whether `device` can be opened through `backend`. Both backends
 /// carry ADR-0007's same three-second open budget. ALSA retains its bounded
 /// handoff retry; PipeWire probes `pipewiresrc`, which resolves `target-object`
 /// through the daemon registry and never raw-opens the kernel PCM.
 pub(crate) fn probe_audio_open(backend: AudioBackend, device: &str) -> Result<(), EngineError> {
+    probe_audio_open_with_timeout(backend, device, program_audio_preflight_timeout(backend))
+}
+
+pub(crate) fn probe_audio_open_with_timeout(
+    backend: AudioBackend,
+    device: &str,
+    timeout: Duration,
+) -> Result<(), EngineError> {
     probe_audio_open_with_factory(
         backend,
         device,
-        program_audio_preflight_timeout(backend),
+        timeout,
         std::sync::Arc::new(super::realize_audio_source),
     )
 }

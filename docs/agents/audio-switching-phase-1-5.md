@@ -2,6 +2,18 @@
 
 ## AUDIO SWITCHING (Phase 1.5)
 
+**Selected card re-enumeration [PARTIAL; host tests only].**
+The PipeWire preflight can request the image's executable
+`ceralive-audio-reprobe` helper once for a selected ALSA card that the kernel
+still lists but the node registry cannot resolve. A registry condition variable
+wakes on committed observations, including metadata updates, so waiting releases
+the registry mutex. Re-enumeration, node resolution and the final probe share the
+existing open budget. Mixed inputs use the same recovery before the mix builder
+resolves its nodes; early validation admits only recoverable kernel cards.
+The image throttles attempts for 30 seconds. No helper or no resulting node keeps
+the existing typed failure; ALSA capture and ready PipeWire nodes keep their paths.
+See [ADR-0010](../adr/ADR-0010-pipewire-capture.md).
+
 **Program audio mixing [EXISTS; synthetic live sources only].**
 `engine/audio_mix.rs` owns the opt-in `audio.inputs` path. Up to four inputs
 feed up to four contiguous tracks, starting at Track 1. Every input has gain

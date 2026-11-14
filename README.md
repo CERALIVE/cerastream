@@ -732,6 +732,16 @@ the typed `GraphError::AudioBackendUnavailable` and never falls back to ALSA.
 PipeWire node's `node.name`, with `object.serial` as the fallback target. Unknown
 cards fail typed; another microphone is never substituted.
 
+When a selected PipeWire card exists in `/proc/asound/cards` but has no node,
+preflight requests one re-enumeration through the image's executable
+`/usr/libexec/ceralive/ceralive-audio-reprobe`. This addresses cards whose profile
+set was created without an input signal. It waits on registry notifications and
+uses the remainder of the existing three-second budget to probe the returned node.
+Missing helpers, refused requests and absent nodes keep the same
+`audio-device-unavailable:` error. Existing nodes and non-kernel selections do not
+invoke the helper. The image throttles attempts per card for 30 seconds.
+Host tests cover this path; physical recovery after a no-signal boot remains unqualified.
+
 The GStreamer PipeWire provider exposes each Node's proplist but not the parent
 PipeWire Device object. On an ALSA Node, `alsa.id` is the PCM id rather than the
 card id; `alsa.card` / `api.alsa.pcm.card` is the numeric link to that parent card.

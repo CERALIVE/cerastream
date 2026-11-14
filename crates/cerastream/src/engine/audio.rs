@@ -33,7 +33,10 @@ use super::encode::{link, make, make_from_spec, set_audio_delay_signed};
 use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 
-pub(crate) use preflight::{audio_device_unavailable, probe_audio_open};
+pub(crate) use preflight::{
+    audio_device_unavailable, can_reprobe, probe_audio_open, probe_audio_open_with_timeout,
+    resolve_selected_audio,
+};
 
 /// Switch-pad id of the silence companion leg (`switch-audio` targets it, and the
 /// actuator names it on failover).

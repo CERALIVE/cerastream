@@ -1,5 +1,5 @@
 //! Opt-in program audio: one resilient source per input, one encoder per track.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -21,9 +21,10 @@ use parking_lot::Mutex;
 
 use super::audio::{
     build_audio_leg_chain, build_audio_leg_chain_named, build_device_audio_source,
-    build_program_audio_tail_named, initial_audio_delay_ms, make_audio_encode_pair,
-    make_silence_source, probe_audio_open, realize_audio_source, resolve_audio_device,
-    AudioSourceFactory, ProgramAudioBranch, ResolvedAudioDevice,
+    build_program_audio_tail_named, can_reprobe, initial_audio_delay_ms, make_audio_encode_pair,
+    make_silence_source, probe_audio_open, probe_audio_open_with_timeout, realize_audio_source,
+    resolve_audio_device, resolve_selected_audio, AudioSourceFactory, ProgramAudioBranch,
+    ResolvedAudioDevice,
 };
 use super::audio_meter::mode::MeterMode;
 use super::capture_resilience::StartOrigin;
@@ -153,6 +154,7 @@ pub(super) fn validate_devices(
                     .list()
                     .iter()
                     .any(|device| device.kind == DeviceKind::Audio && device.id == input.input_id)
+                && !can_reprobe(&input.input_id)
             {
                 return Err(EngineError::AudioDeviceNotFound(input.input_id.clone()));
             }
@@ -183,6 +185,25 @@ impl Engine {
         };
         validate(Some(audio), build.is_network)?;
         let backend = build.backend;
+        // Missing kernel-backed inputs need a node before the pure mix builder
+        // can resolve them. Keep the registry unlocked throughout recovery.
+        let mut recovery_deadlines = BTreeMap::new();
+        if backend == AudioBackend::Pipewire {
+            for input in audio.inputs.as_deref().unwrap_or_default() {
+                let missing = input.input_id != "embedded"
+                    && self
+                        .device_registry_guard()
+                        .pipewire_target(&input.input_id)
+                        .is_none();
+                if missing && can_reprobe(&input.input_id) {
+                    let (resolved, remaining) =
+                        resolve_selected_audio(backend, &input.input_id, &self.device_registry)?;
+                    recovery_deadlines
+                        .insert(resolved.target().to_string(), Instant::now() + remaining);
+                }
+            }
+        }
+        let recovery_deadlines = Mutex::new(recovery_deadlines);
         let factory = Arc::new(move |spec: &cerastream_core::graph::ElementSpec| {
             let target = spec
                 .prop_value(match backend {
@@ -190,7 +211,15 @@ impl Engine {
                     AudioBackend::Pipewire => "target-object",
                 })
                 .ok_or_else(|| EngineError::Internal("audio source has no target".into()))?;
-            probe_audio_open(backend, target)?;
+            let deadline = recovery_deadlines.lock().remove(target);
+            match deadline {
+                Some(deadline) => probe_audio_open_with_timeout(
+                    backend,
+                    target,
+                    deadline.saturating_duration_since(Instant::now()),
+                )?,
+                None => probe_audio_open(backend, target)?,
+            }
             realize_audio_source(spec)
         });
         let mix = build_program_mix_with_factory(
