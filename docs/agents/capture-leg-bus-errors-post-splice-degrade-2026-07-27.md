@@ -81,6 +81,20 @@ registry never changing. Each link fails red when its half of the fix is removed
 
 Policy record: [`docs/notes/capture-leg-resilience.md`](../notes/capture-leg-resilience.md) §6.
 
+### Live rebind startup order (2026-11-13) [EXISTS]
+
+`realize_rebind_job_result` synchronizes a returned capture chain from its tail
+back to its source. A live source can otherwise push before a downstream pad is
+active, receive `GST_FLOW_FLUSHING` and pause its task without posting a bus
+error. Committing that leg and selecting it then leaves the program frozen.
+The pre-flight probe cannot protect this separate activation of the live leg.
+
+`engine/tests/capture_rebind_start.rs`, included by the capture-failover matrix,
+lets the source's first push finish before the control thread continues. It
+requires an actual buffer at the returned leg's output within the matrix's
+unchanged 750 ms bound, then checks program production, capture status and bus
+errors. This is synthetic host coverage, not physical-camera qualification.
+
 ### CAPTURE-CAUSE TAXONOMY (schema 0.12.0) [EXISTS]
 
 `LegReadiness` used to carry ONE failure variant, `SignalLess`, so an unplugged

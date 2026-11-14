@@ -71,6 +71,12 @@ all) and was reverted per the project's own floor decision rule — see
 See
 [capture-leg resilience §9 to §12](docs/notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
 
+Returned capture chains start their consumers before their live source. Starting
+the source first could pause it permanently on an inactive downstream pad while
+status already reported recovery. A synthetic host regression forces that
+scheduling order and requires a frame from the returned leg; see the
+[live rebind startup contract](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md#live-rebind-startup-order-2026-11-13-exists).
+
 The [capture-failover wire contract](docs/adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes)
 is prepared at schema `0.21.0` with npm bindings `2026.9.11`: optional capture
 health/status, real switch-target source modes, and a sender-owned retime/adapt

@@ -1496,3 +1496,6 @@ async fn matrix_passthrough_auto_source_loss_and_return() {
 async fn matrix_passthrough_force_source_loss_and_return() {
     passthrough_loss_and_return(VideoPassthrough::Force).await;
 }
+
+#[path = "capture_rebind_start.rs"]
+mod rebind_start;

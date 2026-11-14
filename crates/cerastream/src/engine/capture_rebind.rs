@@ -718,7 +718,8 @@ impl Engine {
         }
         let outcome = outcome?;
         if let ProbedCaptureLeg::Playable(leg) = &outcome {
-            for element in &leg.elements {
+            // Activate consumers before a live source can push into an inactive pad.
+            for element in leg.elements.iter().rev() {
                 let _ = element.sync_state_with_parent();
             }
         }
