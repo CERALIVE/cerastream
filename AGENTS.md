@@ -70,6 +70,7 @@ and read the contract for the subsystem you touch. This index routes every prese
 | Subsystem inventory | [WHERE TO LOOK](docs/agents/where-to-look.md) |
 | Wire capabilities / sources / output route / audio mix and geometry schema 0.23.0 | [CAPABILITY CONTRACT [PARTIAL]](docs/agents/capability-contract.md) |
 | Program audio, per-track mixing, live input controls and levels | [PROGRAM AUDIO](docs/agents/audio-switching-phase-1-5.md) |
+| Real PipeWire driver and hand-over characterization | [Isolated audio harness](docs/notes/audio-clock-characterization.md) |
 | HDMI EDID transactions | [HDMI-RX EDID PROFILES ARE A TRANSACTION (2026-09-05) [EXISTS — code only, unrun on a board]](docs/agents/hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md) |
 | UVC deliverable modes | [DELIVERABLE MODES (UVC cameras)](docs/agents/deliverable-modes-uvc-cameras.md) |
 | Passthrough | [SAME-CODEC PASSTHROUGH (Todo 16) [EXISTS]](docs/agents/same-codec-passthrough-todo-16.md) |

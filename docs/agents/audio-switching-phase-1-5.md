@@ -2,6 +2,11 @@
 
 ## AUDIO SWITCHING (Phase 1.5)
 
+The [isolated real-PipeWire harness](../notes/audio-clock-characterization.md)
+characterizes capture drivers and sample age at the engine's existing interaudio
+hand-over [EXISTS; host virtual source and synthetic PCM only]. It makes no
+clocking or buffering behavior change.
+
 **Program audio mixing [EXISTS; synthetic live sources only].**
 `engine/audio_mix.rs` owns the opt-in `audio.inputs` path. Up to four inputs
 feed up to four contiguous tracks, starting at Track 1. Every input has gain
