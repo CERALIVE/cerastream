@@ -5,7 +5,9 @@
 //! running pipeline:
 //!
 //!   1. **Glitch-free manual switch** — every `switch_gap_ms` at the switch src
-//!      pad is ≤ 67 ms (2 frames @ 30 fps), with zero bus errors.
+//!      pad is ≤ 67 ms (2 frames @ 30 fps), with zero bus errors. The gap is in
+//!      running time: a loaded host may forward a contiguous frame late, which
+//!      is not a glitch; a dropped frame at the switch still widens the gap.
 //!   2. **Failover policy** — starving the active leg drives its `fallbackswitch`
 //!      health to unhealthy; the engine fails over to the fallback, output keeps
 //!      flowing, and a recovered source does **not** steal the program back.
