@@ -14,8 +14,18 @@ backends keep the three-second open budget. The PipeWire preflight normalizes th
 source through `audioconvert → audioresample →` the program's fixed S16LE/48 kHz/
 stereo caps before `fakesink`; the ALSA preflight keeps its direct source→sink graph.
 PipeWire probes through the daemon's node registry; it never raw-opens ALSA, and an
-explicit selection with no live node fails with the existing
-`audio-device-unavailable:` prefix rather than substituting another source. The
+explicit selection with no live node requests at most one card re-enumeration
+when the kernel still lists that card and the image helper is executable.
+The helper is `/usr/libexec/ceralive/ceralive-audio-reprobe`; its argument is the
+exact kernel card id, never a shell command or a device-specific name.
+The helper process and the subsequent registry-notification wait share the
+existing three-second open budget with the final source probe. No polling loop
+or alternate source is introduced. A missing or failed helper, or a node still
+absent at the deadline, leaves the selection on its existing path: an operator start
+keeps its existing typed error, and an internal start keeps its lost-source fallback.
+The image owns the per-card 30-second attempt throttle and bounded udev commands.
+Host tests cover refusal, late publication and command failures; physical
+no-signal-boot recovery remains unqualified. The
 device↔silence switch and actuator timing are unchanged. The meter sidecar now uses
 the same source seam and the same conversion/resample/fixed-caps negotiation on
 PipeWire; the bare sidecar graph stalls in PAUSED on the shipped system-mode stack.

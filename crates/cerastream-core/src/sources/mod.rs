@@ -37,6 +37,7 @@ pub mod monitor;
 #[cfg(feature = "gst")]
 mod props;
 
+pub use alsa_hotplug::kernel_alsa_card_id;
 pub use alsa_pcm::AlsaPcmSpec;
 pub use deliverable::{is_uvc_compressed, parse_usb_id, refine_deliverable, DeliverableModes};
 #[cfg(feature = "gst")]

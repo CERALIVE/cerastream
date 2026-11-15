@@ -15,7 +15,7 @@
 //! collapses to a single net transition — no event churn, no duplicate adds.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::alsa_pcm::AlsaPcmSpec;
@@ -44,6 +44,7 @@ pub struct DeviceRegistry {
     selected: Option<String>,
     debounce: Duration,
     sink: Arc<dyn EventSink>,
+    changed: Arc<Condvar>,
 }
 
 impl DeviceRegistry {
@@ -61,6 +62,7 @@ impl DeviceRegistry {
             selected: None,
             debounce,
             sink,
+            changed: Arc::new(Condvar::new()),
         }
     }
 
@@ -155,6 +157,7 @@ impl DeviceRegistry {
             .map(|(k, _)| k.clone())
             .collect();
 
+        let changed = !ready.is_empty();
         let mut events = Vec::new();
         for key in ready {
             let pending = self.pending.remove(&key).expect("key came from pending");
@@ -191,6 +194,9 @@ impl DeviceRegistry {
                     // so there is nothing to remove and no event to emit.
                 }
             }
+        }
+        if changed {
+            self.changed.notify_all();
         }
         events
     }
@@ -241,6 +247,24 @@ impl DeviceRegistry {
             )
             .map(str::to_string),
         }
+    }
+
+    /// Wait for the monitor to commit a selected PipeWire node, releasing the
+    /// registry lock while blocked. Notifications include metadata-only updates.
+    #[must_use]
+    pub fn wait_for_pipewire_target(
+        registry: &Mutex<Self>,
+        selection: &str,
+        bound: Duration,
+    ) -> Option<String> {
+        let guard = registry.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = Arc::clone(&guard.changed);
+        let (guard, _) = changed
+            .wait_timeout_while(guard, bound, |registry| {
+                registry.pipewire_target(selection).is_none()
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.pipewire_target(selection)
     }
 
     pub(crate) fn pipewire_registry_id(&self, node_address: &str) -> Option<String> {

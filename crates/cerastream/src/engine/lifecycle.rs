@@ -84,6 +84,7 @@ impl Engine {
             params.audio.as_ref(),
             &self.device_registry_guard(),
             origin,
+            &super::audio::can_reprobe,
         )?;
         if let Some(composition) = &params.composition {
             super::composition::validate_geometry_support(composition)?;

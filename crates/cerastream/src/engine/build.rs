@@ -30,8 +30,8 @@ use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
 
 use super::audio::{
     attach_device_audio, attach_lost_device_audio, attach_silence_audio, audio_device_unavailable,
-    initial_audio_delay_ms, probe_audio_open, resolve_audio_device, ProgramAudioBranch,
-    ResolvedAudioDevice, AUDIO_SILENCE_LEG_ID,
+    initial_audio_delay_ms, probe_audio_open_with_timeout, resolve_selected_audio,
+    ProgramAudioBranch, ResolvedAudioDevice, AUDIO_SILENCE_LEG_ID,
 };
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::resolve::active_capture_kind;
@@ -629,18 +629,17 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
-                let resolved_result = {
-                    let registry = self.device_registry_guard();
-                    resolve_audio_device(backend, &device, &registry)
-                };
+                let resolved_result =
+                    resolve_selected_audio(backend, &device, &self.device_registry);
                 let missing = resolved_result.is_err()
-                    || resolved_result.as_ref().is_ok_and(|resolved| {
-                        probe_audio_open(backend, resolved.target()).is_err()
+                    || resolved_result.as_ref().is_ok_and(|(resolved, timeout)| {
+                        probe_audio_open_with_timeout(backend, resolved.target(), *timeout).is_err()
                     });
                 if missing && origin == StartOrigin::Operator {
                     return Err(audio_device_unavailable(backend, &device));
                 }
                 let resolved = resolved_result
+                    .map(|(resolved, _)| resolved)
                     .unwrap_or_else(|_| ResolvedAudioDevice::new(backend, &device, &device));
                 let device_id = audio
                     .and_then(|a| a.device.as_deref())

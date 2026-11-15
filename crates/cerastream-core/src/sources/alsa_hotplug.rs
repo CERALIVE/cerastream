@@ -112,6 +112,27 @@ fn card_entry(line: &str) -> Option<(u32, String)> {
     (!id.is_empty()).then(|| (number, id.to_string()))
 }
 
+/// Resolve a physical ALSA selection against the kernel card table.
+///
+/// Exact stable ids outrank numeric compatibility aliases.
+#[must_use]
+pub fn kernel_alsa_card_id(selection: &str, cards: &str) -> Option<String> {
+    let spec = super::alsa_pcm::AlsaPcmSpec::classify(selection);
+    let alias = spec.card_id()?;
+    cards
+        .lines()
+        .filter_map(card_entry)
+        .find(|(_, id)| id == alias)
+        .or_else(|| {
+            let index = alias.parse::<u32>().ok()?;
+            cards
+                .lines()
+                .filter_map(card_entry)
+                .find(|(number, _)| *number == index)
+        })
+        .map(|(_, id)| id)
+}
+
 pub(super) fn alsa_card_id_from_index(index: &str) -> Option<String> {
     let number = index.parse::<u32>().ok()?;
     let cards = std::fs::read_to_string(ALSA_CARDS_PROC).ok()?;

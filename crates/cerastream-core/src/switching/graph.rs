@@ -36,7 +36,7 @@ pub const DEFAULT_OUTPUT_CAPS: &str = "video/x-raw,format=I420,width=640,height=
 
 /// One measured manual switch: the inter-buffer gap at the `fallbackswitch` src
 /// pad between the last pre-switch buffer and the first buffer after `active-pad`
-/// was rewritten.
+/// was rewritten, in running time (wall clock only for untimestamped buffers).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwitchSample {
     /// Zero-based switch index.
@@ -51,11 +51,13 @@ struct Pending {
     index: usize,
     target: String,
     pre: Instant,
+    pre_running_time: Option<gst::ClockTime>,
 }
 
 #[derive(Default)]
 struct MetricsInner {
     last_buffer: Option<Instant>,
+    last_running_time: Option<gst::ClockTime>,
     pending: Option<Pending>,
     samples: Vec<SwitchSample>,
     buffers: u64,
@@ -145,6 +147,7 @@ impl SwitchGraph {
                 index,
                 target: id.to_string(),
                 pre,
+                pre_running_time: m.last_running_time,
             });
         }
         Ok(())
@@ -357,13 +360,21 @@ fn fault_injection_point() {
 fn fault_injection_point() {}
 
 /// The terminal `switch_gap_ms` meter probe body (one per forwarded buffer).
-fn switch_meter_tick(metrics: &Mutex<MetricsInner>) -> gst::PadProbeReturn {
+fn switch_meter_tick(
+    metrics: &Mutex<MetricsInner>,
+    running_time: Option<gst::ClockTime>,
+) -> gst::PadProbeReturn {
     guard_probe(|| {
         let now = Instant::now();
         let mut m = metrics.lock();
         fault_injection_point();
         if let Some(p) = m.pending.take() {
-            let gap_ms = now.saturating_duration_since(p.pre).as_secs_f64() * 1000.0;
+            // Stream time, not delivery time: a frame the streaming thread forwards
+            // late is still contiguous; only a missing frame widens this gap.
+            let gap_ms = match (p.pre_running_time, running_time) {
+                (Some(pre), Some(post)) => post.saturating_sub(pre).nseconds() as f64 / 1e6,
+                _ => now.saturating_duration_since(p.pre).as_secs_f64() * 1000.0,
+            };
             m.samples.push(SwitchSample {
                 index: p.index,
                 target: p.target,
@@ -371,9 +382,20 @@ fn switch_meter_tick(metrics: &Mutex<MetricsInner>) -> gst::PadProbeReturn {
             });
         }
         m.last_buffer = Some(now);
+        m.last_running_time = running_time;
         m.buffers += 1;
         gst::PadProbeReturn::Ok
     })
+}
+
+/// The running time of the buffer in `info`, from `pad`'s sticky time segment.
+fn buffer_running_time(pad: &gst::Pad, info: &gst::PadProbeInfo) -> Option<gst::ClockTime> {
+    let pts = info.buffer()?.pts()?;
+    let segment = pad.sticky_event::<gst::event::Segment>(0)?;
+    segment
+        .segment()
+        .downcast_ref::<gst::ClockTime>()?
+        .to_running_time(pts)
 }
 
 /// The per-leg idle-clock probe body (stamps the leg's last-buffer instant).
@@ -466,8 +488,8 @@ fn build_terminal(
         .static_pad("src")
         .ok_or_else(|| GraphError::Unsupported("fallbackswitch has no src pad".into()))?;
     let meter = Arc::clone(metrics);
-    switch_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        switch_meter_tick(&meter)
+    switch_src.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        switch_meter_tick(&meter, buffer_running_time(pad, info))
     });
 
     let queue = make("queue")?;
@@ -532,6 +554,9 @@ mod tests {
         matches!(r, gst::PadProbeReturn::Ok)
     }
 
+    /// `PROBE_PANIC` is process-global: tests that tick probes must not overlap.
+    static PROBE_TESTS: Mutex<()> = Mutex::new(());
+
     /// A panic raised on the streaming thread inside a pad probe — even *while a
     /// metrics/leg-clock guard is held* — is contained: the probe returns `Ok`,
     /// the process does not abort, the `parking_lot` lock is neither poisoned nor
@@ -539,6 +564,7 @@ mod tests {
     /// `leg_idle_ms` control-side readers keep working.
     #[test]
     fn pad_probe_panic_is_contained_and_locks_survive() {
+        let _serial = PROBE_TESTS.lock();
         let metrics = Arc::new(Mutex::new(MetricsInner::default()));
         let clock: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
@@ -548,11 +574,12 @@ mod tests {
             index: 0,
             target: "b".into(),
             pre: Instant::now(),
+            pre_running_time: None,
         });
 
         PROBE_PANIC.store(true, Ordering::Relaxed);
         assert!(
-            is_ok(switch_meter_tick(&metrics)),
+            is_ok(switch_meter_tick(&metrics, None)),
             "meter panic must be contained"
         );
         assert!(
@@ -577,7 +604,7 @@ mod tests {
 
         PROBE_PANIC.store(false, Ordering::Relaxed);
         assert!(
-            is_ok(switch_meter_tick(&metrics)),
+            is_ok(switch_meter_tick(&metrics, None)),
             "subsequent meter tick works"
         );
         assert!(
@@ -594,6 +621,47 @@ mod tests {
             clock.lock().is_some(),
             "leg_idle_ms clock stamped after recovery"
         );
+    }
+
+    fn arm_switch(metrics: &Mutex<MetricsInner>, pre_running_time: Option<gst::ClockTime>) {
+        metrics.lock().pending = Some(Pending {
+            index: 0,
+            target: "b".into(),
+            pre: Instant::now()
+                .checked_sub(Duration::from_millis(80))
+                .expect("monotonic clock is past 80 ms"),
+            pre_running_time,
+        });
+    }
+
+    /// A post-switch frame that is one frame interval later in the stream is a
+    /// one-frame gap, however late the streaming thread delivered it.
+    #[test]
+    fn switch_gap_is_the_stream_time_between_frames_not_delivery_delay() {
+        let _serial = PROBE_TESTS.lock();
+        let metrics = Mutex::new(MetricsInner::default());
+        let pre = gst::ClockTime::from_seconds(1);
+        arm_switch(&metrics, Some(pre));
+
+        assert!(is_ok(switch_meter_tick(
+            &metrics,
+            Some(pre + gst::ClockTime::from_nseconds(33_333_333))
+        )));
+
+        let gap = metrics.lock().samples[0].gap_ms;
+        assert!((gap - 33.333).abs() < 0.001, "gap {gap} ms");
+    }
+
+    #[test]
+    fn untimestamped_buffers_keep_the_wall_clock_gap() {
+        let _serial = PROBE_TESTS.lock();
+        let metrics = Mutex::new(MetricsInner::default());
+        arm_switch(&metrics, None);
+
+        assert!(is_ok(switch_meter_tick(&metrics, None)));
+
+        let gap = metrics.lock().samples[0].gap_ms;
+        assert!(gap >= 80.0, "gap {gap} ms");
     }
 
     #[test]
