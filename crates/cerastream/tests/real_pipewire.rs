@@ -12,6 +12,9 @@ mod handover;
 #[path = "real_pipewire/session.rs"]
 mod session;
 
+use std::sync::mpsc;
+use std::time::Duration;
+
 use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::{properties::apply_properties, RealizedGraph};
 use cerastream_core::preview::meter_sidecar::build_meter_sidecar_spec_with_backend;
@@ -38,7 +41,7 @@ fn c2_stream_group_moves_both_nodes_to_dummy() {
         "c2_stream_group_moves_both_nodes_to_dummy",
         false,
         |session| {
-            let (capture, program, sink) = engine_capture();
+            let (capture, program, delivered_age) = engine_capture();
             capture.play();
             program.play();
             session.graph.wait_running();
@@ -49,14 +52,9 @@ fn c2_stream_group_moves_both_nodes_to_dummy() {
                 follows,
                 "stream grouping changed; revisit the recorded C2 verdict"
             );
-            let sample = sink
-                .try_pull_sample(gst::ClockTime::from_seconds(2))
+            let age = delivered_age
+                .recv_timeout(Duration::from_secs(2))
                 .expect("the native PipeWire quantum must cross the real engine bridge");
-            let age = program
-                .0
-                .current_running_time()
-                .unwrap()
-                .saturating_sub(sample.buffer().unwrap().pts().unwrap());
             println!("C2 native capture delivered_age_ms={}", age.mseconds());
             assert!(age <= gst::ClockTime::from_mseconds(100));
             drop(program);
@@ -178,14 +176,31 @@ fn capture() -> Pipeline {
     pipeline
 }
 
-fn engine_capture() -> (Pipeline, Pipeline, gstreamer_app::AppSink) {
+fn engine_capture() -> (Pipeline, Pipeline, mpsc::Receiver<gst::ClockTime>) {
     gst::init().expect("GStreamer");
     let program = Pipeline(gst::Pipeline::new());
     let input = audio_bridge::program_source(&program.0, "program-capture").unwrap();
     let sink = gstreamer_app::AppSink::builder()
         .sync(false)
         .async_(false)
+        .max_buffers(2)
+        .drop(true)
         .build();
+    let (send, delivered_age) = mpsc::sync_channel(1);
+    sink.set_callbacks(
+        gstreamer_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let age = sink
+                    .current_running_time()
+                    .unwrap()
+                    .saturating_sub(sample.buffer().unwrap().pts().unwrap());
+                // pw-top may block the reader; retain delivery age, not queued PCM.
+                let _ = send.try_send(age);
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
     program.0.add_many([&input, sink.upcast_ref()]).unwrap();
     input.link(&sink).unwrap();
     let capture = Pipeline(gst::Pipeline::new());
@@ -199,5 +214,5 @@ fn engine_capture() -> (Pipeline, Pipeline, gstreamer_app::AppSink) {
     )
     .unwrap();
     audio_bridge::attach_capture(&capture.0, &source, &input).unwrap();
-    (capture, program, sink)
+    (capture, program, delivered_age)
 }

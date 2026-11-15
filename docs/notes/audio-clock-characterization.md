@@ -45,6 +45,10 @@ both `+` and `=` mark followers (`=` denotes asynchronous nodes).
   PASS/FAIL means whether **both** source and stream follow Dummy-Driver.
   A separate case realizes the actual meter-sidecar graph and requires the same
   driver relationship.
+  Native program sample age is measured in the output appsink's delivery callback.
+  The sink holds at most two buffers and a non-blocking one-slot channel retains
+  the first delivery-age observation while `pw-top` runs; no queued PCM is aged
+  later when the test reads it.
 - C4: only the virtual source gets `node.group = pipewire.dummy` and
   `priority.driver = 0`; there is no stream property. PASS/FAIL has the same
   meaning as C2.
