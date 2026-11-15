@@ -23,6 +23,15 @@ The historical SRT builder endpoint is UDP loopback; the live engine pulls\n\
 MediaMTX through srtsrc. Ingest audio is AAC; output Opus is separately selectable.\n\
 HDMI current-format negotiation can bypass conversion for exact-target NV12;\n\
 see [HDMI negotiation](notes/hdmirx-negotiation.md).\n\n\
+PipeWire capture streams use `stream-properties=\"props,node.group=(string)pipewire.dummy\"`\n\
+through the shared source constructor, including program inputs and the idle meter.\n\
+The runtime capture bridge is `pipewiresrc -> normalize -> appsink` feeding a stable\n\
+live, time-format `appsrc` in the program graph. Both pipelines share the system\n\
+monotonic clock and base time; capture PTS survives the hand-over. The program\n\
+queue is bounded to 100 ms and discards samples older than 20 ms before delivery.\n\
+The isolated host harness requires sample age <=100 ms after a five-second delayed\n\
+start and <=50 ms throughout sixty seconds of steady delivery. Physical-device\n\
+drift qualification remains separate. ALSA graphs and signed pad-offset delay stay unchanged.\n\n\
 ## Runtime hooks\n\n\
 | BELABOX hook | Builder element name | Typed role |\n\
 | --- | --- | --- |\n\

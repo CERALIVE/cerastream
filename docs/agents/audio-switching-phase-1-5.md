@@ -3,9 +3,10 @@
 ## AUDIO SWITCHING (Phase 1.5)
 
 The [isolated real-PipeWire harness](../notes/audio-clock-characterization.md)
-characterizes capture drivers and sample age at the engine's existing interaudio
-hand-over [EXISTS; host virtual source and synthetic PCM only]. It makes no
-clocking or buffering behavior change.
+checks the shared capture clock policy and bounded, timestamp-preserving audio
+hand-over [EXISTS; host virtual source and synthetic PCM only]. Capture streams,
+including the meter, join `pipewire.dummy`; physical drift qualification remains
+separate.
 
 **Synthetic live-mix fixture admission [EXISTS].**
 The engine unit-test fixture admits one test thread's live mix graphs at a time
@@ -27,7 +28,7 @@ GStreamer task has released its final object reference.
 feed up to four contiguous tracks, starting at Track 1. Every input has gain
 (-60 to +12 dB), mute and a 0 to 2000 ms delay. Device inputs reuse
 `ProgramAudioBranch` and its source factory, normalization and device/silence
-switch. Each PipeWire input has its own interaudio channel, retained on rebuild.
+switch. Each PipeWire input has its own stable appsrc receiver, retained on rebuild.
 The actuator checks every device independently; loss of one input leaves the
 others running. An `embedded` input starts on silence and receives the selected
 network source's audio when its pad arrives.

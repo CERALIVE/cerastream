@@ -513,7 +513,12 @@ fn an_internal_start_with_a_missing_audio_device_starts_on_silence() {
             .expect("internal missing device must remain live on silence");
         assert_eq!(active.as_deref(), Some("silence"));
         if backend == AudioBackend::Pipewire {
-            assert!(pipeline.children().iter().any(|element| element.factory().is_some_and(|factory| factory.name() == "interaudiosrc")), "the PipeWire recovery leg must retain its real interaudio receiver, not a second silence source");
+            assert!(
+                pipeline.children().iter().any(|element| element
+                    .factory()
+                    .is_some_and(|factory| factory.name() == "appsrc")),
+                "the PipeWire recovery leg must retain its timestamped capture receiver"
+            );
         }
     }
 }

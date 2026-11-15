@@ -190,7 +190,7 @@ cargo clippy -p cerastream-transport -- -D warnings
 [`tests/check-gst-plugins.sh`](tests/check-gst-plugins.sh) is the GStreamer element
 availability gate: it prints a per-element table and fails **closed** if any required
 element (the RTMP-egress remux chain, `fallbackswitch`, or the program-audio
-`interaudiosrc`/`interaudiosink` bridge) is missing, naming every gap.
+`appsrc`/`appsink` bridge) is missing, naming every gap.
 Report-only rows (SRT-ingest `srtsrc`, platform video encoders, AAC encoders) are the
 availability matrix feeding the device image's per-platform `.deb` `Depends`.
 

@@ -188,9 +188,7 @@ pub fn run(name: &str, source_group: bool, body: impl FnOnce(&mut Session)) {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = TestDir(
-        std::env::temp_dir().join(format!("cerastream-pw-{}-{unique}", std::process::id())),
-    );
+    let root = TestDir(std::env::temp_dir().join(format!("pw-{}-{unique:x}", std::process::id())));
     fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
     for path in [
         "runtime",
@@ -257,7 +255,7 @@ wireplumber.profiles = {
     .unwrap();
     let mut command = Command::new("timeout");
     command
-        .args(["--signal=KILL", "40"])
+        .args(["--signal=KILL", "100"])
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env("CERASTREAM_PIPEWIRE_CHILD", name)

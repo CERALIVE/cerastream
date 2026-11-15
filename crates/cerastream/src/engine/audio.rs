@@ -151,7 +151,6 @@ pub(crate) struct ProgramAudioBranch {
     source_spec: ElementSpec,
     source: gst::Element,
     capture_bridge: Option<gst::Pipeline>,
-    bridge_channel: String,
     source_factory: Arc<AudioSourceFactory>,
     active: AudioLeg,
     rebuild_failure_log: Option<FailureLogLimiter>,
@@ -337,7 +336,7 @@ impl ProgramAudioBranch {
             self.device.target(),
             &self.source_spec,
             Arc::clone(&self.source_factory),
-            &self.bridge_channel,
+            &self.source,
         )?;
         self.capture_bridge = Some(bridge);
         self.availability
@@ -456,11 +455,11 @@ fn build_pipewire_capture_bridge(
     target: &str,
     source_spec: &ElementSpec,
     source_factory: Arc<AudioSourceFactory>,
-    channel: &str,
+    input: &gst::Element,
 ) -> Result<gst::Pipeline, EngineError> {
     let pipeline = gst::Pipeline::new();
     let source = source_factory(source_spec)?;
-    let sink = attach_capture(&pipeline, &source, channel)?;
+    let sink = attach_capture(&pipeline, &source, input)?;
     let delivered_buffers = watch_audio_delivery(&sink)?;
     pipeline
         .set_state(gst::State::Playing)
@@ -722,7 +721,7 @@ pub(super) fn build_device_audio_source(
     let (source, capture_bridge) = if initially_lost {
         let source = match device.backend() {
             AudioBackend::Alsa => make_silence_source()?,
-            AudioBackend::Pipewire => pipewire_program_source(channel)?,
+            AudioBackend::Pipewire => pipewire_program_source(pipeline, channel)?,
         };
         (source, None)
     } else {
@@ -733,12 +732,12 @@ pub(super) fn build_device_audio_source(
                 None,
             ),
             AudioBackend::Pipewire => {
-                let source = pipewire_program_source(channel)?;
+                let source = pipewire_program_source(pipeline, channel)?;
                 let bridge = build_pipewire_capture_bridge(
                     device.target(),
                     &source_spec,
                     Arc::clone(&source_factory),
-                    channel,
+                    &source,
                 )?;
                 (source, Some(bridge))
             }
@@ -780,7 +779,6 @@ pub(super) fn build_device_audio_source(
         source_spec,
         source,
         capture_bridge,
-        bridge_channel: channel.to_string(),
         source_factory,
         active: if initially_lost {
             AudioLeg::Silence
@@ -1011,8 +1009,8 @@ mod failure_log_tests {
                 "queue",
                 "level",
                 "fakesink",
-                "interaudiosrc",
-                "interaudiosink",
+                "appsrc",
+                "appsink",
             ]
             .into_iter()
             .any(|factory| gst::ElementFactory::find(factory).is_none())
@@ -1147,8 +1145,8 @@ mod failure_log_tests {
                 "queue",
                 "level",
                 "fakesink",
-                "interaudiosrc",
-                "interaudiosink",
+                "appsrc",
+                "appsink",
             ]
             .into_iter()
             .any(|factory| gst::ElementFactory::find(factory).is_none())

@@ -11,7 +11,7 @@ rate and transport parameters but requires no capture source; it selects the
 black standby leg, never synthetic `a` or `b`.
 An unavailable explicit audio target uses the existing device/silence actuator:
 ALSA initially holds a silent placeholder until the real source can be rebuilt;
-PipeWire retains the stable `interaudiosrc` receiver and rebuilds only its
+PipeWire retains the stable `appsrc` receiver and rebuilds only its
 capture bridge when the node returns. Neither substitutes a different microphone.
 
 An internal request is a latest-wins slot under the engine's short `inner` lock.
@@ -513,9 +513,9 @@ media continuity and bounded source rebuild; the registry owns inventory truth. 
 registry-confirmed removal, presence authorizes that rebuild but does not prove delivery.
 The rebuilt source must push a fresh buffer through its leg head before the actuator
 re-selects it; cached `fallbackswitch` pad health cannot promote a silent new proxy and
-stall the shared mux. PipeWire therefore keeps a stable `interaudiosrc` device leg in the
+stall the shared mux. PipeWire therefore keeps a stable `appsrc` device leg in the
 program graph and owns the real `pipewiresrc` in an independent normalized
-`interaudiosink` bridge. Recovery rebuilds only that bridge and waits for its sink pad to
+`appsink` bridge. Recovery rebuilds only that bridge and waits for its sink pad to
 observe a captured buffer; the program selector/mux is untouched and remains on silence
 until the fresh-delivery fence permits re-promotion. ALSA keeps the direct single-handle
 rebuild and blocks its stable leg during in-place source replacement.
