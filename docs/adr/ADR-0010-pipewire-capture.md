@@ -318,8 +318,8 @@ trusting `fallbackswitch`'s cached pre-removal `is-healthy` value, which can sel
 returned-but-not-yet-delivering source and stop the shared audio/video mux.
 PipeWire capture is isolated from the program graph rather than dynamically replaced
 inside it. A dedicated bridge owns
-`pipewiresrc → audioconvert → audioresample → fixed caps → interaudiosink`; the program
-pipeline owns one stable `interaudiosrc → normalized device leg` for the session. On
+`pipewiresrc → audioconvert → audioresample → fixed caps → appsink`; the program
+pipeline owns one stable `appsrc → normalized device leg` for the session. On
 return, recovery tears down and recreates only the independent bridge, and the bridge's
 sink-pad counter must observe a real captured buffer within the same three-second bound
 before it is committed. The program selector, encoder, mux, clock, and request pads are
@@ -333,6 +333,31 @@ its target and bus remain unchanged, even when the stable program leg is silent.
 error/EOS, registry removal, or a resolved `target-object` change marks the bridge stale
 and keeps the existing replacement path. This separates delivery starvation from object
 invalidation and removes one fresh PipeWire client/thread graph per retry interval.
+
+### Capture clock and hand-over bound (2026-11-15) [EXISTS; host verified only]
+
+The shared `audio_capture_source` constructor sets
+`stream-properties="props,node.group=(string)pipewire.dummy"` for every PipeWire
+capture, including preflight, program inputs and the meter. No card, board,
+device-tree or transport name participates. The stock Dummy-Driver schedules both
+the stream and its source; ALSA capture policy is unchanged.
+
+The former interaudio pair rewrote timestamps and retained about one second of
+pre-roll. Setting its buffer/latency/period properties to 100/20/10 ms still
+delivered a 1030 ms old first sample after five seconds of capture. The bounded
+alternative therefore uses appsink/appsrc, with no additional dependency.
+Capture and program use the same system monotonic clock and base time. Forwarded
+buffers keep capture PTS; appsrc is live with time format, a non-blocking 100 ms
+downstream-leaky queue and a source-pad age check that discards samples older
+than 20 ms, including pre-roll and backpressure backlog. The capture sink retains
+at most two buffers. A stopped program returns Flushing without stopping capture.
+Callbacks hold weak receiver references, so teardown cannot retain the program.
+
+The isolated harness enforces at most 100 ms sample age after a five-second
+delayed start and at most 50 ms over sixty seconds of steady delivery. These host
+checks do not qualify HDMI, USB or Bluetooth hardware drift. The three-second
+capture-open budget, independent bridge replacement, sticky silence, signed
+pad-offset delay and black-standby contracts remain unchanged.
 
 Program-audio presence follows the same backend boundary. ALSA still classifies a
 selection as a physical card or opaque PCM. PipeWire instead re-resolves the persisted

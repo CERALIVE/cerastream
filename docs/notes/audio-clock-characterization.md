@@ -1,9 +1,9 @@
 # Audio clock and hand-over characterization
 
-This opt-in integration target records current host behavior [EXISTS]. It does
-not qualify physical HDMI, USB or Bluetooth capture, board clock drift, or long
-running A/V synchronization. It changes no engine clock, buffer, timestamp,
-startup budget or ownership policy.
+This opt-in integration target checks capture clock policy and the bounded audio
+hand-over [EXISTS]. It does not qualify physical HDMI, USB or Bluetooth capture,
+board clock drift, or long running A/V synchronization. The original
+characterization measurements are retained below.
 
 Run from the repository root:
 
@@ -11,11 +11,11 @@ Run from the repository root:
 CERASTREAM_RUN_REAL_PIPEWIRE=required cargo test -p cerastream --test real_pipewire -- --nocapture
 ```
 
-Without the environment variable, all four cases print `SKIP` and return before
+Without the environment variable, daemon cases print `SKIP` and return before
 opening GStreamer or starting a process. In required mode, missing tools are a
 failure. Prerequisites are PipeWire, WirePlumber 0.5, `pw-dump`, `pw-top`,
-`inotifywait`, GNU `timeout`, and GStreamer's `pipewiresrc`, `interaudiosink`,
-`interaudiosrc`, audio conversion and test-source plugins. The stock configuration
+`inotifywait`, GNU `timeout`, and GStreamer's `pipewiresrc`, `appsink`,
+`appsrc`, audio conversion and test-source plugins. The stock configuration
 files must exist under `/usr/share/pipewire` and `/usr/share/wireplumber`.
 
 Each case runs in a fresh child process so GStreamer's cached PipeWire connection
@@ -29,7 +29,7 @@ PipeWire configuration overrides are removed.
 The socket watcher subscribes before the daemon starts. `pw-dump -m` supplies
 node-appeared and running-state events; GStreamer state transitions and sample
 delivery also have bounded waits. There are no sleep-based synchronization
-windows. Every private test has a 40-second process-group timeout, including its
+windows. Every private test has a 100-second process-group timeout, including its
 daemons. Normal teardown sets GStreamer pipelines to NULL, kills and reaps each
 daemon and observer, joins reader threads and removes the directory. Receipts
 and exit statuses appear in `--nocapture` output.
@@ -40,23 +40,37 @@ both `+` and `=` mark followers (`=` denotes asynchronous nodes).
 
 - C1: the virtual source has `node.driver = true`, `priority.driver = 2000`,
   and no group override. Both source and capture stream follow that source.
-- C2: only `pipewiresrc` gets
+- C2: the actual shared engine source constructor gives `pipewiresrc`
   `stream-properties="props,node.group=(string)pipewire.dummy"`. The printed
   PASS/FAIL means whether **both** source and stream follow Dummy-Driver.
+  A separate case realizes the actual meter-sidecar graph and requires the same
+  driver relationship.
+  Native program sample age is measured in the output appsink's delivery callback.
+  The sink holds at most two buffers and a non-blocking one-slot channel retains
+  the first delivery-age observation while `pw-top` runs; no queued PCM is aged
+  later when the test reads it.
 - C4: only the virtual source gets `node.group = pipewire.dummy` and
   `priority.driver = 0`; there is no stream property. PASS/FAIL has the same
   meaning as C2.
 
 C3 starts a live `audiotestsrc` through the engine's actual capture-bridge builder.
 Capture buffers carry a source-time PCM marker after conversion, immediately
-before `interaudiosink`. Five seconds of capture-buffer events elapse before
-starting the program side through the engine's actual `interaudiosrc` builder.
+before the capture sink. Five seconds of capture-buffer events elapse before
+starting the program side through the engine's actual receiver builder.
 The first non-silent delivered marker gives sample age against the same
 monotonic clock. This deliberately does not use the rewritten program PTS as
 the capture timestamp. Generated silence is excluded from sample-age measurement.
-The characterization expects today's roughly one-second backlog (800-1400 ms).
-Its printed FAIL denotes exceeding the desired 100 ms hand-over bound; the test
-passes when it reproduces the current behavior.
+The historical `c3_delayed_program_receives_one_second_old_audio` test name is
+retained as the regression identity. Its assertion now requires the first
+non-silent sample to be at most 100 ms old, then every non-silent sample to be at
+most 50 ms old throughout sixty seconds. PCM markers wrap modulo 30000 ms so the
+longer measurement remains independent of program timestamps.
+
+The missing-device internal-start regression checks the exact native `GstAppSrc`
+type, not optional factory metadata. Typed construction can precede loading the
+app plugin's factory; unrelated tests can hide that difference in a shared
+process. The retained-receiver and active-silence checks must pass in a fresh
+nextest process with no PipeWire daemon or runtime directory.
 
 Recorded on November 14, 2026, with PipeWire 1.6.11, WirePlumber 0.5.19 and
 GStreamer 1.28.9, against main `bad62e3996f1473f1e46939a3937706e643dea6e`:
@@ -73,13 +87,17 @@ passed in each run. C3's FAIL is the observed latency defect, not a failed
 characterization assertion. C2 selects the engine stream-property approach for
 the clocking follow-up; these observations do not qualify physical capture.
 
-The shared builders and element helpers were moved without changing their
-properties, link order or error mapping. The three-second capture-open wait and
-capture ownership remain in `engine/audio.rs`. The test includes these real
-builder modules instead of copying their topology or exporting a test-only API.
+The original characterization moved shared builders without changing behavior.
+The clock fix now groups every PipeWire capture with `pipewire.dummy` through
+the shared source constructor. The three-second capture-open wait and capture
+ownership remain in `engine/audio.rs`. The test includes the real builder
+modules instead of copying their topology or exporting a test-only API.
 
-Follow-up clocking work should select its implementation from the recorded C2
-and C4 observations, then replace the C2/C3 characterization expectations with
-the new requirements. Source grouping is a generic image-policy alternative
-only when stream grouping fails and source grouping passes. Both failing
-requires investigation before a clocking change.
+The 100/20/10 ms interaudio buffer/latency/period candidate still delivered a
+1030 ms old first sample in the same harness. Its source applies the smaller
+bound only at start, without clearing already retained pre-roll, and rewrites
+capture PTS. The selected appsink/appsrc alternative preserves capture PTS on a
+shared system monotonic clock and base time, caps the program queue at 100 ms,
+and drops samples older than 20 ms at its output. Weak receiver references keep
+capture teardown independent. The ALSA source, open budget, silence recovery
+and signed pad-offset delay are unchanged.

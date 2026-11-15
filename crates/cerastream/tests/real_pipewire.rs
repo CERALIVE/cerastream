@@ -12,13 +12,20 @@ mod handover;
 #[path = "real_pipewire/session.rs"]
 mod session;
 
+use std::sync::mpsc;
+use std::time::Duration;
+
+use cerastream_core::config::AudioBackend;
+use cerastream_core::graph::{properties::apply_properties, RealizedGraph};
+use cerastream_core::preview::meter_sidecar::build_meter_sidecar_spec_with_backend;
+use cerastream_core::sources::spec::audio_capture_source;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
 #[test]
 fn c1_virtual_capture_drives_the_stream() {
     session::run("c1_virtual_capture_drives_the_stream", false, |session| {
-        let pipeline = capture(false);
+        let pipeline = capture();
         session.graph.wait_running();
         let drivers = session.graph.drivers();
         println!("C1 PASS: {drivers:?}");
@@ -34,7 +41,9 @@ fn c2_stream_group_moves_both_nodes_to_dummy() {
         "c2_stream_group_moves_both_nodes_to_dummy",
         false,
         |session| {
-            let pipeline = capture(true);
+            let (capture, program, delivered_age) = engine_capture();
+            capture.play();
+            program.play();
             session.graph.wait_running();
             let drivers = session.graph.drivers();
             let follows = drivers.both_dummy();
@@ -43,7 +52,13 @@ fn c2_stream_group_moves_both_nodes_to_dummy() {
                 follows,
                 "stream grouping changed; revisit the recorded C2 verdict"
             );
-            drop(pipeline);
+            let age = delivered_age
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the native PipeWire quantum must cross the real engine bridge");
+            println!("C2 native capture delivered_age_ms={}", age.mseconds());
+            assert!(age <= gst::ClockTime::from_mseconds(100));
+            drop(program);
+            drop(capture);
         },
     );
 }
@@ -58,12 +73,48 @@ fn c3_delayed_program_receives_one_second_old_audio() {
 }
 
 #[test]
+fn engine_meter_capture_follows_dummy_driver() {
+    session::run(
+        "engine_meter_capture_follows_dummy_driver",
+        false,
+        |session| {
+            gst::init().expect("GStreamer");
+            let spec = build_meter_sidecar_spec_with_backend(
+                AudioBackend::Pipewire,
+                "cerastream-test-source",
+            );
+            let graph = RealizedGraph::realize(&spec).expect("real meter graph");
+            let pipeline = Pipeline(graph.pipeline().clone());
+            pipeline
+                .0
+                .by_name("meter_alsasrc")
+                .unwrap()
+                .set_property("client-name", "cerastream-test-stream");
+            pipeline.play();
+            session.graph.wait_running();
+            let drivers = session.graph.drivers();
+            println!("C2 meter: {drivers:?}");
+            assert!(
+                drivers.both_dummy(),
+                "engine meter must follow Dummy-Driver"
+            );
+            drop(pipeline);
+        },
+    );
+}
+
+#[test]
+fn delayed_program_discards_stale_preroll_and_preserves_capture_pts() {
+    handover::reject_stale_preroll();
+}
+
+#[test]
 fn c4_source_group_moves_both_nodes_to_dummy() {
     session::run(
         "c4_source_group_moves_both_nodes_to_dummy",
         true,
         |session| {
-            let pipeline = capture(false);
+            let pipeline = capture();
             session.graph.wait_running();
             let drivers = session.graph.drivers();
             let follows = drivers.both_dummy();
@@ -98,7 +149,7 @@ impl Drop for Pipeline {
     }
 }
 
-fn capture(group: bool) -> Pipeline {
+fn capture() -> Pipeline {
     gst::init().expect("GStreamer");
     let pipeline = Pipeline(gst::Pipeline::new());
     let source = gst::ElementFactory::make("pipewiresrc")
@@ -106,12 +157,6 @@ fn capture(group: bool) -> Pipeline {
         .property("client-name", "cerastream-test-stream")
         .build()
         .expect("pipewiresrc");
-    if group {
-        let props = "props,node.group=(string)pipewire.dummy"
-            .parse::<gst::Structure>()
-            .expect("stream properties");
-        source.set_property("stream-properties", props);
-    }
     let filter = gst::ElementFactory::make("capsfilter")
         .property(
             "caps",
@@ -129,4 +174,45 @@ fn capture(group: bool) -> Pipeline {
     gst::Element::link_many([&source, &filter, &sink]).unwrap();
     pipeline.play();
     pipeline
+}
+
+fn engine_capture() -> (Pipeline, Pipeline, mpsc::Receiver<gst::ClockTime>) {
+    gst::init().expect("GStreamer");
+    let program = Pipeline(gst::Pipeline::new());
+    let input = audio_bridge::program_source(&program.0, "program-capture").unwrap();
+    let sink = gstreamer_app::AppSink::builder()
+        .sync(false)
+        .async_(false)
+        .max_buffers(2)
+        .drop(true)
+        .build();
+    let (send, delivered_age) = mpsc::sync_channel(1);
+    sink.set_callbacks(
+        gstreamer_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let age = sink
+                    .current_running_time()
+                    .unwrap()
+                    .saturating_sub(sample.buffer().unwrap().pts().unwrap());
+                // pw-top may block the reader; retain delivery age, not queued PCM.
+                let _ = send.try_send(age);
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+    program.0.add_many([&input, sink.upcast_ref()]).unwrap();
+    input.link(&sink).unwrap();
+    let capture = Pipeline(gst::Pipeline::new());
+    let source = gst::ElementFactory::make("pipewiresrc")
+        .property("client-name", "cerastream-test-stream")
+        .build()
+        .unwrap();
+    apply_properties(
+        &source,
+        &audio_capture_source(AudioBackend::Pipewire, "cerastream-test-source"),
+    )
+    .unwrap();
+    audio_bridge::attach_capture(&capture.0, &source, &input).unwrap();
+    (capture, program, delivered_age)
 }

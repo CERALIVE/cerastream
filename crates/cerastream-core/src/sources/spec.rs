@@ -343,7 +343,12 @@ impl SourceSpec {
 pub fn audio_capture_source(backend: AudioBackend, target: &str) -> ElementSpec {
     match backend {
         AudioBackend::Alsa => ElementSpec::new("alsasrc").prop("device", target),
-        AudioBackend::Pipewire => ElementSpec::new("pipewiresrc").prop("target-object", target),
+        AudioBackend::Pipewire => ElementSpec::new("pipewiresrc")
+            .prop("target-object", target)
+            .prop(
+                "stream-properties",
+                "props,node.group=(string)pipewire.dummy",
+            ),
     }
     .with_role(Role::AudioSource)
 }

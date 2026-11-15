@@ -791,8 +791,13 @@ behavior are shared across both backends. After a registry-confirmed removal, a 
 device leg must deliver a fresh buffer before it can be selected again; the switch pad's
 cached `is-healthy` bit alone cannot re-promote a returned-but-not-ready source and stall
 the shared mux. PipeWire capture runs in an isolated bridge
-(`pipewiresrc → normalize → interaudiosink`); the program graph keeps one stable
-`interaudiosrc` device leg for the session. Hotplug rebuilds only that independent bridge,
+(`pipewiresrc → normalize → appsink`); the program graph keeps one stable
+`appsrc` device leg for the session. Capture and program share the system monotonic
+clock and base time, retain capture timestamps, and discard queued audio older
+than 20 ms before forwarding it. The program queue is capped at 100 ms.
+Every PipeWire capture stream, including the meter, joins `pipewire.dummy` through
+`stream-properties`; the system driver owns scheduling without device-name rules.
+Hotplug rebuilds only that independent bridge,
 waits for a real captured buffer, and leaves the program pipeline untouched on sticky
 silence until delivery resumes. ALSA keeps its direct single-handle rebuild, with its
 stable leg blocked during source replacement.

@@ -15,6 +15,16 @@ MediaMTX through srtsrc. Ingest audio is AAC; output Opus is separately selectab
 HDMI current-format negotiation can bypass conversion for exact-target NV12;
 see [HDMI negotiation](notes/hdmirx-negotiation.md).
 
+PipeWire capture streams use `stream-properties="props,node.group=(string)pipewire.dummy"`
+through the shared source constructor, including program inputs and the idle meter.
+The runtime capture bridge is `pipewiresrc -> normalize -> appsink` feeding a stable
+live, time-format `appsrc` in the program graph. Both pipelines share the system
+monotonic clock and base time; capture PTS survives the hand-over. The program
+queue is bounded to 100 ms and discards samples older than 20 ms before delivery.
+The isolated host harness requires sample age <=100 ms after a five-second delayed
+start and <=50 ms throughout sixty seconds of steady delivery. Physical-device
+drift qualification remains separate. ALSA graphs and signed pad-offset delay stay unchanged.
+
 ## Runtime hooks
 
 | BELABOX hook | Builder element name | Typed role |

@@ -72,7 +72,7 @@ After packaging, [`../tests/ci/deb-install-smoke.sh`](../tests/ci/deb-install-sm
 starts a fresh native-architecture container for the declared target suite. It
 installs the suite dependencies and checksum-pinned CeraLive SRT artifact, then
 checks `cerastream --version` plus `gst-inspect-1.0` for `fallbackswitch`,
-`interaudiosrc`, and `interaudiosink`. The UVC
+`appsrc`, and `appsink`. The UVC
 source package is absent from Debian and irrelevant to these load-only checks, so it
 is the intentionally ignored first-party dependency.
 
@@ -86,8 +86,8 @@ GStreamer plugin — `nicesrc`/`nicesink`, the ICE agent `webrtcbin` needs; a
 in `crates/cerastream-transport/tests/check-gst-plugins.sh` +
 `docs/notes/gst-plugins-packaging.md`.
 
-The PipeWire program-recovery bridge requires `interaudiosrc` and
-`interaudiosink`, both supplied by `gstreamer1.0-plugins-bad`. They are required
+The PipeWire program-recovery bridge requires `appsrc` and
+`appsink`, both supplied by `gstreamer1.0-plugins-base`. They are required
 rows in the availability matrix, and the clean-container `.deb` smoke inspects
 both so broad package membership cannot hide image/runtime drift.
 
