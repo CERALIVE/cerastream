@@ -19,6 +19,9 @@ use harness::*;
 #[path = "audio_mix/live.rs"]
 mod live;
 
+#[path = "audio_mix/recovery.rs"]
+mod recovery;
+
 fn engine() -> Engine {
     gstreamer::init().unwrap();
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
