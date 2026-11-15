@@ -70,6 +70,7 @@ pub(crate) use self::transport::{map_protocol, ReconnectArm};
 mod allocation_router;
 mod audio;
 mod audio_backend;
+mod audio_bridge;
 mod audio_meter;
 mod audio_mix;
 mod bitrate_bounds;

@@ -11,10 +11,14 @@ use cerastream_ipc::messages::AudioConfig;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 use gst::prelude::*;
 use gstreamer as gst;
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use serde_json::Value;
 
 use super::super::audio_mix::{build_program_mix_with_factory, MixBuild, ProgramAudioMix};
 use super::super::capture_resilience::StartOrigin;
+
+// Independent live graphs compete for clock deadlines; rebuild fixtures nest on one test thread.
+static FIXTURE_LOCK: ReentrantMutex<()> = ReentrantMutex::new(());
 
 pub struct PipelineStop(pub gst::Pipeline);
 
@@ -63,10 +67,12 @@ pub struct Harness {
     pub mix: ProgramAudioMix,
     receivers: BTreeMap<u8, mpsc::Receiver<Chunk>>,
     path: PathBuf,
+    _serial: ReentrantMutexGuard<'static, ()>,
 }
 
 impl Harness {
     pub fn new(config: Value) -> Self {
+        let serial = FIXTURE_LOCK.lock();
         gst::init().unwrap();
         let engine = super::engine();
         let mut audio: AudioConfig = serde_json::from_value(config).unwrap();
@@ -150,6 +156,7 @@ impl Harness {
             mix,
             receivers,
             path,
+            _serial: serial,
         }
     }
 

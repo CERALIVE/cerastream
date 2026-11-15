@@ -69,7 +69,8 @@ and read the contract for the subsystem you touch. This index routes every prese
 | Soak timing | [SOAK GATING (PR-fast vs release-full)](docs/agents/soak-gating-pr-fast-vs-release-full.md) |
 | Subsystem inventory | [WHERE TO LOOK](docs/agents/where-to-look.md) |
 | Wire capabilities / sources / output route / audio mix and geometry schema 0.23.0 | [CAPABILITY CONTRACT [PARTIAL]](docs/agents/capability-contract.md) |
-| Program audio, per-track mixing, live input controls and levels | [PROGRAM AUDIO](docs/agents/audio-switching-phase-1-5.md) |
+| Program audio, live controls, levels and synthetic fixture admission | [PROGRAM AUDIO](docs/agents/audio-switching-phase-1-5.md) |
+| Real PipeWire driver and hand-over characterization | [Isolated audio harness](docs/notes/audio-clock-characterization.md) |
 | Selected kernel card without a PipeWire node [PARTIAL: host tests only] | [Card re-enumeration](docs/adr/ADR-0010-pipewire-capture.md); `engine/audio/preflight/reprobe.rs` |
 | HDMI EDID transactions | [HDMI-RX EDID PROFILES ARE A TRANSACTION (2026-09-05) [EXISTS — code only, unrun on a board]](docs/agents/hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md) |
 | UVC deliverable modes | [DELIVERABLE MODES (UVC cameras)](docs/agents/deliverable-modes-uvc-cameras.md) |
