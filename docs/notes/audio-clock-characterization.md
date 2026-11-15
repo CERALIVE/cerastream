@@ -66,6 +66,12 @@ non-silent sample to be at most 100 ms old, then every non-silent sample to be a
 most 50 ms old throughout sixty seconds. PCM markers wrap modulo 30000 ms so the
 longer measurement remains independent of program timestamps.
 
+The missing-device internal-start regression checks the exact native `GstAppSrc`
+type, not optional factory metadata. Typed construction can precede loading the
+app plugin's factory; unrelated tests can hide that difference in a shared
+process. The retained-receiver and active-silence checks must pass in a fresh
+nextest process with no PipeWire daemon or runtime directory.
+
 Recorded on November 14, 2026, with PipeWire 1.6.11, WirePlumber 0.5.19 and
 GStreamer 1.28.9, against main `bad62e3996f1473f1e46939a3937706e643dea6e`:
 
