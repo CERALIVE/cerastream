@@ -19,6 +19,9 @@ use cerastream_ipc::messages::{CompositionLayout, StreamState};
 use super::hardware::VIDEO_SWITCH_NAME;
 use super::platform_plan::PlatformPlan;
 
+mod elements;
+pub(crate) use elements::{link, make, property_error};
+
 pub(super) const VIDEO_COMPOSITOR_NAME: &str = "video_compositor";
 
 /// The capsfilter that pins `rgacompositor`'s OUTPUT to the session geometry.
@@ -240,17 +243,6 @@ pub(crate) fn video_codec_label(video: VideoCodec) -> &'static str {
     video.info().wire_token
 }
 
-pub(crate) fn make(factory: &str) -> Result<gst::Element, EngineError> {
-    if gst::ElementFactory::find(factory).is_none() {
-        return Err(EngineError::Internal(format!(
-            "required GStreamer element '{factory}' is not installed"
-        )));
-    }
-    gst::ElementFactory::make(factory)
-        .build()
-        .map_err(|e| EngineError::Internal(format!("build '{factory}': {e}")))
-}
-
 /// [`make`] honoring a spec's `name`, applied BEFORE the element is added to any
 /// bin — `gst_object_set_name` fails on a parented object, so this is the only
 /// window. Capture legs rely on it to carry their leg-scoped, bus-error-attributable
@@ -263,11 +255,6 @@ pub(crate) fn make_from_spec(spec: &ElementSpec) -> Result<gst::Element, EngineE
             .map_err(property_error)?;
     }
     Ok(element)
-}
-
-pub(crate) fn link(from: &gst::Element, to: &gst::Element) -> Result<(), EngineError> {
-    from.link(to)
-        .map_err(|e| EngineError::Internal(format!("link {} -> {}: {e}", from.name(), to.name())))
 }
 
 /// Set the encoder's bitrate, honoring the HAL's per-element unit (`x264enc` reads
@@ -329,10 +316,6 @@ pub(crate) fn set_audio_delay_signed(
     delay_ms: i32,
 ) -> Result<(), EngineError> {
     super::audio_mix::set_track_delays(pipeline, i64::from(delay_ms) * 1_000_000)
-}
-
-pub(crate) fn property_error(error: cerastream_core::graph::GraphError) -> EngineError {
-    EngineError::Internal(error.to_string())
 }
 
 #[cfg(test)]
