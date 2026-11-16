@@ -12,7 +12,7 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.23.0";
+pub const SCHEMA_VERSION: &str = "0.24.0";
 
 /// Reserved mix limits; runtime support must be negotiated separately.
 pub const AUDIO_MIX_MAX_INPUTS: u8 = 4;
@@ -25,6 +25,9 @@ pub const COMPOSITION_RECT_MIN: f64 = 0.125;
 /// Negotiated feature tokens; availability is reported by the engine.
 pub const AUDIO_MIX_FEATURE: &str = "audio-mix";
 pub const COMPOSITION_GEOMETRY_FEATURE: &str = "composition-geometry";
+/// `change-config` accepts null selectors as clears, distinct from omission.
+/// Consumers must require this token in the running engine's features response.
+pub const CAPTURE_SELECTION_CLEAR_FEATURE: &str = "capture-selection-clear";
 
 /// Known session route reasons. Output strings stay open for newer engines.
 /// Mirrored by `ROUTE_REASONS` in the TypeScript bindings.
@@ -135,7 +138,7 @@ pub const COMPOSITION_FEATURE: &str = "composition";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 9] = [
+pub const ENGINE_FEATURES: [&str; 10] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
@@ -145,6 +148,7 @@ pub const ENGINE_FEATURES: [&str; 9] = [
     "failover-rate-policy",
     COMPOSITION_GEOMETRY_FEATURE,
     AUDIO_MIX_FEATURE,
+    CAPTURE_SELECTION_CLEAR_FEATURE,
 ];
 
 #[cfg(test)]

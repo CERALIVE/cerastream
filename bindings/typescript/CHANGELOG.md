@@ -31,6 +31,17 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
+## Unreleased — schema 0.24.0
+
+- Accept explicit null for `change-config.input_mode` and `input_id`; omission
+  still retains each live value and concrete values replace it. START is unchanged.
+- Export `CAPTURE_SELECTION_CLEAR_FEATURE = "capture-selection-clear"` and require
+  its presence in the running engine's capabilities before sending either clear.
+  A mode clear delegates to existing destination defaults, without pinning a family.
+- Advance both schema constants and regenerate conformance fixtures. The npm
+  version remains at the previous release, `2026.11.1`; allocate a fresh CalVer
+  only during separately authorized release preparation. No publication occurs here.
+
 ## [2026.11.1] — 2026-11-13 — schema 0.23.0 (prepared)
 
 - Carry optional audio input configs with per-input gain, mute, delay and track

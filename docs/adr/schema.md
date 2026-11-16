@@ -832,8 +832,8 @@ export const changeConfigParamsSchema = z.object({
   resolution: z.string().optional(),      // "WxH" pixels, e.g. "3840x2160"
   framerate: z.number().optional(),       // fps, e.g. 29.97
   codec: videoCodecSchema.optional(),     // new egress video codec
-  input_id: z.string().optional(),        // new active input device
-  input_mode: captureDeviceKindSchema.optional(),
+  input_id: z.string().nullable().optional(), // null clears; absent retains
+  input_mode: captureDeviceKindSchema.nullable().optional(), // null restores defaults
   composition: compositionConfigSchema.nullable().optional(), // null disables; absent preserves
 }).refine((d) => Object.keys(d).length > 0); // empty delta ⇒ params.invalid
 
@@ -1193,6 +1193,67 @@ pinned by the bindings impl (Task 31).
 
 ## Schema version history
 
+### 0.24.0 — capture selection clears
+
+`change-config.input_mode` and `input_id` have three wire states:
+
+| Delta field | Effect |
+| --- | --- |
+| Omitted | Retain the live value, including on a source switch |
+| Concrete value | Replace it, preserving existing selectable-mode validation |
+| Explicit null | Clear it; a mode clear delegates to destination defaults |
+
+This is additive input syntax within `cerastream-ipc/1`, using the existing nullable
+composition-delta representation. Clear-only deltas are nonempty and use the full
+transaction. START's optional selectors and serialized bytes are unchanged.
+Null `input_id` removes the capture selection for test/RTMP/SRT destinations;
+returning to capture must not resurrect a cleared id or family.
+
+The engine exports and emits
+`CAPTURE_SELECTION_CLEAR_FEATURE = "capture-selection-clear"` in
+`get-capabilities.features`. A consumer must require the emitted token before
+sending either null. An absent feature list or `input-mode` alone is insufficient:
+old engines deserialize null as omission and can otherwise report applied while
+retaining the old selection. Refuse such a clear transaction before dispatch;
+never drop null, guess a family, or implicitly redefine omission.
+
+The existing capture resolver remains authoritative: a default dual-codec UVC
+destination follows the output codec, HDMI/Cam Link retain their raw paths, and
+an explicit unsupported mode still returns `input-format-unsupported`. Clearing a
+mode does not bypass ownership: the transaction resolves the incoming capture kind
+and checks the destination's actual libuvc hold before teardown, even when the
+held node is absent from the registry. A different unheld camera cannot borrow
+another camera's release barrier. The bounded barrier and rollback still execute
+through the existing transaction; these tests do not qualify physical hardware.
+
+The executor consumes a successful barrier's fresh node rather than rebuilding
+the stale selection. It derives the new input ID through `DiscoveredDevice::new`,
+the same owner discovery uses, then passes that ID to the actual start path.
+Only after the start/outcome gate succeeds do the new candidate configuration and
+accepted explicit operator selection become confirmed, before `applied`. An omitted automatic
+operator selection remains omitted while the running projection binds the
+identity-matched target. A fresh target absent from discovery fails through the
+existing selected-input refusal instead of opening a camera at the reused node.
+Timeout and identity-change outcomes retain the existing failure/rollback reasons.
+The pure executor regression replaces only native I/O and exercises the real
+transaction, real capture resolver and real acceptance writers.
+
+Known-good proposals also retain the existing USB identity snapshot of their
+selected capture device. Confirmation preserves that snapshot rather than
+re-deriving identity from a potentially reused node. When the barrier proves a
+fresh node, its existing identity equality relocates only a matching confirmed
+rollback target; the target's previously proven mode and other settings are
+unchanged. An unrelated confirmed camera remains unchanged, even when its path
+and USB model match the relocated camera's old record. A successful rollback uses
+that confirmed address for runtime and known-good params and updates the accepted
+explicit intent before `reverted`. Automatic operator omission stays omitted.
+
+This schema is unreleased. The binding package version remains `2026.11.1`, the
+prior registry artifact. Separate release preparation must allocate a fresh
+CalVer, obtain owner publication authorization, release the implementing engine,
+publish the binding tag and verify the registry artifact before consumer upgrades.
+Neither installing a binding package nor its schema constant upgrades an engine.
+
 ### 0.23.0 — audio inputs, tracks, levels and a free layout rectangle
 
 ```ts
@@ -1427,6 +1488,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 | Version | Change |
 |---------|--------|
+| `0.24.0` (unreleased; package unchanged) | Nullable capture selectors on `change-config`, omission retains; `capture-selection-clear` feature gates null input mode/id. START unchanged. |
 | `0.23.0` (unpublished; package unchanged) | Optional audio inputs, mix capability bounds, per-input levels and a free layout rectangle; additive `set-audio-mix` and `custom` layout. Geometry works at start and live with a trial-gated feature; mixing remains unadvertised and returns typed refusals. |
 | `0.22.0` (prepared package `2026.11.0`) | Optional open-string `encoder.default_codec` and `active_encode.route_reason`; known `ROUTE_REASONS` mirrored in Rust and TypeScript. Existing fields and features unchanged. |
 | `0.21.0` (prepared package `2026.9.11`) | Optional capture status/suspension/transition/active source/retime block with open output tokens and isolated malformed-block recovery; optional source-mode fields on switch targets; closed policy inputs; two new catalog tokens withheld until supported; shared 65 s internal-transition bound. |
