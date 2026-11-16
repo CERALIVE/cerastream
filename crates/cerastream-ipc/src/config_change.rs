@@ -107,8 +107,14 @@ pub struct ChangeConfigParams {
     pub codec: Option<VideoCodec>,
     /// New active input device id. A source change rides this same transaction —
     /// it is NOT the live `switch-input` path (which cannot change caps).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_id: Option<String>,
+    /// Absent retains the selection; null clears it (e.g. for test/network sources).
+    /// Null requires the emitted `CAPTURE_SELECTION_CLEAR_FEATURE`.
+    #[serde(
+        default,
+        deserialize_with = "nullable_delta",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub input_id: Option<Option<String>>,
     /// New capture MODE family of the active device (0.11.0), naming a
     /// `list-devices.device.modes[].pipeline_kind`.
     ///
@@ -119,15 +125,23 @@ pub struct ChangeConfigParams {
     /// node returns asynchronously, possibly under a different number. The engine
     /// therefore runs a release → re-enumeration-barrier → open transaction and
     /// rolls back honestly if the barrier times out.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_mode: Option<CaptureDeviceKind>,
+    ///
+    /// Absent retains the live override; null clears it so the destination uses
+    /// the existing pipeline/caps/output-codec defaults, without pinning a family.
+    /// Null requires the emitted `CAPTURE_SELECTION_CLEAR_FEATURE`.
+    #[serde(
+        default,
+        deserialize_with = "nullable_delta",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub input_mode: Option<Option<CaptureDeviceKind>>,
     /// Absent keeps composition; explicit null disables it by rebuilding the session.
     /// An object replaces the live composition settings.
     /// When it is the only delta on an already-composed session, layout/alpha are
     /// property writes and a changed secondary id uses live capture rebind.
     #[serde(
         default,
-        deserialize_with = "composition_delta",
+        deserialize_with = "nullable_delta",
         skip_serializing_if = "Option::is_none"
     )]
     pub composition: Option<Option<CompositionConfig>>,
@@ -136,9 +150,10 @@ pub struct ChangeConfigParams {
     pub failover_rate_policy: Option<FailoverRatePolicy>,
 }
 
-fn composition_delta<'de, D>(de: D) -> Result<Option<Option<CompositionConfig>>, D::Error>
+fn nullable_delta<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
     Deserialize::deserialize(de).map(Some)
 }
@@ -260,13 +275,23 @@ mod tests {
     #[test]
     fn delta_carries_input_id_so_a_source_change_rides_the_transaction() {
         let delta = ChangeConfigParams {
-            input_id: Some("video1".into()),
+            input_id: Some(Some("video1".into())),
             ..Default::default()
         };
         let wire = serde_json::to_string(&delta).unwrap();
         assert_eq!(wire, r#"{"input_id":"video1"}"#);
         let back: ChangeConfigParams = serde_json::from_str(&wire).unwrap();
         assert_eq!(back, delta);
+    }
+
+    #[test]
+    fn selector_nulls_round_trip_as_nonempty_rebuild_deltas() {
+        for wire in [r#"{"input_mode":null}"#, r#"{"input_id":null}"#] {
+            let delta: ChangeConfigParams = serde_json::from_str(wire).unwrap();
+            assert!(!delta.is_empty(), "{wire} must not disappear as omission");
+            assert!(!delta.is_composition_only());
+            assert_eq!(serde_json::to_string(&delta).unwrap(), wire);
+        }
     }
 
     #[test]

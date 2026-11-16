@@ -31,6 +31,9 @@ use super::{Engine, Session, SessionFactory, CHANGE_CONFIG_WORST_CASE_BOUND_MS, 
 
 // ===================== pure policy =====================
 
+#[path = "config_change/capture_defaults.rs"]
+mod capture_defaults;
+
 #[test]
 fn composition_null_clears_only_composition_while_omission_preserves_it() {
     let base: StartParams = serde_json::from_value(serde_json::json!({
@@ -252,7 +255,7 @@ fn merge_delta_overrides_only_present_fields_including_input_id() {
         &base,
         &ChangeConfigParams {
             resolution: Some("3840x2160".to_string()),
-            input_id: Some("video1".to_string()),
+            input_id: Some(Some("video1".to_string())),
             ..Default::default()
         },
     );
@@ -288,7 +291,7 @@ fn known_good_promotes_only_a_candidate_that_proved_itself() {
     assert!(good.confirmed().is_none());
     assert!(!good.has_candidate());
 
-    good.propose(start_params());
+    good.propose(start_params(), None);
     assert!(good.has_candidate());
     assert!(
         good.confirmed().is_none(),
@@ -299,7 +302,7 @@ fn known_good_promotes_only_a_candidate_that_proved_itself() {
     assert!(!good.has_candidate());
     assert!(good.confirmed().is_some());
 
-    good.propose(start_params());
+    good.propose(start_params(), None);
     good.forget_candidate();
     good.confirm_candidate();
     assert!(

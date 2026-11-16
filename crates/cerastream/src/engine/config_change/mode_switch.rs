@@ -45,6 +45,10 @@ use cerastream_core::sources::{
 
 use super::super::devices::CaptureFamily;
 
+#[cfg(test)]
+#[path = "capture_clear_tests.rs"]
+mod capture_clear_tests;
+
 /// Whether a capture family drives its device through libuvc (and so holds the
 /// v4l2 node hostage for the leg's lifetime).
 ///

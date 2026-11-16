@@ -58,7 +58,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn capture_failover_contract_advances_the_schema_without_changing_the_protocol() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.23.0");
+    assert_eq!(SCHEMA_VERSION, "0.24.0");
 }
 
 struct Emitter {
@@ -799,7 +799,11 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 preview_hw_capability: Some(true),
             }),
             network_embedded_audio: None,
-            features: Some(vec!["video-passthrough".into(), "composition".into()]),
+            features: Some(vec![
+                "video-passthrough".into(),
+                "composition".into(),
+                cerastream_ipc::constants::CAPTURE_SELECTION_CLEAR_FEATURE.into(),
+            ]),
             pixel_paths: Some(cerastream_ipc::messages::PixelPaths::SiliconOnly),
         },
     );
@@ -810,6 +814,8 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         &ChangeConfigParams {
             resolution: Some("1280x720".into()),
             framerate: Some(30.0),
+            input_id: Some(None),
+            input_mode: Some(None),
             composition: Some(None),
             failover_rate_policy: Some(FailoverRatePolicy::Adapt),
             ..Default::default()

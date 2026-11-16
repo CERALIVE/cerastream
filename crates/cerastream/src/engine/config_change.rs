@@ -58,21 +58,48 @@ use cerastream_ipc::messages::{
     REASON_TEARDOWN_TIMEOUT,
 };
 
-use cerastream_core::sources::{BarrierOutcome, UsbIdentity};
+use cerastream_core::sources::mode_barrier::{
+    REASON_MODE_BARRIER_IDENTITY, REASON_MODE_BARRIER_TIMEOUT,
+};
+use cerastream_core::sources::{BarrierOutcome, DeviceKind, InputKind, UsbIdentity};
 
 /// Whether a live capture-MODE switch needs the release → re-enumeration-barrier
 /// transaction, and the bounded barrier that proves the node came back.
 pub(crate) mod mode_switch;
 
-use super::capture::requested_capture_mode;
+use super::capture::{
+    network_leg, requested_capture_mode, resolve_input_kind_in_mode, CaptureIntent,
+};
 use super::change_policy::{
     merge_delta, ChangeDeadlines, REASON_GATE_TIMEOUT, REASON_NO_KNOWN_GOOD,
     REASON_SESSION_VANISHED,
 };
+use super::devices::CaptureFamily;
 use super::session::resolve_session_encode;
 use super::teardown::TeardownTimeout;
 use super::{Engine, Inner, Session};
 use mode_switch::{await_mode_switch_node, plan_mode_switch, usb_identity_of, ModeSwitchPlan};
+
+#[cfg(test)]
+#[path = "config_change/executor_tests.rs"]
+mod executor_tests;
+
+/// Native I/O replacements only; the real transaction and acceptance writers run.
+#[cfg(test)]
+type ChangeStart = dyn Fn(&Engine, &StartParams) -> Result<(), String> + Send + Sync;
+
+#[cfg(test)]
+pub(super) struct TestChangeIo {
+    barrier: Option<UsbIdentity>,
+    outcome: BarrierOutcome,
+    start: Box<ChangeStart>,
+}
+
+/// Operator intent and the running projection may differ during a suspension.
+struct PreparedChange {
+    intended: StartParams,
+    projection: StartParams,
+}
 
 /// How often the outcome gate re-samples the session.
 const GATE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -170,13 +197,15 @@ impl Engine {
             }
         }
         let result = self
-            .run_change(&attempt_id, projection.clone(), deadlines)
+            .run_change(
+                &attempt_id,
+                PreparedChange {
+                    intended: merged,
+                    projection,
+                },
+                deadlines,
+            )
             .await;
-        if result.phase == ConfigChangePhase::Applied {
-            self.inner.lock().failover_rate_policy =
-                merged.failover_rate_policy.unwrap_or_default();
-            self.inner.lock().intent.set_intended(merged, &projection);
-        }
         Ok(result)
     }
 
@@ -223,13 +252,17 @@ impl Engine {
     async fn run_change(
         &self,
         attempt_id: &str,
-        merged: StartParams,
+        change: PreparedChange,
         deadlines: ChangeDeadlines,
     ) -> ChangeConfigResult {
+        let PreparedChange {
+            mut intended,
+            mut projection,
+        } = change;
         // Resolved BEFORE the teardown, while the outgoing session's device is
         // still identifiable: after the teardown the leg is gone and with it the
         // only record of which physical unit was being held.
-        let barrier = self.pending_mode_barrier(&merged);
+        let barrier = self.pending_mode_barrier(&projection);
         if self.teardown_for_change(deadlines).await.is_err() {
             return self.terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT);
         }
@@ -237,16 +270,48 @@ impl Engine {
         // node returns asynchronously and possibly renumbered, so the incoming
         // v4l2 leg must not open ANYTHING until the device is proven back.
         if let Some(identity) = barrier {
-            let outcome = tokio::task::spawn_blocking(move || await_mode_switch_node(&identity))
-                .await
-                .unwrap_or(BarrierOutcome::Timeout);
-            if let Some(reason) = outcome.reason() {
-                return self.rollback(attempt_id, reason, deadlines).await;
+            let outcome = self.await_change_barrier(identity.clone()).await;
+            match outcome {
+                BarrierOutcome::Resolved { node } => {
+                    // Use discovery's node -> id owner; never alias the stale path.
+                    let input_id = cerastream_core::sources::DiscoveredDevice::new(
+                        DeviceKind::Video,
+                        "",
+                        Some(node),
+                        None,
+                    )
+                    .id;
+                    self.known_good
+                        .lock()
+                        .relocate_confirmed_input(&identity, &input_id);
+                    if intended.input_id.is_some() && intended.input_id == projection.input_id {
+                        intended.input_id = Some(input_id.clone());
+                    }
+                    projection.input_id = Some(input_id);
+                }
+                BarrierOutcome::Timeout => {
+                    return self
+                        .rollback(attempt_id, REASON_MODE_BARRIER_TIMEOUT, deadlines)
+                        .await;
+                }
+                BarrierOutcome::IdentityChanged => {
+                    return self
+                        .rollback(attempt_id, REASON_MODE_BARRIER_IDENTITY, deadlines)
+                        .await;
+                }
             }
         }
-        match self.start_and_gate(&merged, deadlines).await {
+        match self.start_and_gate(&projection, deadlines).await {
             Ok(()) => {
-                self.known_good.lock().confirm(merged);
+                let input_identity = self.capture_input_identity(&projection);
+                self.known_good
+                    .lock()
+                    .confirm(projection.clone(), input_identity);
+                {
+                    let mut inner = self.inner.lock();
+                    inner.failover_rate_policy = intended.failover_rate_policy.unwrap_or_default();
+                    inner.intent.set_intended(intended, &projection);
+                }
                 self.publish(Event::config_change(
                     attempt_id,
                     ConfigChangePhase::Applied,
@@ -275,12 +340,27 @@ impl Engine {
         if self.teardown_for_change(deadlines).await.is_err() {
             return self.terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT);
         }
-        let Some(good) = self.known_good.lock().confirmed() else {
+        let Some(good) = self.known_good.lock().confirmed_target() else {
             return self.terminal_idle(attempt_id, &format!("{cause}; {REASON_NO_KNOWN_GOOD}"));
         };
-        match self.start_and_gate(&good, deadlines).await {
+        match self.start_and_gate(&good.params, deadlines).await {
             Ok(()) => {
-                self.known_good.lock().confirm(good);
+                self.known_good
+                    .lock()
+                    .confirm(good.params.clone(), good.input_identity);
+                {
+                    let mut inner = self.inner.lock();
+                    if let Some(intended) = inner.intent.intended.as_mut() {
+                        if intended.input_id.is_some() {
+                            intended.input_id = good.params.input_id.clone();
+                        }
+                    }
+                    inner.intent.projection_diverged = inner
+                        .intent
+                        .intended
+                        .as_ref()
+                        .is_some_and(|intended| intended != &good.params);
+                }
                 let reason = cause.to_string();
                 self.publish(Event::config_change(
                     attempt_id,
@@ -306,26 +386,91 @@ impl Engine {
     /// The re-enumeration barrier this change needs, resolved against the LIVE
     /// session, or `None` when the ordinary teardown → rebuild path is safe.
     ///
-    /// Returns the outgoing device's stable USB identity — never its path, which
-    /// the re-enumeration is allowed to change.
+    /// Returns the held destination's stable USB identity, including when its
+    /// node has vanished from the registry. Wire omission/null is not ownership.
     fn pending_mode_barrier(&self, merged: &StartParams) -> Option<UsbIdentity> {
-        let from = requested_capture_mode(self.inner.lock().current_params.as_ref()?.input_mode)
-            .ok()
-            .flatten()?;
-        let to = requested_capture_mode(merged.input_mode).ok().flatten()?;
-        if plan_mode_switch(Some(from), Some(to)) != ModeSwitchPlan::ReleaseThenBarrier {
+        #[cfg(test)]
+        if let Some(io) = self.test_change_io.lock().as_ref() {
+            return io.barrier.clone();
+        }
+        let resolved = resolve_session_encode(self.platform, merged).ok()?;
+        if matches!(resolved.intent, CaptureIntent::TestPattern)
+            || network_leg(resolved.intent).is_some()
+        {
             return None;
         }
-        let selected = merged.input_id.clone().or_else(|| {
-            self.inner
-                .lock()
-                .current_params
-                .as_ref()
-                .and_then(|p| p.input_id.clone())
-        })?;
-        let registry = self.device_registry_guard();
-        let device = registry.list().into_iter().find(|d| d.id == selected)?;
+        let mut devices = self.present_devices();
+        devices.retain(|device| device.kind == DeviceKind::Video);
+        devices.sort_by(|left, right| left.id.cmp(&right.id));
+        let selected = merged
+            .input_id
+            .as_deref()
+            .or_else(|| devices.first().map(|d| d.id.as_str()))?;
+        let device = devices.iter().find(|device| device.id == selected)?;
+        let held = self.inner.lock().session.as_ref()?.held_devices();
+        if !held.iter().any(|held| held.id == selected) {
+            return None;
+        }
+        let kind = resolve_input_kind_in_mode(
+            resolved.intent,
+            device,
+            &resolved.overrides,
+            resolved.video,
+            requested_capture_mode(merged.input_mode).ok()?,
+        )
+        .ok()?;
+        let to = match kind {
+            InputKind::UvcH264 { .. } => CaptureFamily::UvcH264,
+            InputKind::UvcH265 { .. } => CaptureFamily::UvcH265,
+            InputKind::Mjpeg { .. } => CaptureFamily::Mjpeg,
+            InputKind::HdmiV4l2 { .. } | InputKind::Camlink { .. } => CaptureFamily::Raw,
+            InputKind::RtmpLocalhost
+            | InputKind::SrtIngest { .. }
+            | InputKind::TestPattern { .. }
+            | InputKind::Audio { .. } => return None,
+        };
+        // A held-device receipt proves libuvc ownership; both libuvc families
+        // have the same release policy, independent of the outgoing wire mode.
+        if plan_mode_switch(Some(CaptureFamily::UvcH264), Some(to))
+            != ModeSwitchPlan::ReleaseThenBarrier
+        {
+            return None;
+        }
         usb_identity_of(device)
+    }
+
+    /// Bind the selected device while its discovery/held record still names it.
+    pub(super) fn capture_input_identity(&self, params: &StartParams) -> Option<UsbIdentity> {
+        let intent = super::capture::capture_intent_from_pipeline(&params.pipeline).ok()?;
+        if matches!(intent, CaptureIntent::TestPattern) || network_leg(intent).is_some() {
+            return None;
+        }
+        let (selected, held) = {
+            let inner = self.inner.lock();
+            let selected = params
+                .input_id
+                .clone()
+                .or_else(|| inner.session.as_ref().map(|session| session.active.clone()))?;
+            let held = inner.session.as_ref().and_then(|session| {
+                session
+                    .held_devices()
+                    .into_iter()
+                    .find(|device| device.id == selected)
+            });
+            (selected, held)
+        };
+        let device = held.or_else(|| self.device_registry_guard().get(&selected).cloned())?;
+        usb_identity_of(&device)
+    }
+
+    async fn await_change_barrier(&self, identity: UsbIdentity) -> BarrierOutcome {
+        #[cfg(test)]
+        if let Some(io) = self.test_change_io.lock().as_ref() {
+            return io.outcome.clone();
+        }
+        tokio::task::spawn_blocking(move || await_mode_switch_node(&identity))
+            .await
+            .unwrap_or(BarrierOutcome::Timeout)
     }
 
     /// Release the live session under the teardown deadline. Mirrors `stop`'s
@@ -334,6 +479,13 @@ impl Engine {
     /// consumer render a stop that never happened.
     async fn teardown_for_change(&self, deadlines: ChangeDeadlines) -> Result<(), TeardownTimeout> {
         self.known_good.lock().forget_candidate();
+        #[cfg(test)]
+        if self.test_change_io.lock().is_some() {
+            let mut inner = self.inner.lock();
+            inner.current_params = None;
+            inner.state = StreamState::Idle;
+            return Ok(());
+        }
         if self.inner.lock().session.is_some() {
             self.audio_meter_stream_stopping();
         }
@@ -349,6 +501,13 @@ impl Engine {
         params: &StartParams,
         deadlines: ChangeDeadlines,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            let io = self.test_change_io.lock().clone();
+            if let Some(io) = io {
+                return (io.start)(self, params);
+            }
+        }
         self.start_locked(
             params.clone(),
             super::capture_resilience::StartOrigin::Operator,
@@ -442,6 +601,9 @@ impl Engine {
 
     #[cfg(test)]
     pub(crate) fn force_known_good(&self, params: StartParams) {
-        self.known_good.lock().confirm(params);
+        let input_identity = self.capture_input_identity(&params);
+        let mut known_good = self.known_good.lock();
+        known_good.propose(params, input_identity);
+        known_good.confirm_candidate();
     }
 }

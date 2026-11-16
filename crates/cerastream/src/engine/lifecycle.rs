@@ -305,7 +305,8 @@ impl Engine {
         // become known-good only once the run loop sees this session satisfy the
         // outcome gate (`known_good_tick`).
         if origin == StartOrigin::Operator {
-            self.known_good.lock().propose(params);
+            let input_identity = self.capture_input_identity(&params);
+            self.known_good.lock().propose(params, input_identity);
         }
 
         self.publish(streaming_status(

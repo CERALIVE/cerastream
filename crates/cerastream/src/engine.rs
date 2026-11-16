@@ -759,6 +759,8 @@ pub struct Engine {
     /// binary.
     #[cfg(test)]
     test_leg_realizer: Mutex<Option<Arc<LegRealizer>>>,
+    #[cfg(test)]
+    test_change_io: Mutex<Option<Arc<config_change::TestChangeIo>>>,
 }
 
 impl Engine {
@@ -825,6 +827,8 @@ impl Engine {
             test_session_factory: Mutex::new(None),
             #[cfg(test)]
             test_leg_realizer: Mutex::new(None),
+            #[cfg(test)]
+            test_change_io: Mutex::new(None),
         }
     }
 

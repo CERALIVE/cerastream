@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use cerastream_core::sources::UsbIdentity;
 use cerastream_ipc::messages::{ChangeConfigParams, StartParams};
 
 /// Frames a session must have produced for the frame leg of the gate to pass.
@@ -156,14 +157,24 @@ impl GateSample {
 /// this one — the opposite of what the gate is for.
 #[derive(Debug, Default)]
 pub(crate) struct KnownGood {
-    candidate: Option<StartParams>,
-    confirmed: Option<StartParams>,
+    candidate: Option<KnownGoodTarget>,
+    confirmed: Option<KnownGoodTarget>,
+}
+
+/// Identity is captured with the proof, before a node can be reused.
+#[derive(Debug, Clone)]
+pub(crate) struct KnownGoodTarget {
+    pub(crate) params: StartParams,
+    pub(crate) input_identity: Option<UsbIdentity>,
 }
 
 impl KnownGood {
     /// A session was just committed; it is not proven yet.
-    pub(crate) fn propose(&mut self, params: StartParams) {
-        self.candidate = Some(params);
+    pub(crate) fn propose(&mut self, params: StartParams, input_identity: Option<UsbIdentity>) {
+        self.candidate = Some(KnownGoodTarget {
+            params,
+            input_identity,
+        });
     }
 
     /// The pending candidate satisfied the gate.
@@ -174,9 +185,12 @@ impl KnownGood {
     }
 
     /// These params satisfied the gate under direct observation.
-    pub(crate) fn confirm(&mut self, params: StartParams) {
+    pub(crate) fn confirm(&mut self, params: StartParams, input_identity: Option<UsbIdentity>) {
         self.candidate = None;
-        self.confirmed = Some(params);
+        self.confirmed = Some(KnownGoodTarget {
+            params,
+            input_identity,
+        });
     }
 
     /// Whether a candidate is still awaiting proof.
@@ -186,9 +200,23 @@ impl KnownGood {
     }
 
     /// The proven rollback target, if any.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn confirmed(&self) -> Option<StartParams> {
+        self.confirmed.as_ref().map(|target| target.params.clone())
+    }
+
+    pub(crate) fn confirmed_target(&self) -> Option<KnownGoodTarget> {
         self.confirmed.clone()
+    }
+
+    /// A proven physical relocation changes the address, not the proven config.
+    pub(crate) fn relocate_confirmed_input(&mut self, identity: &UsbIdentity, input_id: &str) {
+        if let Some(target) = self.confirmed.as_mut() {
+            if target.input_identity.as_ref() == Some(identity) {
+                target.params.input_id = Some(input_id.to_owned());
+            }
+        }
     }
 
     /// The session is gone; nothing is pending proof any more.
@@ -216,11 +244,11 @@ pub(crate) fn merge_delta(base: &StartParams, delta: &ChangeConfigParams) -> Sta
     if delta.codec.is_some() {
         merged.codec = delta.codec;
     }
-    if delta.input_id.is_some() {
-        merged.input_id = delta.input_id.clone();
+    if let Some(input_id) = &delta.input_id {
+        merged.input_id = input_id.clone();
     }
-    if delta.input_mode.is_some() {
-        merged.input_mode = delta.input_mode;
+    if let Some(input_mode) = delta.input_mode {
+        merged.input_mode = input_mode;
     }
     if let Some(composition) = &delta.composition {
         merged.composition = composition.clone();

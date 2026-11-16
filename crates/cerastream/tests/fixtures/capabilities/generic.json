@@ -30,7 +30,8 @@
     "input-mode",
     "audio-pcm-spec",
     "capture-standby",
-    "failover-rate-policy"
+    "failover-rate-policy",
+    "capture-selection-clear"
   ],
   "fec_capable": true,
   "latency_range": {

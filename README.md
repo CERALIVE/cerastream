@@ -1,5 +1,27 @@
 # cerastream
 
+Schema `0.24.0` adds explicit capture-selector clears to `change-config`
+[EXISTS; contract tests only]. Omitted `input_mode`/`input_id` retain their live
+values; null clears them, and concrete values still replace them. A cleared mode
+uses the destination's existing pipeline/caps/output-codec defaults. Clients must
+require the running engine's `capture-selection-clear` feature before sending
+null; `input-mode` alone does not promise clears. START is unchanged. See the
+[selector contract](docs/adr/schema.md#0240--capture-selection-clears) for the
+release and ownership barrier rules. This schema is unreleased; package and engine
+release versions require separate preparation and owner publication approval.
+
+After a libuvc release, the barrier's identity-matched node is carried into the
+actual rebuild. Runtime, known-good and explicit operator selections use its
+discovery-derived ID before `applied` is emitted; an automatic operator selection
+remains omitted. Pure executor tests cover renumbering, an unchanged node and
+barrier failures without opening media or running native teardown.
+
+Known-good proposals retain the selected camera's USB identity through
+confirmation. A successful barrier relocates the confirmed rollback address only
+when that identity matches; a camera that merely reused the old path is unchanged.
+If the candidate fails, rollback restores the matching camera at its fresh node
+and accepts the corresponding explicit selection before reporting `reverted`.
+
 Schema `0.23.0` adds audio-input, track, per-input level and free-layout wire
 types [PARTIAL]. Optional audio inputs mix into up to four program tracks;
 gain, mute and delay change live without replacing the pipeline, and each input
@@ -8,8 +30,7 @@ and physical capture checks remain owed. See the
 [program audio contract](docs/agents/audio-switching-phase-1-5.md).
 Custom geometry works
 at start and live when the composition and geometry trials pass; clients gate it
-on `composition-geometry`. Bindings `2026.11.1` prepare this schema and remain
-unpublished; the owner must authorize publication separately. See the
+on `composition-geometry`. Bindings `2026.11.1` carry this earlier schema. See the
 [capability contract](docs/agents/capability-contract.md) before consumer use.
 
 Contributor contracts: [lean agent rules](AGENTS.md),

@@ -2,6 +2,26 @@
 
 ## CAPABILITY CONTRACT [PARTIAL]
 
+**Capture selection clears (schema 0.24.0) [EXISTS; contract tests only].**
+The running engine emits `CAPTURE_SELECTION_CLEAR_FEATURE` (`capture-selection-clear`).
+Only with that token may a consumer send null `change-config.input_mode` or
+`input_id`. Omission retains the live value, concrete values replace it, and null
+clears it. START does not change. A cleared mode uses the existing destination
+resolver, including output-codec matching; it is not a concrete capture-mode pick.
+Capture release planning uses the actual held destination and resolved incoming
+kind before teardown, including a default mode. Require the emitted capability,
+not the package/catalog/schema alone: older engines collapse null to omission.
+The barrier's fresh node reaches the rebuild through discovery's input-ID owner;
+runtime, known-good and accepted explicit selections agree before `applied`.
+Automatic operator omission remains distinct from the resolved running target.
+Confirmed rollback targets retain the same USB identity used by the barrier.
+Only an identity match relocates a confirmed target; a reused path alone never
+does. A failed candidate restores that target and accepts its actual explicit
+selection before reporting `reverted`.
+The schema is unreleased; a fresh binding CalVer and engine release need separate
+owner authorization before consumer adoption. See
+[the wire contract](../adr/schema.md#0240--capture-selection-clears).
+
 **Audio mix and free geometry wire types (schema 0.23.0) [PARTIAL].**
 The wire accepts optional `audio.inputs` entries (`input_id`, `tracks`,
 `gain_db?`, `mute?`, `delay_ms?`), `get-capabilities.audio_mix` bounds, per-input

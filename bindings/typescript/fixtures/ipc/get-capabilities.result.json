@@ -80,7 +80,8 @@
   },
   "features": [
     "video-passthrough",
-    "composition"
+    "composition",
+    "capture-selection-clear"
   ],
   "pixel_paths": "silicon-only"
 }
