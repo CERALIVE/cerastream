@@ -55,7 +55,8 @@ Two coordinated layers plus a schema contract:
   configuration supports it — see "PIPEWIRE CAPTURE IS A CONFIGURATION, SO ITS TOKEN
   IS TOO").
   MJPEG/raw/network graphs are UNCHANGED
-  (decode+encode mandatory). The npm binding is committed but **NOT published**.
+  (decode+encode mandatory). The npm binding was committed but **NOT published** at this point; the contract
+  first reached the registry in `2026.7.3` (published 2026-07-22, schema `0.8.0`).
 
 Anti-patterns: never passthrough with overlay on or a forced scale/rate change; never
 let the adaptive-bitrate loop silently think it adapted during passthrough; never let

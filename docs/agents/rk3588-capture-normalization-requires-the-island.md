@@ -38,7 +38,7 @@ old-library negative control also delivered 37.82 seconds, so neither a product
 fix nor a proven receiver-library root cause is claimed. The owner explicitly
 accepts that cutoff observation as non-blocking for release preparation; it
 remains flagged rather than attributed to a proven cause. Cargo version
-`2026.9.2` is prepared, not yet a publication claim.
+`2026.9.2` was prepared here; engine release `v2026.9.2` was published 2026-09-06.
 SMPTE starvation now reproduces locally with synthetic sources: frame-count PTS
 lags the switch's output floor under slow generation. `pipeline::build_leg`
 timestamps completed synthetic frames from the pipeline clock before videorate;

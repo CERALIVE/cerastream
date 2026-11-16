@@ -1,4 +1,4 @@
-# Composition lifecycle repair [PARTIAL — candidate verified, unreleased]
+# Composition lifecycle repair [PARTIAL; released in engine v2026.9.5]
 
 ## Failure paths
 

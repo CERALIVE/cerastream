@@ -121,7 +121,7 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
 - **Schema version**: `SCHEMA_VERSION = "0.18.0"`, synced in both `constants.rs` and
   `constants.ts` and NEVER moved on one side alone — a Rust-only stamp makes `hello`
   advertise a version whose TS counterpart does not exist. The release pair is engine
-  `2026.9.3` / npm `2026.9.6` (schema `0.18.0`), replacing npm `2026.9.5`
+  `v2026.9.3` / npm `2026.9.6` (schema `0.18.0`), both published 2026-09-14, replacing npm `2026.9.5`
   (schema `0.17.0`). Verify registry publication before consumption; a prepared
   version is not a published artifact. Full per-version history: [`docs/adr/schema.md`](../adr/schema.md)
   "Schema version history".
