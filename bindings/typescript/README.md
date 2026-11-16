@@ -1,6 +1,6 @@
 # @ceralive/cerastream
 
-Prepared **2026.11.2 / schema 0.24.0** adds `changeConfig({input_mode: null})` to remove an
+**2026.11.2 / schema 0.24.0** (published 2026-11-16) adds `changeConfig({input_mode: null})` to remove an
 explicit family and use the destination's existing defaults, plus `input_id: null`
 to remove a capture selection when changing to test/ingest. Omission retains each
 live value; concrete values still replace it. START is unchanged. Import
@@ -10,38 +10,35 @@ Before sending either null, require that token in `client.getCapabilities()`
 token alone are insufficient. Refuse a clear transaction against a legacy engine,
 rather than dropping null and reporting success.
 
-Package `2026.11.2` is prepared only; no tag or publication occurs here.
-Published `2026.11.1` remains immutable with schema `0.23.0`. Separate owner
-publication authorization and a verified registry artifact are required before
-consumer upgrades; the device engine must independently advertise and implement
-the feature.
+Package `2026.11.2` was published on 2026-11-16 from tag `bindings-v2026.11.2`;
+`2026.11.1` remains immutable with schema `0.23.0`. Installing the package doesn't
+upgrade a device engine: the engine release implementing the feature is separate
+and not yet published, and the running engine must advertise the token.
 
-Prepared **2026.11.1 / schema 0.23.0** carries audio input configs, track routing,
+**2026.11.1 / schema 0.23.0** (published 2026-11-14) carries audio input configs, track routing,
 per-input levels, `client.setAudioMix()`, and a free `composition.rect` with the
 additional `custom` layout. The shared limits and the `audio-mix` and
 `composition-geometry` feature tokens are exported. Gate use on the running
-engine's capabilities, not the exported catalog. This preparation does not
-publish the package; verify the separately authorized registry release before
-consumer upgrades.
+engine's capabilities, not the exported catalog.
 
-Prepared `2026.9.11` / schema `0.21.0` adds an optional capture-status report
+`2026.9.11` / schema `0.21.0` (published 2026-09-23) adds an optional capture-status report
 and source-mode fields on switch targets plus a closed `retime`/`adapt` input
 policy. Capture status accepts future token strings without dropping a status
 event; malformed capture blocks become absent without hiding encode data.
 `INTERNAL_TRANSITION_WORST_CASE_BOUND_MS` is `65_000` in both IPC and bindings.
-This is not a published release or engine recovery implementation. Publish before
-consumer use; capability tokens are not advertised by the engine yet.
+Publication alone is not an engine recovery implementation. When this was written, the engine
+did not advertise the capability tokens yet; gate on the running engine's capabilities.
 
-Prepared `2026.9.10` / schema `0.20.0` carries optional
+`2026.9.10` / schema `0.20.0` (published 2026-09-20) carries optional
 `active_encode.skip_to_live` alongside encoder health counters. It counts
 age-based RAM backlog discards in the current session, not outages or lost frames.
 Absence is unknown; zero is not loss-free delivery. Reconnect preserves the count,
-and session replacement resets it. Publish before consumer use.
+and session replacement resets it. Consumers need `2026.9.10` or later to read it.
 
-Prepared **2026.9.9 / schema 0.19.0** adds `raw_video` and `unknown` capture
+**2026.9.9 / schema 0.19.0** (published 2026-09-18) adds `raw_video` and `unknown` capture
 classifications. They do not promise a selectable capture mode. `camlink` remains
-unchanged for identified Elgato hardware. Publish before consumer merge: older
-closed-enum validators can reject the entire device reply. This is not a publish receipt.
+unchanged for identified Elgato hardware. Update consumers to `2026.9.9` or later
+before the emitter ships: older closed-enum validators can reject the entire device reply.
 
 Type-safe control-IPC **schema + client** for the cerastream streaming engine.
 A zero-native-dependency package — the published contract for driving the
@@ -69,11 +66,9 @@ engine's JSON-RPC 2.0 / NDJSON control plane over a Unix domain socket.
   framerate, codec, pipeline, source) as one transaction with typed rollback;
   composition-only changes use live layout/alpha writes and secondary rebind
 
-Package **2026.9.8** is prepared with `changeConfig({composition: null})`
+Package **2026.9.8** (published 2026-09-17) carries `changeConfig({composition: null})`
 to disable composition through a full graph transaction. Omission preserves the
-live mode. Import `ChangeConfigParams` from this package. Verify publication of
-`bindings-v2026.9.8` before consumer merge; a prepared version is not a registry
-receipt. The device engine separately needs the correction from PR #170.
+live mode. Import `ChangeConfigParams` from this package. The device engine separately needs the correction from PR #170.
 
 The Zod schemas, types, and constants are the frozen wire contract; `connect()`
 drives that contract over an NDJSON/UDS transport with no native dependencies.

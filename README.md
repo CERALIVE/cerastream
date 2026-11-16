@@ -7,9 +7,9 @@ uses the destination's existing pipeline/caps/output-codec defaults. Clients mus
 require the running engine's `capture-selection-clear` feature before sending
 null; `input-mode` alone does not promise clears. START is unchanged. See the
 [selector contract](docs/adr/schema.md#0240--capture-selection-clears) for the
-release and ownership barrier rules. Bindings `2026.11.2` prepare this schema
-without tagging or publishing; publication and the implementing engine's release
-require separate owner approval.
+release and ownership barrier rules. Bindings `2026.11.2`, published 2026-11-16, carry
+this schema. Installing them doesn't upgrade a device engine; the engine release
+that implements the clears is separate and not yet published.
 
 After a libuvc release, the barrier's identity-matched node is carried into the
 actual rebuild. Runtime, known-good and explicit operator selections use its
@@ -62,8 +62,8 @@ RK3588 supplies `rgaconvert`; software preview retains `videoscale`.
 
 Schema `0.22.0` adds the engine's automatic output codec
 (`encoder.default_codec`) and its session decision (`active_encode.route_reason`).
-Bindings `2026.11.0` are prepared for publication; publish them before consumers
-use these fields. Existing codec offers and passthrough settings are unchanged.
+Published bindings `2026.11.0` carry schema `0.22.0`; consumers need that version
+or later before using these fields. Existing codec offers and passthrough settings are unchanged.
 See the [capability contract](docs/agents/capability-contract.md).
 
 **Losing a camera mid-stream no longer stops the stream (2026-09-23, host-verified).**
@@ -110,11 +110,11 @@ scheduling order and requires a frame from the returned leg; see the
 [live rebind startup contract](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md#live-rebind-startup-order-2026-11-13-exists).
 
 The [capture-failover wire contract](docs/adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes)
-is prepared at schema `0.21.0` with npm bindings `2026.9.11`: optional capture
+ships at schema `0.21.0` in npm bindings `2026.9.11` (published 2026-09-23): optional capture
 health/status, real switch-target source modes, and a sender-owned retime/adapt
 policy. The engine advertises the `capture-standby` and `failover-rate-policy`
-feature tokens at runtime, but the binding is not yet published; publish it
-before any consumer reads these fields.
+feature tokens at runtime; consumers need bindings `2026.9.11` or later before
+reading these fields.
 
 Session status exposes `active_encode.skip_to_live`, the existing count of aged
 RAM backlogs discarded to return to live. It remains available after missed
@@ -369,7 +369,7 @@ plugin predating the counter all report the field ABSENT, while `Some(0)` is the
 positive claim "asked, and has not restarted". `kernel_faults: 0` is weak
 evidence on purpose: the plugin's fault bridge is opt-in
 (`GST_MPP_FAULT_BRIDGE=1`) and ships OFF, and this change does not alter that.
-Schema `0.20.0`, bindings prepared as `2026.9.10`. Host-verified only — no RK3588
+Schema `0.20.0`, published in bindings `2026.9.10` (2026-09-20). Host-verified only — no RK3588
 is present in this environment, so the real `mpph265enc` has not executed this
 code. See `AGENTS.md §THE ENCODER RESTART COUNTERS ARE READ NOW` and
 [`docs/notes/encoder-restart-observability.md`](docs/notes/encoder-restart-observability.md).
