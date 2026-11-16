@@ -83,7 +83,7 @@ HDCP support and a protected source reports generic no-signal.
 in the existing rebind context. SOURCE_CHANGE, including color-only changes,
 resets the receiver's attempt budget and uses the same teardown/rejoin contract.
 The bus-error router checks pending source events too; refused rebuilds preserve
-their typed causes. Unpublished schema 0.17.0 gains `unsupported-format`,
+their typed causes. Schema 0.17.0, published in package 2026.9.5, gains `unsupported-format`,
 `interlaced-unsupported`, `source-changed` on existing capture-cause surfaces.
 Tests: `engine/tests/hdmirx_formats.rs`. Full limits and follow-up:
 `docs/notes/hdmirx-negotiation.md`.

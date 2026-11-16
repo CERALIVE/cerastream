@@ -38,10 +38,11 @@ abandons expired content; a restart can happen with no egress discard at all.
 - **Concurrency:** read through the existing ring mutex. Ring operations never
   acquire the engine mutex while holding it; no transport call runs under this lock.
   The counter and discard remain one transaction rather than two atomics that drift.
-- **Compatibility:** optional serde/Zod field on the unpublished schema `0.20.0`,
-  bindings `2026.9.10` prepared by PR #185. Registry version `2026.9.10` returned
-  404 during this work; latest was `2026.9.9`. Publish the new bindings before a
-  consumer needs the field; older bindings safely strip it. No publishing here.
+- **Compatibility:** optional serde/Zod field on schema `0.20.0`, bindings
+  `2026.9.10` prepared by PR #185 and since published with that schema.
+  Historical: registry version `2026.9.10` returned 404 during this work, when
+  latest was `2026.9.9`. Consumers need `2026.9.10` or later to read the field;
+  older bindings safely strip it. No publishing here.
 
 To measure one outage, record a pre-cut and post-recovery count from the **same
 session**, retaining lifecycle coverage. Missing either count means unknown, not

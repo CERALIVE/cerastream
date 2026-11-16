@@ -2,19 +2,17 @@
 
 ## SOURCE OF TRUTH
 
-Prepared package **2026.11.2 / schema 0.24.0** adds nullable `change-config.input_mode` and
+Package **2026.11.2 / schema 0.24.0** (published 2026-11-16) adds nullable `change-config.input_mode` and
 `input_id`, gated by the exported `CAPTURE_SELECTION_CLEAR_FEATURE` in the running
 engine's response. Omission retains; null clears; concrete values replace.
-START remains unchanged. Published package `2026.11.1` remains immutable with
-schema `0.23.0`, without this addition. Package `2026.11.2` is prepared only;
-separate owner publication authorization and a verified registry artifact are
-required before consumers use the exported delta.
+START remains unchanged. Package `2026.11.1` remains immutable with schema
+`0.23.0`, without this addition. The device engine release that implements the
+clears is separate and not yet published; consumers still gate on the running
+engine's token.
 
-Prepared for package **2026.9.8**: `changeConfigParamsSchema.composition` accepts explicit
+Package **2026.9.8** (published 2026-09-17): `changeConfigParamsSchema.composition` accepts explicit
 null as a transactional disable, distinct from omission. The generated Rust
-conformance fixture and `tests/composition-disable.test.ts` preserve it. No
-consumer may rely on this until `bindings-v2026.9.8` is published and its registry
-artifact is verified. Import the exported `ChangeConfigParams`, never shadow it.
+conformance fixture and `tests/composition-disable.test.ts` preserve it. Import the exported `ChangeConfigParams`, never shadow it.
 
 - Protocol decision: [`../../docs/adr/ADR-0002-control-ipc.md`](../../../../docs/adr/ADR-0002-control-ipc.md)
 - v1 message inventory: [`../../docs/adr/schema.md`](../../../../docs/adr/schema.md)

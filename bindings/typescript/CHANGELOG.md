@@ -31,7 +31,7 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
-## [2026.11.2] — 2026-11-16 — schema 0.24.0 (prepared)
+## [2026.11.2] — 2026-11-16 — schema 0.24.0 (published 2026-11-16)
 
 - Accept explicit null for `change-config.input_mode` and `input_id`; omission
   still retains each live value and concrete values replace it. START is unchanged.
@@ -39,11 +39,11 @@ the same gates without the tag-push-only CeraUI refresh notification.
   its presence in the running engine's capabilities before sending either clear.
   A mode clear delegates to existing destination defaults, without pinning a family.
 - Schema `0.24.0` and its generated IPC fixtures are already committed.
-  This prepares a fresh package version; published `2026.11.1` remains immutable
-  with schema `0.23.0`. Publish only after separate owner authorization and verify
-  the registry artifact before consumer upgrades. No publication occurs here.
+  Published to npm on 2026-11-16 as a fresh version; `2026.11.1` remains immutable
+  with schema `0.23.0`. Installing it doesn't upgrade the device engine; the engine
+  release that implements the clears is separate.
 
-## [2026.11.1] — 2026-11-13 — schema 0.23.0 (prepared)
+## [2026.11.1] — 2026-11-13 — schema 0.23.0 (published 2026-11-14)
 
 - Carry optional audio input configs with per-input gain, mute, delay and track
   routing, audio mix capability bounds, and per-input `audio-level.inputs`.
@@ -57,16 +57,15 @@ the same gates without the tag-push-only CeraUI refresh notification.
   `ENGINE_FEATURES` catalog, with the shared mix limits and rectangle minimum.
   Consumers negotiate support from the running engine's capabilities.
 - Schema `0.23.0` and its generated IPC fixtures are already committed.
-  This prepares the package only: publish after owner authorization and verify
-  the registry artifact before consumer upgrades.
+  Published to npm on 2026-11-14.
 
-## [2026.11.0] — 2026-11-12 — schema 0.22.0 (prepared)
+## [2026.11.0] — 2026-11-12 — schema 0.22.0 (published 2026-11-13)
 
 - Add optional `encoder.default_codec` and `active_encode.route_reason` as open
   strings, with the known `ROUTE_REASONS` catalog exported from the package.
   Legacy payloads remain valid and future codec/reason tokens remain readable.
 - Advance both schema constants to `0.22.0` and regenerate Rust IPC fixtures.
-  Publish this prepared version before consumer upgrades.
+  Published to npm on 2026-11-13.
 
 ## [2026.9.8] — 2026-09-17 — schema 0.18.0
 
@@ -125,7 +124,7 @@ the same gates without the tag-push-only CeraUI refresh notification.
 
 Kept out of `V1_METHODS` / `requestSchemas`, like `get-capabilities` before it.
 
-## Unreleased — schema 0.16.0
+## Published in 2026.9.4 — schema 0.16.0
 
 - Added `request-keyframe` schemas and `client.requestKeyframe()`.
 - Added optional `get-capabilities.pixel_paths = "silicon-only"` and the
@@ -467,7 +466,7 @@ absent).
   fallback), distinct from the reorder-fragile `input_id`/`device_path`. A saved
   selection binds to this so a replug/reboot renumber never swaps devices.
 
-## Unreleased — additive `alsa_card_id` on `captureDeviceSchema` + `input_codec` on `activeEncodeSchema`
+## Published in 2026.7.1 — additive `alsa_card_id` on `captureDeviceSchema` + `input_codec` on `activeEncodeSchema`
 
 Additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); pinned
 cross-language with the Rust engine and the conformance fixtures. Legacy producers
@@ -493,7 +492,7 @@ when absent).
   network leg's caps resolve. Distinct from `decoder` (the runtime decode _element_
   name); the two coexist. Rides the `status` event's `active_encode`.
 
-## Unreleased — wire-schema `0.3.0-stub`
+## Published in 2026.6.2 — wire-schema `0.3.0-stub` (shipped as `0.3.0`)
 
 Additive wire-schema MINOR bump (`SCHEMA_VERSION` `0.2.0-stub` → `0.3.0-stub`),
 pinned cross-language with the Rust engine and the conformance fixtures. Fully

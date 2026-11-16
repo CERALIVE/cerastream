@@ -821,9 +821,9 @@ teardown, rebuild the ordinary switching graph, then the PLAYING/production gate
 Omission preserves the live mode. Serde must preserve null as a distinct delta,
 not collapse it into omission. A failed replacement uses the same known-good
 rollback as other graph changes; an acknowledgement alone never claims applied.
-This nullable binding correction is prepared as package **2026.9.8**, with schema
-version 0.18.0 unchanged. Consumers must verify the published `bindings-v2026.9.8`
-artifact, then import its exported `ChangeConfigParams` rather than shadowing it.
+This nullable binding correction shipped in package **2026.9.8** (published
+2026-09-17), with schema version 0.18.0 unchanged. Consumers import its exported
+`ChangeConfigParams` rather than shadowing it.
 The npm package does not ship the engine binary implementing the transaction.
 
 ```ts
@@ -1248,10 +1248,9 @@ and USB model match the relocated camera's old record. A successful rollback use
 that confirmed address for runtime and known-good params and updates the accepted
 explicit intent before `reverted`. Automatic operator omission stays omitted.
 
-Bindings `2026.11.2` prepare this schema without tagging or publishing.
-Published `2026.11.1` remains immutable with schema `0.23.0`. Separate owner
-publication authorization, the implementing engine's release, publication of the
-binding tag and a verified registry artifact are required before consumer upgrades.
+Bindings `2026.11.2` (published 2026-11-16 from tag `bindings-v2026.11.2`) carry
+this schema; `2026.11.1` remains immutable with schema `0.23.0`. The implementing
+engine's release is separate and not yet published.
 Neither installing a binding package nor its schema constant upgrades an engine.
 
 ### 0.23.0 — audio inputs, tracks, levels and a free layout rectangle
@@ -1302,8 +1301,8 @@ full-frame. [Geometry application and write order](../notes/composition-geometry
 A string `gain_db`, such as `"loud"`,
 fails parameter decoding with the same typed `cerastream.params.invalid`
 code (`-32602`). No field becomes required on an existing payload.
-Package `2026.11.0` is unchanged; schema `0.23.0` is unpublished and requires
-a later versioned bindings release before consumer use.
+Package `2026.11.0` carries schema `0.22.0`; schema `0.23.0` first shipped in
+published package `2026.11.1`, which consumers need before using these fields.
 
 ### 0.22.0 — automatic output codec and session route reason
 
@@ -1321,7 +1320,8 @@ session have their own tokens. Network codec announcements preserve the reason.
 accept plain strings so newer values remain readable by older consumers.
 Both fields default to absent and are omitted when unset. No feature token,
 existing field, method, event topic or passthrough policy changes.
-Bindings `2026.11.0` are prepared and require publication before consumer use.
+Bindings `2026.11.0` (published 2026-11-13) carry this schema; consumers need that
+version or later.
 
 ### 0.21.0 — capture standby, suspension and backup source modes
 
@@ -1363,8 +1363,8 @@ response, never the catalog. The internal transition budget is published as
 derived from `3 × teardown + 2 × (build + connect + play + gate)` of the declared
 production phase deadlines. Later engine work will assert the derived value.
 No `config-change` event field or phase, `V1_METHODS` entry, error code, existing
-field, or event topic changes. Prepared bindings version: `2026.9.11` — **not a
-publication receipt**. Publish/tag before a consumer reads the new fields.
+field, or event topic changes. Bindings version: `2026.9.11`,
+published 2026-09-23; consumers need it or later before reading the new fields.
 
 **Engine status, 2026-09-23.** The wire shape above is unchanged; two sentences
 in it describe a state that has since passed. The engine now implements standby,
@@ -1373,8 +1373,9 @@ no longer withholds `capture-standby` and `failover-rate-policy`: both tokens
 are emitted at runtime, and a test asserts them present. The derived
 `INTERNAL_TRANSITION_WORST_CASE_BOUND_MS` is asserted equal to both the
 `change-config` bound and the IPC constant by `engine/tests/internal_transition.rs`.
-Every producer of the `capture` block is host-verified only; the bindings remain
-prepared, not published. Contract per producer:
+Every producer of the `capture` block is host-verified only. Historical, as of
+2026-09-23: the bindings were then prepared, not published. Package `2026.9.11`
+has since been published with schema `0.21.0`. Contract per producer:
 [`capture-leg-resilience.md` §9 to §12](../notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
 
 ### 0.20.0 — encoder restart/fault and egress discard observability
@@ -1408,7 +1409,7 @@ The engine polls both on the existing 2 s liveness heartbeat (the properties emi
 no `g_object_notify`, so nothing else could observe them) and logs a `WARN
 encoder-restart:` line naming the exact new count and the delta on every rise.
 
-The same unpublished schema/package line additionally exposes the existing RAM-ring
+The same schema `0.20.0` line, published in package `2026.9.10`, additionally exposes the existing RAM-ring
 counter as `active_encode.skip_to_live: z.number().int().nonnegative().optional()`.
 It counts successful age-triggered whole-backlog discards, not capacity evictions,
 outages, reconnect attempts, dropped frames, lost seconds, or receiver recovery.
@@ -1424,17 +1425,17 @@ The per-decision journal line remains unchanged for exact timing and historical
 investigation. See [skip-to-live reporting](../notes/skip-to-live-observability.md).
 
 No method, event topic, error code or existing field changes; `V1_METHODS` stays
-at 8 and `EVENT_TOPICS` at 9. Prepared npm version: `2026.9.10`. Publish the
-bindings before any consumer pins them; a local link is not a substitute.
+at 8 and `EVENT_TOPICS` at 9. npm version: `2026.9.10`, published
+2026-09-20. Consumers pin a registry version; a local link is not a substitute.
 
 ### 0.19.0 — identity-based raw video classification
 
 `CaptureDeviceKind` adds `raw_video` (uncompressed video without a supported
 identified raw path) and `unknown` (no usable capture format). Existing `camlink`
 remains, now requiring USB `0fd9:0066` and corroborating card identity. Neither new
-value is a selectable capture mode. Prepared npm version: `2026.9.9`.
-Old closed-enum validators reject these values: publish bindings and update both
-CeraUI consumers before deploying the emitter. See
+value is a selectable capture mode. npm version: `2026.9.9`, published 2026-09-18.
+Old closed-enum validators reject these values: update both CeraUI consumers to
+that version or later before deploying the emitter. See
 [the decision](../notes/uvc-raw-classification.md) for the no-new-pipeline policy.
 
 ### 0.18.0 — current-session switch targets
@@ -1488,10 +1489,10 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 | Version | Change |
 |---------|--------|
-| `0.24.0` (prepared package `2026.11.2`) | Nullable capture selectors on `change-config`, omission retains; `capture-selection-clear` feature gates null input mode/id. START unchanged. |
-| `0.23.0` (unpublished; package unchanged) | Optional audio inputs, mix capability bounds, per-input levels and a free layout rectangle; additive `set-audio-mix` and `custom` layout. Geometry works at start and live with a trial-gated feature; mixing remains unadvertised and returns typed refusals. |
-| `0.22.0` (prepared package `2026.11.0`) | Optional open-string `encoder.default_codec` and `active_encode.route_reason`; known `ROUTE_REASONS` mirrored in Rust and TypeScript. Existing fields and features unchanged. |
-| `0.21.0` (prepared package `2026.9.11`) | Optional capture status/suspension/transition/active source/retime block with open output tokens and isolated malformed-block recovery; optional source-mode fields on switch targets; closed policy inputs; two new catalog tokens withheld until supported; shared 65 s internal-transition bound. |
+| `0.24.0` (package `2026.11.2`) | Nullable capture selectors on `change-config`, omission retains; `capture-selection-clear` feature gates null input mode/id. START unchanged. |
+| `0.23.0` (package `2026.11.1`) | Optional audio inputs, mix capability bounds, per-input levels and a free layout rectangle; additive `set-audio-mix` and `custom` layout. Geometry works at start and live with a trial-gated feature; mixing remains unadvertised and returns typed refusals. |
+| `0.22.0` (package `2026.11.0`) | Optional open-string `encoder.default_codec` and `active_encode.route_reason`; known `ROUTE_REASONS` mirrored in Rust and TypeScript. Existing fields and features unchanged. |
+| `0.21.0` (package `2026.9.11`) | Optional capture status/suspension/transition/active source/retime block with open output tokens and isolated malformed-block recovery; optional source-mode fields on switch targets; closed policy inputs; two new catalog tokens withheld until supported; shared 65 s internal-transition bound. |
 | `0.20.0` (package `2026.9.10`) | Encoder restart/fault observability: additive-optional `status.active_encode.{encoder_restarts,kernel_faults}`, polled from the Rockchip encoder element on the existing 2 s liveness heartbeat. Absent ≠ `0`; `kernel_faults: 0` is weak evidence because the plugin fault bridge is opt-in and ships off. Existing fields/methods/topics unchanged. |
 | `0.18.0` (package `2026.9.6`) | Authoritative `list-switch-targets` query and optional `active_encode.switch_targets`; producer-owned session target types and `client.listSwitchTargets()`. Existing fields/protocol unchanged. |
 | `0.1.0` | Initial v1 schema: 8 methods, 7 events, 2-tier error codes, binary preview format. |

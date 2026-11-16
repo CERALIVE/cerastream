@@ -651,7 +651,8 @@ amendments. Several are **amended 2026-09-23** by the capture-failover effort
   block (§12 and [`schema.md` 0.21.0](../adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes)).
   Still field-additive on an existing event; the engine advertises
   `capture-standby` and `failover-rate-policy` at runtime. Bindings `2026.9.11`
-  are prepared, not published.
+  were prepared, not yet published, at this amendment; that package has since
+  been published with schema `0.21.0`.
   **Amended 2026-09-01:** still true of the degrade MECHANISM, no longer true of the
   wire. Schema `0.12.0` adds the optional `capture_cause` on the existing event and
   `error.data.capture_causes[]` on the existing start rejection (§1 amendment). Both

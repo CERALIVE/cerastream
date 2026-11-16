@@ -6,7 +6,7 @@ Engine: [cerastream rules](https://github.com/CERALIVE/cerastream/blob/main/AGEN
 ## ROLE
 
 Public Zod-first IPC schemas, inferred types and Bun-native client for
-`@ceralive/cerastream`. Prepared versions are not published registry artifacts.
+`@ceralive/cerastream`. Call a version published only once the npm registry lists it.
 
 ## STRUCTURE
 
