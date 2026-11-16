@@ -1248,10 +1248,10 @@ and USB model match the relocated camera's old record. A successful rollback use
 that confirmed address for runtime and known-good params and updates the accepted
 explicit intent before `reverted`. Automatic operator omission stays omitted.
 
-This schema is unreleased. The binding package version remains `2026.11.1`, the
-prior registry artifact. Separate release preparation must allocate a fresh
-CalVer, obtain owner publication authorization, release the implementing engine,
-publish the binding tag and verify the registry artifact before consumer upgrades.
+Bindings `2026.11.2` prepare this schema without tagging or publishing.
+Published `2026.11.1` remains immutable with schema `0.23.0`. Separate owner
+publication authorization, the implementing engine's release, publication of the
+binding tag and a verified registry artifact are required before consumer upgrades.
 Neither installing a binding package nor its schema constant upgrades an engine.
 
 ### 0.23.0 — audio inputs, tracks, levels and a free layout rectangle
@@ -1488,7 +1488,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 | Version | Change |
 |---------|--------|
-| `0.24.0` (unreleased; package unchanged) | Nullable capture selectors on `change-config`, omission retains; `capture-selection-clear` feature gates null input mode/id. START unchanged. |
+| `0.24.0` (prepared package `2026.11.2`) | Nullable capture selectors on `change-config`, omission retains; `capture-selection-clear` feature gates null input mode/id. START unchanged. |
 | `0.23.0` (unpublished; package unchanged) | Optional audio inputs, mix capability bounds, per-input levels and a free layout rectangle; additive `set-audio-mix` and `custom` layout. Geometry works at start and live with a trial-gated feature; mixing remains unadvertised and returns typed refusals. |
 | `0.22.0` (prepared package `2026.11.0`) | Optional open-string `encoder.default_codec` and `active_encode.route_reason`; known `ROUTE_REASONS` mirrored in Rust and TypeScript. Existing fields and features unchanged. |
 | `0.21.0` (prepared package `2026.9.11`) | Optional capture status/suspension/transition/active source/retime block with open output tokens and isolated malformed-block recovery; optional source-mode fields on switch targets; closed policy inputs; two new catalog tokens withheld until supported; shared 65 s internal-transition bound. |

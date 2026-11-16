@@ -7,8 +7,9 @@ uses the destination's existing pipeline/caps/output-codec defaults. Clients mus
 require the running engine's `capture-selection-clear` feature before sending
 null; `input-mode` alone does not promise clears. START is unchanged. See the
 [selector contract](docs/adr/schema.md#0240--capture-selection-clears) for the
-release and ownership barrier rules. This schema is unreleased; package and engine
-release versions require separate preparation and owner publication approval.
+release and ownership barrier rules. Bindings `2026.11.2` prepare this schema
+without tagging or publishing; publication and the implementing engine's release
+require separate owner approval.
 
 After a libuvc release, the barrier's identity-matched node is carried into the
 actual rebuild. Runtime, known-good and explicit operator selections use its

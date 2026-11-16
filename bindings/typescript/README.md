@@ -1,6 +1,6 @@
 # @ceralive/cerastream
 
-Unreleased schema **0.24.0** adds `changeConfig({input_mode: null})` to remove an
+Prepared **2026.11.2 / schema 0.24.0** adds `changeConfig({input_mode: null})` to remove an
 explicit family and use the destination's existing defaults, plus `input_id: null`
 to remove a capture selection when changing to test/ingest. Omission retains each
 live value; concrete values still replace it. START is unchanged. Import
@@ -10,10 +10,11 @@ Before sending either null, require that token in `client.getCapabilities()`
 token alone are insufficient. Refuse a clear transaction against a legacy engine,
 rather than dropping null and reporting success.
 
-The npm version remains `2026.11.1`, the previous registry release. This checkout's
-new schema is not in that artifact. A fresh CalVer, owner-authorized publication,
-and a verified registry artifact are required before consumer upgrades; the device
-engine must independently advertise and implement the feature.
+Package `2026.11.2` is prepared only; no tag or publication occurs here.
+Published `2026.11.1` remains immutable with schema `0.23.0`. Separate owner
+publication authorization and a verified registry artifact are required before
+consumer upgrades; the device engine must independently advertise and implement
+the feature.
 
 Prepared **2026.11.1 / schema 0.23.0** carries audio input configs, track routing,
 per-input levels, `client.setAudioMix()`, and a free `composition.rect` with the
