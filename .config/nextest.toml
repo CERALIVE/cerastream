@@ -66,6 +66,11 @@ filter = 'test(capture_failover_matrix)'
 test-group = "serial-integration"
 retries = 0
 
+# The four fixed skew cases run internally in parallel.
+[[profile.default.overrides]]
+filter = 'binary_id(=cerastream::alsa_drift) & test(=four_hour_capture_stays_continuous_and_synchronized)'
+threads-required = "num-test-threads"
+
 # CI profile: report every failure in one run instead of stopping at the first, and
 # emit a JUnit report for the Actions summary. Selected in ci.yml with `-P ci`.
 # nextest `[test-groups]` are global, but per-profile `overrides` do NOT inherit
@@ -103,3 +108,7 @@ retries = 0
 
 [profile.ci.junit]
 path = "junit.xml"
+
+[[profile.ci.overrides]]
+filter = 'binary_id(=cerastream::alsa_drift) & test(=four_hour_capture_stays_continuous_and_synchronized)'
+threads-required = "num-test-threads"

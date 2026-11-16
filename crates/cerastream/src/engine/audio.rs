@@ -27,6 +27,9 @@ use cerastream_ipc::messages::{clamp_audio_delay_ms_signed, AudioConfig};
 
 use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 
+#[cfg(test)]
+#[path = "audio/drift_tests.rs"]
+mod drift_tests;
 mod preflight;
 
 use super::audio_bridge::{attach_capture, program_source as pipewire_program_source};
@@ -120,7 +123,13 @@ pub(super) fn realize_audio_source(spec: &ElementSpec) -> Result<gst::Element, E
 }
 
 fn program_audio_source_spec(backend: AudioBackend, selection: &str) -> ElementSpec {
-    audio_capture_source(backend, selection)
+    let spec = audio_capture_source(backend, selection);
+    match backend {
+        AudioBackend::Alsa => spec
+            .prop("provide-clock", "false")
+            .prop("slave-method", "none"),
+        AudioBackend::Pipewire => spec,
+    }
 }
 
 #[derive(Default)]
@@ -317,7 +326,7 @@ impl ProgramAudioBranch {
         let _blocked_device_leg = BlockedPad::install(device_head_sink)?;
         let _ = self.source.set_state(gst::State::Null);
         let _ = self.pipeline.remove(&self.source);
-        let src = (self.source_factory)(&self.source_spec)?;
+        let src = super::alsa_drift::source((self.source_factory)(&self.source_spec)?)?;
         self.pipeline
             .add(&src)
             .map_err(|e| EngineError::Internal(format!("re-add audio source: {e}")))?;
@@ -711,6 +720,9 @@ pub(super) fn build_device_audio_source(
     initially_lost: bool,
     channel: &str,
 ) -> Result<ProgramAudioBranch, EngineError> {
+    if device.backend() == AudioBackend::Alsa {
+        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+    }
     let switch = make("fallbackswitch")?;
     switch
         .set_property_checked("auto-switch", false)
@@ -731,11 +743,11 @@ pub(super) fn build_device_audio_source(
         (source, None)
     } else {
         match device.backend() {
-            AudioBackend::Alsa => (
-                source_factory(&source_spec)
-                    .map_err(|_| audio_device_unavailable(device.backend(), device.selection()))?,
-                None,
-            ),
+            AudioBackend::Alsa => {
+                let source = source_factory(&source_spec)
+                    .map_err(|_| audio_device_unavailable(device.backend(), device.selection()))?;
+                (super::alsa_drift::source(source)?, None)
+            }
             AudioBackend::Pipewire => {
                 let source = pipewire_program_source(pipeline, channel)?;
                 let bridge = build_pipewire_capture_bridge(

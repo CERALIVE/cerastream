@@ -2398,7 +2398,7 @@ fn opaque_pcm_reaches_program_alsasrc_verbatim() {
     let branch = super::attach_device_audio(&pipeline, &mux, pcm, &device, &enc, 0)
         .expect("opaque device branch builds");
     assert_eq!(branch.device(), pcm);
-    let mut elements = pipeline.iterate_elements();
+    let mut elements = pipeline.iterate_recurse();
     let mut alsasrc = None;
     while let Ok(Some(element)) = elements.next() {
         if element

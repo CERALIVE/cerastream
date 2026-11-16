@@ -38,3 +38,9 @@ significant_drop_in_scrutinee = "warn"
 redundant_clone = "warn"
 needless_collect = "warn"
 nonminimal_bool = "warn"
+
+# The finite four-hour PCM fixtures need optimized frame analysis, not a soak.
+[profile.test.package.cerastream]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true

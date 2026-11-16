@@ -31,7 +31,13 @@ monotonic clock and base time; capture PTS survives the hand-over. The program\n
 queue is bounded to 100 ms and discards samples older than 20 ms before delivery.\n\
 The isolated host harness requires sample age <=100 ms after a five-second delayed\n\
 start and <=50 ms throughout sixty seconds of steady delivery. Physical-device\n\
-drift qualification remains separate. ALSA graphs and signed pad-offset delay stay unchanged.\n\n\
+drift qualification remains separate. Signed pad-offset delay stays unchanged.\n\n\
+The runtime ALSA program leg disables source clock provision and native skew slaving.\n\
+It normalizes to F32LE/48 kHz/stereo, relabels the input rate in integer Hz through\n\
+capssetter, then resamples back to the fixed format before the device/silence switch.\n\
+The program keeps its system clock. Capture PTS is removed before rate adaptation;\n\
+output time follows delivered PCM frames. See [ALSA clock notes](notes/alsa-drift.md)\n\
+for the controller, measured limits and separate hardware qualification.\n\n\
 ## Runtime hooks\n\n\
 | BELABOX hook | Builder element name | Typed role |\n\
 | --- | --- | --- |\n\

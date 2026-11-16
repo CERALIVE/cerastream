@@ -68,6 +68,7 @@ pub(crate) use self::session::{resolve_overrides, resolve_session_encode, Resolv
 #[cfg(test)]
 pub(crate) use self::transport::{map_protocol, ReconnectArm};
 mod allocation_router;
+mod alsa_drift;
 mod audio;
 mod audio_backend;
 mod audio_bridge;
