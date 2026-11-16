@@ -340,7 +340,7 @@ The shared `audio_capture_source` constructor sets
 `stream-properties="props,node.group=(string)pipewire.dummy"` for every PipeWire
 capture, including preflight, program inputs and the meter. No card, board,
 device-tree or transport name participates. The stock Dummy-Driver schedules both
-the stream and its source; ALSA capture policy is unchanged.
+the stream and its source. That PipeWire change left ALSA capture policy unchanged.
 
 The former interaudio pair rewrote timestamps and retained about one second of
 pre-roll. Setting its buffer/latency/period properties to 100/20/10 ms still
@@ -358,6 +358,28 @@ delayed start and at most 50 ms over sixty seconds of steady delivery. These hos
 checks do not qualify HDMI, USB or Bluetooth hardware drift. The three-second
 capture-open budget, independent bridge replacement, sticky silence, signed
 pad-offset delay and black-standby contracts remain unchanged.
+
+### ALSA program clock and drift adapter (2026-11-15)
+
+The alternative ALSA program path keeps the system clock and opens `alsasrc` with
+`provide-clock=false` and `slave-method=none`. A source-owned adapter normalizes
+capture to F32LE/48 kHz/stereo and steers integer-Hz input-rate metadata through
+`capssetter` into `audioresample`. Its output stays at the fixed program format.
+The same adapter is rebuilt with the source; the existing switch, silence leg,
+open budget, meter ownership and recovery cadence remain in place.
+
+The slow controller compares actual delivered frame time with elapsed program
+clock time, filters packet jitter and bounds rate correction to 2000 ppm.
+Nominal capture PTS is invalid after relabelling and would otherwise make the
+resampler flush periodically. The adapter removes it internally and assigns
+continuous output PTS, duration and offsets from delivered PCM. Resampler drains
+also belong to that output timeline. This is not a new program clock or a
+production fallback to native skew slaving.
+
+The [decision and characterization](../notes/alsa-drift.md) distinguish host
+measurements from physical HDMI/USB capture, listening, transport, hotplug and
+four-hour board qualification. Neither this path nor the PipeWire host harness
+establishes those hardware results.
 
 Program-audio presence follows the same backend boundary. ALSA still classifies a
 selection as a physical card or opaque PCM. PipeWire instead re-resolves the persisted

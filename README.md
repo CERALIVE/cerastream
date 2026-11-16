@@ -20,6 +20,9 @@ The indexes preserve the detailed engineering obligations and qualification limi
 The opt-in [real PipeWire audio characterization](docs/notes/audio-clock-characterization.md)
 records capture drivers and delayed program sample age in a private daemon pair.
 It runs with `CERASTREAM_RUN_REAL_PIPEWIRE=required cargo test -p cerastream --test real_pipewire -- --nocapture`.
+The [ALSA drift characterization](docs/notes/alsa-drift.md) compares source-time
+PCM with an independent clock for four simulated hours at each required skew.
+Physical capture and listening qualification remain separate.
 Raw Cargo unit tests also serialize independent synthetic live-mix fixture
 lifetimes; the [audio test contract](docs/agents/audio-switching-phase-1-5.md)
 describes their resource admission and unchanged assertions.
@@ -731,7 +734,8 @@ or renaming it.
 
 Shared graph
 templates and `SourceSpec` emit `alsasrc device=` for ALSA or `pipewiresrc
-target-object=` for PipeWire; the remainder of each audio chain is unchanged. A
+target-object=` for PipeWire. The live ALSA program branch additionally uses the
+clock-independent drift adapter described in the [ALSA clock notes](docs/notes/alsa-drift.md). A
 PipeWire selection without the `pipewiresrc` factory fails graph construction with
 the typed `GraphError::AudioBackendUnavailable` and never falls back to ALSA.
 `sources/pw_identity.rs` maps the unchanged persisted vocabulary (`hw:CARD=...`,
