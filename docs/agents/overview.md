@@ -19,11 +19,11 @@ TRANSITIONS" below; the policy record is
 [`capture-leg-resilience.md` §9 to §12](../notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
 No board has run any of it.
 
-**Capture-failover IPC contract [PARTIAL].** Schema `0.21.0` / prepared bindings
-`2026.9.11` add optional `active_encode.capture`, per-target source dimensions/rate,
+**Capture-failover IPC contract [PARTIAL].** Schema `0.21.0` / bindings
+`2026.9.11` (published 2026-09-23) add optional `active_encode.capture`, per-target source dimensions/rate,
 and optional `failover_rate_policy` on start/reload/change. The engine now implements
-standby and adaptation and advertises both feature tokens; this is still not a
-published npm artifact. Inside capture status, TS token strings
+standby and adaptation and advertises both feature tokens. Inside capture status,
+TS token strings
 are open and malformed blocks fall back to absent without losing the event; input
 policy is closed. `INTERNAL_TRANSITION_WORST_CASE_BOUND_MS = 65_000` mirrors TS.
 See [`schema.md` 0.21.0](../adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes).
@@ -52,7 +52,7 @@ the session resets it. No ring policy or journal event changed. Contract and tes
 Raw capture classification is identity-based: only `0fd9:0066` plus the
 corroborating Cam Link card name yields `camlink`. Other raw video is `raw_video`
 (present, not streamable); capless video is `unknown`, except identified HDMI-RX.
-Schema 0.19.0 / prepared bindings 2026.9.9 require coordinated consumer rollout:
+Schema 0.19.0 / bindings 2026.9.9 (published 2026-09-18) require coordinated consumer rollout:
 [classification decision and evidence](../notes/uvc-raw-classification.md).
 
 Parent: [`../AGENTS.md`](https://github.com/CERALIVE/ceralive/blob/master/AGENTS.md)

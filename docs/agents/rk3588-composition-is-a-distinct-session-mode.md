@@ -5,8 +5,8 @@
 `change-config.composition: null` now represents an explicit disable; omission
 still preserves the mode. Disable uses the existing bounded replacement and
 rollback transaction, never a property write. The nullable Zod/serde contract
-is prepared for bindings **2026.9.8**. Before consumer merge, publish
-`bindings-v2026.9.8` and verify its registry artifact. The npm package carries no
+shipped in bindings **2026.9.8**, published 2026-09-17 from tag
+`bindings-v2026.9.8`. The npm package carries no
 Rust binary; device engine delivery is separate. OPi evidence and the related
 pre-videorate allocation correction:
 [`docs/notes/composition-lifecycle.md`](../notes/composition-lifecycle.md).
@@ -70,7 +70,7 @@ resume has run against a real `rgacompositor`; the host stands in with
 `fallbackswitch`. See "…STANDBY, SUSPENSIONS, INTERNAL
 TRANSITIONS" §3. The default no-composition path and its `fallbackswitch`
 semantics are unchanged. Schema `0.14.0`; bindings
-package prepared as `2026.9.3` for tag `bindings-v2026.9.3` after merge.
+package `2026.9.3`, published 2026-09-04 from tag `bindings-v2026.9.3`.
 
 Schema 0.23.0 additionally accepts `custom` with a validated `rect`. It pins
 `sink_0` to the full output and places `sink_1` in even output pixels, including

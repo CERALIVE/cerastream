@@ -673,11 +673,11 @@ proven root cause**. No further transport investigation or patch is included.
 The two sustained codec runs are the bounded capability evidence; separate
 SMPTE/failover, replug and longer-soak limitations are not promoted by this decision.
 
-`2026.9.2` is prepared in the Cargo workspace: `v2026.9.1` already identifies the
+`2026.9.2` was prepared in the Cargo workspace at this point: `v2026.9.1` already identifies the
 older `5cfa1ba8` source and must not be reused or moved. Publication is through
 `publish-release.yml` on merged canonical `main`, with `release_type=stable` and
-`publish=true` (the workflow has no `dry_run` input). Preparing the version does
-not claim that a release or image re-pin already exists.
+`publish=true` (the workflow has no `dry_run` input). Engine release `v2026.9.2`
+was published 2026-09-06; this note makes no image re-pin claim.
 ## Separate synthetic-switch timing follow-up
 
 The SMPTE selection failure recorded below has a board-independent reproduction

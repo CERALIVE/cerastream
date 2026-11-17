@@ -57,9 +57,8 @@ composition is available and a second trial finds both the compositor's `custom`
 layout nick and sink-pad `xpos`. Audio mix and its bounds are emitted only when
 both `audiomixer` and `volume` factories exist. The capability snapshots remove
 this host-dependent key and token before comparison; their bytes stay unchanged.
-Bindings `2026.11.1` prepare schema `0.23.0`; this package is not published by
-the preparation PR. Consumers must wait for the owner's separate publication
-authorization and a verified versioned registry artifact before using these types.
+Bindings `2026.11.1`, published 2026-11-14, carry schema `0.23.0`. Consumers use
+these types from that registry artifact or later.
 Gate audio inputs and live mix controls on the emitted `audio-mix` token and
 `audio_mix` bounds; gate a free rectangle on the emitted `composition-geometry`
 token. The exported catalog alone is not evidence that either feature is available.
@@ -81,7 +80,8 @@ ordinary transcode retains the existing passthrough decision's reason. Network
 codec announcements carry the same reason as the session's status heartbeats.
 Both fields are optional open strings: legacy payloads omit them, and a future
 codec or reason must not cause a binding to reject an otherwise valid report.
-Bindings `2026.11.0` carry these fields and must be published before consumer use.
+Bindings `2026.11.0`, published 2026-11-13, carry these fields; consumers read
+them from that registry artifact or later.
 Host tests do not qualify any hardware tuple.
 
 **Live switchability is session truth (schema 0.18.0).**
@@ -93,7 +93,7 @@ Capture rebind completes known-ID `Lost → Probing → Standby` under the commi
 before clearing degradation or reporting recovery. Automatic selection requires
 both an existing pad and an accepted FSM transition before changing the pad or
 `Session.active`; a refused transition must never produce a promotion notice.
-Bindings version `2026.9.6` replaces the unpublished `2026.9.6-rc.0` staging marker;
+Bindings version `2026.9.6`, published 2026-09-14, replaces the unpublished `2026.9.6-rc.0` staging marker;
 no consumer may link this checkout to cross the publication boundary.
 Synthetic A/ball is explicitly `bt709`; B/SMPTE is explicitly `2:4:7:1`. The latter
 reaches the raw encoder boundary locally, but the Rockchip plugin's missing sRGB

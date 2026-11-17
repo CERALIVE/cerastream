@@ -32,7 +32,7 @@ and HDMI capture graphs and the frozen pipeline corpus remain unchanged.
 
 ## Wire and rollout
 
-Schema **0.19.0**, prepared bindings **2026.9.9**, adds `RawVideo`/`raw_video` and
+Schema **0.19.0**, carried by bindings **2026.9.9** (published 2026-09-18), adds `RawVideo`/`raw_video` and
 `Unknown`/`unknown` without removing or renaming `Camlink`/`camlink`. The existing
 `messages` re-export automatically exposes the additions. Both values are
 classifications, not selectable `input_mode` families.

@@ -52,8 +52,8 @@ same closed-enum hazard schema `0.12.0` recorded for `ProcessErrorCode`.
 cap), unparseable, or naming an unknown value all degrade to `full`. A device must
 boot with a working receiver, not refuse to start over a corrupt state file.
 
-Schema `0.17.0`; bindings package prepared as `2026.9.5`, **no tag and no publish
-performed**. Board status: the transaction, both refusal mechanisms, the restore
+Schema `0.17.0`; bindings package `2026.9.5` had no tag or publish when this was
+written. It was published 2026-09-06 from tag `bindings-v2026.9.5`. Board status: the transaction, both refusal mechanisms, the restore
 path and the config parser are covered by nine tests against a fake writer
 (`engine/tests/hdmirx.rs`) plus a dispatch snapshot pair — but **no real receiver
 has executed a profile switch**, and the two blobs in `writer::profile_blob` are

@@ -64,8 +64,8 @@ With no `kernel-faults` property the second half reads `unavailable` — an abse
 instrument is STATED, never rendered as a measured zero.
 
 Wire contract: additive-optional `status.active_encode.{encoder_restarts,
-kernel_faults}` at schema `0.20.0`, bindings prepared as `2026.9.10` (publish
-before any consumer pins it; a local link is not a substitute).
+kernel_faults}` at schema `0.20.0`, bindings `2026.9.10`, published 2026-09-20
+(consumers pin that registry artifact or later; a local link is not a substitute).
 
 **Proof boundary.** Ten host tests drive two real `GstElement` subclasses
 registered at test time — one with both `uint64` read-only counters, one with

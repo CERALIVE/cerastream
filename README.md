@@ -9,7 +9,8 @@ null; `input-mode` alone does not promise clears. START is unchanged. See the
 [selector contract](docs/adr/schema.md#0240--capture-selection-clears) for the
 release and ownership barrier rules. Bindings `2026.11.2`, published 2026-11-16, carry
 this schema. Installing them doesn't upgrade a device engine; the engine release
-that implements the clears is separate and not yet published.
+that implements the clears is separate and not yet published. As of 2026-11-16 the
+workspace version `2026.11.0` is prepared, with no `v2026.11.0` tag or release.
 
 After a libuvc release, the barrier's identity-matched node is carried into the
 actual rebuild. Runtime, known-good and explicit operator selections use its
@@ -622,9 +623,9 @@ the primary through the existing recovery path. Re-read the capability snapshot
 after inventory changes; admission and typed capture failures are unchanged.
 
 Explicit `change-config.composition: null` transactionally returns to switching;
-an omitted field leaves composition unchanged. Bindings **2026.9.8** prepare the
-nullable exported contract; registry publication must precede consumer merge.
-The separate, unreleased engine correction also
+an omitted field leaves composition unchanged. Bindings **2026.9.8**, published
+2026-09-17, carry the nullable exported contract. The separate engine correction
+(#170), first released in engine `v2026.9.5` on 2026-09-17, also
 keeps the DMA-BUF proposal reachable when capture cadence before `videorate`
 differs from encode cadence. The memory-layout contract remains strict. See the
 [lifecycle repair evidence](docs/notes/composition-lifecycle.md).
