@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod graph;
+pub mod journal_level;
 pub mod liveness;
 #[cfg(feature = "preview")]
 pub mod preview;

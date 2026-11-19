@@ -364,7 +364,7 @@ impl ProgramAudioBranch {
             .as_mut()
             .is_none_or(|limiter| limiter.should_emit(now));
         if emit {
-            eprintln!("audio device rebuild failed: {error}");
+            cerastream_core::jlog!(Error, "audio device rebuild failed: {error}");
         }
     }
 
@@ -390,7 +390,7 @@ pub(crate) fn resolve_audio_codec(codec: Option<&str>) -> AudioCodec {
         Some("opus") => AudioCodec::Opus,
         None | Some("aac") => AudioCodec::Aac,
         Some(other) => {
-            eprintln!("unknown audio codec {other:?}; falling back to AAC");
+            cerastream_core::jlog!(Info, "unknown audio codec {other:?}; falling back to AAC");
             AudioCodec::Aac
         }
     }
@@ -860,7 +860,7 @@ pub(crate) fn audio_actuator_loop(
             }
         };
         if let Err(error) = result {
-            eprintln!("audio automatic switch refused: {error}");
+            cerastream_core::jlog!(Error, "audio automatic switch refused: {error}");
             break;
         }
     }

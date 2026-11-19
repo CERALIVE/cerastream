@@ -387,7 +387,11 @@ impl Engine {
                     }
                 }),
                 Err(e) if build.selected == Some(device.id.as_str()) => return Err(e),
-                Err(e) => eprintln!("capture device '{}' unavailable, skipping: {e}", device.id),
+                Err(e) => cerastream_core::jlog!(
+                    Error,
+                    "capture device '{}' unavailable, skipping: {e}",
+                    device.id
+                ),
             }
         }
         if outcomes.is_empty() && origin == StartOrigin::Operator {
@@ -766,7 +770,11 @@ impl Engine {
         // The playable probe authorizes pre-roll for known IDs as well as new ones.
         if let Err(error) = attached.and_then(|_| session.switch_engine.pre_rolled(&job.device.id))
         {
-            eprintln!("capture rebind FSM refused '{}': {error}", job.device.id);
+            cerastream_core::jlog!(
+                Error,
+                "capture rebind FSM refused '{}': {error}",
+                job.device.id
+            );
             if let Some(ctx) = session.rebind.as_mut() {
                 let now = ctx.now();
                 ctx.lanes
@@ -806,7 +814,8 @@ impl Engine {
                 // entry teardown leaves behind, and this route has moved to a
                 // different id.
                 if let Err(error) = session.switch_engine.remove_source(&job.route_id) {
-                    eprintln!(
+                    cerastream_core::jlog!(
+                        Error,
                         "capture rebind kept '{}' in the switch engine: {error}",
                         job.route_id
                     );
@@ -907,11 +916,11 @@ impl Session {
         };
         let mut next_switch = self.switch_engine.clone();
         if let Err(error) = next_switch.switch_to(id) {
-            eprintln!("capture automatic switch refused '{id}': {error}");
+            cerastream_core::jlog!(Error, "capture automatic switch refused '{id}': {error}");
             return false;
         }
         if let Err(error) = switch.set_property_checked("active-pad", &pad) {
-            eprintln!("capture automatic switch refused '{id}': {error}");
+            cerastream_core::jlog!(Error, "capture automatic switch refused '{id}': {error}");
             return false;
         }
         self.switch_engine = next_switch;

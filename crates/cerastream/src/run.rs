@@ -57,7 +57,8 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     let cfg = match Config::load(config_path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
+            cerastream_core::jlog!(
+                Error,
                 "error: failed to load config {}: {e}",
                 config_path.display()
             );
@@ -66,15 +67,15 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     };
 
     if let Err(e) = gstreamer::init() {
-        eprintln!("error: GStreamer init failed: {e}");
+        cerastream_core::jlog!(Error, "error: GStreamer init failed: {e}");
         return ExitCode::FAILURE;
     }
 
     let probes = HardwareProbes::real();
     let platform = resolve_hardware_kind(&cfg, &probes);
-    eprintln!("hardware platform: {platform:?}");
+    cerastream_core::jlog!(Info, "hardware platform: {platform:?}");
     if let Some(warning) = hardware_override_warning(&cfg, &probes) {
-        eprintln!("{warning}");
+        cerastream_core::jlog!(Warning, "{warning}");
     }
     let preview_enabled = cfg.preview.enabled;
     let preview_port = cfg.preview.port;
@@ -95,7 +96,10 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     let device_enumeration = match engine.start_device_monitor() {
         Ok(settled) => Some(settled),
         Err(e) => {
-            eprintln!("device monitor unavailable: {e}; list-devices will be empty");
+            cerastream_core::jlog!(
+                Error,
+                "device monitor unavailable: {e}; list-devices will be empty"
+            );
             None
         }
     };
@@ -106,7 +110,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("error: failed to build Tokio runtime: {e}");
+            cerastream_core::jlog!(Error, "error: failed to build Tokio runtime: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -126,14 +130,15 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     let serve = match serve {
         Ok(handle) => handle,
         Err(e) => {
-            eprintln!(
+            cerastream_core::jlog!(
+                Error,
                 "error: failed to bind control socket {}: {e}",
                 path.display()
             );
             return ExitCode::FAILURE;
         }
     };
-    eprintln!("control plane listening at {}", path.display());
+    cerastream_core::jlog!(Info, "control plane listening at {}", path.display());
 
     // Local preview WebSocket (Todo 13): bind on the configured port when enabled.
     // A bind failure NEVER blocks READY=1 — it is reported as `bound: false` on
@@ -160,11 +165,14 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
                     bound: true,
                     preview_hw_capability: None,
                 });
-                eprintln!("preview WebSocket listening on 127.0.0.1:{port}");
+                cerastream_core::jlog!(Info, "preview WebSocket listening on 127.0.0.1:{port}");
                 Some(runtime.spawn(server.serve(listener)))
             }
             Err(e) => {
-                eprintln!("preview WebSocket bind failed on port {port}: {e}; preview unavailable");
+                cerastream_core::jlog!(
+                    Error,
+                    "preview WebSocket bind failed on port {port}: {e}; preview unavailable"
+                );
                 engine.set_preview_availability(PreviewAvailability {
                     enabled: preview_enabled,
                     port: Some(port),
@@ -181,7 +189,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
                 bound: false,
                 preview_hw_capability: None,
             });
-            eprintln!("preview WebSocket disabled");
+            cerastream_core::jlog!(Info, "preview WebSocket disabled");
             None
         }
     };
@@ -198,13 +206,15 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     // restoration that enumerates on that edge would see no hardware at all.
     if let Some(settled) = device_enumeration {
         if settled {
-            eprintln!(
+            cerastream_core::jlog!(
+                Info,
                 "device enumeration settled after {} ms ({} device(s))",
                 enumeration_started.elapsed().as_millis(),
                 engine.device_count(),
             );
         } else {
-            eprintln!(
+            cerastream_core::jlog!(
+                Info,
                 "device enumeration did not settle within the bounded wait; \
                  becoming ready anyway (list-devices may fill in late)",
             );
@@ -212,15 +222,20 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     }
 
     let _ = notifier.notify(State::Ready);
-    eprintln!("READY=1 (control plane up, device enumeration settled)");
+    cerastream_core::jlog!(
+        Info,
+        "READY=1 (control plane up, device enumeration settled)"
+    );
     // The number a `change-config` caller must size its own timeout from. Logged
     // at boot so it is discoverable on any device without reading the source.
-    eprintln!(
+    cerastream_core::jlog!(
+        Info,
         "change-config worst-case transaction bound: {} ms (attempt {} ms + one rollback)",
         crate::engine::CHANGE_CONFIG_WORST_CASE_BOUND_MS,
         crate::engine::CHANGE_CONFIG_ATTEMPT_BOUND_MS,
     );
-    eprintln!(
+    cerastream_core::jlog!(
+        Info,
         "internal capture transition worst-case transaction bound: {} ms",
         crate::engine::INTERNAL_TRANSITION_WORST_CASE_BOUND_MS,
     );
@@ -243,7 +258,10 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         if let Some(after) = stall_after_ms {
             if loop_origin.elapsed().as_millis() as u64 >= after && !stall.is_engaged() {
                 stall.engage();
-                eprintln!("debug: stall injected after {after} ms (frame-liveness gate forced)");
+                cerastream_core::jlog!(
+                    Info,
+                    "debug: stall injected after {after} ms (frame-liveness gate forced)"
+                );
             }
         }
 
@@ -252,11 +270,17 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         let ping_eligible = !stall_engaged && engine.watchdog_healthy();
         if watchdog_schedule.should_attempt(loop_origin.elapsed(), ping_interval, ping_eligible) {
             if stall_engaged {
-                eprintln!("WATCHDOG withheld: stall-injected (boot-parity CHECK 3 test hook)");
+                cerastream_core::jlog!(
+                    Info,
+                    "WATCHDOG withheld: stall-injected (boot-parity CHECK 3 test hook)"
+                );
             } else if ping_eligible {
                 let _ = notifier.notify(State::Watchdog);
             } else {
-                eprintln!("WATCHDOG withheld: frames-not-advancing (streaming stalled)");
+                cerastream_core::jlog!(
+                    Info,
+                    "WATCHDOG withheld: frames-not-advancing (streaming stalled)"
+                );
             }
         }
         // No egress work runs here (ADR-0009 §7.6): reconnect and replay live on
@@ -296,7 +320,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     let _ = std::fs::remove_file(&path);
 
     let _ = notifier.notify(State::Stopping);
-    eprintln!("STOPPING=1 (SIGTERM received, shut down cleanly)");
+    cerastream_core::jlog!(Info, "STOPPING=1 (SIGTERM received, shut down cleanly)");
     ExitCode::SUCCESS
 }
 

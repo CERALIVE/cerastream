@@ -120,7 +120,7 @@ pub(crate) fn drain_step(ctx: &EgressCtx, stop: &AtomicBool, slice: Option<Durat
                 break;
             }
             Err(e) => {
-                eprintln!("spool drain read failed: {e}");
+                cerastream_core::jlog!(Error, "spool drain read failed: {e}");
                 result = DrainBatch::ReadFailed;
                 break;
             }
@@ -300,7 +300,8 @@ impl Engine {
         };
         self.liveness_heartbeat_ms.store(now, Ordering::Relaxed);
         if let Some(delta) = restart {
-            eprintln!(
+            cerastream_core::jlog!(
+                Info,
                 "WARN encoder-restart: {subject} recreated its MPP context — \
                  encoder-restarts {} -> {} (+{}), kernel-faults {}",
                 delta.previous_restarts,

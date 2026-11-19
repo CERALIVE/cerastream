@@ -15,6 +15,7 @@
 mod audio;
 mod dump_pipeline;
 mod engine;
+mod journal_level;
 mod memory_policy;
 mod notify;
 mod probe_encoder;
@@ -103,7 +104,8 @@ enum Command {
 
 fn migrate_config(input: &Path, output: &Path) -> ExitCode {
     if ConfigFormat::detect(input) == ConfigFormat::Ini {
-        eprintln!(
+        cerastream_core::jlog!(
+            Info,
             "notice: '{}' is a legacy ceracoder INI config; migrating to TOML. \
              INI support is deprecated and will be removed in a future release.",
             input.display()
@@ -125,7 +127,7 @@ fn migrate_config(input: &Path, output: &Path) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("error: config migration failed: {e}");
+            cerastream_core::jlog!(Error, "error: config migration failed: {e}");
             ExitCode::FAILURE
         }
     }
@@ -146,18 +148,19 @@ fn check_config(path: &Path) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("error: {} is invalid: {e}", path.display());
+            cerastream_core::jlog!(Error, "error: {} is invalid: {e}", path.display());
             ExitCode::FAILURE
         }
     }
 }
 
 fn main() -> ExitCode {
+    journal_level::initialize();
     match memory_policy::initialize() {
         Ok(memory_policy::Policy::System) => {}
-        Ok(policy) => eprintln!("allocator policy enabled: {policy:?}"),
+        Ok(policy) => cerastream_core::jlog!(Info, "allocator policy enabled: {policy:?}"),
         Err(error) => {
-            eprintln!("{error}");
+            cerastream_core::jlog!(Error, "{error}");
             return ExitCode::FAILURE;
         }
     }

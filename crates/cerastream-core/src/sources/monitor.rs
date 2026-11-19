@@ -215,7 +215,8 @@ pub(super) fn convert_guarded<T>(label: &str, convert: impl FnOnce() -> Option<T
     match panic::catch_unwind(AssertUnwindSafe(convert)) {
         Ok(value) => value,
         Err(_) => {
-            eprintln!(
+            crate::jlog!(
+                Error,
                 "cerastream-devmon: {label} panicked while normalizing a device; \
                  skipping it (registry intact)"
             );

@@ -350,7 +350,8 @@ impl Engine {
                     self.plan,
                 ) {
                     Ok(pad) => legs.push(passive_leg(source_kind.as_str().to_string(), pad)),
-                    Err(e) => eprintln!(
+                    Err(e) => cerastream_core::jlog!(
+                        Error,
                         "network ingest '{}' unavailable, skipping: {e}",
                         source_kind.as_str()
                     ),
@@ -563,7 +564,7 @@ impl Engine {
                 if let Err(error) = attach_session_preview_publisher(&mut leg, publisher, init)
                     .and_then(|()| self.preview_leg.install(leg))
                 {
-                    eprintln!("session preview installation refused: {error}");
+                    cerastream_core::jlog!(Error, "session preview installation refused: {error}");
                 }
             }
         }
@@ -624,7 +625,10 @@ impl Engine {
             AudioPlan::Silence => match attach_silence_audio(pipeline, mux, &enc, delay_ms) {
                 Ok(()) => Ok((None, Some(AUDIO_SILENCE_LEG_ID.to_string()))),
                 Err(e) => {
-                    eprintln!("silence audio branch unavailable, streaming video-only: {e}");
+                    cerastream_core::jlog!(
+                        Error,
+                        "silence audio branch unavailable, streaming video-only: {e}"
+                    );
                     Ok((None, None))
                 }
             },

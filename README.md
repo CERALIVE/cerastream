@@ -24,6 +24,19 @@ when that identity matches; a camera that merely reused the old path is unchange
 If the candidate fails, rollback restores the matching camera at its fresh node
 and accepts the corresponding explicit selection before reporting `reverted`.
 
+Engine stderr diagnostics carry journal severity prefixes when `JOURNAL_STREAM`
+matches stderr's device and inode. Errors use `<3>`, warnings use `<4>`, and
+informational lines stay unprefixed unless `<6>` is needed to protect
+priority-like message content.
+Payload bytes, including raw NUL, stay unchanged. Long UTF-8 payloads use 32 KiB
+chunks with one inserted LF at each boundary; small diagnostics remain one record.
+Stored text is checked against an unprefixed journal baseline. Forced cuts inside
+an over-budget whitespace run may change stored whitespace only; journald may
+also omit wholly whitespace records after a priority prefix. The default
+48 KiB journal line limit is supported; limits below the emitted chunk budget
+are unsupported. Terminal and stdout bytes stay unchanged. See the
+[journal severity contract](docs/agents/journal-severity.md).
+
 Schema `0.23.0` adds audio-input, track, per-input level and free-layout wire
 types [PARTIAL]. Optional audio inputs mix into up to four program tracks;
 gain, mute and delay change live without replacing the pipeline, and each input

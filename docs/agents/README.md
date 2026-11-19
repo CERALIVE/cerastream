@@ -5,6 +5,7 @@ Original text is preserved; dated qualification limits remain in force.
 
 | Original heading | Contract | Governed paths / scope |
 |---|---|---|
+| JOURNAL SEVERITY [EXISTS] | [journal-severity.md](journal-severity.md) | `crates/cerastream-core/src/journal_level.rs`, binary startup, production stderr diagnostics |
 | Preamble | [overview.md](overview.md) | `../AGENTS.md`, `engine/egress.rs`, `engine/retirement.rs` |
 | ROLE IN THE GROUP | [role-in-the-group.md](role-in-the-group.md) | ` / `, `@ceralive/cerastream`, `CERALIVE/cerastream`, `src/engine.rs`, `tests/crash_restart.rs`, `tests/e2e_stream.rs` |
 | STRUCTURE | [structure.md](structure.md) | Subsystem contract described in this section |

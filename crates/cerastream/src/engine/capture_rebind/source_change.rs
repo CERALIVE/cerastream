@@ -29,7 +29,8 @@ impl CaptureRebindCtx {
                 match SourceChanges::subscribe(&path) {
                     Ok(watch) => Some((device.id.clone(), watch)),
                     Err(error) => {
-                        eprintln!(
+                        cerastream_core::jlog!(
+                            Error,
                             "HDMI source-change subscription unavailable: device={} error={error}",
                             device.id
                         );
@@ -54,7 +55,10 @@ impl Session {
                         true
                     }
                     Err(error) => {
-                        eprintln!("HDMI source-change watch retired: device={id} error={error}");
+                        cerastream_core::jlog!(
+                            Error,
+                            "HDMI source-change watch retired: device={id} error={error}"
+                        );
                         false
                     }
                 });

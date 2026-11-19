@@ -88,7 +88,8 @@ pub fn resolve_uvc_selector(device: &DiscoveredDevice) -> Option<String> {
     let selector = resolve_under_root(Path::new(REAL_ROOT), device);
     // The tier actually taken is the only field evidence of WHICH unit was
     // opened; without it a mis-open is indistinguishable from a bad camera.
-    eprintln!(
+    crate::jlog!(
+        Info,
         "uvc selector for {}: {}",
         device.id,
         selector.as_deref().unwrap_or("<none — element default>")

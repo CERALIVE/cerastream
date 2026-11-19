@@ -120,12 +120,13 @@ impl PreviewEncodeResolution {
     /// the engine log alone — before any of it reaches an operator's screen.
     pub(crate) fn report(&self) {
         match &self.fallback {
-            Some(reason) => eprintln!(
+            Some(reason) => cerastream_core::jlog!(
+                Info,
                 "preview: hardware encode requested but unavailable ({reason:?}); \
                  the preview branch is encoding in software"
             ),
             None if self.is_hardware() => {
-                eprintln!("preview: the preview branch is encoding in hardware");
+                cerastream_core::jlog!(Info, "preview: the preview branch is encoding in hardware");
             }
             None => {}
         }

@@ -568,7 +568,7 @@ pub(super) fn mix_actuator_loop(
                 }
             };
             if let Err(error) = result {
-                eprintln!("audio mix automatic switch refused: {error}");
+                cerastream_core::jlog!(Error, "audio mix automatic switch refused: {error}");
             }
         }
     }

@@ -26,7 +26,7 @@ the workspace lint table but do not replace per-file pure-LOC accounting.
 
 Subcommands:
   count [--all|PATHS...]   report physical + pure LOC per file
-  gate  [--base REF]       PR gate: threshold + register + monotonicity
+  gate  [--base REF]       PR gate: threshold + register + journal policy
   check-register [--base]  monotonicity check only (ceiling never raised)
   unwrap-audit             reject production `.unwrap()` calls
 
@@ -37,10 +37,20 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
+
+from rust_source import test_line_numbers as test_line_numbers
+from rust_source_audits import (
+    is_excluded_path as is_excluded_path,
+    is_generated as is_generated,
+    iter_rust_files,
+    journal_violations,
+    unaudited_unwrap_lines as unaudited_unwrap_lines,
+    unwrap_violations,
+)
 
 WARN_THRESHOLD = 750
 FAIL_THRESHOLD = 1000
@@ -51,237 +61,6 @@ DEFAULT_BASE = "origin/main"
 # A file >500 physical LOC is a debt CANDIDATE (coarse net); it earns a register
 # row only if its measured PURE LOC exceeds the default FAIL gate.
 DEBT_CANDIDATE_PHYSICAL = 500
-
-
-# --------------------------------------------------------------------------- #
-# Lexer: yield only "code" characters (outside comments / strings / char       #
-# literals), each tagged with its 1-based source line. Everything a naive scan  #
-# could mistake for test code — `#[cfg(test)]` text, braces, semicolons — that  #
-# lives inside a comment or string therefore never reaches the classifier.      #
-# --------------------------------------------------------------------------- #
-def _code_chars(text: str) -> tuple[str, list[int]]:
-    chars: list[str] = []
-    lines: list[int] = []
-    i = 0
-    n = len(text)
-    line = 1
-    while i < n:
-        c = text[i]
-        if c == "\n":
-            line += 1
-            i += 1
-            continue
-        # line comment
-        if c == "/" and i + 1 < n and text[i + 1] == "/":
-            i += 2
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        # block comment (Rust block comments NEST)
-        if c == "/" and i + 1 < n and text[i + 1] == "*":
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if text[i] == "\n":
-                    line += 1
-                    i += 1
-                elif text[i] == "/" and i + 1 < n and text[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            continue
-        # string forms (raw / byte / plain)
-        adv = _try_string(text, i)
-        if adv is not None:
-            new_i, line_inc = adv
-            line += line_inc
-            i = new_i
-            continue
-        # char literal ('{', '\n', ...) vs lifetime ('a)
-        if c == "'":
-            new_i = _try_char(text, i)
-            if new_i is not None:
-                i = new_i
-                continue
-            # a lifetime/label — emit the quote as harmless code and move on
-            chars.append(c)
-            lines.append(line)
-            i += 1
-            continue
-        chars.append(c)
-        lines.append(line)
-        i += 1
-    return "".join(chars), lines
-
-
-def _try_string(text: str, i: int) -> tuple[int, int] | None:
-    """Skip a string starting at i. Returns (new_index, lines_consumed) or None."""
-    n = len(text)
-    j = i
-    # optional byte-string prefix
-    if text[j] == "b":
-        if j + 1 < n and text[j + 1] in ('"', "r"):
-            j += 1
-        else:
-            return None
-    # raw string: r"..." / r#"..."# / r##"..."## (already past optional b)
-    if j < n and text[j] == "r" and j + 1 < n and text[j + 1] in ('"', "#"):
-        j += 1
-        hashes = 0
-        while j < n and text[j] == "#":
-            hashes += 1
-            j += 1
-        if j >= n or text[j] != '"':
-            return None
-        j += 1
-        closing = '"' + "#" * hashes
-        line_inc = 0
-        while j < n:
-            if text[j] == "\n":
-                line_inc += 1
-                j += 1
-                continue
-            if text[j] == '"' and text[j : j + 1 + hashes] == closing:
-                return (j + 1 + hashes, line_inc)
-            j += 1
-        return (j, line_inc)  # unterminated — consume to EOF
-    # plain (or byte) string
-    if j < n and text[j] == '"':
-        j += 1
-        line_inc = 0
-        while j < n:
-            ch = text[j]
-            if ch == "\\":
-                if j + 1 < n and text[j + 1] == "\n":
-                    line_inc += 1
-                j += 2
-                continue
-            if ch == "\n":
-                line_inc += 1
-                j += 1
-                continue
-            if ch == '"':
-                return (j + 1, line_inc)
-            j += 1
-        return (j, line_inc)
-    return None
-
-
-def _try_char(text: str, i: int) -> int | None:
-    """Skip a char literal at i (text[i] == "'"). Returns new index or None (lifetime)."""
-    n = len(text)
-    if i + 1 < n and text[i + 1] == "\\":
-        j = i + 2
-        while j < n and text[j] not in ("'", "\n"):
-            j += 1
-        if j < n and text[j] == "'":
-            return j + 1
-        return None
-    if i + 2 < n and text[i + 2] == "'" and text[i + 1] not in ("'", "\n"):
-        return i + 3
-    return None
-
-
-# --------------------------------------------------------------------------- #
-# Classifier: which 1-based source lines are #[cfg(test)] test code.            #
-# --------------------------------------------------------------------------- #
-def _matching_bracket(code: str, open_idx: int) -> int:
-    depth = 0
-    j = open_idx
-    while j < len(code):
-        if code[j] == "[":
-            depth += 1
-        elif code[j] == "]":
-            depth -= 1
-            if depth == 0:
-                return j
-        j += 1
-    return -1
-
-
-def _is_test_only_cfg(attr: str) -> bool:
-    """True iff the attribute body compiles ONLY under `test`.
-
-    `cfg(test)` / `cfg(all(test, ...))` -> True.
-    `cfg(not(test))`, `cfg(any(test, ...))`, `cfg_attr(test, ...)`, `derive(..)` -> False.
-    """
-    s = attr.strip()
-    m = re.match(r"cfg\s*\((.*)\)\s*$", s, re.S)  # cfg( ... ) — NOT cfg_attr(
-    if not m:
-        return False
-    pred = m.group(1).replace(" ", "")
-    if "not(test)" in pred:
-        return False
-    if pred == "test":
-        return True
-    if pred.startswith("all(") and re.search(r"(^|[(,])test([),])", pred):
-        return True
-    return False
-
-
-def _item_extent(code: str, start: int) -> int:
-    """End index (inclusive) of the item beginning at `start` (after an attribute).
-
-    A block item (mod/fn/impl) ends at the `}` closing its outermost brace; a
-    statement item (use/const/type) ends at its top-level `;`. `;` inside
-    `()`/`[]` (e.g. `[u8; 4]`) does not terminate.
-    """
-    brace = bracket = paren = 0
-    opened = False
-    j = start
-    n = len(code)
-    while j < n:
-        ch = code[j]
-        if ch == "{":
-            brace += 1
-            opened = True
-        elif ch == "}":
-            brace -= 1
-            if opened and brace == 0 and bracket == 0 and paren == 0:
-                return j
-        elif ch == "[":
-            bracket += 1
-        elif ch == "]":
-            if bracket > 0:
-                bracket -= 1
-        elif ch == "(":
-            paren += 1
-        elif ch == ")":
-            if paren > 0:
-                paren -= 1
-        elif ch == ";":
-            if not opened and brace == 0 and bracket == 0 and paren == 0:
-                return j
-        j += 1
-    return n - 1
-
-
-def test_line_numbers(text: str) -> set[int]:
-    """Set of 1-based line numbers that are inside a #[cfg(test)] region."""
-    code, line_of = _code_chars(text)
-    excluded: set[int] = set()
-    i = 0
-    n = len(code)
-    while i < n:
-        if code[i] == "#" and i + 1 < n and code[i + 1] == "[":
-            close = _matching_bracket(code, i + 1)
-            if close == -1:
-                break
-            attr = code[i + 2 : close]
-            if _is_test_only_cfg(attr):
-                start_line = line_of[i]
-                end_idx = _item_extent(code, close + 1)
-                end_line = line_of[end_idx] if end_idx < len(line_of) else line_of[-1]
-                for ln in range(start_line, end_line + 1):
-                    excluded.add(ln)
-                i = end_idx + 1  # whole item consumed (nested attrs already covered)
-                continue
-        i += 1
-    return excluded
 
 
 def physical_loc(text: str) -> int:
@@ -297,16 +76,6 @@ def pure_loc(text: str) -> int:
 # --------------------------------------------------------------------------- #
 # Path / generated exclusion                                                    #
 # --------------------------------------------------------------------------- #
-def is_excluded_path(path: str) -> bool:
-    parts = path.replace("\\", "/").split("/")
-    return "tests" in parts[:-1]  # any DIRECTORY named tests (not a `tests.rs` module)
-
-
-def is_generated(text: str) -> bool:
-    header = "\n".join(text.splitlines()[:5]).lower()
-    return any(m in header for m in ("@generated", "do not edit", "auto-generated"))
-
-
 @dataclass(frozen=True)
 class Measurement:
     path: str
@@ -417,18 +186,6 @@ def repo_root() -> str:
     return out.strip() if out else os.getcwd()
 
 
-def iter_rust_files(root: str) -> list[str]:
-    found = []
-    for base in ("crates",):
-        for dirpath, _dirs, files in os.walk(os.path.join(root, base)):
-            if "target" in dirpath.split(os.sep):
-                continue
-            for f in files:
-                if f.endswith(".rs"):
-                    found.append(os.path.relpath(os.path.join(dirpath, f), root))
-    return sorted(found)
-
-
 def touched_rust_files(root: str, base: str) -> list[str]:
     out = _git(root, "diff", "--name-only", f"{base}...")
     if out is None:  # base ref unavailable (local branch w/o remote) — fall back
@@ -464,28 +221,8 @@ def cmd_count(args: argparse.Namespace) -> int:
     return 0
 
 
-def unaudited_unwrap_lines(text: str) -> list[int]:
-    test_lines = test_line_numbers(text)
-    code, code_lines = _code_chars(text)
-    return [
-        code_lines[match.start()]
-        for match in re.finditer(r"\.\s*unwrap\s*\(\s*\)", code)
-        if code_lines[match.start()] not in test_lines
-    ]
-
-
 def cmd_unwrap_audit(_args: argparse.Namespace) -> int:
-    root = repo_root()
-    violations: list[str] = []
-    for path in iter_rust_files(root):
-        full = os.path.join(root, path)
-        with open(full, encoding="utf-8") as fh:
-            text = fh.read()
-        if is_excluded_path(path) or is_generated(text):
-            continue
-        for line in unaudited_unwrap_lines(text):
-            violations.append(f"{path}:{line}: production .unwrap() is unaudited")
-
+    violations = unwrap_violations(repo_root())
     if violations:
         print("unwrap audit FAILED:", file=sys.stderr)
         for violation in violations:
@@ -506,10 +243,13 @@ def cmd_gate(args: argparse.Namespace) -> int:
     for msg in check_monotonic(root, base):
         failures.append(f"[register] {msg}")
 
-    # 2. Per-file pure-LOC gate — touched files only.
+    # 2. Journal policy covers production sources even on pushes to main.
+    failures.extend(f"[journal] {msg}" for msg in journal_violations(Path(root)))
+
+    # 3. Per-file pure-LOC gate, touched files only.
     touched = touched_rust_files(root, base)
     if not touched:
-        print(f"[gate] no touched .rs files vs {base} — nothing to gate")
+        print(f"[gate] no touched .rs files vs {base} for pure-LOC checks")
     for rel in touched:
         full = os.path.join(root, rel)
         m = measure_file(full)
@@ -569,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
     p_count.add_argument("--all", action="store_true", help="scan crates/ repo-wide")
     p_count.set_defaults(func=cmd_count)
 
-    p_gate = sub.add_parser("gate", help="PR gate (touched files + register + monotonicity)")
+    p_gate = sub.add_parser("gate", help="PR gate (pure LOC + register + journal policy)")
     p_gate.add_argument("--base", default=DEFAULT_BASE, help=f"base ref (default {DEFAULT_BASE})")
     p_gate.set_defaults(func=cmd_gate)
 

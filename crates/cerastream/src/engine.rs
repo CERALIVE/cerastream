@@ -1103,7 +1103,8 @@ impl EngineControl for Engine {
         let gap_ms = tokio::task::spawn_blocking(move || wait_switch_gap(&metrics))
             .await
             .unwrap_or(None);
-        eprintln!(
+        cerastream_core::jlog!(
+            Info,
             "switch-input -> {} gap_ms={:.2}",
             params.input_id,
             gap_ms.unwrap_or(f64::NAN)

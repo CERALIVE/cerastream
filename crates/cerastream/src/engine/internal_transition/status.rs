@@ -63,7 +63,10 @@ pub(super) fn internal_transition_failed_error(reason: &str) -> Event {
 /// internal paths must restore the persisted backend and publish Idle themselves.
 pub(super) fn publish_idle_and_restore(engine: &Engine) {
     if let Err(error) = engine.restore_persisted_audio_backend() {
-        eprintln!("audio backend restore after internal transition: {error}");
+        cerastream_core::jlog!(
+            Error,
+            "audio backend restore after internal transition: {error}"
+        );
     }
     {
         let mut inner = engine.inner.lock();

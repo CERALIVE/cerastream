@@ -89,7 +89,7 @@ pub(crate) fn mark_chunk_discontinuous(chunk: &mut [u8]) {
     if let Some(head) = chunk.get_mut(..TS_PACKET_LEN) {
         if let Ok(packet) = <&mut [u8; TS_PACKET_LEN]>::try_from(head) {
             if let Err(e) = set_discontinuity_indicator(packet) {
-                eprintln!("spool drain: discontinuity rewrite skipped: {e:?}");
+                cerastream_core::jlog!(Error, "spool drain: discontinuity rewrite skipped: {e:?}");
             }
         }
     }

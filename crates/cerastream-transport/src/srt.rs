@@ -165,9 +165,11 @@ fn set_latency_flag(
     let resolved = cfg.resolve_latency();
     set(resolved.applied)?;
     if resolved.clamped {
-        eprintln!(
+        cerastream_core::jlog!(
+            Info,
             "cerastream-transport: SRT latency {} ms exceeds receiver max; clamped to {} ms",
-            resolved.requested, resolved.applied
+            resolved.requested,
+            resolved.applied
         );
     }
     Ok(resolved.applied)
@@ -371,7 +373,10 @@ pub unsafe fn close(sock: ffi::SRTSOCKET) -> Result<(), i32> {
     if rc == 0 {
         Ok(())
     } else {
-        eprintln!("cerastream-transport: srt_close({sock}) failed (code {rc})");
+        cerastream_core::jlog!(
+            Error,
+            "cerastream-transport: srt_close({sock}) failed (code {rc})"
+        );
         Err(rc)
     }
 }

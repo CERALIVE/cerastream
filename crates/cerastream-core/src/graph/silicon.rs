@@ -64,7 +64,7 @@ pub fn software_pixel_override_enabled() -> bool {
 pub fn audit_rk3588_graph(spec: &GraphSpec) -> Result<(), GraphError> {
     if software_pixel_override_enabled() {
         OVERRIDE_WARNING.call_once(|| {
-            eprintln!("WARNING: CERASTREAM_ALLOW_SOFTWARE_PIXEL=1 bypasses the RK3588 silicon-only graph audit");
+            crate::jlog!(Warning, "WARNING: CERASTREAM_ALLOW_SOFTWARE_PIXEL=1 bypasses the RK3588 silicon-only graph audit");
         });
         return Ok(());
     }

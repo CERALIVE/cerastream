@@ -57,6 +57,7 @@ and read the contract for the subsystem you touch. This index routes every prese
 
 | Code path or task | Contract |
 |---|---|
+| Journal severity, baseline comparison and forced cuts [EXISTS] | [Journal severity](docs/agents/journal-severity.md) |
 | Build and platform prerequisites | [BUILD](docs/agents/build.md) |
 | Hardware identity detection [EXISTS] | [Identity detection](docs/adding-a-platform.md#identity-detection-exists) |
 | Static HAL layer model [PARTIAL; profiles, assembly slots, probe policy, bitrate properties and pixel-path reports delegate] | [Staged layer model](docs/adding-a-platform.md#staged-layer-model) |
@@ -93,6 +94,7 @@ and read the contract for the subsystem you touch. This index routes every prese
 | Documentation / canonical UVC naming | [DOCS DISCIPLINE (Rule A)](docs/agents/docs-discipline-rule-a.md) |
 
 ## HARD RULES
+- Journal payload bytes stay unchanged; compare storage with an unprefixed baseline. Only forced whitespace cuts and native omission of whole whitespace-only records are storage exceptions; see the journal contract above.
 - cerastream is the SOLE engine; ceracoder is retired, never a fallback.
 - UVC H.264/H.265 capture uses libuvcsrc (aliases retained); never substitute v4l2src after failure.
 - Preview-error reasons must render honest CeraUI bands; rejected-limit is a ladder event, never endless Connecting.

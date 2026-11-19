@@ -26,7 +26,7 @@ impl Maintenance {
     pub(crate) fn tick(&mut self, elapsed: Duration, runtime: &Handle) {
         while let Some(result) = self.tasks.try_join_next() {
             if let Err(error) = result {
-                eprintln!("WARN allocator-trim: worker failed: {error}");
+                cerastream_core::jlog!(Error, "WARN allocator-trim: worker failed: {error}");
             }
         }
         if !self.enabled
@@ -41,7 +41,8 @@ impl Maintenance {
         self.tasks.spawn_blocking_on(
             || {
                 let report = trim_free_pages();
-                eprintln!(
+                cerastream_core::jlog!(
+                    Info,
                     "allocator-trim: trigger=periodic released={} elapsed_us={}",
                     report.released,
                     report.elapsed.as_micros(),
