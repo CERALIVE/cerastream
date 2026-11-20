@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 use std::process::{ChildStdout, Command};
 use std::sync::mpsc::{self, Receiver};
-use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use serde_json::Value;
 
-use super::session::BUDGET;
+use super::session::{reader_task, BUDGET};
 
 pub struct Graph {
     events: Receiver<Result<Value, serde_json::Error>>,
@@ -26,9 +25,9 @@ impl Drivers {
 }
 
 impl Graph {
-    pub fn observe(stdout: ChildStdout) -> (Self, JoinHandle<()>) {
+    pub fn observe(stdout: ChildStdout) -> (Self, Receiver<()>) {
         let (send, events) = mpsc::channel();
-        let reader = thread::spawn(move || {
+        let reader = reader_task(move || {
             for event in serde_json::Deserializer::from_reader(stdout).into_iter::<Value>() {
                 if send.send(event).is_err() {
                     break;
@@ -47,9 +46,17 @@ impl Graph {
     fn wait(&mut self, label: &str, ready: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + BUDGET;
         while !ready(self) {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label} event deadline {BUDGET:?} expired; nodes={:?}",
+                        self.nodes()
+                    )
+                });
             let event = self
                 .events
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .recv_timeout(remaining)
                 .unwrap_or_else(|e| panic!("{label} event deadline: {e}; nodes={:?}", self.nodes()))
                 .expect("valid pw-dump JSON while waiting for a graph event");
             for object in event.as_array().expect("pw-dump array") {
@@ -63,9 +70,9 @@ impl Graph {
         }
     }
 
-    pub fn wait_ready(&mut self) {
+    pub fn wait_ready(&mut self, source: &str) {
         self.wait("source appeared and policy registered", |graph| {
-            graph.node("cerastream-test-source").is_some()
+            graph.node(source).is_some()
                 && graph.objects.values().any(|object| {
                     object["info"]["props"]["application.name"]
                         .as_str()
@@ -135,7 +142,7 @@ impl Graph {
     }
 }
 
-fn driver_ids(text: &str, source_id: u64, stream_id: u64) -> (u64, u64) {
+pub(super) fn driver_ids(text: &str, source_id: u64, stream_id: u64) -> (u64, u64) {
     let mut driver = None;
     let mut source = None;
     let mut stream = None;
@@ -168,25 +175,5 @@ fn merge(target: &mut Value, update: &Value) {
         }
     } else {
         *target = update.clone();
-    }
-}
-
-#[test]
-fn pw_top_parses_sync_and_async_followers_in_the_final_snapshot() {
-    let creating = "C 27 0 Dummy-Driver\nC 29 0 source\nC 46 0 stream\n";
-    for (snapshot, expected) in [
-        (
-            "R 29 1024 source\nR 46 0 = stream\nS 27 0 Dummy-Driver\n",
-            (29, 29),
-        ),
-        (
-            "R 27 1024 Dummy-Driver\nR 29 0 + source\nR 46 0 = stream\n",
-            (27, 27),
-        ),
-    ] {
-        assert_eq!(
-            driver_ids(&format!("{creating}{snapshot}"), 29, 46),
-            expected
-        );
     }
 }
