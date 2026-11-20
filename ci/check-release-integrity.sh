@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  ci/check-release-integrity.sh source <event-ref> <event-sha> <canonical-ref>
+  ci/check-release-integrity.sh source <event-ref> <event-sha> <canonical-ref> [<approved-sha>]
   ci/check-release-integrity.sh tag <tag> <expected-sha>
   ci/check-release-integrity.sh version <binary> <expected-version> <expected-sha>
   ci/check-release-integrity.sh policy <owner/repository>
@@ -36,10 +36,11 @@ canonical_commit_sha() {
 }
 
 check_source() {
-  (($# == 3)) || usage
+  (($# == 3 || $# == 4)) || usage
   local event_ref="$1"
   local event_sha="$2"
   local canonical_ref="$3"
+  local approved_sha="${4:-}"
   local head_sha
   local dispatched_sha
 
@@ -48,6 +49,12 @@ check_source() {
 
   head_sha="$(commit_sha HEAD)"
   dispatched_sha="$(canonical_commit_sha "$event_sha")"
+  if [[ -n "$approved_sha" ]]; then
+    [[ "$approved_sha" =~ ^[0-9a-f]{40}$ ]] ||
+      die "approved SHA must be a canonical 40-character lowercase commit SHA, got '${approved_sha}'"
+    [[ "$approved_sha" == "$dispatched_sha" ]] ||
+      die "release commit ${dispatched_sha} is not the approved ${approved_sha}"
+  fi
   [[ "$head_sha" == "$dispatched_sha" ]] ||
     die "checkout HEAD ${head_sha} does not equal dispatched SHA ${dispatched_sha}"
 

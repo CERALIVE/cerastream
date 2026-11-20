@@ -62,12 +62,24 @@ before/after in the local run ledger).
 Config lives in [`.config/nextest.toml`](../../.config/nextest.toml): the timing-sensitive
 engine-lifecycle soaks (`e2e_stream`, `store_and_forward`, `crash_restart`,
 `concurrent_start`, `notify_integration`) are pinned to a single-threaded
-`serial-integration` test-group and retried under CI load. The real-host-audio
-binaries (`restart_completeness`, which starts the real engine monitor, and
-`meter_sidecar_live`, which opens a capture PCM directly) share that group because
-ALSA provider probes omit a PCM while another process owns it; these binaries keep
-the profile default of zero retries. Everything else runs parallel. The run set is
-identical to `cargo test --all` (1081 tests, 1078 run / 3 ignored). `cargo test --all`
+`serial-integration` test-group and retried under CI load. `meter_sidecar_live`
+shares the group because ALSA provider probes can omit an owned PCM.
+`restart_completeness` also stays in the serial group, with zero retries, but
+gives its engines a private GStreamer registry and an isolated PipeWire runtime.
+With `CERASTREAM_RUN_REAL_PIPEWIRE=required` and the fixture tools and provider
+installed, it compares the exact `cs-silent` ID across restart. Otherwise it
+runs the same checks against an empty runtime, not the desktop daemon.
+The restart test waits for the SRT receiver's PLAYING message before booting
+the replacement, queues the READY snapshot and START together, then samples
+again after STOP. On the private graph it subscribes to device events before
+adding a temporary source with `pw-cli`, checks the exact augmented registry,
+and waits for the committed removal before comparing to READY. The empty
+runtime has no source producer; it requires completed initial enumeration or
+an unavailable monitor before comparing the empty lists. `pw-cli` is part of
+the fixture prerequisites because the test uses it to observe committed
+registry changes after STOP. The Linux integration harnesses use pidfds to
+bound child exit waits, with a bounded SIGKILL/reap path if pidfd setup fails.
+Everything else runs parallel. The run set matches `cargo test --all`, which
 is kept as the documented fallback runner — install
 nextest with `cargo install cargo-nextest --locked` (or `cargo binstall
 cargo-nextest`). nextest does **not** run doctests, so `cargo test --doc --all`

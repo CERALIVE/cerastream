@@ -34,6 +34,10 @@ on:
         required: false
         type: boolean
         default: true
+      approved_sha:
+        description: "Full commit SHA approved for this release (optional)"
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-release-cache-serialized
@@ -60,11 +64,12 @@ jobs:
         env:
           EVENT_REF: ${{ github.ref }}
           EVENT_SHA: ${{ github.sha }}
+          APPROVED_SHA: ${{ inputs.approved_sha }}
         run: |
           set -euo pipefail
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           source_sha="$(bash ci/check-release-integrity.sh source \
-            "${EVENT_REF}" "${EVENT_SHA}" origin/main)"
+            "${EVENT_REF}" "${EVENT_SHA}" origin/main "${APPROVED_SHA}")"
           printf 'source_sha=%s\n' "${source_sha}" >> "${GITHUB_OUTPUT}"
           printf 'Validated release source: %s\n' "${source_sha}"
 
@@ -156,9 +161,11 @@ jobs:
             exit 1
           fi
 
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "base_version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=${VERSION}"
+            echo "base_version=${BASE_VERSION}"
+            echo "channel=${CHANNEL}"
+          } >> "$GITHUB_OUTPUT"
           echo "Version: ${VERSION} (Channel: ${CHANNEL})"
 
   cache-maintenance:

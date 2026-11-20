@@ -45,6 +45,9 @@ should have stopped publication.
 any version calculation or build work:
 
 - the dispatch ref must be exactly `refs/heads/main`;
+- when supplied, `approved_sha` must be the full, lowercase 40-character
+  owner-approved commit SHA and match the event SHA. Pass it on owner-approved
+  releases; leaving it empty preserves the existing canonical-source checks;
 - the checked-out `HEAD` must equal the event SHA;
 - that SHA must still be an ancestor of the fetched `origin/main` so a queued run
   remains valid if `main` advances after dispatch;

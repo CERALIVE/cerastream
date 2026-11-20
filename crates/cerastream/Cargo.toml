@@ -79,6 +79,9 @@ serde_json = "1"
 parking_lot = "0.12"
 libc = "0.2"
 cerastream-core.workspace = true
+# Process-exit notification, signaling, and tool access for the Linux test harnesses.
+# `net` is for the `MSG_TRUNC` notify-socket reads in `tests/common/mod.rs`.
+rustix = { version = "1.1.6", features = ["event", "fs", "net", "process"] }
 
 [lints]
 workspace = true

@@ -6,15 +6,17 @@
 #![allow(dead_code)]
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::UdpSocket;
+use std::io::{BufRead, BufReader, IoSliceMut, Read, Write};
+use std::net::{Shutdown, UdpSocket};
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::io::Errno;
+use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvFlags};
 use serde_json::{json, Value};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_cerastream");
@@ -119,32 +121,65 @@ impl NotifySocket {
         let path = dir.join("notify.sock");
         let _ = std::fs::remove_file(&path);
         let sock = UnixDatagram::bind(&path).expect("bind notify socket");
-        sock.set_read_timeout(Some(Duration::from_millis(250)))
-            .expect("set notify read timeout");
         Self { sock, path }
     }
 
-    /// Read datagrams until one contains `needle` or `budget` elapses.
-    pub fn wait_for(&self, needle: &str, budget: Duration) -> bool {
+    /// Read datagrams until one contains the exact `field` or `budget` elapses.
+    ///
+    /// `sd_notify` assignments are newline-delimited, and a datagram that does not
+    /// fit this buffer is one no engine can legitimately send, so an over-length
+    /// datagram fails loudly instead of being scanned as a partial one.
+    pub fn wait_for(&self, field: &str, budget: Duration) -> bool {
+        const MAX_DATAGRAM: usize = 4096;
         let deadline = Instant::now() + budget;
-        let mut buf = [0u8; 256];
-        while Instant::now() < deadline {
-            match self.sock.recv(&mut buf) {
-                Ok(n) => {
-                    if String::from_utf8_lossy(&buf[..n]).contains(needle) {
+        let mut buf = [0u8; MAX_DATAGRAM];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            self.sock
+                .set_read_timeout(Some(remaining))
+                .expect("set notify read deadline");
+            // `MSG_TRUNC` reports the datagram's real length, so this check is exact.
+            let received = recvmsg(
+                &self.sock,
+                &mut [IoSliceMut::new(&mut buf)],
+                &mut RecvAncillaryBuffer::default(),
+                RecvFlags::TRUNC,
+            );
+            match received {
+                Ok(msg) => {
+                    assert!(
+                        msg.bytes <= MAX_DATAGRAM,
+                        "notify datagram of {} bytes does not fit the {}-byte receive buffer",
+                        msg.bytes,
+                        MAX_DATAGRAM
+                    );
+                    if buf[..msg.bytes]
+                        .split(|&byte| byte == b'\n')
+                        .any(|candidate| candidate == field.as_bytes())
+                    {
                         return true;
                     }
                 }
-                Err(_) => continue,
+                Err(Errno::INTR) => continue,
+                Err(Errno::AGAIN | Errno::TIMEDOUT) => return false,
+                Err(e) => panic!("receive {field} on notify socket: {e}"),
             }
         }
-        false
     }
 }
 
 /// Spawn `cerastream run --config <cfg>` with control.sock under `dir`, stderr
 /// captured to `dir/engine.log`, and a fast watchdog cadence for tests.
 pub fn spawn_engine(dir: &TestDir, config: &Path, notify: Option<&NotifySocket>) -> Child {
+    engine_command(dir, config, notify)
+        .spawn()
+        .expect("spawn cerastream run")
+}
+
+pub fn engine_command(dir: &TestDir, config: &Path, notify: Option<&NotifySocket>) -> Command {
     let log = File::create(dir.join("engine.log")).expect("create engine log");
     let mut cmd = Command::new(BIN);
     cmd.arg("run")
@@ -160,7 +195,7 @@ pub fn spawn_engine(dir: &TestDir, config: &Path, notify: Option<&NotifySocket>)
     } else {
         cmd.env_remove("NOTIFY_SOCKET");
     }
-    cmd.spawn().expect("spawn cerastream run")
+    cmd
 }
 
 pub fn control_socket(dir: &TestDir) -> PathBuf {
@@ -232,16 +267,34 @@ pub fn wait_with_timeout(child: &mut Child, budget: Duration) -> Option<i32> {
 
 /// A blocking JSON-RPC/NDJSON client over `control.sock`. A reader thread splits
 /// inbound lines into replies (matched by id) and events (collected in order).
+const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct IpcClient {
     write: UnixStream,
-    state: Arc<Mutex<RpcState>>,
+    inbox: Arc<RpcInbox>,
     next_id: i64,
+}
+
+#[derive(Default)]
+struct RpcInbox {
+    state: Mutex<RpcState>,
+    received: Condvar,
 }
 
 #[derive(Default)]
 struct RpcState {
     replies: Vec<Value>,
     events: Vec<Value>,
+    closed: bool,
+}
+
+impl Drop for IpcClient {
+    fn drop(&mut self) {
+        // Wake the reader even if the engine keeps accepting other clients.
+        if let Err(e) = self.write.shutdown(Shutdown::Both) {
+            eprintln!("close IPC client: {e}");
+        }
+    }
 }
 
 impl IpcClient {
@@ -258,9 +311,19 @@ impl IpcClient {
                 }
             }
         };
+        Self::from_stream(stream)
+    }
+
+    /// The listener is already bound when the engine signals READY.
+    pub fn connect_ready(path: &Path) -> std::io::Result<Self> {
+        Self::from_stream(UnixStream::connect(path)?)
+    }
+
+    fn from_stream(stream: UnixStream) -> std::io::Result<Self> {
+        stream.set_write_timeout(Some(RPC_TIMEOUT))?;
         let read_half = stream.try_clone()?;
-        let state = Arc::new(Mutex::new(RpcState::default()));
-        let reader_state = Arc::clone(&state);
+        let inbox = Arc::new(RpcInbox::default());
+        let reader_inbox = Arc::clone(&inbox);
         thread::spawn(move || {
             let mut reader = BufReader::new(read_half);
             let mut line = String::new();
@@ -270,7 +333,7 @@ impl IpcClient {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         if let Ok(msg) = serde_json::from_str::<Value>(line.trim()) {
-                            let mut s = reader_state.lock().unwrap();
+                            let mut s = reader_inbox.state.lock().expect("lock IPC inbox");
                             if msg.get("method").and_then(Value::as_str) == Some("event") {
                                 if let Some(p) = msg.get("params") {
                                     s.events.push(p.clone());
@@ -278,20 +341,29 @@ impl IpcClient {
                             } else {
                                 s.replies.push(msg);
                             }
+                            reader_inbox.received.notify_one();
                         }
                     }
                 }
             }
+            reader_inbox.state.lock().expect("close IPC inbox").closed = true;
+            reader_inbox.received.notify_one();
         });
         Ok(Self {
             write: stream,
-            state,
+            inbox,
             next_id: 0,
         })
     }
 
     /// Send a request and block for its reply (matched by id).
     pub fn call(&mut self, method: &str, params: Option<Value>) -> Value {
+        let id = self.send(method, params);
+        self.reply(id, method)
+    }
+
+    /// Queue an RPC without waiting for its reply.
+    pub fn send(&mut self, method: &str, params: Option<Value>) -> i64 {
         self.next_id += 1;
         let id = self.next_id;
         let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
@@ -303,25 +375,39 @@ impl IpcClient {
             .write_all(line.as_bytes())
             .expect("write request");
         self.write.flush().expect("flush request");
+        id
+    }
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            {
-                let s = self.state.lock().unwrap();
-                if let Some(reply) = s
-                    .replies
-                    .iter()
-                    .find(|r| r.get("id").and_then(Value::as_i64) == Some(id))
-                {
-                    return reply.clone();
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for reply to {method}"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+    pub fn reply(&self, id: i64, method: &str) -> Value {
+        let matches = |r: &Value| r.get("id").and_then(Value::as_i64) == Some(id);
+        let mut state = self.wait_inbox(RPC_TIMEOUT, |s| s.replies.iter().any(matches));
+        let index = state.replies.iter().position(matches).unwrap_or_else(|| {
+            panic!(
+                "no reply to {method} (id={id}) within {RPC_TIMEOUT:?}; peer closed={}",
+                state.closed
+            )
+        });
+        state.replies.swap_remove(index)
+    }
+
+    pub fn wait_event(&self, budget: Duration, matches: impl Fn(&Value) -> bool) -> bool {
+        self.wait_inbox(budget, |s| s.events.iter().any(&matches))
+            .events
+            .iter()
+            .any(matches)
+    }
+
+    fn wait_inbox(
+        &self,
+        budget: Duration,
+        ready: impl Fn(&RpcState) -> bool,
+    ) -> MutexGuard<'_, RpcState> {
+        let state = self.inbox.state.lock().expect("lock IPC inbox");
+        self.inbox
+            .received
+            .wait_timeout_while(state, budget, |s| !s.closed && !ready(s))
+            .expect("wait for IPC inbox")
+            .0
     }
 
     pub fn hello(&mut self) -> Value {
@@ -337,7 +423,8 @@ impl IpcClient {
 
     /// A snapshot of the event `type` strings observed so far, in order.
     pub fn event_types(&self) -> Vec<String> {
-        self.state
+        self.inbox
+            .state
             .lock()
             .unwrap()
             .events
@@ -347,7 +434,7 @@ impl IpcClient {
     }
 
     pub fn events(&self) -> Vec<Value> {
-        self.state.lock().unwrap().events.clone()
+        self.inbox.state.lock().unwrap().events.clone()
     }
 }
 

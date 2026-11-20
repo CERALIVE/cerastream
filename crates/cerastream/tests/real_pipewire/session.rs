@@ -1,60 +1,103 @@
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rustix::fs::{accessat, Access, AtFlags, CWD};
+use rustix::process::Signal;
+
+use super::child::OwnedChild;
 use super::graph::Graph;
 
 pub const BUDGET: Duration = Duration::from_secs(8);
+const READER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const PRIVATE_TEST_TIMEOUT: Duration = Duration::from_secs(100);
+pub const WIREPLUMBER_CONFIG: &str = "/usr/share/wireplumber/wireplumber.conf";
+pub const RESTART_SOURCE: &str = "cs-silent";
 
-pub struct Process {
-    child: Child,
-    label: String,
-    readers: Vec<JoinHandle<()>>,
-    reaped: bool,
+#[derive(Clone, Copy)]
+pub enum Fixture {
+    Clock { source_group: bool },
+    Restart,
+}
+
+impl Fixture {
+    fn source(self) -> &'static str {
+        match self {
+            Self::Clock { .. } => "cerastream-test-source",
+            Self::Restart => RESTART_SOURCE,
+        }
+    }
+
+    pub fn remote(self) -> &'static str {
+        match self {
+            Self::Clock { .. } => "pipewire-0",
+            Self::Restart => "sidecar-test",
+        }
+    }
+
+    fn missing_tool(self, path: &OsStr) -> Option<&'static str> {
+        let tools: &[&str] = match self {
+            Self::Clock { .. } => &[
+                "pipewire",
+                "wireplumber",
+                "pw-dump",
+                "pw-top",
+                "inotifywait",
+                "timeout",
+            ],
+            Self::Restart => &[
+                "pipewire",
+                "wireplumber",
+                "pw-dump",
+                "pw-cli",
+                "inotifywait",
+                "timeout",
+            ],
+        };
+        tools.iter().copied().find(|tool| {
+            !std::env::split_paths(path).any(|directory| {
+                let candidate = directory.join(tool);
+                candidate.is_file()
+                    && accessat(CWD, &candidate, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+            })
+        })
+    }
+
+    pub fn restart_available(path: &OsStr, wireplumber_config: &Path) -> bool {
+        Self::Restart.missing_tool(path).is_none() && wireplumber_config.is_file()
+    }
+}
+
+struct Process {
+    child: OwnedChild,
+    label: &'static str,
+    readers: Vec<(&'static str, Receiver<()>)>,
 }
 
 impl Process {
-    fn new(label: &str, command: &mut Command) -> Self {
+    fn new(label: &'static str, command: &mut Command) -> Self {
         Self {
-            child: command
-                .spawn()
-                .unwrap_or_else(|e| panic!("start {label}: {e}")),
-            label: label.into(),
+            child: OwnedChild::spawn(label, command),
+            label,
             readers: Vec::new(),
-            reaped: false,
         }
     }
 
-    fn stop(&mut self) -> std::io::Result<()> {
-        if self.reaped {
-            return Ok(());
-        }
-        if self.child.try_wait()?.is_none() {
-            self.child.kill()?;
-        }
-        let status = self.child.wait()?;
-        self.reaped = true;
-        for reader in self.readers.drain(..) {
-            reader.join().expect("observer reader");
-        }
-        println!(
-            "CLEANUP {} pid={} reaped status={status}",
-            self.label,
-            self.child.id()
-        );
-        Ok(())
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        if let Err(error) = self.stop() {
-            eprintln!("CLEANUP FAILED {}: {error}", self.label);
+    fn stop(self) {
+        self.child.stop(Signal::KILL);
+        let deadline = Instant::now() + READER_EXIT_TIMEOUT;
+        for (stream, done) in self.readers {
+            done.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|e| panic!(
+                    "{} {stream} reader did not complete after child was killed and reaped (deadline {READER_EXIT_TIMEOUT:?}): {e}",
+                    self.label
+                ));
         }
     }
 }
@@ -64,9 +107,18 @@ pub struct Session {
     processes: Vec<Process>,
 }
 
-fn lines(input: impl Read + Send + 'static) -> (Receiver<String>, JoinHandle<()>) {
+pub(super) fn reader_task(read: impl FnOnce() + Send + 'static) -> Receiver<()> {
+    let (done, completed) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        read();
+        let _ = done.send(());
+    });
+    completed
+}
+
+fn lines(input: impl Read + Send + 'static) -> (Receiver<String>, Receiver<()>) {
     let (send, receive) = mpsc::channel();
-    let reader = thread::spawn(move || {
+    let reader = reader_task(move || {
         for line in BufReader::new(input).lines() {
             if send.send(line.expect("event line")).is_err() {
                 break;
@@ -76,8 +128,23 @@ fn lines(input: impl Read + Send + 'static) -> (Receiver<String>, JoinHandle<()>
     (receive, reader)
 }
 
+fn await_line(events: &Receiver<String>, label: &str, matches: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + BUDGET;
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_else(|| panic!("{label} deadline {BUDGET:?} expired"));
+        let event = events
+            .recv_timeout(remaining)
+            .unwrap_or_else(|e| panic!("{label} deadline {BUDGET:?}: {e}"));
+        if matches(&event) {
+            return;
+        }
+    }
+}
+
 impl Session {
-    fn start() -> Self {
+    fn start(fixture: Fixture) -> Self {
         let runtime = std::env::var("PIPEWIRE_RUNTIME_DIR").unwrap();
         let mut watch = Process::new(
             "socket watcher",
@@ -86,61 +153,60 @@ impl Session {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
         );
-        let (ready, reader) = lines(watch.child.stderr.take().unwrap());
-        watch.readers.push(reader);
-        loop {
-            if ready
-                .recv_timeout(BUDGET)
-                .expect("inotify subscription")
-                .contains("Watches established")
-            {
-                break;
-            }
-        }
-        let (created, reader) = lines(watch.child.stdout.take().unwrap());
-        watch.readers.push(reader);
+        let (ready, reader) = lines(watch.child.child_mut().stderr.take().unwrap());
+        watch.readers.push(("stderr", reader));
+        await_line(&ready, "inotify subscription", |line| {
+            line.contains("Watches established")
+        });
+        let (created, reader) = lines(watch.child.child_mut().stdout.take().unwrap());
+        watch.readers.push(("stdout", reader));
         let mut processes = vec![watch];
-        processes.push(Self::spawn("pipewire", &[]));
-        loop {
-            if created
-                .recv_timeout(BUDGET)
-                .expect("private socket appeared")
-                == "pipewire-0"
-            {
-                break;
-            }
+        let config_dir = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+        let mut daemon = Self::command("pipewire", &[]);
+        if matches!(fixture, Fixture::Restart) {
+            // The standalone fixture needs no vendor or machine drop-ins.
+            daemon
+                .env("PIPEWIRE_CONFIG_DIR", config_dir.join("pipewire"))
+                .env("PIPEWIRE_CORE", fixture.remote());
         }
+        processes.push(Process::new("pipewire", &mut daemon));
+        await_line(&created, "private PipeWire socket creation", |line| {
+            line == fixture.remote()
+        });
         let mut observer = Self::spawn("pw-dump", &["-m", "-N"]);
-        let (graph, reader) = Graph::observe(observer.child.stdout.take().unwrap());
-        observer.readers.push(reader);
+        let (graph, reader) = Graph::observe(observer.child.child_mut().stdout.take().unwrap());
+        observer.readers.push(("JSON", reader));
         processes.push(observer);
+        // The engine's idle meter needs policy to link its stream to the source.
         processes.push(Self::spawn(
             "wireplumber",
             &["--profile", "cerastream-test"],
         ));
         let mut session = Self { graph, processes };
-        session.graph.wait_ready();
+        session.graph.wait_ready(fixture.source());
         session
     }
 
-    fn spawn(label: &str, args: &[&str]) -> Process {
+    fn spawn(label: &'static str, args: &[&str]) -> Process {
+        Process::new(label, &mut Self::command(label, args))
+    }
+
+    fn command(label: &str, args: &[&str]) -> Command {
         let log =
             PathBuf::from(std::env::var("XDG_STATE_HOME").unwrap()).join(format!("{label}.log"));
-        Process::new(
-            label,
-            Command::new(label)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(File::create(log).unwrap()),
-        )
+        let mut command = Command::new(label);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(File::create(log).unwrap());
+        command
     }
 
     fn finish(&mut self) {
-        for process in self.processes.iter_mut().rev() {
-            process.stop().expect("reap isolated process");
+        while let Some(process) = self.processes.pop() {
+            process.stop();
         }
-        self.processes.clear();
     }
 }
 
@@ -154,35 +220,19 @@ impl Drop for TestDir {
     }
 }
 
-pub fn run(name: &str, source_group: bool, body: impl FnOnce(&mut Session)) {
+pub fn run(name: &str, fixture: Fixture, body: impl FnOnce(&mut Session)) {
     if std::env::var("CERASTREAM_RUN_REAL_PIPEWIRE").as_deref() != Ok("required") {
         eprintln!("SKIP {name}: set CERASTREAM_RUN_REAL_PIPEWIRE=required");
         return;
     }
     if std::env::var("CERASTREAM_PIPEWIRE_CHILD").as_deref() == Ok(name) {
-        let mut session = Session::start();
+        let mut session = Session::start(fixture);
         body(&mut session);
         session.finish();
         return;
     }
-    for tool in [
-        "pipewire",
-        "wireplumber",
-        "pw-dump",
-        "pw-top",
-        "inotifywait",
-        "timeout",
-    ] {
-        let present =
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|directory| {
-                fs::metadata(directory.join(tool)).is_ok_and(|metadata| {
-                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-                })
-            });
-        assert!(
-            present,
-            "required tool {tool} missing or not executable on PATH"
-        );
+    if let Some(tool) = fixture.missing_tool(&std::env::var_os("PATH").unwrap_or_default()) {
+        panic!("required tool {tool} missing or not executable on PATH");
     }
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -199,69 +249,25 @@ pub fn run(name: &str, source_group: bool, body: impl FnOnce(&mut Session)) {
     ] {
         fs::create_dir_all(root.0.join(path)).unwrap();
     }
-    fs::copy(
-        "/usr/share/pipewire/pipewire.conf",
-        root.0.join("config/pipewire/pipewire.conf"),
-    )
-    .unwrap();
-    fs::copy(
-        "/usr/share/wireplumber/wireplumber.conf",
-        root.0.join("config/wireplumber/wireplumber.conf"),
-    )
-    .unwrap();
-    let rule = if source_group {
-        "node.group = pipewire.dummy\npriority.driver = 0"
-    } else {
-        ""
-    };
-    fs::write(
-        root.0
-            .join("config/pipewire/pipewire.conf.d/90-test-source.conf"),
-        format!(
-            r#"
-context.objects = [
-  {{ factory = adapter
-     args = {{
-       factory.name = support.null-audio-sink
-       node.name = cerastream-test-source
-       media.class = Audio/Source/Virtual
-       audio.position = [ FL FR ]
-       node.driver = true
-       priority.driver = 2000
-       {rule}
-     }}
-  }}
-]
-"#
-        ),
-    )
-    .unwrap();
-    fs::write(
-        root.0
-            .join("config/wireplumber/wireplumber.conf.d/90-test-policy.conf"),
-        r#"
-wireplumber.profiles = {
-  cerastream-test = {
-    inherits = [ policy ]
-    support.dbus = disabled
-    support.system-dbus = disabled
-    hardware.audio = disabled
-    hardware.bluetooth = disabled
-    hardware.video-capture = disabled
-  }
-}
-"#,
-    )
-    .unwrap();
+    match fixture {
+        Fixture::Clock { source_group } => configure_clock(&root.0, source_group),
+        Fixture::Restart => fs::write(
+            root.0.join("config/pipewire/pipewire.conf"),
+            include_str!("../../../../tests/fixtures/pipewire-sidecar.conf"),
+        )
+        .expect("write private cs-silent graph"),
+    }
+    configure_policy(&root.0);
     let mut command = Command::new("timeout");
     command
-        .args(["--signal=KILL", "100"])
+        .args(["--signal=KILL", "--verbose"])
+        .arg(PRIVATE_TEST_TIMEOUT.as_secs().to_string())
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env("CERASTREAM_PIPEWIRE_CHILD", name)
         .env("PIPEWIRE_RUNTIME_DIR", root.0.join("runtime"))
         .env("XDG_RUNTIME_DIR", root.0.join("runtime"))
-        .env("PIPEWIRE_REMOTE", "pipewire-0")
+        .env("PIPEWIRE_REMOTE", fixture.remote())
         .env("XDG_CONFIG_HOME", root.0.join("config"))
         .env("XDG_CONFIG_DIRS", root.0.join("config"))
         .env("XDG_STATE_HOME", root.0.join("state"))
@@ -283,13 +289,68 @@ wireplumber.profiles = {
     ] {
         command.env_remove(key);
     }
-    let output = command.output().expect("bounded private test process");
-    print!("{}", String::from_utf8_lossy(&output.stdout));
-    eprint!("{}", String::from_utf8_lossy(&output.stderr));
-    println!("PRIVATE_TEST_EXIT {name}: {}", output.status);
+    let status = command.status().expect("launch supervised private test");
+    println!("PRIVATE_TEST_EXIT {name}: {status}");
     assert!(
-        output.status.success(),
-        "private characterization {name} failed: {}",
-        output.status
+        status.success(),
+        "private test {name} failed (process-group deadline {PRIVATE_TEST_TIMEOUT:?}): {status}"
     );
+}
+
+fn configure_clock(root: &Path, source_group: bool) {
+    fs::copy(
+        "/usr/share/pipewire/pipewire.conf",
+        root.join("config/pipewire/pipewire.conf"),
+    )
+    .unwrap();
+    let rule = if source_group {
+        "node.group = pipewire.dummy\npriority.driver = 0"
+    } else {
+        ""
+    };
+    fs::write(
+        root.join("config/pipewire/pipewire.conf.d/90-test-source.conf"),
+        format!(
+            r#"
+context.objects = [
+  {{ factory = adapter
+     args = {{
+       factory.name = support.null-audio-sink
+       node.name = cerastream-test-source
+       media.class = Audio/Source/Virtual
+       audio.position = [ FL FR ]
+       node.driver = true
+       priority.driver = 2000
+       {rule}
+     }}
+  }}
+]
+"#
+        ),
+    )
+    .unwrap();
+}
+
+fn configure_policy(root: &Path) {
+    fs::copy(
+        WIREPLUMBER_CONFIG,
+        root.join("config/wireplumber/wireplumber.conf"),
+    )
+    .expect("copy WirePlumber configuration for the private graph");
+    fs::write(
+        root.join("config/wireplumber/wireplumber.conf.d/90-test-policy.conf"),
+        r#"
+wireplumber.profiles = {
+  cerastream-test = {
+    inherits = [ policy ]
+    support.dbus = disabled
+    support.system-dbus = disabled
+    hardware.audio = disabled
+    hardware.bluetooth = disabled
+    hardware.video-capture = disabled
+  }
+}
+"#,
+    )
+    .unwrap();
 }

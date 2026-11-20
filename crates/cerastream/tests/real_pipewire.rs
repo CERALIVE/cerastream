@@ -1,8 +1,12 @@
 //! Opt-in characterization; every daemon and GStreamer connection is private.
 //! See docs/notes/audio-clock-characterization.md for prerequisites and verdicts.
 
+#![cfg(target_os = "linux")]
+
 #[path = "../src/engine/audio_bridge.rs"]
 mod audio_bridge;
+#[path = "common/child.rs"]
+mod child;
 #[path = "../src/engine/encode/elements.rs"]
 mod encode;
 #[path = "real_pipewire/graph.rs"]
@@ -10,7 +14,7 @@ mod graph;
 #[path = "real_pipewire/handover.rs"]
 mod handover;
 #[path = "real_pipewire/session.rs"]
-mod session;
+pub mod session;
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -21,25 +25,54 @@ use cerastream_core::preview::meter_sidecar::build_meter_sidecar_spec_with_backe
 use cerastream_core::sources::spec::audio_capture_source;
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use session::Fixture;
+
+#[test]
+fn pw_top_parses_sync_and_async_followers_in_the_final_snapshot() {
+    let creating = "C 27 0 Dummy-Driver\nC 29 0 source\nC 46 0 stream\n";
+    for (snapshot, expected) in [
+        (
+            "R 29 1024 source\nR 46 0 = stream\nS 27 0 Dummy-Driver\n",
+            (29, 29),
+        ),
+        (
+            "R 27 1024 Dummy-Driver\nR 29 0 + source\nR 46 0 = stream\n",
+            (27, 27),
+        ),
+    ] {
+        assert_eq!(
+            graph::driver_ids(&format!("{creating}{snapshot}"), 29, 46),
+            expected
+        );
+    }
+}
 
 #[test]
 fn c1_virtual_capture_drives_the_stream() {
-    session::run("c1_virtual_capture_drives_the_stream", false, |session| {
-        let pipeline = capture();
-        session.graph.wait_running();
-        let drivers = session.graph.drivers();
-        println!("C1 PASS: {drivers:?}");
-        assert_eq!(drivers.source, "cerastream-test-source");
-        assert_eq!(drivers.stream, "cerastream-test-source");
-        drop(pipeline);
-    });
+    session::run(
+        "c1_virtual_capture_drives_the_stream",
+        Fixture::Clock {
+            source_group: false,
+        },
+        |session| {
+            let pipeline = capture();
+            session.graph.wait_running();
+            let drivers = session.graph.drivers();
+            println!("C1 PASS: {drivers:?}");
+            assert_eq!(drivers.source, "cerastream-test-source");
+            assert_eq!(drivers.stream, "cerastream-test-source");
+            drop(pipeline);
+        },
+    );
 }
 
 #[test]
 fn c2_stream_group_moves_both_nodes_to_dummy() {
     session::run(
         "c2_stream_group_moves_both_nodes_to_dummy",
-        false,
+        Fixture::Clock {
+            source_group: false,
+        },
         |session| {
             let (capture, program, delivered_age) = engine_capture();
             capture.play();
@@ -67,7 +100,9 @@ fn c2_stream_group_moves_both_nodes_to_dummy() {
 fn c3_delayed_program_receives_one_second_old_audio() {
     session::run(
         "c3_delayed_program_receives_one_second_old_audio",
-        false,
+        Fixture::Clock {
+            source_group: false,
+        },
         |_| handover::characterize(),
     );
 }
@@ -76,7 +111,9 @@ fn c3_delayed_program_receives_one_second_old_audio() {
 fn engine_meter_capture_follows_dummy_driver() {
     session::run(
         "engine_meter_capture_follows_dummy_driver",
-        false,
+        Fixture::Clock {
+            source_group: false,
+        },
         |session| {
             gst::init().expect("GStreamer");
             let spec = build_meter_sidecar_spec_with_backend(
@@ -112,7 +149,7 @@ fn delayed_program_discards_stale_preroll_and_preserves_capture_pts() {
 fn c4_source_group_moves_both_nodes_to_dummy() {
     session::run(
         "c4_source_group_moves_both_nodes_to_dummy",
-        true,
+        Fixture::Clock { source_group: true },
         |session| {
             let pipeline = capture();
             session.graph.wait_running();
