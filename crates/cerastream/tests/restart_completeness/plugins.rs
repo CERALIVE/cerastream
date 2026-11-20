@@ -34,6 +34,7 @@ fn probe_output(command: &mut Command, program: &str, timeout_secs: u64) -> Outp
 }
 
 /// The synthetic start needs core, video test/encode, mux, and silent audio.
+/// Its live encode tail does not instantiate the template's text overlay.
 /// Do not copy whole plugin bundles: some register capture device providers.
 const START_PLUGINS: &[&str] = &[
     "app",
@@ -45,7 +46,6 @@ const START_PLUGINS: &[&str] = &[
     "fallbackswitch",
     "level",
     "mpegtsmux",
-    "pango",
     "srt",
     "videoconvertscale",
     "videoparsersbad",
