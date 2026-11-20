@@ -52,11 +52,33 @@ assert_step_order() {
 release_source="$(job_block release-source)"
 build="$(job_block build)"
 publish="$(job_block sign-and-publish)"
+source_step="$(awk '
+  /^      - / { in_step = $0 == "      - name: Verify canonical main source" }
+  in_step { print }
+' <<<"$release_source")"
+source_run="$(awk '
+  /^        run: \|$/ { in_run = 1; next }
+  in_run && /^          / { print substr($0, 11); next }
+  in_run && NF { exit }
+' <<<"$source_step")"
 
 assert_exact_line "release-source must publish the validated SHA" "$release_source" \
   "      source_sha: ${expression_marker}{{ steps.source.outputs.source_sha }}"
 assert_fragment "release-source must execute the source-identity guard" "$release_source" \
   "bash ci/check-release-integrity.sh source"
+assert_exact_line "source step must bind the event ref" "$source_step" \
+  "          EVENT_REF: ${expression_marker}{{ github.ref }}"
+assert_exact_line "source step must bind the event SHA" "$source_step" \
+  "          EVENT_SHA: ${expression_marker}{{ github.sha }}"
+assert_exact_line "source step must bind the approved SHA input" "$source_step" \
+  "          APPROVED_SHA: ${expression_marker}{{ inputs.approved_sha }}"
+assert_fragment "source step must pass the quoted approved SHA as the fourth argument" "$source_run" \
+  "\"\${EVENT_REF}\" \"\${EVENT_SHA}\" origin/main \"\${APPROVED_SHA}\""
+interpolates_approval=false
+if grep -Eq '\$\{\{[[:space:]]*inputs\.approved_sha[[:space:]]*\}\}' <<<"$source_run"; then
+  interpolates_approval=true
+  fail "source step must not interpolate approved_sha into run"
+fi
 assert_exact_line "build must wait for release-source" "$build" \
   "    needs: [release-source, resolve-suite, calculate-version, cache-maintenance]"
 assert_exact_line "build must pass the validated SHA into build.rs" "$build" \
@@ -141,6 +163,63 @@ else
 
   if ! run_check source refs/heads/main "$main_sha" refs/heads/main >/dev/null 2>&1; then
     fail "source guard must accept the exact canonical main HEAD"
+  fi
+  if ! output="$(run_check source refs/heads/main "$main_sha" refs/heads/main "$main_sha" 2>&1)" ||
+     [[ "$output" != "$main_sha" ]]; then
+    fail "source guard must accept a matching approved SHA, got: $output"
+  fi
+  expect_source_rejection() {
+    local label="$1" expected="$2" output status=0
+    shift 2
+    output="$("$@" 2>&1)" || status=$?
+    if [[ "$status" != 1 || "$output" != "::error::release integrity: $expected" ]]; then
+      fail "$label: expected exit 1 and '$expected'; got exit $status: $output"
+    fi
+  }
+  mismatch="release commit ${main_sha} is not the approved ${base_sha}"
+  malformed='not a sha'
+  bad_format="approved SHA must be a canonical 40-character lowercase commit SHA, got '${malformed}'"
+  expect_source_rejection "source guard must reject a mismatched approval" "$mismatch" \
+    run_check source refs/heads/main "$main_sha" refs/heads/main "$base_sha"
+  expect_source_rejection "source guard must reject a malformed approval" "$bad_format" \
+    run_check source refs/heads/main "$main_sha" refs/heads/main "$malformed"
+
+  # Exercise the actual step against the fixture as its own local origin.
+  if [[ "$interpolates_approval" == false ]]; then
+    GIT_MASTER=1 git -C "$fixture" config remote.origin.url .
+    mkdir "$fixture/ci"
+    cp "$integrity_check" "$fixture/ci/"
+    printf '/ci/\n' >>"$fixture/.git/info/exclude"
+    step_output="$fixture/.git/release-source-output"
+    run_source_step() {
+      (cd "$fixture" && EVENT_REF=refs/heads/main EVENT_SHA="$main_sha" \
+        APPROVED_SHA="$1" GITHUB_OUTPUT="$step_output" GIT_ALLOW_PROTOCOL=file \
+        bash -e -c "$source_run")
+    }
+    for approval in "$main_sha" ''; do
+      : >"$step_output"
+      if ! output="$(run_source_step "$approval" 2>&1)" ||
+         [[ "$(<"$step_output")" != "source_sha=$main_sha" ]]; then
+        fail "source step must export the event SHA with approval '$approval', got: $output"
+      fi
+    done
+    : >"$step_output"
+    for rejection in mismatch malformed; do
+      if [[ "$rejection" == mismatch ]]; then
+        approval="$base_sha"
+        error="$mismatch"
+      else
+        approval="$malformed"
+        error="$bad_format"
+      fi
+      # Fetch may write a status line on stderr; assert the guard's diagnostic separately.
+      status=0
+      output="$(run_source_step "$approval" 2>&1)" || status=$?
+      if [[ "$status" != 1 || -s "$step_output" ]] ||
+         ! grep -Fxq "::error::release integrity: $error" <<<"$output"; then
+        fail "source step must reject $rejection without exporting a SHA; got exit $status: $output"
+      fi
+    done
   fi
 
   git -C "$fixture" switch -q --detach "$base_sha"
