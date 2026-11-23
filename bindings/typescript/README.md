@@ -73,6 +73,12 @@ live mode. Import `ChangeConfigParams` from this package. The device engine sepa
 The Zod schemas, types, and constants are the frozen wire contract; `connect()`
 drives that contract over an NDJSON/UDS transport with no native dependencies.
 
+`reloadConfig({ preview_encode })` records a preference for the next stream
+session. On an RK3588 engine with the hardware-only live preview policy,
+`"software"` can still be accepted but does not imply a software branch:
+`status.preview_encoder_realized` reports the actual hardware encoder or is
+absent if no branch was spliced. No bindings upgrade is needed for this policy.
+
 ## Install
 
 ```bash

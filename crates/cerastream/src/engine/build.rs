@@ -19,11 +19,13 @@ use parking_lot::Mutex;
 use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::RealizedGraph;
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
-use cerastream_core::preview::{splice_preview, PreviewLeg};
+use cerastream_core::preview::{splice_preview, PreviewEvent, PreviewLeg, PreviewSourceFailure};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::ActiveEncode;
-use cerastream_ipc::messages::{AudioConfig, StartParams};
+use cerastream_ipc::messages::{
+    AudioConfig, PreviewEncodeFallback, PreviewEncodeMode, StartParams,
+};
 use cerastream_transport::reconnect::ReconnectEpisode;
 
 use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
@@ -60,6 +62,10 @@ use super::preview_publish::attach_session_preview_publisher;
 use super::probe::NetworkCodecCell;
 use super::session::ResolvedEncode;
 use super::{Engine, Leg, Session, SessionMode, SwitchMetrics, LEG_A, LEG_B, STANDBY_LEG_ID};
+
+#[cfg(test)]
+#[path = "tests/live_preview_tail.rs"]
+mod live_preview_tail_tests;
 
 fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
     Leg {
@@ -202,11 +208,26 @@ impl Engine {
         ),
         EngineError,
     > {
-        let publisher = self.preview_publisher.get().cloned();
-        let preview_encode = self
-            .preview_encode_resolution()
-            .attached(publisher.is_some());
-        if publisher.is_some() {
+        let publisher = self.preview_publisher.get();
+        let sealed_preview = self.plan.sealed() && publisher.is_some();
+        let preview_encode = self.resolve_preview_preference(sealed_preview);
+        let unavailable = if sealed_preview {
+            match &preview_encode.fallback {
+                Some(PreviewEncodeFallback::FactoryMissing) => Some("encoder-factory-missing"),
+                Some(PreviewEncodeFallback::PropertyFailure { .. }) => {
+                    Some("encoder-property-rejected")
+                }
+                None if !preview_encode.is_hardware() => Some("hardware-not-declared"),
+                None if gst::ElementFactory::find(preview_encode.scaler).is_none() => {
+                    Some("scaler-factory-missing")
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let spliced = publisher.is_some() && unavailable.is_none();
+        if spliced {
             splice_preview(tail, &preview_encode.leg_spec(self.platform))
                 .map_err(|error| EngineError::Internal(format!("preview leg splice: {error}")))?;
         }
@@ -214,7 +235,32 @@ impl Engine {
             cerastream_core::graph::audit_rk3588_graph(tail)
                 .map_err(|error| EngineError::ParamsInvalid(error.to_string()))?;
         }
-        Ok((publisher, preview_encode))
+        if let Some(publisher) = publisher.filter(|_| sealed_preview) {
+            let (requested, reason) = match preview_encode.requested {
+                PreviewEncodeMode::Software => ("software", "software-path-not-permitted"),
+                PreviewEncodeMode::Hardware => ("hardware", "hardware-preview-unavailable"),
+            };
+            if let Some(detail) = unavailable {
+                self.preview_leg.mark_session_preview_unavailable();
+                let _ = publisher.send(PreviewEvent::SourceFailed(
+                    PreviewSourceFailure::PipelineFailed,
+                ));
+                let preflight = &preview_encode.fallback;
+                cerastream_core::jlog!(
+                    Warning,
+                    "rk3588-live-preview requested={requested} decision=unavailable reason={reason} detail={detail} preflight={preflight:?}"
+                );
+            } else if preview_encode.requested == PreviewEncodeMode::Software {
+                cerastream_core::jlog!(
+                    Warning,
+                    "rk3588-live-preview requested={requested} decision=hardware reason={reason}"
+                );
+            }
+        }
+        Ok((
+            publisher.filter(|_| spliced).cloned(),
+            preview_encode.attached(spliced),
+        ))
     }
 
     pub(super) fn build_transcode_session(

@@ -44,7 +44,8 @@ neutral placeholder there.
 
 ### 2. Idle preview releases its hardware encoder before stream construction
 
-`preview_encode` reaches the session graph and the idle builder. The idle pipeline owns
+`preview_encode` reaches the session graph; the idle builder independently prefers
+hardware. The idle pipeline owns
 the hardware encoder until `SharedPreviewLeg::enter_session` claims session mode,
 drives the pipeline to NULL, and receives the bounded release acknowledgement. Only
 then may `build_session` open the stream graph. An unacknowledged release fails start
@@ -61,6 +62,11 @@ helper text must say exactly that. The handler WRITES the config
 asks what the next build resolves instead of reading `result.applied`.
 
 ### 3. Four outcomes, deliberately distinguished
+
+This table describes the shared resolver. A bound live RK3588 preview uses RGA/MPP
+for either saved preference, or leaves the branch out if hardware is unavailable.
+The `rk3588-live-preview` journal warning distinguishes that policy from a software
+fallback. It does not change the saved preference or the IPC contract.
 
 | # | Situation | Result | Reported |
 |---|-----------|--------|----------|
@@ -106,7 +112,7 @@ informational content:
 |---|---|---|---|---|
 | absent | `x264enc` | software | absent | board publishes no preview encoder |
 | `<hw>` | `x264enc` | software | absent | operator CHOSE software on a capable board |
-| `<hw>` | `<hw>` | hardware | absent | hardware asked for, hardware delivered |
+| `<hw>` | `<hw>` | hardware | absent | hardware delivered; a saved Software request can also produce this on RK3588 |
 | `<hw>` | `x264enc` | software | `factory-missing` | plugin not in this image |
 | `<hw>` | `x264enc` | software | `property-failure` + `property` | plugin rejected a declared property |
 
@@ -117,8 +123,9 @@ that IS encoding in software / a board that publishes no preview encoder / a leg
 engine that never stated a capability. Defaulting any one of them into another either
 hides a working toggle or offers one the board cannot honour. Pinned on both sides by
 the same-named test in Rust and in the TS parity suite
-(`absent_is_not_software_and_software_is_not_missing_capability`). A consumer gates
-its toggle on `preview_hw_capability === true` and on nothing else.
+(`absent_is_not_software_and_software_is_not_missing_capability`).
+`preview_hw_capability === true` says hardware is declared, not that both modes
+are permitted or that hardware preflight passed.
 
 The wire and config vocabularies are two enums because `cerastream-ipc` does not
 depend on `cerastream-core`; `config_mode_from_wire` / `wire_mode_from_config` in
