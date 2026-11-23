@@ -145,8 +145,12 @@ requiring a negative program timestamp.
 The four fixed cases run concurrently inside the test. Only the engine package's
 test profile is optimized; debug assertions and overflow checks remain enabled.
 Nextest reserves all its slots for this case so other live media tests do not
-compete with its workers. No acceptance threshold, existing retry policy or
-existing test timeout is relaxed.
+compete with its workers. Each pipeline must reach EOS and cover the full
+simulated horizon. While it waits for EOS or an error, the fixture checks for
+synthetic clock progress in 60-second wall-clock windows and fails on a window
+with no progress. Slow runs are logged, but there is no fixed per-test runtime
+limit for the four-skew test. Other nextest timeouts, retry policies and all
+acceptance thresholds are unchanged.
 
 ## Reproduction and qualification
 
