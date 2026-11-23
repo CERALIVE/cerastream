@@ -123,7 +123,7 @@ struct SharedPreviewLegState {
     /// streaming preview is unavailable and the server reports `passthrough-active`.
     passthrough_active: bool,
     /// The optional live transcode tap was omitted because hardware was unavailable.
-    session_preview_unavailable: bool,
+    session_failure: Option<PreviewSourceFailure>,
     /// The most recent idle activation failure, surfaced to a late-joining consumer.
     last_failure: Option<PreviewSourceFailure>,
     builder: Option<IdlePreviewBuilder>,
@@ -199,7 +199,7 @@ impl SharedPreviewLeg {
     }
 
     pub(crate) fn mark_session_preview_unavailable(&self) {
-        self.state.lock().session_preview_unavailable = true;
+        self.state.lock().session_failure = Some(PreviewSourceFailure::PipelineFailed);
     }
 
     /// Install the realized session leg, applying the current desired-active state
@@ -232,7 +232,7 @@ impl SharedPreviewLeg {
         state.leg = None;
         state.session_active = false;
         state.passthrough_active = false;
-        state.session_preview_unavailable = false;
+        state.session_failure = None;
         *self.session_mse_init.lock() = None;
         let _ = Self::reconcile_idle(&mut state);
     }
@@ -409,8 +409,8 @@ impl LegControl for SharedPreviewLeg {
             state.last_failure = Some(PreviewSourceFailure::PassthroughActive);
             return PreviewActivation::Failed(PreviewSourceFailure::PassthroughActive);
         }
-        if state.session_preview_unavailable {
-            return PreviewActivation::Failed(PreviewSourceFailure::PipelineFailed);
+        if let Some(reason) = state.session_failure {
+            return PreviewActivation::Failed(reason);
         }
         // A live session's program tap is already publishing: this only re-opens
         // the valve in front of it, and its sidecar muxer will not emit a second
@@ -427,6 +427,10 @@ impl LegControl for SharedPreviewLeg {
             Some(failure) => PreviewActivation::Failed(failure),
             None => PreviewActivation::Active,
         }
+    }
+
+    fn session_failure(&self) -> Option<PreviewSourceFailure> {
+        self.state.lock().session_failure
     }
 
     fn deactivate(&self) {

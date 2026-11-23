@@ -124,10 +124,15 @@ fn rk3588_live_software_preview_does_not_block_the_program() {
         ));
         let control = engine.preview_leg_control();
         assert_eq!(
+            control.session_failure(),
+            Some(PreviewSourceFailure::PipelineFailed)
+        );
+        assert_eq!(
             control.activate(None),
             PreviewActivation::Failed(PreviewSourceFailure::PipelineFailed)
         );
         engine.preview_leg.leave_session();
+        assert_eq!(control.session_failure(), None);
         assert_eq!(
             control.activate(None),
             PreviewActivation::Failed(PreviewSourceFailure::NoSourceApplied)

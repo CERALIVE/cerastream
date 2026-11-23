@@ -42,9 +42,10 @@ preview_encode = "hardware"   # default; "software" where the live profile permi
 On RK3588 this is a preference, not permission to use a software pixel path. For
 a bound live preview, the engine uses the HAL's RGA/MPP branch if its encoder
 passes preflight, including when the saved request is `software`. Otherwise the
-optional branch is omitted and preview clients receive the existing
-`preview-error` with `reason: "pipeline-failed"`; the program still goes through the full
-silicon-only audit. The `rk3588-live-preview` journal warning records the request,
+optional branch is omitted. Already-connected clients, including WebRTC, and
+clients that connect or reconnect during the omitted session receive the existing
+`preview-error` with `reason: "pipeline-failed"`. The program still goes through
+the full silicon-only audit. The `rk3588-live-preview` journal warning records the request,
 decision and reason. The preference isn't rewritten. Idle preview and other
 profiles are unchanged.
 

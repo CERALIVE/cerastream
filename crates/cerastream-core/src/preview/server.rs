@@ -248,17 +248,26 @@ impl PreviewServer {
         // same WS (ADR-0006 §2) instead of the media render loop; it shares the leg
         // activated above so its `webrtcbin` taps the one encode leg (no 2nd encode).
         #[cfg(feature = "webrtc")]
-        if tier == PreviewTier::Webrtc {
-            super::webrtc::ws::run_session(
+        if tier == PreviewTier::Webrtc && !reported {
+            let failure = super::webrtc::ws::run_session(
                 &mut write,
                 &mut read,
                 Arc::clone(&self.remote_preview),
                 self.stun.clone(),
-                self.tx.clone(),
+                &mut rx,
             )
             .await;
-            self.finish_session(&session_id).await;
-            return Ok(());
+            let Some(reason) = failure else {
+                self.finish_session(&session_id).await;
+                return Ok(());
+            };
+            // Keep the control socket alive so a close cannot mask the typed
+            // failure with a generic reconnect. The media consumer has detached.
+            if write.send(Message::text(reason.to_json())).await.is_err() {
+                self.finish_session(&session_id).await;
+                return Ok(());
+            }
+            reported = true;
         }
 
         // Server-issued liveness ping: a healthy viewer is application-silent after
@@ -274,7 +283,7 @@ impl PreviewServer {
 
         loop {
             tokio::select! {
-                event = rx.recv() => {
+                event = rx.recv(), if tier != PreviewTier::Webrtc => {
                     match event {
                         Ok(ev) => {
                             let outgoing = self.render(
@@ -353,6 +362,13 @@ impl PreviewServer {
         S: SinkExt<Message> + Unpin,
     {
         if !activate {
+            // A warm join may have missed the broadcast edge between sessions.
+            // Ask the leg before replaying decoder state from the old publisher.
+            if let Some(reason) = self.leg.session_failure() {
+                self.config_cache.lock().clear();
+                let _ = write.send(Message::text(reason.to_json())).await;
+                return (false, true);
+            }
             // Warm rejoin: the running leg already published its config and will
             // not publish another, so replay it or this consumer is served nothing.
             let Some(cfg) = self.config_cache.lock().take_for(tier) else {
