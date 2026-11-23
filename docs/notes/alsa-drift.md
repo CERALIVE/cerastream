@@ -152,7 +152,7 @@ detection can take up to two intervals after the last clock advance. On a stall,
 the test process exits nonzero before attempting to stop the native pipeline.
 Nextest retains a 10-minute last-resort kill for hangs outside the bus wait,
 including setup and teardown. That cap is more than twice the slowest observed
-pass: 214 seconds hosted and 243 seconds at 40% of one CPU.
+pass: 277.02 seconds at 40% of one CPU, compared with about 214 seconds hosted.
 Other nextest timeouts, retry policies and all acceptance thresholds are unchanged.
 
 ## Reproduction and qualification
