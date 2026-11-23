@@ -659,6 +659,30 @@ where
 }
 
 #[cfg(feature = "webrtc")]
+async fn stop_webrtc_and_wait_close<S, R>(write: &mut S, read: &mut R)
+where
+    S: SinkExt<Message> + Unpin,
+    R: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    if write
+        .send(Message::text(r#"{"action":"webrtc-stop"}"#.to_string()))
+        .await
+        .is_err()
+    {
+        panic!("send webrtc-stop");
+    }
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(frame) = read.next().await {
+            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                return;
+            }
+        }
+    })
+    .await;
+    closed.expect("the server must finish this live WebRTC session before the test ends");
+}
+
+#[cfg(feature = "webrtc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webrtc_start_frame_opens_session_and_emits_offer_frame() {
     if !webrtc_media_path_available() {
@@ -697,6 +721,7 @@ async fn webrtc_start_frame_opens_session_and_emits_offer_frame() {
         sdp.contains("m=video"),
         "the WS offer frame carries a real webrtcbin SDP with a video m-line:\n{sdp}"
     );
+    stop_webrtc_and_wait_close(&mut write, &mut read).await;
 }
 
 #[cfg(feature = "webrtc")]
@@ -754,8 +779,7 @@ async fn webrtc_cap_rejection_emits_preview_error_rejected_limit() {
     );
 
     // Keep connection one alive to here so its slot stayed held during the check.
-    drop(write1);
-    drop(read1);
+    stop_webrtc_and_wait_close(&mut write1, &mut read1).await;
 }
 
 /// A leg whose activation ALWAYS fails, counting attempts so a test can prove the

@@ -45,7 +45,9 @@ passes preflight, including when the saved request is `software`. Otherwise the
 optional branch is omitted. Already-connected clients, including WebRTC, and
 clients that connect or reconnect during the omitted session receive the existing
 `preview-error` with `reason: "pipeline-failed"`. The program still goes through
-the full silicon-only audit. The `rk3588-live-preview` journal warning records the request,
+the full silicon-only audit. A viewer that then sends `webrtc-stop` closes the
+socket, and its preview demand is released as soon as the failure is reported.
+The `rk3588-live-preview` journal warning records the request,
 decision and reason. The preference isn't rewritten. Idle preview and other
 profiles are unchanged.
 

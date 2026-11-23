@@ -215,6 +215,18 @@ next dial is served silence:
 `{"type":"preview-error","reason":"source-unavailable"}` and that the leg saw two
 activation attempts.
 
+### A live source failure reaches WebRTC and then lets the viewer stop
+
+The WebRTC driver consumes the same bus, so an established peer receives the
+`pipeline-failed` hint instead of a stale frame, and its media consumer detaches.
+The control socket stays open, answers pings, and the connection releases its
+registry slot (preview demand) as soon as the failure is reported. Afterwards only
+control remains: the documented `{"action":"webrtc-stop"}` or a close ends it, so a
+stopped failed viewer never keeps the preview re-arming. A warm re-dial reads the
+leg's typed failure before any cached decoder state or negotiation, because the bus
+has no replay. Pinned by `webrtc_ws_omitted_preview` (established and reconnecting
+delivery, then stop/cleanup).
+
 ## Environment gating (`webrtcbin`)
 
 `webrtcbin` ships in **gst-plugins-bad** (with `dtls`/`srtp`/libnice for the media
