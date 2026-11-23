@@ -225,10 +225,13 @@ on every profile (`device-busy` or `pipeline-failed`).
 The failed connection gives up its media subscription and preview demand without
 waiting for the viewer to leave. Only control remains: the socket answers pings,
 honours `{"action":"webrtc-stop"}` and Close, and uses the same ping cadence and
-pong deadline as the other preview sockets to disconnect silent peers. A warm
-re-dial reads the leg's typed failure before any cached decoder state or
-negotiation, because the bus has no replay. `webrtc_ws_omitted_preview` covers
-established and reconnecting delivery, unsubscribe, explicit stop, and eviction.
+pong deadline as the other preview sockets to disconnect silent peers.
+
+On a warm re-dial during the same omitted RK3588 live session, the server reads
+the leg's stored failure before replaying cached decoder state or negotiating.
+Post-PLAYING idle-preview errors are broadcast events only and are not replayed
+on a warm re-dial. `webrtc_ws_omitted_preview` covers established and
+reconnecting delivery for the omission, unsubscribe, explicit stop, and eviction.
 
 ## Environment gating (`webrtcbin`)
 
