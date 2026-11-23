@@ -18,8 +18,10 @@ probe declared PLAYING. Each error is logged and republished as
 `PreviewEvent::SourceFailed(PreviewSourceFailure)` — the SAME typed vocabulary
 activation already fails with (`{"type":"preview-error","reason":…}`), classified
 the same way (`ResourceError::Busy` ⇒ `device-busy`, else `pipeline-failed`), so
-CeraUI needed no new case. `render` forwards it to every tier: a dead source is
-control-channel news regardless of what the consumer was decoding. A sync handler,
+CeraUI needed no new case. Every tier receives the failure on every profile.
+WebRTC also detaches media and keeps only the
+[control socket](../notes/webrtc-remote-preview.md#a-preview-source-failure-ends-webrtc-media).
+A sync handler,
 not a bus-watch thread, because the idle pipeline is rebuilt on every consumer
 connect/disconnect and the handler dies with the bus. It returns `Pass`, leaving
 the message queued exactly as before.

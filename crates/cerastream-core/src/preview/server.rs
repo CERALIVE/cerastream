@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures_util::future::OptionFuture;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex as SyncMutex;
 use tokio::net::{TcpListener, TcpStream};
@@ -23,6 +24,8 @@ use super::leg_control::{LegControl, NoopLeg, PreviewActivation, PreviewSourceFa
 use super::levels::AudioLevel;
 use super::session::{LegState, PreviewTier, SessionRegistry};
 use super::teardown::{PreviewShared, PreviewTimings};
+#[cfg(feature = "webrtc")]
+use super::webrtc::ws::{parse_client_frame, ClientFrame};
 use super::webrtc::{RemoteSessionManager, StunConfig};
 #[cfg(feature = "webrtc")]
 use futures_util::stream::{SplitSink, SplitStream};
@@ -88,34 +91,6 @@ impl CodecConfig {
                 | (CodecConfig::Mse { .. }, PreviewTier::Mse)
         )
     }
-}
-
-/// After the typed failure, only control remains: answer pings and honour the
-/// documented explicit `webrtc-stop` (a plain WS close does the same), so a
-/// stopped failed viewer never lingers on a dead session.
-#[cfg(feature = "webrtc")]
-async fn await_failure_control(write: &mut WsWrite, read: &mut WsRead) {
-    while let Some(message) = read.next().await {
-        match message {
-            Ok(Message::Ping(payload)) => {
-                if write.send(Message::Pong(payload)).await.is_err() {
-                    break;
-                }
-            }
-            Ok(Message::Text(text)) if is_webrtc_stop(&text) => break,
-            Ok(Message::Close(_)) | Err(_) => break,
-            Ok(_) => {}
-        }
-    }
-}
-
-#[cfg(feature = "webrtc")]
-fn is_webrtc_stop(text: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .is_some_and(|value| {
-            value.get("action").and_then(|action| action.as_str()) == Some("webrtc-stop")
-        })
 }
 
 /// The preview WebSocket server. Construct, hand out [`PreviewServer::publisher`]
@@ -251,7 +226,7 @@ impl PreviewServer {
         // starts producing, and `broadcast` drops anything sent before this
         // receiver exists — subscribing after `activate` raced the very config this
         // connection needs, which is why a COLD start failed intermittently.
-        let mut rx = self.tx.subscribe();
+        let rx = self.tx.subscribe();
         let _mse_consumer = if tier == PreviewTier::Mse {
             let leg = Arc::clone(&self.leg);
             // Construct the guard inside the blocking task so cancellation cannot
@@ -276,11 +251,21 @@ impl PreviewServer {
         // same WS (ADR-0006 §2) instead of the media render loop; it shares the leg
         // activated above so its `webrtcbin` taps the one encode leg (no 2nd encode).
         #[cfg(feature = "webrtc")]
-        if tier == PreviewTier::Webrtc {
-            self.serve_webrtc(&mut write, &mut read, &mut rx, &session_id, reported)
-                .await;
-            return Ok(());
-        }
+        let mut rx = if tier == PreviewTier::Webrtc {
+            if !self
+                .serve_webrtc(&mut write, &mut read, rx, &session_id, reported)
+                .await
+            {
+                return Ok(());
+            }
+            // The failed viewer has only control and uses the same WS keepalive.
+            reported = true;
+            None
+        } else {
+            Some(rx)
+        };
+        #[cfg(not(feature = "webrtc"))]
+        let mut rx = Some(rx);
 
         // Server-issued liveness ping: a healthy viewer is application-silent after
         // `start`, so a dead/stale peer is caught by a missed pong deadline (never
@@ -295,9 +280,9 @@ impl PreviewServer {
 
         loop {
             tokio::select! {
-                event = rx.recv(), if tier != PreviewTier::Webrtc => {
+                event = OptionFuture::from(rx.as_mut().map(broadcast::Receiver::recv)), if rx.is_some() => {
                     match event {
-                        Ok(ev) => {
+                        Some(Ok(ev)) => {
                             let outgoing = self.render(
                                 &ev, tier, &mut sent_config, &mut seen_keyframe, &mut level_seq,
                             );
@@ -307,18 +292,26 @@ impl PreviewServer {
                                 }
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
+                        Some(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                        Some(Err(broadcast::error::RecvError::Closed)) | None => break,
                     }
                 }
                 incoming = read.next() => {
                     match incoming {
                         Some(Ok(Message::Ping(p))) => {
-                            let _ = write.send(Message::Pong(p)).await;
+                            if let (PreviewTier::Webrtc, Err(_)) =
+                                (tier, write.send(Message::Pong(p)).await)
+                            {
+                                break;
+                            }
                         }
                         Some(Ok(Message::Pong(_))) => {
                             last_pong = Instant::now();
                         }
+                        #[cfg(feature = "webrtc")]
+                        Some(Ok(Message::Text(text)))
+                            if tier == PreviewTier::Webrtc
+                                && matches!(parse_client_frame(&text), ClientFrame::Stop) => break,
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                         Some(Ok(_)) => {}
                     }
@@ -332,14 +325,12 @@ impl PreviewServer {
                     let _ = write.send(Message::text(frame)).await;
                 }
                 _ = ping.tick() => {
-                    if last_pong.elapsed() > self.timings.pong_deadline {
-                        break;
-                    }
                     ping_seq += 1;
-                    if write
-                        .send(Message::Ping(ping_seq.to_be_bytes().to_vec().into()))
-                        .await
-                        .is_err()
+                    if last_pong.elapsed() > self.timings.pong_deadline
+                        || write
+                            .send(Message::Ping(ping_seq.to_be_bytes().to_vec().into()))
+                            .await
+                            .is_err()
                     {
                         break;
                     }
@@ -347,7 +338,9 @@ impl PreviewServer {
             }
         }
 
-        self.finish_session(&session_id).await;
+        if rx.is_some() {
+            self.finish_session(&session_id).await;
+        }
         Ok(())
     }
 
@@ -420,43 +413,37 @@ impl PreviewServer {
         }
     }
 
-    /// Drive one WebRTC preview connection. A typed failure keeps only control
-    /// alive: the media consumer has detached, the registry slot (preview demand)
-    /// is released at once, and the documented explicit stop or a close ends it.
+    /// Drive WebRTC media. Return true only when a failure leaves the socket
+    /// open for control, after releasing both preview demand and the receiver.
     #[cfg(feature = "webrtc")]
     async fn serve_webrtc(
         self: &Arc<Self>,
         write: &mut WsWrite,
         read: &mut WsRead,
-        rx: &mut broadcast::Receiver<PreviewEvent>,
+        mut rx: broadcast::Receiver<PreviewEvent>,
         session_id: &super::session::SessionId,
         reported: bool,
-    ) {
-        if reported {
-            self.finish_session(session_id).await;
-            await_failure_control(write, read).await;
-            return;
-        }
-        let failure = super::webrtc::ws::run_session(
-            write,
-            read,
-            Arc::clone(&self.remote_preview),
-            self.stun.clone(),
-            rx,
-        )
-        .await;
-        let Some(reason) = failure else {
-            self.finish_session(session_id).await;
-            return;
+    ) -> bool {
+        let failure = if reported {
+            None
+        } else {
+            super::webrtc::ws::run_session(
+                write,
+                read,
+                Arc::clone(&self.remote_preview),
+                self.stun.clone(),
+                &mut rx,
+            )
+            .await
         };
-        // Never close on the failure itself: a bare close masks the typed reason
-        // as a generic reconnect on the client.
-        if write.send(Message::text(reason.to_json())).await.is_err() {
-            self.finish_session(session_id).await;
-            return;
-        }
+        drop(rx);
+        // A bare close masks the typed failure as a generic client reconnect.
+        let keep_control = match failure {
+            Some(reason) => write.send(Message::text(reason.to_json())).await.is_ok(),
+            None => reported,
+        };
         self.finish_session(session_id).await;
-        await_failure_control(write, read).await;
+        keep_control
     }
 
     /// Release a connection's shared-leg session slot and, if it was the last

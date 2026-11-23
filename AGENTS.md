@@ -86,7 +86,7 @@ and read the contract for the subsystem you touch. This index routes every prese
 | Live capture loss / standby | [CAPTURE LOSS NEVER STOPS THE PICTURE: STANDBY, SUSPENSIONS, INTERNAL TRANSITIONS [EXISTS — host-verified; board rows per todo 17, all 16 OWED, no board access this execution]](docs/agents/capture-loss-never-stops-the-picture-standby-suspensions-int.md) |
 | UVC selectors | [UVC DEVICE SELECTION (`libuvch264src` index, 2026-07-27) [EXISTS]](docs/agents/uvc-device-selection-libuvch264src-index-2026-07-27.md) |
 | Held capture devices | [LIBUVC-HELD DEVICES (the engine's own open is not an unplug, 2026-07-27) [EXISTS]](docs/agents/libuvc-held-devices-the-engine-s-own-open-is-not-an-unplug-2.md) |
-| Preview errors / timeline | [IDLE PREVIEW: POST-PROBE ERRORS + FRAMERATE-AWARE fMP4 FRAGMENTS (2026-07-30) [EXISTS]](docs/agents/idle-preview-post-probe-errors-framerate-aware-fmp4-fragment.md) |
+| Preview errors / timeline | [Idle errors, WebRTC liveness, fMP4 [EXISTS]](docs/agents/idle-preview-post-probe-errors-framerate-aware-fmp4-fragment.md) |
 | Preview geometry | [IDLE PREVIEW GEOMETRY (2026-07-31) [EXISTS]](docs/agents/idle-preview-geometry-2026-07-31.md) |
 | Audio-meter stuck release | [A STUCK SIDECAR RELEASE IS QUARANTINED, NEVER ABANDONED (2026-09-21) [EXISTS]](docs/agents/a-stuck-sidecar-release-is-quarantined-never-abandoned-2026.md) |
 | Cross-cutting safety and wire obligations | [ANTI-PATTERNS](docs/agents/anti-patterns.md) |

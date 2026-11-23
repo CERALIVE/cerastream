@@ -215,17 +215,20 @@ next dial is served silence:
 `{"type":"preview-error","reason":"source-unavailable"}` and that the leg saw two
 activation attempts.
 
-### A live source failure reaches WebRTC and then lets the viewer stop
+### A preview source failure ends WebRTC media
 
-The WebRTC driver consumes the same bus, so an established peer receives the
-`pipeline-failed` hint instead of a stale frame, and its media consumer detaches.
-The control socket stays open, answers pings, and the connection releases its
-registry slot (preview demand) as soon as the failure is reported. Afterwards only
-control remains: the documented `{"action":"webrtc-stop"}` or a close ends it, so a
-stopped failed viewer never keeps the preview re-arming. A warm re-dial reads the
-leg's typed failure before any cached decoder state or negotiation, because the bus
-has no replay. Pinned by `webrtc_ws_omitted_preview` (established and reconnecting
-delivery, then stop/cleanup).
+The WebRTC driver consumes the same bus, so an established viewer receives a
+typed `preview-error` and its media consumer detaches. This applies to the omitted
+RK3588 live tap (`pipeline-failed`) and to idle-preview bus errors after PLAYING
+on every profile (`device-busy` or `pipeline-failed`).
+
+The failed connection gives up its media subscription and preview demand without
+waiting for the viewer to leave. Only control remains: the socket answers pings,
+honours `{"action":"webrtc-stop"}` and Close, and uses the same ping cadence and
+pong deadline as the other preview sockets to disconnect silent peers. A warm
+re-dial reads the leg's typed failure before any cached decoder state or
+negotiation, because the bus has no replay. `webrtc_ws_omitted_preview` covers
+established and reconnecting delivery, unsubscribe, explicit stop, and eviction.
 
 ## Environment gating (`webrtcbin`)
 
