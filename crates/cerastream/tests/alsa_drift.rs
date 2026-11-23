@@ -8,6 +8,8 @@ mod encode;
 mod native_source;
 #[path = "alsa_drift/source.rs"]
 mod source;
+#[path = "alsa_drift/watchdog.rs"]
+mod watchdog;
 
 use std::sync::{Arc, Mutex};
 
@@ -158,18 +160,8 @@ fn characterize(ppm: i32, seconds: u64, driver_timestamps: bool) -> Measurements
     pipeline.add_many([&source, sink.upcast_ref()]).unwrap();
     source.link(&sink).unwrap();
     pipeline.set_state(gst::State::Playing).unwrap();
-    let message = pipeline.bus().unwrap().timed_pop_filtered(
-        gst::ClockTime::from_seconds(180),
-        &[gst::MessageType::Eos, gst::MessageType::Error],
-    );
-    pipeline.set_state(gst::State::Null).unwrap();
-    let message = message.unwrap_or_else(|| {
-        panic!(
-            "bounded accelerated capture completion: clock={} delivered_frames={}",
-            clock.time(),
-            measurements.lock().unwrap().frames
-        )
-    });
+    let message =
+        watchdog::finish_capture(&pipeline, &clock, gst::ClockTime::from_seconds(60), ppm);
     assert!(
         matches!(message.view(), gst::MessageView::Eos(_)),
         "{message:?}"
