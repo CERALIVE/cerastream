@@ -29,7 +29,7 @@ pass; the earlier intermittent receiver cutoff remains unattributed) are in
 
 ```toml
 [preview]
-preview_encode = "hardware"   # default; "software" remains an explicit override
+preview_encode = "hardware"   # default; "software" where the live profile permits it
 ```
 
 - **Persistent fact:** `PreviewConfig::preview_encode`
@@ -38,6 +38,18 @@ preview_encode = "hardware"   # default; "software" remains an explicit override
   silent default.
 - **Mutation:** the additive `preview_encode` field on **`reload-config`**
   (`crates/cerastream-ipc/src/messages/reload_config.rs`). Absent ⇒ unchanged.
+
+On RK3588 this is a preference, not permission to use a software pixel path. For
+a bound live preview, the engine uses the HAL's RGA/MPP branch if its encoder
+passes preflight, including when the saved request is `software`. Otherwise the
+optional branch is omitted. Already-connected clients, including WebRTC, and
+clients that connect or reconnect during the omitted session receive the existing
+`preview-error` with `reason: "pipeline-failed"`. The program still goes through
+the full silicon-only audit. A viewer that then sends `webrtc-stop` closes the
+socket, and its preview demand is released as soon as the failure is reported.
+The `rk3588-live-preview` journal warning records the request,
+decision and reason. The preference isn't rewritten. Idle preview and other
+profiles are unchanged.
 
 ### Why `reload-config` and not `change-config`
 
@@ -100,6 +112,10 @@ board whose plugin package is wrong.
 | b | capability published, factory not installed | software | `{ "code": "factory-missing" }` |
 | c | factory installed, refuses a declared property | software | `{ "code": "property-failure", "property": "<name>" }` |
 | d | built fine, then failed a state transition | existing preview error path | unchanged |
+
+The software results above describe the shared encoder resolver, not permission
+to splice that result. Live RK3588 handles (b) and (c) by omitting preview and
+leaving `status.preview_encoder_realized` absent, not by attaching software.
 
 (a) is not a fallback: the toggle is never offered on a board that publishes
 nothing, so there was no request to fall back from. (d) is deliberately not

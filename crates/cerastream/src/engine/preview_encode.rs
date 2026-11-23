@@ -119,6 +119,9 @@ impl PreviewEncodeResolution {
     /// board that quietly lost hardware preview must still be diagnosable from
     /// the engine log alone — before any of it reaches an operator's screen.
     pub(crate) fn report(&self) {
+        if !self.spliced {
+            return;
+        }
         match &self.fallback {
             Some(reason) => cerastream_core::jlog!(
                 Info,
@@ -272,15 +275,30 @@ pub(crate) fn preview_capability(platform: HardwareKind) -> Option<PreviewEncode
 }
 
 impl Engine {
-    /// The preview-encoder resolution the NEXT session build will use: the
-    /// platform's capability, judged against the authoritative config setting.
+    /// Resolve the saved preference without the live graph's splice policy.
     pub(crate) fn preview_encode_resolution(&self) -> PreviewEncodeResolution {
+        self.resolve_preview_preference(false)
+    }
+
+    /// A sealed live graph may try hardware preview, but must not splice the
+    /// resolver's software result if hardware is unavailable.
+    pub(super) fn resolve_preview_preference(
+        &self,
+        hardware_only: bool,
+    ) -> PreviewEncodeResolution {
         let requested = wire_mode_from_config(self.cfg.lock().preview.preview_encode);
-        resolve_preview_encode(
+        let effective = if hardware_only {
+            PreviewEncodeMode::Hardware
+        } else {
+            requested
+        };
+        let mut resolution = resolve_preview_encode(
             preview_capability(self.platform),
-            requested,
+            effective,
             PreviewLegSpec::default().key_int_max,
-        )
+        );
+        resolution.requested = requested;
+        resolution
     }
 
     /// The preview block `get-capabilities` reports: `run.rs`'s bind outcome,

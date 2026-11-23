@@ -47,8 +47,8 @@ pub(crate) async fn run_session(
     read: &mut WsRead,
     manager: Arc<SyncMutex<RemoteSessionManager>>,
     stun: StunConfig,
-    bus_tx: broadcast::Sender<PreviewEvent>,
-) {
+    event_rx: &mut broadcast::Receiver<PreviewEvent>,
+) -> Option<PreviewSourceFailure> {
     // Bind first so the `parking_lot` guard drops before the `.await` below. The
     // manager's stored ICE deadline is inert here (never swept on the server — the
     // driver owns the per-connection deadline), so the `0` now-ms is fine.
@@ -59,11 +59,20 @@ pub(crate) async fn run_session(
             let _ = write
                 .send(Message::text(PreviewSourceFailure::RejectedLimit.to_json()))
                 .await;
-            return;
+            return None;
         }
     };
-    drive_session(write, read, &session_id, bus_tx, Arc::clone(&manager), stun).await;
+    let failure = drive_session(
+        write,
+        read,
+        &session_id,
+        event_rx,
+        Arc::clone(&manager),
+        stun,
+    )
+    .await;
     manager.lock().close(&session_id);
+    failure
 }
 
 /// Run one WebRTC session for the lifetime of this WS connection. The caller has
@@ -73,10 +82,10 @@ async fn drive_session(
     write: &mut WsWrite,
     read: &mut WsRead,
     session_id: &str,
-    bus_tx: broadcast::Sender<PreviewEvent>,
+    event_rx: &mut broadcast::Receiver<PreviewEvent>,
     manager: Arc<SyncMutex<RemoteSessionManager>>,
     stun: StunConfig,
-) {
+) -> Option<PreviewSourceFailure> {
     let consumer = match WebrtcConsumer::attach(&stun) {
         Ok(consumer) => consumer,
         Err(_) => {
@@ -86,14 +95,13 @@ async fn drive_session(
                     PreviewFailureReason::IceFailed,
                 )))
                 .await;
-            return;
+            return None;
         }
     };
 
     let (bin_tx, mut bin_rx) = mpsc::unbounded_channel::<FromBin>();
     install_bin_bridges(&consumer, &bin_tx);
 
-    let mut au_rx = bus_tx.subscribe();
     let deadline = tokio::time::sleep(Duration::from_millis(ICE_FAILURE_TIMEOUT_MS));
     tokio::pin!(deadline);
 
@@ -102,7 +110,7 @@ async fn drive_session(
     let mut connected = false;
     let mut pending_local_ice: Vec<IceCandidate> = Vec::new();
 
-    loop {
+    let failure = loop {
         tokio::select! {
             Some(signal) = bin_rx.recv() => {
                 match signal {
@@ -139,19 +147,20 @@ async fn drive_session(
                         let _ = write
                             .send(Message::text(failed_frame(session_id, PreviewFailureReason::IceFailed)))
                             .await;
-                        break;
+                        break None;
                     }
                 }
             }
-            au = au_rx.recv() => {
-                match au {
+            event = event_rx.recv() => {
+                match event {
                     Ok(PreviewEvent::Au(au)) => {
                         let _ = consumer.push_au(&au);
                         request_offer(&consumer, &bin_tx, &mut offer_requested);
                     }
+                    Ok(PreviewEvent::SourceFailed(reason)) => break Some(reason),
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Closed) => break None,
                 }
             }
             incoming = read.next() => {
@@ -172,12 +181,12 @@ async fn drive_session(
                             }
                         }
                         ClientFrame::Other => {}
-                        ClientFrame::Stop => break,
+                        ClientFrame::Stop => break None,
                     },
                     Some(Ok(Message::Ping(payload))) => {
                         let _ = write.send(Message::Pong(payload)).await;
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break None,
                     Some(Ok(_)) => {}
                 }
             }
@@ -186,12 +195,13 @@ async fn drive_session(
                 let _ = write
                     .send(Message::text(failed_frame(session_id, PreviewFailureReason::IceTimeout)))
                     .await;
-                break;
+                break None;
             }
         }
-    }
+    };
 
     consumer.detach();
+    failure
 }
 
 /// Wire `webrtcbin`'s glib-thread signals into the async `bin_rx`.

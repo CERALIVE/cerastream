@@ -88,12 +88,11 @@ The device's GStreamer 1.26.2 stack remains a separate qualification boundary.
 ## The leg's encoder may be hardware — WebRTC still never encodes (Todo 8/9)
 
 "No second preview encode" is a statement about this tier, not about *which* encoder
-the shared leg runs. That encoder was always software `x264enc`; on a board that
-publishes a preview-encoder capability it is now operator-selectable:
+the shared leg runs. The live encoder preference is:
 
 ```toml
 [preview]
-preview_encode = "software"   # default; "hardware" opts in
+preview_encode = "hardware"   # default; live RK3588 permits only hardware
 ```
 
 The WebRTC consumer is unaffected either way. It subscribes to the same already-encoded
@@ -105,15 +104,8 @@ format regardless of who encoded it. Full design:
 
 Four scope facts matter to this tier specifically:
 
-* **LIVE branch only.** `preview_encode` reaches the session graph and nothing else;
-  the idle preview pipeline (`preview/idle.rs`) keeps its own `x264enc`. A WebRTC
-  session attached while the engine is NOT streaming is therefore always consuming a
-  software encode, on every board.
-* **Idle is a deliberate follow-up, not an oversight, and it is NOT implemented.**
-  The idle pipeline runs while the engine is idle, and a board with exactly one spare
-  encode session must not be holding it at the moment a stream starts. Wiring idle
-  needs a release-on-stream-start handshake with the same lease discipline the audio
-  meter uses (ADR-0007) — a protocol change, not a config change.
+* **LIVE branch only.** The idle builder has its own hardware selection and releases
+  its encoder lease before building a stream. The saved preference does not control it.
 * **The encoder is fixed when the session graph is built.** There is no mid-session
   swap, so the setting rides the idle-safe `reload-config` (never `change-config`,
   which would restart a live stream to change a preview setting) and takes effect on
@@ -129,6 +121,9 @@ Four scope facts matter to this tier specifically:
   | b | capability published, factory not installed | software | `{"code":"factory-missing"}` |
   | c | factory installed, refuses a declared property | software | `{"code":"property-failure","property":"<name>"}` |
   | d | built fine, then failed a state transition | the preview error path above | unchanged |
+
+  Live RK3588 never splices a software branch. It uses RGA/MPP even for a saved
+  Software preference, or leaves preview unavailable if the hardware check fails.
 
   (d) is the `preview-error` path documented in "A failed leg activation is never
   latched" — it is not special-cased for hardware, because once the graph is built the
@@ -219,6 +214,18 @@ next dial is served silence:
 (`tests/preview_ws.rs`), which asserts BOTH dials receive
 `{"type":"preview-error","reason":"source-unavailable"}` and that the leg saw two
 activation attempts.
+
+### A live source failure reaches WebRTC and then lets the viewer stop
+
+The WebRTC driver consumes the same bus, so an established peer receives the
+`pipeline-failed` hint instead of a stale frame, and its media consumer detaches.
+The control socket stays open, answers pings, and the connection releases its
+registry slot (preview demand) as soon as the failure is reported. Afterwards only
+control remains: the documented `{"action":"webrtc-stop"}` or a close ends it, so a
+stopped failed viewer never keeps the preview re-arming. A warm re-dial reads the
+leg's typed failure before any cached decoder state or negotiation, because the bus
+has no replay. Pinned by `webrtc_ws_omitted_preview` (established and reconnecting
+delivery, then stop/cleanup).
 
 ## Environment gating (`webrtcbin`)
 

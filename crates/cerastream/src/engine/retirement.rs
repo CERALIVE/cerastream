@@ -124,6 +124,10 @@ impl LegControl for SessionPreviewControl {
         self.preview.activate(input_id)
     }
 
+    fn session_failure(&self) -> Option<PreviewSourceFailure> {
+        self.preview.session_failure()
+    }
+
     fn deactivate(&self) {
         self.preview.deactivate();
     }

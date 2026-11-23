@@ -71,8 +71,11 @@ decode and compositor availability; the remaining provider migration is incomple
 Graph assembly, decoder caps and engine codec reports share the elementary-stream
 table in `crates/cerastream-core/src/graph/codec.rs`. Forced x264 keeps its H.264
 stream identity and its distinct encoder-probe request token.
-The live preview splice also takes its scaler from the HAL preview descriptor:
-RK3588 supplies `rgaconvert`; software preview retains `videoscale`.
+On RK3588, live preview uses `rgaconvert` and `mpph264enc` even with a saved
+Software preference. If the hardware encoder fails preflight, the engine leaves
+out the optional preview branch and warns without blocking the program stream.
+Software preview on other profiles is unchanged. See the
+[preview encoder contract](docs/notes/hardware-preview-encode.md#1-the-knob).
 
 Schema `0.22.0` adds the engine's automatic output codec
 (`encoder.default_codec`) and its session decision (`active_encode.route_reason`).

@@ -315,7 +315,7 @@ The optional `audio.delay_ms` (Phase 1.5, additive) sets the live A/V-sync delay
 the `Role::AudioDelay` element, clamped to `AUDIO_DELAY_MAX_MS` (2000 ms; mirrors
 CeraUI's `AUDIO_DELAY_MAX`). Legacy callers that omit `audio` are unaffected.
 
-The additive `preview_encode` selects which encoder the LIVE preview branch uses.
+The additive `preview_encode` requests an encoder for the LIVE preview branch.
 It rides `reload-config` — the idle-safe surface — and deliberately NOT
 `change-config`: `change-config` transactionally REPLACES a live stream, and the
 preview encoder is fixed when a session graph is built, so routing it there would
@@ -324,6 +324,11 @@ stream session; absent leaves the current selection unchanged (every legacy call
 Whether the platform can honour `"hardware"` at all is answered by
 `get-capabilities` → `preview.preview_hw_capability`, and what a live session
 actually got is reported on `status.preview_encoder_realized`.
+On RK3588, a saved `"software"` request remains accepted and unchanged but never
+adds a software live branch. If a preview server is bound, the engine tries its
+hardware preview; if encoder preflight fails, the program graph is built without
+the optional preview branch. See `rk3588-live-preview` in the engine journal.
+Neither the request values nor the status shape change.
 
 The additive `audio.backend` selects the persisted capture backend. The result
 reports `applies:"next-session"`: a live graph is never mutated. While idle, the
@@ -1007,12 +1012,14 @@ the board cannot honour. `mode` is the ACTIVE mode; the REQUESTED mode is
 deliberately NOT an engine fact (it is CeraUI's persisted config), which is why
 the two element names are reported instead: `selected_element` is what the
 platform's HAL descriptor publishes and `realized_element` is what is in the
-graph, so they differ exactly when a `hardware` request fell back — and
-`fallback_reason` then says why, in the same `code`-tagged vocabulary
+graph. If hardware falls back to software on a profile that permits it,
+`fallback_reason` says why, in the same `code`-tagged vocabulary
 `reload-config` uses. `property-failure` always names the property, which is the
 difference between "hardware preview is broken" and "this image's encoder plugin
 does not take `rc-mode`". A board with no capability never "fell back" — it never
 offered the toggle — so it reports no `selected_element` and no `fallback_reason`.
+On RK3588, the hardware status can also accompany a saved `"software"` request;
+if the hardware encoder is unavailable, there is no realized preview to report.
 
 `active_encode.input_codec` (additive-in-0.4.0) is the incoming, PRE-DECODE media
 codec token of the source feeding the encode — a clean `"h264"`/`"h265"`/`"mjpeg"`

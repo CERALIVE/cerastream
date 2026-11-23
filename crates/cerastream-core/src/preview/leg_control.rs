@@ -90,6 +90,10 @@ pub trait LegControl: Send + Sync {
     /// none was applied / a reconnect omitted it). Returns a typed outcome so the
     /// server can surface a failure to the client.
     fn activate(&self, input_id: Option<&str>) -> PreviewActivation;
+    /// Current live-session failure, without reactivating or changing the source.
+    fn session_failure(&self) -> Option<PreviewSourceFailure> {
+        None
+    }
     /// The last consumer left: return the shared preview to idle.
     fn deactivate(&self);
 
