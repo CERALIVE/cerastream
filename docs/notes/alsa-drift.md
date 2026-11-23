@@ -146,11 +146,14 @@ The four fixed cases run concurrently inside the test. Only the engine package's
 test profile is optimized; debug assertions and overflow checks remain enabled.
 Nextest reserves all its slots for this case so other live media tests do not
 compete with its workers. Each pipeline must reach EOS and cover the full
-simulated horizon. While it waits for EOS or an error, the fixture checks for
-synthetic clock progress in 60-second wall-clock windows and fails on a window
-with no progress. Slow runs are logged, but there is no fixed per-test runtime
-limit for the four-skew test. Other nextest timeouts, retry policies and all
-acceptance thresholds are unchanged.
+simulated horizon. The bus wait checks synthetic-clock progress every 60 seconds.
+If progress stops just after a check, the next check can still see progress, so
+detection can take up to two intervals after the last clock advance. On a stall,
+the test process exits nonzero before attempting to stop the native pipeline.
+Nextest retains a 10-minute last-resort kill for hangs outside the bus wait,
+including setup and teardown. That cap is more than twice the slowest observed
+pass: 214 seconds hosted and 243 seconds at 40% of one CPU.
+Other nextest timeouts, retry policies and all acceptance thresholds are unchanged.
 
 ## Reproduction and qualification
 

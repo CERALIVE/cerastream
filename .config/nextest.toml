@@ -66,12 +66,12 @@ filter = 'test(capture_failover_matrix)'
 test-group = "serial-integration"
 retries = 0
 
-# The four fixed skew cases run internally in parallel and detect stalls via
-# their synthetic clock. Report slow runs without imposing a total deadline.
+# The synthetic-clock watchdog handles capture stalls. Keep a 10 min last-resort
+# kill for native setup/teardown hangs: over twice the 243 s constrained pass.
 [[profile.default.overrides]]
 filter = 'binary_id(=cerastream::alsa_drift) & test(=four_hour_capture_stays_continuous_and_synchronized)'
 threads-required = "num-test-threads"
-slow-timeout = "60s"
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 # CI profile: report every failure in one run instead of stopping at the first, and
 # emit a JUnit report for the Actions summary. Selected in ci.yml with `-P ci`.
@@ -114,4 +114,4 @@ path = "junit.xml"
 [[profile.ci.overrides]]
 filter = 'binary_id(=cerastream::alsa_drift) & test(=four_hour_capture_stays_continuous_and_synchronized)'
 threads-required = "num-test-threads"
-slow-timeout = "60s"
+slow-timeout = { period = "60s", terminate-after = 10 }

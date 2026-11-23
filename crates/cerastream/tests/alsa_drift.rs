@@ -8,6 +8,8 @@ mod encode;
 mod native_source;
 #[path = "alsa_drift/source.rs"]
 mod source;
+#[path = "alsa_drift/watchdog.rs"]
+mod watchdog;
 
 use std::sync::{Arc, Mutex};
 
@@ -98,27 +100,6 @@ impl Measurements {
     }
 }
 
-fn wait_for_capture_end(
-    bus: &gst::Bus,
-    clock: &gstreamer_check::TestClock,
-    progress_window: gst::ClockTime,
-) -> Option<gst::Message> {
-    let mut last_progress = clock.time();
-    loop {
-        if let Some(message) = bus.timed_pop_filtered(
-            progress_window,
-            &[gst::MessageType::Eos, gst::MessageType::Error],
-        ) {
-            return Some(message);
-        }
-        let now = clock.time();
-        if now <= last_progress {
-            return None;
-        }
-        last_progress = now;
-    }
-}
-
 fn characterize(ppm: i32, seconds: u64, driver_timestamps: bool) -> Measurements {
     gst::init().unwrap();
     let clock = gstreamer_check::TestClock::with_start_time(gst::ClockTime::ZERO);
@@ -179,20 +160,8 @@ fn characterize(ppm: i32, seconds: u64, driver_timestamps: bool) -> Measurements
     pipeline.add_many([&source, sink.upcast_ref()]).unwrap();
     source.link(&sink).unwrap();
     pipeline.set_state(gst::State::Playing).unwrap();
-    // Wait for EOS, not just the clock horizon: the resamplers still have to drain.
-    let message = wait_for_capture_end(
-        &pipeline.bus().unwrap(),
-        &clock,
-        gst::ClockTime::from_seconds(60),
-    );
-    pipeline.set_state(gst::State::Null).unwrap();
-    let message = message.unwrap_or_else(|| {
-        panic!(
-            "accelerated capture stopped making progress: ppm={ppm} clock={} delivered_frames={}",
-            clock.time(),
-            measurements.lock().unwrap().frames
-        )
-    });
+    let message =
+        watchdog::finish_capture(&pipeline, &clock, gst::ClockTime::from_seconds(60), ppm);
     assert!(
         matches!(message.view(), gst::MessageView::Eos(_)),
         "{message:?}"
@@ -244,15 +213,6 @@ fn four_hour_capture_stays_continuous_and_synchronized() {
         failures.is_empty(),
         "clock skews outside the fixed contract: {failures:?}"
     );
-}
-
-#[test]
-fn capture_watchdog_rejects_a_stalled_synthetic_clock() {
-    gst::init().unwrap();
-    let clock = gstreamer_check::TestClock::with_start_time(gst::ClockTime::ZERO);
-    let bus = gst::Bus::new();
-
-    assert!(wait_for_capture_end(&bus, &clock, gst::ClockTime::ZERO).is_none());
 }
 
 #[test]
