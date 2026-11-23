@@ -27,6 +27,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::io::AsyncReadExt;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -283,6 +284,11 @@ async fn omitted_live_preview_reports_failure_to_established_webrtc() {
 
     assert_pipeline_failed(&mut ws, true).await;
     assert_pong(&mut ws).await;
+    assert_eq!(
+        fx.server.publisher().receiver_count(),
+        0,
+        "the failed viewer must unsubscribe while the control socket is still open"
+    );
     assert_stop_releases(&fx.server, &mut ws).await;
     fx.tasks.shutdown().await;
 }
@@ -291,7 +297,8 @@ async fn omitted_live_preview_reports_failure_to_established_webrtc() {
 async fn omitted_live_preview_reports_failure_on_warm_webrtc_reconnect() {
     let leg = Arc::new(OmissibleLeg::default());
     let mut fx = fixture(Arc::clone(&leg)).await;
-    let ws = play_webrtc(fx.addr).await;
+    let mut ws = play_webrtc(fx.addr).await;
+    assert_stop_releases(&fx.server, &mut ws).await;
     drop(ws);
 
     fx.stop_producer.send(()).unwrap();
@@ -301,6 +308,11 @@ async fn omitted_live_preview_reports_failure_on_warm_webrtc_reconnect() {
 
     assert_pipeline_failed(&mut rejoin, false).await;
     assert_pong(&mut rejoin).await;
+    assert_eq!(
+        fx.server.publisher().receiver_count(),
+        0,
+        "a warm failure must not keep a media subscription"
+    );
     assert_stop_releases(&fx.server, &mut rejoin).await;
     assert_eq!(
         leg.activations.load(Ordering::Relaxed),
@@ -308,4 +320,37 @@ async fn omitted_live_preview_reports_failure_on_warm_webrtc_reconnect() {
         "warm rejoin must not rebuild the leg"
     );
     fx.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_webrtc_control_socket_evicts_silent_viewer() {
+    let leg = Arc::new(OmissibleLeg {
+        omitted: AtomicBool::new(true),
+        ..OmissibleLeg::default()
+    });
+    let server = Arc::new(
+        PreviewServer::with_leg(320, 180, leg).with_timings(PreviewTimings {
+            ping_interval: Duration::from_millis(20),
+            pong_deadline: Duration::from_millis(80),
+            ..PreviewTimings::default()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(server.serve(listener));
+
+    let mut ws = start_socket(addr).await;
+    assert_pipeline_failed(&mut ws, false).await;
+    // Keep TCP open but bypass tungstenite, which would automatically pong.
+    let MaybeTlsStream::Plain(mut tcp) = ws.into_inner() else {
+        panic!("expected a plain TCP socket");
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut buf = [0; 256];
+        while tcp.read(&mut buf).await.unwrap() != 0 {}
+    })
+    .await
+    .expect("failed WebRTC socket must disconnect when the viewer stops answering");
+    tasks.shutdown().await;
 }

@@ -31,7 +31,7 @@ enum FromBin {
 }
 
 /// The client → server signaling frames the driver accepts.
-enum ClientFrame {
+pub(in crate::preview) enum ClientFrame {
     Answer(String),
     Ice(IceCandidate),
     Other,
@@ -290,7 +290,7 @@ fn failed_frame(session_id: &str, reason: PreviewFailureReason) -> String {
     super::failed_frame(Some(session_id), reason)
 }
 
-fn parse_client_frame(text: &str) -> ClientFrame {
+pub(in crate::preview) fn parse_client_frame(text: &str) -> ClientFrame {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
         return ClientFrame::Other;
     };
