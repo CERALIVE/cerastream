@@ -31,7 +31,15 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
-## [2026.11.3] - schema 0.25.0 (unreleased)
+## [2026.11.4] - schema 0.26.0 (unreleased)
+
+- Opt into one current lifecycle `status` with `subscribe-events.snapshot: true`.
+  A supporting engine advertises `status-snapshot` and sends `snapshot: true`
+  before subsequent live events, even when the engine is freshly Idle.
+  Scoped Starting, Streaming and Stopping snapshots preserve `attempt_id`;
+  Idle and unscoped status omit it. Existing subscriptions do not opt in.
+
+## [2026.11.3] — 2026-11-24 — schema 0.25.0 (published 2026-11-24)
 
 - Prepare one attempt on the launch socket, submit the optional
   `start.attempt_id`, and cancel only that attempt, even after a lost reply.

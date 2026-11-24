@@ -564,7 +564,8 @@ impl Engine {
             ConfigChangePhase::RollbackFailed,
             Some(reason.to_string()),
         ));
-        self.publish(Event::status(StreamState::Idle, false, None));
+        let _inner = self.inner.lock();
+        self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
         ChangeConfigResult {
             attempt_id: attempt_id.to_string(),
             phase: ConfigChangePhase::RollbackFailed,

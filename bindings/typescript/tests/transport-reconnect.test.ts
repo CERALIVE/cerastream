@@ -11,6 +11,9 @@ import type { Socket } from 'bun';
 // spinning rather than rejecting forever.
 
 import { connect } from '../src/client.js';
+import { rpcRequestSchema } from '../src/envelope.js';
+import type { EventParams } from '../src/events.js';
+import { subscribeEventsParamsSchema } from '../src/messages.js';
 
 interface MockServer {
 	path: string;
@@ -20,7 +23,7 @@ interface MockServer {
 	stop(): void;
 }
 
-function startMock(path: string): MockServer {
+function startMock(path: string, snapshots = false): MockServer {
 	const state = { connections: 0, subscribeCount: 0 };
 	let active: Socket<undefined> | undefined;
 
@@ -34,10 +37,7 @@ function startMock(path: string): MockServer {
 			data(socket, chunk) {
 				for (const line of chunk.toString('utf8').split('\n')) {
 					if (line.length === 0) continue;
-					const msg = JSON.parse(line) as {
-						id?: number | string;
-						method?: string;
-					};
+					const msg = rpcRequestSchema.parse(JSON.parse(line));
 					if (msg.method === 'hello') {
 						reply(socket, msg.id, {
 							protocol: 'cerastream-ipc/1',
@@ -46,7 +46,19 @@ function startMock(path: string): MockServer {
 						});
 					} else if (msg.method === 'subscribe-events') {
 						state.subscribeCount += 1;
-						reply(socket, msg.id, { subscribed: ['status'] });
+						const params = subscribeEventsParamsSchema.parse(msg.params);
+						const result = JSON.stringify({
+							jsonrpc: '2.0',
+							id: msg.id,
+							result: { subscribed: ['status'] },
+						});
+						const receipt = JSON.stringify({
+							jsonrpc: '2.0',
+							method: 'event',
+							params: { type: 'status', seq: 0, state: 'idle', streaming: false, snapshot: true },
+						});
+						socket.write(snapshots && params.snapshot ? `${result}\n${receipt}\n` : `${result}\n`);
+						socket.flush();
 					} else {
 						reply(socket, msg.id, {});
 					}
@@ -80,6 +92,37 @@ function reply(socket: Socket<undefined>, id: unknown, result: unknown): void {
 
 const tmp = mkdtempSync(join(tmpdir(), 'cerastream-reconnect-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 1 }));
+
+test('opt-in receives a coalesced lifecycle receipt on subscribe and reconnect', async () => {
+	const path = join(tmp, 'snapshot.sock');
+	const mock = startMock(path, true);
+	const client = await connect({
+		socketPath: path,
+		autoReconnect: true,
+		reconnectInitialDelayMs: 1,
+	});
+	const observed: EventParams[] = [];
+	const legacy: EventParams[] = [];
+	const reconnected = Promise.withResolvers<void>();
+	try {
+		// The mock allows mixed modes to test defensive local routing; the real
+		// server rejects the second status mode on a physical socket.
+		await client.subscribeEvents({ topics: ['status'] }, (event) => legacy.push(event));
+		await client.subscribeEvents({ topics: ['status'], snapshot: true }, (event) => {
+			observed.push(event);
+			if (mock.connections === 2) reconnected.resolve();
+		});
+		const expected = { type: 'status', seq: 0, state: 'idle', streaming: false, snapshot: true };
+		expect(observed).toEqual([expected]);
+		mock.dropActive();
+		await reconnected.promise;
+		expect(observed).toEqual([expected, expected]);
+		expect(legacy).toEqual([]);
+	} finally {
+		await client.close();
+		mock.stop();
+	}
+}, 2000);
 
 describe('auto-reconnect re-handshakes and re-subscribes after a drop', () => {
 	test('a dropped socket triggers a fresh connection + re-subscribe', async () => {

@@ -53,6 +53,8 @@ import {
 	setEdidProfileResultSchema,
 	startParamsSchema,
 	startResultSchema,
+	subscribeEventsParamsSchema,
+	subscribeEventsResultSchema,
 } from './messages.js';
 import { controlSocketPath } from './paths.js';
 import { type ListSwitchTargetsResult, listSwitchTargetsResultSchema } from './session-switch.js';
@@ -224,8 +226,9 @@ interface Pending {
 }
 
 interface ActiveSubscription extends Subscription {
-	handler: EventHandler;
-	topics: EventTopic[];
+	readonly handler: EventHandler;
+	readonly topics: EventTopic[];
+	readonly snapshot: boolean;
 }
 
 const DEFAULTS = {
@@ -406,17 +409,22 @@ class ClientImpl implements CerastreamClient {
 		params: SubscribeEventsParams,
 		handler: EventHandler,
 	): Promise<Subscription> {
-		const result = await this.call('subscribe-events', params);
-		const sub: ActiveSubscription = {
-			result,
-			handler,
-			topics: result.subscribed,
-			close: () => {
-				this.subscriptions.delete(sub);
-			},
-		};
-		this.subscriptions.add(sub);
-		return sub;
+		const parsed = subscribeEventsParamsSchema.parse(params);
+		return this.request('subscribe-events', parsed, (value) => {
+			// The next NDJSON line may already be in this same socket read.
+			const result = subscribeEventsResultSchema.parse(value);
+			const sub: ActiveSubscription = {
+				result,
+				handler,
+				topics: result.subscribed,
+				snapshot: parsed.snapshot === true && result.subscribed.includes('status'),
+				close: () => {
+					this.subscriptions.delete(sub);
+				},
+			};
+			this.subscriptions.add(sub);
+			return sub;
+		});
 	}
 
 	async close(): Promise<void> {
@@ -443,6 +451,10 @@ class ClientImpl implements CerastreamClient {
 	}
 
 	private rawRequest(method: string, params: unknown): Promise<unknown> {
+		return this.request(method, params, (value) => value);
+	}
+
+	private request<T>(method: string, params: unknown, decode: (value: unknown) => T): Promise<T> {
 		const socket = this.socket;
 		if (!socket) {
 			return Promise.reject(
@@ -457,12 +469,25 @@ class ClientImpl implements CerastreamClient {
 		};
 		if (params !== undefined) envelope.params = params;
 
-		return new Promise<unknown>((resolve, reject) => {
+		return new Promise<T>((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.pending.delete(id);
 				reject(new CerastreamTimeoutError(method, this.requestTimeoutMs));
 			}, this.requestTimeoutMs);
-			this.pending.set(id, { method, resolve, reject, timer });
+			this.pending.set(id, {
+				method,
+				resolve(value) {
+					try {
+						resolve(decode(value));
+					} catch (error) {
+						reject(
+							error instanceof Error ? error : new CerastreamConnectionError('invalid response'),
+						);
+					}
+				},
+				reject,
+				timer,
+			});
 			try {
 				socket.send(JSON.stringify(envelope));
 			} catch (err) {
@@ -528,8 +553,9 @@ class ClientImpl implements CerastreamClient {
 		const parsed = eventParamsSchema.safeParse(params);
 		if (!parsed.success) return;
 		const event = parsed.data;
+		const snapshot = event.type === 'status' && event.snapshot === true;
 		for (const sub of this.subscriptions) {
-			if (sub.topics.includes(event.type)) sub.handler(event);
+			if (sub.topics.includes(event.type) && (!snapshot || sub.snapshot)) sub.handler(event);
 		}
 	}
 
@@ -575,9 +601,16 @@ class ClientImpl implements CerastreamClient {
 
 	private async resubscribe(): Promise<void> {
 		const topics = new Set<EventTopic>();
-		for (const sub of this.subscriptions) for (const t of sub.topics) topics.add(t);
+		let snapshot = false;
+		for (const sub of this.subscriptions) {
+			for (const topic of sub.topics) topics.add(topic);
+			snapshot ||= sub.snapshot;
+		}
 		if (topics.size === 0) return;
-		await this.rawRequest('subscribe-events', { topics: [...topics] });
+		await this.rawRequest('subscribe-events', {
+			topics: [...topics],
+			...(snapshot ? { snapshot } : {}),
+		});
 	}
 }
 

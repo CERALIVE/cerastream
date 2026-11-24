@@ -16,6 +16,9 @@ use tokio::time::timeout;
 use super::*;
 use crate::engine::probe::NetworkCodecCell;
 
+#[path = "status_snapshot.rs"]
+mod status_snapshot;
+
 struct Server {
     path: PathBuf,
     task: JoinHandle<std::io::Result<()>>,

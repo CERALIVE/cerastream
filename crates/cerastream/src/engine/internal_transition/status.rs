@@ -38,6 +38,7 @@ pub(super) fn transition_status_event(
         seq: 0,
         state: StreamState::Streaming,
         streaming: true,
+        snapshot: false,
         attempt_id,
         active_input: active_encode.active_input.clone(),
         active_profile: None,
@@ -77,6 +78,6 @@ pub(super) fn publish_idle_and_restore(engine: &Engine) {
         inner.transition_cancel = None;
         inner.intent.projection_diverged = false;
         inner.finish_attempt();
+        engine.publish_lifecycle(Event::status(StreamState::Idle, false, None));
     }
-    engine.publish(Event::status(StreamState::Idle, false, None));
 }

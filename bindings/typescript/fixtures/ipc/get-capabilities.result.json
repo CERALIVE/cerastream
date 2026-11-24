@@ -82,7 +82,8 @@
     "video-passthrough",
     "composition",
     "capture-selection-clear",
-    "attempt-scoped-start"
+    "attempt-scoped-start",
+    "status-snapshot"
   ],
   "pixel_paths": "silicon-only"
 }

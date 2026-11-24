@@ -56,6 +56,9 @@ pub enum Event {
         seq: u64,
         state: StreamState,
         streaming: bool,
+        /// Present only on private subscribe-time lifecycle snapshots.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        snapshot: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt_id: Option<crate::start_attempt::StartAttemptId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,6 +210,25 @@ pub enum Event {
 }
 
 impl Event {
+    pub(crate) fn lifecycle_key(
+        &self,
+    ) -> Option<(StreamState, Option<&crate::start_attempt::StartAttemptId>)> {
+        match self {
+            Self::Status {
+                state, attempt_id, ..
+            } => Some((*state, attempt_id.as_ref())),
+            _ => None,
+        }
+    }
+
+    /// Mark a status as a read-only subscription receipt.
+    #[must_use]
+    pub fn as_snapshot(mut self) -> Self {
+        if let Self::Status { snapshot, .. } = &mut self {
+            *snapshot = true;
+        }
+        self
+    }
     /// A plain `Status` heartbeat: no egress-spool telemetry. `seq` is filled by
     /// the bus at publish time.
     #[must_use]
@@ -215,6 +237,7 @@ impl Event {
             seq: 0,
             state,
             streaming,
+            snapshot: false,
             attempt_id: None,
             active_input,
             active_profile: None,
@@ -242,6 +265,7 @@ impl Event {
             seq: 0,
             state,
             streaming,
+            snapshot: false,
             attempt_id: None,
             active_input,
             active_profile,
@@ -268,6 +292,7 @@ impl Event {
             seq: 0,
             state: StreamState::Streaming,
             streaming: true,
+            snapshot: false,
             attempt_id: None,
             active_input: None,
             active_profile: None,
@@ -366,6 +391,8 @@ pub struct EventEnvelope {
     pub jsonrpc: crate::protocol::JsonRpcV2,
     pub method: EventMethod,
     pub params: Event,
+    #[serde(skip)]
+    pub(crate) audience: crate::bus::EventAudience,
 }
 
 /// The literal `"event"` method tag for notifications.
@@ -383,6 +410,7 @@ impl EventEnvelope {
             jsonrpc: crate::protocol::JsonRpcV2,
             method: EventMethod::Event,
             params,
+            audience: crate::bus::EventAudience::Everyone,
         }
     }
 }

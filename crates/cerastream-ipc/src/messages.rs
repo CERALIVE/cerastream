@@ -666,6 +666,9 @@ pub struct SubscribeEventsParams {
     /// Topics to subscribe to; absent ⇒ all topics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topics: Option<Vec<EventTopic>>,
+    /// Request one current lifecycle status when subscribing to `status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<bool>,
 }
 
 /// `subscribe-events` result (`subscribeEventsResultSchema`).

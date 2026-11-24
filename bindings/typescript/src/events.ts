@@ -86,6 +86,7 @@ export type PreviewEncoderRealized = z.infer<typeof previewEncoderRealizedSchema
 export const statusEventSchema = z.object({
 	type: z.literal('status'),
 	seq,
+	snapshot: z.boolean().optional(), // true for the private lifecycle receipt
 	state: streamStateSchema,
 	streaming: z.boolean(),
 	attempt_id: startAttemptIdSchema.optional(),

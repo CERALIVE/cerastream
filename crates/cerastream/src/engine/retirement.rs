@@ -131,7 +131,7 @@ impl Engine {
                 inner.retiring = None;
                 if inner.state == StreamState::Stopping {
                     inner.state = StreamState::Idle;
-                    self.publish(Event::status(StreamState::Idle, false, None));
+                    self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
                 }
                 true
             }

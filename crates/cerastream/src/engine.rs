@@ -863,6 +863,7 @@ impl Engine {
     /// Attach the IPC event bus so the engine can publish runtime events. Called
     /// once, after the server is built and before it serves.
     pub fn set_bus(&self, bus: EventBus) {
+        bus.initialize_lifecycle();
         let _ = self.bus.set(bus);
     }
 
@@ -891,6 +892,12 @@ impl Engine {
     fn publish(&self, event: Event) {
         if let Some(bus) = self.bus.get() {
             bus.publish(event);
+        }
+    }
+
+    fn publish_lifecycle(&self, event: Event) {
+        if let Some(bus) = self.bus.get() {
+            bus.publish_lifecycle(event);
         }
     }
 
