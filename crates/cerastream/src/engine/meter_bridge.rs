@@ -121,8 +121,8 @@ impl Engine {
             let mut program_events = meter.note_streaming_level(level, now);
             events.append(&mut program_events);
         }
-        drop(meter);
-        drop(registry);
+        // Under the meter lock, so a reading of a replaced target never follows the
+        // acknowledgement of its replacement. The bus send does not block.
         for event in events {
             self.publish(event);
         }

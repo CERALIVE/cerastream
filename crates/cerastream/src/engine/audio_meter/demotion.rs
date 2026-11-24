@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::{AudioMeterHost, MeterSidecar};
 
 use crate::engine::meter_select::MeterTarget;
@@ -29,6 +30,8 @@ pub(super) const SILENT_RETRY_WINDOW: Duration = Duration::from_secs(10);
 /// The live meter for one selected device.
 pub(super) struct Live<S: MeterSidecar> {
     pub(super) host: AudioMeterHost<S>,
+    /// The backend the sidecar was opened through.
+    pub(super) backend: AudioBackend,
     pub(super) device: String,
     pub(super) capture_target: String,
     /// When the sidecar most recently became the confirmed owner. Only time spent

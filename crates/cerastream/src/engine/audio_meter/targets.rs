@@ -8,8 +8,9 @@
 //! A capture that cannot share its card with the program (an ALSA capture, or any
 //! capture under an ALSA program) is released at the launch barrier and re-acquired
 //! only after teardown completed; a PipeWire capture under a PipeWire program keeps
-//! running beside it. While a session is in flight the program owns the
-//! `audio-level` topic, so no idle state is published.
+//! running beside it. While a lease-taking session is in flight the program owns the
+//! `audio-level` topic, so no idle state is published; a session without audio opens
+//! no card and changes nothing here.
 
 use std::time::{Duration, Instant};
 
@@ -343,6 +344,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
             .extend(previous.into_iter().filter_map(|capture| capture.live));
         self.targets.captures = captures;
         self.targets.published = None;
+        // An `input_id` may now name another device: its cached reading must not
+        // hydrate a subscriber that arrives after this change is acknowledged.
+        self.targets.last_event = None;
     }
 
     /// Close what a list change dropped. Runs first in the tick, before any capture
@@ -354,19 +358,17 @@ impl<F: SidecarFactory> AudioMeter<F> {
     }
 
     /// Close a live capture within the sidecar's bound and retire it through the
-    /// quarantine, so a release that has not finished is retained, never dropped.
-    /// `false` when the device could not be confirmed released.
-    pub(super) fn retire_closing(&mut self, live: Live<F::Sidecar>, now: Instant) -> bool {
+    /// quarantine, so a release that has not finished is retained there, never dropped.
+    pub(super) fn retire_closing(&mut self, live: Live<F::Sidecar>, now: Instant) {
         let mut sidecar = live.host.into_sidecar();
-        let released = !sidecar.is_open() || sidecar.close();
-        self.retire_sidecar(sidecar, live.capture_target, now);
-        released
+        sidecar.close();
+        self.retire_sidecar(sidecar, live.backend, live.capture_target, now);
     }
 
     /// Whether a capture must give its card up to a launching program: ALSA never
     /// shares a capture handle, and an ALSA program cannot open a card a PipeWire
     /// node is holding.
-    const fn exclusive(&self, backend: AudioBackend) -> bool {
+    pub(super) const fn exclusive(&self, backend: AudioBackend) -> bool {
         matches!(backend, AudioBackend::Alsa) || self.uses_exclusive_lease()
     }
 
@@ -455,10 +457,14 @@ impl<F: SidecarFactory> AudioMeter<F> {
             capture.idle = Idle::Busy;
             return;
         }
-        match self.factory.open(capture.backend, &target.capture_target) {
+        match self
+            .factory
+            .open_pinned(capture.backend, &target.capture_target)
+        {
             Ok(sidecar) => {
                 capture.live = Some(Live {
                     host: AudioMeterHost::new(sidecar, target.identity.clone()),
+                    backend: capture.backend,
                     device: target.device.clone(),
                     capture_target: target.capture_target.clone(),
                     owning_since: None,
@@ -466,7 +472,12 @@ impl<F: SidecarFactory> AudioMeter<F> {
             }
             Err(failed) => {
                 if let Some(sidecar) = failed {
-                    self.retire_sidecar(sidecar, target.capture_target.clone(), now);
+                    self.retire_sidecar(
+                        sidecar,
+                        capture.backend,
+                        target.capture_target.clone(),
+                        now,
+                    );
                 }
                 capture.idle = Idle::Busy;
                 capture.silent = false;
@@ -576,25 +587,26 @@ impl<F: SidecarFactory> AudioMeter<F> {
     }
 
     /// A lease-taking launch begins: hold every capture that cannot share its card
-    /// off the device until teardown completes. `Err` is the typed
-    /// `audio.device_busy` when one of them could not be confirmed released.
+    /// off the device until teardown completes. A live, removed or quarantined one
+    /// each gets its bounded release; `Err` is the typed `audio.device_busy` when any
+    /// could not be confirmed, since a mix may open a card the mode does not name.
     pub(super) fn raise_barrier(&mut self, now: Instant) -> Result<(), &'static str> {
         self.barrier = Some(Barrier::launch(now));
         self.targets.last_event = None;
+        self.close_exclusive_quarantine();
         self.drain_retiring_targets(now);
-        let mut released = true;
         for index in 0..self.targets.captures.len() {
             if !self.exclusive(self.targets.captures[index].backend) {
                 continue;
             }
             if let Some(live) = self.targets.captures[index].live.take() {
-                released &= self.retire_closing(live, now);
+                self.retire_closing(live, now);
                 let capture = &mut self.targets.captures[index];
                 capture.idle = Idle::Busy;
                 capture.reading = None;
             }
         }
-        if released {
+        if !self.exclusive_release_outstanding() {
             return Ok(());
         }
         self.lower_barrier();
@@ -620,6 +632,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     pub(super) fn lower_barrier(&mut self) {
         self.barrier = None;
         self.targets.published = None;
+        self.targets.last_event = None;
     }
 
     pub(super) fn expire_barrier(&mut self, now: Instant) {

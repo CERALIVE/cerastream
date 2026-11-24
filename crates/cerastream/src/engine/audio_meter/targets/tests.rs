@@ -21,6 +21,9 @@ use super::super::mode::MeterMode;
 use super::super::tests::{open_fd_count, registry, Card, FakeFactory, TICK};
 use super::super::{AudioMeter, SidecarFactory};
 
+mod hydration;
+mod lease;
+
 const USB: &str = "hw:CARD=usbaudio";
 const MINI: &str = "hw:CARD=MINI";
 const CODEC: &str = "hw:CARD=es8316";
@@ -42,9 +45,11 @@ fn alsa_target(input_id: &str, device: &str) -> WireTarget {
 }
 
 /// The injected clock: `run` advances it one engine tick per step.
+/// It prints every change of the observed states, for a `--no-capture` run.
 struct Clock {
     t0: Instant,
     ticks: u32,
+    shown: Vec<(String, MeterInputState)>,
 }
 
 impl Clock {
@@ -52,6 +57,7 @@ impl Clock {
         Self {
             t0: Instant::now(),
             ticks: 0,
+            shown: Vec::new(),
         }
     }
 
@@ -67,7 +73,19 @@ impl Clock {
     ) -> Vec<Event> {
         let mut events = Vec::new();
         for _ in 0..steps {
-            events.extend(meter.tick(devices, self.now()));
+            let tick = meter.tick(devices, self.now());
+            for event in &tick {
+                let observed = states(event);
+                if !observed.is_empty() && observed != self.shown {
+                    let at = self.now().saturating_duration_since(self.t0);
+                    println!(
+                        "t={at:?} input_states={observed:?} inputs={:?}",
+                        inputs(event)
+                    );
+                    self.shown = observed;
+                }
+            }
+            events.extend(tick);
             self.ticks += 1;
         }
         events

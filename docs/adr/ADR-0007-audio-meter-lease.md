@@ -671,7 +671,17 @@ running engine advertises `audio-idle-input-meters`.
   PipeWire engine whose registry lists PipeWire nodes only, the ALSA card opened
   directly (HDMI-IN with no node). Anything else is `absent`. `embedded` and
   `silence` are not local captures and read `unsupported`; a network source's own
-  sound gets no idle target.
+  sound gets no idle target. `target.object` alone does not pin a PipeWire stream:
+  WirePlumber links it to the default source when the target is missing. A target's
+  stream therefore sets `node.dont-fallback` and `node.dont-move`, so a lost target is
+  an error, never another card. `node.dont-reconnect` is left out: in 0.5.8 (the
+  image's version) it leaves an already handled stream unlinked without an error, even
+  when its own target returns. The single-preference and program streams are
+  unchanged. This is read from the WirePlumber 0.5.8 and 0.5.19 policy sources and
+  pinned by unit tests; no board or live session manager has exercised it.
+- **A rebound id never replays its old device.** Changing the list or the backend drops
+  the hydration snapshot, and readings are published under the meter lock, so after
+  `set-meter-targets` is acknowledged a subscriber sees only the new device or nothing.
 - **States are delivery truth.** `level`, or `quiet` when every channel peaks under
   -60 dBFS (the empty bar of the operator's meter), needs a sample inside the §10
   window (2 s) of the current owner window. An open capture with no sample yet is
@@ -690,14 +700,17 @@ running engine advertises `audio-idle-input-meters`.
   and was already rolled back.
 - **The launch barrier.** On a lease-taking launch (§7), every capture that cannot
   share its card (an ALSA-backend capture, or any capture under an ALSA program) is
-  closed within the sidecar's bound BEFORE the program opens. An unconfirmed release
-  fails the start with `audio.device_busy`, because the barrier cannot know every
-  card a mix opens. None is reopened before `stream_released` or a failed launch;
+  closed within the sidecar's bound BEFORE the program opens, including one the client
+  already removed and one whose earlier release is still quarantined. An unconfirmed
+  release fails the start with `audio.device_busy`, because the barrier cannot know
+  every card a mix opens; a release that never finishes refuses every lease-taking
+  start until it does. This covers §10-§13's own sidecar too. None is reopened before `stream_released` or a failed launch;
   the §5.2 backstops (30 s launch, 30 s teardown) bound a caller that dies
   mid-transition. A PipeWire capture under a PipeWire program keeps running beside
   the program.
-- **The program owns the topic while a session is in flight.** No idle state is
-  published from launch to release. A single-input session's program-tail levels are
+- **The program owns the topic while a lease-taking session is in flight.** No idle
+  state is published from launch to release; a session without audio (§7 `none`) raises
+  no barrier and changes nothing. A single-input session's program-tail levels are
   published directly while it plays, and a mix publishes its own per-input levels as
   before. Every state is published again on release.
 - **The top-level fields mirror the FIRST target**, the client's main input: its own
@@ -706,7 +719,7 @@ running engine advertises `audio-idle-input-meters`.
   stays within §8, and earlier bindings keep parsing.
 
 The lease FSM and §10-§13 are untouched. Host tests:
-`engine/audio_meter/targets/tests.rs` (fake devices, an injected clock and
+`engine/audio_meter/targets/tests.rs` and `targets/tests/` (fake devices, an injected clock and
 `/proc/self/fd` counts) and `preview/meter_sidecar.rs`
 `a_failed_open_leaves_every_element_at_null`. Device CPU per idle target is owed to
 the live-audio plan's device acceptance; no board ran this change.

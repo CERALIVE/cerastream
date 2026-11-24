@@ -1666,12 +1666,14 @@ fn the_feature_catalog_is_filtered_not_reordered() {
     );
 }
 
-/// Todo 11: the engine advertises idle per-input meters and applies the list it is
-/// given, without opening anything on the RPC path.
+/// Todo 11: the engine advertises idle per-input meters, and the real RPC changes
+/// what the meter reports, not only the reply. None of these devices is opened.
 #[tokio::test]
 async fn idle_input_meter_targets_are_advertised_and_applied() {
     use cerastream_ipc::constants::AUDIO_IDLE_INPUT_METERS_FEATURE;
-    use cerastream_ipc::messages::{MeterTarget, SetMeterTargetsParams};
+    use cerastream_ipc::dispatch::{handle_method, Dispatch, HandshakeConfig};
+    use cerastream_ipc::events::MeterInputState;
+    use serde_json::json;
 
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     let caps = engine.get_capabilities().await.expect("get-capabilities");
@@ -1681,19 +1683,48 @@ async fn idle_input_meter_targets_are_advertised_and_applied() {
         .iter()
         .any(|feature| feature == AUDIO_IDLE_INPUT_METERS_FEATURE));
 
-    let targets = vec![MeterTarget {
-        input_id: "mic".to_string(),
-        device: "hw:CARD=CerastreamTestMic".to_string(),
-        backend: None,
-    }];
-    let applied = engine
-        .set_meter_targets(SetMeterTargetsParams {
-            targets: targets.clone(),
-        })
-        .await
-        .expect("set-meter-targets");
+    let mic = json!({ "input_id": "mic", "device": "hw:CARD=CerastreamNoSuchMic" });
+    let net = json!({ "input_id": "net", "device": "embedded" });
+    let swapped = json!({ "input_id": "mic", "device": "embedded" });
+    for (targets, expected) in [
+        (
+            json!([mic, net]),
+            vec![
+                ("mic", MeterInputState::Absent),
+                ("net", MeterInputState::Unsupported),
+            ],
+        ),
+        (json!([net]), vec![("net", MeterInputState::Unsupported)]),
+        (
+            json!([swapped]),
+            vec![("mic", MeterInputState::Unsupported)],
+        ),
+    ] {
+        let reply = handle_method(
+            &engine,
+            &HandshakeConfig::default(),
+            true,
+            "set-meter-targets",
+            Some(json!({ "targets": targets })),
+        )
+        .await;
+        assert!(
+            matches!(&reply, Ok(Dispatch::Reply(reply)) if reply["targets"] == targets),
+            "set-meter-targets refused {targets}"
+        );
 
-    assert_eq!(applied.targets, targets);
+        engine.audio_meter_tick();
+
+        let Some(Event::AudioLevel { input_states, .. }) = engine.audio_meter_snapshot().await
+        else {
+            panic!("the meter reports nothing for {targets}");
+        };
+        let observed: Vec<(&str, MeterInputState)> = input_states
+            .iter()
+            .map(|state| (state.input_id.as_str(), state.state))
+            .collect();
+        assert_eq!(observed, expected, "the meter's own state after {targets}");
+    }
 }
 
 fn preview_encoder_factory(video: VideoCodec, platform: PlatformProfile) -> String {

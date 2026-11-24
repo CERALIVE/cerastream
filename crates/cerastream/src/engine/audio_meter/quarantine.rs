@@ -34,6 +34,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::MeterSidecar;
 
 use crate::engine::meter_select::MeterTarget;
@@ -60,6 +61,7 @@ const RELEASE_BACKOFF_WINDOW: Duration = Duration::from_secs(300);
 /// actually completes instead of abandoning it to `Drop`.
 pub(super) struct Quarantined<S> {
     sidecar: S,
+    backend: AudioBackend,
     target: String,
 }
 
@@ -79,7 +81,12 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// its still-releasing pipeline exactly as described above.
     pub(super) fn retire_live(&mut self, now: Instant) {
         if let Some(live) = self.live.take() {
-            self.retire_sidecar(live.host.into_sidecar(), live.capture_target, now);
+            self.retire_sidecar(
+                live.host.into_sidecar(),
+                live.backend,
+                live.capture_target,
+                now,
+            );
         }
     }
 
@@ -88,11 +95,21 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// releases every resource normally). A poll that has not completed is
     /// quarantined rather than dropped, and the target's failure streak is
     /// recorded so a target that keeps failing eventually backs off.
-    pub(super) fn retire_sidecar(&mut self, mut sidecar: F::Sidecar, target: String, now: Instant) {
+    pub(super) fn retire_sidecar(
+        &mut self,
+        mut sidecar: F::Sidecar,
+        backend: AudioBackend,
+        target: String,
+        now: Instant,
+    ) {
         let released_cleanly = sidecar.poll_release();
         self.record_release_outcome(&target, released_cleanly, now);
         if !released_cleanly {
-            self.quarantine.push(Quarantined { sidecar, target });
+            self.quarantine.push(Quarantined {
+                sidecar,
+                backend,
+                target,
+            });
         }
     }
 
@@ -103,6 +120,21 @@ impl<F: SidecarFactory> AudioMeter<F> {
     pub(super) fn poll_quarantine(&mut self) {
         self.quarantine
             .retain_mut(|quarantined| !quarantined.sidecar.poll_release());
+    }
+
+    /// Give every quarantined capture that cannot share its card with a launching
+    /// program its bounded release; one that completes leaves the quarantine.
+    pub(super) fn close_exclusive_quarantine(&mut self) {
+        let mut quarantine = std::mem::take(&mut self.quarantine);
+        quarantine.retain_mut(|held| !(self.exclusive(held.backend) && held.sidecar.close()));
+        self.quarantine = quarantine;
+    }
+
+    /// Whether a quarantined capture may still hold a card a launching program needs.
+    pub(super) fn exclusive_release_outstanding(&self) -> bool {
+        self.quarantine
+            .iter()
+            .any(|held| self.exclusive(held.backend))
     }
 
     /// Whether `target` may currently be (re)opened. Blocked while its own

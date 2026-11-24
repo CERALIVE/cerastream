@@ -48,6 +48,16 @@ pub(crate) trait SidecarFactory {
         backend: AudioBackend,
         device: &str,
     ) -> Result<Self::Sidecar, Option<Self::Sidecar>>;
+
+    /// [`Self::open`] for a pinned target, whose stream must never be moved to
+    /// another device. A factory whose backend cannot reroute needs no override.
+    fn open_pinned(
+        &mut self,
+        backend: AudioBackend,
+        device: &str,
+    ) -> Result<Self::Sidecar, Option<Self::Sidecar>> {
+        self.open(backend, device)
+    }
 }
 
 /// The production factory: the live backend-specific gst meter sidecar.
@@ -62,6 +72,15 @@ pub(crate) trait SidecarFactory {
 #[derive(Default)]
 pub(crate) struct GstSidecarFactory;
 
+fn opened<S: MeterSidecar, E>(realized: Result<S, E>) -> Result<S, Option<S>> {
+    let mut sidecar = realized.map_err(|_| None)?;
+    if sidecar.open() {
+        Ok(sidecar)
+    } else {
+        Err(Some(sidecar))
+    }
+}
+
 impl SidecarFactory for GstSidecarFactory {
     type Sidecar = MeterSidecarPipeline;
 
@@ -70,13 +89,15 @@ impl SidecarFactory for GstSidecarFactory {
         backend: AudioBackend,
         device: &str,
     ) -> Result<Self::Sidecar, Option<Self::Sidecar>> {
-        let mut sidecar =
-            MeterSidecarPipeline::realize_with_backend(backend, device).map_err(|_| None)?;
-        if sidecar.open() {
-            Ok(sidecar)
-        } else {
-            Err(Some(sidecar))
-        }
+        opened(MeterSidecarPipeline::realize_with_backend(backend, device))
+    }
+
+    fn open_pinned(
+        &mut self,
+        backend: AudioBackend,
+        device: &str,
+    ) -> Result<Self::Sidecar, Option<Self::Sidecar>> {
+        opened(MeterSidecarPipeline::realize_pinned(backend, device))
     }
 }
 
@@ -450,7 +471,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// The current hydration snapshot for a late `audio-level` subscriber, or
     /// `None` when no meter is configured (the server then sends no hydration).
     pub(crate) fn snapshot(&self) -> Option<Event> {
-        if self.targets.is_active() && self.live.is_none() {
+        // Only a session that began before the targets still reports through the host.
+        if self.targets.is_active() && (self.live.is_none() || self.barrier.is_none()) {
             return self.targets.snapshot();
         }
         self.live.as_ref().map(|live| {
@@ -565,7 +587,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             Ok(sidecar) => sidecar,
             Err(failed) => {
                 if let Some(sidecar) = failed {
-                    self.retire_sidecar(sidecar, target.capture_target.clone(), now);
+                    self.retire_sidecar(sidecar, self.backend, target.capture_target.clone(), now);
                 }
                 return None;
             }
@@ -576,6 +598,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         }
         Some(Live {
             host,
+            backend: self.backend,
             device: target.device.clone(),
             capture_target: target.capture_target.clone(),
             owning_since: None,
@@ -882,6 +905,8 @@ mod tests {
         pub(super) opened: Rc<RefCell<Vec<String>>>,
         /// Every open with the backend it went through.
         pub(super) routes: Rc<RefCell<Vec<(AudioBackend, String)>>>,
+        /// The opens that asked for a stream pinned to its device.
+        pub(super) pinned: Rc<RefCell<Vec<String>>>,
         pub(super) held: Held,
         open_calls: Rc<Cell<usize>>,
         close_calls: Rc<Cell<usize>>,
@@ -934,6 +959,15 @@ mod tests {
                 live_instances: Rc::clone(&self.live_instances),
                 delivered_once: false,
             })
+        }
+
+        fn open_pinned(
+            &mut self,
+            backend: AudioBackend,
+            device: &str,
+        ) -> Result<FakeSidecar, Option<FakeSidecar>> {
+            self.pinned.borrow_mut().push(device.to_string());
+            self.open(backend, device)
         }
     }
 
@@ -1182,7 +1216,7 @@ mod tests {
             let sidecar = FailsOnceThenReleases {
                 polls: Cell::new(0),
             };
-            meter.retire_sidecar(sidecar, target.clone(), t0 + TICK * i);
+            meter.retire_sidecar(sidecar, AudioBackend::Alsa, target.clone(), t0 + TICK * i);
             meter.poll_quarantine();
         }
         assert!(
