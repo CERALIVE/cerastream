@@ -1261,9 +1261,12 @@ payload, so a 0.26.0 reader strips the new keys and keeps the event or reply.
   dispatcher refuses more than `AUDIO_MIX_MAX_INPUTS` targets
   (`meter-targets-too-many`) and two targets sharing an `input_id`
   (`meter-targets-duplicate-input`) with `cerastream.params.invalid`. A target
-  without `input_id` or `device` fails decoding with the same code. Requires
-  `audio-idle-input-meters`: an engine that does not advertise it answers
-  `cerastream.internal` (not supported).
+  without `input_id` or `device` fails decoding with the same code. Gate on
+  `audio-idle-input-meters` in the running engine's features (and the `hello`
+  schema version), not on the error code: an engine older than schema 0.27.0 has
+  no such method and answers `cerastream.protocol.method_not_found`; one at
+  schema 0.27.0 or later without the token answers `cerastream.internal` (not
+  supported).
 - `audio-level.input_states` lists every meter target with a `state`:
   `level`, `quiet`, `muted`, `no_signal`, `absent`, `busy`, `unsupported` or
   `stale` (`METER_INPUT_STATES`). `inputs` keeps its exact shape and lists only
@@ -1280,10 +1283,12 @@ payload, so a 0.26.0 reader strips the new keys and keeps the event or reply.
   ids are exported as `AUDIO_SILENCE_INPUT_ID`, `AUDIO_SOURCE_INPUT_ID` and
   `AUDIO_SILENT_SOURCE_INPUT_ID`.
 - `get-audio-mix` returns the running mix session's `session_seq` and applied
-  inputs. Requires `audio-mix-source-follow`: an engine that does not advertise
-  it answers `cerastream.internal` (not supported), never `audio-mix-inactive`;
-  one that does answers `audio-mix-inactive` (`cerastream.params.invalid`) when
-  no mix runs.
+  inputs. Gate on `audio-mix-source-follow` in the running engine's features (and
+  the `hello` schema version), not on the error code: an engine older than schema
+  0.27.0 has no such method and answers `cerastream.protocol.method_not_found`;
+  one at schema 0.27.0 or later without the token answers `cerastream.internal`
+  (not supported), never `audio-mix-inactive`; one that advertises it answers
+  `audio-mix-inactive` (`cerastream.params.invalid`) when no mix runs.
 - The `start` result and the `status` event carry `session_seq` (increments on
   every start) and `audio_launch`: `none`, `silence` (only the silence track),
   `single` or `mix` (`AUDIO_LAUNCHES`). For `single`, `audio_device` is the leg

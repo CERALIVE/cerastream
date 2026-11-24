@@ -158,16 +158,22 @@ export interface CerastreamClient {
 	setAudioMix(params: SetAudioMixParams): Promise<SetAudioMixResult>;
 
 	/**
-	 * Read the running mix session. Requires `audio-mix-source-follow`: an engine that does
-	 * not advertise it answers `cerastream.internal` (not supported), never
-	 * `audio-mix-inactive`; one that does answers `audio-mix-inactive`
-	 * (`cerastream.params.invalid`) when no mix runs.
+	 * Read the running mix session. Gate on `audio-mix-source-follow` in the running
+	 * engine's features (and the `hello` schema version), not on the error code: an
+	 * engine older than schema 0.27.0 has no such method and answers
+	 * `cerastream.protocol.method_not_found`; one at schema 0.27.0 or later without the
+	 * token answers `cerastream.internal` (not supported), never `audio-mix-inactive`;
+	 * one that advertises it answers `audio-mix-inactive` (`cerastream.params.invalid`)
+	 * when no mix runs.
 	 */
 	getAudioMix(): Promise<GetAudioMixResult>;
 
 	/**
-	 * Replace the idle per-input meter targets. Requires `audio-idle-input-meters`: an
-	 * engine that does not advertise it answers `cerastream.internal` (not supported).
+	 * Replace the idle per-input meter targets. Gate on `audio-idle-input-meters` in the
+	 * running engine's features (and the `hello` schema version), not on the error code:
+	 * an engine older than schema 0.27.0 has no such method and answers
+	 * `cerastream.protocol.method_not_found`; one at schema 0.27.0 or later without the
+	 * token answers `cerastream.internal` (not supported).
 	 */
 	setMeterTargets(params: SetMeterTargetsParams): Promise<SetMeterTargetsResult>;
 
