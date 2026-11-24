@@ -38,10 +38,13 @@ import {
 	listSwitchTargetsParamsSchema,
 	listSwitchTargetsResultSchema,
 } from '../src/session-switch.js';
+import { cancelStartSchema, prepareStartResultSchema } from '../src/start-attempt.js';
 
 // Additive methods (post-V1, deliberately outside the frozen requestSchemas
 // count — mirrors get-capabilities). Their conformance fixtures resolve here.
 const additiveMethodSchemas: Record<string, { params: z.ZodTypeAny; result: z.ZodTypeAny }> = {
+	'prepare-start': { params: z.undefined(), result: prepareStartResultSchema },
+	'cancel-start': { params: cancelStartSchema, result: cancelStartSchema },
 	'set-audio-mix': {
 		params: setAudioMixParamsSchema,
 		result: setAudioMixResultSchema,
@@ -130,8 +133,7 @@ describe('Rust IPC fixtures conform to the TS Zod contract', () => {
 	test('manifest is well-formed and protocol-pinned', () => {
 		expect(manifest.protocol).toBe('cerastream-ipc/1');
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
-		// 31 method fixtures (including hello), 11 event cases and 3 envelopes.
-		expect(manifest.fixtures.length).toBe(45);
+		expect(manifest.fixtures.length).toBe(52);
 	});
 
 	test('every fixture parses against its schema and re-encodes stably', () => {

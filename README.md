@@ -1,5 +1,9 @@
 # cerastream
 
+Schema `0.25.0` adds [attempt-scoped Start and Cancel](docs/adr/schema.md#0250--attempt-scoped-start-and-cancel).
+The new client path can unwind a lost Start reply without a device-wide Stop.
+Legacy Start and deliberate Stop are unchanged.
+
 Schema `0.24.0` adds explicit capture-selector clears to `change-config`
 [EXISTS; contract tests only]. Omitted `input_mode`/`input_id` retain their live
 values; null clears them, and concrete values still replace them. A cleared mode

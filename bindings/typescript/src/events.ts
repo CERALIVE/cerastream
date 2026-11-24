@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { captureStatusSchema } from './capture-status.js';
 import { captureCauseSchema, processErrorCodeSchema, processErrorSourceSchema } from './errors.js';
 import { sessionSwitchTargetSchema } from './session-switch.js';
+import { startAttemptIdSchema } from './start-attempt.js';
 import {
 	captureDeviceSchema,
 	configChangePhaseSchema,
@@ -87,6 +88,7 @@ export const statusEventSchema = z.object({
 	seq,
 	state: streamStateSchema,
 	streaming: z.boolean(),
+	attempt_id: startAttemptIdSchema.optional(),
 	active_input: z.string().optional(),
 	active_profile: z.string().optional(),
 	buffering: z.boolean().optional(),

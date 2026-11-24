@@ -29,6 +29,39 @@ use crate::messages::{
 /// corresponding Tier-1 RPC error (`error.rpc_code`).
 #[async_trait]
 pub trait EngineControl: Send + Sync + 'static {
+    /// Keep a graph-changing dispatch admitted until its independent job exits.
+    /// Engines without native lifecycle ownership need no permit.
+    fn lifecycle_permit(&self) -> Result<Option<Box<dyn Send>>, EngineError> {
+        Ok(None)
+    }
+
+    async fn prepare_start(
+        &self,
+        _connection: crate::start_attempt::StartConnection,
+    ) -> Result<crate::start_attempt::PrepareStartResult, EngineError> {
+        Err(EngineError::NotOwner)
+    }
+
+    /// Release unconsumed preparations and signal cancellation of any initial,
+    /// uncommitted scoped Start on a closed socket. Committed streams survive.
+    fn start_connection_closed(&self, _connection: crate::start_attempt::StartConnection) {}
+
+    async fn start_attempt(
+        &self,
+        _params: StartParams,
+        _id: crate::start_attempt::StartAttemptId,
+        _connection: crate::start_attempt::StartConnection,
+    ) -> Result<StartResult, EngineError> {
+        Err(EngineError::NotOwner)
+    }
+
+    async fn cancel_start(
+        &self,
+        _params: crate::start_attempt::CancelStart,
+    ) -> Result<crate::start_attempt::CancelStart, EngineError> {
+        Err(EngineError::NotOwner)
+    }
+
     /// Change a running mix's gain, mute and delay; refused until mixing is supported.
     async fn set_audio_mix(
         &self,

@@ -224,6 +224,41 @@ fn race_start_params() -> StartParams {
     }
 }
 
+#[path = "attempt_start.rs"]
+mod attempt_start;
+
+#[tokio::test]
+async fn cancel_unknown_attempt_cannot_stop_a_live_legacy_stream() {
+    use cerastream_ipc::dispatch::{handle_method, HandshakeConfig};
+
+    gstreamer::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let (probe, factory) = lifecycle_probe(Duration::ZERO);
+    engine.set_test_session_factory(factory);
+    engine.start(race_start_params()).await.unwrap();
+
+    let outcome = handle_method(
+        &engine,
+        &HandshakeConfig::default(),
+        true,
+        "cancel-start",
+        Some(serde_json::json!({"attempt_id": "987fa037-ff9a-4dfa-b1e3-1c23ef05a6ca"})),
+    )
+    .await;
+    let stop_count_before_operator_stop = probe.stopped.load(Ordering::SeqCst);
+    let state_before_operator_stop = engine.inner.lock().state;
+    engine.stop(None).await.unwrap();
+    let refusal = serde_json::to_value(outcome.unwrap_err().into_response(None)).unwrap();
+    assert_eq!(
+        refusal["error"]["data"]["code"],
+        "cerastream.state.not_owner"
+    );
+    assert_eq!(refusal["error"]["code"], -32007);
+    assert_eq!(state_before_operator_stop, StreamState::Streaming);
+    assert_eq!(stop_count_before_operator_stop, 0);
+    assert_eq!(probe.stopped.load(Ordering::SeqCst), 1);
+}
+
 fn encoder_factory(resolved: &ResolvedEncode) -> String {
     let idx = resolved
         .base

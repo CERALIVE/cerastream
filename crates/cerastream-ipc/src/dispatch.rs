@@ -184,7 +184,7 @@ fn optional_or_default<T: DeserializeOwned + Default>(
     Ok(optional(params)?.unwrap_or_default())
 }
 
-fn engine_fail(e: EngineError) -> DispatchError {
+pub(crate) fn engine_fail(e: EngineError) -> DispatchError {
     DispatchError::Application {
         code: e.rpc_code(),
         message: e.to_string(),
@@ -209,6 +209,17 @@ pub async fn handle_method(
     method: &str,
     params: Option<Value>,
 ) -> Result<Dispatch, DispatchError> {
+    handle_connected_method(engine, handshake, handshaked, None, method, params).await
+}
+
+pub(crate) async fn handle_connected_method(
+    engine: &dyn EngineControl,
+    handshake: &HandshakeConfig,
+    handshaked: bool,
+    negotiated: Option<crate::start_attempt::StartConnection>,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Dispatch, DispatchError> {
     if method == "hello" {
         return handle_hello(handshake, params);
     }
@@ -230,15 +241,24 @@ pub async fn handle_method(
                 .and_then(to_value)
                 .map(Dispatch::Reply)
         }
-        "start" => {
-            let p: StartParams = required(params)?;
-            validate_start_params(&p)?;
-            engine
-                .start(p)
+        "prepare-start" => {
+            if params.is_some_and(|value| !value.is_null()) {
+                return Err(invalid_params("prepare-start takes no params"));
+            }
+            let connection = negotiated.ok_or_else(|| engine_fail(EngineError::NotOwner))?;
+            let prepared = engine
+                .prepare_start(connection)
                 .await
-                .map_err(engine_fail)
-                .and_then(to_value)
-                .map(Dispatch::Reply)
+                .map_err(engine_fail)?;
+            to_value(prepared).map(Dispatch::Reply)
+        }
+        "start" => dispatch_start(engine, negotiated, params).await,
+        "cancel-start" => {
+            let result = engine
+                .cancel_start(required(params)?)
+                .await
+                .map_err(engine_fail)?;
+            to_value(result).map(Dispatch::Reply)
         }
         "stop" => {
             let p: Option<StopParams> = optional(params)?;
@@ -359,6 +379,44 @@ pub async fn handle_method(
             message: format!("unknown method `{method}`"),
         }),
     }
+}
+
+async fn dispatch_start(
+    engine: &dyn EngineControl,
+    negotiated: Option<crate::start_attempt::StartConnection>,
+    params: Option<Value>,
+) -> Result<Dispatch, DispatchError> {
+    use crate::start_attempt::StartRequest;
+
+    // Flattened Serde structs require a map. Without the new key, preserve
+    // the original decoder, including positional requests and error text.
+    let StartRequest { config, attempt_id } = if params
+        .as_ref()
+        .is_some_and(|value| value.get("attempt_id").is_some())
+    {
+        required(params)?
+    } else {
+        StartRequest {
+            config: required(params)?,
+            attempt_id: None,
+        }
+    };
+    validate_start_params(&config)?;
+    match attempt_id {
+        None => to_value(engine.start(config).await.map_err(engine_fail)?),
+        Some(attempt_id) => {
+            let connection = negotiated.ok_or_else(|| engine_fail(EngineError::NotOwner))?;
+            let started = engine
+                .start_attempt(config, attempt_id.clone(), connection)
+                .await
+                .map_err(engine_fail)?;
+            to_value(crate::start_attempt::AttemptStartResult {
+                started,
+                attempt_id,
+            })
+        }
+    }
+    .map(Dispatch::Reply)
 }
 
 fn handle_hello(
@@ -632,6 +690,65 @@ mod tests {
             .unwrap();
         assert!(matches!(stopped, Dispatch::Reply(v) if v["state"] == "idle"));
         assert_eq!(eng.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn positional_start_matches_named_legacy_reply() {
+        let named = json!({
+            "pipeline": "h264_camlink_1080p",
+            "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+            "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 }
+        });
+        let positional = json!([named["pipeline"], named["srt"], named["bitrate"]]);
+        let engine = MockEngine::default();
+        let Dispatch::Reply(named_reply) =
+            handle_method(&engine, &cfg(), true, "start", Some(named))
+                .await
+                .unwrap()
+        else {
+            panic!("named Start did not reply");
+        };
+        let reply = handle_method(&engine, &cfg(), true, "start", Some(positional)).await;
+        assert!(
+            matches!(&reply, Ok(Dispatch::Reply(v)) if *v == named_reply),
+            "legacy positional Start must return the same reply: {reply:?}"
+        );
+        assert_eq!(engine.starts.load(Ordering::SeqCst), 2);
+
+        let err = handle_method(&engine, &cfg(), true, "start", Some(json!([])))
+            .await
+            .unwrap_err();
+        let wire = serde_json::to_value(err.into_response(None)).unwrap();
+        assert_eq!(
+            wire["error"]["message"],
+            "invalid length 0, expected struct StartParams with 12 elements"
+        );
+    }
+
+    #[tokio::test]
+    async fn null_attempt_id_never_dispatches_an_unscoped_start() {
+        let eng = MockEngine::default();
+        let result = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "start",
+            Some(json!({
+                "pipeline": "h264_camlink_1080p",
+                "srt": { "host": "relay", "port": 8890, "latency_ms": 2000 },
+                "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 },
+                "attempt_id": null
+            })),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(DispatchError::Application {
+                code: RpcErrorCode::ParamsInvalid,
+                ..
+            })
+        ));
+        assert_eq!(eng.starts.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

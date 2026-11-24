@@ -139,6 +139,8 @@ export const audioInputLevelSchema = z.object({
 ### 1. `start` — client → server (request/response)
 
 Start the streaming pipeline (encode → bond → SRT). Replaces process-spawn+argv.
+For the optional scoped `attempt_id`, see
+[attempt-scoped Start and Cancel](#0250--attempt-scoped-start-and-cancel).
 
 ```ts
 export const startParamsSchema = z.object({
@@ -1102,6 +1104,9 @@ Numeric JSON-RPC `code` + stable string `data.code`.
 | `cerastream.params.invalid` | -32602 | params failed schema validation |
 | `cerastream.state.not_streaming` | -32001 | command needs an active stream |
 | `cerastream.state.already_streaming` | -32002 | `start` while already streaming |
+| `cerastream.state.not_owner` | -32007 | no matching Start attempt at its decision point |
+| `cerastream.state.start_cancelled` | -32008 | matching Cancel aborted an admitted Start |
+| `cerastream.state.attempt_capacity` | -32009 | no pending Start reservations are free |
 | `cerastream.device.not_found` | -32003 | `switch-input` unknown `input_id` |
 | `cerastream.audio.device_not_found` | -32006 | `switch-audio` unknown `audio_input_id` |
 | `cerastream.bitrate.out_of_range` | -32004 | bitrate outside `[min,max]` |
@@ -1199,6 +1204,62 @@ pinned by the bindings impl (Task 31).
 ---
 
 ## Schema version history
+
+### 0.25.0 — attempt-scoped Start and Cancel
+
+An engine whose `get-capabilities.features` includes `attempt-scoped-start`
+supports these additional messages:
+
+| Message | Params | Result |
+| --- | --- | --- |
+| `prepare-start` | Omitted | `{attempt_id, expires_in_ms}` |
+| `start` | Existing config with optional `attempt_id` | Existing result plus `attempt_id` for a scoped Start |
+| `cancel-start` | `{attempt_id}` | `{attempt_id}` |
+
+The engine issues an opaque UUID `attempt_id`. `null` is invalid. A reservation
+does not reserve media resources; there are at most 64 pending reservations,
+each valid for 30 seconds on the engine's monotonic clock. The returned
+`expires_in_ms` is informational. Check capability, prepare, and submit Start
+on the same handshaked physical socket. When the engine observes socket
+closure before Start commits, it releases that socket's reservations and
+cancels its uncommitted Start. A committed graph survives closure. Do not
+replay Start after reconnect or resend it without the ID. A separately
+handshaked socket can cancel an admitted attempt even if the Start reply was lost.
+
+Wire-invalid Start does not consume the reservation. An unknown, expired,
+revoked, already-consumed, or wrong-socket ID is not an admission permit. A
+wire-valid Start with a valid reservation consumes it once at the engine's
+decision, even if refused. A validation error encountered after confirming
+the reservation retains its original code and capture details. A request
+without `attempt_id` uses the unchanged Start decoder, including legacy
+positional params. Operator Stop remains device-wide. When it targets a scoped
+graph, it acknowledges Idle only on confirmed release; timeout or quarantine
+returns `cerastream.internal` without an Idle acknowledgement.
+
+Cancel revokes a pending reservation, marks its initial Starting operation for
+cooperative abort, or retires only its matching committed logical stream. It
+never falls back to `stop`, never tears down a replacement, and acknowledges
+only after the target's resources are released. Timeouts or quarantined
+resources do not produce successful cancellation. Success is not a report of
+device-wide Idle. The attempt follows its logical stream through internal and
+configuration rebuilds, but never across an engine restart.
+
+An outgoing graph's drain EOS does not publish Idle. A candidate rebuild does
+not emit Idle while the same logical stream is still attempting recovery.
+Scoped Starting, committed Streaming and
+Stopping `status` events may carry `attempt_id`; legacy and Idle events omit
+it. Correlate it with the current
+socket epoch, not the separately numbered `change-config.attempt_id`. A status
+event is historical evidence; subscribing does not guarantee an Idle snapshot.
+
+| Additional Tier-1 `error.data.code` | `error.code` | Meaning |
+| --- | --- | --- |
+| `cerastream.state.not_owner` | -32007 | No matching attempt at the operation's decision point |
+| `cerastream.state.start_cancelled` | -32008 | An admitted Start was aborted by matching Cancel |
+| `cerastream.state.attempt_capacity` | -32009 | No pending reservation slots are free |
+
+This is additive within `cerastream-ipc/1`. The original v1 method inventory
+and event topics stay unchanged. The proposed binding is `2026.11.3`.
 
 ### 0.24.0 — capture selection clears
 
@@ -1496,6 +1557,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 | Version | Change |
 |---------|--------|
+| `0.25.0` (package `2026.11.3`, proposed) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |
 | `0.24.0` (package `2026.11.2`) | Nullable capture selectors on `change-config`, omission retains; `capture-selection-clear` feature gates null input mode/id. START unchanged. |
 | `0.23.0` (package `2026.11.1`) | Optional audio inputs, mix capability bounds, per-input levels and a free layout rectangle; additive `set-audio-mix` and `custom` layout. Geometry works at start and live with a trial-gated feature; mixing remains unadvertised and returns typed refusals. |
 | `0.22.0` (package `2026.11.0`) | Optional open-string `encoder.default_codec` and `active_encode.route_reason`; known `ROUTE_REASONS` mirrored in Rust and TypeScript. Existing fields and features unchanged. |

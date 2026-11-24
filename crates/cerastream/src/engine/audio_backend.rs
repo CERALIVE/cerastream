@@ -177,17 +177,7 @@ impl super::Engine {
     }
 
     pub(crate) fn apply_audio_backend(&self, backend: AudioBackend) -> Result<(), EngineError> {
-        let enumerated = self.audio_monitor.lock().apply(backend).map_err(|error| {
-            EngineError::Internal(format!("device monitor reconfigure: {error}"))
-        })?;
-        if !enumerated {
-            cerastream_core::jlog!(Info,
-                "device enumeration did not settle within {} ms after audio backend changed to {backend}",
-                INITIAL_ENUMERATION_BOUND.as_millis()
-            );
-        }
-        self.audio_meter.lock().reconfigure_backend(backend);
-        Ok(())
+        apply_audio_backend(&self.audio_monitor, &self.audio_meter, backend)
     }
 
     #[cfg(test)]
@@ -208,4 +198,23 @@ impl super::Engine {
     }
 }
 
-pub(crate) type SharedAudioMonitorController = Mutex<AudioMonitorController>;
+pub(crate) type SharedAudioMonitorController = Arc<Mutex<AudioMonitorController>>;
+
+pub(super) fn apply_audio_backend(
+    monitor: &Mutex<AudioMonitorController>,
+    meter: &Mutex<super::audio_meter::AudioMeter>,
+    backend: AudioBackend,
+) -> Result<(), EngineError> {
+    let enumerated = monitor
+        .lock()
+        .apply(backend)
+        .map_err(|error| EngineError::Internal(format!("device monitor reconfigure: {error}")))?;
+    if !enumerated {
+        cerastream_core::jlog!(Info,
+            "device enumeration did not settle within {} ms after audio backend changed to {backend}",
+            INITIAL_ENUMERATION_BOUND.as_millis()
+        );
+    }
+    meter.lock().reconfigure_backend(backend);
+    Ok(())
+}

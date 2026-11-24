@@ -57,6 +57,8 @@ pub enum Event {
         state: StreamState,
         streaming: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_id: Option<crate::start_attempt::StartAttemptId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         active_input: Option<String>,
         /// The active SRT receive profile / config the stream is running under
         /// (the `pipeline`/profile name `start` was called with). Absent on a
@@ -213,6 +215,7 @@ impl Event {
             seq: 0,
             state,
             streaming,
+            attempt_id: None,
             active_input,
             active_profile: None,
             buffering: None,
@@ -239,6 +242,7 @@ impl Event {
             seq: 0,
             state,
             streaming,
+            attempt_id: None,
             active_input,
             active_profile,
             buffering: None,
@@ -264,6 +268,7 @@ impl Event {
             seq: 0,
             state: StreamState::Streaming,
             streaming: true,
+            attempt_id: None,
             active_input: None,
             active_profile: None,
             buffering: Some(buffering),
@@ -273,6 +278,20 @@ impl Event {
             active_encode: None,
             preview_encoder_realized: None,
         }
+    }
+
+    /// Attach caller correlation sampled with the graph that produced the status.
+    #[must_use]
+    pub fn with_attempt(mut self, id: Option<crate::start_attempt::StartAttemptId>) -> Self {
+        if let Self::Status {
+            attempt_id, state, ..
+        } = &mut self
+        {
+            if *state != StreamState::Idle {
+                *attempt_id = id;
+            }
+        }
+        self
     }
 
     /// One phase of a `change-config` transaction. `seq` is filled by the bus at

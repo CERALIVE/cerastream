@@ -130,6 +130,10 @@ fn planned_factory(plans: Vec<Plan>) -> (Arc<SessionFactory>, Arc<Counts>) {
     (factory, counts)
 }
 
+pub(super) fn standby_recovery_factory() -> Arc<SessionFactory> {
+    planned_factory(vec![Plan::healthy(), Plan::failed(), Plan::healthy()]).0
+}
+
 type Rx = tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>;
 async fn streaming(plans: Vec<Plan>) -> (Arc<Engine>, Arc<Counts>, Rx) {
     gstreamer::init().expect("GStreamer");

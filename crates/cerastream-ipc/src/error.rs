@@ -35,6 +35,12 @@ pub enum RpcErrorCode {
     StateNotStreaming,
     #[serde(rename = "cerastream.state.already_streaming")]
     StateAlreadyStreaming,
+    #[serde(rename = "cerastream.state.not_owner")]
+    StateNotOwner,
+    #[serde(rename = "cerastream.state.start_cancelled")]
+    StateStartCancelled,
+    #[serde(rename = "cerastream.state.attempt_capacity")]
+    StateAttemptCapacity,
     #[serde(rename = "cerastream.device.not_found")]
     DeviceNotFound,
     #[serde(rename = "cerastream.audio.device_not_found")]
@@ -56,6 +62,9 @@ impl RpcErrorCode {
             Self::ParamsInvalid => "cerastream.params.invalid",
             Self::StateNotStreaming => "cerastream.state.not_streaming",
             Self::StateAlreadyStreaming => "cerastream.state.already_streaming",
+            Self::StateNotOwner => "cerastream.state.not_owner",
+            Self::StateStartCancelled => "cerastream.state.start_cancelled",
+            Self::StateAttemptCapacity => "cerastream.state.attempt_capacity",
             Self::DeviceNotFound => "cerastream.device.not_found",
             Self::AudioDeviceNotFound => "cerastream.audio.device_not_found",
             Self::BitrateOutOfRange => "cerastream.bitrate.out_of_range",
@@ -75,6 +84,9 @@ impl RpcErrorCode {
             Self::ParamsInvalid => -32602,
             Self::StateNotStreaming => -32001,
             Self::StateAlreadyStreaming => -32002,
+            Self::StateNotOwner => -32007,
+            Self::StateStartCancelled => -32008,
+            Self::StateAttemptCapacity => -32009,
             Self::DeviceNotFound => -32003,
             Self::AudioDeviceNotFound => -32006,
             Self::BitrateOutOfRange => -32004,
@@ -83,12 +95,15 @@ impl RpcErrorCode {
         }
     }
 
-    /// The nine Tier-1 codes, in schema.md order (count-assertion source).
-    pub const ALL: [Self; 9] = [
+    /// The Tier-1 codes, in schema.md order (count-assertion source).
+    pub const ALL: [Self; 12] = [
         Self::ProtocolUnsupportedVersion,
         Self::ParamsInvalid,
         Self::StateNotStreaming,
         Self::StateAlreadyStreaming,
+        Self::StateNotOwner,
+        Self::StateStartCancelled,
+        Self::StateAttemptCapacity,
         Self::DeviceNotFound,
         Self::AudioDeviceNotFound,
         Self::BitrateOutOfRange,
@@ -259,6 +274,12 @@ pub enum EngineError {
     /// `start` was called while already streaming.
     #[error("already streaming")]
     AlreadyStreaming,
+    #[error("no matching Start attempt")]
+    NotOwner,
+    #[error("Start attempt cancelled")]
+    StartCancelled,
+    #[error("no Start attempt reservations available")]
+    AttemptCapacity,
     /// A request parameter has no realizable graph mapping (unsupported
     /// resolution/framerate, unknown pipeline id, or a codec the platform cannot
     /// encode — e.g. Generic + H.265). Maps to `cerastream.params.invalid`.
@@ -297,6 +318,9 @@ impl EngineError {
         match self {
             Self::NotStreaming => RpcErrorCode::StateNotStreaming,
             Self::AlreadyStreaming => RpcErrorCode::StateAlreadyStreaming,
+            Self::NotOwner => RpcErrorCode::StateNotOwner,
+            Self::StartCancelled => RpcErrorCode::StateStartCancelled,
+            Self::AttemptCapacity => RpcErrorCode::StateAttemptCapacity,
             Self::ParamsInvalid(_) => RpcErrorCode::ParamsInvalid,
             Self::CaptureUnavailable { .. } => RpcErrorCode::ParamsInvalid,
             Self::DeviceNotFound(_) => RpcErrorCode::DeviceNotFound,
@@ -316,6 +340,9 @@ impl EngineError {
             }
             Self::NotStreaming
             | Self::AlreadyStreaming
+            | Self::NotOwner
+            | Self::StartCancelled
+            | Self::AttemptCapacity
             | Self::ParamsInvalid(_)
             | Self::DeviceNotFound(_)
             | Self::AudioDeviceNotFound(_)
@@ -354,6 +381,9 @@ mod tests {
         assert_eq!(RpcErrorCode::ParamsInvalid.numeric(), -32602);
         assert_eq!(RpcErrorCode::StateNotStreaming.numeric(), -32001);
         assert_eq!(RpcErrorCode::StateAlreadyStreaming.numeric(), -32002);
+        assert_eq!(RpcErrorCode::StateNotOwner.numeric(), -32007);
+        assert_eq!(RpcErrorCode::StateStartCancelled.numeric(), -32008);
+        assert_eq!(RpcErrorCode::StateAttemptCapacity.numeric(), -32009);
         assert_eq!(RpcErrorCode::DeviceNotFound.numeric(), -32003);
         assert_eq!(RpcErrorCode::AudioDeviceNotFound.numeric(), -32006);
         assert_eq!(RpcErrorCode::BitrateOutOfRange.numeric(), -32004);

@@ -270,7 +270,14 @@ impl Session {
         // NULL transition produces cannot be re-published as a spurious
         // runtime_error after a clean stop; the join still happens last.
         self.bus_stop.store(true, Ordering::Release);
-        released &= self.pipeline.set_state(gst::State::Null).is_ok();
+        let null_requested = self.pipeline.set_state(gst::State::Null).is_ok();
+        if retain_egress {
+            let (result, current, _) = self.pipeline.state(gst::ClockTime::ZERO);
+            if !null_requested || result.is_err() || current != gst::State::Null {
+                return false;
+            }
+        }
+        released &= null_requested;
         // The producer is stopped; retire the egress worker BEFORE closing the
         // transport. Order is load-bearing twice over: `transport.stop()` closes a
         // socket whose `SRTO_LINGER` is libsrt's LIVE-mode `{0, 0}` default and

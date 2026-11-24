@@ -301,13 +301,10 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         thread::sleep(Duration::from_millis(loop_tick));
     }
 
-    // Shutdown ordering (ADR-0005): IPC stop → pipeline NULL → transport close →
-    // preview close → notify. shutdown() is async (it takes the engine `lifecycle`
-    // lock and offloads the blocking teardown), so block_on lets an in-flight
-    // start() finish and commit its session FIRST — shutdown then tears that
-    // session down instead of racing past it. The preview server is aborted AFTER
-    // the transport closes; shutdown_timeout afterward reaps the aborted server
-    // tasks. (systemd's TimeoutStopSec, not the 500 ms runtime drain, bounds stop.)
+    // Close admission to new IPC peers, then seal and drain engine jobs
+    // (including jobs from existing peers) before retiring the graph.
+    // The preview server closes only after pipeline NULL and transport close.
+    // systemd's TimeoutStopSec, not the runtime drain, bounds native shutdown.
     serve.abort();
     // Drop aborts queued maintenance; an already-running native call cannot be
     // cancelled and remains covered by the existing runtime shutdown timeout.

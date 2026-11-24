@@ -129,7 +129,7 @@ impl Engine {
         // Claim the transaction BEFORE reaching for the lifecycle mutex. Queueing a
         // second change behind the first would double the worst-case bound the
         // orchestrator sizes on, so a concurrent change is refused, not delayed.
-        let (attempt_id, base) = {
+        let (attempt_id, base, generation) = {
             let mut inner = self.inner.lock();
             if inner.change_in_flight {
                 return Err(EngineError::AlreadyStreaming);
@@ -143,7 +143,7 @@ impl Engine {
             let base = inner.intent.merge_base(running);
             inner.change_counter += 1;
             inner.change_in_flight = true;
-            (format!("cc-{}", inner.change_counter), base)
+            (format!("cc-{}", inner.change_counter), base, inner.counter)
         };
         let _claim = ChangeClaim {
             inner: Arc::clone(&self.inner),
@@ -172,10 +172,14 @@ impl Engine {
 
         let deadlines = *self.change_deadlines.lock();
         let _lifecycle = self.lifecycle.lock().await;
+        self.lifecycle_jobs.check_open()?;
         // A `stop` may have won the lifecycle race while we waited for it.
         {
             let inner = self.inner.lock();
-            if inner.session.is_none() || inner.state != StreamState::Streaming {
+            if inner.session.is_none()
+                || inner.state != StreamState::Streaming
+                || inner.counter != generation
+            {
                 return Err(EngineError::NotStreaming);
             }
         }
@@ -547,6 +551,7 @@ impl Engine {
             inner.session = None;
             inner.current_params = None;
             inner.state = StreamState::Idle;
+            inner.finish_attempt();
         }
         self.known_good.lock().forget_candidate();
         // Retirement owns preview release, including after a timeout. Idle is a

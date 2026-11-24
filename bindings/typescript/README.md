@@ -1,5 +1,14 @@
 # @ceralive/cerastream
 
+**2026.11.3 / schema 0.25.0 (unreleased)** adds attempt-scoped Start. On a
+non-auto-reconnecting launch connection, check `getCapabilities().features`
+for `ATTEMPT_SCOPED_START_FEATURE`, call `prepareStart()`, and pass its
+`attempt_id` into `start()` on that same connection. Match that ID in the Start
+reply or correlated status before crediting the launch. For ambiguous cleanup,
+reuse the ID with `cancelStart()` on a separately handshaked connection; never
+fall back to device-wide `stop()`. A Cancel acknowledgement is not an Idle
+snapshot. Binding version alone does not establish engine support.
+
 **2026.11.2 / schema 0.24.0** (published 2026-11-16) adds `changeConfig({input_mode: null})` to remove an
 explicit family and use the destination's existing defaults, plus `input_id: null`
 to remove a capture selection when changing to test/ingest. Omission retains each

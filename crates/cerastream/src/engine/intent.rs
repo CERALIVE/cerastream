@@ -35,6 +35,7 @@ use cerastream_ipc::messages::StartParams;
 pub(crate) struct InternalRequest {
     pub(crate) kind: TransitionKind,
     pub(crate) projection: StartParams,
+    pub(crate) generation: u64,
 }
 
 /// Why the RUNNING session currently deviates from [`IntentState::intended`].
@@ -144,8 +145,17 @@ impl IntentState {
     }
 
     /// Latest-wins internal-transition request.
-    pub(crate) fn set_pending(&mut self, kind: TransitionKind, projection: StartParams) {
-        self.pending = Some(InternalRequest { kind, projection });
+    pub(crate) fn set_pending(
+        &mut self,
+        kind: TransitionKind,
+        projection: StartParams,
+        generation: u64,
+    ) {
+        self.pending = Some(InternalRequest {
+            kind,
+            projection,
+            generation,
+        });
     }
 
     /// Take the queued request, if any — the supervision tick's admission read.
@@ -239,7 +249,7 @@ mod tests {
     #[test]
     fn operator_start_resets_every_internal_transition_field() {
         let mut intent = IntentState::default();
-        intent.set_pending(TransitionKind::Suspend, params("hdmi"));
+        intent.set_pending(TransitionKind::Suspend, params("hdmi"), 0);
         intent.suspension = Some(Suspension {
             kind: TransitionKind::Suspend,
             suspension_kind: SuspensionKind::RateAdapted,
@@ -267,7 +277,7 @@ mod tests {
         }))
         .unwrap();
         intent.on_operator_start(started);
-        intent.set_pending(TransitionKind::Suspend, params("hdmi"));
+        intent.set_pending(TransitionKind::Suspend, params("hdmi"), 0);
         intent.suspension = Some(Suspension {
             kind: TransitionKind::Suspend,
             suspension_kind: SuspensionKind::RateAdapted,

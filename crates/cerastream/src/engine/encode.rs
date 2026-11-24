@@ -86,6 +86,7 @@ pub(crate) fn streaming_status(
         seq: 0,
         state: StreamState::Streaming,
         streaming: true,
+        attempt_id: None,
         active_input,
         active_profile: Some(active_profile),
         buffering: None,

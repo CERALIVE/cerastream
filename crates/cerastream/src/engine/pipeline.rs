@@ -22,7 +22,7 @@ use cerastream_core::graph::ElementSpec;
 use cerastream_hal::platform::{Provider, Slot};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
-use cerastream_ipc::messages::{BalancerAlgorithm, StreamState};
+use cerastream_ipc::messages::BalancerAlgorithm;
 use cerastream_ipc::EventBus;
 use cerastream_transport::Transport;
 
@@ -407,9 +407,9 @@ pub(crate) fn bus_loop(
             // stop waiting on a feed that produces no further frames. Emit-only —
             // teardown/reconnect stays the supervisor's call (ADR-0002).
             gst::MessageView::Eos(_) => {
-                cerastream_core::jlog!(Info, "pipeline EOS: active source ended");
+                cerastream_core::jlog!(Info, "pipeline EOS");
                 if let Some(bus) = &bus {
-                    bus.publish(Event::status(StreamState::Idle, false, None));
+                    capture_errors.publish_eos(&gst_bus, bus);
                 }
             }
             // The program-audio `level` tap (ADR-0007 §4's `Active` meter source).

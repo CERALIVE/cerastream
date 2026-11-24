@@ -15,11 +15,12 @@ use gstreamer::prelude::*;
 use cerastream_bitrate::BalancerRunner;
 use cerastream_core::graph::VideoCodec;
 use cerastream_hal::{platform::Slot, Codec};
-use cerastream_ipc::error::EngineError;
+use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
     BalancerAlgorithm, StartParams, StartResult, StopParams, StopResult, StreamState,
 };
+use cerastream_ipc::start_attempt::{StartAttemptId, StartConnection};
 use cerastream_transport::PAYLOAD_FULL;
 
 use super::audio::audio_actuator_loop;
@@ -32,7 +33,8 @@ use super::encode::{codec_str, set_encoder_bitrate, streaming_status};
 use super::hardware::{platform_profile, resolve_video_codec};
 use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
 use super::preview_leg::CaptureLeaseError;
-use super::{teardown_off_worker, Engine, Session};
+use super::start_attempt::AttemptOwner;
+use super::{teardown_off_worker, Engine, Inner, Session};
 
 pub(super) fn preview_lease_error(error: CaptureLeaseError) -> EngineError {
     match error {
@@ -44,6 +46,61 @@ pub(super) fn preview_lease_error(error: CaptureLeaseError) -> EngineError {
     }
 }
 
+fn record_operator_start(inner: &mut Inner, params: &StartParams) {
+    inner.intent.on_operator_start(params.clone());
+    inner.failover_rate_policy = params.failover_rate_policy.unwrap_or_default();
+    inner.rate_adapt_dwell = None;
+    inner.rate_adapt_projection = None;
+    inner.rate_adapt_origin = None;
+    inner.rate_adapt_restore_pending = false;
+}
+
+fn check_vacant(inner: &Inner) -> Result<(), EngineError> {
+    if inner.session.is_some() || inner.retiring.is_some() || inner.state != StreamState::Idle {
+        return Err(EngineError::AlreadyStreaming);
+    }
+    Ok(())
+}
+
+fn start_degradation_reason(cause: Option<CaptureCause>) -> &'static str {
+    match cause {
+        Some(CaptureCause::UnsupportedFormat) => "unsupported-format at start",
+        Some(CaptureCause::InterlacedUnsupported) => "interlaced-unsupported at start",
+        Some(CaptureCause::SourceChanged) => "source-changed at start",
+        Some(CaptureCause::NegotiationFailed) => "negotiation_failed at start",
+        Some(CaptureCause::NoSignal) | None => "no signal at start",
+        Some(CaptureCause::DeviceBusy) => "device_busy at start",
+        Some(CaptureCause::NoSiliconConverter) => "no_silicon_converter at start",
+        Some(CaptureCause::DecoderUnavailable) => "decoder-unavailable at start",
+        Some(CaptureCause::SoftwarePixelPathRejected) => "software-pixel-path-rejected at start",
+        Some(CaptureCause::CompositionUnsupported) => "composition-unsupported at start",
+        Some(CaptureCause::SecondaryUnavailable) => "secondary-unavailable at start",
+    }
+}
+
+async fn play_graph(pipeline: gst::Pipeline) -> Result<(), EngineError> {
+    tokio::task::spawn_blocking(move || {
+        super::play_state::start(&pipeline, gst::ClockTime::from_seconds(5))
+    })
+    .await
+    .map_err(|error| EngineError::Internal(format!("play task failed: {error}")))?
+}
+
+// Preserve the legacy partial-Start unwind. Scoped graphs use retained release.
+async fn unwind_legacy_start(session: &mut Session) {
+    let pipeline = session.pipeline.clone();
+    let transport = Arc::clone(&session.transport);
+    let router = session.allocation_router.take();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(router) = router {
+            router.close();
+        }
+        let _ = pipeline.set_state(gst::State::Null);
+        transport.stop();
+    })
+    .await;
+}
+
 impl Engine {
     pub(crate) async fn start_impl(&self, params: StartParams) -> Result<StartResult, EngineError> {
         // Serialize against stop()/shutdown() for this whole call so neither the
@@ -51,21 +108,59 @@ impl Engine {
         // (C2/C4). Held until start returns; legal across the spawn_blocking awaits
         // below because it is a tokio (not std) guard.
         let _lifecycle = self.lifecycle.lock().await;
+        self.lifecycle_jobs.check_open()?;
         {
             let mut inner = self.inner.lock();
             if inner.session.is_none()
                 && inner.retiring.is_none()
                 && inner.state == StreamState::Idle
             {
-                inner.intent.on_operator_start(params.clone());
-                inner.failover_rate_policy = params.failover_rate_policy.unwrap_or_default();
-                inner.rate_adapt_dwell = None;
-                inner.rate_adapt_projection = None;
-                inner.rate_adapt_origin = None;
-                inner.rate_adapt_restore_pending = false;
+                record_operator_start(&mut inner, &params);
             }
         }
-        self.start_locked(params, StartOrigin::Operator).await
+        self.validate_start_config(&params, StartOrigin::Operator)?;
+        self.lifecycle_jobs
+            .while_open(|| self.claim_unscoped_start(&params))?;
+        self.launch_graph(params, StartOrigin::Operator, None).await
+    }
+
+    pub(super) async fn start_attempt_impl(
+        &self,
+        params: StartParams,
+        id: StartAttemptId,
+        connection: StartConnection,
+    ) -> Result<StartResult, EngineError> {
+        self.inner.lock().reservations.check(&id, connection)?;
+        let _lifecycle = self.lifecycle.lock().await;
+        self.lifecycle_jobs.check_open()?;
+        self.inner.lock().reservations.check(&id, connection)?;
+        #[cfg(test)]
+        {
+            let barrier = self.start_validation_barrier.lock().take();
+            if let Some((entered, resume)) = barrier {
+                entered.send(()).expect("validation observer");
+                resume.await.expect("resume validation");
+            }
+        }
+        let validity = self
+            .validate_start_config(&params, StartOrigin::Operator)
+            .and_then(|()| self.validate_start_encoder(&params));
+        if let Err(error) = validity {
+            self.inner.lock().reservations.consume(&id);
+            return Err(error);
+        }
+        let owner = self.lifecycle_jobs.while_open(|| {
+            let mut inner = self.inner.lock();
+            inner.reservations.check(&id, connection)?;
+            inner.reservations.consume(&id);
+            check_vacant(&inner)?;
+            let owner = AttemptOwner::new(id, connection);
+            inner.attempt_owner = Some(Arc::clone(&owner));
+            inner.state = StreamState::Starting;
+            Ok(owner)
+        })?;
+        self.launch_graph(params, StartOrigin::Operator, Some(owner))
+            .await
     }
 
     /// The `start` body, with the caller ALREADY holding `lifecycle`. Split out so
@@ -77,6 +172,24 @@ impl Engine {
         params: StartParams,
         origin: StartOrigin,
     ) -> Result<StartResult, EngineError> {
+        self.validate_start_config(&params, origin)?;
+        self.claim_unscoped_start(&params)?;
+        self.launch_graph(params, origin, None).await
+    }
+
+    fn claim_unscoped_start(&self, params: &StartParams) -> Result<(), EngineError> {
+        let mut inner = self.inner.lock();
+        check_vacant(&inner)?;
+        self.validate_start_encoder(params)?;
+        inner.state = StreamState::Starting;
+        Ok(())
+    }
+
+    fn validate_start_config(
+        &self,
+        params: &StartParams,
+        origin: StartOrigin,
+    ) -> Result<(), EngineError> {
         let is_network = super::capture::capture_intent_from_pipeline(&params.pipeline)
             .is_ok_and(|intent| super::capture::network_leg(intent).is_some());
         super::audio_mix::validate(params.audio.as_ref(), is_network)?;
@@ -89,33 +202,40 @@ impl Engine {
         if let Some(composition) = &params.composition {
             super::composition::validate_geometry_support(composition)?;
         }
-        {
-            // Session presence AND state are claimed under ONE lock: a concurrent
-            // start that already moved to Starting (but has not committed its
-            // session yet) must be rejected here, or both calls build a pipeline
-            // and the loser's runs forever with no owner (TOCTOU).
-            let mut inner = self.inner.lock();
-            if inner.session.is_some()
-                || inner.retiring.is_some()
-                || inner.state != StreamState::Idle
-            {
-                return Err(EngineError::AlreadyStreaming);
-            }
-            let codec = match resolve_video_codec(params.codec, platform_profile(self.platform))? {
-                VideoCodec::H264 | VideoCodec::X264 => Codec::H264,
-                VideoCodec::H265 => Codec::H265,
-            };
-            self.plan.provider(Slot::Encode(codec)).map_err(|_| {
-                EngineError::ParamsInvalid(format!(
-                    "codec-unsupported: codec '{}' is not available on platform '{}'",
-                    codec_str(codec),
-                    self.platform.as_str()
-                ))
-            })?;
-            inner.state = StreamState::Starting;
-        }
+        Ok(())
+    }
+
+    fn validate_start_encoder(&self, params: &StartParams) -> Result<(), EngineError> {
+        let codec = match resolve_video_codec(params.codec, platform_profile(self.platform))? {
+            VideoCodec::H264 | VideoCodec::X264 => Codec::H264,
+            VideoCodec::H265 => Codec::H265,
+        };
+        self.plan.provider(Slot::Encode(codec)).map_err(|_| {
+            EngineError::ParamsInvalid(format!(
+                "codec-unsupported: codec '{}' is not available on platform '{}'",
+                codec_str(codec),
+                self.platform.as_str()
+            ))
+        })?;
+        Ok(())
+    }
+
+    async fn launch_graph(
+        &self,
+        params: StartParams,
+        origin: StartOrigin,
+        initial: Option<Arc<AttemptOwner>>,
+    ) -> Result<StartResult, EngineError> {
+        let attempt_id = self.inner.lock().attempt_id();
+        let cancelled = || {
+            initial
+                .as_ref()
+                .is_some_and(|owner| owner.cancelled.load(Ordering::Acquire))
+        };
         if origin == StartOrigin::Operator {
-            self.publish(Event::status(StreamState::Starting, false, None));
+            self.publish(
+                Event::status(StreamState::Starting, false, None).with_attempt(attempt_id.clone()),
+            );
         }
 
         let algo = params.bitrate.balancer;
@@ -135,12 +255,21 @@ impl Engine {
                     );
                 }
             }
-            engine.inner.lock().state = StreamState::Idle;
-            if origin == StartOrigin::Operator {
+            {
+                let mut inner = engine.inner.lock();
+                inner.state = StreamState::Idle;
+                if initial.is_some() {
+                    inner.finish_attempt();
+                }
+            }
+            if origin == StartOrigin::Operator && (attempt_id.is_none() || initial.is_some()) {
                 engine.publish(Event::status(StreamState::Idle, false, None));
             }
             err
         };
+        if cancelled() {
+            return Err(fail_idle(self, EngineError::StartCancelled));
+        }
         // Release the capture device from any idle-preview pipeline BEFORE the
         // program graph opens it (Todo 58 device handoff). A bounded NULL join: if
         // the idle pipeline does not release the device in time we fail the start
@@ -149,10 +278,16 @@ impl Engine {
         if let Err(error) = self.preview_leg.enter_session() {
             return Err(fail_idle(self, preview_lease_error(error)));
         }
+        if cancelled() {
+            return Err(fail_idle(self, EngineError::StartCancelled));
+        }
         let audio_backend = match self.prepare_audio_backend(params.audio.as_ref()) {
             Ok(backend) => backend,
             Err(error) => return Err(fail_idle(self, error)),
         };
+        if cancelled() {
+            return Err(fail_idle(self, EngineError::StartCancelled));
+        }
         // ALSA releases and reserves the meter sidecar before program open
         // (ADR-0007); PipeWire deliberately leaves it running as a concurrent
         // consumer (ADR-0010). The coordinator owns that backend distinction.
@@ -160,54 +295,49 @@ impl Engine {
         if let Err(code) = self.audio_meter_begin_stream(&meter_mode) {
             return Err(fail_idle(self, EngineError::Internal(code.to_string())));
         }
+        if cancelled() {
+            return Err(fail_idle(self, EngineError::StartCancelled));
+        }
         let mut session = match self.make_session(&params, audio_backend, origin) {
             Ok(s) => s,
             Err(e) => return Err(fail_idle(self, e)),
         };
+        if cancelled() {
+            self.retire_failed_start(session, initial.is_some());
+            return Err(EngineError::StartCancelled);
+        }
 
         // Offload the transport connect off the async worker: the SRT/SRTLA
         // handshake can block for seconds on a flaky link, and every other IPC
         // call (and the watchdog ping) must stay answerable meanwhile. The
         // unconnected transport was made in build_session; we connect it here.
-        let tcfg = self.transport_config(&params);
-        let connect_transport = Arc::clone(&session.transport);
-        let connected = match tokio::task::spawn_blocking(move || connect_transport.start(&tcfg))
+        if let Err(e) = self
+            .connect_graph(&params, Arc::clone(&session.transport))
             .await
         {
-            Ok(res) => res.map_err(|e| EngineError::Internal(format!("transport connect: {e}"))),
-            Err(join) => Err(EngineError::Internal(format!(
-                "connect task failed: {join}"
-            ))),
-        };
-        if let Err(e) = connected {
+            if attempt_id.is_some() {
+                self.retire_failed_start(session, initial.is_some());
+                return Err(e);
+            }
             return Err(fail_idle(self, e));
+        }
+        if cancelled() {
+            self.retire_failed_start(session, initial.is_some());
+            return Err(EngineError::StartCancelled);
         }
 
         // Offload the PLAYING transition + its up-to-5 s state wait the same way.
-        let play_pipeline = session.pipeline.clone();
-        let played = match tokio::task::spawn_blocking(move || {
-            super::play_state::start(&play_pipeline, gst::ClockTime::from_seconds(5))
-        })
-        .await
-        {
-            Ok(res) => res,
-            Err(join) => Err(EngineError::Internal(format!("play task failed: {join}"))),
-        };
-        if let Err(e) = played {
-            // ADR-0005 teardown order (pipeline NULL → transport close) stays in
-            // ONE closure so the half-started session is unwound off the worker.
-            let null_pipeline = session.pipeline.clone();
-            let null_transport = Arc::clone(&session.transport);
-            let router = session.allocation_router.take();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Some(router) = router.as_ref() {
-                    router.close();
-                }
-                let _ = null_pipeline.set_state(gst::State::Null);
-                null_transport.stop();
-            })
-            .await;
+        if let Err(e) = play_graph(session.pipeline.clone()).await {
+            if attempt_id.is_some() {
+                self.retire_failed_start(session, initial.is_some());
+                return Err(e);
+            }
+            unwind_legacy_start(&mut session).await;
             return Err(fail_idle(self, e));
+        }
+        if cancelled() {
+            self.retire_failed_start(session, initial.is_some());
+            return Err(EngineError::StartCancelled);
         }
 
         // The program is now PLAYING. `fallbackswitch` overwrites its active sink
@@ -219,33 +349,21 @@ impl Engine {
         // (an explicit `start.input_id` on the HDMI-RX rendered the USB camera)
         // while status still reports the requested input.
         if let Err(error) = session.reassert_active_pad() {
-            let null_pipeline = session.pipeline.clone();
-            let null_transport = Arc::clone(&session.transport);
-            let router = session.allocation_router.take();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Some(router) = router.as_ref() {
-                    router.close();
-                }
-                let _ = null_pipeline.set_state(gst::State::Null);
-                null_transport.stop();
-            })
-            .await;
+            if attempt_id.is_some() {
+                self.retire_failed_start(session, initial.is_some());
+                return Err(error);
+            }
+            unwind_legacy_start(&mut session).await;
             return Err(fail_idle(self, error));
         }
 
         if let Some(audit) = session.pixel_audit.as_ref() {
             if let Err(error) = audit.violation() {
-                let null_pipeline = session.pipeline.clone();
-                let null_transport = Arc::clone(&session.transport);
-                let router = session.allocation_router.take();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Some(router) = router.as_ref() {
-                        router.close();
-                    }
-                    let _ = null_pipeline.set_state(gst::State::Null);
-                    null_transport.stop();
-                })
-                .await;
+                if attempt_id.is_some() {
+                    self.retire_failed_start(session, initial.is_some());
+                    return Err(EngineError::ParamsInvalid(error.to_string()));
+                }
+                unwind_legacy_start(&mut session).await;
                 return Err(fail_idle(
                     self,
                     EngineError::ParamsInvalid(error.to_string()),
@@ -273,10 +391,6 @@ impl Engine {
 
         self.spawn_threads(&mut session, algo);
 
-        let active = session.active.clone();
-        let active_profile = session.active_profile.clone();
-        let active_encode = session.active_encode();
-        let preview_realized = session.preview_encoder_realized();
         // A signal-less leg degraded at start: the stream reached PLAYING on the
         // remaining legs, so surface each dropped input as a non-fatal notice
         // (degraded, not dead) once the streaming status is out.
@@ -290,9 +404,25 @@ impl Engine {
             .as_ref()
             .map(|context| context.capture_causes.clone())
             .unwrap_or_default();
+        #[cfg(test)]
+        {
+            let barrier = self.start_commit_barrier.lock().take();
+            if let Some((entered, resume)) = barrier {
+                entered.send(()).expect("commit observer");
+                resume.await.expect("resume commit");
+            }
+        }
         let session_id;
         {
             let mut inner = self.inner.lock();
+            if cancelled() {
+                drop(inner);
+                self.retire_failed_start(session, initial.is_some());
+                return Err(EngineError::StartCancelled);
+            }
+            if initial.is_some() {
+                record_operator_start(&mut inner, &params);
+            }
             if origin == StartOrigin::Internal {
                 super::rate_adapt::preserve_intended_route(&inner, &mut session);
             }
@@ -300,9 +430,20 @@ impl Engine {
             inner.counter += 1;
             session_id = format!("cs-{}", inner.counter);
             session.session_id = session_id.clone();
+            let status = streaming_status(
+                Some(session.active.clone()),
+                session.active_profile.clone(),
+                session.active_encode(),
+                session.preview_encoder_realized(),
+            )
+            .with_attempt(attempt_id);
             inner.session = Some(session);
             inner.state = StreamState::Streaming;
             inner.current_params = Some(params.clone());
+            if let Some(owner) = initial.as_ref() {
+                owner.committed.store(true, Ordering::Relaxed);
+            }
+            self.publish(status);
         }
         // The committed params are a CANDIDATE, not yet a rollback target: they
         // become known-good only once the run loop sees this session satisfy the
@@ -312,45 +453,9 @@ impl Engine {
             self.known_good.lock().propose(params, input_identity);
         }
 
-        self.publish(streaming_status(
-            Some(active),
-            active_profile,
-            active_encode,
-            preview_realized,
-        ));
         for input in &degraded {
             let capture_cause = capture_causes.get(input).copied();
-            let why = match capture_cause {
-                Some(cerastream_ipc::error::CaptureCause::UnsupportedFormat) => {
-                    "unsupported-format at start"
-                }
-                Some(cerastream_ipc::error::CaptureCause::InterlacedUnsupported) => {
-                    "interlaced-unsupported at start"
-                }
-                Some(cerastream_ipc::error::CaptureCause::SourceChanged) => {
-                    "source-changed at start"
-                }
-                Some(cerastream_ipc::error::CaptureCause::NegotiationFailed) => {
-                    "negotiation_failed at start"
-                }
-                Some(cerastream_ipc::error::CaptureCause::NoSignal) | None => "no signal at start",
-                Some(cerastream_ipc::error::CaptureCause::DeviceBusy) => "device_busy at start",
-                Some(cerastream_ipc::error::CaptureCause::NoSiliconConverter) => {
-                    "no_silicon_converter at start"
-                }
-                Some(cerastream_ipc::error::CaptureCause::DecoderUnavailable) => {
-                    "decoder-unavailable at start"
-                }
-                Some(cerastream_ipc::error::CaptureCause::SoftwarePixelPathRejected) => {
-                    "software-pixel-path-rejected at start"
-                }
-                Some(cerastream_ipc::error::CaptureCause::CompositionUnsupported) => {
-                    "composition-unsupported at start"
-                }
-                Some(cerastream_ipc::error::CaptureCause::SecondaryUnavailable) => {
-                    "secondary-unavailable at start"
-                }
-            };
+            let why = start_degradation_reason(capture_cause);
             if degraded_selected.as_deref() == Some(input.as_str()) {
                 self.publish(capture_degraded_selected_notice(input, why, capture_cause));
             } else {
@@ -364,6 +469,17 @@ impl Engine {
         })
     }
 
+    async fn connect_graph(
+        &self,
+        params: &StartParams,
+        transport: Arc<dyn cerastream_transport::Transport>,
+    ) -> Result<(), EngineError> {
+        let tcfg = self.transport_config(params);
+        tokio::task::spawn_blocking(move || transport.start(&tcfg))
+            .await
+            .map_err(|error| EngineError::Internal(format!("connect task failed: {error}")))?
+            .map_err(|error| EngineError::Internal(format!("transport connect: {error}")))
+    }
     pub(crate) async fn stop_impl(
         &self,
         _params: Option<StopParams>,
@@ -382,7 +498,86 @@ impl Engine {
         // SAME mutex for its whole transaction, so a stop issued mid-change queues
         // behind it and resolves within the declared worst-case bound.
         let _lifecycle = self.lifecycle.lock().await;
+        let (owner, active) = {
+            let inner = self.inner.lock();
+            match inner.attempt_owner.as_ref() {
+                Some(owner) => (Some(Arc::clone(owner)), true),
+                None => (
+                    inner
+                        .retiring
+                        .as_ref()
+                        .and_then(|r| r.attempt_owner())
+                        .cloned(),
+                    false,
+                ),
+            }
+        };
+        if let Some(owner) = owner {
+            if active {
+                self.retire_scoped_stream();
+            }
+            let deadline = self.change_deadlines.lock().teardown();
+            let _outcome = self.teardown_bounded(deadline).await;
+            owner.release_result()?;
+            return Ok(StopResult {
+                state: StreamState::Idle,
+            });
+        }
         self.stop_locked().await
+    }
+
+    fn retire_failed_start(&self, session: Session, finish: bool) {
+        self.audio_meter_stream_stopping();
+        let restore = finish.then(|| self.cfg.lock().audio.backend);
+        {
+            let mut inner = self.inner.lock();
+            inner.state = StreamState::Idle;
+            self.install_retirement(&mut inner, session, restore);
+            if finish {
+                inner.finish_attempt();
+            }
+        }
+        if finish {
+            self.publish(Event::status(StreamState::Idle, false, None));
+        }
+    }
+
+    /// Called with lifecycle held, after comparing the logical owner for scoped Cancel.
+    pub(super) fn retire_scoped_stream(&self) {
+        let backend = self.cfg.lock().audio.backend;
+        let event = {
+            let mut inner = self.inner.lock();
+            inner.intent.clear_transaction();
+            inner.intent.projection_diverged = false;
+            if inner.session.is_some() {
+                inner.state = StreamState::Stopping;
+            }
+            inner.session.as_ref().map(|_| {
+                Event::status(StreamState::Stopping, false, None).with_attempt(inner.attempt_id())
+            })
+        };
+        if let Some(event) = event {
+            self.publish(event);
+            self.audio_meter_stream_stopping();
+        }
+        {
+            let mut inner = self.inner.lock();
+            inner.current_params = None;
+            if let Some(session) = inner.session.take() {
+                self.install_retirement(&mut inner, session, Some(backend));
+            }
+            let state = if inner.retiring.is_some() {
+                StreamState::Stopping
+            } else {
+                StreamState::Idle
+            };
+            inner.state = state;
+            inner.finish_attempt();
+            if state == StreamState::Idle {
+                self.publish(Event::status(StreamState::Idle, false, None));
+            }
+        }
+        self.known_good.lock().forget_candidate();
     }
 
     /// The `stop` body, with the caller ALREADY holding `lifecycle` (see

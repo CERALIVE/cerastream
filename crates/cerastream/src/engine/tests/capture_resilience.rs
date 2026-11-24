@@ -1410,7 +1410,15 @@ fn route_bus_error(
     src: &gst::Element,
     message: &str,
 ) -> Vec<String> {
-    let gst_bus = gst::Bus::new();
+    let gst_bus = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .pipeline
+        .bus()
+        .unwrap();
     gst_bus
         .post(
             gst::message::Error::builder(gst::ResourceError::Failed, message)

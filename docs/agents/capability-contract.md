@@ -2,6 +2,15 @@
 
 ## CAPABILITY CONTRACT [PARTIAL]
 
+**Attempt-scoped Start (schema 0.25.0).** Check the emitted
+`ATTEMPT_SCOPED_START_FEATURE` (`attempt-scoped-start`) before preparing or
+sending Start with an ID. That check and Start belong to the same physical
+socket. A separately negotiated socket can cancel the exact attempt; it must
+never use `stop` as rollback. An attempt ID is wire metadata, not saved
+configuration. Streaming evidence is tied to a committed graph, while a
+Cancel success requires retained native release and says nothing about a
+successor. See [the wire contract](../adr/schema.md#0250--attempt-scoped-start-and-cancel).
+
 **Capture selection clears (schema 0.24.0) [EXISTS; contract tests only].**
 The running engine emits `CAPTURE_SELECTION_CLEAR_FEATURE` (`capture-selection-clear`).
 Only with that token may a consumer send null `change-config.input_mode` or
