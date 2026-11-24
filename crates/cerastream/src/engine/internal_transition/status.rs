@@ -48,6 +48,7 @@ pub(super) fn transition_status_event(
         disk_warning: None,
         active_encode: Some(Box::new(active_encode)),
         preview_encoder_realized: None,
+        session_audio: Default::default(),
     })
 }
 

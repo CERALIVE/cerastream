@@ -14,11 +14,12 @@ use async_trait::async_trait;
 
 use crate::error::EngineError;
 use crate::messages::{
-    ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult, ListDevicesParams,
-    ListDevicesResult, PreviewSessionParams, PreviewSessionResult, ReloadConfigParams,
-    ReloadConfigResult, RequestKeyframeResult, SetAudioMixParams, SetAudioMixResult,
-    SetBitrateParams, SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult, StartParams,
-    StartResult, StopParams, StopResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    ChangeConfigParams, ChangeConfigResult, GetAudioMixResult, GetCapabilitiesResult,
+    ListDevicesParams, ListDevicesResult, PreviewSessionParams, PreviewSessionResult,
+    ReloadConfigParams, ReloadConfigResult, RequestKeyframeResult, SetAudioMixParams,
+    SetAudioMixResult, SetBitrateParams, SetBitrateResult, SetEdidProfileParams,
+    SetEdidProfileResult, SetMeterTargetsParams, SetMeterTargetsResult, StartParams, StartResult,
+    StopParams, StopResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
     SwitchInputResult,
 };
 
@@ -69,6 +70,33 @@ pub trait EngineControl: Send + Sync + 'static {
     ) -> Result<SetAudioMixResult, EngineError> {
         Err(EngineError::ParamsInvalid(
             "audio-mix-inactive: no audio mix is active".to_string(),
+        ))
+    }
+
+    /// Replace the idle per-input meter targets. Gate on `audio-idle-input-meters` in the
+    /// running engine's features (and the `hello` schema version), not on the error code:
+    /// an engine older than schema 0.27.0 has no such method and answers
+    /// `cerastream.protocol.method_not_found`; one at schema 0.27.0 or later without the
+    /// token answers `cerastream.internal` (not supported).
+    async fn set_meter_targets(
+        &self,
+        _params: SetMeterTargetsParams,
+    ) -> Result<SetMeterTargetsResult, EngineError> {
+        Err(EngineError::Internal(
+            "set-meter-targets is not supported by this engine".to_string(),
+        ))
+    }
+
+    /// Read the running mix session. Gate on `audio-mix-source-follow` in the running
+    /// engine's features (and the `hello` schema version), not on the error code: an
+    /// engine older than schema 0.27.0 has no such method and answers
+    /// `cerastream.protocol.method_not_found`; one at schema 0.27.0 or later without the
+    /// token answers `cerastream.internal` (not supported), never `audio-mix-inactive`;
+    /// one that advertises it answers `audio-mix-inactive` (`cerastream.params.invalid`)
+    /// when no mix runs.
+    async fn get_audio_mix(&self) -> Result<GetAudioMixResult, EngineError> {
+        Err(EngineError::Internal(
+            "get-audio-mix is not supported by this engine".to_string(),
         ))
     }
 

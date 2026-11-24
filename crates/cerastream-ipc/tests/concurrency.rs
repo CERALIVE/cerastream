@@ -39,6 +39,7 @@ impl EngineControl for NoopEngine {
         Ok(StartResult {
             session_id: "sess-1".into(),
             state: StreamState::Starting,
+            session_audio: Default::default(),
         })
     }
     async fn stop(&self, _p: Option<StopParams>) -> Result<StopResult, EngineError> {
@@ -76,6 +77,7 @@ impl EngineControl for NoopEngine {
         Ok(SwitchAudioResult {
             active_audio_input: p.audio_input_id,
             mode: p.mode.unwrap_or_default(),
+            bound_device: None,
         })
     }
     async fn list_devices(

@@ -22,6 +22,8 @@ import { cerastreamEventSchema, EVENT_TOPICS } from '../src/events.js';
 import {
 	changeConfigParamsSchema,
 	changeConfigResultSchema,
+	getAudioMixParamsSchema,
+	getAudioMixResultSchema,
 	getCapabilitiesResultSchema,
 	requestKeyframeParamsSchema,
 	requestKeyframeResultSchema,
@@ -30,6 +32,8 @@ import {
 	setAudioMixResultSchema,
 	setEdidProfileParamsSchema,
 	setEdidProfileResultSchema,
+	setMeterTargetsParamsSchema,
+	setMeterTargetsResultSchema,
 	switchAudioParamsSchema,
 	switchAudioResultSchema,
 	V1_METHODS,
@@ -72,6 +76,14 @@ const additiveMethodSchemas: Record<string, { params: z.ZodTypeAny; result: z.Zo
 	'hdmirx.setEdidProfile': {
 		params: setEdidProfileParamsSchema,
 		result: setEdidProfileResultSchema,
+	},
+	'set-meter-targets': {
+		params: setMeterTargetsParamsSchema,
+		result: setMeterTargetsResultSchema,
+	},
+	'get-audio-mix': {
+		params: getAudioMixParamsSchema,
+		result: getAudioMixResultSchema,
 	},
 };
 
@@ -133,7 +145,7 @@ describe('Rust IPC fixtures conform to the TS Zod contract', () => {
 	test('manifest is well-formed and protocol-pinned', () => {
 		expect(manifest.protocol).toBe('cerastream-ipc/1');
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
-		expect(manifest.fixtures.length).toBe(54);
+		expect(manifest.fixtures.length).toBe(67);
 	});
 
 	test('every fixture parses against its schema and re-encodes stably', () => {

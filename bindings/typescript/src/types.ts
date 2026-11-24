@@ -196,8 +196,31 @@ export const audioInputConfigSchema = z.object({
 	gain_db: z.number().optional(),
 	mute: z.boolean().optional(),
 	delay_ms: z.number().int().min(0).max(4_294_967_295).optional(),
+	silent: z.boolean().optional(), // 0.27.0: with `silent-source`, a silence leg needing no device lookup
+	device: z.string().optional(), // 0.27.0: with `source`, the device (or `embedded`) the Source leg captures
 });
 export type AudioInputConfig = z.infer<typeof audioInputConfigSchema>;
+
+/** A session's effective audio launch (0.27.0). The wire accepts future tokens too. */
+export const AUDIO_LAUNCHES = ['none', 'silence', 'single', 'mix'] as const;
+
+export function isKnownAudioLaunch(value: string): value is (typeof AUDIO_LAUNCHES)[number] {
+	return AUDIO_LAUNCHES.some((launch) => launch === value);
+}
+
+/**
+ * Session audio report (0.27.0, additive) carried by the `start` result and the
+ * `status` event. Absent fields are unknown. `audio_device` and `audio_silenced`
+ * describe a `single` launch: its fixed device leg (never `silence`) and whether
+ * the silence leg is selected.
+ */
+export const sessionAudioSchema = z.object({
+	session_seq: z.number().int().nonnegative().optional(), // increments on every start
+	audio_launch: z.string().optional(), // known values: AUDIO_LAUNCHES
+	audio_device: z.string().optional(),
+	audio_silenced: z.boolean().optional(),
+});
+export type SessionAudio = z.infer<typeof sessionAudioSchema>;
 
 export const audioConfigSchema = z.object({
 	backend: audioBackendSchema.optional(),

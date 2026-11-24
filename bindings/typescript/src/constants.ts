@@ -13,7 +13,7 @@ export const PROTOCOL_VERSION = 'cerastream-ipc/1' as const;
  * additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); this value
  * only moves when the wire schema itself does, in lockstep across both languages.
  */
-export const SCHEMA_VERSION = '0.26.0' as const;
+export const SCHEMA_VERSION = '0.27.0' as const;
 
 /** Known session route reasons; the wire schema accepts future strings too. */
 export const ROUTE_REASONS = [
@@ -72,6 +72,23 @@ export const CAPTURE_SELECTION_CLEAR_FEATURE = 'capture-selection-clear' as cons
 export const ATTEMPT_SCOPED_START_FEATURE = 'attempt-scoped-start' as const;
 /** The running engine can hydrate a status subscription with its current lifecycle. */
 export const STATUS_SNAPSHOT_FEATURE = 'status-snapshot' as const;
+/**
+ * `set-meter-targets` meters each local input while idle and reports
+ * `audio-level.input_states`. Defined for negotiation; not yet in {@link ENGINE_FEATURES}.
+ */
+export const AUDIO_IDLE_INPUT_METERS_FEATURE = 'audio-idle-input-meters' as const;
+/**
+ * `switch-audio.input_id` re-binds a running mix leg, Start accepts the Source and
+ * silent Source legs, and `get-audio-mix` reads the session. Not yet in {@link ENGINE_FEATURES}.
+ */
+export const AUDIO_MIX_SOURCE_FOLLOW_FEATURE = 'audio-mix-source-follow' as const;
+
+/** Reserved `switch-audio.audio_input_id` that binds the addressed leg to silence. */
+export const AUDIO_SILENCE_INPUT_ID = 'silence' as const;
+/** Reserved Start input id of the Source leg; its `device` names what it captures. */
+export const AUDIO_SOURCE_INPUT_ID = 'source' as const;
+/** Reserved Start input id of a Source leg built from silence (`silent: true`). */
+export const AUDIO_SILENT_SOURCE_INPUT_ID = 'silent-source' as const;
 
 /**
  * SRT receive-latency capability range (ms) reported by `get-capabilities`

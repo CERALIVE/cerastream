@@ -466,6 +466,7 @@ impl Engine {
         Ok(StartResult {
             session_id,
             state: StreamState::Streaming,
+            session_audio: Default::default(),
         })
     }
 

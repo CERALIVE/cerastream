@@ -58,6 +58,8 @@ impl Engine {
                     gain_db: input.gain_db.unwrap_or(0.0),
                     mute: input.mute.unwrap_or(false),
                     delay_ms: input.delay_ms.unwrap_or(0),
+                    bound_device: None,
+                    tracks: None,
                 },
             ));
             // Check each update, so a later duplicate cannot hide an invalid value.

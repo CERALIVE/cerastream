@@ -1,0 +1,42 @@
+{
+  "error": {
+    "error": {
+      "code": -32602,
+      "data": {
+        "code": "cerastream.params.invalid"
+      },
+      "message": "meter-targets-too-many: 5 targets exceed the maximum of 4"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "set-meter-targets",
+    "params": {
+      "targets": [
+        {
+          "device": "hw:0",
+          "input_id": "hw:0"
+        },
+        {
+          "device": "hw:1",
+          "input_id": "hw:1"
+        },
+        {
+          "device": "hw:2",
+          "input_id": "hw:2"
+        },
+        {
+          "device": "hw:3",
+          "input_id": "hw:3"
+        },
+        {
+          "device": "hw:4",
+          "input_id": "hw:4"
+        }
+      ]
+    }
+  }
+}

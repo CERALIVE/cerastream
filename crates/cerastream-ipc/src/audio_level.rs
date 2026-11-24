@@ -47,6 +47,28 @@ pub enum MeterUnavailableReason {
     Handoff,
 }
 
+/// What one idle meter target reports (additive, 0.27.0). `no_signal` lives only
+/// here: [`MeterUnavailableReason`] is frozen because older readers reject new reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeterInputState {
+    Level,
+    Quiet,
+    Muted,
+    NoSignal,
+    Absent,
+    Busy,
+    Unsupported,
+    Stale,
+}
+
+/// One meter target's state, keyed by the `input_id` it was set with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioInputMeterState {
+    pub input_id: String,
+    pub state: MeterInputState,
+}
+
 /// The `source` of an always-on audio-level sample (ADR-0007 §8): the reboot-stable
 /// hardware identity (Todo 20's `stable_id`) plus which owner is sampling.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,6 +112,7 @@ impl Event {
             floor_db: Some(AUDIO_LEVEL_FLOOR_DB),
             unavailable: None,
             reason: None,
+            input_states: vec![],
         }
     }
 
@@ -107,6 +130,7 @@ impl Event {
             floor_db: None,
             unavailable: Some(true),
             reason: Some(reason),
+            input_states: vec![],
         }
     }
 }
