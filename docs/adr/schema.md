@@ -1227,7 +1227,7 @@ pinned by the bindings impl (Task 31).
 
 ## Schema version history
 
-### 0.27.0 — idle input meters, meter states and mix source follow
+### 0.27.0. Idle input meters, meter states and mix source follow
 
 ```ts
 export const meterTargetSchema = z.object({
@@ -1262,7 +1262,8 @@ payload, so a 0.26.0 reader strips the new keys and keeps the event or reply.
   (`meter-targets-too-many`) and two targets sharing an `input_id`
   (`meter-targets-duplicate-input`) with `cerastream.params.invalid`. A target
   without `input_id` or `device` fails decoding with the same code. Requires
-  `audio-idle-input-meters`.
+  `audio-idle-input-meters`: an engine that does not advertise it answers
+  `cerastream.internal` (not supported).
 - `audio-level.input_states` lists every meter target with a `state`:
   `level`, `quiet`, `muted`, `no_signal`, `absent`, `busy`, `unsupported` or
   `stale` (`METER_INPUT_STATES`). `inputs` keeps its exact shape and lists only
@@ -1279,8 +1280,10 @@ payload, so a 0.26.0 reader strips the new keys and keeps the event or reply.
   ids are exported as `AUDIO_SILENCE_INPUT_ID`, `AUDIO_SOURCE_INPUT_ID` and
   `AUDIO_SILENT_SOURCE_INPUT_ID`.
 - `get-audio-mix` returns the running mix session's `session_seq` and applied
-  inputs, and `audio-mix-inactive` when none runs. An engine without it answers
-  `cerastream.internal` (not supported), never `audio-mix-inactive`.
+  inputs. Requires `audio-mix-source-follow`: an engine that does not advertise
+  it answers `cerastream.internal` (not supported), never `audio-mix-inactive`;
+  one that does answers `audio-mix-inactive` (`cerastream.params.invalid`) when
+  no mix runs.
 - The `start` result and the `status` event carry `session_seq` (increments on
   every start) and `audio_launch`: `none`, `silence` (only the silence track),
   `single` or `mix` (`AUDIO_LAUNCHES`). For `single`, `audio_device` is the leg

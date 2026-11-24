@@ -157,10 +157,18 @@ export interface CerastreamClient {
 	/** Apply partial per-input gain (dB), mute and delay (ms) updates. */
 	setAudioMix(params: SetAudioMixParams): Promise<SetAudioMixResult>;
 
-	/** Read the running mix session; rejects with `audio-mix-inactive` when none runs. */
+	/**
+	 * Read the running mix session. Requires `audio-mix-source-follow`: an engine that does
+	 * not advertise it answers `cerastream.internal` (not supported), never
+	 * `audio-mix-inactive`; one that does answers `audio-mix-inactive`
+	 * (`cerastream.params.invalid`) when no mix runs.
+	 */
 	getAudioMix(): Promise<GetAudioMixResult>;
 
-	/** Replace the idle per-input meter targets; require `audio-idle-input-meters` first. */
+	/**
+	 * Replace the idle per-input meter targets. Requires `audio-idle-input-meters`: an
+	 * engine that does not advertise it answers `cerastream.internal` (not supported).
+	 */
 	setMeterTargets(params: SetMeterTargetsParams): Promise<SetMeterTargetsResult>;
 
 	/**

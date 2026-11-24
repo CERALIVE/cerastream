@@ -73,7 +73,8 @@ pub trait EngineControl: Send + Sync + 'static {
         ))
     }
 
-    /// Replace the idle per-input meter targets (`audio-idle-input-meters`).
+    /// Replace the idle per-input meter targets. Requires `audio-idle-input-meters`: an
+    /// engine that does not advertise it answers `cerastream.internal` (not supported).
     async fn set_meter_targets(
         &self,
         _params: SetMeterTargetsParams,
@@ -83,8 +84,10 @@ pub trait EngineControl: Send + Sync + 'static {
         ))
     }
 
-    /// Read the running mix session (`audio-mix-source-follow`). An engine without
-    /// it cannot know, so it never claims `audio-mix-inactive`.
+    /// Read the running mix session. Requires `audio-mix-source-follow`: an engine that does
+    /// not advertise it answers `cerastream.internal` (not supported), never
+    /// `audio-mix-inactive`; one that does answers `audio-mix-inactive`
+    /// (`cerastream.params.invalid`) when no mix runs.
     async fn get_audio_mix(&self) -> Result<GetAudioMixResult, EngineError> {
         Err(EngineError::Internal(
             "get-audio-mix is not supported by this engine".to_string(),
