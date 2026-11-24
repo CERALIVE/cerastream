@@ -12,7 +12,7 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.26.0";
+pub const SCHEMA_VERSION: &str = "0.27.0";
 
 /// Reserved mix limits; runtime support must be negotiated separately.
 pub const AUDIO_MIX_MAX_INPUTS: u8 = 4;
@@ -133,6 +133,19 @@ pub const COMPOSITION_FEATURE: &str = "composition";
 pub const ATTEMPT_SCOPED_START_FEATURE: &str = "attempt-scoped-start";
 /// `subscribe-events` supports a private current lifecycle snapshot.
 pub const STATUS_SNAPSHOT_FEATURE: &str = "status-snapshot";
+/// `set-meter-targets` meters each local input while idle and reports
+/// `audio-level.input_states`. Defined for negotiation; not yet in the catalog.
+pub const AUDIO_IDLE_INPUT_METERS_FEATURE: &str = "audio-idle-input-meters";
+/// `switch-audio.input_id` re-binds a running mix leg, Start accepts the Source and
+/// silent Source legs, and `get-audio-mix` reads the session. Not yet in the catalog.
+pub const AUDIO_MIX_SOURCE_FOLLOW_FEATURE: &str = "audio-mix-source-follow";
+
+/// Reserved `switch-audio.audio_input_id` that binds the addressed leg to silence.
+pub const AUDIO_SILENCE_INPUT_ID: &str = "silence";
+/// Reserved Start input id of the Source leg; its `device` names what it captures.
+pub const AUDIO_SOURCE_INPUT_ID: &str = "source";
+/// Reserved Start input id of a Source leg built from silence (`silent: true`).
+pub const AUDIO_SILENT_SOURCE_INPUT_ID: &str = "silent-source";
 
 /// The named engine features `get-capabilities` advertises in `features`. This is
 /// the fail-closed negotiation contract (todo 16/17): CeraUI sends a new

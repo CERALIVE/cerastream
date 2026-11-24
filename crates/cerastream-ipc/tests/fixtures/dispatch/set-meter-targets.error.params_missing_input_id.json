@@ -1,0 +1,25 @@
+{
+  "error": {
+    "error": {
+      "code": -32602,
+      "data": {
+        "code": "cerastream.params.invalid"
+      },
+      "message": "missing field `input_id`"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "set-meter-targets",
+    "params": {
+      "targets": [
+        {
+          "device": "hw:CARD=USB"
+        }
+      ]
+    }
+  }
+}

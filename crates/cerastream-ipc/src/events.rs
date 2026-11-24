@@ -29,7 +29,8 @@ pub use preview_realized::PreviewEncoderRealized;
 // Re-exported so the stable path `cerastream_ipc::events::{MeterOwner, …}` still
 // resolves after the audio-level wire types moved to `crate::audio_level`.
 pub use crate::audio_level::{
-    AudioInputLevel, MeterOwner, MeterSourceIdentity, MeterUnavailableReason, AUDIO_LEVEL_FLOOR_DB,
+    AudioInputLevel, AudioInputMeterState, MeterInputState, MeterOwner, MeterSourceIdentity,
+    MeterUnavailableReason, AUDIO_LEVEL_FLOOR_DB,
 };
 
 /// A `device` hotplug change direction.
@@ -97,6 +98,9 @@ pub enum Event {
         /// while idle).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview_encoder_realized: Option<PreviewEncoderRealized>,
+        /// Additive (0.27.0): the running session's audio launch.
+        #[serde(flatten)]
+        session_audio: crate::messages::SessionAudio,
     },
     /// Active input changed (manual or failover). `media_class` is additive
     /// (absent on legacy video-only emitters); a `switch-audio` switch sets it to
@@ -191,6 +195,10 @@ pub enum Event {
         /// Why no real level is present; set only on an unavailable event.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<MeterUnavailableReason>,
+        /// Additive (0.27.0): every idle meter target's state, with or without a
+        /// reading; `inputs` keeps listing only targets with a reading.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        input_states: Vec<AudioInputMeterState>,
     },
     /// Transactional live config change (Todo 9): one `applying` at entry, then
     /// exactly ONE terminal phase for the same `attempt_id`. A terminal phase is
@@ -247,6 +255,7 @@ impl Event {
             disk_warning: None,
             active_encode: None,
             preview_encoder_realized: None,
+            session_audio: crate::messages::SessionAudio::default(),
         }
     }
 
@@ -275,6 +284,7 @@ impl Event {
             disk_warning: None,
             active_encode: None,
             preview_encoder_realized: None,
+            session_audio: crate::messages::SessionAudio::default(),
         }
     }
 
@@ -302,6 +312,7 @@ impl Event {
             disk_warning: Some(disk_warning),
             active_encode: None,
             preview_encoder_realized: None,
+            session_audio: crate::messages::SessionAudio::default(),
         }
     }
 

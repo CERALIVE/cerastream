@@ -1,0 +1,20 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "switch-audio",
+    "params": {
+      "audio_input_id": "silence",
+      "input_id": "source"
+    }
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "active_audio_input": "source",
+      "bound_device": "silence",
+      "mode": "manual"
+    }
+  }
+}

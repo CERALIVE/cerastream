@@ -55,6 +55,7 @@ impl EngineControl for DemoEngine {
         Ok(StartResult {
             session_id: "demo-session".into(),
             state: StreamState::Streaming,
+            session_audio: Default::default(),
         })
     }
 
@@ -113,6 +114,7 @@ impl EngineControl for DemoEngine {
         Ok(SwitchAudioResult {
             active_audio_input: p.audio_input_id,
             mode: p.mode.unwrap_or_default(),
+            bound_device: None,
         })
     }
 

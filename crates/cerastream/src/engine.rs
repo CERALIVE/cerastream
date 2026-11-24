@@ -1183,6 +1183,7 @@ impl EngineControl for Engine {
         Ok(SwitchAudioResult {
             active_audio_input: active,
             mode,
+            bound_device: None,
         })
     }
 

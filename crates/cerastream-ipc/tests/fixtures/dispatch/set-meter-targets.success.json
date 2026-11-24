@@ -1,0 +1,37 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "set-meter-targets",
+    "params": {
+      "targets": [
+        {
+          "backend": "alsa",
+          "device": "hw:CARD=HDMI",
+          "input_id": "source"
+        },
+        {
+          "device": "hw:CARD=USB",
+          "input_id": "hw:CARD=USB"
+        }
+      ]
+    }
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "targets": [
+        {
+          "backend": "alsa",
+          "device": "hw:CARD=HDMI",
+          "input_id": "source"
+        },
+        {
+          "device": "hw:CARD=USB",
+          "input_id": "hw:CARD=USB"
+        }
+      ]
+    }
+  }
+}

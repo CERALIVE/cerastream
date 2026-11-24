@@ -24,7 +24,9 @@ import {
 	changeConfigParamsSchema,
 	changeConfigResultSchema,
 	type EventTopic,
+	type GetAudioMixResult,
 	type GetCapabilitiesResult,
+	getAudioMixResultSchema,
 	getCapabilitiesResultSchema,
 	type ListDevicesParams,
 	type ListDevicesResult,
@@ -41,20 +43,28 @@ import {
 	type SetBitrateResult,
 	type SetEdidProfileParams,
 	type SetEdidProfileResult,
+	type SetMeterTargetsParams,
+	type SetMeterTargetsResult,
 	type StartParams,
 	type StartResult,
 	type StopParams,
 	type StopResult,
 	type SubscribeEventsParams,
 	type SubscribeEventsResult,
+	type SwitchAudioParams,
+	type SwitchAudioResult,
 	type SwitchInputParams,
 	type SwitchInputResult,
 	setAudioMixResultSchema,
 	setEdidProfileResultSchema,
+	setMeterTargetsParamsSchema,
+	setMeterTargetsResultSchema,
 	startParamsSchema,
 	startResultSchema,
 	subscribeEventsParamsSchema,
 	subscribeEventsResultSchema,
+	switchAudioParamsSchema,
+	switchAudioResultSchema,
 } from './messages.js';
 import { controlSocketPath } from './paths.js';
 import { type ListSwitchTargetsResult, listSwitchTargetsResultSchema } from './session-switch.js';
@@ -146,6 +156,19 @@ export interface CerastreamClient {
 
 	/** Apply partial per-input gain (dB), mute and delay (ms) updates. */
 	setAudioMix(params: SetAudioMixParams): Promise<SetAudioMixResult>;
+
+	/** Read the running mix session; rejects with `audio-mix-inactive` when none runs. */
+	getAudioMix(): Promise<GetAudioMixResult>;
+
+	/** Replace the idle per-input meter targets; require `audio-idle-input-meters` first. */
+	setMeterTargets(params: SetMeterTargetsParams): Promise<SetMeterTargetsResult>;
+
+	/**
+	 * Switch the live audio source, or with `input_id` re-bind that running mix leg
+	 * to `audio_input_id` (`silence` included); require `audio-mix-source-follow` for `input_id`.
+	 * @throws {CerastreamRpcError} `cerastream.audio.device_not_found` for an unknown device.
+	 */
+	switchAudio(params: SwitchAudioParams): Promise<SwitchAudioResult>;
 
 	/**
 	 * Switch the HDMI-RX EDID profile transactionally: write, byte-verify,
@@ -371,6 +394,19 @@ class ClientImpl implements CerastreamClient {
 	}
 	async setAudioMix(params: SetAudioMixParams): Promise<SetAudioMixResult> {
 		return setAudioMixResultSchema.parse(await this.rawRequest('set-audio-mix', params));
+	}
+	async getAudioMix(): Promise<GetAudioMixResult> {
+		return getAudioMixResultSchema.parse(await this.rawRequest('get-audio-mix', {}));
+	}
+	async setMeterTargets(params: SetMeterTargetsParams): Promise<SetMeterTargetsResult> {
+		return setMeterTargetsResultSchema.parse(
+			await this.rawRequest('set-meter-targets', setMeterTargetsParamsSchema.parse(params)),
+		);
+	}
+	async switchAudio(params: SwitchAudioParams): Promise<SwitchAudioResult> {
+		return switchAudioResultSchema.parse(
+			await this.rawRequest('switch-audio', switchAudioParamsSchema.parse(params)),
+		);
 	}
 	async setEdidProfile(params: SetEdidProfileParams): Promise<SetEdidProfileResult> {
 		return setEdidProfileResultSchema.parse(await this.rawRequest('hdmirx.setEdidProfile', params));

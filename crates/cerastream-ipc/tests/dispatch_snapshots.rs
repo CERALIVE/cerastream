@@ -30,11 +30,12 @@ use cerastream_ipc::dispatch::{handle_method, Dispatch, HandshakeConfig};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
-    AppliedBitrate, BitrateRangeCaps, ChangeConfigParams, ChangeConfigResult, ConfigChangePhase,
-    EdidProfile, EdidSettleOutcome, EncoderCaps, GetCapabilitiesResult, ListDevicesParams,
-    ListDevicesResult, PlatformCaps, PlatformConverter, PreviewSessionParams, PreviewSessionResult,
-    PreviewTier, PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
-    SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult, StartParams, StartResult,
+    AppliedBitrate, AudioMixState, BitrateRangeCaps, ChangeConfigParams, ChangeConfigResult,
+    ConfigChangePhase, EdidProfile, EdidSettleOutcome, EncoderCaps, GetAudioMixResult,
+    GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, PlatformCaps, PlatformConverter,
+    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadConfigParams,
+    ReloadConfigResult, SetBitrateParams, SetBitrateResult, SetEdidProfileParams,
+    SetEdidProfileResult, SetMeterTargetsParams, SetMeterTargetsResult, StartParams, StartResult,
     StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
     SwitchInputResult, VideoSourceCap,
 };
@@ -59,6 +60,7 @@ struct ScriptedEngine {
     preview_err: Option<EngineError>,
     get_caps_err: Option<EngineError>,
     set_edid_profile_err: Option<EngineError>,
+    get_audio_mix_err: Option<EngineError>,
 }
 
 #[async_trait]
@@ -70,6 +72,7 @@ impl EngineControl for ScriptedEngine {
         Ok(StartResult {
             session_id: "cs-1".into(),
             state: StreamState::Streaming,
+            session_audio: Default::default(),
         })
     }
     async fn stop(&self, _p: Option<StopParams>) -> Result<StopResult, EngineError> {
@@ -134,9 +137,37 @@ impl EngineControl for ScriptedEngine {
         if let Some(e) = self.switch_audio_err.clone() {
             return Err(e);
         }
+        // A re-bind keeps the leg's own id and names the device it now captures.
+        let (active_audio_input, bound_device) = match p.input_id {
+            Some(leg) => (leg, Some(p.audio_input_id)),
+            None => (p.audio_input_id, None),
+        };
         Ok(SwitchAudioResult {
-            active_audio_input: p.audio_input_id,
+            active_audio_input,
             mode: p.mode.unwrap_or_default(),
+            bound_device,
+        })
+    }
+    async fn set_meter_targets(
+        &self,
+        p: SetMeterTargetsParams,
+    ) -> Result<SetMeterTargetsResult, EngineError> {
+        Ok(SetMeterTargetsResult { targets: p.targets })
+    }
+    async fn get_audio_mix(&self) -> Result<GetAudioMixResult, EngineError> {
+        if let Some(e) = self.get_audio_mix_err.clone() {
+            return Err(e);
+        }
+        Ok(GetAudioMixResult {
+            session_seq: 3,
+            inputs: vec![AudioMixState {
+                input_id: "source".into(),
+                gain_db: -3.0,
+                mute: false,
+                delay_ms: 120,
+                bound_device: Some("hw:CARD=HDMI".into()),
+                tracks: Some(vec![1]),
+            }],
         })
     }
     async fn change_config(
@@ -514,6 +545,53 @@ fn cases() -> Vec<Case> {
         .with_engine(|e| {
             e.switch_audio_err = Some(EngineError::AudioDeviceNotFound("ghost-audio".into()))
         }),
+        // The exact re-bind payloads a live source switch sends while mixing.
+        Case::ok(
+            "switch-audio.success_rebind_silence",
+            "switch-audio",
+            json!({ "audio_input_id": "silence", "input_id": "source" }),
+        ),
+        Case::ok(
+            "switch-audio.success_rebind_device",
+            "switch-audio",
+            json!({ "audio_input_id": "hw:CARD=USB", "input_id": "source" }),
+        ),
+        // ---- set-meter-targets ----
+        Case::ok(
+            "set-meter-targets.success",
+            "set-meter-targets",
+            json!({ "targets": [
+                { "input_id": "source", "device": "hw:CARD=HDMI", "backend": "alsa" },
+                { "input_id": "hw:CARD=USB", "device": "hw:CARD=USB" }
+            ] }),
+        ),
+        Case::ok(
+            "set-meter-targets.error.params_missing_input_id",
+            "set-meter-targets",
+            json!({ "targets": [{ "device": "hw:CARD=USB" }] }),
+        ),
+        Case::ok(
+            "set-meter-targets.error.too_many",
+            "set-meter-targets",
+            json!({ "targets": (0..=cerastream_ipc::constants::AUDIO_MIX_MAX_INPUTS)
+                .map(|i| json!({ "input_id": format!("hw:{i}"), "device": format!("hw:{i}") }))
+                .collect::<Vec<_>>() }),
+        ),
+        Case::ok(
+            "set-meter-targets.error.duplicate_input",
+            "set-meter-targets",
+            json!({ "targets": [
+                { "input_id": "source", "device": "hw:CARD=HDMI" },
+                { "input_id": "source", "device": "hw:CARD=USB" }
+            ] }),
+        ),
+        // ---- get-audio-mix ----
+        Case::ok_no_params("get-audio-mix.success", "get-audio-mix"),
+        Case::ok_no_params("get-audio-mix.error.inactive", "get-audio-mix").with_engine(|e| {
+            e.get_audio_mix_err = Some(EngineError::ParamsInvalid(
+                "audio-mix-inactive: no audio mix is active".to_string(),
+            ))
+        }),
         // ---- change-config ----
         Case::ok(
             "change-config.success",
@@ -629,6 +707,8 @@ fn dispatch_case_set_covers_every_method_and_error_code() {
         "preview-session",
         "get-capabilities",
         "hdmirx.setEdidProfile",
+        "set-meter-targets",
+        "get-audio-mix",
     ] {
         assert!(
             names
@@ -679,7 +759,7 @@ fn dispatch_case_set_covers_every_method_and_error_code() {
     // The corpus size is asserted so a dropped snapshot is caught, not silently lost.
     assert_eq!(
         cases.len(),
-        37,
+        45,
         "dispatch characterization corpus size drifted"
     );
 }

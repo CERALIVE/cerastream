@@ -14,11 +14,12 @@ use async_trait::async_trait;
 
 use crate::error::EngineError;
 use crate::messages::{
-    ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult, ListDevicesParams,
-    ListDevicesResult, PreviewSessionParams, PreviewSessionResult, ReloadConfigParams,
-    ReloadConfigResult, RequestKeyframeResult, SetAudioMixParams, SetAudioMixResult,
-    SetBitrateParams, SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult, StartParams,
-    StartResult, StopParams, StopResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    ChangeConfigParams, ChangeConfigResult, GetAudioMixResult, GetCapabilitiesResult,
+    ListDevicesParams, ListDevicesResult, PreviewSessionParams, PreviewSessionResult,
+    ReloadConfigParams, ReloadConfigResult, RequestKeyframeResult, SetAudioMixParams,
+    SetAudioMixResult, SetBitrateParams, SetBitrateResult, SetEdidProfileParams,
+    SetEdidProfileResult, SetMeterTargetsParams, SetMeterTargetsResult, StartParams, StartResult,
+    StopParams, StopResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
     SwitchInputResult,
 };
 
@@ -69,6 +70,24 @@ pub trait EngineControl: Send + Sync + 'static {
     ) -> Result<SetAudioMixResult, EngineError> {
         Err(EngineError::ParamsInvalid(
             "audio-mix-inactive: no audio mix is active".to_string(),
+        ))
+    }
+
+    /// Replace the idle per-input meter targets (`audio-idle-input-meters`).
+    async fn set_meter_targets(
+        &self,
+        _params: SetMeterTargetsParams,
+    ) -> Result<SetMeterTargetsResult, EngineError> {
+        Err(EngineError::Internal(
+            "set-meter-targets is not supported by this engine".to_string(),
+        ))
+    }
+
+    /// Read the running mix session (`audio-mix-source-follow`). An engine without
+    /// it cannot know, so it never claims `audio-mix-inactive`.
+    async fn get_audio_mix(&self) -> Result<GetAudioMixResult, EngineError> {
+        Err(EngineError::Internal(
+            "get-audio-mix is not supported by this engine".to_string(),
         ))
     }
 

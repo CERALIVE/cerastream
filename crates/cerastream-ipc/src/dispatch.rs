@@ -17,8 +17,8 @@ use crate::error::{
 use crate::messages::{
     ChangeConfigParams, EventTopic, HelloParams, HelloResult, ListDevicesParams,
     PreviewSessionParams, ReloadConfigParams, SetAudioMixParams, SetBitrateParams,
-    SetEdidProfileParams, StartParams, StopParams, SubscribeEventsParams, SwitchAudioParams,
-    SwitchInputParams,
+    SetEdidProfileParams, SetMeterTargetsParams, StartParams, StopParams, SubscribeEventsParams,
+    SwitchAudioParams, SwitchInputParams,
 };
 use crate::protocol::{ErrorResponse, RequestId};
 
@@ -167,6 +167,27 @@ fn validate_reload_config(p: &ReloadConfigParams) -> Result<(), DispatchError> {
     Ok(())
 }
 
+/// Reject a target list the meter cannot report unambiguously: more targets than a
+/// program has inputs, or two targets sharing the `input_id` states are keyed by.
+fn validate_meter_targets(p: &SetMeterTargetsParams) -> Result<(), DispatchError> {
+    let max = usize::from(crate::constants::AUDIO_MIX_MAX_INPUTS);
+    if p.targets.len() > max {
+        return Err(invalid_params(format!(
+            "meter-targets-too-many: {} targets exceed the maximum of {max}",
+            p.targets.len()
+        )));
+    }
+    for (i, target) in p.targets.iter().enumerate() {
+        if p.targets[..i].iter().any(|t| t.input_id == target.input_id) {
+            return Err(invalid_params(format!(
+                "meter-targets-duplicate-input: input_id {:?} is listed twice",
+                target.input_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn required<T: DeserializeOwned>(params: Option<Value>) -> Result<T, DispatchError> {
     let v = params.ok_or_else(|| invalid_params("missing required params"))?;
     serde_json::from_value(v).map_err(invalid_params)
@@ -237,6 +258,25 @@ pub(crate) async fn handle_connected_method(
             let p: SetAudioMixParams = required(params)?;
             engine
                 .set_audio_mix(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        "set-meter-targets" => {
+            let p: SetMeterTargetsParams = required(params)?;
+            validate_meter_targets(&p)?;
+            engine
+                .set_meter_targets(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        "get-audio-mix" => {
+            let _: Option<serde_json::Map<String, Value>> = optional(params)?;
+            engine
+                .get_audio_mix()
                 .await
                 .map_err(engine_fail)
                 .and_then(to_value)
@@ -485,6 +525,7 @@ mod tests {
             Ok(StartResult {
                 session_id: "sess-1".into(),
                 state: StreamState::Starting,
+                session_audio: Default::default(),
             })
         }
         async fn stop(&self, _p: Option<StopParams>) -> Result<StopResult, EngineError> {
@@ -547,6 +588,7 @@ mod tests {
             Ok(SwitchAudioResult {
                 active_audio_input: p.audio_input_id,
                 mode: p.mode.unwrap_or_default(),
+                bound_device: None,
             })
         }
         async fn list_devices(
@@ -1023,6 +1065,97 @@ mod tests {
         .unwrap();
         assert!(matches!(out, Dispatch::Reply(v)
             if v["active_audio_input"] == "audio1" && v["mode"] == "auto"));
+    }
+
+    fn meter_targets(count: u8) -> Value {
+        let targets: Vec<Value> = (0..count)
+            .map(|i| json!({ "input_id": format!("in{i}"), "device": format!("hw:{i}") }))
+            .collect();
+        json!({ "targets": targets })
+    }
+
+    fn application_error(err: DispatchError) -> (RpcErrorCode, String) {
+        match err {
+            DispatchError::Application { code, message, .. } => (code, message),
+            DispatchError::Protocol { message, .. } => panic!("protocol error: {message}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn meter_targets_up_to_the_mix_input_limit_pass_and_more_are_refused() {
+        let eng = MockEngine::default();
+        let max = crate::constants::AUDIO_MIX_MAX_INPUTS;
+        // This mock keeps the default method, so passing validation reaches its refusal.
+        for count in [0, max] {
+            let err = handle_method(
+                &eng,
+                &cfg(),
+                true,
+                "set-meter-targets",
+                Some(meter_targets(count)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                application_error(err),
+                (
+                    RpcErrorCode::Internal,
+                    "internal engine error: set-meter-targets is not supported by this engine"
+                        .to_owned()
+                ),
+                "{count} targets must reach the engine"
+            );
+        }
+        let err = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "set-meter-targets",
+            Some(meter_targets(max + 1)),
+        )
+        .await
+        .unwrap_err();
+        let (code, message) = application_error(err);
+        assert_eq!(code, RpcErrorCode::ParamsInvalid);
+        assert!(message.starts_with("meter-targets-too-many"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_meter_target_ids_are_refused_before_the_engine() {
+        let eng = MockEngine::default();
+        let err = handle_method(
+            &eng,
+            &cfg(),
+            true,
+            "set-meter-targets",
+            Some(json!({ "targets": [
+                { "input_id": "source", "device": "hw:CARD=HDMI" },
+                { "input_id": "source", "device": "hw:CARD=USB" }
+            ] })),
+        )
+        .await
+        .unwrap_err();
+        let (code, message) = application_error(err);
+        assert_eq!(code, RpcErrorCode::ParamsInvalid);
+        assert!(
+            message.starts_with("meter-targets-duplicate-input"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_audio_mix_without_engine_support_is_unsupported_never_inactive() {
+        let eng = MockEngine::default();
+        let err = handle_method(&eng, &cfg(), true, "get-audio-mix", None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            application_error(err),
+            (
+                RpcErrorCode::Internal,
+                "internal engine error: get-audio-mix is not supported by this engine".to_owned()
+            )
+        );
     }
 
     #[tokio::test]

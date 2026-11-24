@@ -61,9 +61,9 @@ import {
 
 const FIXTURES_DIR = join(import.meta.dir, '..', 'fixtures', 'ipc');
 
-describe('schema version is 0.26.0 in lockstep across languages', () => {
-	test('the TS constant is 0.26.0', () => {
-		expect(SCHEMA_VERSION).toBe('0.26.0');
+describe('schema version is 0.27.0 in lockstep across languages', () => {
+	test('the TS constant is 0.27.0', () => {
+		expect(SCHEMA_VERSION).toBe('0.27.0');
 	});
 
 	test('the Rust-emitted conformance manifest agrees', () => {

@@ -1,0 +1,26 @@
+{
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "get-audio-mix"
+  },
+  "response": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "inputs": [
+        {
+          "bound_device": "hw:CARD=HDMI",
+          "delay_ms": 120,
+          "gain_db": -3.0,
+          "input_id": "source",
+          "mute": false,
+          "tracks": [
+            1
+          ]
+        }
+      ],
+      "session_seq": 3
+    }
+  }
+}

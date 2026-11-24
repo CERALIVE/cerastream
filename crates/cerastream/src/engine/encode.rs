@@ -96,6 +96,7 @@ pub(crate) fn streaming_status(
         disk_warning: None,
         active_encode: Some(Box::new(active_encode)),
         preview_encoder_realized,
+        session_audio: Default::default(),
     }
 }
 

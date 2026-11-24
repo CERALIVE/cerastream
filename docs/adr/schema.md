@@ -118,11 +118,15 @@ export const audioInputConfigSchema = z.object({
   gain_db: z.number().optional(),           // dB gain, distinct from measured dBFS
   mute: z.boolean().optional(),
   delay_ms: z.number().int().min(0).max(4294967295).optional(),
+  silent: z.boolean().optional(),           // additive (0.27.0): with "silent-source", a silence leg
+  device: z.string().optional(),            // additive (0.27.0): with "source", what the Source leg captures
 });
-export const audioMixUpdateSchema = audioInputConfigSchema.omit({ tracks: true });
+export const audioMixUpdateSchema = audioInputConfigSchema.omit({ tracks: true, silent: true, device: true });
 export const audioMixStateSchema = z.object({
   input_id: z.string(), gain_db: z.number(), mute: z.boolean(),
   delay_ms: z.number().int().min(0).max(4294967295),
+  bound_device: z.string().optional(),      // additive (0.27.0): the device the leg captures now
+  tracks: z.array(z.number().int().min(0).max(255)).optional(), // additive (0.27.0): running tracks
 });
 export const audioMixCapsSchema = z.object({
   max_inputs: z.number().int().min(0).max(255),
@@ -179,6 +183,7 @@ export const startParamsSchema = z.object({
 export const startResultSchema = z.object({
   session_id: z.string(),
   state: streamStateSchema,               // "starting" | "streaming"
+  ...sessionAudioSchema.shape,            // additive (0.27.0): see "0.27.0" below
 });
 ```
 
@@ -789,13 +794,22 @@ not overload `switch-input`, whose video semantics are unchanged.
 export const switchAudioParamsSchema = z.object({
   audio_input_id: z.string(),             // audio device/input identifier from list-devices
   mode: inputModeSchema.optional(),       // absent ⇒ manual
+  input_id: z.string().optional(),        // additive (0.27.0): running mix leg to re-bind
 });
 
 export const switchAudioResultSchema = z.object({
   active_audio_input: z.string(),
   mode: inputModeSchema,
+  bound_device: z.string().optional(),    // additive (0.27.0): device the re-bound leg captures
 });
 ```
+
+Additive (0.27.0): with `input_id`, the request re-binds that running mix leg to
+the device `audio_input_id` names, or to silence with the reserved value
+`silence`. The result names the leg in `active_audio_input` and the device in
+`bound_device`. A re-bound leg keeps the `input_id` it was started with. A request
+without `input_id` is unchanged. Send `input_id` only when the running engine
+advertises `audio-mix-source-follow`.
 
 The `switch` event (below) carries an additive optional `media_class` field so a
 subscriber can tell an audio program switch (`media_class:"audio"`, emitted by
@@ -939,14 +953,14 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 
 | `type` | Trigger | Key fields |
 |--------|---------|-----------|
-| `status` | stream state change + heartbeat; opt-in lifecycle snapshot; egress-spool buffering transition / disk-usage warning; resolved encode | `state`, `streaming`, `snapshot?`, `attempt_id?`, `active_input?`, `active_profile?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?`, `active_encode?`, `preview_encoder_realized?` |
+| `status` | stream state change + heartbeat; opt-in lifecycle snapshot; egress-spool buffering transition / disk-usage warning; resolved encode | `state`, `streaming`, `snapshot?`, `attempt_id?`, `active_input?`, `active_profile?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?`, `active_encode?`, `preview_encoder_realized?`, `session_seq?`, `audio_launch?`, `audio_device?`, `audio_silenced?` |
 | `switch` | active input changed (manual or failover) | `active_input`, `mode`, `reason`, `media_class?` |
 | `device` | `GstDeviceMonitor` hotplug | `change: "added"\|"removed"`, `device` |
 | `bitrate` | adaptive controller adjusted encode bitrate | `current_bitrate`, `max_bitrate` |
 | `srt-stats` | periodic transport stats | `rtt_ms`, `send_buffer`, `pkt_loss` |
 | `error` | runtime error (replaces stderr scraping) | `code` (Tier 2), `reason?`, `source` |
 | `preview` | preview session lifecycle | `session_id`, `phase` |
-| `audio-level` | always-on audio meter (ADR-0007) | `source?{identity?,owner}`, `channels?`, `rms_db?[]`, `peak_db?[]`, `floor_db?`, `unavailable?`, `reason?` |
+| `audio-level` | always-on audio meter (ADR-0007) | `source?{identity?,owner}`, `channels?`, `rms_db?[]`, `peak_db?[]`, `floor_db?`, `unavailable?`, `reason?`, `inputs?[]`, `input_states?[]` |
 | `config-change` | `change-config` transaction phase | `attempt_id`, `phase`, `reason?` |
 
 The additive (0.4.0) `status.active_encode` reports the engine's RESOLVED runtime
@@ -1069,6 +1083,7 @@ export const audioLevelEventSchema = z.object({
   unavailable: z.literal(true).optional(),  // set only on an unavailable event
   reason: z.enum(["device_busy", "no_device", "mode_none", "handoff"]).optional(),
   inputs: z.array(audioInputLevelSchema).optional(), // additive (0.23.0); omitted when empty
+  input_states: z.array(audioInputMeterStateSchema).optional(), // additive (0.27.0); omitted when empty
 });
 ```
 
@@ -1211,6 +1226,70 @@ pinned by the bindings impl (Task 31).
 ---
 
 ## Schema version history
+
+### 0.27.0 — idle input meters, meter states and mix source follow
+
+```ts
+export const meterTargetSchema = z.object({
+  input_id: z.string(),
+  device: z.string(),                     // capture device id
+  backend: audioBackendSchema.optional(), // overrides the configured capture backend
+});
+export const setMeterTargetsParamsSchema = z.object({ targets: z.array(meterTargetSchema) });
+export const setMeterTargetsResultSchema = z.object({ targets: z.array(meterTargetSchema) });
+export const getAudioMixParamsSchema = z.object({});
+export const getAudioMixResultSchema = z.object({
+  session_seq: z.number().int().nonnegative(),
+  inputs: z.array(audioMixStateSchema),
+});
+export const audioInputMeterStateSchema = z.object({ input_id: z.string(), state: z.string() });
+export const sessionAudioSchema = z.object({
+  session_seq: z.number().int().nonnegative().optional(),
+  audio_launch: z.string().optional(),
+  audio_device: z.string().optional(),
+  audio_silenced: z.boolean().optional(),
+});
+```
+
+Wire types only [PARTIAL]: no engine implements them yet, and neither token is
+in `ENGINE_FEATURES` or advertised. Every field is optional on an existing
+payload, so a 0.26.0 reader strips the new keys and keeps the event or reply.
+
+- `set-meter-targets` replaces the idle meter target list. Each target reports
+  under its own `input_id`. `reload-config.audio.meter_device` keeps working, and
+  an empty list clears the targets so that single preference applies again. The
+  dispatcher refuses more than `AUDIO_MIX_MAX_INPUTS` targets
+  (`meter-targets-too-many`) and two targets sharing an `input_id`
+  (`meter-targets-duplicate-input`) with `cerastream.params.invalid`. A target
+  without `input_id` or `device` fails decoding with the same code. Requires
+  `audio-idle-input-meters`.
+- `audio-level.input_states` lists every meter target with a `state`:
+  `level`, `quiet`, `muted`, `no_signal`, `absent`, `busy`, `unsupported` or
+  `stale` (`METER_INPUT_STATES`). `inputs` keeps its exact shape and lists only
+  targets with a reading. `no_signal` exists only here: `reason` stays
+  `device_busy`, `no_device`, `mode_none` or `handoff`, because earlier
+  bindings reject any other reason. The bindings accept unknown future states;
+  `isKnownMeterInputState` tells them apart.
+- `switch-audio.input_id` re-binds a running mix leg (see `switch-audio`).
+  `AudioMixState` gains `bound_device` and the leg's running `tracks`, after any
+  session-only drop or remap.
+- Start inputs `{ input_id: "silent-source", silent: true }` (a silence leg with
+  no device lookup, like `embedded`) and `{ input_id: "source", device }` (the
+  Source leg capturing `device` or `embedded`; its id stays `source`). Reserved
+  ids are exported as `AUDIO_SILENCE_INPUT_ID`, `AUDIO_SOURCE_INPUT_ID` and
+  `AUDIO_SILENT_SOURCE_INPUT_ID`.
+- `get-audio-mix` returns the running mix session's `session_seq` and applied
+  inputs, and `audio-mix-inactive` when none runs. An engine without it answers
+  `cerastream.internal` (not supported), never `audio-mix-inactive`.
+- The `start` result and the `status` event carry `session_seq` (increments on
+  every start) and `audio_launch`: `none`, `silence` (only the silence track),
+  `single` or `mix` (`AUDIO_LAUNCHES`). For `single`, `audio_device` is the leg
+  fixed at Start (a device id or `embedded`, never `silence`) and
+  `audio_silenced` is true while the silence leg is selected. Absent is unknown.
+- `AUDIO_IDLE_INPUT_METERS_FEATURE = "audio-idle-input-meters"` and
+  `AUDIO_MIX_SOURCE_FOLLOW_FEATURE = "audio-mix-source-follow"` (which also
+  covers the Start legs and `get-audio-mix`) are negotiation constants. Gate on
+  the running engine's `features`.
 
 ### 0.26.0 — current lifecycle snapshot
 
@@ -1601,6 +1680,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 | Version | Change |
 |---------|--------|
+| `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
 | `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |
 | `0.24.0` (package `2026.11.2`) | Nullable capture selectors on `change-config`, omission retains; `capture-selection-clear` feature gates null input mode/id. START unchanged. |

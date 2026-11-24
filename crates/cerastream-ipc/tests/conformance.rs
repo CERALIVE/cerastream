@@ -21,27 +21,31 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use cerastream_ipc::constants::{PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VERSION};
+use cerastream_ipc::constants::{
+    AUDIO_SILENCE_INPUT_ID, AUDIO_SILENT_SOURCE_INPUT_ID, AUDIO_SOURCE_INPUT_ID,
+    PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VERSION,
+};
 use cerastream_ipc::error::{CaptureCause, ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
 use cerastream_ipc::events::{
-    ActiveEncode, ActiveSourceMode, AudioInputLevel, CaptureState, CaptureStatus,
-    CaptureSuspension, CaptureTransition, DegradedInput, DeviceChange, Event, EventEnvelope,
-    FailoverRatePolicy, MeterOwner, MeterSourceIdentity, PreviewEncoderRealized, RetimeCounters,
-    SuspensionKind, TransitionKind,
+    ActiveEncode, ActiveSourceMode, AudioInputLevel, AudioInputMeterState, CaptureState,
+    CaptureStatus, CaptureSuspension, CaptureTransition, DegradedInput, DeviceChange, Event,
+    EventEnvelope, FailoverRatePolicy, MeterInputState, MeterOwner, MeterSourceIdentity,
+    PreviewEncoderRealized, RetimeCounters, SuspensionKind, TransitionKind,
 };
 use cerastream_ipc::messages::{
     AppliedBitrate, AudioBackendWire, AudioBackendsCaps, AudioConfig, AudioInputConfig,
-    AudioMixCaps, AudioMixState, AudioMixUpdate, AudioMode, BalancerAlgorithm, BitrateConfig,
-    BitrateControl, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind,
+    AudioLaunch, AudioMixCaps, AudioMixState, AudioMixUpdate, AudioMode, BalancerAlgorithm,
+    BitrateConfig, BitrateControl, BitrateRangeCaps, CaptureCap, CaptureDevice, CaptureDeviceKind,
     ChangeConfigParams, ChangeConfigResult, CompositionConfig, CompositionLayout, CompositionRect,
     ConfigChangePhase, EdidProfile, EdidSettleOutcome, EncoderCapability, EncoderCaps,
-    EncoderGateStatus, EncoderGates, EventTopic, GetCapabilitiesResult, HelloParams, HelloResult,
-    InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult, MediaClass, PlatformCaps,
-    PlatformConverter, PreviewAvailability, PreviewEncodeFallback, PreviewEncodeMode,
-    PreviewSessionParams, PreviewSessionResult, PreviewTier, PreviewTransport, ReloadApplies,
-    ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult,
-    RequestKeyframeResult, SetAudioMixParams, SetAudioMixResult, SetBitrateParams,
-    SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult, SrtConfig, StartParams,
+    EncoderGateStatus, EncoderGates, EventTopic, GetAudioMixResult, GetCapabilitiesResult,
+    HelloParams, HelloResult, InputMode, LatencyRangeCaps, ListDevicesParams, ListDevicesResult,
+    MediaClass, MeterTarget, PlatformCaps, PlatformConverter, PreviewAvailability,
+    PreviewEncodeFallback, PreviewEncodeMode, PreviewSessionParams, PreviewSessionResult,
+    PreviewTier, PreviewTransport, ReloadApplies, ReloadAudioConfig, ReloadBitrate,
+    ReloadConfigParams, ReloadConfigResult, RequestKeyframeResult, SessionAudio, SetAudioMixParams,
+    SetAudioMixResult, SetBitrateParams, SetBitrateResult, SetEdidProfileParams,
+    SetEdidProfileResult, SetMeterTargetsParams, SetMeterTargetsResult, SrtConfig, StartParams,
     StartResult, StopParams, StopResult, StreamState, SubscribeEventsParams, SubscribeEventsResult,
     SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough,
     VideoSourceCap,
@@ -61,7 +65,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn additive_schema_keeps_the_protocol_major() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.26.0");
+    assert_eq!(SCHEMA_VERSION, "0.27.0");
 }
 
 struct Emitter {
@@ -195,6 +199,8 @@ fn sample_start_params() -> StartParams {
                 gain_db: Some(-12.5),
                 mute: Some(false),
                 delay_ms: Some(250),
+                silent: None,
+                device: None,
             }]),
             backend: Some(AudioBackendWire::Pipewire),
             mode: Some(AudioMode::Device),
@@ -347,6 +353,7 @@ fn emit_events(e: &mut Emitter) {
                     property: "rc-mode".into(),
                 }),
             }),
+            session_audio: SessionAudio::default(),
         }),
     );
     e.event(
@@ -423,6 +430,7 @@ fn emit_events(e: &mut Emitter) {
             floor_db: Some(-1.0e6),
             unavailable: None,
             reason: None,
+            input_states: vec![],
         }),
     );
     e.event(
@@ -513,6 +521,7 @@ fn emit_capture_statuses(e: &mut Emitter) {
                 disk_warning: None,
                 active_encode: Some(Box::new(encode)),
                 preview_encoder_realized: None,
+                session_audio: SessionAudio::default(),
             }),
         );
     }
@@ -565,6 +574,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         &StartResult {
             session_id: "sess-1".into(),
             state: StreamState::Starting,
+            session_audio: SessionAudio::default(),
         },
     );
 
@@ -673,6 +683,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         &SwitchAudioParams {
             audio_input_id: "audio0".into(),
             mode: Some(InputMode::Manual),
+            input_id: None,
         },
     );
     e.method_result(
@@ -680,6 +691,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         &SwitchAudioResult {
             active_audio_input: "audio0".into(),
             mode: InputMode::Manual,
+            bound_device: None,
         },
     );
 
@@ -859,9 +871,10 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_events(&mut e);
     emit_capture_statuses(&mut e);
     emit_envelopes(&mut e);
+    emit_idle_meters_and_source_follow(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 54, "fixture corpus count drifted");
+    assert_eq!(count, 67, "fixture corpus count drifted");
 }
 
 fn emit_attempt_methods(e: &mut Emitter) {
@@ -898,6 +911,7 @@ fn emit_attempt_methods(e: &mut Emitter) {
             started: StartResult {
                 session_id: "cs-1".into(),
                 state: StreamState::Streaming,
+                session_audio: SessionAudio::default(),
             },
             attempt_id: cancel.attempt_id.clone(),
         },
@@ -978,8 +992,182 @@ fn emit_audio_mix_method(e: &mut Emitter) {
                 gain_db: -12.5,
                 mute: false,
                 delay_ms: 250,
+                bound_device: None,
+                tracks: None,
             }],
         },
+    );
+}
+
+fn mix_input(input_id: &str, tracks: Vec<u8>) -> AudioInputConfig {
+    AudioInputConfig {
+        input_id: input_id.into(),
+        tracks,
+        gain_db: None,
+        mute: None,
+        delay_ms: None,
+        silent: None,
+        device: None,
+    }
+}
+
+fn mix_start(inputs: Vec<AudioInputConfig>) -> StartParams {
+    StartParams {
+        audio: Some(AudioConfig {
+            inputs: Some(inputs),
+            ..AudioConfig::default()
+        }),
+        ..sample_start_params()
+    }
+}
+
+fn emit_idle_meters_and_source_follow(e: &mut Emitter) {
+    let targets = vec![
+        MeterTarget {
+            input_id: AUDIO_SOURCE_INPUT_ID.into(),
+            device: "hw:CARD=HDMI".into(),
+            backend: Some(AudioBackendWire::Alsa),
+        },
+        MeterTarget {
+            input_id: "hw:CARD=USB".into(),
+            device: "hw:CARD=USB".into(),
+            backend: None,
+        },
+    ];
+    e.method_params(
+        "set-meter-targets",
+        &SetMeterTargetsParams {
+            targets: targets.clone(),
+        },
+    );
+    e.method_result("set-meter-targets", &SetMeterTargetsResult { targets });
+    e.emit(
+        "event.audio-level-input-states",
+        json!({ "group": "event", "topic": "audio-level" }),
+        &EventEnvelope::new(Event::AudioLevel {
+            seq: 11,
+            inputs: vec![AudioInputLevel {
+                input_id: AUDIO_SOURCE_INPUT_ID.into(),
+                channels: 2,
+                rms_db: vec![-20.0, -21.0],
+                peak_db: vec![-6.0, -7.0],
+            }],
+            source: None,
+            channels: None,
+            rms_db: None,
+            peak_db: None,
+            floor_db: None,
+            unavailable: None,
+            reason: None,
+            input_states: vec![
+                AudioInputMeterState {
+                    input_id: AUDIO_SOURCE_INPUT_ID.into(),
+                    state: MeterInputState::Level,
+                },
+                AudioInputMeterState {
+                    input_id: "hw:CARD=USB".into(),
+                    state: MeterInputState::NoSignal,
+                },
+            ],
+        }),
+    );
+
+    for (stem, device) in [
+        ("rebind-silence", AUDIO_SILENCE_INPUT_ID),
+        ("rebind-device", "hw:CARD=USB"),
+    ] {
+        e.emit(
+            &format!("switch-audio.{stem}-params"),
+            json!({ "group": "method-params", "method": "switch-audio" }),
+            &SwitchAudioParams {
+                audio_input_id: device.into(),
+                mode: None,
+                input_id: Some(AUDIO_SOURCE_INPUT_ID.into()),
+            },
+        );
+        e.emit(
+            &format!("switch-audio.{stem}-result"),
+            json!({ "group": "method-result", "method": "switch-audio" }),
+            &SwitchAudioResult {
+                active_audio_input: AUDIO_SOURCE_INPUT_ID.into(),
+                mode: InputMode::Manual,
+                bound_device: Some(device.into()),
+            },
+        );
+    }
+
+    e.method_params("get-audio-mix", &json!({}));
+    e.method_result(
+        "get-audio-mix",
+        &GetAudioMixResult {
+            session_seq: 7,
+            inputs: vec![
+                AudioMixState {
+                    input_id: AUDIO_SOURCE_INPUT_ID.into(),
+                    gain_db: -3.0,
+                    mute: false,
+                    delay_ms: 120,
+                    bound_device: Some("hw:CARD=HDMI".into()),
+                    tracks: Some(vec![1]),
+                },
+                AudioMixState {
+                    input_id: "hw:CARD=USB".into(),
+                    gain_db: 0.0,
+                    mute: true,
+                    delay_ms: 0,
+                    bound_device: Some("hw:CARD=USB".into()),
+                    tracks: Some(vec![1, 2]),
+                },
+            ],
+        },
+    );
+
+    let source = AudioInputConfig {
+        device: Some("hw:CARD=USB".into()),
+        ..mix_input(AUDIO_SOURCE_INPUT_ID, vec![1])
+    };
+    let silent = AudioInputConfig {
+        silent: Some(true),
+        ..mix_input(AUDIO_SILENT_SOURCE_INPUT_ID, vec![1])
+    };
+    let mic = mix_input("hw:CARD=Device", vec![2]);
+    e.emit(
+        "start.source-leg-params",
+        json!({ "group": "method-params", "method": "start" }),
+        &mix_start(vec![source, mic.clone()]),
+    );
+    e.emit(
+        "start.silent-source-params",
+        json!({ "group": "method-params", "method": "start" }),
+        &mix_start(vec![silent, mic]),
+    );
+    e.emit(
+        "start.session-audio-result",
+        json!({ "group": "method-result", "method": "start" }),
+        &StartResult {
+            session_id: "cs-2".into(),
+            state: StreamState::Streaming,
+            session_audio: SessionAudio {
+                session_seq: Some(4),
+                audio_launch: Some(AudioLaunch::Single),
+                audio_device: Some("hw:CARD=USB".into()),
+                audio_silenced: Some(false),
+            },
+        },
+    );
+    let mut status = Event::status(StreamState::Streaming, true, Some("video0".into()));
+    if let Event::Status { session_audio, .. } = &mut status {
+        *session_audio = SessionAudio {
+            session_seq: Some(4),
+            audio_launch: Some(AudioLaunch::Single),
+            audio_device: Some("hw:CARD=USB".into()),
+            audio_silenced: Some(true),
+        };
+    }
+    e.emit(
+        "event.status-session-audio",
+        json!({ "group": "event", "topic": "status" }),
+        &EventEnvelope::new(status),
     );
 }
 

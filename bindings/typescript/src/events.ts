@@ -10,6 +10,7 @@ import {
 	mediaClassSchema,
 	previewEncodeFallbackSchema,
 	previewEncodeModeSchema,
+	sessionAudioSchema,
 	streamStateSchema,
 } from './types.js';
 
@@ -98,6 +99,7 @@ export const statusEventSchema = z.object({
 	disk_warning: z.boolean().optional(),
 	active_encode: activeEncodeSchema.optional(),
 	preview_encoder_realized: previewEncoderRealizedSchema.optional(),
+	...sessionAudioSchema.shape, // 0.27.0: the running session's audio launch
 });
 /** Payload of a {@link statusEventSchema} event. */
 export type StatusEvent = z.infer<typeof statusEventSchema>;
@@ -185,6 +187,31 @@ export const audioInputLevelSchema = z.object({
 });
 export type AudioInputLevel = z.infer<typeof audioInputLevelSchema>;
 
+/** Idle meter target states (0.27.0). The wire accepts future tokens too. */
+export const METER_INPUT_STATES = [
+	'level',
+	'quiet',
+	'muted',
+	'no_signal',
+	'absent',
+	'busy',
+	'unsupported',
+	'stale',
+] as const;
+
+export function isKnownMeterInputState(
+	value: string,
+): value is (typeof METER_INPUT_STATES)[number] {
+	return METER_INPUT_STATES.some((state) => state === value);
+}
+
+/** One idle meter target's state, keyed by the `input_id` it was set with. */
+export const audioInputMeterStateSchema = z.object({
+	input_id: z.string(),
+	state: z.string(), // known values: METER_INPUT_STATES
+});
+export type AudioInputMeterState = z.infer<typeof audioInputMeterStateSchema>;
+
 /**
  * `audio-level` event — the always-on audio level meter (ADR-0007, additive Todo
  * 21). Either a real per-channel level from the current owner (the idle
@@ -211,6 +238,8 @@ export const audioLevelEventSchema = z.object({
 	unavailable: z.literal(true).optional(),
 	reason: z.enum(['device_busy', 'no_device', 'mode_none', 'handoff']).optional(),
 	inputs: z.array(audioInputLevelSchema).optional(),
+	// 0.27.0: every idle meter target, with or without a reading; `no_signal` is a state here, never a `reason`
+	input_states: z.array(audioInputMeterStateSchema).optional(),
 });
 /** Payload of a {@link audioLevelEventSchema} event. */
 export type AudioLevelEvent = z.infer<typeof audioLevelEventSchema>;

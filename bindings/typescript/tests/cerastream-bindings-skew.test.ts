@@ -61,8 +61,13 @@ describe('cerastream bindings version-skew guard', () => {
 		expect(PREVIEW_SOCKET_PATH).toBe('/run/cerastream/preview.sock');
 	});
 
-	test('schema version is at the additive 0.26.0 contract line', () => {
-		expect(SCHEMA_VERSION).toBe('0.26.0');
+	test('schema version is at the additive 0.27.0 contract line', () => {
+		expect(SCHEMA_VERSION).toBe('0.27.0');
+	});
+
+	test('idle input meter and mix source-follow tokens are defined at their wire values', () => {
+		expect(bindings.AUDIO_IDLE_INPUT_METERS_FEATURE).toBe('audio-idle-input-meters');
+		expect(bindings.AUDIO_MIX_SOURCE_FOLLOW_FEATURE).toBe('audio-mix-source-follow');
 	});
 
 	test.each(['camlink', 'raw_video', 'unknown'])('preserves classified kind %s', (kind) => {

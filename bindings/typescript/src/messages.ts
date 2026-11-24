@@ -16,6 +16,7 @@ import {
 	mediaClassSchema,
 	previewEncodeModeSchema,
 	previewTierSchema,
+	sessionAudioSchema,
 	streamStateSchema,
 	videoCodecSchema,
 } from './types.js';
@@ -33,6 +34,7 @@ export const startResultSchema = z.object({
 	session_id: z.string(),
 	state: streamStateSchema, // "starting" | "streaming"
 	attempt_id: startAttemptIdSchema.optional(),
+	...sessionAudioSchema.shape, // 0.27.0: the session's audio launch
 });
 export type StartResult = z.infer<typeof startResultSchema>;
 
@@ -159,12 +161,14 @@ export type SwitchInputResult = z.infer<typeof switchInputResultSchema>;
 export const switchAudioParamsSchema = z.object({
 	audio_input_id: z.string(), // audio device/input identifier from list-devices
 	mode: inputModeSchema.optional(),
+	input_id: z.string().optional(), // 0.27.0: the running mix leg to re-bind to audio_input_id
 });
 export type SwitchAudioParams = z.infer<typeof switchAudioParamsSchema>;
 
 export const switchAudioResultSchema = z.object({
 	active_audio_input: z.string(),
 	mode: inputModeSchema,
+	bound_device: z.string().optional(), // 0.27.0: the device a re-bound leg now captures
 });
 export type SwitchAudioResult = z.infer<typeof switchAudioResultSchema>;
 
@@ -187,6 +191,8 @@ export const audioMixStateSchema = z.object({
 	gain_db: z.number(),
 	mute: z.boolean(),
 	delay_ms: z.number().int().min(0).max(4_294_967_295),
+	bound_device: z.string().optional(), // 0.27.0: the device the leg captures now
+	tracks: z.array(z.number().int().min(0).max(255)).optional(), // 0.27.0: running tracks
 });
 export type AudioMixState = z.infer<typeof audioMixStateSchema>;
 
@@ -194,6 +200,34 @@ export const setAudioMixResultSchema = z.object({
 	inputs: z.array(audioMixStateSchema),
 });
 export type SetAudioMixResult = z.infer<typeof setAudioMixResultSchema>;
+
+// Additive read of the running mix session (0.27.0); refused with audio-mix-inactive when none.
+export const getAudioMixParamsSchema = z.object({});
+export type GetAudioMixParams = z.infer<typeof getAudioMixParamsSchema>;
+
+export const getAudioMixResultSchema = z.object({
+	session_seq: z.number().int().nonnegative(),
+	inputs: z.array(audioMixStateSchema),
+});
+export type GetAudioMixResult = z.infer<typeof getAudioMixResultSchema>;
+
+// Additive idle meter targets (0.27.0): the complete list, replacing the last one.
+export const meterTargetSchema = z.object({
+	input_id: z.string(),
+	device: z.string(), // capture device id
+	backend: audioBackendSchema.optional(), // overrides the engine's capture backend for this target
+});
+export type MeterTarget = z.infer<typeof meterTargetSchema>;
+
+export const setMeterTargetsParamsSchema = z.object({
+	targets: z.array(meterTargetSchema),
+});
+export type SetMeterTargetsParams = z.infer<typeof setMeterTargetsParamsSchema>;
+
+export const setMeterTargetsResultSchema = z.object({
+	targets: z.array(meterTargetSchema),
+});
+export type SetMeterTargetsResult = z.infer<typeof setMeterTargetsResultSchema>;
 
 // ---- 6. list-devices ----
 export const listDevicesParamsSchema = z

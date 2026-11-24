@@ -8,9 +8,13 @@ use serde::{Deserialize, Serialize};
 
 mod audio_mix;
 pub use audio_mix::{
-    AudioInputConfig, AudioMixCaps, AudioMixState, AudioMixUpdate, SetAudioMixParams,
-    SetAudioMixResult,
+    AudioInputConfig, AudioLaunch, AudioMixCaps, AudioMixState, AudioMixUpdate, GetAudioMixResult,
+    SessionAudio, SetAudioMixParams, SetAudioMixResult,
 };
+mod meter_targets;
+pub use meter_targets::{MeterTarget, SetMeterTargetsParams, SetMeterTargetsResult};
+mod switch_audio;
+pub use switch_audio::{SwitchAudioParams, SwitchAudioResult};
 
 pub use crate::capture_device::{
     CaptureCap, CaptureDevice, CaptureMode, ListDevicesParams, ListDevicesResult,
@@ -421,6 +425,8 @@ pub struct StartResult {
     pub session_id: String,
     /// Stream state after `start` (`starting` or `streaming`).
     pub state: StreamState,
+    #[serde(flatten)]
+    pub session_audio: SessionAudio,
 }
 
 // ---- 2. stop ----
@@ -586,30 +592,7 @@ pub struct SwitchInputResult {
     pub mode: InputMode,
 }
 
-// ---- 5b. switch-audio (additive; the audio mirror of switch-input) ----
-
-/// `switch-audio` params (`switchAudioParamsSchema`). The audio analogue of
-/// [`SwitchInputParams`]: it drives the live audio `fallbackswitch` `active-pad`
-/// (the Task-17 `AudioSwitchGraph`), never the video switch. `mode` is optional
-/// (absent ⇒ manual); an unknown `audio_input_id` is rejected with the audio-
-/// specific not-found error, never the video `device.not_found`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SwitchAudioParams {
-    /// Audio device/input identifier from `list-devices`.
-    pub audio_input_id: String,
-    /// Switch mode; absent ⇒ manual.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<InputMode>,
-}
-
-/// `switch-audio` result (`switchAudioResultSchema`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SwitchAudioResult {
-    /// The audio input id now active.
-    pub active_audio_input: String,
-    /// The mode now in effect.
-    pub mode: InputMode,
-}
+// ---- 5b. switch-audio ---- (types in `switch_audio`, re-exported above)
 
 // ---- 6. list-devices ---- (types in `crate::capture_device`, re-exported above)
 
