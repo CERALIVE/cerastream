@@ -15,6 +15,7 @@ mod demotion;
 pub(super) mod mode;
 mod quarantine;
 mod reservation;
+mod targets;
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -40,25 +41,42 @@ use super::meter_select::{select_idle_candidates, MeterTarget, MeterTargetKind};
 pub(crate) trait SidecarFactory {
     type Sidecar: MeterSidecar;
 
-    /// Realize and open `device` through `backend`, or `None` when it cannot be built.
-    fn open(&mut self, backend: AudioBackend, device: &str) -> Option<Self::Sidecar>;
+    /// Realize and open `device` through `backend`. A failed open hands back the
+    /// sidecar it realized, when there is one, so its release is retired, never dropped.
+    fn open(
+        &mut self,
+        backend: AudioBackend,
+        device: &str,
+    ) -> Result<Self::Sidecar, Option<Self::Sidecar>>;
 }
 
 /// The production factory: the live backend-specific gst meter sidecar.
 ///
-/// `realize_open` refuses a sidecar whose target never actually opened, so a
-/// failed capture open arrives here as `None` and no host is built. That matters
-/// because [`AudioMeterHost::new`] declares `IdleMeter`/`MeterOwner::Sidecar` on
-/// the strength of HAVING a sidecar: a closed one handed through would report a
-/// device the meter never acquired as its confirmed owner.
+/// A sidecar whose target never actually opened is refused, so no host is built
+/// for it. That matters because [`AudioMeterHost::new`] declares
+/// `IdleMeter`/`MeterOwner::Sidecar` on the strength of HAVING a sidecar: a closed
+/// one handed through would report a device the meter never acquired as its
+/// confirmed owner. The refused sidecar is handed back rather than dropped: its
+/// failed PLAYING attempt may still be releasing, and only the quarantine may own
+/// a release that has not finished.
 #[derive(Default)]
 pub(crate) struct GstSidecarFactory;
 
 impl SidecarFactory for GstSidecarFactory {
     type Sidecar = MeterSidecarPipeline;
 
-    fn open(&mut self, backend: AudioBackend, device: &str) -> Option<Self::Sidecar> {
-        MeterSidecarPipeline::realize_open_with_backend(backend, device).ok()
+    fn open(
+        &mut self,
+        backend: AudioBackend,
+        device: &str,
+    ) -> Result<Self::Sidecar, Option<Self::Sidecar>> {
+        let mut sidecar =
+            MeterSidecarPipeline::realize_with_backend(backend, device).map_err(|_| None)?;
+        if sidecar.open() {
+            Ok(sidecar)
+        } else {
+            Err(Some(sidecar))
+        }
     }
 }
 
@@ -103,6 +121,12 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     /// (never dropped) until [`AudioMeter::poll_quarantine`] confirms NULL —
     /// see [`quarantine`] for why a plain drop is unsafe here.
     quarantine: Quarantine<F::Sidecar>,
+    /// The client's idle per-input meter targets; while any are set they replace
+    /// the single-preference selection above (see [`targets`]).
+    targets: targets::Targets<F::Sidecar>,
+    /// A lease-taking session in flight, from launch until teardown released the
+    /// device; the targets' captures stand aside meanwhile (see [`targets`]).
+    barrier: Option<targets::Barrier>,
     /// Per-target consecutive-release-failure streaks and the backoff they
     /// trip; see [`quarantine`].
     release_health: ReleaseHealth,
@@ -137,6 +161,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
             concurrent_stream_active: false,
             quarantine: Vec::new(),
             release_health: ReleaseHealth::new(),
+            targets: targets::Targets::new(),
+            barrier: None,
         }
     }
 
@@ -154,6 +180,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.reserved = None;
         self.program_mode = None;
         self.concurrent_stream_active = false;
+        self.regroup_targets();
     }
 
     const fn uses_exclusive_lease(&self) -> bool {
@@ -231,6 +258,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if !self.program_takes_the_lease() {
             return Vec::new();
         }
+        if self.targets.is_active() && self.live.is_none() {
+            return self.publish_program_level(level, now);
+        }
         self.with_host(|host| host.note_streaming_level(level, now))
     }
 
@@ -245,10 +275,19 @@ impl<F: SidecarFactory> AudioMeter<F> {
     pub(crate) fn tick(&mut self, registry: &DeviceRegistry, now: Instant) -> Vec<Event> {
         self.poll_quarantine();
         self.expire_reservation(now);
+        self.expire_barrier(now);
+        self.drain_retiring_targets(now);
         let mut candidates = select_idle_candidates(registry, self.backend);
         self.preferred_first(&mut candidates);
         self.resolve_streaming_identity(&candidates);
-        self.reconcile(&candidates, now);
+        if !self.targets.is_active() {
+            self.reconcile(&candidates, now);
+        } else if self.barrier.is_none() {
+            // Targets replace the single-preference sidecar, which must not share their cards.
+            if let Some(live) = self.live.take() {
+                self.retire_closing(live, now);
+            }
+        }
         let mut events = Vec::new();
         let engine_resolves_handoff = self.engine_resolves_handoff();
         if let Some(live) = self.live.as_mut() {
@@ -264,6 +303,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             live.note_owner_window(now);
             events = drain_events(&mut live.host, self.streaming_identity.as_deref());
         }
+        events.extend(self.tick_targets(registry, now));
         events
     }
 
@@ -303,6 +343,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if !mode.takes_the_lease() {
             return Ok(Vec::new());
         }
+        self.raise_barrier(now)?;
         if !self.uses_exclusive_lease() {
             return Ok(Vec::new());
         }
@@ -330,10 +371,12 @@ impl<F: SidecarFactory> AudioMeter<F> {
         let events = drain_events(&mut live.host, streaming.as_deref());
         if let Err(failure) = outcome {
             self.clear_reservation();
+            self.lower_barrier();
             return Err(failure.as_str());
         }
         if unreleased {
             self.clear_reservation();
+            self.lower_barrier();
             return Err(StartFailure::DeviceBusy.as_str());
         }
         Ok(events)
@@ -348,6 +391,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             }
             return Vec::new();
         }
+        self.confirm_barrier(started);
         if !self.uses_exclusive_lease() {
             self.concurrent_stream_active = started;
             if !started {
@@ -369,6 +413,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if !self.program_takes_the_lease() {
             return Vec::new();
         }
+        self.barrier_teardown(now);
         if !self.uses_exclusive_lease() {
             self.concurrent_stream_active = false;
             return self.with_host(|host| host.set_concurrent_streaming(false, now));
@@ -385,7 +430,16 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if !metered {
             return Vec::new();
         }
+        self.lower_barrier();
         self.concurrent_stream_active = false;
+        if self.targets.is_active() {
+            // The sidecar must not reopen on a card a target is about to re-acquire.
+            self.clear_reservation();
+            if let Some(live) = self.live.take() {
+                self.retire_closing(live, now);
+            }
+            return Vec::new();
+        }
         if !self.uses_exclusive_lease() {
             return self.with_host(|host| host.set_concurrent_streaming(false, now));
         }
@@ -396,6 +450,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// The current hydration snapshot for a late `audio-level` subscriber, or
     /// `None` when no meter is configured (the server then sends no hydration).
     pub(crate) fn snapshot(&self) -> Option<Event> {
+        if self.targets.is_active() && self.live.is_none() {
+            return self.targets.snapshot();
+        }
         self.live.as_ref().map(|live| {
             let obs = live.host.snapshot();
             observation_to_event(&obs, self.identity_for(&obs, live.host.identity()))
@@ -504,7 +561,15 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if self.target_blocked(&target.capture_target, now) {
             return None;
         }
-        let sidecar = self.factory.open(self.backend, &target.capture_target)?;
+        let sidecar = match self.factory.open(self.backend, &target.capture_target) {
+            Ok(sidecar) => sidecar,
+            Err(failed) => {
+                if let Some(sidecar) = failed {
+                    self.retire_sidecar(sidecar, target.capture_target.clone(), now);
+                }
+                return None;
+            }
+        };
         let mut host = AudioMeterHost::new(sidecar, target.identity.clone());
         if self.concurrent_stream_active {
             host.set_concurrent_streaming(true, now);
@@ -546,7 +611,7 @@ mod tests {
     use super::reservation::LAUNCH_RESERVATION_MAX;
     use super::*;
 
-    const TICK: Duration = Duration::from_millis(200);
+    pub(super) const TICK: Duration = Duration::from_millis(200);
 
     #[test]
     fn retained_pipewire_meter_recovers_delivery_and_still_releases_on_removal() {
@@ -605,11 +670,15 @@ mod tests {
         }
         impl SidecarFactory for ObservedFactory {
             type Sidecar = MeterSidecarPipeline;
-            fn open(&mut self, backend: AudioBackend, target: &str) -> Option<Self::Sidecar> {
+            fn open(
+                &mut self,
+                backend: AudioBackend,
+                target: &str,
+            ) -> Result<Self::Sidecar, Option<Self::Sidecar>> {
                 let sidecar = MeterSidecarPipeline::realize_open_with_backend(backend, target)
                     .expect("private PipeWire source opens");
                 self.weak.push(sidecar.pipeline().downgrade());
-                Some(sidecar)
+                Ok(sidecar)
             }
         }
         assert_eq!(
@@ -727,11 +796,13 @@ mod tests {
     /// zero-channel sample the board's untriggered DJI receiver produced, or a real
     /// two-channel reading.
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Card {
+    pub(super) enum Card {
         NeverTriggers,
         StopsAfterFirstLevel,
         ZeroChannels,
         Producing,
+        /// Delivers, but every channel peaks below the quiet floor.
+        Quiet,
         StaleAfterReopen,
         ReadyOnSecondRealization,
         RecoversAfterLongPause,
@@ -740,9 +811,9 @@ mod tests {
     /// Which devices are open RIGHT NOW, shared with the factory that made them.
     /// The `opened` log answers "was it ever opened"; a launch race is about the
     /// instant of overlap, which only a live holder set can witness.
-    type Held = Rc<RefCell<BTreeSet<String>>>;
+    pub(super) type Held = Rc<RefCell<BTreeSet<String>>>;
 
-    struct FakeSidecar {
+    pub(super) struct FakeSidecar {
         card: Card,
         open: bool,
         device: String,
@@ -789,6 +860,7 @@ mod tests {
                 }
                 Card::ZeroChannels => Some(AudioLevel::new(0, Vec::new(), Vec::new())),
                 Card::Producing => Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0])),
+                Card::Quiet => Some(AudioLevel::new(0, vec![-72.0, -73.0], vec![-66.0, -67.0])),
                 Card::StaleAfterReopen if self.reopened => None,
                 Card::StaleAfterReopen => {
                     Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
@@ -805,10 +877,12 @@ mod tests {
     /// test can assert both WHICH device the meter settled on and how often it
     /// rebuilt a sidecar.
     #[derive(Default)]
-    struct FakeFactory {
+    pub(super) struct FakeFactory {
         cards: BTreeMap<String, Card>,
-        opened: Rc<RefCell<Vec<String>>>,
-        held: Held,
+        pub(super) opened: Rc<RefCell<Vec<String>>>,
+        /// Every open with the backend it went through.
+        pub(super) routes: Rc<RefCell<Vec<(AudioBackend, String)>>>,
+        pub(super) held: Held,
         open_calls: Rc<Cell<usize>>,
         close_calls: Rc<Cell<usize>>,
         level_polls: Rc<Cell<usize>>,
@@ -817,7 +891,7 @@ mod tests {
     }
 
     impl FakeFactory {
-        fn with(mut self, device: &str, card: Card) -> Self {
+        pub(super) fn with(mut self, device: &str, card: Card) -> Self {
             self.cards.insert(device.to_string(), card);
             self
         }
@@ -826,8 +900,12 @@ mod tests {
     impl SidecarFactory for FakeFactory {
         type Sidecar = FakeSidecar;
 
-        fn open(&mut self, _backend: AudioBackend, device: &str) -> Option<FakeSidecar> {
-            let configured = *self.cards.get(device)?;
+        fn open(
+            &mut self,
+            backend: AudioBackend,
+            device: &str,
+        ) -> Result<FakeSidecar, Option<FakeSidecar>> {
+            let configured = *self.cards.get(device).ok_or(None)?;
             let card = match configured {
                 Card::ReadyOnSecondRealization
                     if self.opened.borrow().iter().any(|opened| opened == device) =>
@@ -842,8 +920,9 @@ mod tests {
             }
             self.live_instances.set(self.live_instances.get() + 1);
             self.opened.borrow_mut().push(device.to_string());
+            self.routes.borrow_mut().push((backend, device.to_string()));
             self.held.borrow_mut().insert(device.to_string());
-            Some(FakeSidecar {
+            Ok(FakeSidecar {
                 card,
                 open: true,
                 device: device.to_string(),
@@ -905,12 +984,20 @@ mod tests {
     impl SidecarFactory for FdFactory {
         type Sidecar = FdSidecar;
 
-        fn open(&mut self, _backend: AudioBackend, _device: &str) -> Option<FdSidecar> {
+        fn open(
+            &mut self,
+            _backend: AudioBackend,
+            _device: &str,
+        ) -> Result<FdSidecar, Option<FdSidecar>> {
             let mut sidecar = FdSidecar {
                 path: self.path.clone(),
                 handle: None,
             };
-            sidecar.open().then_some(sidecar)
+            if sidecar.open() {
+                Ok(sidecar)
+            } else {
+                Err(None)
+            }
         }
     }
 
@@ -968,14 +1055,22 @@ mod tests {
     impl SidecarFactory for WedgedFdFactory {
         type Sidecar = WedgedFdSidecar;
 
-        fn open(&mut self, _backend: AudioBackend, device: &str) -> Option<WedgedFdSidecar> {
+        fn open(
+            &mut self,
+            _backend: AudioBackend,
+            device: &str,
+        ) -> Result<WedgedFdSidecar, Option<WedgedFdSidecar>> {
             self.opened.borrow_mut().push(device.to_string());
             let mut sidecar = WedgedFdSidecar {
                 path: self.path.clone(),
                 handle: None,
                 abandoned: Rc::clone(&self.abandoned),
             };
-            sidecar.open().then_some(sidecar)
+            if sidecar.open() {
+                Ok(sidecar)
+            } else {
+                Err(None)
+            }
         }
     }
 
@@ -1057,8 +1152,12 @@ mod tests {
     impl SidecarFactory for FailsOnceThenReleasesFactory {
         type Sidecar = FailsOnceThenReleases;
 
-        fn open(&mut self, _backend: AudioBackend, _device: &str) -> Option<FailsOnceThenReleases> {
-            Some(FailsOnceThenReleases {
+        fn open(
+            &mut self,
+            _backend: AudioBackend,
+            _device: &str,
+        ) -> Result<FailsOnceThenReleases, Option<FailsOnceThenReleases>> {
+            Ok(FailsOnceThenReleases {
                 polls: Cell::new(0),
             })
         }
@@ -1109,7 +1208,7 @@ mod tests {
 
     /// How many of this process's open fds resolve to `path` — the same evidence that
     /// proved the hardware leak (`/proc/<pid>/fd/31 -> /dev/snd/pcmC5D0c (deleted)`).
-    fn open_fd_count(path: &Path) -> usize {
+    pub(super) fn open_fd_count(path: &Path) -> usize {
         let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
             return 0;
         };
@@ -1168,7 +1267,7 @@ mod tests {
 
     /// A registry committing immediately (zero debounce), so a test controls
     /// enumeration ORDER through the device ids the `BTreeMap` sorts on.
-    fn registry(cards: &[(&str, &str)], now: Instant) -> DeviceRegistry {
+    pub(super) fn registry(cards: &[(&str, &str)], now: Instant) -> DeviceRegistry {
         let mut r = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
         for (id, card) in cards {
             let selection = format!("hw:CARD={card}");

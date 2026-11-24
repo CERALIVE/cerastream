@@ -1251,9 +1251,12 @@ export const sessionAudioSchema = z.object({
 });
 ```
 
-Wire types only [PARTIAL]: no engine implements them yet, and neither token is
-in `ENGINE_FEATURES` or advertised. Every field is optional on an existing
-payload, so a 0.26.0 reader strips the new keys and keeps the event or reply.
+`set-meter-targets` and `audio-level.input_states` are implemented, and the
+running engine advertises `audio-idle-input-meters` (ADR-0007 §14). The rest are
+wire types only [PARTIAL]: no engine implements them yet, and
+`audio-mix-source-follow` is not in `ENGINE_FEATURES` or advertised. Every field
+is optional on an existing payload, so a 0.26.0 reader strips the new keys and
+keeps the event or reply.
 
 - `set-meter-targets` replaces the idle meter target list. Each target reports
   under its own `input_id`. `reload-config.audio.meter_device` keeps working, and

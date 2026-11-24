@@ -647,6 +647,70 @@ no `unavailable` was emitted either, so the "stated, never silently dark" guaran
 did not hold for this shape. Its arming is a separate open question; the tap makes it
 unreachable on the ingest path rather than resolving it.
 
+### 14. Amendment (2026-11-24): every named local input is metered while idle [EXISTS, host tests only]
+
+§10-§13 meter ONE device while idle: the engine's pick, ordered by the operator's
+preference. That cannot show an operator every microphone before going live, and
+when the selected card delivers nothing §10 moves the meter to another card, which
+the UI then has to hide as a foreign reading. On the Rock 5B+ (2026-11-24) the idle
+meter read the onboard codec while HDMI-IN was selected.
+
+**Decision: `set-meter-targets` pins a list of local inputs, each reported under its
+own `input_id`, and no target is ever satisfied by another device.** It lives in
+`engine/audio_meter/targets.rs`, beside the single-preference coordinator rather
+than inside it. An empty list returns the meter to §10-§13 unchanged, and the
+running engine advertises `audio-idle-input-meters`.
+
+- **One capture per device and backend.** Targets whose `device` names the same card
+  (`AlsaPcmSpec::same_endpoint`) through the same effective backend share one
+  capture, and each reports that capture's level under its own id. A target's
+  `backend` overrides the engine's configured one, so `hw:CARD=X` through ALSA and
+  through PipeWire are two captures. Display names play no part.
+- **Pinned, never substituted.** A target resolves only to the endpoint it names: a
+  registry candidate with that card, an opaque ALSA PCM verbatim, or, under a
+  PipeWire engine whose registry lists PipeWire nodes only, the ALSA card opened
+  directly (HDMI-IN with no node). Anything else is `absent`. `embedded` and
+  `silence` are not local captures and read `unsupported`; a network source's own
+  sound gets no idle target.
+- **States are delivery truth.** `level`, or `quiet` when every channel peaks under
+  -60 dBFS (the empty bar of the operator's meter), needs a sample inside the §10
+  window (2 s) of the current owner window. An open capture with no sample yet is
+  `stale`; a whole window without one is `no_signal`, as is a device error on a
+  listed device. `absent` is a card the registry does not list and `busy` a failed
+  open. `muted` is never reported idle: mute belongs to the program mix. `inputs[]`
+  lists exactly the targets reading `level` or `quiet`.
+- **Recovery is bounded.** A silent ALSA card is re-realized once per §10 retry
+  window (10 s); a silent PipeWire node gets one fresh realization (§5.1) and then
+  stays open. A failed open is retried every 2 s, and the sidecar it realized is
+  retired through the §5.1 quarantine, never dropped. GstBin undoes a failed step
+  only to the state it began in, so a start that fails after the open (READY to
+  PAUSED, where `pipewiresrc` connects its stream) left every element at READY;
+  `MeterSidecarPipeline` now returns a failed PLAYING attempt to NULL itself, which
+  also covers §10-§13's own failed opens. A missing ALSA card fails at NULL to READY
+  and was already rolled back.
+- **The launch barrier.** On a lease-taking launch (§7), every capture that cannot
+  share its card (an ALSA-backend capture, or any capture under an ALSA program) is
+  closed within the sidecar's bound BEFORE the program opens. An unconfirmed release
+  fails the start with `audio.device_busy`, because the barrier cannot know every
+  card a mix opens. None is reopened before `stream_released` or a failed launch;
+  the §5.2 backstops (30 s launch, 30 s teardown) bound a caller that dies
+  mid-transition. A PipeWire capture under a PipeWire program keeps running beside
+  the program.
+- **The program owns the topic while a session is in flight.** No idle state is
+  published from launch to release. A single-input session's program-tail levels are
+  published directly while it plays, and a mix publishes its own per-input levels as
+  before. Every state is published again on release.
+- **The top-level fields mirror the FIRST target**, the client's main input: its own
+  level under its own identity, or `unavailable` mapped from its state (`busy` to
+  `device_busy`, `stale` to `handoff`, the rest to `no_device`). `reason` therefore
+  stays within §8, and earlier bindings keep parsing.
+
+The lease FSM and §10-§13 are untouched. Host tests:
+`engine/audio_meter/targets/tests.rs` (fake devices, an injected clock and
+`/proc/self/fd` counts) and `preview/meter_sidecar.rs`
+`a_failed_open_leaves_every_element_at_null`. Device CPU per idle target is owed to
+the live-audio plan's device acceptance; no board ran this change.
+
 ## Consequences
 
 - Todo 21 has a decision-complete contract: the 7-state lease, the full transition

@@ -18,13 +18,13 @@ use super::{AudioMeter, SidecarFactory};
 /// it is demoted. Generous enough for a slow USB card to start (the
 /// sidecar's own open budget is 1500 ms) and short enough that an operator sees the
 /// meter settle on a working card within a couple of seconds of boot or hotplug.
-const SILENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
+pub(super) const SILENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
 
 /// How long the meter stays parked once EVERY candidate has been demoted, before it
 /// re-probes them all. Bounds the open/close churn of a board whose only audio card
 /// is switched off, while still picking that card up on its own once it is switched
 /// on — no operator action, no restart.
-const SILENT_RETRY_WINDOW: Duration = Duration::from_secs(10);
+pub(super) const SILENT_RETRY_WINDOW: Duration = Duration::from_secs(10);
 
 /// The live meter for one selected device.
 pub(super) struct Live<S: MeterSidecar> {
@@ -47,7 +47,7 @@ impl<S: MeterSidecar> Live<S> {
     }
 
     /// The card has held the handle for the whole probe window without a delivery.
-    fn is_untriggered(&self, now: Instant) -> bool {
+    pub(super) fn is_untriggered(&self, now: Instant) -> bool {
         let Some(owning_since) = self.owning_since else {
             return false;
         };

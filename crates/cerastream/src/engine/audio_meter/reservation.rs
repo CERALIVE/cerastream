@@ -29,7 +29,7 @@ pub(super) const LAUNCH_RESERVATION_MAX: Duration = Duration::from_secs(30);
 /// same generosity: `stop` resolves every teardown it begins, so this only covers a
 /// caller that dies mid-stop. Comfortably above a real teardown (control-thread
 /// joins plus a GStreamer NULL transition).
-const TEARDOWN_RESERVATION_MAX: Duration = Duration::from_secs(30);
+pub(super) const TEARDOWN_RESERVATION_MAX: Duration = Duration::from_secs(30);
 
 /// Which side of a session a reservation protects. Every phase is resolved
 /// POSITIVELY by the engine — a launch by `confirm_stream`, a teardown by

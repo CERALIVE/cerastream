@@ -16,6 +16,7 @@ use cerastream_core::preview::{
 use cerastream_ipc::events::{
     Event, MeterOwner as WireOwner, MeterUnavailableReason as WireReason,
 };
+use cerastream_ipc::messages::{SetMeterTargetsParams, SetMeterTargetsResult};
 
 use super::audio_meter::mode::MeterMode;
 pub(crate) use super::audio_mix::levels::StreamingLevelTap;
@@ -170,6 +171,18 @@ impl Engine {
 
     pub(super) fn audio_meter_stream_released(&self) {
         release_stream_meter(&self.audio_meter, &self.bus);
+    }
+
+    /// Replace the idle per-input meter targets (`set-meter-targets`). Nothing opens
+    /// here: the next meter tick reconciles them.
+    pub(super) fn apply_meter_targets(
+        &self,
+        params: SetMeterTargetsParams,
+    ) -> SetMeterTargetsResult {
+        self.audio_meter.lock().set_targets(&params.targets);
+        SetMeterTargetsResult {
+            targets: params.targets,
+        }
     }
 }
 

@@ -1666,6 +1666,36 @@ fn the_feature_catalog_is_filtered_not_reordered() {
     );
 }
 
+/// Todo 11: the engine advertises idle per-input meters and applies the list it is
+/// given, without opening anything on the RPC path.
+#[tokio::test]
+async fn idle_input_meter_targets_are_advertised_and_applied() {
+    use cerastream_ipc::constants::AUDIO_IDLE_INPUT_METERS_FEATURE;
+    use cerastream_ipc::messages::{MeterTarget, SetMeterTargetsParams};
+
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let caps = engine.get_capabilities().await.expect("get-capabilities");
+    assert!(caps
+        .features
+        .unwrap_or_default()
+        .iter()
+        .any(|feature| feature == AUDIO_IDLE_INPUT_METERS_FEATURE));
+
+    let targets = vec![MeterTarget {
+        input_id: "mic".to_string(),
+        device: "hw:CARD=CerastreamTestMic".to_string(),
+        backend: None,
+    }];
+    let applied = engine
+        .set_meter_targets(SetMeterTargetsParams {
+            targets: targets.clone(),
+        })
+        .await
+        .expect("set-meter-targets");
+
+    assert_eq!(applied.targets, targets);
+}
+
 fn preview_encoder_factory(video: VideoCodec, platform: PlatformProfile) -> String {
     let base = graph::build(
         platform,

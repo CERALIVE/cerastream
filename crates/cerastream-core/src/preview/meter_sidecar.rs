@@ -214,6 +214,7 @@ mod live {
         /// [`GraphError::NotPlaying`] naming the device.
         fn confirm_initial_open(mut self) -> Result<Self, GraphError> {
             if !self.play_bounded() {
+                self.release_failed_play();
                 return Err(GraphError::NotPlaying(format!(
                     "meter sidecar on '{}'",
                     self.device
@@ -239,6 +240,15 @@ mod live {
                 return true;
             }
             !self.take_error()
+        }
+
+        /// GstBin undoes a failed transition only to the state that step began in,
+        /// so a failed PLAYING attempt can leave every element at READY, still
+        /// holding what its open acquired. Drive it to NULL like any release; one
+        /// that overruns the bound stays in flight for the caller to retain.
+        fn release_failed_play(&mut self) {
+            self.state = SidecarState::Open;
+            let _ = self.release_bounded();
         }
 
         /// Pop EVERY queued bus message exactly once and file it under
@@ -376,7 +386,7 @@ mod live {
                 self.state = SidecarState::Open;
                 true
             } else {
-                self.state = SidecarState::Closed;
+                self.release_failed_play();
                 false
             }
         }
@@ -464,6 +474,37 @@ mod live {
                 state: SidecarState::Closed,
                 drain: BusDrain::default(),
             })
+        }
+
+        /// GstBin undoes a failed transition only back to the state that step began
+        /// in. A source whose READY -> PAUSED start fails (`filesrc` on a missing file
+        /// here; `pipewiresrc` connecting its stream on a device) therefore leaves
+        /// every element at READY, holding what its open acquired. A failed open must
+        /// take the pipeline to NULL itself: an element disposed above NULL skips
+        /// its own cleanup, which is how a failed open leaks.
+        #[test]
+        fn a_failed_open_leaves_every_element_at_null() {
+            const MISSING: &str = "/nonexistent/cerastream-meter-capture";
+            let Some(mut sidecar) = sidecar_with(
+                ElementSpec::new("filesrc")
+                    .with_name(super::super::names::SRC)
+                    .prop("location", MISSING),
+                MISSING,
+            ) else {
+                return;
+            };
+
+            assert!(!sidecar.open(), "a card that does not exist never opens");
+
+            assert!(!sidecar.is_open());
+            let mut raised = Vec::new();
+            let mut elements = sidecar.pipeline().iterate_elements();
+            while let Ok(Some(element)) = elements.next() {
+                if element.current_state() != gst::State::Null {
+                    raised.push(element.name().to_string());
+                }
+            }
+            assert!(raised.is_empty(), "elements left above NULL: {raised:?}");
         }
 
         /// The regression this file exists for. `AudioMeterHost::tick` asks for the

@@ -46,9 +46,10 @@ use cerastream_ipc::messages::{
     AppliedBitrate, BitrateControl, ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult,
     ListDevicesParams, ListDevicesResult, MediaClass, PreviewAvailability, PreviewSessionParams,
     PreviewSessionResult, ReloadConfigParams, ReloadConfigResult, RequestKeyframeResult,
-    SetBitrateParams, SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult, StartParams,
-    StartResult, StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult,
-    SwitchInputParams, SwitchInputResult, VideoPassthrough,
+    SetBitrateParams, SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult,
+    SetMeterTargetsParams, SetMeterTargetsResult, StartParams, StartResult, StopParams, StopResult,
+    StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult,
+    VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::ReconnectEpisode;
@@ -1150,6 +1151,13 @@ impl EngineControl for Engine {
             .as_ref()
             .map(Session::list_switch_targets)
             .unwrap_or_default())
+    }
+
+    async fn set_meter_targets(
+        &self,
+        params: SetMeterTargetsParams,
+    ) -> Result<SetMeterTargetsResult, EngineError> {
+        Ok(self.apply_meter_targets(params))
     }
 
     async fn switch_audio(

@@ -165,6 +165,8 @@ differs.
 | §11 operator preference orders candidates but never pins a dead one | Signal-truth | Kept unchanged on both arms. |
 | §12 candidate presence and honest unavailable parking | Signal-truth | Kept. ALSA uses the procfs reconciler; PipeWire uses its GStreamer provider's add/remove bus messages through the existing registry, whose production sink projects committed transitions onto the IPC `device` topic. |
 | §13 program-tail `level`, streaming delivery timeout, and program-device attribution | Signal-truth | Kept unchanged. The in-stream meter still reads the program tail; concurrent sidecar samples never overwrite the streaming source on the wire. |
+| §14 pinned idle targets, per-target states and no substitution | Signal-truth | Kept unchanged on both arms: a target opens only the endpoint it names through its own backend and reports only under its own `input_id`. |
+| §14 launch barrier for captures that cannot share their card | Exclusivity-only | A PipeWire-backend capture keeps running beside a PipeWire program. An ALSA-backend target (HDMI-IN with no node) is still released before the launch and re-acquired only after teardown. |
 
 The hotplug half comes free from the same place. PipeWire enumerates ALSA devices
 through its udev enumeration plugin and its session manager creates and removes
