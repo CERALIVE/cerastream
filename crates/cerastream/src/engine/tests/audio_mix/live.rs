@@ -13,6 +13,9 @@ use super::{engine, harness::*, params};
 mod live_harness;
 use live_harness::Live;
 
+#[path = "rebind.rs"]
+mod rebind;
+
 fn two_inputs() -> Value {
     json!({"inputs": [
         {"input_id": "hw:CARD=A", "tracks": [1]},

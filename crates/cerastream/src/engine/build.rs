@@ -563,10 +563,10 @@ impl Engine {
             origin: self.origin,
             audio: audio.legacy,
             audio_mix: audio.mix,
+            launch: audio.launch,
             audio_delay_ms,
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
-            active_audio: audio.active,
             input_codec,
             bounds: Arc::new(LiveBitrateBounds::new(BitrateBounds::new(
                 params.bitrate.min_bitrate,

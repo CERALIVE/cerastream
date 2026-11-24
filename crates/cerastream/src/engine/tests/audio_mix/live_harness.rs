@@ -2,9 +2,11 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use cerastream_core::preview::AudioLevel;
+use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
-    BalancerAlgorithm, SetAudioMixParams, SetAudioMixResult, StreamState,
+    BalancerAlgorithm, GetAudioMixResult, SetAudioMixParams, SetAudioMixResult, StreamState,
+    SwitchAudioResult,
 };
 use gst::prelude::*;
 use gstreamer as gst;
@@ -69,6 +71,29 @@ impl Live {
             )
             .await
             .unwrap()
+    }
+
+    /// `switch-audio { audio_input_id: device, input_id: leg }` on the running mix.
+    pub async fn rebind(&self, leg: &str, device: &str) -> Result<SwitchAudioResult, EngineError> {
+        use cerastream_ipc::engine::EngineControl;
+        self.h
+            .engine
+            .switch_audio(
+                serde_json::from_value(json!({"audio_input_id": device, "input_id": leg})).unwrap(),
+            )
+            .await
+    }
+
+    pub async fn mix_state(&self) -> GetAudioMixResult {
+        use cerastream_ipc::engine::EngineControl;
+        self.h.engine.get_audio_mix().await.unwrap()
+    }
+
+    /// The `bound_device` `get-audio-mix` reports for `leg`.
+    pub async fn bound(&self, leg: &str) -> String {
+        let state = self.mix_state().await;
+        let input = state.inputs.iter().find(|input| input.input_id == leg);
+        input.and_then(|input| input.bound_device.clone()).unwrap()
     }
 
     pub fn level(&self, name: &str, accepts: impl Fn(&AudioLevel) -> bool) -> AudioLevel {

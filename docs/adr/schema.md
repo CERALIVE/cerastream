@@ -807,9 +807,19 @@ export const switchAudioResultSchema = z.object({
 Additive (0.27.0): with `input_id`, the request re-binds that running mix leg to
 the device `audio_input_id` names, or to silence with the reserved value
 `silence`. The result names the leg in `active_audio_input` and the device in
-`bound_device`. A re-bound leg keeps the `input_id` it was started with. A request
-without `input_id` is unchanged. Send `input_id` only when the running engine
-advertises `audio-mix-source-follow`.
+`bound_device`. A re-bound leg keeps the `input_id` it was started with, its gain,
+mute, delay and tracks, and keeps the new device across rebuilds and reconnects.
+A request without `input_id` is unchanged, including `audio-mix-active` while
+mixing. Send `input_id` only when the running engine advertises
+`audio-mix-source-follow`.
+
+The reply is sent only after the last sample the leg took from its previous device
+has passed every encoder input it feeds and the pipeline clock, so a picture
+switched after the reply is timestamped after it. The wait is bounded by the leg
+and global delays and the queue bounds; past it the remaining old samples are
+dropped. Re-binds run one at a time in request order. An unknown leg or device is
+`cerastream.audio.device_not_found` and changes nothing; with no mix running the
+request is `audio-mix-inactive`.
 
 The `switch` event (below) carries an additive optional `media_class` field so a
 subscriber can tell an audio program switch (`media_class:"audio"`, emitted by
@@ -1251,9 +1261,11 @@ export const sessionAudioSchema = z.object({
 });
 ```
 
-Wire types only [PARTIAL]: no engine implements them yet, and neither token is
-in `ENGINE_FEATURES` or advertised. Every field is optional on an existing
-payload, so a 0.26.0 reader strips the new keys and keeps the event or reply.
+[PARTIAL]: the engine implements mix source follow and advertises
+`audio-mix-source-follow` together with `audio-mix`. The idle input meters are
+wire types only: `audio-idle-input-meters` is neither in `ENGINE_FEATURES` nor
+advertised. Every field is optional on an existing payload, so a 0.26.0 reader
+strips the new keys and keeps the event or reply.
 
 - `set-meter-targets` replaces the idle meter target list. Each target reports
   under its own `input_id`. `reload-config.audio.meter_device` keeps working, and
@@ -1281,7 +1293,10 @@ payload, so a 0.26.0 reader strips the new keys and keeps the event or reply.
   no device lookup, like `embedded`) and `{ input_id: "source", device }` (the
   Source leg capturing `device` or `embedded`; its id stays `source`). Reserved
   ids are exported as `AUDIO_SILENCE_INPUT_ID`, `AUDIO_SOURCE_INPUT_ID` and
-  `AUDIO_SILENT_SOURCE_INPUT_ID`.
+  `AUDIO_SILENT_SOURCE_INPUT_ID`. `silent: true` with a `device` is refused with
+  `audio-mix-silent-with-device` (`cerastream.params.invalid`). Each device opens
+  once per session: legs on one device share its capture, and on a track they both
+  feed only the leg whose `input_id` is that device (else the first) feeds it.
 - `get-audio-mix` returns the running mix session's `session_seq` and applied
   inputs. Gate on `audio-mix-source-follow` in the running engine's features (and
   the `hello` schema version), not on the error code: an engine older than schema

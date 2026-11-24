@@ -170,6 +170,8 @@ pub(crate) struct ProgramAudioBranch {
     rebuild_failure_log: Option<FailureLogLimiter>,
     availability: AudioDeviceAvailability,
     delivered_buffers: Arc<AtomicU64>,
+    /// Set once a mix re-bind closes this capture; later actuator ticks leave it closed.
+    released: bool,
 }
 
 #[derive(Default)]
@@ -275,6 +277,9 @@ impl ProgramAudioBranch {
     /// Point `active-pad` at `leg` and record it (so reporting/`switch-audio`
     /// agree with the actuator).
     pub(super) fn select(&mut self, leg: AudioLeg) -> Result<(), EngineError> {
+        if self.released {
+            return Ok(());
+        }
         let pad = match leg {
             AudioLeg::Device => &self.device_pad,
             AudioLeg::Silence => &self.silence_pad,
@@ -316,6 +321,9 @@ impl ProgramAudioBranch {
     /// Recreate the backend source, re-link it into the leg head, and sync its
     /// state — the explicit recovery a starved/errored source cannot do itself.
     pub(super) fn rebuild(&mut self) -> Result<(), EngineError> {
+        if self.released {
+            return Ok(());
+        }
         if self.device.backend() == AudioBackend::Pipewire {
             return self.rebuild_pipewire_bridge();
         }
@@ -371,14 +379,20 @@ impl ProgramAudioBranch {
     pub(super) fn output(&self) -> &gst::Element {
         &self.switch
     }
-}
 
-impl Drop for ProgramAudioBranch {
-    fn drop(&mut self) {
+    /// Close the capture for good: neither `select` nor `rebuild` reopens it.
+    pub(super) fn release(&mut self) {
+        self.released = true;
         let _ = self.source.set_state(gst::State::Null);
         if let Some(bridge) = self.capture_bridge.take() {
             let _ = bridge.set_state(gst::State::Null);
         }
+    }
+}
+
+impl Drop for ProgramAudioBranch {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -812,6 +826,7 @@ pub(super) fn build_device_audio_source(
             delivery_floor: None,
         },
         delivered_buffers,
+        released: false,
     })
 }
 

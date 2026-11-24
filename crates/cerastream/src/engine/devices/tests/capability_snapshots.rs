@@ -12,7 +12,10 @@ use cerastream_core::sources::{
     CapsSummary, DeviceRegistry, DiscoveredDevice, NullSink, PlatformHints,
 };
 use cerastream_hal::HardwareKind;
-use cerastream_ipc::constants::{AUDIO_MIX_FEATURE, COMPOSITION_FEATURE, PIPEWIRE_CAPTURE_FEATURE};
+use cerastream_ipc::constants::{
+    AUDIO_MIX_FEATURE, AUDIO_MIX_SOURCE_FOLLOW_FEATURE, COMPOSITION_FEATURE,
+    PIPEWIRE_CAPTURE_FEATURE,
+};
 
 use super::Engine;
 
@@ -74,7 +77,9 @@ fn capability_snapshots_match_each_platform_board_and_composition_state() {
                 .remove("converter");
             let features = value["features"].as_array_mut().expect("feature array");
             features.retain(|feature| {
-                feature != PIPEWIRE_CAPTURE_FEATURE && feature != AUDIO_MIX_FEATURE
+                feature != PIPEWIRE_CAPTURE_FEATURE
+                    && feature != AUDIO_MIX_FEATURE
+                    && feature != AUDIO_MIX_SOURCE_FOLLOW_FEATURE
             });
             assert_eq!(
                 features

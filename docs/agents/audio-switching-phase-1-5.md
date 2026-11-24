@@ -48,21 +48,37 @@ The actuator checks every device independently; loss of one input leaves the
 others running. An `embedded` input starts on silence and receives the selected
 network source's audio when its pad arrives.
 
-After each switch, `volume -> level -> identity -> tee` feeds a queue for each
-assigned track. Input delay is a running-time offset on the identity's source
+Each capture opens once per session and feeds a tee; each input takes one branch
+of it. After that branch, `volume -> level -> identity -> tee` feeds a queue for
+each assigned track. Input delay is a running-time offset on the identity's source
 pad. Each queue holds the maximum configured input delay plus one second, with
 buffer and byte limits disabled. Each `audiomixer` feeds today's S16LE/48 kHz/
 stereo caps and encoded audio tail. Track 1 retains `program_level` and
 `a_delay`; later tracks suffix those names with their track number. The global
 delay moves every track together. No `audio.inputs` means today's graph, live
-source switch and meter stay unchanged. `switch-audio` on a mix session returns
-`audio-mix-active`. `set-audio-mix` changes each named input's gain, mute and
+source switch and meter stay unchanged. `switch-audio` without `input_id` on a mix
+session returns `audio-mix-active`.
+`set-audio-mix` changes each named input's gain, mute and
 source-pad delay without replacing the pipeline or changing track assignments.
 Omitted values stay as applied; the reply includes all three applied values for
 each updated input. The whole batch is validated before any write. Unknown inputs
 return `cerastream.audio.device_not_found`; idle and select-one sessions return
 `audio-mix-inactive`. Applied values are retained in both current session params
 and operator intent for rebuilds and reconnects.
+
+**Source follow [EXISTS; synthetic live sources only].** `switch-audio` with
+`input_id` re-binds that running leg to another device or to `silence` without
+rebuilding the mux or the other legs. `engine/audio_mix/rebind.rs` opens the new
+capture off the engine lock, relinks the leg at an IDLE point of its old capture
+(never holding the graph lock across that wait) and releases a capture no leg reads.
+The reply waits for the leg's last old sample to pass each of its encoder inputs and
+the pipeline clock, bounded by the delays and queues; past that bound the remaining
+old samples are dropped. Legs on one device share one capture
+(`engine/audio_mix/graph.rs`): on a track both feed, the leg whose `input_id` is the
+device (else the first) feeds it, and the others are muted on that mixer pad. The
+binding is kept in the saved params for rebuilds and reconnects. The mix actuator
+follows live captures by serial, so it never reopens a released one or re-selects a
+re-bound leg.
 
 The bus routes `a_in_level_<i>` readings by configured input id and keeps
 `program_level` exclusively for Track 1. At the existing meter cadence,
@@ -132,7 +148,8 @@ Where to look:
 |------|----------|
 | Audio switcher graph | `crates/cerastream-core/src/switching/audio_graph.rs` |
 | Program mix builder and actuator | `crates/cerastream/src/engine/audio_mix.rs` |
-| Live input writes and meter aggregation | `crates/cerastream/src/engine/audio_mix/{live,levels}.rs` |
+| Live input writes, `get-audio-mix` and meter aggregation | `crates/cerastream/src/engine/audio_mix/{live,levels}.rs` |
+| Mix captures, shared-device tracks and live re-bind | `crates/cerastream/src/engine/audio_mix/{graph,rebind}.rs` |
 | Synthetic live mix measurements | `crates/cerastream/src/engine/tests/audio_mix.rs` |
 | Audio switch IPC dispatch | `crates/cerastream-ipc/src/dispatch.rs` (`switch-audio` arm) |
 | Audio switch engine wiring | `crates/cerastream/src/engine.rs` (`drive_audio_switch`, `Session.audio_switch`) |

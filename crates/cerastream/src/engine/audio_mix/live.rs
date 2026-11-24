@@ -1,15 +1,53 @@
 //! Live writes use the admitted input membership and retain values for rebuilds.
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::messages::{AudioMixState, SetAudioMixParams, SetAudioMixResult};
+use cerastream_ipc::messages::{
+    AudioMixState, GetAudioMixResult, SetAudioMixParams, SetAudioMixResult,
+};
 use gst::prelude::*;
 use gstreamer as gst;
 
 use super::super::encode::property_error;
 use super::super::Engine;
-use super::{invalid, source_pad, validate};
+use super::{element, invalid, source_pad, validate};
 
 impl Engine {
+    pub(crate) fn get_audio_mix_impl(&self) -> Result<GetAudioMixResult, EngineError> {
+        // Without mixing the token is withheld, so the read stays unsupported, never inactive.
+        if !super::available() {
+            return Err(EngineError::Internal(
+                "get-audio-mix is not supported by this engine".to_string(),
+            ));
+        }
+        let inner = self.inner.lock();
+        let (session, mix) = inner
+            .session
+            .as_ref()
+            .and_then(|session| Some((session, session.audio_mix.as_ref()?)))
+            .ok_or_else(|| invalid("audio-mix-inactive"))?;
+        let inputs = inner
+            .current_params
+            .as_ref()
+            .and_then(|saved| saved.audio.as_ref()?.inputs.as_ref())
+            .ok_or_else(|| EngineError::Internal("active mix has no input params".into()))?;
+        let inputs = inputs
+            .iter()
+            .zip(&mix.graph.lock().legs)
+            .map(|(input, leg)| AudioMixState {
+                input_id: input.input_id.clone(),
+                gain_db: input.gain_db.unwrap_or(0.0),
+                mute: input.mute.unwrap_or(false),
+                delay_ms: input.delay_ms.unwrap_or(0),
+                bound_device: Some(leg.bound.clone()),
+                tracks: Some(leg.tracks.clone()),
+            })
+            .collect();
+        Ok(GetAudioMixResult {
+            session_seq: session.launch.seq,
+            inputs,
+        })
+    }
+
     pub(crate) fn set_audio_mix_impl(
         &self,
         params: SetAudioMixParams,
@@ -89,10 +127,4 @@ impl Engine {
         }
         Ok(SetAudioMixResult { inputs: applied })
     }
-}
-
-fn element(pipeline: &gst::Pipeline, name: &str) -> Result<gst::Element, EngineError> {
-    pipeline
-        .by_name(name)
-        .ok_or_else(|| EngineError::Internal(format!("active mix is missing {name}")))
 }

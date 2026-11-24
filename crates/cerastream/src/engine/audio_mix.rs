@@ -12,45 +12,132 @@ use cerastream_core::sources::{DeviceKind, DeviceRegistry};
 use cerastream_core::switching::{DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS};
 use cerastream_ipc::constants::{
     AUDIO_DELAY_MAX_MS, AUDIO_GAIN_DB_MAX, AUDIO_GAIN_DB_MIN, AUDIO_MIX_MAX_INPUTS,
-    AUDIO_MIX_MAX_TRACKS,
+    AUDIO_MIX_MAX_TRACKS, AUDIO_SILENCE_INPUT_ID,
 };
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::messages::{AudioConfig, AudioMode};
+use cerastream_ipc::messages::{AudioConfig, AudioInputConfig, AudioLaunch, AudioMode};
 use gst::prelude::*;
 use gstreamer as gst;
 use parking_lot::Mutex;
 
 use super::audio::{
-    build_audio_leg_chain, build_audio_leg_chain_named, build_device_audio_source,
-    build_program_audio_tail_named, can_reprobe, initial_audio_delay_ms, make_audio_encode_pair,
-    make_silence_source, probe_audio_open, probe_audio_open_with_timeout, realize_audio_source,
-    resolve_audio_device, resolve_selected_audio, AudioSourceFactory, ProgramAudioBranch,
-    ResolvedAudioDevice,
+    build_audio_leg_chain, build_audio_leg_chain_named, build_program_audio_tail_named,
+    can_reprobe, initial_audio_delay_ms, make_audio_encode_pair, make_silence_source,
+    probe_audio_open, probe_audio_open_with_timeout, realize_audio_source, resolve_selected_audio,
+    AudioSourceFactory, ProgramAudioBranch, AUDIO_SILENCE_LEG_ID,
 };
 use super::audio_meter::mode::MeterMode;
 use super::capture_resilience::StartOrigin;
 use super::encode::{link, make, property_error, set_audio_delay_signed};
 use super::network::resolve_network_audio_branch;
 use super::{Engine, AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
-use crate::audio::{AudioAction, AudioActuator, AudioLeg};
+use crate::audio::{resolve_audio_plan, AudioAction, AudioActuator, AudioLeg, AudioPlan};
 
+mod graph;
 pub(super) mod levels;
 mod live;
+mod rebind;
 
-#[derive(Clone, Default)]
+use graph::{CaptureOpen, Leg, MixGraph};
+
+#[derive(Clone)]
 pub(super) struct ProgramAudioMix {
-    devices: Vec<Arc<Mutex<ProgramAudioBranch>>>,
     pub input_ids: Vec<String>,
+    graph: Arc<Mutex<MixGraph>>,
+    factory: Arc<AudioSourceFactory>,
+    backend: AudioBackend,
+    /// One re-bind at a time, in request order.
+    rebinding: Arc<tokio::sync::Mutex<()>>,
 }
 
-#[cfg(test)]
 impl ProgramAudioMix {
+    /// Device captures in open order, for the actuator that drives their switches.
+    fn device_branches(&self) -> Vec<(u64, Arc<Mutex<ProgramAudioBranch>>)> {
+        let graph = self.graph.lock();
+        let mut branches: Vec<_> = graph
+            .captures
+            .values()
+            .filter_map(|capture| Some((capture.serial, Arc::clone(capture.branch.as_ref()?))))
+            .collect();
+        branches.sort_by_key(|(serial, _)| *serial);
+        branches
+    }
+
+    #[cfg(test)]
     pub(super) fn active_ids(&self) -> Vec<String> {
-        self.devices
+        self.device_branches()
             .iter()
-            .map(|device| device.lock().active_id())
+            .map(|(_, branch)| branch.lock().active_id())
             .collect()
     }
+}
+
+/// What a session launched for audio, fixed when it is built (`audio_launch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SessionLaunch {
+    None,
+    Silence,
+    /// One leg: a device id, or `embedded` for a network source's audio.
+    Single(String),
+    Mix,
+}
+
+/// `seq` is the start counter at commit, zero before it; no `kind` means unknown.
+#[derive(Default)]
+pub(super) struct LaunchReport {
+    pub seq: u64,
+    pub kind: Option<SessionLaunch>,
+}
+
+impl super::Session {
+    /// The `session_seq` and effective audio launch `start` and `status` report.
+    pub(crate) fn audio_report(&self) -> cerastream_ipc::messages::SessionAudio {
+        let (audio_launch, audio_device, audio_silenced) = match &self.launch.kind {
+            None => (None, None, None),
+            Some(SessionLaunch::None) => (Some(AudioLaunch::None), None, None),
+            Some(SessionLaunch::Silence) => (Some(AudioLaunch::Silence), None, None),
+            Some(SessionLaunch::Mix) => (Some(AudioLaunch::Mix), None, None),
+            Some(SessionLaunch::Single(device)) => (
+                Some(AudioLaunch::Single),
+                Some(device.clone()),
+                match &self.audio {
+                    // A branch busy rebuilding leaves the selected leg unknown, never blocks status.
+                    Some(branch) => branch
+                        .try_lock()
+                        .map(|branch| branch.active_id() == AUDIO_SILENCE_LEG_ID),
+                    None => Some(false),
+                },
+            ),
+        };
+        cerastream_ipc::messages::SessionAudio {
+            session_seq: (self.launch.seq > 0).then_some(self.launch.seq),
+            audio_launch,
+            audio_device,
+            audio_silenced,
+        }
+    }
+}
+
+/// What an input captures: `silence`, `embedded` or a device id. Its leg keeps `input_id`.
+pub(super) fn capture_key(input: &AudioInputConfig) -> &str {
+    if input.silent == Some(true) {
+        return AUDIO_SILENCE_INPUT_ID;
+    }
+    input.device.as_deref().unwrap_or(&input.input_id)
+}
+
+fn track_name(base: &str, track: u8) -> String {
+    if track == 1 {
+        base.to_string()
+    } else {
+        format!("{base}_{track}")
+    }
+}
+
+fn element(pipeline: &gst::Pipeline, name: &str) -> Result<gst::Element, EngineError> {
+    pipeline
+        .by_name(name)
+        .ok_or_else(|| EngineError::Internal(format!("active mix is missing {name}")))
 }
 
 /// Card recovery for one input: `None` when the input cannot be recovered,
@@ -73,8 +160,8 @@ pub(super) struct ProgramAudioBuild<'a> {
 
 pub(super) struct SessionAudio {
     pub legacy: Option<Arc<Mutex<ProgramAudioBranch>>>,
-    pub active: Option<String>,
     pub mix: Option<ProgramAudioMix>,
+    pub launch: LaunchReport,
 }
 
 pub(super) struct MixBuild<'a> {
@@ -96,11 +183,18 @@ pub(super) fn available() -> bool {
 }
 
 pub(super) fn mix_meter_mode(audio: Option<&AudioConfig>) -> Option<MeterMode> {
-    let primary = audio?.inputs.as_ref()?.first()?;
-    Some(if primary.input_id == "embedded" {
-        MeterMode::ProgramAudio
-    } else {
-        MeterMode::Device(primary.input_id.clone())
+    let inputs = audio?
+        .inputs
+        .as_deref()
+        .filter(|inputs| !inputs.is_empty())?;
+    // The first input that captures something holds the program meter.
+    let primary = inputs
+        .iter()
+        .map(capture_key)
+        .find(|key| *key != AUDIO_SILENCE_INPUT_ID);
+    Some(match primary {
+        Some(device) if device != "embedded" => MeterMode::Device(device.to_string()),
+        _ => MeterMode::ProgramAudio,
     })
 }
 
@@ -131,7 +225,10 @@ pub(super) fn validate(audio: Option<&AudioConfig>, is_network: bool) -> Result<
         if !ids.insert(&input.input_id) {
             return Err(invalid("audio-mix-duplicate-input"));
         }
-        if input.input_id == "embedded" && !is_network {
+        if input.silent == Some(true) && input.device.is_some() {
+            return Err(invalid("audio-mix-silent-with-device"));
+        }
+        if capture_key(input) == "embedded" && !is_network {
             return Err(invalid("audio-mix-embedded-without-network-source"));
         }
         let mut assigned = BTreeSet::new();
@@ -172,14 +269,16 @@ pub(super) fn validate_devices(
             .and_then(|audio| audio.inputs.as_deref())
             .unwrap_or_default()
         {
-            if input.input_id != "embedded"
+            let key = capture_key(input);
+            if key != "embedded"
+                && input.silent != Some(true)
                 && !registry
                     .list()
                     .iter()
-                    .any(|device| device.kind == DeviceKind::Audio && device.id == input.input_id)
-                && !admitted(&input.input_id)
+                    .any(|device| device.kind == DeviceKind::Audio && device.id == key)
+                && !admitted(key)
             {
-                return Err(EngineError::AudioDeviceNotFound(input.input_id.clone()));
+                return Err(EngineError::AudioDeviceNotFound(key.to_string()));
             }
         }
     }
@@ -226,10 +325,26 @@ impl Engine {
                 build.backend,
                 build.origin,
             )?;
+            let plan = resolve_audio_plan(
+                build.audio.and_then(|audio| audio.mode),
+                build.audio.and_then(|audio| audio.device.as_deref()),
+                build.is_network,
+            );
+            let launch = match (&legacy, active.as_deref()) {
+                (Some(branch), _) => SessionLaunch::Single(branch.lock().device().to_string()),
+                (None, Some(AUDIO_SILENCE_LEG_ID)) => SessionLaunch::Silence,
+                (None, None) if plan == Ok(AudioPlan::NetworkEmbedded) => {
+                    SessionLaunch::Single("embedded".to_string())
+                }
+                _ => SessionLaunch::None,
+            };
             return Ok(SessionAudio {
                 legacy,
-                active,
                 mix: None,
+                launch: LaunchReport {
+                    seq: 0,
+                    kind: Some(launch),
+                },
             });
         };
         validate(Some(audio), build.is_network)?;
@@ -241,15 +356,14 @@ impl Engine {
         let mut recovered = BTreeSet::new();
         if backend == AudioBackend::Pipewire {
             for input in audio.inputs.as_deref().unwrap_or_default() {
-                let missing = input.input_id != "embedded"
-                    && self
-                        .device_registry_guard()
-                        .pipewire_target(&input.input_id)
-                        .is_none();
+                let key = capture_key(input);
+                let missing = key != "embedded"
+                    && input.silent != Some(true)
+                    && self.device_registry_guard().pipewire_target(key).is_none();
                 if missing {
-                    if let Some(Ok((target, remaining))) = recover(&input.input_id) {
+                    if let Some(Ok((target, remaining))) = recover(key) {
                         recovery_deadlines.insert(target, Instant::now() + remaining);
-                        recovered.insert(input.input_id.clone());
+                        recovered.insert(key.to_string());
                     }
                 }
             }
@@ -282,8 +396,11 @@ impl Engine {
         )?;
         Ok(SessionAudio {
             legacy: None,
-            active: None,
             mix: Some(mix),
+            launch: LaunchReport {
+                seq: 0,
+                kind: Some(SessionLaunch::Mix),
+            },
         })
     }
 }
@@ -339,63 +456,33 @@ pub(super) fn build_program_mix_with_factory(
             .map_err(|e| EngineError::Internal(e.to_string()))?;
         link(&mixer, &caps)?;
         let (encoder, parser) = make_audio_encode_pair(&branch)?;
-        let suffix = if track == 1 {
-            String::new()
-        } else {
-            format!("_{track}")
-        };
         build_program_audio_tail_named(
             build.pipeline,
             build.mux,
             &caps,
             &encoder,
             &parser,
-            &format!("{PROGRAM_LEVEL_ELEMENT}{suffix}"),
-            &format!("{AUDIO_DELAY_ELEMENT}{suffix}"),
+            &track_name(PROGRAM_LEVEL_ELEMENT, track),
+            &track_name(AUDIO_DELAY_ELEMENT, track),
         )?;
         mixers.push(mixer);
     }
-    let mut mix = ProgramAudioMix::default();
+    let mut graph = MixGraph::default();
+    let mut input_ids = Vec::with_capacity(inputs.len());
+    let open = CaptureOpen {
+        pipeline: build.pipeline,
+        backend: build.backend,
+        origin: build.origin,
+        factory: &factory,
+    };
     for (index, input) in inputs.iter().enumerate() {
-        mix.input_ids.push(input.input_id.clone());
-        let head = if input.input_id == "embedded" {
-            build_embedded_switch(build.pipeline)?
-        } else {
-            let (device, lost) = {
-                let registry = registry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let device = resolve_audio_device(build.backend, &input.input_id, &registry)
-                    .or_else(|error| {
-                        if build.origin == StartOrigin::Internal {
-                            Ok(ResolvedAudioDevice::new(
-                                build.backend,
-                                &input.input_id,
-                                &input.input_id,
-                            ))
-                        } else {
-                            Err(error)
-                        }
-                    })?;
-                let lost = !registry
-                    .list()
-                    .iter()
-                    .any(|device| device.id == input.input_id);
-                (device, lost)
-            };
-            let channel = format!("cerastream-program-audio-{index}");
-            let device_branch = build_device_audio_source(
-                build.pipeline,
-                &input.input_id,
-                &device,
-                Arc::clone(&factory),
-                lost,
-                &channel,
-            )?;
-            let head = device_branch.output().clone();
-            mix.devices.push(Arc::new(Mutex::new(device_branch)));
-            head
-        };
+        input_ids.push(input.input_id.clone());
+        let key = capture_key(input).to_string();
+        if !graph.captures.contains_key(&key) {
+            let capture = open.capture(&key, graph.next_serial, registry)?;
+            graph.next_serial += 1;
+            graph.captures.insert(key.clone(), capture);
+        }
         let volume = named("volume", &format!("a_in_vol_{index}"))?;
         volume
             .set_property_checked("volume", 10.0f64.powf(input.gain_db.unwrap_or(0.0) / 20.0))
@@ -417,14 +504,14 @@ pub(super) fn build_program_mix_with_factory(
             .pipeline
             .add_many([&volume, &level, &delay, &tee])
             .map_err(|e| EngineError::Internal(e.to_string()))?;
-        for (from, to) in [
-            (&head, &volume),
-            (&volume, &level),
-            (&level, &delay),
-            (&delay, &tee),
-        ] {
+        for (from, to) in [(&volume, &level), (&level, &delay), (&delay, &tee)] {
             link(from, to)?;
         }
+        let upstream = graph
+            .captures
+            .get(&key)
+            .ok_or_else(|| EngineError::Internal("audio mix capture is missing".into()))?
+            .branch_to(&volume)?;
         for &track in &input.tracks {
             let queue = named("queue", &format!("a_in_queue_{index}_{track}"))?;
             queue
@@ -443,9 +530,27 @@ pub(super) fn build_program_mix_with_factory(
             link(&tee, &queue)?;
             link(&queue, &mixers[usize::from(track - 1)])?;
         }
+        graph.legs.push(Leg::new(
+            &input.input_id,
+            key,
+            &input.tracks,
+            upstream,
+            &volume,
+        )?);
+    }
+    for (leg, track) in graph::suppressed(&graph.legs) {
+        graph::mixer_pad(build.pipeline, leg, track)?
+            .set_property_checked("mute", true)
+            .map_err(property_error)?;
     }
     set_audio_delay_signed(build.pipeline, initial_audio_delay_ms(Some(build.audio)))?;
-    Ok(mix)
+    Ok(ProgramAudioMix {
+        input_ids,
+        graph: Arc::new(Mutex::new(graph)),
+        factory,
+        backend: build.backend,
+        rebinding: Arc::default(),
+    })
 }
 
 fn named(factory: &str, name: &str) -> Result<gst::Element, EngineError> {
@@ -517,12 +622,7 @@ pub(super) fn attach_embedded_mix_audio(
 
 pub(super) fn set_track_delays(pipeline: &gst::Pipeline, offset: i64) -> Result<(), EngineError> {
     for track in 1..=AUDIO_MIX_MAX_TRACKS {
-        let name = if track == 1 {
-            AUDIO_DELAY_ELEMENT.to_string()
-        } else {
-            format!("{AUDIO_DELAY_ELEMENT}_{track}")
-        };
-        if let Some(delay) = pipeline.by_name(&name) {
+        if let Some(delay) = pipeline.by_name(&track_name(AUDIO_DELAY_ELEMENT, track)) {
             source_pad(&delay)?.set_offset(offset);
         }
     }
@@ -535,13 +635,17 @@ pub(super) fn mix_actuator_loop(
     stop: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
-    let mut actuators: Vec<_> = mix.devices.iter().map(|_| AudioActuator::new()).collect();
+    // Keyed by capture serial: a re-bind opens and releases captures while this runs.
+    let mut actuators: BTreeMap<u64, AudioActuator> = BTreeMap::new();
     while !stop.load(Ordering::Relaxed) {
         thread::sleep(std::time::Duration::from_millis(250));
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        for (branch, actuator) in mix.devices.iter().zip(&mut actuators) {
+        let branches = mix.device_branches();
+        actuators.retain(|serial, _| branches.iter().any(|(live, _)| live == serial));
+        for (serial, branch) in &branches {
+            let actuator = actuators.entry(*serial).or_default();
             let (healthy, present) = {
                 let registry = registry
                     .lock()

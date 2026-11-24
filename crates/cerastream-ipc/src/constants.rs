@@ -137,7 +137,8 @@ pub const STATUS_SNAPSHOT_FEATURE: &str = "status-snapshot";
 /// `audio-level.input_states`. Defined for negotiation; not yet in the catalog.
 pub const AUDIO_IDLE_INPUT_METERS_FEATURE: &str = "audio-idle-input-meters";
 /// `switch-audio.input_id` re-binds a running mix leg, Start accepts the Source and
-/// silent Source legs, and `get-audio-mix` reads the session. Not yet in the catalog.
+/// silent Source legs, and `get-audio-mix` reads the session. The engine filters it
+/// from the wire with [`AUDIO_MIX_FEATURE`] when the mix elements are missing.
 pub const AUDIO_MIX_SOURCE_FOLLOW_FEATURE: &str = "audio-mix-source-follow";
 
 /// Reserved `switch-audio.audio_input_id` that binds the addressed leg to silence.
@@ -156,7 +157,7 @@ pub const AUDIO_SILENT_SOURCE_INPUT_ID: &str = "silent-source";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 12] = [
+pub const ENGINE_FEATURES: [&str; 13] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
@@ -169,6 +170,7 @@ pub const ENGINE_FEATURES: [&str; 12] = [
     CAPTURE_SELECTION_CLEAR_FEATURE,
     ATTEMPT_SCOPED_START_FEATURE,
     STATUS_SNAPSHOT_FEATURE,
+    AUDIO_MIX_SOURCE_FOLLOW_FEATURE,
 ];
 
 #[cfg(test)]

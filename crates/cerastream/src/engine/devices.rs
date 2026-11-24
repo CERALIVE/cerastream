@@ -499,7 +499,10 @@ impl Engine {
                 )
                 .into_iter()
                 .filter(|feature| {
-                    audio_mix_ready || feature != cerastream_ipc::constants::AUDIO_MIX_FEATURE
+                    audio_mix_ready
+                        || (feature != cerastream_ipc::constants::AUDIO_MIX_FEATURE
+                            && feature
+                                != cerastream_ipc::constants::AUDIO_MIX_SOURCE_FOLLOW_FEATURE)
                 })
                 .collect(),
             ),

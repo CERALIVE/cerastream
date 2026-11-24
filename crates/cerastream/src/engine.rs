@@ -406,11 +406,11 @@ pub(crate) struct Session {
     /// no audio at all. A session-owned actuator thread drives its `active-pad`.
     audio: Option<Arc<Mutex<ProgramAudioBranch>>>,
     audio_mix: Option<audio_mix::ProgramAudioMix>,
+    launch: audio_mix::LaunchReport,
     /// Serialize live delay writes with the network pad handler's late tail build.
     audio_delay_ms: Arc<Mutex<i32>>,
     audio_stop: Arc<AtomicBool>,
     audio_thread: Option<JoinHandle<()>>,
-    active_audio: Option<String>,
     /// The incoming (pre-decode) codec token of the active source, reported as
     /// `active_encode.input_codec`. Shared behind a mutex so a network leg's pad
     /// handler (a GStreamer streaming thread with no engine handle) can resolve it
@@ -551,10 +551,10 @@ impl Session {
             origin: Instant::now(),
             audio: None,
             audio_mix: None,
+            launch: audio_mix::LaunchReport::default(),
             audio_delay_ms: Arc::new(Mutex::new(0)),
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
-            active_audio: None,
             input_codec: Arc::new(Mutex::new(None)),
             bounds: Arc::new(LiveBitrateBounds::new(BitrateBounds::new(500, 6000))),
             bitrate_stop: Arc::new(AtomicBool::new(false)),
@@ -963,6 +963,12 @@ impl EngineControl for Engine {
         self.set_audio_mix_impl(params)
     }
 
+    async fn get_audio_mix(
+        &self,
+    ) -> Result<cerastream_ipc::messages::GetAudioMixResult, EngineError> {
+        self.get_audio_mix_impl()
+    }
+
     async fn start(&self, params: StartParams) -> Result<StartResult, EngineError> {
         self.start_impl(params).await
     }
@@ -1156,10 +1162,13 @@ impl EngineControl for Engine {
         &self,
         params: SwitchAudioParams,
     ) -> Result<SwitchAudioResult, EngineError> {
+        if let Some(leg) = params.input_id.clone() {
+            return self.rebind_audio_leg(leg, params).await;
+        }
         let mode = params.mode.unwrap_or_default();
         let active = {
-            let mut inner = self.inner.lock();
-            let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
+            let inner = self.inner.lock();
+            let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
             if session.audio_mix.is_some() {
                 return Err(EngineError::ParamsInvalid(
                     "audio-mix-active: switch-audio is unavailable while mixing inputs".into(),
@@ -1170,7 +1179,6 @@ impl EngineControl for Engine {
                 .as_ref()
                 .ok_or_else(|| EngineError::AudioDeviceNotFound(params.audio_input_id.clone()))?;
             let active = branch.lock().set_active_by_id(&params.audio_input_id)?;
-            session.active_audio = Some(active.clone());
             active
         };
         self.publish(Event::Switch {

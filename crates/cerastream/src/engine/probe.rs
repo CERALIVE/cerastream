@@ -236,6 +236,7 @@ impl NetworkCodecCell {
                             session.active_profile.clone(),
                             session.active_encode(),
                             session.preview_encoder_realized(),
+                            session.audio_report(),
                         )
                         .with_attempt(inner.attempt_id()),
                     );
@@ -249,6 +250,7 @@ impl NetworkCodecCell {
                 self.active_profile.clone(),
                 encode,
                 self.preview_realized.clone(),
+                Default::default(),
             ));
         }
     }

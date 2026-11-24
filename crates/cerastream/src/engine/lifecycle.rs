@@ -413,6 +413,7 @@ impl Engine {
             }
         }
         let session_id;
+        let session_audio;
         {
             let mut inner = self.inner.lock();
             if cancelled() {
@@ -430,11 +431,14 @@ impl Engine {
             inner.counter += 1;
             session_id = format!("cs-{}", inner.counter);
             session.session_id = session_id.clone();
+            session.launch.seq = inner.counter;
+            session_audio = session.audio_report();
             let status = streaming_status(
                 Some(session.active.clone()),
                 session.active_profile.clone(),
                 session.active_encode(),
                 session.preview_encoder_realized(),
+                session_audio.clone(),
             )
             .with_attempt(attempt_id);
             inner.session = Some(session);
@@ -466,7 +470,7 @@ impl Engine {
         Ok(StartResult {
             session_id,
             state: StreamState::Streaming,
-            session_audio: Default::default(),
+            session_audio,
         })
     }
 

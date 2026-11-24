@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -60,6 +60,22 @@ struct Chunk {
     samples: Vec<f64>,
 }
 
+/// Left-channel PCM at an encoder input, stamped with its running time there.
+pub struct Timed {
+    pub start_ns: u64,
+    pub samples: Vec<f64>,
+}
+
+fn left_channel(buffer: &gst::BufferRef) -> Vec<f64> {
+    let map = buffer.map_readable().unwrap();
+    map.as_slice()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|frame| f64::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0)
+        .collect()
+}
+
 pub struct Harness {
     _stop: PipelineStop,
     pub pipeline: gst::Pipeline,
@@ -101,23 +117,31 @@ impl Harness {
                 recovered: &std::collections::BTreeSet::new(),
             },
             &engine.device_registry,
-            Arc::new(|spec| {
-                let frequency = match spec.prop_value("device").unwrap() {
-                    "hw:CARD=A" => 440.0,
-                    "hw:CARD=B" => 1000.0,
-                    other => panic!("unexpected device {other}"),
-                };
-                let source = tone(frequency);
-                source.set_property(
-                    "name",
-                    if frequency < 500.0 {
-                        "test_A"
-                    } else {
-                        "test_B"
-                    },
-                );
-                Ok(source)
-            }),
+            {
+                let opened = AtomicUsize::new(0);
+                let live = pipeline.downgrade();
+                Arc::new(move |spec| {
+                    let (card, frequency) = match spec.prop_value("device").unwrap() {
+                        "hw:CARD=A" => ("A", 440.0),
+                        "hw:CARD=B" => ("B", 1000.0),
+                        "hw:CARD=C" => ("C", 660.0),
+                        "hw:CARD=USB" => ("USB", 880.0),
+                        other => panic!("unexpected device {other}"),
+                    };
+                    let source = tone(frequency);
+                    // One name per open, so a second capture of one card is countable.
+                    let open = opened.fetch_add(1, Ordering::Relaxed);
+                    source.set_property("name", format!("test_{card}_{open}"));
+                    // Opened while playing, a capture stamps from the current running time.
+                    if let Some(now) = live.upgrade().and_then(|p| p.current_running_time()) {
+                        source.set_property(
+                            "timestamp-offset",
+                            i64::try_from(now.nseconds()).unwrap(),
+                        );
+                    }
+                    Ok(source)
+                })
+            },
         )
         .unwrap();
         add_video(&pipeline, &mux);
@@ -129,19 +153,9 @@ impl Harness {
                     gst::PadProbeType::BUFFER,
                     move |_, info| {
                         let buffer = info.buffer().unwrap();
-                        let map = buffer.map_readable().unwrap();
-                        let samples = map
-                            .as_slice()
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|frame| {
-                                f64::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0
-                            })
-                            .collect();
                         let _ = tx.send(Chunk {
                             pts: buffer.pts().unwrap().mseconds(),
-                            samples,
+                            samples: left_channel(buffer),
                         });
                         gst::PadProbeReturn::Ok
                     },
@@ -211,12 +225,78 @@ impl Harness {
         }
     }
 
-    pub fn stop_source(&self, id: &str) {
+    fn sources(&self, card: &str) -> Vec<gst::Element> {
+        let prefix = format!("test_{card}_");
         self.pipeline
-            .by_name(&format!("test_{id}"))
+            .iterate_recurse()
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|element| element.name().starts_with(&prefix))
+            .collect()
+    }
+
+    /// Capture sources this card has open in the pipeline now.
+    pub fn captures(&self, card: &str) -> usize {
+        self.sources(card).len()
+    }
+
+    pub fn stop_source(&self, id: &str) {
+        let [source] = self.sources(id).try_into().unwrap();
+        source.set_state(gst::State::Null).unwrap();
+    }
+
+    /// The device/silence switch feeding input `index`, behind its capture tee.
+    pub fn capture_switch(&self, index: usize) -> gst::Element {
+        let upstream = |element: &gst::Element| {
+            element
+                .static_pad("sink")
+                .unwrap()
+                .peer()
+                .unwrap()
+                .parent_element()
+                .unwrap()
+        };
+        let tee = upstream(&self.pipeline.by_name(&format!("a_in_vol_{index}")).unwrap());
+        assert_eq!(tee.factory().unwrap().name(), "tee");
+        upstream(&tee)
+    }
+
+    pub fn running_ns(&self) -> u64 {
+        self.pipeline.current_running_time().unwrap().nseconds()
+    }
+
+    /// Left-channel PCM reaching `track`'s audio encoder, with its running time there.
+    pub fn encoder_input(&self, track: u8) -> mpsc::Receiver<Timed> {
+        let name = if track == 1 {
+            "a_delay".to_string()
+        } else {
+            format!("a_delay_{track}")
+        };
+        let pad = self
+            .pipeline
+            .by_name(&name)
             .unwrap()
-            .set_state(gst::State::Null)
+            .static_pad("src")
+            .unwrap()
+            .peer()
             .unwrap();
+        let (tx, rx) = mpsc::channel();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let buffer = info.buffer().unwrap();
+            let segment = pad.sticky_event::<gst::event::Segment>(0).unwrap();
+            let start = segment
+                .segment()
+                .downcast_ref::<gst::ClockTime>()
+                .unwrap()
+                .to_running_time(buffer.pts().unwrap())
+                .unwrap();
+            let _ = tx.send(Timed {
+                start_ns: start.nseconds(),
+                samples: left_channel(buffer),
+            });
+            gst::PadProbeReturn::Ok
+        });
+        rx
     }
 
     pub fn attach_embedded_tone(&self) {
