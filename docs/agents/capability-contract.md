@@ -2,6 +2,12 @@
 
 ## CAPABILITY CONTRACT [PARTIAL]
 
+**Current lifecycle snapshot (schema 0.26.0).** Require the running engine's
+`STATUS_SNAPSHOT_FEATURE` (`status-snapshot`), then subscribe to `status` with
+`snapshot: true`. The one marked status is current lifecycle evidence, not a
+new transition. Silence from an older engine is still unknown. See
+[the wire contract](../adr/schema.md#0260--current-lifecycle-snapshot).
+
 **Attempt-scoped Start (schema 0.25.0).** Check the emitted
 `ATTEMPT_SCOPED_START_FEATURE` (`attempt-scoped-start`) before preparing or
 sending Start with an ID. That check and Start belong to the same physical

@@ -120,7 +120,7 @@ impl Engine {
         }
         self.validate_start_config(&params, StartOrigin::Operator)?;
         self.lifecycle_jobs
-            .while_open(|| self.claim_unscoped_start(&params))?;
+            .while_open(|| self.claim_start(&params, StartOrigin::Operator))?;
         self.launch_graph(params, StartOrigin::Operator, None).await
     }
 
@@ -157,6 +157,9 @@ impl Engine {
             let owner = AttemptOwner::new(id, connection);
             inner.attempt_owner = Some(Arc::clone(&owner));
             inner.state = StreamState::Starting;
+            self.publish_lifecycle(
+                Event::status(StreamState::Starting, false, None).with_attempt(inner.attempt_id()),
+            );
             Ok(owner)
         })?;
         self.launch_graph(params, StartOrigin::Operator, Some(owner))
@@ -173,15 +176,20 @@ impl Engine {
         origin: StartOrigin,
     ) -> Result<StartResult, EngineError> {
         self.validate_start_config(&params, origin)?;
-        self.claim_unscoped_start(&params)?;
+        self.claim_start(&params, origin)?;
         self.launch_graph(params, origin, None).await
     }
 
-    fn claim_unscoped_start(&self, params: &StartParams) -> Result<(), EngineError> {
+    fn claim_start(&self, params: &StartParams, origin: StartOrigin) -> Result<(), EngineError> {
         let mut inner = self.inner.lock();
         check_vacant(&inner)?;
         self.validate_start_encoder(params)?;
         inner.state = StreamState::Starting;
+        if origin == StartOrigin::Operator {
+            self.publish_lifecycle(
+                Event::status(StreamState::Starting, false, None).with_attempt(inner.attempt_id()),
+            );
+        }
         Ok(())
     }
 
@@ -232,12 +240,6 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|owner| owner.cancelled.load(Ordering::Acquire))
         };
-        if origin == StartOrigin::Operator {
-            self.publish(
-                Event::status(StreamState::Starting, false, None).with_attempt(attempt_id.clone()),
-            );
-        }
-
         let algo = params.bitrate.balancer;
         let fail_idle = |engine: &Self, err: EngineError| {
             // Re-arm the idle preview off the now-released device (leave_session
@@ -255,15 +257,13 @@ impl Engine {
                     );
                 }
             }
-            {
-                let mut inner = engine.inner.lock();
-                inner.state = StreamState::Idle;
-                if initial.is_some() {
-                    inner.finish_attempt();
-                }
+            let mut inner = engine.inner.lock();
+            inner.state = StreamState::Idle;
+            if initial.is_some() {
+                inner.finish_attempt();
             }
             if origin == StartOrigin::Operator && (attempt_id.is_none() || initial.is_some()) {
-                engine.publish(Event::status(StreamState::Idle, false, None));
+                engine.publish_lifecycle(Event::status(StreamState::Idle, false, None));
             }
             err
         };
@@ -443,7 +443,7 @@ impl Engine {
             if let Some(owner) = initial.as_ref() {
                 owner.committed.store(true, Ordering::Relaxed);
             }
-            self.publish(status);
+            self.publish_lifecycle(status);
         }
         // The committed params are a CANDIDATE, not yet a rollback target: they
         // become known-good only once the run loop sees this session satisfy the
@@ -529,35 +529,32 @@ impl Engine {
     fn retire_failed_start(&self, session: Session, finish: bool) {
         self.audio_meter_stream_stopping();
         let restore = finish.then(|| self.cfg.lock().audio.backend);
-        {
-            let mut inner = self.inner.lock();
-            inner.state = StreamState::Idle;
-            self.install_retirement(&mut inner, session, restore);
-            if finish {
-                inner.finish_attempt();
-            }
-        }
+        let mut inner = self.inner.lock();
+        inner.state = StreamState::Idle;
+        self.install_retirement(&mut inner, session, restore);
         if finish {
-            self.publish(Event::status(StreamState::Idle, false, None));
+            inner.finish_attempt();
+            self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
         }
     }
 
     /// Called with lifecycle held, after comparing the logical owner for scoped Cancel.
     pub(super) fn retire_scoped_stream(&self) {
         let backend = self.cfg.lock().audio.backend;
-        let event = {
+        let had_session = {
             let mut inner = self.inner.lock();
             inner.intent.clear_transaction();
             inner.intent.projection_diverged = false;
             if inner.session.is_some() {
                 inner.state = StreamState::Stopping;
+                self.publish_lifecycle(
+                    Event::status(StreamState::Stopping, false, None)
+                        .with_attempt(inner.attempt_id()),
+                );
             }
-            inner.session.as_ref().map(|_| {
-                Event::status(StreamState::Stopping, false, None).with_attempt(inner.attempt_id())
-            })
+            inner.session.is_some()
         };
-        if let Some(event) = event {
-            self.publish(event);
+        if had_session {
             self.audio_meter_stream_stopping();
         }
         {
@@ -574,7 +571,7 @@ impl Engine {
             inner.state = state;
             inner.finish_attempt();
             if state == StreamState::Idle {
-                self.publish(Event::status(StreamState::Idle, false, None));
+                self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
             }
         }
         self.known_good.lock().forget_candidate();
@@ -583,7 +580,7 @@ impl Engine {
     /// The `stop` body, with the caller ALREADY holding `lifecycle` (see
     /// [`Self::start_locked`] for why the split exists).
     pub(crate) async fn stop_locked(&self) -> Result<StopResult, EngineError> {
-        let was_streaming = {
+        {
             let mut inner = self.inner.lock();
             if inner.session.is_none() {
                 return Ok(StopResult {
@@ -591,10 +588,7 @@ impl Engine {
                 });
             }
             inner.state = StreamState::Stopping;
-            true
-        };
-        if was_streaming {
-            self.publish(Event::status(StreamState::Stopping, false, None));
+            self.publish_lifecycle(Event::status(StreamState::Stopping, false, None));
         }
         // Take the session OUT from under the lock before tearing it down:
         // teardown blocks on thread joins and a GStreamer NULL transition
@@ -610,15 +604,11 @@ impl Engine {
         // ALSA enters Restoring before teardown and reacquires only after release;
         // PipeWire only clears concurrent program-tail reporting. The coordinator
         // owns that distinction on both calls.
-        if was_streaming {
-            self.audio_meter_stream_stopping();
-        }
+        self.audio_meter_stream_stopping();
         if let Some(session) = session {
             teardown_off_worker(session).await;
         }
-        if was_streaming {
-            self.audio_meter_stream_released();
-        }
+        self.audio_meter_stream_released();
         if let Err(error) = self.restore_persisted_audio_backend() {
             cerastream_core::jlog!(Error, "audio backend restore after stop: {error}");
         }
@@ -629,8 +619,8 @@ impl Engine {
         {
             let mut inner = self.inner.lock();
             inner.state = StreamState::Idle;
+            self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
         }
-        self.publish(Event::status(StreamState::Idle, false, None));
         Ok(StopResult {
             state: StreamState::Idle,
         })

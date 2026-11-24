@@ -12,12 +12,13 @@
 //! while every other receiver keeps flowing.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
 
 use crate::events::{Event, EventEnvelope};
-use crate::messages::EventTopic;
+use crate::messages::{EventTopic, StreamState};
+use crate::start_attempt::StartAttemptId;
 
 /// Default ring-buffer depth for the broadcast channel. Large enough that a
 /// briefly-slow subscriber resyncs instead of stalling; small enough to bound
@@ -28,6 +29,20 @@ pub const DEFAULT_BUS_CAPACITY: usize = 1024;
 struct Inner {
     sender: broadcast::Sender<Arc<EventEnvelope>>,
     seqs: [AtomicU64; EventTopic::ALL.len()],
+    lifecycle: Mutex<Option<Lifecycle>>,
+}
+
+#[derive(Debug)]
+struct Lifecycle {
+    state: StreamState,
+    attempt: Option<StartAttemptId>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum EventAudience {
+    #[default]
+    Everyone,
+    LegacyStatus,
 }
 
 /// A cloneable handle to the event broadcast channel. The engine publishes; each
@@ -52,6 +67,7 @@ impl EventBus {
             inner: Arc::new(Inner {
                 sender,
                 seqs: std::array::from_fn(|_| AtomicU64::new(0)),
+                lifecycle: Mutex::new(None),
             }),
         }
     }
@@ -61,6 +77,54 @@ impl EventBus {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<EventEnvelope>> {
         self.inner.sender.subscribe()
+    }
+
+    /// Seed the lifecycle projection before the engine starts serving IPC.
+    pub fn initialize_lifecycle(&self) {
+        *self.lifecycle() = Some(Lifecycle {
+            state: StreamState::Idle,
+            attempt: None,
+        });
+    }
+
+    /// Publish a lifecycle edge. The engine calls this under its state lock.
+    pub fn publish_lifecycle(&self, event: Event) -> u64 {
+        let mut lifecycle = self.lifecycle();
+        if let Some((state, attempt)) = event.lifecycle_key() {
+            *lifecycle = Some(Lifecycle {
+                state,
+                attempt: attempt.cloned(),
+            });
+        }
+        self.send(event, EventAudience::Everyone)
+    }
+
+    pub(crate) fn subscribe_with_status(
+        &self,
+    ) -> (
+        broadcast::Receiver<Arc<EventEnvelope>>,
+        Option<EventEnvelope>,
+    ) {
+        let lifecycle = self.lifecycle();
+        let receiver = self.subscribe();
+        let snapshot = lifecycle.as_ref().map(|current| {
+            let mut snapshot =
+                Event::status(current.state, current.state == StreamState::Streaming, None)
+                    .with_attempt(current.attempt.clone())
+                    .as_snapshot();
+            let seq = &self.inner.seqs[topic_index(EventTopic::Status)];
+            // The opted-in view reserves zero without changing legacy numbering.
+            snapshot.set_seq(seq.load(Ordering::Relaxed));
+            EventEnvelope::new(snapshot)
+        });
+        (receiver, snapshot)
+    }
+
+    fn lifecycle(&self) -> std::sync::MutexGuard<'_, Option<Lifecycle>> {
+        self.inner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Current number of active subscribers.
@@ -73,11 +137,27 @@ impl EventBus {
     /// envelope, and fan it out to all subscribers. Returns the assigned `seq`.
     /// Publishing with no subscribers is a no-op success (the engine reports facts
     /// regardless of who is listening).
-    pub fn publish(&self, mut event: Event) -> u64 {
+    pub fn publish(&self, event: Event) -> u64 {
+        if let Some(key) = event.lifecycle_key() {
+            let lifecycle = self.lifecycle();
+            let audience = match lifecycle.as_ref() {
+                Some(current) if (current.state, current.attempt.as_ref()) != key => {
+                    EventAudience::LegacyStatus
+                }
+                _ => EventAudience::Everyone,
+            };
+            return self.send(event, audience);
+        }
+        self.send(event, EventAudience::Everyone)
+    }
+
+    fn send(&self, mut event: Event, audience: EventAudience) -> u64 {
         let idx = topic_index(event.topic());
         let seq = self.inner.seqs[idx].fetch_add(1, Ordering::Relaxed);
         event.set_seq(seq);
-        let _ = self.inner.sender.send(Arc::new(EventEnvelope::new(event)));
+        let mut envelope = EventEnvelope::new(event);
+        envelope.audience = audience;
+        let _ = self.inner.sender.send(Arc::new(envelope));
         seq
     }
 }

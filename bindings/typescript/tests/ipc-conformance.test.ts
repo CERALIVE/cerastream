@@ -133,7 +133,7 @@ describe('Rust IPC fixtures conform to the TS Zod contract', () => {
 	test('manifest is well-formed and protocol-pinned', () => {
 		expect(manifest.protocol).toBe('cerastream-ipc/1');
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
-		expect(manifest.fixtures.length).toBe(52);
+		expect(manifest.fixtures.length).toBe(54);
 	});
 
 	test('every fixture parses against its schema and re-encodes stably', () => {

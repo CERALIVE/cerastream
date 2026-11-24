@@ -22,12 +22,12 @@ use tokio::sync::broadcast;
 use tokio_util::codec::LinesCodecError;
 use tracing::{debug, error, info, warn};
 
-use crate::bus::EventBus;
+use crate::bus::{EventAudience, EventBus};
 use crate::codec::{line_reader, parse_request, ParsedLine};
 use crate::constants::{CONTROL_SOCKET_NAME, DEFAULT_IPC_DIR, IPC_DIR_ENV, MAX_LINE_BYTES};
 use crate::dispatch::{handle_connected_method, Dispatch, DispatchError, HandshakeConfig};
 use crate::engine::EngineControl;
-use crate::error::{PARSE_ERROR_NUMERIC, PROTOCOL_PARSE_ERROR};
+use crate::error::{RpcErrorCode, PARSE_ERROR_NUMERIC, PROTOCOL_PARSE_ERROR};
 use crate::events::EventEnvelope;
 use crate::messages::EventTopic;
 use crate::protocol::{ErrorResponse, Request, RequestId, Response};
@@ -161,8 +161,7 @@ impl IpcServer {
             connection,
         };
         let mut negotiated = None;
-        let mut sub: Option<broadcast::Receiver<Arc<EventEnvelope>>> = None;
-        let mut topics: Vec<EventTopic> = Vec::new();
+        let mut subscription = Subscription::default();
         let mut inflight: Option<InFlight<'_>> = None;
         let mut read_ahead = VecDeque::<String>::new();
         let mut queued_bytes = 0;
@@ -221,7 +220,7 @@ impl IpcServer {
                         negotiated = advertises_scoped_start(&outcome).then_some(connection);
                     }
                     if self
-                        .finish_request(id, outcome, &mut write, &mut handshaked, &mut sub, &mut topics)
+                        .finish_request(id, outcome, &mut write, &mut handshaked, &mut subscription)
                         .await
                         .is_err()
                     {
@@ -229,11 +228,11 @@ impl IpcServer {
                         break;
                     }
                 }
-                event = next_event(&mut sub) => {
+                event = next_event(&mut subscription.receiver) => {
                     match event {
                         Some(Ok(envelope)) => {
-                            if topics.contains(&envelope.params.topic())
-                                && write_line(&mut write, envelope.as_ref()).await.is_err()
+                            if subscription.accepts(&envelope)
+                                && subscription.write_event(&mut write, &envelope).await.is_err()
                             {
                                 info!("write failed pushing event (peer gone); closing connection");
                                 break;
@@ -243,7 +242,7 @@ impl IpcServer {
                             warn!(skipped, "subscriber lagged; some events dropped (will resync)");
                         }
                         Some(Err(broadcast::error::RecvError::Closed)) => {
-                            sub = None;
+                            subscription.receiver = None;
                         }
                         None => unreachable!("next_event only yields while subscribed"),
                     }
@@ -312,8 +311,7 @@ impl IpcServer {
         outcome: Result<Dispatch, DispatchError>,
         write: &mut OwnedWriteHalf,
         handshaked: &mut bool,
-        sub: &mut Option<broadcast::Receiver<Arc<EventEnvelope>>>,
-        topics: &mut Vec<EventTopic>,
+        subscription: &mut Subscription,
     ) -> std::io::Result<()> {
         match outcome {
             Ok(Dispatch::Reply(value)) => write_line(write, &Response::new(id, value)).await,
@@ -325,16 +323,47 @@ impl IpcServer {
             Ok(Dispatch::Subscribe {
                 result,
                 topics: subscribed,
+                status_snapshot,
             }) => {
-                *sub = Some(self.bus.subscribe());
-                *topics = subscribed;
-                debug!(count = topics.len(), "client subscribed to event topics");
+                let requested_mode = subscribed
+                    .contains(&EventTopic::Status)
+                    .then_some(status_snapshot);
+                if let (Some(current), Some(requested)) = (subscription.status_mode, requested_mode)
+                {
+                    if current != requested {
+                        let error = ErrorResponse::application(
+                            Some(id),
+                            RpcErrorCode::ParamsInvalid,
+                            "Changing status snapshot mode requires a new connection",
+                            None,
+                        );
+                        return write_line(write, &error).await;
+                    }
+                }
+                let (receiver, snapshot) = if status_snapshot {
+                    self.bus.subscribe_with_status()
+                } else {
+                    (self.bus.subscribe(), None)
+                };
+                *subscription = Subscription {
+                    receiver: Some(receiver),
+                    status_mode: requested_mode.or(subscription.status_mode),
+                    status_snapshot: snapshot.is_some(),
+                    topics: subscribed,
+                };
+                debug!(
+                    count = subscription.topics.len(),
+                    "client subscribed to event topics"
+                );
                 write_line(write, &Response::new(id, result)).await?;
+                if let Some(snapshot) = snapshot {
+                    write_line(write, &snapshot).await?;
+                }
                 // Hydrate a late audio-level subscriber with one snapshot so
                 // it renders the correct meter state immediately, even if it
                 // connected mid-handoff (ADR-0007 §8). Sent to THIS client
                 // only (not the shared bus), after the subscribe reply.
-                if topics.contains(&EventTopic::AudioLevel) {
+                if subscription.topics.contains(&EventTopic::AudioLevel) {
                     if let Some(snapshot) = self.engine.audio_meter_snapshot().await {
                         let env = EventEnvelope::new(snapshot);
                         write_line(write, &env).await?;
@@ -344,6 +373,37 @@ impl IpcServer {
             }
             Err(dispatch_err) => write_line(write, &dispatch_err.into_response(Some(id))).await,
         }
+    }
+}
+
+#[derive(Default)]
+struct Subscription {
+    receiver: Option<broadcast::Receiver<Arc<EventEnvelope>>>,
+    topics: Vec<EventTopic>,
+    // The first status subscription fixes the mode even if topics change later.
+    status_mode: Option<bool>,
+    status_snapshot: bool,
+}
+
+impl Subscription {
+    fn accepts(&self, event: &EventEnvelope) -> bool {
+        self.topics.contains(&event.params.topic())
+            && (!self.status_snapshot || event.audience == EventAudience::Everyone)
+    }
+
+    async fn write_event(
+        &self,
+        write: &mut OwnedWriteHalf,
+        event: &EventEnvelope,
+    ) -> std::io::Result<()> {
+        if self.status_snapshot && event.params.topic() == EventTopic::Status {
+            let mut opted_in = event.clone();
+            opted_in
+                .params
+                .set_seq(event.params.seq().saturating_add(1));
+            return write_line(write, &opted_in).await;
+        }
+        write_line(write, event).await
     }
 }
 

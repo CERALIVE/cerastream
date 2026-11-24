@@ -224,6 +224,7 @@ export type EventTopic = z.infer<typeof eventTopicSchema>;
 
 export const subscribeEventsParamsSchema = z.object({
 	topics: z.array(eventTopicSchema).optional(), // default: all topics
+	snapshot: z.boolean().optional(),
 });
 export type SubscribeEventsParams = z.infer<typeof subscribeEventsParamsSchema>;
 

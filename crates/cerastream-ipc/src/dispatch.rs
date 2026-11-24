@@ -56,6 +56,7 @@ pub enum Dispatch {
     Subscribe {
         result: Value,
         topics: Vec<EventTopic>,
+        status_snapshot: bool,
     },
 }
 
@@ -447,7 +448,12 @@ fn handle_subscribe(params: Option<Value>) -> Result<Dispatch, DispatchError> {
     let result = to_value(crate::messages::SubscribeEventsResult {
         subscribed: topics.clone(),
     })?;
-    Ok(Dispatch::Subscribe { result, topics })
+    let status_snapshot = p.snapshot == Some(true) && topics.contains(&EventTopic::Status);
+    Ok(Dispatch::Subscribe {
+        result,
+        topics,
+        status_snapshot,
+    })
 }
 
 #[cfg(test)]
@@ -1060,7 +1066,7 @@ mod tests {
             .await
             .unwrap();
         match out {
-            Dispatch::Subscribe { topics, result } => {
+            Dispatch::Subscribe { topics, result, .. } => {
                 assert_eq!(topics, EventTopic::ALL.to_vec());
                 assert_eq!(
                     result["subscribed"].as_array().unwrap().len(),

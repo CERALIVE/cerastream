@@ -32,7 +32,8 @@
     "capture-standby",
     "failover-rate-policy",
     "capture-selection-clear",
-    "attempt-scoped-start"
+    "attempt-scoped-start",
+    "status-snapshot"
   ],
   "fec_capable": true,
   "latency_range": {

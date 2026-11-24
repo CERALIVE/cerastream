@@ -537,12 +537,19 @@ export const eventTopicSchema = z.enum([
 
 export const subscribeEventsParamsSchema = z.object({
   topics: z.array(eventTopicSchema).optional(),  // default: all topics
+  snapshot: z.boolean().optional(),              // 0.26.0: opt into current status
 });
 
 export const subscribeEventsResultSchema = z.object({
   subscribed: z.array(eventTopicSchema),
 });
 ```
+
+With `status-snapshot` in the running engine's `get-capabilities.features`,
+send `snapshot: true` and include `status` to receive one private current
+lifecycle notification after the reply and before queued live events. Omitted
+or false selects legacy delivery. A subscription without `status` gets no
+lifecycle snapshot. See [the ordering and re-subscription contract](#0260--current-lifecycle-snapshot).
 
 ### 8. `preview-session` — client → server (request/response, incl. signaling)
 
@@ -932,7 +939,7 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 
 | `type` | Trigger | Key fields |
 |--------|---------|-----------|
-| `status` | stream state change + heartbeat; egress-spool buffering transition / disk-usage warning; resolved encode | `state`, `streaming`, `active_input?`, `active_profile?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?`, `active_encode?`, `preview_encoder_realized?` |
+| `status` | stream state change + heartbeat; opt-in lifecycle snapshot; egress-spool buffering transition / disk-usage warning; resolved encode | `state`, `streaming`, `snapshot?`, `attempt_id?`, `active_input?`, `active_profile?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?`, `active_encode?`, `preview_encoder_realized?` |
 | `switch` | active input changed (manual or failover) | `active_input`, `mode`, `reason`, `media_class?` |
 | `device` | `GstDeviceMonitor` hotplug | `change: "added"\|"removed"`, `device` |
 | `bitrate` | adaptive controller adjusted encode bitrate | `current_bitrate`, `max_bitrate` |
@@ -1205,6 +1212,42 @@ pinned by the bindings impl (Task 31).
 
 ## Schema version history
 
+### 0.26.0 — current lifecycle snapshot
+
+`status-snapshot` is runtime support for `subscribe-events.snapshot: true`,
+not a guarantee inferred from `hello` or the installed binding version. Each
+successful matching subscription (including after reconnect) gets one status
+with optional marker `snapshot: true`. It describes the engine's public
+lifecycle at the atomic subscription cut, not a transition to announce. An
+edge published before the cut is reflected in the snapshot, not replayed;
+an edge published after the cut follows it. The ordinary bounded broadcast
+ring still applies to lagging peers.
+
+The status is `idle`, `starting`, `streaming`, or `stopping`. Fresh engines
+report Idle. The logical scoped attempt follows Starting, Streaming and
+Stopping; Idle and unscoped snapshots omit `attempt_id`. A graph replacement
+does not report a temporary Idle while the same logical stream is recovering.
+The snapshot contains no media telemetry; absent encode, buffering or other
+telemetry stays unknown. It is not a reservation, native-release receipt or
+proof of advancing frames. Without support or a received snapshot, missing
+status is unknown, not Idle.
+
+The snapshot's status `seq` is the cut's watermark; subsequent live status
+sequence numbers exceed it. In this opted-in view live `status` numbering
+starts at one so an empty history has watermark zero. Legacy sequence numbers
+are unchanged; do not compare status sequences across subscription modes.
+Status events from a stale graph or status reports that don't represent a
+lifecycle edge cannot supersede that lifecycle on the opted-in stream.
+The snapshot and its marker aren't sent to legacy subscriptions.
+
+There is one subscription per physical socket. The first successful
+subscription that includes `status` fixes that socket's status mode: omitted
+or false is legacy, true opts in. Later requests still replace the topic list.
+They can omit the `status` topic without changing the fixed mode. A later
+request for `status` in the opposite mode fails with `-32602`
+(`cerastream.params.invalid`) and leaves the current subscription untouched.
+Use a new socket to change mode.
+
 ### 0.25.0 — attempt-scoped Start and Cancel
 
 An engine whose `get-capabilities.features` includes `attempt-scoped-start`
@@ -1250,7 +1293,8 @@ Scoped Starting, committed Streaming and
 Stopping `status` events may carry `attempt_id`; legacy and Idle events omit
 it. Correlate it with the current
 socket epoch, not the separately numbered `change-config.attempt_id`. A status
-event is historical evidence; subscribing does not guarantee an Idle snapshot.
+event is historical evidence; without the explicit 0.26.0 opt-in, subscribing
+does not guarantee an Idle snapshot.
 
 | Additional Tier-1 `error.data.code` | `error.code` | Meaning |
 | --- | --- | --- |
@@ -1557,7 +1601,8 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 | Version | Change |
 |---------|--------|
-| `0.25.0` (package `2026.11.3`, proposed) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |
+| `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
+| `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |
 | `0.24.0` (package `2026.11.2`) | Nullable capture selectors on `change-config`, omission retains; `capture-selection-clear` feature gates null input mode/id. START unchanged. |
 | `0.23.0` (package `2026.11.1`) | Optional audio inputs, mix capability bounds, per-input levels and a free layout rectangle; additive `set-audio-mix` and `custom` layout. Geometry works at start and live with a trial-gated feature; mixing remains unadvertised and returns typed refusals. |
 | `0.22.0` (package `2026.11.0`) | Optional open-string `encoder.default_codec` and `active_encode.route_reason`; known `ROUTE_REASONS` mirrored in Rust and TypeScript. Existing fields and features unchanged. |

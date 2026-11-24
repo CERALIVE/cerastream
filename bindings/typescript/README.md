@@ -1,5 +1,12 @@
 # @ceralive/cerastream
 
+**2026.11.4 / schema 0.26.0 (unreleased)** adds an opt-in current lifecycle
+snapshot. Check `getCapabilities().features` for `STATUS_SNAPSHOT_FEATURE`,
+then use `subscribeEvents({ topics: ['status'], snapshot: true }, handler)`.
+Treat `event.snapshot === true` on a status as current state, not a transition.
+If the producer doesn't advertise support or a snapshot doesn't arrive,
+silence is not evidence of Idle.
+
 **2026.11.3 / schema 0.25.0 (unreleased)** adds attempt-scoped Start. On a
 non-auto-reconnecting launch connection, check `getCapabilities().features`
 for `ATTEMPT_SCOPED_START_FEATURE`, call `prepareStart()`, and pass its

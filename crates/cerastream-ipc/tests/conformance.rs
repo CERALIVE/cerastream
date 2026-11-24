@@ -59,9 +59,9 @@ fn fixtures_dir() -> PathBuf {
 }
 
 #[test]
-fn attempt_start_contract_advances_the_schema_without_changing_the_protocol() {
+fn additive_schema_keeps_the_protocol_major() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.25.0");
+    assert_eq!(SCHEMA_VERSION, "0.26.0");
 }
 
 struct Emitter {
@@ -297,6 +297,7 @@ fn emit_events(e: &mut Emitter) {
             seq: 1,
             state: StreamState::Streaming,
             streaming: true,
+            snapshot: false,
             attempt_id: None,
             active_input: Some("video0".into()),
             active_profile: Some("balanced".into()),
@@ -502,6 +503,7 @@ fn emit_capture_statuses(e: &mut Emitter) {
                 seq: 10,
                 state: StreamState::Streaming,
                 streaming: true,
+                snapshot: false,
                 attempt_id: None,
                 active_input: Some("video1".into()),
                 active_profile: None,
@@ -705,7 +707,21 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         "subscribe-events",
         &SubscribeEventsParams {
             topics: Some(vec![EventTopic::Status, EventTopic::Error]),
+            snapshot: None,
         },
+    );
+    e.emit(
+        "method.subscribe-events.params-snapshot",
+        json!({ "group": "method-params", "method": "subscribe-events" }),
+        &SubscribeEventsParams {
+            topics: Some(vec![EventTopic::Status]),
+            snapshot: Some(true),
+        },
+    );
+    e.emit(
+        "event.status-snapshot",
+        json!({ "group": "event", "topic": "status" }),
+        &EventEnvelope::new(Event::status(StreamState::Idle, false, None).as_snapshot()),
     );
     e.method_result(
         "subscribe-events",
@@ -809,6 +825,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 "composition".into(),
                 cerastream_ipc::constants::CAPTURE_SELECTION_CLEAR_FEATURE.into(),
                 cerastream_ipc::constants::ATTEMPT_SCOPED_START_FEATURE.into(),
+                cerastream_ipc::constants::STATUS_SNAPSHOT_FEATURE.into(),
             ]),
             pixel_paths: Some(cerastream_ipc::messages::PixelPaths::SiliconOnly),
         },
@@ -844,7 +861,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_envelopes(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 52, "fixture corpus count drifted");
+    assert_eq!(count, 54, "fixture corpus count drifted");
 }
 
 fn emit_attempt_methods(e: &mut Emitter) {
