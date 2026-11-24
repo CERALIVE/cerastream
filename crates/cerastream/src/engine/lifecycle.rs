@@ -288,7 +288,7 @@ impl Engine {
         if cancelled() {
             return Err(fail_idle(self, EngineError::StartCancelled));
         }
-        // ALSA releases and reserves the meter sidecar before program open
+        // ALSA releases and bars the meter sidecar before program open
         // (ADR-0007); PipeWire deliberately leaves it running as a concurrent
         // consumer (ADR-0010). The coordinator owns that backend distinction.
         let meter_mode = meter_mode_for(&params);

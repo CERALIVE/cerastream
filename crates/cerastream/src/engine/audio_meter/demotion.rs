@@ -2,7 +2,7 @@
 //! whose sidecar owns its capture source without producing fresh samples is not
 //! metering, and the bounded re-arm that lets such a card back in.
 //!
-//! Split out of [`super`] alongside [`super::reservation`] so the coordinator keeps
+//! Split out of [`super`] alongside [`super::barrier`] so the coordinator keeps
 //! only the lease/lifecycle behaviour. [`crate::engine::meter_select`] answers
 //! "which cards, in what order"; this answers "which of them actually works".
 

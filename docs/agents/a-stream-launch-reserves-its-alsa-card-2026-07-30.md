@@ -20,6 +20,14 @@ the timer was itself the re-acquirer — and the reservation carries a 30 s expi
 the liveness backstop for a caller that dies mid-launch. The FSM is unchanged; this
 is a rule in the layer above it. See ADR-0007 §5.2.
 
+**Amended 2026-11-24 (ADR-0007 §14).** The claim no longer names one card. A mix names
+its primary input by registry id and opens others, a network program names none, and a
+running program reopens a card that came back, so one reserved card left the rest free
+for the meter to open mid-session. `engine/audio_meter/barrier.rs` now bars every
+capture that cannot share its card, targets and single preference alike, from the
+launch until `stream_released`, a refused start or a failed launch, with the same 30 s
+backstops.
+
 `backend = "pipewire"` deliberately does none of this. PipeWire multiplexes the
 selected device, so `AudioMeter::begin_stream` creates no reservation and invokes no
 release handoff; `confirm_stream` selects the program-tail meter logically while the

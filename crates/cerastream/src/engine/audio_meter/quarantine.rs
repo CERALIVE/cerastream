@@ -122,19 +122,17 @@ impl<F: SidecarFactory> AudioMeter<F> {
             .retain_mut(|quarantined| !quarantined.sidecar.poll_release());
     }
 
-    /// Give every quarantined capture that cannot share its card with a launching
-    /// program its bounded release; one that completes leaves the quarantine.
-    pub(super) fn close_exclusive_quarantine(&mut self) {
+    /// Give every quarantined capture the program in flight bars its bounded release;
+    /// one that completes leaves the quarantine.
+    pub(super) fn close_barred_quarantine(&mut self) {
         let mut quarantine = std::mem::take(&mut self.quarantine);
-        quarantine.retain_mut(|held| !(self.exclusive(held.backend) && held.sidecar.close()));
+        quarantine.retain_mut(|held| !(self.barred(held.backend) && held.sidecar.close()));
         self.quarantine = quarantine;
     }
 
     /// Whether a quarantined capture may still hold a card a launching program needs.
-    pub(super) fn exclusive_release_outstanding(&self) -> bool {
-        self.quarantine
-            .iter()
-            .any(|held| self.exclusive(held.backend))
+    pub(super) fn barred_release_outstanding(&self) -> bool {
+        self.quarantine.iter().any(|held| self.barred(held.backend))
     }
 
     /// Whether `target` may currently be (re)opened. Blocked while its own
@@ -191,7 +189,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
 
 /// The two fields [`AudioMeter`] carries for this module — declared here so the
 /// struct definition and its field list stay next to the behaviour that owns
-/// them, the same split [`super::reservation`] and [`super::demotion`] use for
+/// them, the same split [`super::barrier`] and [`super::demotion`] use for
 /// their own state.
 pub(super) type Quarantine<S> = Vec<Quarantined<S>>;
 pub(super) type ReleaseHealth = BTreeMap<String, TargetHealth>;

@@ -20,7 +20,7 @@ explicit opaque preference as its own non-card target rather than waiting for a
 registry row that can never exist; physical-card hotplug cannot evict it.
 
 The existing ADR-0007 lease remains the ownership authority: sidecar release precedes
-program open, the exact opaque string is reserved for launch/session/teardown, and the
+program open, no meter capture opens for launch/session/teardown (ADR-0007 §14), and the
 same sidecar identity reacquires after stop. Program open still preflights and returns
 the typed `audio-device-unavailable:` failure when the plugin PCM is absent. Mid-stream
 loss still uses the device→silence actuator and 3 s rebuild cadence; repeated opaque

@@ -1270,9 +1270,13 @@ keeps the event or reply.
   no such method and answers `cerastream.protocol.method_not_found`; one at
   schema 0.27.0 or later without the token answers `cerastream.internal` (not
   supported). Replies and events on one connection are ordered: a level received
-  before the reply is the previous targets', and no level read before the change
-  follows it. On another connection a level whose write had begun when the change
-  applied may still arrive. Withheld levels leave a gap in the topic's `seq`.
+  before the reply was published before the change, and once a changed list is
+  acknowledged no level published before the change follows the reply. The order
+  is of publication, not of sampling: a capture that stays open may publish a
+  slightly older sample after the change, under an id that names its device. On
+  another connection a level or hydration snapshot already picked for delivery
+  when the change applied may still arrive. Withheld levels leave a gap in the
+  topic's `seq`; re-sending the same list withholds none.
 - `audio-level.input_states` lists every meter target with a `state`:
   `level`, `quiet`, `muted`, `no_signal`, `absent`, `busy`, `unsupported` or
   `stale` (`METER_INPUT_STATES`). `inputs` keeps its exact shape and lists only

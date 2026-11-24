@@ -175,9 +175,12 @@ export interface CerastreamClient {
 	 * `cerastream.protocol.method_not_found`; one at schema 0.27.0 or later without the
 	 * token answers `cerastream.internal` (not supported).
 	 *
-	 * On this connection, treat a level received before the reply as the previous
-	 * targets'; none read before the change follows the reply. On another connection a
-	 * level already being written when the change applied may still arrive.
+	 * On this connection a level received before the reply was published before the
+	 * change, and when the list changed none published before it follows the reply. The
+	 * order is of publication, not of sampling: a capture that stays open may publish a
+	 * slightly older sample after the change, under an id that names its device. On
+	 * another connection a level or hydration snapshot already picked for delivery when
+	 * the change applied may still arrive.
 	 */
 	setMeterTargets(params: SetMeterTargetsParams): Promise<SetMeterTargetsResult>;
 

@@ -4,7 +4,7 @@ use super::*;
 
 /// A real sidecar's release: never complete at a zero-wait poll, complete within the
 /// bounded close.
-struct SlowRelease {
+pub(super) struct SlowRelease {
     held: Rc<Cell<bool>>,
 }
 
@@ -33,8 +33,9 @@ impl MeterSidecar for SlowRelease {
 }
 
 #[derive(Default)]
-struct SlowReleaseFactory {
-    held: Rc<Cell<bool>>,
+pub(super) struct SlowReleaseFactory {
+    pub(super) held: Rc<Cell<bool>>,
+    pub(super) opens: Rc<Cell<usize>>,
 }
 
 impl SidecarFactory for SlowReleaseFactory {
@@ -46,6 +47,7 @@ impl SidecarFactory for SlowReleaseFactory {
         _device: &str,
     ) -> Result<SlowRelease, Option<SlowRelease>> {
         self.held.set(true);
+        self.opens.set(self.opens.get() + 1);
         Ok(SlowRelease {
             held: Rc::clone(&self.held),
         })

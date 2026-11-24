@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::{
-    AudioLevel, AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar, StartFailure,
+    AudioLevel, AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar,
 };
 use cerastream_core::sources::{AlsaPcmSpec, DeviceRegistry};
 use cerastream_ipc::constants::AUDIO_SILENCE_INPUT_ID;
@@ -29,7 +29,6 @@ use cerastream_ipc::messages::MeterTarget as WireTarget;
 use super::super::audio_backend::backend_from_wire;
 use super::super::meter_select::{select_idle_candidates, MeterTarget, MeterTargetKind};
 use super::demotion::{Live, SILENT_PROBE_WINDOW, SILENT_RETRY_WINDOW};
-use super::reservation::{LAUNCH_RESERVATION_MAX, TEARDOWN_RESERVATION_MAX};
 use super::{AudioMeter, SidecarFactory};
 
 /// The peak under which a delivering input reads `quiet`: the -60 dBFS floor the
@@ -171,45 +170,6 @@ impl<S: MeterSidecar> Capture<S> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Launch,
-    Session,
-    Teardown,
-}
-
-/// A lease-taking session in flight, from its launch until teardown released the
-/// device. Only the engine's positive calls end it; the expiry is the liveness
-/// backstop for a caller that dies mid-launch or mid-stop (ADR-0007 §5.2).
-#[derive(Clone, Copy)]
-pub(super) struct Barrier {
-    phase: Phase,
-    expires_at: Option<Instant>,
-}
-
-impl Barrier {
-    fn launch(now: Instant) -> Self {
-        Self {
-            phase: Phase::Launch,
-            expires_at: Some(now + LAUNCH_RESERVATION_MAX),
-        }
-    }
-
-    fn teardown(now: Instant) -> Self {
-        Self {
-            phase: Phase::Teardown,
-            expires_at: Some(now + TEARDOWN_RESERVATION_MAX),
-        }
-    }
-
-    const fn session() -> Self {
-        Self {
-            phase: Phase::Session,
-            expires_at: None,
-        }
-    }
-}
-
 pub(super) struct Targets<S: MeterSidecar> {
     list: Vec<WireTarget>,
     captures: Vec<Capture<S>>,
@@ -237,9 +197,15 @@ impl<S: MeterSidecar> Targets<S> {
         !self.list.is_empty()
     }
 
-    /// The hydration snapshot for a late subscriber while targets are set.
+    /// The hydration snapshot for a late subscriber when no host carries it.
     pub(super) fn snapshot(&self) -> Option<Event> {
         self.last_event.clone()
+    }
+
+    /// Publish every state again, and hydrate nobody with what was published before.
+    pub(super) fn forget_published(&mut self) {
+        self.published = None;
+        self.last_event = None;
     }
 }
 
@@ -345,10 +311,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
             .retiring
             .extend(previous.into_iter().filter_map(|capture| capture.live));
         self.targets.captures = captures;
-        self.targets.published = None;
         // An `input_id` may now name another device: its cached reading must not
         // hydrate a subscriber that arrives after this change is acknowledged.
-        self.targets.last_event = None;
+        self.targets.forget_published();
     }
 
     /// Close what a list change dropped. Runs first in the tick, before any capture
@@ -367,13 +332,6 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.retire_sidecar(sidecar, live.backend, live.capture_target, now);
     }
 
-    /// Whether a capture must give its card up to a launching program: ALSA never
-    /// shares a capture handle, and an ALSA program cannot open a card a PipeWire
-    /// node is holding.
-    pub(super) const fn exclusive(&self, backend: AudioBackend) -> bool {
-        matches!(backend, AudioBackend::Alsa) || self.uses_exclusive_lease()
-    }
-
     pub(super) fn tick_targets(&mut self, registry: &DeviceRegistry, now: Instant) -> Vec<Event> {
         if !self.targets.is_active() {
             return Vec::new();
@@ -383,7 +341,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         let registry_lists_cards = self.backend == AudioBackend::Alsa;
         let mut captures = std::mem::take(&mut self.targets.captures);
         for capture in &mut captures {
-            if self.barrier.is_some() && self.exclusive(capture.backend) {
+            if self.barred(capture.backend) {
                 continue;
             }
             let candidates = match capture.backend {
@@ -564,17 +522,17 @@ impl<F: SidecarFactory> AudioMeter<F> {
         vec![event]
     }
 
-    /// Publish one program-tail level while a targets-mode session plays: the legacy
-    /// host that would carry it is retired while targets are set.
+    /// Publish one program-tail level of a session no host carries: it began under
+    /// targets, which retire the single-preference host, or without a sidecar at all.
     pub(super) fn publish_program_level(&mut self, level: AudioLevel, now: Instant) -> Vec<Event> {
-        let playing = self
-            .barrier
-            .is_some_and(|barrier| barrier.phase == Phase::Session);
         let throttled = self
             .targets
             .last_emit
             .is_some_and(|at| now.saturating_duration_since(at) < EMIT_INTERVAL);
-        if !playing || throttled || (level.rms_db.is_empty() && level.peak_db.is_empty()) {
+        if !self.program_is_playing()
+            || throttled
+            || (level.rms_db.is_empty() && level.peak_db.is_empty())
+        {
             return Vec::new();
         }
         let event = Event::audio_level(
@@ -588,17 +546,14 @@ impl<F: SidecarFactory> AudioMeter<F> {
         vec![event]
     }
 
-    /// A lease-taking launch begins: hold every capture that cannot share its card
-    /// off the device until teardown completes. A live, removed or quarantined one
-    /// each gets its bounded release; `Err` is the typed `audio.device_busy` when any
-    /// could not be confirmed, since a mix may open a card the mode does not name.
-    pub(super) fn raise_barrier(&mut self, now: Instant) -> Result<(), &'static str> {
-        self.barrier = Some(Barrier::launch(now));
-        self.targets.last_event = None;
-        self.close_exclusive_quarantine();
+    /// Give every capture the program in flight bars its bounded release, including one
+    /// a list change dropped and one whose earlier release is still quarantined.
+    pub(super) fn release_barred_captures(&mut self, now: Instant) {
+        self.targets.forget_published();
+        self.close_barred_quarantine();
         self.drain_retiring_targets(now);
         for index in 0..self.targets.captures.len() {
-            if !self.exclusive(self.targets.captures[index].backend) {
+            if !self.barred(self.targets.captures[index].backend) {
                 continue;
             }
             if let Some(live) = self.targets.captures[index].live.take() {
@@ -607,42 +562,6 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 capture.idle = Idle::Busy;
                 capture.reading = None;
             }
-        }
-        if !self.exclusive_release_outstanding() {
-            return Ok(());
-        }
-        self.lower_barrier();
-        Err(StartFailure::DeviceBusy.as_str())
-    }
-
-    /// The launch resolved: a program now playing keeps the barrier for its whole
-    /// session; a failed one returns every card to the idle meter.
-    pub(super) fn confirm_barrier(&mut self, started: bool) {
-        if started {
-            self.barrier = Some(Barrier::session());
-        } else {
-            self.lower_barrier();
-        }
-    }
-
-    pub(super) fn barrier_teardown(&mut self, now: Instant) {
-        self.barrier = Some(Barrier::teardown(now));
-    }
-
-    /// Teardown released the device (or the launch failed): captures re-acquire on
-    /// the next tick and every state is published again.
-    pub(super) fn lower_barrier(&mut self) {
-        self.barrier = None;
-        self.targets.published = None;
-        self.targets.last_event = None;
-    }
-
-    pub(super) fn expire_barrier(&mut self, now: Instant) {
-        if self
-            .barrier
-            .is_some_and(|barrier| barrier.expires_at.is_some_and(|at| now >= at))
-        {
-            self.lower_barrier();
         }
     }
 }

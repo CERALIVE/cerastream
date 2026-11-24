@@ -1727,7 +1727,7 @@ async fn idle_input_meter_targets_are_advertised_and_applied() {
     }
 }
 
-/// A level read before the targets changed is fenced for every existing subscriber; a
+/// A level published before the targets changed is fenced for every existing subscriber; a
 /// re-sent list, another topic and anything published later are not.
 #[tokio::test]
 async fn changed_meter_targets_fence_the_levels_already_queued() {

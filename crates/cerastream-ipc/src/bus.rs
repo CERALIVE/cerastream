@@ -130,9 +130,9 @@ impl EventBus {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Withhold every event already published on `topic` that a subscriber has not been
-    /// given yet. Call it under the lock that orders the topic's publications, so
-    /// nothing published before the change it marks lands after the fence.
+    /// Withhold every event already published on `topic` that the server has not yet
+    /// picked for a subscriber. Call it under the lock that orders the topic's
+    /// publications, so everything published before the change it marks is withheld.
     pub fn fence(&self, topic: EventTopic) {
         let index = topic_index(topic);
         let next = self.inner.seqs[index].load(Ordering::SeqCst);

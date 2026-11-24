@@ -6,15 +6,15 @@
 //! publishes.
 //!
 //! ALSA cannot share one capture handle, so that backend retains the acknowledged
-//! lease and whole-launch reservation. PipeWire can: its sidecar stays open while
+//! lease and a barrier over the whole session. PipeWire can: its sidecar stays open while
 //! the program captures concurrently, and only program-tail reporting is selected
 //! once the stream reaches PLAYING. Device delivery, preference, parking, and
 //! streaming attribution remain backend-independent signal-truth rules.
 
+mod barrier;
 mod demotion;
 pub(super) mod mode;
 mod quarantine;
-mod reservation;
 mod targets;
 
 use std::collections::BTreeSet;
@@ -28,10 +28,10 @@ use cerastream_core::preview::{
 use cerastream_core::sources::DeviceRegistry;
 use cerastream_ipc::events::Event;
 
+use self::barrier::Barrier;
 use self::demotion::Live;
 use self::mode::MeterMode;
 use self::quarantine::{Quarantine, ReleaseHealth};
-use self::reservation::Reservation;
 use super::meter_bridge::{drain_events, observation_to_event};
 use super::meter_select::{select_idle_candidates, MeterTarget, MeterTargetKind};
 
@@ -125,12 +125,6 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     /// The stable identity of [`Self::streaming_device`], re-resolved each tick from
     /// the same candidate list the idle meter uses.
     streaming_identity: Option<String>,
-    /// The ALSA card a stream launch has claimed, from the moment the handoff begins
-    /// until the launch succeeds or definitively fails. The idle meter must neither
-    /// hold nor reopen it meanwhile: releasing the sidecar is only half a handoff if
-    /// the very next reconcile is free to take the card straight back, and a launch
-    /// racing its own meter is exactly the `audio-device-unavailable` the board saw.
-    reserved: Option<Reservation>,
     /// The ADR-0007 §7 row the CURRENT stream sits on; `None` while none is in
     /// flight. Every lease-lifecycle call consults it, so the `none`/silence row
     /// performs no handoff and publishes no program-tail level (see [`mode`]).
@@ -146,8 +140,9 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     /// the single-preference selection above (see [`targets`]).
     targets: targets::Targets<F::Sidecar>,
     /// A lease-taking session in flight, from launch until teardown released the
-    /// device; the targets' captures stand aside meanwhile (see [`targets`]).
-    barrier: Option<targets::Barrier>,
+    /// device; every capture that cannot share its card stands aside meanwhile (see
+    /// [`barrier`]).
+    barrier: Option<Barrier>,
     /// Per-target consecutive-release-failure streaks and the backoff they
     /// trip; see [`quarantine`].
     release_health: ReleaseHealth,
@@ -177,7 +172,6 @@ impl<F: SidecarFactory> AudioMeter<F> {
             preferred: None,
             streaming_device: None,
             streaming_identity: None,
-            reserved: None,
             program_mode: None,
             concurrent_stream_active: false,
             quarantine: Vec::new(),
@@ -198,8 +192,6 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.retry_at = None;
         self.streaming_device = None;
         self.streaming_identity = None;
-        self.reserved = None;
-        self.program_mode = None;
         self.concurrent_stream_active = false;
         self.regroup_targets();
     }
@@ -279,7 +271,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if !self.program_takes_the_lease() {
             return Vec::new();
         }
-        if self.targets.is_active() && self.live.is_none() {
+        if self.live.is_none() {
             return self.publish_program_level(level, now);
         }
         self.with_host(|host| host.note_streaming_level(level, now))
@@ -295,7 +287,6 @@ impl<F: SidecarFactory> AudioMeter<F> {
 
     pub(crate) fn tick(&mut self, registry: &DeviceRegistry, now: Instant) -> Vec<Event> {
         self.poll_quarantine();
-        self.expire_reservation(now);
         self.expire_barrier(now);
         self.drain_retiring_targets(now);
         let mut candidates = select_idle_candidates(registry, self.backend);
@@ -312,12 +303,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
         let mut events = Vec::new();
         let engine_resolves_handoff = self.engine_resolves_handoff();
         if let Some(live) = self.live.as_mut() {
-            // While the engine holds a transition open, the ENGINE resolves the
-            // handoff, not a timer: the acquire timeout reopens the device the
-            // program is still opening, and the restore timeout parks the lease so
-            // the next reconcile reopens the device the program is still closing.
-            // Both ARE the race. The reservation's own expiry is the liveness
-            // backstop for a caller that never resolves it.
+            // The barrier's own expiry is the liveness backstop for a caller that
+            // never resolves the handoff.
             if !engine_resolves_handoff {
                 live.host.tick(now);
             }
@@ -340,18 +327,18 @@ impl<F: SidecarFactory> AudioMeter<F> {
             .and_then(|c| c.identity.clone());
     }
 
-    /// The stream is starting. ALSA reserves the card and releases the sidecar;
-    /// PipeWire performs neither because the two consumers may coexist. `Err` (typed
+    /// The stream is starting. ALSA bars and releases every capture; PipeWire leaves
+    /// its own alone because the two consumers may coexist. `Err` (typed
     /// `audio.device_busy`/`audio.start_failed`) means the caller must fail the
     /// start. `Ok` events are published by the caller.
     ///
-    /// The reservation is taken FIRST and on every path, including the one where the
-    /// meter holds no sidecar at all: ordering the handoff means the launch's card is
+    /// The barrier is raised FIRST and on every path, including the one where the
+    /// meter holds no sidecar at all: ordering the handoff means the cards are
     /// off-limits to the meter for the whole launch window, not merely closed once at
     /// the top of it.
     ///
     /// The `none`/silence row returns here immediately, having done nothing: it
-    /// opens no ALSA card, so there is no card to reserve and no reason to give up
+    /// opens no ALSA card, so there is nothing to bar and no reason to give up
     /// a healthy idle sidecar. Driving the handoff anyway put a stream with no real
     /// audio into the streaming-owner state — the defect this gate closes.
     pub(crate) fn begin_stream(
@@ -368,35 +355,25 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if !self.uses_exclusive_lease() {
             return Ok(Vec::new());
         }
-        self.reserve_launch(mode.alsa_device(), now);
         let streaming = self.streaming_identity.clone();
-        if self.live.is_none() {
-            return Ok(Vec::new());
-        }
-        let live_is_reserved = self
-            .live
-            .as_ref()
-            .is_some_and(|live| self.is_reserved(&live.device));
         let Some(live) = self.live.as_mut() else {
             return Ok(Vec::new());
         };
         let outcome = live.host.begin_stream_handoff(now);
         // The lease acked a release; the device layer is the one that has to agree.
         // Handing the program a card we still hold would turn our own handle into the
-        // operator's `audio-device-unavailable`, so an unreleased reservation fails
-        // the start closed instead of racing it.
-        let unreleased = outcome.is_ok() && live_is_reserved && live.host.holds_device();
+        // operator's `audio-device-unavailable`, so an unreleased sidecar fails the
+        // start closed instead of racing it.
+        let unreleased = outcome.is_ok() && live.host.holds_device();
         if unreleased {
             live.host.cancel_stream_handoff(now);
         }
         let events = drain_events(&mut live.host, streaming.as_deref());
         if let Err(failure) = outcome {
-            self.clear_reservation();
             self.lower_barrier();
             return Err(failure.as_str());
         }
         if unreleased {
-            self.clear_reservation();
             self.lower_barrier();
             return Err(StartFailure::DeviceBusy.as_str());
         }
@@ -412,7 +389,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             }
             return Vec::new();
         }
-        self.confirm_barrier(started);
+        self.confirm_barrier(started, now);
         if !self.uses_exclusive_lease() {
             self.concurrent_stream_active = started;
             if !started {
@@ -420,15 +397,10 @@ impl<F: SidecarFactory> AudioMeter<F> {
             }
             return self.with_host(|host| host.set_concurrent_streaming(started, now));
         }
-        if started {
-            self.promote_reservation_to_session();
-        } else {
-            self.clear_reservation();
-        }
         self.with_host(|host| host.confirm_stream_started(started, now))
     }
 
-    /// A stream stop began. ALSA keeps the card reserved until teardown confirms
+    /// A stream stop began. ALSA keeps every card barred until teardown confirms
     /// release; PipeWire immediately returns reporting to the still-open sidecar.
     pub(crate) fn stream_stopping(&mut self, now: Instant) -> Vec<Event> {
         if !self.program_takes_the_lease() {
@@ -439,11 +411,10 @@ impl<F: SidecarFactory> AudioMeter<F> {
             self.concurrent_stream_active = false;
             return self.with_host(|host| host.set_concurrent_streaming(false, now));
         }
-        self.reserve_teardown(now);
         self.with_host(|host| host.on_stream_stopping(now))
     }
 
-    /// The program pipeline released the device. ALSA drops the reservation and
+    /// The program pipeline released the device. ALSA drops the barrier and
     /// reacquires; PipeWire clears logical program routing without touching the sidecar.
     pub(crate) fn stream_released(&mut self, now: Instant) -> Vec<Event> {
         let metered = self.program_takes_the_lease();
@@ -455,7 +426,6 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.concurrent_stream_active = false;
         if self.targets.is_active() {
             // The sidecar must not reopen on a card a target is about to re-acquire.
-            self.clear_reservation();
             if let Some(live) = self.live.take() {
                 self.retire_closing(live, now);
             }
@@ -464,15 +434,15 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if !self.uses_exclusive_lease() {
             return self.with_host(|host| host.set_concurrent_streaming(false, now));
         }
-        self.clear_reservation();
         self.with_host(|host| host.on_stream_released(now))
     }
 
     /// The current hydration snapshot for a late `audio-level` subscriber, or
     /// `None` when no meter is configured (the server then sends no hydration).
     pub(crate) fn snapshot(&self) -> Option<Event> {
-        // Only a session that began before the targets still reports through the host.
-        if self.targets.is_active() && (self.live.is_none() || self.barrier.is_none()) {
+        // With targets set, only a session that began before them still reports
+        // through the host.
+        if self.live.is_none() || (self.targets.is_active() && self.barrier.is_none()) {
             return self.targets.snapshot();
         }
         self.live.as_ref().map(|live| {
@@ -511,20 +481,20 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 .any(|candidate| &candidate.capture_target == target)
         });
         self.prune_release_health(candidates);
+        // A program in flight owns the cards: nothing below opens, swaps or drops a
+        // sidecar under it.
+        if self.barred(self.backend) {
+            return;
+        }
         if self.retain_silent_pipewire_candidate(candidates, now) {
             return;
         }
         self.demote_untriggered_live(now);
         self.rearm_when_no_candidate_can_deliver(candidates, now);
 
-        // A reserved card is not a candidate: a launch owns it until it resolves.
         let target = candidates
             .iter()
-            .find(|c| !self.untriggered.contains(&c.device) && !self.is_reserved(&c.device));
-        let reserved_live = self
-            .live
-            .as_ref()
-            .is_some_and(|live| self.is_reserved(&live.device));
+            .find(|c| !self.untriggered.contains(&c.device));
         match (target, self.live.as_mut()) {
             (Some(t), Some(live)) if live.device == t.device => {
                 let target_changed = self.backend == AudioBackend::Pipewire
@@ -537,7 +507,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 // Already on the wanted device. A host that parked while the device
                 // was away takes the ADR's confirmation-gated re-entry rather than
                 // reporting a present device as unavailable forever.
-                if live.host.is_parked() && !reserved_live {
+                if live.host.is_parked() {
                     match self.backend {
                         AudioBackend::Alsa => live.host.on_device_returned(now),
                         // A PipeWire source proxy remains tied to the vanished node
@@ -568,14 +538,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// Realize the sidecar for `device` and wrap it in a host, opening it. On a
     /// build failure the meter stays absent (a parked meter would report a phantom
     /// device).
-    ///
-    /// Every meter-side capture open funnels through here, which is why the reservation
-    /// is enforced here too rather than only at the call sites: one future selection
-    /// path that forgets the check would silently restore the launch race.
     fn build_live(&mut self, target: &MeterTarget, now: Instant) -> Option<Live<F::Sidecar>> {
-        if self.is_reserved(&target.device) {
-            return None;
-        }
         // A target whose own release is still quarantined, or whose release has
         // failed enough times in a row to trip the backoff, is refused a fresh
         // sidecar entirely — this is what caps a permanently-errored node's cost
@@ -631,7 +594,7 @@ mod tests {
     use cerastream_core::{config::AudioBackend, preview::AudioLevel};
     use cerastream_ipc::events::MeterOwner as WireOwner;
 
-    use super::reservation::LAUNCH_RESERVATION_MAX;
+    use super::barrier::LAUNCH_BARRIER_MAX;
     use super::*;
 
     pub(super) const TICK: Duration = Duration::from_millis(200);
@@ -908,7 +871,7 @@ mod tests {
         /// The opens that asked for a stream pinned to its device.
         pub(super) pinned: Rc<RefCell<Vec<String>>>,
         pub(super) held: Held,
-        open_calls: Rc<Cell<usize>>,
+        pub(super) open_calls: Rc<Cell<usize>>,
         close_calls: Rc<Cell<usize>>,
         level_polls: Rc<Cell<usize>>,
         live_instances: Rc<Cell<usize>>,
@@ -1700,10 +1663,7 @@ mod tests {
                 (TICK * i).as_millis()
             );
         }
-        assert!(
-            opened.borrow().is_empty(),
-            "a reserved card is not a candidate, so it is never opened"
-        );
+        assert!(opened.borrow().is_empty(), "a barred card is never opened");
     }
 
     #[test]
@@ -1719,7 +1679,7 @@ mod tests {
 
         assert!(
             held.borrow().contains(DJI),
-            "a definitively failed launch lifts the reservation immediately"
+            "a definitively failed launch lifts the barrier immediately"
         );
     }
 
@@ -1747,8 +1707,8 @@ mod tests {
         );
     }
 
-    /// The reservation must not outlive a caller that dies mid-launch: a permanently
-    /// reserved card would be a permanently dead meter.
+    /// The barrier must not outlive a caller that dies mid-launch: a permanently barred
+    /// card would be a permanently dead meter.
     #[test]
     fn an_abandoned_launch_reservation_expires_and_the_meter_recovers() {
         let t0 = Instant::now();
@@ -1759,16 +1719,16 @@ mod tests {
         meter
             .begin_stream(&device_row(DJI), t0)
             .expect("no sidecar, nothing to release");
-        let before_expiry = (t0 + LAUNCH_RESERVATION_MAX)
+        let before_expiry = (t0 + LAUNCH_BARRIER_MAX)
             .checked_sub(TICK)
-            .expect("the launch reservation exceeds one test tick");
+            .expect("the launch backstop exceeds one test tick");
         meter.tick(&registry, before_expiry);
         assert!(
             !held.borrow().contains(DJI),
-            "still reserved right up to the backstop"
+            "still barred right up to the backstop"
         );
 
-        meter.tick(&registry, t0 + LAUNCH_RESERVATION_MAX);
+        meter.tick(&registry, t0 + LAUNCH_BARRIER_MAX);
         assert!(
             held.borrow().contains(DJI),
             "the backstop returns the card to the meter when no launch ever resolves"
@@ -1794,7 +1754,7 @@ mod tests {
 
         // A session that lasts longer than the launch backstop — which every real
         // one does.
-        let stop_at = t0 + LAUNCH_RESERVATION_MAX + Duration::from_secs(5);
+        let stop_at = t0 + LAUNCH_BARRIER_MAX + Duration::from_secs(5);
         let mut now = t0 + TICK;
         while now < stop_at {
             meter.tick(&registry, now);

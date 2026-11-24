@@ -121,17 +121,17 @@ impl Engine {
             let mut program_events = meter.note_streaming_level(level, now);
             events.append(&mut program_events);
         }
-        // Under the meter lock, so a reading of a replaced target never follows the
-        // acknowledgement of its replacement. The bus send does not block.
+        // Under the meter lock, so no reading of a replaced target is published after
+        // its replacement applied. The bus send does not block.
         for event in events {
             self.publish(event);
         }
     }
 
-    /// Enter the launch's ADR-0007 §7 meter row: for a device row, reserve the card
-    /// and release the idle audio sidecar; for the `none`/silence row, do neither.
-    /// `Ok` after the device is positively released and off-limits to the meter (the
-    /// program graph may now open it); `Err` is the typed
+    /// Enter the launch's ADR-0007 §7 meter row: for a row with audio, bar
+    /// and release the captures that cannot share their card; for the `none`/silence
+    /// row, do neither. `Ok` after each is positively released and off-limits to the
+    /// meter (the program graph may now open them); `Err` is the typed
     /// `audio.device_busy`/`audio.start_failed` code the start fails with.
     pub(super) fn audio_meter_begin_stream(&self, mode: &MeterMode) -> Result<(), &'static str> {
         let events = self.audio_meter.lock().begin_stream(mode, Instant::now())?;
@@ -181,8 +181,8 @@ impl Engine {
     ) -> SetMeterTargetsResult {
         let mut meter = self.audio_meter.lock();
         if meter.set_targets(&params.targets) {
-            // Levels are published under this lock, so none of the old targets' can be
-            // published after the fence.
+            // Levels are published under this lock, so every one published before this
+            // change is numbered below the fence.
             if let Some(bus) = self.bus.get() {
                 bus.fence(EventTopic::AudioLevel);
             }
