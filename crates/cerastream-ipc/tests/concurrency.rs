@@ -25,8 +25,9 @@ use cerastream_ipc::messages::{
     AppliedBitrate, BitrateRangeCaps, EncoderCaps, EventTopic, GetCapabilitiesResult,
     ListDevicesParams, ListDevicesResult, PlatformCaps, PreviewSessionParams, PreviewSessionResult,
     PreviewTier, PreviewTransport, ReloadConfigParams, ReloadConfigResult, SetBitrateParams,
-    SetBitrateResult, StartParams, StartResult, StopParams, StopResult, StreamState,
-    SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult,
+    SetBitrateResult, SetMeterTargetsParams, SetMeterTargetsResult, StartParams, StartResult,
+    StopParams, StopResult, StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
+    SwitchInputResult,
 };
 use cerastream_ipc::server::{bind_at, IpcServer};
 
@@ -440,6 +441,113 @@ async fn late_audio_level_subscriber_is_hydrated_with_a_snapshot() {
         "usb:19f7:0003:SN-A"
     );
     assert_eq!(hydration["params"]["rms_db"][0], -20.0);
+}
+
+/// An engine whose meter published one level of the old target just before the new
+/// targets applied: the reading is queued to every subscriber when the reply is made.
+struct RebindingEngine {
+    inner: NoopEngine,
+    bus: std::sync::OnceLock<EventBus>,
+}
+
+fn level(db: f64) -> Event {
+    Event::audio_level(cerastream_ipc::MeterOwner::Sidecar, None, &[db], &[db])
+}
+
+#[async_trait]
+impl EngineControl for RebindingEngine {
+    async fn start(&self, p: StartParams) -> Result<StartResult, EngineError> {
+        self.inner.start(p).await
+    }
+    async fn stop(&self, p: Option<StopParams>) -> Result<StopResult, EngineError> {
+        self.inner.stop(p).await
+    }
+    async fn reload_config(
+        &self,
+        p: ReloadConfigParams,
+    ) -> Result<ReloadConfigResult, EngineError> {
+        self.inner.reload_config(p).await
+    }
+    async fn set_bitrate(&self, p: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
+        self.inner.set_bitrate(p).await
+    }
+    async fn switch_input(&self, p: SwitchInputParams) -> Result<SwitchInputResult, EngineError> {
+        self.inner.switch_input(p).await
+    }
+    async fn switch_audio(&self, p: SwitchAudioParams) -> Result<SwitchAudioResult, EngineError> {
+        self.inner.switch_audio(p).await
+    }
+    async fn list_devices(
+        &self,
+        p: Option<ListDevicesParams>,
+    ) -> Result<ListDevicesResult, EngineError> {
+        self.inner.list_devices(p).await
+    }
+    async fn preview_session(
+        &self,
+        p: PreviewSessionParams,
+    ) -> Result<PreviewSessionResult, EngineError> {
+        self.inner.preview_session(p).await
+    }
+    async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError> {
+        self.inner.get_capabilities().await
+    }
+    async fn set_meter_targets(
+        &self,
+        p: SetMeterTargetsParams,
+    ) -> Result<SetMeterTargetsResult, EngineError> {
+        let bus = self.bus.get().expect("the server's bus");
+        bus.publish(status_event(true));
+        bus.publish(level(-11.0));
+        bus.fence(EventTopic::AudioLevel);
+        Ok(SetMeterTargetsResult { targets: p.targets })
+    }
+}
+
+/// The current-thread runtime makes the order exact: no connection task can run between
+/// the old level's publication and the reply, so the level is queued on both.
+#[tokio::test(flavor = "current_thread")]
+async fn no_level_queued_before_a_rebind_follows_its_reply() {
+    let path = unique_socket_path();
+    let engine = Arc::new(RebindingEngine {
+        inner: NoopEngine,
+        bus: std::sync::OnceLock::new(),
+    });
+    let server = IpcServer::with_default_handshake(engine.clone());
+    let bus = server.event_bus();
+    engine.bus.set(bus.clone()).expect("set once");
+    let listener = bind_at(&path).expect("bind control socket");
+    tokio::spawn(server.serve(listener));
+    let mut rebinding = Client::connect(&path).await;
+    let mut watching = Client::connect(&path).await;
+    for client in [&mut rebinding, &mut watching] {
+        client.hello().await;
+        client.subscribe().await;
+    }
+
+    rebinding
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 7, "method": "set-meter-targets",
+            "params": { "targets": [{ "input_id": "x", "device": "hw:CARD=B" }] }
+        }))
+        .await;
+    let reply = rebinding.recv().await.expect("reply");
+    assert_eq!(reply["id"], 7, "{reply}");
+    assert_eq!(reply["result"]["targets"][0]["device"], "hw:CARD=B");
+    bus.publish(level(-22.0));
+
+    for (who, client) in [("rebinding", &mut rebinding), ("watching", &mut watching)] {
+        let status = client.recv().await.expect("the queued status");
+        assert_eq!(
+            status["params"]["type"], "status",
+            "{who}: other topics stay"
+        );
+        let next = client.recv().await.expect("a level");
+        assert_eq!(
+            next["params"]["rms_db"][0], -22.0,
+            "{who}: the old target's queued level must not follow the reply: {next}"
+        );
+    }
 }
 
 /// A minimal valid `start` payload (the dispatch guard rejects a zero port or an

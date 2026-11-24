@@ -174,6 +174,10 @@ export interface CerastreamClient {
 	 * an engine older than schema 0.27.0 has no such method and answers
 	 * `cerastream.protocol.method_not_found`; one at schema 0.27.0 or later without the
 	 * token answers `cerastream.internal` (not supported).
+	 *
+	 * On this connection, treat a level received before the reply as the previous
+	 * targets'; none read before the change follows the reply. On another connection a
+	 * level already being written when the change applied may still arrive.
 	 */
 	setMeterTargets(params: SetMeterTargetsParams): Promise<SetMeterTargetsResult>;
 

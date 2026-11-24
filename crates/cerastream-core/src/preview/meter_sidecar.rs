@@ -74,11 +74,15 @@ pub fn build_meter_sidecar_spec_with_backend(backend: AudioBackend, device: &str
     g
 }
 
-/// Stream properties that keep a PipeWire stream on its `target.object`. WirePlumber
-/// (0.5.8 and 0.5.19, `linking/find-defined-target.lua`) otherwise links it to the
-/// default source when the target is missing, or wherever metadata moves it.
-/// `node.dont-reconnect` is left out on purpose: 0.5.8 `linking/prepare-link.lua` then
-/// leaves a relinkable stream unlinked without an error, even on its own target.
+/// Stream properties that keep a PipeWire stream on its `target.object`. In WirePlumber
+/// 0.5.8 (the image's) and 0.5.19, `linking/find-defined-target.lua` otherwise lets a
+/// missing target fall through to the default source, and lets metadata replace the
+/// target; with these, a missing target is an error and the stream is destroyed.
+/// `node.dont-reconnect` is not ours to set or omit: `pipewiresrc` 1.4.2 (the image's)
+/// always connects with `PW_STREAM_FLAG_DONT_RECONNECT`, which `pw_stream` turns into
+/// that property. With it, 0.5.8 `linking/prepare-link.lua` never links a handled stream
+/// again and reports nothing, so if the target is back before the policy looks, the
+/// stream stays silent until the meter re-realizes it.
 const PINNED_STREAM_PROPERTIES: &str =
     ",node.dont-fallback=(string)true,node.dont-move=(string)true";
 
@@ -159,6 +163,9 @@ mod live {
         /// A release overran [`RELEASE_TIMEOUT`] and its worker is still running;
         /// the retained receiver is the only way to learn the outcome.
         ReleaseInFlight(std::sync::mpsc::Receiver<bool>),
+        /// A release ended without reaching NULL: it failed, or its worker was lost.
+        /// Nothing is in flight, and nothing says the device was let go either.
+        Unconfirmed,
     }
 
     /// A realized `alsasrc → level → fakesink` sidecar. Implements [`MeterSidecar`]:
@@ -170,9 +177,13 @@ mod live {
     pub struct MeterSidecarPipeline {
         realized: RealizedGraph,
         device: String,
+        release: ReleaseWorker,
         state: SidecarState,
         drain: BusDrain,
     }
+
+    /// Starts driving a pipeline to NULL and returns where the outcome will arrive.
+    type ReleaseWorker = fn(&gst::Pipeline) -> std::sync::mpsc::Receiver<bool>;
 
     impl MeterSidecarPipeline {
         /// Realize the sidecar for `device` (`hw:CARD=…`) WITHOUT starting it.
@@ -207,8 +218,25 @@ mod live {
         }
 
         fn realize_spec(spec: &GraphSpec, device: &str) -> Result<Self, GraphError> {
+            Self::realize_with_release_for_test(spec, device, Self::spawn_release)
+        }
+
+        /// Realize `spec` with a scripted release outcome. Exposed as
+        /// `#[doc(hidden)] pub` (rather than `#[cfg(test)]`) so the engine's tests, a
+        /// separate crate, can drive a real pipeline whose release never confirms.
+        /// Not part of any supported public API.
+        ///
+        /// # Errors
+        /// Propagates [`GraphError`] from realization.
+        #[doc(hidden)]
+        pub fn realize_with_release_for_test(
+            spec: &GraphSpec,
+            device: &str,
+            release: fn(&gst::Pipeline) -> std::sync::mpsc::Receiver<bool>,
+        ) -> Result<Self, GraphError> {
             Ok(Self {
                 realized: RealizedGraph::realize(spec)?,
+                release,
                 device: device.to_string(),
                 state: SidecarState::Closed,
                 drain: BusDrain::default(),
@@ -340,24 +368,44 @@ mod live {
         /// caller that must never block on a NULL transition inline — see there for
         /// why that caller cannot simply call `close()`).
         fn release_within(&mut self, budget: std::time::Duration) -> bool {
-            let rx = match std::mem::replace(&mut self.state, SidecarState::Closed) {
+            if self.verify_unconfirmed() {
+                return true;
+            }
+            let rx = match std::mem::replace(&mut self.state, SidecarState::Unconfirmed) {
                 // At NULL already: there is nothing to transition, and spawning a
                 // redundant one is the overlap this method exists to avoid.
-                SidecarState::Closed => return true,
+                SidecarState::Closed => {
+                    self.state = SidecarState::Closed;
+                    return true;
+                }
                 SidecarState::ReleaseInFlight(rx) => rx,
-                SidecarState::Open => Self::spawn_release(self.realized.pipeline()),
+                // An unconfirmed release left no worker behind, so a new attempt
+                // overlaps nothing.
+                SidecarState::Open | SidecarState::Unconfirmed => {
+                    (self.release)(self.realized.pipeline())
+                }
             };
             let (reached, state) = resolve_release(rx, budget);
             self.state = state;
-            reached
+            reached || self.verify_unconfirmed()
+        }
+
+        /// Whether a release that ended unconfirmed is now verified at NULL, the only
+        /// thing that lifts its fence. Never consulted while a worker is running.
+        fn verify_unconfirmed(&mut self) -> bool {
+            let verified = matches!(self.state, SidecarState::Unconfirmed)
+                && at_null(self.realized.pipeline());
+            if verified {
+                self.state = SidecarState::Closed;
+            }
+            verified
         }
 
         fn spawn_release(pipeline: &gst::Pipeline) -> std::sync::mpsc::Receiver<bool> {
             let pipeline = pipeline.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let reached = pipeline.set_state(gst::State::Null).is_ok()
-                    && pipeline.current_state() == gst::State::Null;
+                let reached = pipeline.set_state(gst::State::Null).is_ok() && at_null(&pipeline);
                 let _ = tx.send(reached);
             });
             rx
@@ -382,20 +430,33 @@ mod live {
     /// Split out of [`MeterSidecarPipeline::release_bounded`] so the overlap rule
     /// is testable without a pipeline that really hangs: a timeout must RETAIN the
     /// receiver (so the next call resumes this transition rather than starting a
-    /// second one), and every terminal answer — reached, did-not-reach, or a
-    /// worker that vanished — must land on `Closed` so the sidecar is never stuck
-    /// waiting on a release that can no longer complete.
+    /// second one). Only a release that reached NULL is `Closed`: one that did not, or
+    /// whose worker vanished, is `Unconfirmed`, which waits on nothing and acknowledges
+    /// nothing.
     fn resolve_release(
         rx: std::sync::mpsc::Receiver<bool>,
         budget: std::time::Duration,
     ) -> (bool, SidecarState) {
         match rx.recv_timeout(budget) {
-            Ok(reached) => (reached, SidecarState::Closed),
+            Ok(true) => (true, SidecarState::Closed),
+            Ok(false) => (false, SidecarState::Unconfirmed),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 (false, SidecarState::ReleaseInFlight(rx))
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (false, SidecarState::Closed),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                (false, SidecarState::Unconfirmed)
+            }
         }
+    }
+
+    /// Whether the pipeline AND every element in it is at NULL. The bin's own state does
+    /// not prove that its capture source let the device go.
+    fn at_null(pipeline: &gst::Pipeline) -> bool {
+        pipeline.current_state() == gst::State::Null
+            && pipeline
+                .iterate_recurse()
+                .into_iter()
+                .all(|element| element.is_ok_and(|e| e.current_state() == gst::State::Null))
     }
 
     impl MeterSidecar for MeterSidecarPipeline {
@@ -447,6 +508,10 @@ mod live {
             matches!(self.state, SidecarState::Open)
         }
 
+        fn may_hold_device(&self) -> bool {
+            !matches!(self.state, SidecarState::Closed)
+        }
+
         fn take_device_error(&mut self) -> bool {
             self.take_error()
         }
@@ -464,6 +529,8 @@ mod live {
 
         use super::*;
         use crate::graph::spec::ElementSpec;
+        use crate::preview::audio_lease::StartFailure;
+        use crate::preview::audio_meter::AudioMeterHost;
 
         /// Enough `audiotestsrc` buffers (1024 samples @ 44.1 kHz ⇒ ~23 ms each) to
         /// cross the `level` element's 100 ms post interval many times over.
@@ -504,12 +571,7 @@ mod live {
             }
             let mut spec = build_meter_sidecar_spec("unused");
             spec.elements[0] = src;
-            Some(MeterSidecarPipeline {
-                realized: RealizedGraph::realize(&spec).ok()?,
-                device: device.to_string(),
-                state: SidecarState::Closed,
-                drain: BusDrain::default(),
-            })
+            MeterSidecarPipeline::realize_spec(&spec, device).ok()
         }
 
         /// The properties must reach `pipewiresrc` as the string fields it copies onto
@@ -696,14 +758,124 @@ mod live {
         }
 
         /// A worker that vanished without answering must not strand the sidecar in
-        /// `ReleaseInFlight` forever — there is no longer anything to resume.
+        /// `ReleaseInFlight` forever — there is no longer anything to resume — and it
+        /// must not read as released either.
         #[test]
-        fn a_release_worker_that_disappears_lands_closed_rather_than_in_flight() {
+        fn a_release_worker_that_disappears_is_unconfirmed_rather_than_in_flight() {
             let (tx, rx) = std::sync::mpsc::channel::<bool>();
             drop(tx);
             let (reached, state) = resolve_release(rx, Duration::from_secs(5));
             assert!(!reached);
-            assert!(matches!(state, SidecarState::Closed));
+            assert!(matches!(state, SidecarState::Unconfirmed));
+        }
+
+        /// The two ways a release can end without a positive acknowledgement.
+        fn reports_failure(_: &gst::Pipeline) -> std::sync::mpsc::Receiver<bool> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(false).expect("the receiver is alive");
+            rx
+        }
+
+        fn vanishes(_: &gst::Pipeline) -> std::sync::mpsc::Receiver<bool> {
+            std::sync::mpsc::channel().1
+        }
+
+        const UNCONFIRMED: [(&str, ReleaseWorker); 2] =
+            [("reports false", reports_failure), ("is lost", vanishes)];
+
+        /// A live, playing tone whose release ends as `release` scripts it.
+        fn unconfirmed_tone(release: ReleaseWorker) -> Option<MeterSidecarPipeline> {
+            let mut sidecar = sidecar_with(
+                ElementSpec::new("audiotestsrc").prop("is-live", "true"),
+                "audiotestsrc",
+            )?;
+            assert!(sidecar.open());
+            sidecar.release = release;
+            Some(sidecar)
+        }
+
+        #[test]
+        fn an_unconfirmed_release_stays_fenced_until_null_is_verified() {
+            for (outcome, release) in UNCONFIRMED {
+                let Some(mut sidecar) = unconfirmed_tone(release) else {
+                    return;
+                };
+                for attempt in 0..2 {
+                    assert!(!sidecar.close(), "{outcome}: close {attempt}");
+                    assert!(!sidecar.poll_release(), "{outcome}: poll {attempt}");
+                }
+                assert!(!sidecar.open(), "{outcome}: never reopened unreleased");
+                assert!(!sidecar.is_open(), "{outcome}");
+                assert!(sidecar.may_hold_device(), "{outcome}: may still hold it");
+
+                sidecar
+                    .pipeline()
+                    .set_state(gst::State::Null)
+                    .expect("the pipeline reaches NULL");
+                assert!(sidecar.poll_release(), "{outcome}: NULL is verified");
+                assert!(!sidecar.may_hold_device(), "{outcome}");
+            }
+        }
+
+        #[test]
+        fn a_host_refuses_every_start_until_its_unconfirmed_release_is_verified() {
+            for (outcome, release) in UNCONFIRMED {
+                let Some(sidecar) = unconfirmed_tone(release) else {
+                    return;
+                };
+                let pipeline = sidecar.pipeline().clone();
+                let mut host = AudioMeterHost::new(sidecar, None);
+                let now = Instant::now();
+                for attempt in 0..3 {
+                    assert_eq!(
+                        host.begin_stream_handoff(now).err(),
+                        Some(StartFailure::DeviceBusy),
+                        "{outcome}: start {attempt}"
+                    );
+                    host.confirm_stream_started(false, now);
+                }
+
+                pipeline
+                    .set_state(gst::State::Null)
+                    .expect("the pipeline reaches NULL");
+                assert!(host.begin_stream_handoff(now).is_ok(), "{outcome}");
+            }
+        }
+
+        /// With the SHIPPED release worker: a bin reaches NULL without a child whose state
+        /// is locked, so the bin's own state never proves that the source let go.
+        #[test]
+        fn a_release_is_not_confirmed_while_the_capture_source_is_above_null() {
+            let Some(mut sidecar) = sidecar_with(
+                ElementSpec::new("audiotestsrc")
+                    .with_name(super::super::names::SRC)
+                    .prop("is-live", "true"),
+                "audiotestsrc",
+            ) else {
+                return;
+            };
+            assert!(sidecar.open());
+            let source = sidecar
+                .pipeline()
+                .by_name(super::super::names::SRC)
+                .expect("the capture source");
+            source.set_locked_state(true);
+
+            let acknowledged = sidecar.close();
+            let polled = sidecar.poll_release();
+            let held = source.current_state();
+            let bin = sidecar.pipeline().current_state();
+            source.set_locked_state(false);
+            source.set_state(gst::State::Null).expect("NULL");
+
+            assert_eq!(bin, gst::State::Null, "the bin itself reached NULL");
+            assert_ne!(held, gst::State::Null, "its source did not");
+            assert!(
+                !acknowledged,
+                "the bounded release is not an acknowledgement"
+            );
+            assert!(!polled, "nor is the next poll");
+            assert!(sidecar.close(), "verified once every element is at NULL");
         }
 
         /// The rule through the public surface: while a release is outstanding the

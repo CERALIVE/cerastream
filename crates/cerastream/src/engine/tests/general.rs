@@ -1727,6 +1727,52 @@ async fn idle_input_meter_targets_are_advertised_and_applied() {
     }
 }
 
+/// A level read before the targets changed is fenced for every existing subscriber; a
+/// re-sent list, another topic and anything published later are not.
+#[tokio::test]
+async fn changed_meter_targets_fence_the_levels_already_queued() {
+    use cerastream_ipc::events::MeterOwner as Owner;
+    use cerastream_ipc::messages::{MeterTarget, SetMeterTargetsParams};
+
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let bus = EventBus::new();
+    engine.set_bus(bus.clone());
+    let mut events = bus.subscribe();
+    let level = || Event::audio_level(Owner::Sidecar, None, &[-11.0], &[-11.0]);
+    let targets = |device: &str| SetMeterTargetsParams {
+        targets: vec![MeterTarget {
+            input_id: "x".to_string(),
+            device: device.to_string(),
+            backend: None,
+        }],
+    };
+
+    for (device, fenced) in [
+        ("hw:CARD=CerastreamNoSuchA", true),
+        ("hw:CARD=CerastreamNoSuchA", false),
+        ("hw:CARD=CerastreamNoSuchB", true),
+    ] {
+        bus.publish(Event::Bitrate {
+            seq: 0,
+            current_bitrate: 1,
+            max_bitrate: 2,
+        });
+        bus.publish(level());
+        engine
+            .set_meter_targets(targets(device))
+            .await
+            .expect("set-meter-targets");
+        bus.publish(level());
+        let other = events.recv().await.expect("bitrate");
+        let old = events.recv().await.expect("the old level");
+        let new = events.recv().await.expect("the new level");
+
+        assert!(!bus.is_fenced(&other), "{device}: another topic");
+        assert_eq!(bus.is_fenced(&old), fenced, "{device}: the queued level");
+        assert!(!bus.is_fenced(&new), "{device}: a later level");
+    }
+}
+
 fn preview_encoder_factory(video: VideoCodec, platform: PlatformProfile) -> String {
     let base = graph::build(
         platform,

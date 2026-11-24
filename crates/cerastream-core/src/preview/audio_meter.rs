@@ -197,7 +197,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     /// sidecar acked but did not perform would hand out a device we still hold.
     #[must_use]
     pub fn holds_device(&self) -> bool {
-        self.sidecar.is_open()
+        self.sidecar.may_hold_device()
     }
 
     /// Take ownership of the sidecar, discarding the rest of the host. For a
@@ -231,6 +231,11 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     /// (state `Acquiring`, the program may now start), or `Err` typed
     /// [`StartFailure::DeviceBusy`] when the release could not be confirmed.
     pub fn begin_stream_handoff(&mut self, now: Instant) -> HandoffResult {
+        // A parked host starts with no release step (§4), so its sidecar must already
+        // have released, or do so now within its bound.
+        if self.is_parked() && self.sidecar.may_hold_device() && !self.sidecar.close() {
+            return Err(StartFailure::DeviceBusy);
+        }
         self.on_stream_starting(now);
         self.complete_stream_handoff(now)
     }

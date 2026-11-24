@@ -32,6 +32,11 @@ pub trait MeterSidecar {
     fn poll_level(&mut self) -> Option<AudioLevel>;
     /// Whether this sidecar currently holds the handle.
     fn is_open(&self) -> bool;
+    /// Whether this sidecar could still hold the handle: open, or closed without a
+    /// confirmed release.
+    fn may_hold_device(&self) -> bool {
+        self.is_open()
+    }
     /// Whether the sidecar reported a fatal device error since the last call
     /// (draining it). An `alsasrc` whose device node is removed posts an ERROR on
     /// its own bus, so this is the in-band "the device is gone" signal — it arrives

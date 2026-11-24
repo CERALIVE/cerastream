@@ -1269,7 +1269,10 @@ keeps the event or reply.
   schema version), not on the error code: an engine older than schema 0.27.0 has
   no such method and answers `cerastream.protocol.method_not_found`; one at
   schema 0.27.0 or later without the token answers `cerastream.internal` (not
-  supported).
+  supported). Replies and events on one connection are ordered: a level received
+  before the reply is the previous targets', and no level read before the change
+  follows it. On another connection a level whose write had begun when the change
+  applied may still arrive. Withheld levels leave a gap in the topic's `seq`.
 - `audio-level.input_states` lists every meter target with a `state`:
   `level`, `quiet`, `muted`, `no_signal`, `absent`, `busy`, `unsupported` or
   `stale` (`METER_INPUT_STATES`). `inputs` keeps its exact shape and lists only

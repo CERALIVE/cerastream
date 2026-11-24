@@ -309,10 +309,12 @@ const fn unavailable_reason(state: MeterInputState) -> MeterUnavailableReason {
 impl<F: SidecarFactory> AudioMeter<F> {
     /// Replace the idle meter targets (`set-meter-targets`). A capture still named
     /// keeps its open handle; the rest close on the next tick. An empty list returns
-    /// the meter to the single preference.
-    pub(crate) fn set_targets(&mut self, targets: &[WireTarget]) {
+    /// the meter to the single preference. `true` when the list changed.
+    pub(crate) fn set_targets(&mut self, targets: &[WireTarget]) -> bool {
+        let changed = self.targets.list != targets;
         self.targets.list = targets.to_vec();
         self.regroup_targets();
+        changed
     }
 
     /// Recompute the captures from the list and the engine backend, reusing every

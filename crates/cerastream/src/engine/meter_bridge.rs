@@ -16,7 +16,7 @@ use cerastream_core::preview::{
 use cerastream_ipc::events::{
     Event, MeterOwner as WireOwner, MeterUnavailableReason as WireReason,
 };
-use cerastream_ipc::messages::{SetMeterTargetsParams, SetMeterTargetsResult};
+use cerastream_ipc::messages::{EventTopic, SetMeterTargetsParams, SetMeterTargetsResult};
 
 use super::audio_meter::mode::MeterMode;
 pub(crate) use super::audio_mix::levels::StreamingLevelTap;
@@ -179,7 +179,15 @@ impl Engine {
         &self,
         params: SetMeterTargetsParams,
     ) -> SetMeterTargetsResult {
-        self.audio_meter.lock().set_targets(&params.targets);
+        let mut meter = self.audio_meter.lock();
+        if meter.set_targets(&params.targets) {
+            // Levels are published under this lock, so none of the old targets' can be
+            // published after the fence.
+            if let Some(bus) = self.bus.get() {
+                bus.fence(EventTopic::AudioLevel);
+            }
+        }
+        drop(meter);
         SetMeterTargetsResult {
             targets: params.targets,
         }

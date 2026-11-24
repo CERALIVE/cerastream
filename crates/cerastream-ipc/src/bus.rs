@@ -29,6 +29,8 @@ pub const DEFAULT_BUS_CAPACITY: usize = 1024;
 struct Inner {
     sender: broadcast::Sender<Arc<EventEnvelope>>,
     seqs: [AtomicU64; EventTopic::ALL.len()],
+    /// Per topic, the first `seq` a subscriber may still be given; see [`EventBus::fence`].
+    floors: [AtomicU64; EventTopic::ALL.len()],
     lifecycle: Mutex<Option<Lifecycle>>,
 }
 
@@ -67,6 +69,7 @@ impl EventBus {
             inner: Arc::new(Inner {
                 sender,
                 seqs: std::array::from_fn(|_| AtomicU64::new(0)),
+                floors: std::array::from_fn(|_| AtomicU64::new(0)),
                 lifecycle: Mutex::new(None),
             }),
         }
@@ -125,6 +128,22 @@ impl EventBus {
             .lifecycle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Withhold every event already published on `topic` that a subscriber has not been
+    /// given yet. Call it under the lock that orders the topic's publications, so
+    /// nothing published before the change it marks lands after the fence.
+    pub fn fence(&self, topic: EventTopic) {
+        let index = topic_index(topic);
+        let next = self.inner.seqs[index].load(Ordering::SeqCst);
+        self.inner.floors[index].store(next, Ordering::SeqCst);
+    }
+
+    /// Whether `event` was published before its topic's latest [`Self::fence`].
+    #[must_use]
+    pub fn is_fenced(&self, event: &EventEnvelope) -> bool {
+        let floor = &self.inner.floors[topic_index(event.params.topic())];
+        event.params.seq() < floor.load(Ordering::SeqCst)
     }
 
     /// Current number of active subscribers.

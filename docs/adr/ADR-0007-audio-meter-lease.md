@@ -671,17 +671,30 @@ running engine advertises `audio-idle-input-meters`.
   PipeWire engine whose registry lists PipeWire nodes only, the ALSA card opened
   directly (HDMI-IN with no node). Anything else is `absent`. `embedded` and
   `silence` are not local captures and read `unsupported`; a network source's own
-  sound gets no idle target. `target.object` alone does not pin a PipeWire stream:
-  WirePlumber links it to the default source when the target is missing. A target's
-  stream therefore sets `node.dont-fallback` and `node.dont-move`, so a lost target is
-  an error, never another card. `node.dont-reconnect` is left out: in 0.5.8 (the
-  image's version) it leaves an already handled stream unlinked without an error, even
-  when its own target returns. The single-preference and program streams are
-  unchanged. This is read from the WirePlumber 0.5.8 and 0.5.19 policy sources and
-  pinned by unit tests; no board or live session manager has exercised it.
+  sound gets no idle target.
+- **The PipeWire stream is pinned too.** `target.object` alone is not a pin: when it is
+  missing, WirePlumber falls through to the default source, and metadata may replace it.
+  A target's stream sets `node.dont-fallback`, which makes a missing target an error that
+  destroys the stream, and `node.dont-move`, which makes the policy ignore metadata.
+  `node.dont-reconnect` is set as well, but not by us: `pipewiresrc` 1.4.2 (the image's)
+  always connects with `PW_STREAM_FLAG_DONT_RECONNECT`, on every stream, program and
+  single preference included. Under WirePlumber 0.5.8 (the image's) a stream that was
+  already handled is then never linked again and gets no error, so a target that is back
+  before the policy looks leaves the stream silent: it reads `no_signal`, and its one
+  fresh realization (§5.1) opens a new stream. The single-preference and program streams get no
+  new property. Source-proven from WirePlumber 0.5.8 and 0.5.19 and PipeWire 1.4.2;
+  the properties are unit-tested, one test reading them back from a real `pipewiresrc`.
+  Nothing here is board-observed, and no live session manager has exercised it.
 - **A rebound id never replays its old device.** Changing the list or the backend drops
-  the hydration snapshot, and readings are published under the meter lock, so after
-  `set-meter-targets` is acknowledged a subscriber sees only the new device or nothing.
+  the hydration snapshot. Changing the list also fences the `audio-level` events already
+  queued to existing subscribers: readings are published, and the fence is set, under the
+  meter lock, and the server withholds a fenced event. So on the connection that sent
+  `set-meter-targets`, a level before the reply is the previous targets' and none read
+  before the change follows the reply. On another connection no such level is picked for
+  delivery once the change applied; one whose write had already begun can still arrive,
+  and only that connection's own order relates to it. A withheld event leaves a gap in
+  the topic's `seq`, as a lagged subscriber already sees. Re-sending the same list fences
+  nothing.
 - **States are delivery truth.** `level`, or `quiet` when every channel peaks under
   -60 dBFS (the empty bar of the operator's meter), needs a sample inside the §10
   window (2 s) of the current owner window. An open capture with no sample yet is
@@ -704,7 +717,10 @@ running engine advertises `audio-idle-input-meters`.
   already removed and one whose earlier release is still quarantined. An unconfirmed
   release fails the start with `audio.device_busy`, because the barrier cannot know
   every card a mix opens; a release that never finishes refuses every lease-taking
-  start until it does. This covers §10-§13's own sidecar too. None is reopened before `stream_released` or a failed launch;
+  start until it does. This covers §10-§13's own sidecar too, also when its host is
+  parked, where §4 takes no release step. A release that reports failure, or whose
+  worker is lost, is not an acknowledgement: it stays fenced until the pipeline and
+  every element in it are verified at NULL, and each later attempt retries it. None is reopened before `stream_released` or a failed launch;
   the §5.2 backstops (30 s launch, 30 s teardown) bound a caller that dies
   mid-transition. A PipeWire capture under a PipeWire program keeps running beside
   the program.

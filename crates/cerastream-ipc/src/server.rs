@@ -232,6 +232,7 @@ impl IpcServer {
                     match event {
                         Some(Ok(envelope)) => {
                             if subscription.accepts(&envelope)
+                                && !self.bus.is_fenced(&envelope)
                                 && subscription.write_event(&mut write, &envelope).await.is_err()
                             {
                                 info!("write failed pushing event (peer gone); closing connection");

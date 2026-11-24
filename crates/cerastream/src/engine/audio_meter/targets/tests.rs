@@ -23,6 +23,7 @@ use super::super::{AudioMeter, SidecarFactory};
 
 mod hydration;
 mod lease;
+mod release;
 
 const USB: &str = "hw:CARD=usbaudio";
 const MINI: &str = "hw:CARD=MINI";
