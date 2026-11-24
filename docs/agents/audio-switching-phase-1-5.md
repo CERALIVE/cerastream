@@ -70,15 +70,21 @@ and operator intent for rebuilds and reconnects.
 `input_id` re-binds that running leg to another device or to `silence` without
 rebuilding the mux or the other legs. `engine/audio_mix/rebind.rs` opens the new
 capture off the engine lock, relinks the leg at an IDLE point of its old capture
-(never holding the graph lock across that wait) and releases a capture no leg reads.
-The reply waits for the leg's last old sample to pass each of its encoder inputs and
-the pipeline clock, bounded by the delays and queues; past that bound the remaining
-old samples are dropped. Legs on one device share one capture
+(never holding the graph lock across that wait) and releases a capture no leg reads,
+state-locked so the pipeline cannot restart it on its way out.
+The reply waits for the audio the leg already sent to pass each of its encoder
+inputs and the pipeline clock, bounded by the delays and queues. If that cannot be
+shown within the bound the request is refused with `audio-mix-drain-timeout` and the
+leg is put back on its previous capture at once, without an idle point (behind a
+stalled encoder none may come). Legs on one device share one capture
 (`engine/audio_mix/graph.rs`): on a track both feed, the leg whose `input_id` is the
 device (else the first) feeds it, and the others are muted on that mixer pad. The
 binding is kept in the saved params for rebuilds and reconnects. The mix actuator
 follows live captures by serial, so it never reopens a released one or re-selects a
-re-bound leg.
+re-bound leg. A joining capture is gated on its own tee pad until the overlapping
+mutes are armed, so no buffer reaches two feeds of one track and the capture's owner
+never waits. The program meter names the first leg's current card, and no card while
+its previous audio drains or it has none.
 
 The bus routes `a_in_level_<i>` readings by configured input id and keeps
 `program_level` exclusively for Track 1. At the existing meter cadence,

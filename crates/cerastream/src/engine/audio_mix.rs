@@ -48,6 +48,9 @@ pub(super) struct ProgramAudioMix {
     backend: AudioBackend,
     /// One re-bind at a time, in request order.
     rebinding: Arc<tokio::sync::Mutex<()>>,
+    /// Signals that a saved re-bind starts draining its previous audio.
+    #[cfg(test)]
+    pub draining: Arc<tokio::sync::Notify>,
 }
 
 impl ProgramAudioMix {
@@ -61,6 +64,27 @@ impl ProgramAudioMix {
             .collect();
         branches.sort_by_key(|(serial, _)| *serial);
         branches
+    }
+
+    /// The card behind the first leg, unless its previous audio is still draining or it
+    /// carries no card.
+    pub(super) fn primary_device(&self) -> Option<String> {
+        let graph = self.graph.lock();
+        let leg = graph.legs.first()?;
+        (!leg.settling && leg.bound != "embedded" && leg.bound != AUDIO_SILENCE_INPUT_ID)
+            .then(|| leg.bound.clone())
+    }
+
+    /// Keeps the next re-bind waiting its turn until dropped.
+    #[cfg(test)]
+    pub(super) async fn hold_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.rebinding).lock_owned().await
+    }
+
+    /// Keeps a re-bind from touching the graph until dropped.
+    #[cfg(test)]
+    pub(super) fn hold_graph(&self) -> impl Drop + '_ {
+        self.graph.lock()
     }
 
     #[cfg(test)]
@@ -536,9 +560,10 @@ pub(super) fn build_program_mix_with_factory(
             &input.tracks,
             upstream,
             &volume,
+            &tee,
         )?);
     }
-    for (leg, track) in graph::suppressed(&graph.legs) {
+    for (leg, track) in graph::suppressed(&graph.legs, None) {
         graph::mixer_pad(build.pipeline, leg, track)?
             .set_property_checked("mute", true)
             .map_err(property_error)?;
@@ -550,6 +575,8 @@ pub(super) fn build_program_mix_with_factory(
         factory,
         backend: build.backend,
         rebinding: Arc::default(),
+        #[cfg(test)]
+        draining: Arc::default(),
     })
 }
 

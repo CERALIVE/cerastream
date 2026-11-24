@@ -51,6 +51,10 @@ pub(super) struct Leg {
     pub upstream: gst::Pad,
     /// Running time at which the last buffer this leg took from its capture ends.
     pub last_end: Arc<AtomicU64>,
+    /// Latest running time this leg's audio reaches after its delay, whatever that delay was.
+    pub out_end: Arc<AtomicU64>,
+    /// A re-bind's previous audio has not yet left the encoder inputs.
+    pub settling: bool,
 }
 
 impl Leg {
@@ -60,6 +64,7 @@ impl Leg {
         tracks: &[u8],
         upstream: gst::Pad,
         volume: &gst::Element,
+        tee: &gst::Element,
     ) -> Result<Self, EngineError> {
         let last_end = Arc::new(AtomicU64::new(0));
         let observed = Arc::clone(&last_end);
@@ -69,12 +74,22 @@ impl Leg {
             }
             gst::PadProbeReturn::Ok
         });
+        let out_end = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&out_end);
+        sink_pad(tee)?.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            if let Some((_, end)) = info.buffer().and_then(|buffer| running_span(pad, buffer)) {
+                observed.fetch_max(end, Ordering::AcqRel);
+            }
+            gst::PadProbeReturn::Ok
+        });
         Ok(Self {
             input_id: input_id.to_string(),
             bound,
             tracks: tracks.to_vec(),
             upstream,
             last_end,
+            out_end,
+            settling: false,
         })
     }
 }
@@ -179,17 +194,22 @@ impl CaptureOpen<'_> {
 }
 
 /// Legs reading one capture feed an overlapping track once: the leg whose id is the
-/// capture's device (else the first) feeds it and the others are muted there.
-pub(super) fn suppressed(legs: &[Leg]) -> BTreeSet<(usize, u8)> {
+/// capture's device (else the first) feeds it and the others are muted there. `rebound`
+/// is a leg as it would read that capture.
+pub(super) fn suppressed(legs: &[Leg], rebound: Option<(usize, &str)>) -> BTreeSet<(usize, u8)> {
     let mut feeders = BTreeMap::new();
     let mut muted = BTreeSet::new();
     for (index, leg) in legs.iter().enumerate() {
+        let bound = match rebound {
+            Some((moved, key)) if moved == index => key,
+            _ => leg.bound.as_str(),
+        };
         for &track in &leg.tracks {
-            match feeders.entry((leg.bound.as_str(), track)) {
+            match feeders.entry((bound, track)) {
                 Entry::Vacant(entry) => {
                     entry.insert(index);
                 }
-                Entry::Occupied(mut entry) if leg.input_id == leg.bound => {
+                Entry::Occupied(mut entry) if leg.input_id == bound => {
                     muted.insert((entry.insert(index), track));
                 }
                 Entry::Occupied(_) => {
@@ -201,31 +221,64 @@ pub(super) fn suppressed(legs: &[Leg]) -> BTreeSet<(usize, u8)> {
     muted
 }
 
-/// Mute or unmute `leg` on `track` from its first buffer whose running time at the leg's
-/// queue output reaches `at`, so a capture change neither drops nor doubles audio there.
-pub(super) fn mute_at(
+/// A mute change on one leg's track pad, waiting for the audio it applies to.
+pub(super) struct MuteChange {
+    pub queue: gst::Pad,
+    pub mixer: gst::Pad,
+    pub mute: bool,
+    pub delay: i64,
+}
+
+impl MuteChange {
+    pub(super) fn set(&self) -> Result<(), EngineError> {
+        self.mixer
+            .set_property_checked("mute", self.mute)
+            .map_err(property_error)
+    }
+
+    /// Apply from the first buffer whose running time at the leg's queue output reaches
+    /// `at`, so a capture change neither drops nor doubles audio there, unless `pending`
+    /// was withdrawn by then.
+    pub(super) fn arm(&self, at: u64, pending: &Arc<Mutex<bool>>) {
+        let (mixer, mute, pending) = (self.mixer.clone(), self.mute, Arc::clone(pending));
+        self.queue
+            .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                let reached = info
+                    .buffer()
+                    .and_then(|buffer| running_span(pad, buffer))
+                    .is_some_and(|(start, _)| start >= at);
+                if !reached {
+                    return gst::PadProbeReturn::Ok;
+                }
+                let pending = pending.lock();
+                if *pending {
+                    if let Err(error) = mixer.set_property_checked("mute", mute) {
+                        cerastream_core::jlog!(Error, "audio mix track mute refused: {error}");
+                    }
+                }
+                gst::PadProbeReturn::Remove
+            });
+    }
+}
+
+/// How the mixer pads change when the legs' captures change from `before` to `after`.
+pub(super) fn mute_changes(
     pipeline: &gst::Pipeline,
-    leg: usize,
-    track: u8,
-    mute: bool,
-    at: u64,
-) -> Result<(), EngineError> {
-    let queue = queue_src(pipeline, leg, track)?;
-    let mixer = peer(&queue)?;
-    queue.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-        let reached = info
-            .buffer()
-            .and_then(|buffer| running_span(pad, buffer))
-            .is_some_and(|(start, _)| start >= at);
-        if !reached {
-            return gst::PadProbeReturn::Ok;
-        }
-        if let Err(error) = mixer.set_property_checked("mute", mute) {
-            cerastream_core::jlog!(Error, "audio mix track mute refused: {error}");
-        }
-        gst::PadProbeReturn::Remove
-    });
-    Ok(())
+    before: &BTreeSet<(usize, u8)>,
+    after: &BTreeSet<(usize, u8)>,
+) -> Result<Vec<MuteChange>, EngineError> {
+    before
+        .symmetric_difference(after)
+        .map(|&(leg, track)| {
+            let queue = queue_src(pipeline, leg, track)?;
+            Ok(MuteChange {
+                mixer: peer(&queue)?,
+                queue,
+                mute: after.contains(&(leg, track)),
+                delay: offset_ns(pipeline, &format!("a_in_delay_{leg}"))?,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn mixer_pad(
@@ -304,13 +357,19 @@ pub(super) fn release(pipeline: &gst::Pipeline, capture: Capture) {
         branch.lock().release();
     }
     for element in upstream_of(&capture.tee).into_iter().rev() {
-        let left = element.set_state(gst::State::Null).is_ok() && pipeline.remove(&element).is_ok();
-        if !left {
-            cerastream_core::jlog!(
-                Error,
-                "released audio capture element {} did not leave the pipeline",
-                element.name()
-            );
-        }
+        remove(pipeline, &element);
+    }
+}
+
+/// Stop `element` and take it out of `pipeline`, state-locked: the pipeline's own state
+/// change could otherwise start it again before it leaves, and free it running.
+pub(super) fn remove(pipeline: &gst::Pipeline, element: &gst::Element) {
+    element.set_locked_state(true);
+    if element.set_state(gst::State::Null).is_err() || pipeline.remove(element).is_err() {
+        cerastream_core::jlog!(
+            Error,
+            "audio capture element {} did not leave the pipeline",
+            element.name()
+        );
     }
 }

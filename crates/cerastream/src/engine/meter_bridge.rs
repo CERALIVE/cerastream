@@ -89,7 +89,7 @@ impl Engine {
             .session
             .as_ref()
             .and_then(|session| session.audio_mix.as_ref())
-            .and_then(|mix| mix.input_ids.first().cloned());
+            .map(|mix| mix.primary_device());
         let registry = self.device_registry_guard();
         let mut meter = self.audio_meter.lock();
         let mut events = meter.tick(&registry, now);
@@ -100,11 +100,14 @@ impl Engine {
             // A live mix owns its meters even when no idle capture sidecar exists.
             events.clear();
             if let Some((level, inputs)) = reading {
-                let identity = registry
-                    .list()
-                    .into_iter()
-                    .find(|device| device.id == primary)
-                    .and_then(cerastream_core::sources::stable_identity);
+                // The card is the first leg's current one, never the one it started with.
+                let identity = primary.and_then(|primary| {
+                    registry
+                        .list()
+                        .into_iter()
+                        .find(|device| device.id == primary)
+                        .and_then(cerastream_core::sources::stable_identity)
+                });
                 let mut event = Event::audio_level(
                     WireOwner::Streaming,
                     identity,

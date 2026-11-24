@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::super::{engine, harness::*, params};
 use super::live_harness::Live;
 
-fn source_and_mic(device: &str) -> Value {
+pub fn source_and_mic(device: &str) -> Value {
     json!({"inputs": [
         {"input_id": "source", "device": device, "tracks": [1]},
         {"input_id": "hw:CARD=B", "tracks": [1]}
@@ -39,7 +39,7 @@ fn single_feed_db() -> f64 {
     goertzel(&h.window(1, 200, 1200), 1000.0)
 }
 
-fn encoder_window(rx: &mpsc::Receiver<Timed>, from_ns: u64, to_ns: u64) -> Vec<f64> {
+pub fn encoder_window(rx: &mpsc::Receiver<Timed>, from_ns: u64, to_ns: u64) -> Vec<f64> {
     const SAMPLE_NS: u64 = 1_000_000_000 / 48_000;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut samples = Vec::new();
@@ -246,12 +246,12 @@ fn audio_mix_production_network_session_routes_embedded_audio_to_the_source_leg(
 
 #[tokio::test]
 async fn audio_mix_rebind_reply_follows_the_last_old_sample_at_the_encoder() {
-    let live = Live::new(json!({"delay_ms": 300, "inputs": [
+    let live = Live::new(json!({"delay_ms": 1000, "inputs": [
         {"input_id": "source", "device": "hw:CARD=A", "tracks": [1], "delay_ms": 500},
         {"input_id": "hw:CARD=B", "tracks": [2]}
     ]}));
     let (one, two) = (live.h.encoder_input(1), live.h.encoder_input(2));
-    let before = encoder_window(&one, 1_500_000_000, 2_000_000_000);
+    let before = encoder_window(&one, 2_000_000_000, 2_500_000_000);
     assert!(
         goertzel(&before, 440.0) > -30.0,
         "the delayed camera reaches the encoder"

@@ -16,6 +16,9 @@ use live_harness::Live;
 #[path = "rebind.rs"]
 mod rebind;
 
+#[path = "rebind_guards.rs"]
+mod rebind_guards;
+
 fn two_inputs() -> Value {
     json!({"inputs": [
         {"input_id": "hw:CARD=A", "tracks": [1]},

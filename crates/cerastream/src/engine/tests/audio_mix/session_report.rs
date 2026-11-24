@@ -119,6 +119,42 @@ async fn get_audio_mix_reads_the_running_mix_of_this_session_only() {
     engine.stop(None).await.unwrap();
 }
 
+#[tokio::test]
+async fn a_late_network_codec_status_carries_the_running_session_audio() {
+    use super::super::probe::NetworkCodecCell;
+    let (engine, mut events) = engine_and_events();
+    let slot = Arc::new(parking_lot::Mutex::new(None));
+    let start = params(silent_mix());
+    let (owner, build, codec) = (Arc::downgrade(&engine), start.clone(), Arc::clone(&slot));
+    engine.set_test_session_factory(Arc::new(move || {
+        let engine = owner.upgrade().expect("engine owns its factory");
+        let mut session = engine.build_session_with_audio_backend(&build, AudioBackend::Alsa)?;
+        session.transport = Arc::new(NullTransport);
+        session.input_codec = Arc::clone(&codec);
+        Ok(session)
+    }));
+    let cell = NetworkCodecCell::new(
+        Arc::clone(&slot),
+        Some(engine.bus.get().unwrap().clone()),
+        Some("rtmp".into()),
+        "rtmp".into(),
+        cerastream_ipc::events::ActiveEncode::new("h264".into(), "640x480".into(), 30.0),
+        None,
+    )
+    .for_engine(&engine);
+    let result = engine.start(start).await.unwrap();
+    assert_eq!(streaming_status(&mut events), result.session_audio);
+    cell.resolve("h264".into());
+    let late = streaming_status(&mut events);
+    assert_eq!(
+        late, result.session_audio,
+        "a late status reports the same session"
+    );
+    assert_eq!(late.audio_launch, Some(AudioLaunch::Mix));
+    assert!(late.session_seq.is_some());
+    engine.stop(None).await.unwrap();
+}
+
 #[test]
 fn network_sources_and_mixes_classify_their_audio_launch() {
     let engine = engine();

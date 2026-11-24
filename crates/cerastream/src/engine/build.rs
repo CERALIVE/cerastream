@@ -392,7 +392,7 @@ impl Engine {
                     legs.len(),
                     audio_branch,
                     Arc::clone(&audio_delay_ms),
-                    Some(Arc::new(codec_cell.for_scoped_build(self))),
+                    Some(Arc::new(codec_cell.for_engine(self))),
                     self.plan,
                 ) {
                     Ok(pad) => legs.push(passive_leg(source_kind.as_str().to_string(), pad)),

@@ -33,6 +33,10 @@ impl Engine {
         let target = params.audio_input_id;
         let (mix, pipeline) = self.running_mix()?;
         let turn = Arc::clone(&mix.rebinding).lock_owned().await;
+        // Stop may have retired the mix while this request waited its turn.
+        if !owns_graph(&self.inner.lock(), &mix) {
+            return Err(invalid("audio-mix-inactive"));
+        }
         let (index, current, open) = {
             let graph = mix.graph.lock();
             let index = graph
@@ -58,12 +62,9 @@ impl Engine {
             };
             // The job owns its turn and saves its own binding: a client that disconnects
             // drops this future, and must not leave a half-applied re-bind behind.
-            tokio::task::spawn_blocking(move || {
-                let _turn = turn;
-                job.run()
-            })
-            .await
-            .map_err(|error| EngineError::Internal(format!("audio re-bind task: {error}")))??;
+            tokio::task::spawn_blocking(move || job.run(turn))
+                .await
+                .map_err(|error| EngineError::Internal(format!("audio re-bind task: {error}")))??;
             self.publish(Event::Switch {
                 seq: 0,
                 active_input: leg.clone(),
@@ -96,6 +97,14 @@ impl Engine {
     }
 }
 
+fn owns_graph(inner: &Inner, mix: &ProgramAudioMix) -> bool {
+    inner
+        .session
+        .as_ref()
+        .and_then(|session| session.audio_mix.as_ref())
+        .is_some_and(|running| Arc::ptr_eq(&running.graph, &mix.graph))
+}
+
 fn bind(input: &mut AudioInputConfig, key: &str) {
     let silent = key == AUDIO_SILENCE_INPUT_ID;
     input.silent = silent.then_some(true);
@@ -113,37 +122,73 @@ struct Rebind {
 }
 
 impl Rebind {
-    fn run(self) -> Result<(), EngineError> {
-        if !self.running(&self.inner.lock()) {
+    fn run(self, turn: tokio::sync::OwnedMutexGuard<()>) -> Result<(), EngineError> {
+        if !owns_graph(&self.inner.lock(), &self.mix) {
             return Err(invalid("audio-mix-inactive"));
         }
         let opened = self.open_target()?;
         let swapped = self.mix.swap(&self.pipeline, self.index, &self.key);
-        let running = self.save(swapped.is_ok());
-        self.mix.release_unread(&self.pipeline);
-        if !running {
+        let running = self.save(swapped.is_ok(), &self.key);
+        let result = match (running, swapped) {
+            (false, _) => Err(invalid("audio-mix-inactive")),
+            (true, Err(error)) => Err(error),
+            (true, Ok(swapped)) => self.settle(swapped),
+        };
+        let running = owns_graph(&self.inner.lock(), &self.mix);
+        let result = if running {
+            result
+        } else {
+            Err(invalid("audio-mix-inactive"))
+        };
+        let unread = if running {
+            self.mix.take_unread()
+        } else {
             // Stop raced the open: what this job added may have missed the NULL transition.
-            let added = opened
+            opened
                 .then(|| self.mix.graph.lock().captures.remove(&self.key))
-                .flatten();
-            if let Some(capture) = added {
-                graph::release(&self.pipeline, capture);
+                .flatten()
+                .into_iter()
+                .collect()
+        };
+        let pipeline = self.pipeline;
+        let close = move || {
+            for capture in unread {
+                graph::release(&pipeline, capture);
             }
-            return Err(invalid("audio-mix-inactive"));
+            drop(turn);
+        };
+        if result.is_ok() || !running {
+            close();
+        } else {
+            // A capture refused behind a stalled encoder closes when its thread returns;
+            // the refusal does not wait for it, the turn does.
+            tokio::task::spawn_blocking(close);
         }
-        let (from, boundary, tracks) = swapped?;
-        if from == AUDIO_SILENCE_INPUT_ID {
-            return Ok(());
-        }
-        drain(&self.pipeline, self.index, &tracks, boundary)
+        result
     }
 
-    fn running(&self, inner: &Inner) -> bool {
-        inner
-            .session
-            .as_ref()
-            .and_then(|session| session.audio_mix.as_ref())
-            .is_some_and(|running| Arc::ptr_eq(&running.graph, &self.mix.graph))
+    /// Wait for the previous audio to leave the encoder inputs, else put the leg back.
+    fn settle(&self, swapped: Swapped) -> Result<(), EngineError> {
+        if swapped.from == AUDIO_SILENCE_INPUT_ID {
+            self.mix.settled(self.index);
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.mix.draining.notify_one();
+        let drained = drain(&self.pipeline, self.index, &swapped.tracks, swapped.out_end);
+        if drained.is_ok() || !owns_graph(&self.inner.lock(), &self.mix) {
+            self.mix.settled(self.index);
+            return drained;
+        }
+        self.mix.restore(&self.pipeline, self.index, swapped)?;
+        self.save(true, &self.previous())
+            .then_some(())
+            .ok_or_else(|| invalid("audio-mix-inactive"))?;
+        drained
+    }
+
+    fn previous(&self) -> String {
+        self.mix.graph.lock().legs[self.index].bound.clone()
     }
 
     /// Whether this job opened the target, rather than joining a capture already open.
@@ -162,10 +207,10 @@ impl Rebind {
         Ok(true)
     }
 
-    /// Keep a swapped binding for rebuilds and reconnects; `false` once this mix stopped.
-    fn save(&self, swapped: bool) -> bool {
+    /// Keep the leg's binding for rebuilds and reconnects; `false` once this mix stopped.
+    fn save(&self, swapped: bool, key: &str) -> bool {
         let mut inner = self.inner.lock();
-        let running = self.running(&inner);
+        let running = owns_graph(&inner, &self.mix);
         if running && swapped {
             let Inner {
                 current_params,
@@ -180,7 +225,7 @@ impl Rebind {
                 let input = inputs
                     .and_then(|inputs| inputs.iter_mut().find(|input| input.input_id == self.leg));
                 if let Some(input) = input {
-                    bind(input, &self.key);
+                    bind(input, key);
                 }
             }
         }
@@ -188,27 +233,76 @@ impl Rebind {
     }
 }
 
+/// What a swap replaced, for the drain and for putting it back.
+struct Swapped {
+    from: String,
+    /// Running time the leg's previous audio reaches after its delay.
+    out_end: u64,
+    tracks: Vec<u8>,
+    /// Whether the mutes the swap armed still apply.
+    pending: Arc<Mutex<bool>>,
+}
+
 impl ProgramAudioMix {
-    /// Close each capture no leg reads: the previous one, or a new one after a failed swap.
-    fn release_unread(&self, pipeline: &gst::Pipeline) {
-        let unread: Vec<Capture> = {
-            let mut graph = self.graph.lock();
-            let keys: Vec<String> = graph
-                .captures
-                .keys()
-                .filter(|capture| {
-                    capture.as_str() != "embedded"
-                        && !graph.legs.iter().any(|leg| &leg.bound == *capture)
-                })
-                .cloned()
-                .collect();
-            keys.iter()
-                .filter_map(|capture| graph.captures.remove(capture))
-                .collect()
-        };
-        for capture in unread {
-            graph::release(pipeline, capture);
+    /// The captures no leg reads: the previous one, or a new one after a failed re-bind.
+    fn take_unread(&self) -> Vec<Capture> {
+        let mut graph = self.graph.lock();
+        let keys: Vec<String> = graph
+            .captures
+            .keys()
+            .filter(|capture| {
+                capture.as_str() != "embedded"
+                    && !graph.legs.iter().any(|leg| &leg.bound == *capture)
+            })
+            .cloned()
+            .collect();
+        keys.iter()
+            .filter_map(|capture| graph.captures.remove(capture))
+            .collect()
+    }
+
+    fn settled(&self, index: usize) {
+        if let Some(leg) = self.graph.lock().legs.get_mut(index) {
+            leg.settling = false;
         }
+    }
+
+    /// Put leg `index` back on the capture it left, at once: behind a stalled encoder no
+    /// idle point may ever come.
+    fn restore(
+        &self,
+        pipeline: &gst::Pipeline,
+        index: usize,
+        swapped: Swapped,
+    ) -> Result<(), EngineError> {
+        let mut graph = self.graph.lock();
+        *swapped.pending.lock() = false;
+        let before = graph::suppressed(&graph.legs, None);
+        let after = graph::suppressed(&graph.legs, Some((index, &swapped.from)));
+        let changes = graph::mute_changes(pipeline, &before, &after)?;
+        let (leg, capture) = graph
+            .legs
+            .get(index)
+            .zip(graph.captures.get(&swapped.from))
+            .ok_or_else(missing)?;
+        let (current, pad) = (leg.upstream.clone(), capture.request_pad()?);
+        // Muted before it joins, unmuted only once it left: never two feeds on one track.
+        for change in changes.iter().filter(|change| change.mute) {
+            change.set()?;
+        }
+        if let Err(error) = relink(&current, &pad) {
+            release_branch(&pad);
+            return Err(EngineError::Internal(format!("audio leg restore: {error}")));
+        }
+        release_branch(&current);
+        for change in changes.iter().filter(|change| !change.mute) {
+            change.set()?;
+        }
+        let leg = graph.legs.get_mut(index).ok_or_else(missing)?;
+        leg.upstream = pad;
+        leg.bound = swapped.from;
+        leg.settling = false;
+        Ok(())
     }
 
     fn open_live(
@@ -238,86 +332,105 @@ impl ProgramAudioMix {
                 .into_iter()
                 .filter(|child| !before.contains(child))
             {
-                if added.set_state(gst::State::Null).is_err() || pipeline.remove(&added).is_err() {
-                    cerastream_core::jlog!(Error, "failed audio capture left {}", added.name());
-                }
+                graph::remove(pipeline, &added);
             }
         }
         opened
     }
 
-    /// Move leg `index` onto capture `key`. Returns its previous capture, the running time
-    /// at which its last buffer from there ends, and the leg's tracks.
+    /// Move leg `index` onto capture `key`, gated until the mutes it changes are armed.
     fn swap(
         &self,
         pipeline: &gst::Pipeline,
         index: usize,
         key: &str,
-    ) -> Result<(String, u64, Vec<u8>), EngineError> {
-        let missing = || EngineError::Internal("re-bound audio leg or capture is missing".into());
-        let (old, new, last_end) = {
+    ) -> Result<Swapped, EngineError> {
+        let (old, new, ends, changes) = {
             let graph = self.graph.lock();
-            let leg = graph.legs.get(index).ok_or_else(missing)?;
-            let capture = graph.captures.get(key).ok_or_else(missing)?;
+            let (leg, capture) = graph
+                .legs
+                .get(index)
+                .zip(graph.captures.get(key))
+                .ok_or_else(missing)?;
+            let before = graph::suppressed(&graph.legs, None);
+            let after = graph::suppressed(&graph.legs, Some((index, key)));
             (
                 leg.upstream.clone(),
                 capture.request_pad()?,
-                Arc::clone(&leg.last_end),
+                (Arc::clone(&leg.last_end), Arc::clone(&leg.out_end)),
+                graph::mute_changes(pipeline, &before, &after)?,
             )
         };
-        let boundary = idle_swap(&old, &new, &last_end).inspect_err(|_| {
-            if let Some(tee) = new.parent_element() {
-                tee.release_request_pad(&new);
-            }
-        })?;
-        if let Some(tee) = old.parent_element() {
-            tee.release_request_pad(&old);
-        }
+        let open_at = gate(&new);
+        let (boundary, out_end) =
+            idle_swap(&old, &new, ends).inspect_err(|_| release_branch(&new))?;
+        release_branch(&old);
         let mut graph = self.graph.lock();
-        let before = graph::suppressed(&graph.legs);
         let leg = graph.legs.get_mut(index).ok_or_else(missing)?;
         leg.upstream = new;
+        leg.settling = true;
         let from = std::mem::replace(&mut leg.bound, key.to_string());
         let tracks = leg.tracks.clone();
-        let after = graph::suppressed(&graph.legs);
-        for &(changed, track) in before.symmetric_difference(&after) {
-            let delay = graph::offset_ns(pipeline, &format!("a_in_delay_{changed}"))?;
-            let mute = after.contains(&(changed, track));
-            graph::mute_at(
-                pipeline,
-                changed,
-                track,
-                mute,
-                boundary.saturating_add_signed(delay),
-            )?;
+        let pending = Arc::new(Mutex::new(true));
+        for change in &changes {
+            change.arm(boundary.saturating_add_signed(change.delay), &pending);
         }
-        Ok((from, boundary, tracks))
+        open_at.store(boundary, Ordering::Release);
+        Ok(Swapped {
+            from,
+            out_end,
+            tracks,
+            pending,
+        })
     }
 }
 
-type PendingSwap = Option<(
-    gst::Pad,
-    Arc<AtomicU64>,
-    mpsc::SyncSender<Result<u64, String>>,
-)>;
+fn missing() -> EngineError {
+    EngineError::Internal("re-bound audio leg or capture is missing".into())
+}
 
-/// Relink the leg from `old` to `new` while no buffer is in flight on `old`.
-fn idle_swap(
-    old: &gst::Pad,
-    new: &gst::Pad,
-    last_end: &Arc<AtomicU64>,
-) -> Result<u64, EngineError> {
+fn release_branch(branch: &gst::Pad) {
+    if let Some(tee) = branch.parent_element() {
+        tee.release_request_pad(branch);
+    }
+}
+
+/// Drop what the joining capture delivers on this branch until its `open_at` is set, then
+/// from its first buffer starting there. The capture's other branches never wait.
+fn gate(branch: &gst::Pad) -> Arc<AtomicU64> {
+    let open_at = Arc::new(AtomicU64::new(u64::MAX));
+    let closed = Arc::clone(&open_at);
+    branch.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        match info.buffer().and_then(|b| graph::running_span(pad, b)) {
+            Some((start, _)) if start >= closed.load(Ordering::Acquire) => {
+                gst::PadProbeReturn::Remove
+            }
+            _ => gst::PadProbeReturn::Drop,
+        }
+    });
+    open_at
+}
+
+/// A leg's last buffer end, before and after its delay.
+type Ends = (Arc<AtomicU64>, Arc<AtomicU64>);
+type PendingSwap = Option<(gst::Pad, Ends, mpsc::SyncSender<Result<(u64, u64), String>>)>;
+
+/// Relink the leg from `old` to `new` while no buffer is in flight on `old`, returning
+/// where its previous audio ended.
+fn idle_swap(old: &gst::Pad, new: &gst::Pad, ends: Ends) -> Result<(u64, u64), EngineError> {
     let (tx, rx) = mpsc::sync_channel(1);
-    let pending: Arc<std::sync::Mutex<PendingSwap>> = Arc::new(std::sync::Mutex::new(Some((
-        new.clone(),
-        Arc::clone(last_end),
-        tx,
-    ))));
+    let pending: Arc<std::sync::Mutex<PendingSwap>> =
+        Arc::new(std::sync::Mutex::new(Some((new.clone(), ends, tx))));
     let job = Arc::clone(&pending);
     let probe = old.add_probe(gst::PadProbeType::IDLE, move |old, _| {
         let taken = job.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some((new, last_end, tx)) = taken {
-            let outcome = relink(old, &new).map(|()| last_end.load(Ordering::Acquire));
+        if let Some((new, (last_end, out_end), tx)) = taken {
+            let outcome = relink(old, &new).map(|()| {
+                (
+                    last_end.load(Ordering::Acquire),
+                    out_end.load(Ordering::Acquire),
+                )
+            });
             // A dropped receiver already reported the timeout.
             let _ = tx.send(outcome);
         }
@@ -359,49 +472,45 @@ fn relink(old: &gst::Pad, new: &gst::Pad) -> Result<(), String> {
     Ok(())
 }
 
-/// Return once the leg's last old sample has passed every encoder input it feeds and the
-/// pipeline clock, so a picture switched after the reply follows it. Past the queue bounds
-/// whatever of that sample is still queued on the leg is dropped instead.
+/// Return once the leg's previous audio has passed every encoder input it feeds and the
+/// pipeline clock, so a picture switched after the reply follows it. `out_end` is where
+/// that audio ends in the mixer's time, whatever delay it was queued under.
 fn drain(
     pipeline: &gst::Pipeline,
     index: usize,
     tracks: &[u8],
-    boundary: u64,
+    out_end: u64,
 ) -> Result<(), EngineError> {
-    let leg_delay = graph::offset_ns(pipeline, &format!("a_in_delay_{index}"))?;
-    let global = graph::offset_ns(pipeline, AUDIO_DELAY_ELEMENT)?;
-    let target = boundary.saturating_add_signed(leg_delay.saturating_add(global));
     let mut queued = 0u64;
-    let mut encoders = Vec::with_capacity(tracks.len());
+    let mut taps = Vec::with_capacity(tracks.len());
     for &track in tracks {
         let mix_queue = element(pipeline, &format!("a_in_queue_{index}_{track}"))?;
         let level = element(pipeline, &track_name(PROGRAM_LEVEL_ELEMENT, track))?;
         let tail = graph::peer(&graph::sink_pad(&level)?)?.parent_element();
         queued = queued.max(max_queued_ns(&mix_queue) + tail.as_ref().map_or(0, max_queued_ns));
         let delay = element(pipeline, &track_name(AUDIO_DELAY_ELEMENT, track))?;
-        encoders.push(graph::peer(&source_pad(&delay)?)?);
+        taps.push((graph::peer(&source_pad(&delay)?)?, graph::sink_pad(&delay)?));
     }
-    let offsets = u64::try_from(leg_delay.max(0) + global.max(0)).unwrap_or(0);
-    let limit = Duration::from_nanos(offsets.saturating_add(queued));
+    let global = || graph::offset_ns(pipeline, AUDIO_DELAY_ELEMENT);
+    let now = pipeline
+        .current_running_time()
+        .map_or(0, gst::ClockTime::nseconds);
+    let ahead = out_end.saturating_sub(now);
+    let limit = Duration::from_nanos(
+        ahead
+            .saturating_add(u64::try_from(global()?).unwrap_or(0))
+            .saturating_add(queued),
+    );
     let deadline = Instant::now() + limit;
-    if passed(&encoders, target, deadline) && clock_passed(pipeline, target, deadline) {
+    if passed(&taps, out_end, deadline)
+        && clock_passed(pipeline, out_end.saturating_add_signed(global()?), deadline)
+    {
         return Ok(());
     }
-    cerastream_core::jlog!(
-        Warning,
-        "audio re-bind of leg {index}: old audio still queued after {limit:?}, dropping it"
-    );
-    let until = boundary.saturating_add_signed(leg_delay);
-    for &track in tracks {
-        graph::queue_src(pipeline, index, track)?.add_probe(
-            gst::PadProbeType::BUFFER,
-            move |pad, info| match info.buffer().and_then(|b| graph::running_span(pad, b)) {
-                Some((start, _)) if start < until => gst::PadProbeReturn::Drop,
-                _ => gst::PadProbeReturn::Remove,
-            },
-        );
-    }
-    Ok(())
+    Err(EngineError::ParamsInvalid(format!(
+        "audio-mix-drain-timeout: the previous audio did not leave the encoder input within \
+         {limit:?}, so the leg keeps its binding"
+    )))
 }
 
 fn max_queued_ns(queue: &gst::Element) -> u64 {
@@ -412,17 +521,19 @@ fn max_queued_ns(queue: &gst::Element) -> u64 {
     }
 }
 
-fn passed(encoders: &[gst::Pad], target: u64, deadline: Instant) -> bool {
+/// `taps` pair an encoder input with the pad ahead of the global delay, whose time is the
+/// mixer's: a buffer's own place there decides, whatever the delay is set to meanwhile.
+fn passed(taps: &[(gst::Pad, gst::Pad)], out_end: u64, deadline: Instant) -> bool {
     let (tx, rx) = mpsc::channel();
-    let probes: Vec<_> = encoders
+    let probes: Vec<_> = taps
         .iter()
-        .map(|pad| {
-            let (tx, reported) = (tx.clone(), AtomicBool::new(false));
-            let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        .map(|(pad, mixed)| {
+            let (tx, reported, mixed) = (tx.clone(), AtomicBool::new(false), mixed.clone());
+            let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 let past = info
                     .buffer()
-                    .and_then(|buffer| graph::running_span(pad, buffer))
-                    .is_some_and(|(_, end)| end >= target);
+                    .and_then(|buffer| graph::running_span(&mixed, buffer))
+                    .is_some_and(|(_, end)| end >= out_end);
                 if past && !reported.swap(true, Ordering::Relaxed) {
                     // A dropped receiver means the wait already ended.
                     let _ = tx.send(());
@@ -432,7 +543,7 @@ fn passed(encoders: &[gst::Pad], target: u64, deadline: Instant) -> bool {
             (pad, probe)
         })
         .collect();
-    let reached = encoders.iter().all(|_| {
+    let reached = taps.iter().all(|_| {
         rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .is_ok()
     });

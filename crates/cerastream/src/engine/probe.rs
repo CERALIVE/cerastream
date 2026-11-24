@@ -178,6 +178,8 @@ pub(crate) struct NetworkCodecCell {
     encode: ActiveEncode,
     preview_realized: Option<PreviewEncoderRealized>,
     graph: Option<std::sync::Weak<Mutex<super::Inner>>>,
+    /// An attempt-scoped build, which never reports before its commit.
+    scoped: bool,
 }
 
 impl NetworkCodecCell {
@@ -198,13 +200,14 @@ impl NetworkCodecCell {
             encode,
             preview_realized,
             graph: None,
+            scoped: false,
         }
     }
 
-    pub(super) fn for_scoped_build(mut self, engine: &super::Engine) -> Self {
-        if engine.inner.lock().attempt_owner.is_some() {
-            self.graph = Some(Arc::downgrade(&engine.inner));
-        }
+    /// Attach the engine whose CURRENT session a late status is built from.
+    pub(super) fn for_engine(mut self, engine: &super::Engine) -> Self {
+        self.graph = Some(Arc::downgrade(&engine.inner));
+        self.scoped = engine.inner.lock().attempt_owner.is_some();
         self
     }
 
@@ -222,14 +225,17 @@ impl NetworkCodecCell {
         if self.published.swap(true, Ordering::AcqRel) {
             return;
         }
+        let Some(bus) = self.bus.as_ref() else {
+            return;
+        };
         if let Some(graph) = self.graph.as_ref() {
             let Some(inner) = graph.upgrade() else { return };
             let inner = inner.lock();
-            if inner.state != cerastream_ipc::messages::StreamState::Streaming {
-                return;
-            }
-            if let (Some(bus), Some(session)) = (&self.bus, &inner.session) {
-                if Arc::ptr_eq(&session.input_codec, &self.input_codec) {
+            // The session that owns this slot reports itself; any other one is stale.
+            if let Some(session) = inner.session.as_ref() {
+                if inner.state == cerastream_ipc::messages::StreamState::Streaming
+                    && Arc::ptr_eq(&session.input_codec, &self.input_codec)
+                {
                     bus.publish(
                         streaming_status(
                             Some(session.active.clone()),
@@ -241,18 +247,22 @@ impl NetworkCodecCell {
                         .with_attempt(inner.attempt_id()),
                     );
                 }
+                return;
             }
-        } else if let Some(bus) = self.bus.as_ref() {
-            let mut encode = self.encode.clone();
-            encode.input_codec = Some(token);
-            bus.publish(streaming_status(
-                self.active_input.clone(),
-                self.active_profile.clone(),
-                encode,
-                self.preview_realized.clone(),
-                Default::default(),
-            ));
+            // Before its commit a scoped build stays silent: the commit's status reads the slot.
+            if self.scoped {
+                return;
+            }
         }
+        let mut encode = self.encode.clone();
+        encode.input_codec = Some(token);
+        bus.publish(streaming_status(
+            self.active_input.clone(),
+            self.active_profile.clone(),
+            encode,
+            self.preview_realized.clone(),
+            Default::default(),
+        ));
     }
 }
 

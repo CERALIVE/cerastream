@@ -816,10 +816,12 @@ mixing. Send `input_id` only when the running engine advertises
 The reply is sent only after the last sample the leg took from its previous device
 has passed every encoder input it feeds and the pipeline clock, so a picture
 switched after the reply is timestamped after it. The wait is bounded by the leg
-and global delays and the queue bounds; past it the remaining old samples are
-dropped. Re-binds run one at a time in request order. An unknown leg or device is
-`cerastream.audio.device_not_found` and changes nothing; with no mix running the
-request is `audio-mix-inactive`.
+and global delays and the queue bounds; if that audio cannot be shown to have left
+within the bound the request is refused with `audio-mix-drain-timeout`
+(`cerastream.params.invalid`) and the leg goes back to the device it had. Re-binds
+run one at a time in request order. An unknown leg or device is
+`cerastream.audio.device_not_found` and changes nothing; with no mix running, or
+once Stop retired the mix the request was waiting for, it is `audio-mix-inactive`.
 
 The `switch` event (below) carries an additive optional `media_class` field so a
 subscriber can tell an audio program switch (`media_class:"audio"`, emitted by
