@@ -31,6 +31,22 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
+## [2026.11.3] - schema 0.25.0 (unreleased)
+
+- Prepare one attempt on the launch socket, submit the optional
+  `start.attempt_id`, and cancel only that attempt, even after a lost reply.
+  Export the capability token, preparation and cancellation types, and typed
+  ownership errors. Legacy Start requests, named or positional, are accepted
+  as before; an explicit `attempt_id: null` is rejected with `-32602`.
+- Correlate committed Streaming status with the launch ID. A successful Cancel
+  confirms release for that attempt, not whole-device Idle.
+- A prepared attempt belongs to its socket: closing that socket before commit
+  cancels the attempt and frees its reservation. A committed stream survives
+  the socket closing, as legacy streams do.
+- Status events are cleaner for every client: a deliberate Stop publishes
+  exactly one Idle, after native release (previously two), and a
+  `change-config` rebuild no longer publishes a transient Idle.
+
 ## [2026.11.2] — 2026-11-16 — schema 0.24.0 (published 2026-11-16)
 
 - Accept explicit null for `change-config.input_mode` and `input_id`; omission

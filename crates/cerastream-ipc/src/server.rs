@@ -8,6 +8,7 @@
 //! interleave and a vanished or wedged client tears down only its own task, never
 //! stalling another (ADR-0002 §6).
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -23,13 +24,16 @@ use tracing::{debug, error, info, warn};
 
 use crate::bus::EventBus;
 use crate::codec::{line_reader, parse_request, ParsedLine};
-use crate::constants::{CONTROL_SOCKET_NAME, DEFAULT_IPC_DIR, IPC_DIR_ENV};
-use crate::dispatch::{handle_method, Dispatch, DispatchError, HandshakeConfig};
+use crate::constants::{CONTROL_SOCKET_NAME, DEFAULT_IPC_DIR, IPC_DIR_ENV, MAX_LINE_BYTES};
+use crate::dispatch::{handle_connected_method, Dispatch, DispatchError, HandshakeConfig};
 use crate::engine::EngineControl;
 use crate::error::{PARSE_ERROR_NUMERIC, PROTOCOL_PARSE_ERROR};
 use crate::events::EventEnvelope;
 use crate::messages::EventTopic;
-use crate::protocol::{ErrorResponse, RequestId, Response};
+use crate::protocol::{ErrorResponse, Request, RequestId, Response};
+use crate::start_attempt::StartConnection;
+
+const SCOPED_READ_AHEAD_LINES: usize = 64;
 
 /// Resolve the control-plane socket path, honoring the `CERASTREAM_IPC_DIR`
 /// override (defaults to `/run/cerastream/control.sock` — ADR-0002 §3).
@@ -149,22 +153,36 @@ impl IpcServer {
         let mut framed = line_reader(read_half);
 
         let mut handshaked = false;
+        let connection = StartConnection::next();
+        // Drop the guard before the socket halves, so EOF at the peer also
+        // orders cleanup of this connection's scoped work.
+        let _connection_close = ConnectionClose {
+            engine: self.engine.as_ref(),
+            connection,
+        };
+        let mut negotiated = None;
         let mut sub: Option<broadcast::Receiver<Arc<EventEnvelope>>> = None;
         let mut topics: Vec<EventTopic> = Vec::new();
         let mut inflight: Option<InFlight<'_>> = None;
+        let mut read_ahead = VecDeque::<String>::new();
+        let mut queued_bytes = 0;
 
         debug!("connection opened");
 
         loop {
+            let watch_close = inflight.as_ref().is_some_and(|call| call.scoped_start);
             tokio::select! {
-                // At most ONE dispatch per connection, which is what the guard
-                // buys: a client cannot pipeline a second request past a running
-                // one, so responses stay in request order and this task remains the
-                // only writer. What changed is that the in-flight call is no longer
-                // awaited INSIDE this arm — it gets its own, so `change-config`
-                // (declared worst case 65 s) no longer takes the event stream down
-                // with it for the duration.
-                line = framed.next(), if inflight.is_none() => {
+                // Dispatch remains serial. Only scoped Start reads ahead: a
+                // queued Start must see EOF before its reservation can be used.
+                line = async {
+                    if !watch_close {
+                        if let Some(raw) = read_ahead.pop_front() {
+                            queued_bytes -= raw.len() + 1;
+                            return Some(Ok(raw));
+                        }
+                    }
+                    framed.next().await
+                }, if inflight.is_none() || watch_close => {
                     match line {
                         None => {
                             info!("connection closed by peer");
@@ -179,7 +197,16 @@ impl IpcServer {
                             break;
                         }
                         Some(Ok(raw)) => {
-                            match self.begin_request(&raw, &mut write, handshaked).await {
+                            if watch_close {
+                                queued_bytes += raw.len() + 1;
+                                if queued_bytes > MAX_LINE_BYTES + 1 || read_ahead.len() == SCOPED_READ_AHEAD_LINES {
+                                    warn!("too much pipelined input during scoped Start; closing connection");
+                                    break;
+                                }
+                                read_ahead.push_back(raw);
+                                continue;
+                            }
+                            match self.begin_request(&raw, &mut write, handshaked, negotiated).await {
                                 Err(()) => {
                                     info!("write failed (peer gone); closing connection");
                                     break;
@@ -189,7 +216,10 @@ impl IpcServer {
                         }
                     }
                 }
-                (id, outcome) = drive_inflight(&mut inflight) => {
+                (id, capabilities_call, outcome) = drive_inflight(&mut inflight) => {
+                    if capabilities_call {
+                        negotiated = advertises_scoped_start(&outcome).then_some(connection);
+                    }
                     if self
                         .finish_request(id, outcome, &mut write, &mut handshaked, &mut sub, &mut topics)
                         .await
@@ -234,6 +264,7 @@ impl IpcServer {
         raw: &str,
         write: &mut OwnedWriteHalf,
         handshaked: bool,
+        negotiated: Option<StartConnection>,
     ) -> Result<Option<InFlight<'_>>, ()> {
         match parse_request(raw) {
             ParsedLine::Malformed(detail) => {
@@ -248,16 +279,27 @@ impl IpcServer {
                 Ok(None)
             }
             ParsedLine::Request(req) => {
-                let engine = self.engine.as_ref();
-                let handshake = &self.handshake;
                 let id = req.id.clone();
-                // `req` is MOVED into the future: it has to outlive this frame to
-                // be polled by the loop, and only the connection's own `self`
-                // borrows may cross that boundary.
-                let fut = Box::pin(async move {
-                    handle_method(engine, handshake, handshaked, &req.method, req.params).await
-                });
-                Ok(Some(InFlight { id, fut }))
+                let capabilities_call = req.method == "get-capabilities";
+                let scoped_start = negotiated.is_some()
+                    && req.method == "start"
+                    && req
+                        .params
+                        .as_ref()
+                        .is_some_and(|params| params.get("attempt_id").is_some());
+                let fut = Box::pin(drive_request(
+                    Arc::clone(&self.engine),
+                    Arc::clone(&self.handshake),
+                    handshaked,
+                    negotiated,
+                    *req,
+                ));
+                Ok(Some(InFlight {
+                    id,
+                    capabilities_call,
+                    scoped_start,
+                    fut,
+                }))
             }
         }
     }
@@ -305,11 +347,24 @@ impl IpcServer {
     }
 }
 
+struct ConnectionClose<'a> {
+    engine: &'a dyn EngineControl,
+    connection: StartConnection,
+}
+
+impl Drop for ConnectionClose<'_> {
+    fn drop(&mut self) {
+        self.engine.start_connection_closed(self.connection);
+    }
+}
+
 /// The one dispatch a connection may have running, held so the connection's
 /// `select!` can poll it as a peer of the event arm rather than awaiting it inside
 /// the inbound arm.
 struct InFlight<'a> {
     id: RequestId,
+    capabilities_call: bool,
+    scoped_start: bool,
     fut: Pin<Box<dyn Future<Output = Result<Dispatch, DispatchError>> + Send + 'a>>,
 }
 
@@ -321,16 +376,67 @@ struct InFlight<'a> {
 /// and no dispatch is ever started twice.
 async fn drive_inflight<'a>(
     inflight: &mut Option<InFlight<'a>>,
-) -> (RequestId, Result<Dispatch, DispatchError>) {
+) -> (RequestId, bool, Result<Dispatch, DispatchError>) {
     let outcome = match inflight.as_mut() {
         Some(entry) => entry.fut.as_mut().await,
         None => std::future::pending().await,
     };
-    let id = inflight
+    let request = inflight
         .take()
-        .expect("an outcome implies the dispatch was present")
-        .id;
-    (id, outcome)
+        .expect("an outcome implies the dispatch was present");
+    (request.id, request.capabilities_call, outcome)
+}
+
+async fn drive_request(
+    engine: Arc<dyn EngineControl>,
+    handshake: Arc<HandshakeConfig>,
+    handshaked: bool,
+    negotiated: Option<StartConnection>,
+    req: Request,
+) -> Result<Dispatch, DispatchError> {
+    let permit = if handshaked
+        && matches!(
+            req.method.as_str(),
+            "start" | "stop" | "cancel-start" | "change-config"
+        ) {
+        engine
+            .lifecycle_permit()
+            .map_err(crate::dispatch::engine_fail)?
+    } else {
+        None
+    };
+    let owned = permit.is_some();
+    let dispatch = async move {
+        let _permit = permit;
+        handle_connected_method(
+            engine.as_ref(),
+            &handshake,
+            handshaked,
+            negotiated,
+            &req.method,
+            req.params,
+        )
+        .await
+    };
+    if owned {
+        return tokio::spawn(dispatch).await.map_err(|error| {
+            crate::dispatch::engine_fail(crate::error::EngineError::Internal(format!(
+                "lifecycle task failed: {error}"
+            )))
+        })?;
+    }
+    dispatch.await
+}
+
+fn advertises_scoped_start(outcome: &Result<Dispatch, DispatchError>) -> bool {
+    let Ok(Dispatch::Reply(value)) = outcome else {
+        return false;
+    };
+    value["features"].as_array().is_some_and(|features| {
+        features
+            .iter()
+            .any(|feature| feature == crate::constants::ATTEMPT_SCOPED_START_FEATURE)
+    })
 }
 
 /// Await the next event while subscribed; pends forever when not subscribed so the

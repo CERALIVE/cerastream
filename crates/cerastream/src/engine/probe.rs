@@ -177,6 +177,7 @@ pub(crate) struct NetworkCodecCell {
     active_profile: String,
     encode: ActiveEncode,
     preview_realized: Option<PreviewEncoderRealized>,
+    graph: Option<std::sync::Weak<Mutex<super::Inner>>>,
 }
 
 impl NetworkCodecCell {
@@ -196,7 +197,15 @@ impl NetworkCodecCell {
             active_profile,
             encode,
             preview_realized,
+            graph: None,
         }
+    }
+
+    pub(super) fn for_scoped_build(mut self, engine: &super::Engine) -> Self {
+        if engine.inner.lock().attempt_owner.is_some() {
+            self.graph = Some(Arc::downgrade(&engine.inner));
+        }
+        self
     }
 
     /// Record `token` as the session's incoming codec and, on the FIRST
@@ -213,7 +222,26 @@ impl NetworkCodecCell {
         if self.published.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(bus) = self.bus.as_ref() {
+        if let Some(graph) = self.graph.as_ref() {
+            let Some(inner) = graph.upgrade() else { return };
+            let inner = inner.lock();
+            if inner.state != cerastream_ipc::messages::StreamState::Streaming {
+                return;
+            }
+            if let (Some(bus), Some(session)) = (&self.bus, &inner.session) {
+                if Arc::ptr_eq(&session.input_codec, &self.input_codec) {
+                    bus.publish(
+                        streaming_status(
+                            Some(session.active.clone()),
+                            session.active_profile.clone(),
+                            session.active_encode(),
+                            session.preview_encoder_realized(),
+                        )
+                        .with_attempt(inner.attempt_id()),
+                    );
+                }
+            }
+        } else if let Some(bus) = self.bus.as_ref() {
             let mut encode = self.encode.clone();
             encode.input_codec = Some(token);
             bus.publish(streaming_status(

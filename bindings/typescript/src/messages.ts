@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { failoverRatePolicyInputSchema } from './capture-status.js';
 import { AUDIO_DELAY_MAX_MS } from './constants.js';
 import { helloParamsSchema, helloResultSchema } from './envelope.js';
+import { startAttemptIdSchema } from './start-attempt.js';
 import {
 	audioBackendSchema,
 	balancerAlgorithmSchema,
@@ -23,14 +24,15 @@ import {
 // byte-for-byte to schema.md: the JSON shape on the wire is the contract.
 
 // ---- 1. start ----
-// `start` params ARE the unified engine config, so the wire shape and the
-// persisted profile can never drift (see types.cerastreamConfigSchema).
-export const startParamsSchema = cerastreamConfigSchema;
+export const startParamsSchema = cerastreamConfigSchema.extend({
+	attempt_id: startAttemptIdSchema.optional(),
+});
 export type StartParams = z.infer<typeof startParamsSchema>;
 
 export const startResultSchema = z.object({
 	session_id: z.string(),
 	state: streamStateSchema, // "starting" | "streaming"
+	attempt_id: startAttemptIdSchema.optional(),
 });
 export type StartResult = z.infer<typeof startResultSchema>;
 

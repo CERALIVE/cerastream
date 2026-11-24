@@ -12,7 +12,7 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.24.0";
+pub const SCHEMA_VERSION: &str = "0.25.0";
 
 /// Reserved mix limits; runtime support must be negotiated separately.
 pub const AUDIO_MIX_MAX_INPUTS: u8 = 4;
@@ -129,6 +129,9 @@ pub const PIPEWIRE_CAPTURE_FEATURE: &str = "pipewire-capture";
 /// the TypeScript bindings.
 pub const COMPOSITION_FEATURE: &str = "composition";
 
+/// Same-connection preparation and attempt-scoped cancellation are supported.
+pub const ATTEMPT_SCOPED_START_FEATURE: &str = "attempt-scoped-start";
+
 /// The named engine features `get-capabilities` advertises in `features`. This is
 /// the fail-closed negotiation contract (todo 16/17): CeraUI sends a new
 /// out-of-schema field ONLY when its feature is listed here, so an engine that
@@ -138,7 +141,7 @@ pub const COMPOSITION_FEATURE: &str = "composition";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 10] = [
+pub const ENGINE_FEATURES: [&str; 11] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
@@ -149,6 +152,7 @@ pub const ENGINE_FEATURES: [&str; 10] = [
     COMPOSITION_GEOMETRY_FEATURE,
     AUDIO_MIX_FEATURE,
     CAPTURE_SELECTION_CLEAR_FEATURE,
+    ATTEMPT_SCOPED_START_FEATURE,
 ];
 
 #[cfg(test)]

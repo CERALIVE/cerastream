@@ -115,7 +115,7 @@ impl Engine {
         kind: TransitionKind,
         projection: StartParams,
     ) {
-        inner.intent.set_pending(kind, projection);
+        inner.intent.set_pending(kind, projection, inner.counter);
     }
 
     /// Supervision-loop tick: promote a queued internal-transition request into
@@ -137,8 +137,15 @@ impl Engine {
         }
         inner.transition_scheduled = true;
         drop(inner);
+        let Ok(permit) = self.lifecycle_jobs.admit() else {
+            self.inner.lock().transition_scheduled = false;
+            return false;
+        };
         let engine = Arc::clone(self);
-        handle.spawn(run_internal_transition(engine));
+        handle.spawn(async move {
+            let _permit = permit;
+            run_internal_transition(engine).await;
+        });
         true
     }
 }
@@ -234,14 +241,17 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         )
     };
     let _lifecycle = engine.lifecycle.lock().await;
-    if cancel.load(Ordering::SeqCst) {
+    if cancel.load(Ordering::SeqCst) || engine.lifecycle_jobs.check_open().is_err() {
         engine.inner.lock().transition_cancel = None;
         return;
     }
     // A stop() may have won the lifecycle race while we waited for it.
     {
         let inner = engine.inner.lock();
-        if inner.session.is_none() || inner.state != StreamState::Streaming {
+        if inner.session.is_none()
+            || inner.state != StreamState::Streaming
+            || inner.counter != request.generation
+        {
             drop(inner);
             engine.inner.lock().transition_cancel = None;
             drop(claim);

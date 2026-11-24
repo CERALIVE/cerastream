@@ -453,7 +453,15 @@ fn post_bus_error(
     src: Option<&gstreamer::Element>,
     message: &str,
 ) -> Vec<String> {
-    let gst_bus = gstreamer::Bus::new();
+    let gst_bus = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .pipeline
+        .bus()
+        .unwrap();
     let mut builder = gstreamer::message::Error::builder(gstreamer::ResourceError::Failed, message);
     if let Some(src) = src {
         builder = builder.src(src);

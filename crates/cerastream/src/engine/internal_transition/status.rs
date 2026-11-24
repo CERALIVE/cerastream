@@ -6,7 +6,7 @@ use cerastream_ipc::events::{
 };
 use cerastream_ipc::messages::StreamState;
 
-use super::super::{Engine, Session};
+use super::super::Engine;
 
 /// The transition frame uses the outgoing session's real encode report, never
 /// fabricated codec or geometry. A standby-only session may have no capture
@@ -16,10 +16,11 @@ pub(super) fn transition_status_event(
     kind: TransitionKind,
     since_ms: u64,
 ) -> Option<Event> {
-    let mut active_encode = {
+    let (mut active_encode, attempt_id) = {
         let inner = engine.inner.lock();
-        inner.session.as_ref().map(Session::active_encode)
-    }?;
+        let session = inner.session.as_ref()?;
+        (session.active_encode(), inner.attempt_id())
+    };
     let mut capture = active_encode.capture.take().unwrap_or(CaptureStatus {
         state: CaptureState::Normal,
         live_inputs: Vec::new(),
@@ -37,6 +38,7 @@ pub(super) fn transition_status_event(
         seq: 0,
         state: StreamState::Streaming,
         streaming: true,
+        attempt_id,
         active_input: active_encode.active_input.clone(),
         active_profile: None,
         buffering: None,
@@ -74,6 +76,7 @@ pub(super) fn publish_idle_and_restore(engine: &Engine) {
         inner.current_params = None;
         inner.transition_cancel = None;
         inner.intent.projection_diverged = false;
+        inner.finish_attempt();
     }
     engine.publish(Event::status(StreamState::Idle, false, None));
 }

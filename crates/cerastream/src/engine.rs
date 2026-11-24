@@ -109,6 +109,7 @@ mod internal_transition;
 #[path = "engine/tests/internal_transition.rs"]
 mod internal_transition_tests;
 mod lifecycle;
+mod lifecycle_jobs;
 #[cfg(test)]
 #[path = "engine/tests/memory_cycles.rs"]
 mod memory_cycles;
@@ -137,6 +138,7 @@ mod reporting;
 #[path = "engine/tests/retime_watch.rs"]
 mod retime_watch_tests;
 mod retirement;
+mod start_attempt;
 mod state;
 mod teardown;
 mod types;
@@ -644,6 +646,8 @@ type LegRealizer = dyn Fn(
 
 pub(crate) struct Inner {
     session: Option<Session>,
+    reservations: start_attempt::Reservations,
+    attempt_owner: Option<Arc<start_attempt::AttemptOwner>>,
     retiring: Option<retirement::SessionRetirement>,
     state: StreamState,
     counter: u64,
@@ -742,6 +746,11 @@ pub struct Engine {
     /// (`list-devices`, `set-bitrate`, `switch-*`) do NOT take it, so they stay
     /// answerable while a `start`/`stop` is mid-flight.
     lifecycle: tokio::sync::Mutex<()>,
+    lifecycle_jobs: Arc<lifecycle_jobs::LifecycleJobs>,
+    #[cfg(test)]
+    start_validation_barrier: Mutex<Option<lifecycle_jobs::StartBarrier>>,
+    #[cfg(test)]
+    start_commit_barrier: Mutex<Option<lifecycle_jobs::StartBarrier>>,
     known_good: Mutex<change_policy::KnownGood>,
     /// Per-phase deadlines the config-change transaction runs under. Production
     /// uses [`change_policy::ChangeDeadlines::PRODUCTION`]; tests shrink them so
@@ -788,6 +797,8 @@ impl Engine {
             plan: PlatformPlan::new(platform),
             inner: Arc::new(Mutex::new(Inner {
                 session: None,
+                reservations: start_attempt::Reservations::default(),
+                attempt_owner: None,
                 retiring: None,
                 state: StreamState::Idle,
                 counter: 0,
@@ -811,8 +822,8 @@ impl Engine {
             preview_publisher: OnceLock::new(),
             preview_leg: Arc::new(SharedPreviewLeg::new()),
             device_registry: Arc::clone(&device_registry),
-            audio_monitor: Mutex::new(audio_backend::AudioMonitorController::production(
-                device_registry,
+            audio_monitor: Arc::new(Mutex::new(
+                audio_backend::AudioMonitorController::production(device_registry),
             )),
             buffering: Mutex::new(BufferingState::default()),
             audio_meter: Arc::new(Mutex::new(audio_meter::AudioMeter::with_backend(
@@ -821,6 +832,11 @@ impl Engine {
             streaming_levels: meter_bridge::StreamingLevelTap::default(),
             liveness_heartbeat_ms: AtomicU64::new(0),
             lifecycle: tokio::sync::Mutex::new(()),
+            lifecycle_jobs: Arc::new(lifecycle_jobs::LifecycleJobs::default()),
+            #[cfg(test)]
+            start_validation_barrier: Mutex::new(None),
+            #[cfg(test)]
+            start_commit_barrier: Mutex::new(None),
             known_good: Mutex::new(change_policy::KnownGood::default()),
             change_deadlines: Mutex::new(change_policy::ChangeDeadlines::PRODUCTION),
             #[cfg(test)]
@@ -897,47 +913,42 @@ impl Engine {
             Some(s) => s.liveness.advancing_at(now),
         }
     }
-
-    /// SIGTERM shutdown: tear down any live session in the ADR-0005 order. The IPC
-    /// server is already stopped by the caller (shutdown ordering: IPC → pipeline
-    /// NULL → transport close → notify).
-    pub async fn shutdown(&self) {
-        {
-            let mut inner = self.inner.lock();
-            inner.intent.clear_transaction();
-            inner.intent.projection_diverged = false;
-            inner.transition_scheduled = false;
-            if let Some(cancel) = &inner.transition_cancel {
-                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        // Hold `lifecycle` across the whole teardown so a start() still mid-build
-        // finishes and commits its session BEFORE we take it down — otherwise the
-        // late commit escapes teardown (C2). Same mutex start()/stop() hold.
-        let _lifecycle = self.lifecycle.lock().await;
-        self.await_session_retirement().await;
-        // Never hold `inner` across the blocking teardown (thread joins + NULL
-        // transition): take the session out, then tear it down off the worker.
-        let session = {
-            let mut inner = self.inner.lock();
-            inner.state = StreamState::Stopping;
-            inner.current_params = None;
-            inner.session.take()
-        };
-        self.known_good.lock().forget_candidate();
-        if let Some(session) = session {
-            teardown_off_worker(session).await;
-        }
-        // Drop the now-dead program preview leg and leave session mode: the device
-        // is released, so re-arm the idle preview pipeline if a consumer is still
-        // connected (Todo 58). The desired-active flag survives the transition.
-        self.preview_leg.leave_session();
-        self.inner.lock().state = StreamState::Idle;
-    }
 }
 
 #[async_trait]
 impl EngineControl for Engine {
+    fn lifecycle_permit(&self) -> Result<Option<Box<dyn Send>>, EngineError> {
+        let permit = self.lifecycle_jobs.admit()?;
+        Ok(Some(Box::new(permit)))
+    }
+
+    async fn prepare_start(
+        &self,
+        connection: cerastream_ipc::start_attempt::StartConnection,
+    ) -> Result<cerastream_ipc::start_attempt::PrepareStartResult, EngineError> {
+        self.prepare_start_impl(connection)
+    }
+
+    fn start_connection_closed(&self, connection: cerastream_ipc::start_attempt::StartConnection) {
+        self.close_start_connection(connection);
+    }
+
+    async fn start_attempt(
+        &self,
+        params: StartParams,
+        id: cerastream_ipc::start_attempt::StartAttemptId,
+        connection: cerastream_ipc::start_attempt::StartConnection,
+    ) -> Result<StartResult, EngineError> {
+        self.start_attempt_impl(params, id, connection).await
+    }
+
+    async fn cancel_start(
+        &self,
+        params: cerastream_ipc::start_attempt::CancelStart,
+    ) -> Result<cerastream_ipc::start_attempt::CancelStart, EngineError> {
+        self.cancel_start_impl(params).await
+    }
+
     async fn set_audio_mix(
         &self,
         params: cerastream_ipc::messages::SetAudioMixParams,

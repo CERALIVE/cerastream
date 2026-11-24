@@ -27,6 +27,7 @@ pub mod messages;
 pub mod protocol;
 pub mod server;
 pub mod session_switch;
+pub mod start_attempt;
 
 pub use audio_level::{
     AudioInputLevel, MeterOwner, MeterSourceIdentity, MeterUnavailableReason, AUDIO_LEVEL_FLOOR_DB,

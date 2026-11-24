@@ -50,15 +50,18 @@ use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Res
 use cerastream_ipc::session_switch::{
     ListSwitchTargetsResult, SessionSwitchTarget, SessionSwitchTargetKind,
 };
+use cerastream_ipc::start_attempt::{
+    AttemptStartResult, CancelStart, PrepareStartResult, StartRequest,
+};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bindings/typescript/fixtures/ipc")
 }
 
 #[test]
-fn capture_failover_contract_advances_the_schema_without_changing_the_protocol() {
+fn attempt_start_contract_advances_the_schema_without_changing_the_protocol() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.24.0");
+    assert_eq!(SCHEMA_VERSION, "0.25.0");
 }
 
 struct Emitter {
@@ -294,6 +297,7 @@ fn emit_events(e: &mut Emitter) {
             seq: 1,
             state: StreamState::Streaming,
             streaming: true,
+            attempt_id: None,
             active_input: Some("video0".into()),
             active_profile: Some("balanced".into()),
             buffering: None,
@@ -498,6 +502,7 @@ fn emit_capture_statuses(e: &mut Emitter) {
                 seq: 10,
                 state: StreamState::Streaming,
                 streaming: true,
+                attempt_id: None,
                 active_input: Some("video1".into()),
                 active_profile: None,
                 buffering: None,
@@ -803,6 +808,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
                 "video-passthrough".into(),
                 "composition".into(),
                 cerastream_ipc::constants::CAPTURE_SELECTION_CLEAR_FEATURE.into(),
+                cerastream_ipc::constants::ATTEMPT_SCOPED_START_FEATURE.into(),
             ]),
             pixel_paths: Some(cerastream_ipc::messages::PixelPaths::SiliconOnly),
         },
@@ -831,13 +837,71 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         },
     );
 
+    emit_attempt_methods(&mut e);
     emit_audio_mix_method(&mut e);
     emit_events(&mut e);
     emit_capture_statuses(&mut e);
     emit_envelopes(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 45, "fixture corpus count drifted");
+    assert_eq!(count, 52, "fixture corpus count drifted");
+}
+
+fn emit_attempt_methods(e: &mut Emitter) {
+    let id = "987fa037-ff9a-4dfa-b1e3-1c23ef05a6ca"
+        .to_owned()
+        .try_into()
+        .unwrap();
+    e.method_result(
+        "prepare-start",
+        &PrepareStartResult {
+            attempt_id: id,
+            expires_in_ms: 30_000,
+        },
+    );
+    let id = "987fa037-ff9a-4dfa-b1e3-1c23ef05a6ca"
+        .to_owned()
+        .try_into()
+        .unwrap();
+    let cancel = CancelStart { attempt_id: id };
+    e.method_params("cancel-start", &cancel);
+    e.method_result("cancel-start", &cancel);
+    e.emit(
+        "start.scoped-params",
+        json!({"group": "method-params", "method": "start"}),
+        &StartRequest {
+            config: sample_start_params(),
+            attempt_id: Some(cancel.attempt_id.clone()),
+        },
+    );
+    e.emit(
+        "start.scoped-result",
+        json!({"group": "method-result", "method": "start"}),
+        &AttemptStartResult {
+            started: StartResult {
+                session_id: "cs-1".into(),
+                state: StreamState::Streaming,
+            },
+            attempt_id: cancel.attempt_id.clone(),
+        },
+    );
+    e.emit(
+        "event.status-scoped",
+        json!({"group": "event", "topic": "status"}),
+        &EventEnvelope::new(
+            Event::status(StreamState::Streaming, true, None).with_attempt(Some(cancel.attempt_id)),
+        ),
+    );
+    e.envelope(
+        "envelope.error-not-owner",
+        "error",
+        &ErrorResponse::application(
+            Some(RequestId::Number(4)),
+            RpcErrorCode::StateNotOwner,
+            "no matching Start attempt",
+            None,
+        ),
+    );
 }
 
 fn emit_envelopes(e: &mut Emitter) {

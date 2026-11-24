@@ -1,5 +1,9 @@
 import { existsSync } from 'node:fs';
-import { CONTROL_SOCKET_PATH, PROTOCOL_VERSION } from './constants.js';
+import {
+	ATTEMPT_SCOPED_START_FEATURE,
+	CONTROL_SOCKET_PATH,
+	PROTOCOL_VERSION,
+} from './constants.js';
 import {
 	type HelloResult,
 	helloResultSchema,
@@ -47,9 +51,17 @@ import {
 	type SwitchInputResult,
 	setAudioMixResultSchema,
 	setEdidProfileResultSchema,
+	startParamsSchema,
+	startResultSchema,
 } from './messages.js';
 import { controlSocketPath } from './paths.js';
 import { type ListSwitchTargetsResult, listSwitchTargetsResultSchema } from './session-switch.js';
+import {
+	type CancelStart,
+	cancelStartSchema,
+	type PrepareStartResult,
+	prepareStartResultSchema,
+} from './start-attempt.js';
 import { LineSocket } from './transport.js';
 
 /** Options for {@link connect}. All optional — `connect({})` is valid. */
@@ -99,6 +111,12 @@ export interface CerastreamClient {
 	 * @throws {CerastreamRpcError} when params are invalid or already streaming.
 	 */
 	start(params: StartParams): Promise<StartResult>;
+
+	/** Prepare one launch on the same socket that advertised attempt-scoped Start. */
+	prepareStart(): Promise<PrepareStartResult>;
+
+	/** Cancel only this attempt. Success does not imply that the device is Idle. */
+	cancelStart(params: CancelStart): Promise<CancelStart>;
 
 	/**
 	 * Stop the streaming pipeline. Idempotent. Stops the pipeline, NOT the OS process.
@@ -220,6 +238,8 @@ class ClientImpl implements CerastreamClient {
 	hello!: HelloResult;
 
 	private socket: LineSocket | undefined;
+	private scopedSocket: LineSocket | undefined;
+	private readonly prepared = new Map<string, number>();
 	private nextId = 1;
 	private readonly pending = new Map<RequestId, Pending>();
 	private readonly subscriptions = new Set<ActiveSubscription>();
@@ -273,8 +293,66 @@ class ClientImpl implements CerastreamClient {
 		return helloResultSchema.parse(raw);
 	}
 
-	start(params: StartParams): Promise<StartResult> {
-		return this.call('start', params);
+	async start(params: StartParams): Promise<StartResult> {
+		const parsed = startParamsSchema.parse(params);
+		if (parsed.attempt_id === undefined) {
+			return startResultSchema.parse(await this.rawRequest('start', parsed));
+		}
+		const socket = this.socket;
+		if (!socket || socket !== this.scopedSocket || !this.prepared.has(parsed.attempt_id)) {
+			throw new CerastreamConnectionError(
+				'Start attempt was not prepared on this socket',
+				undefined,
+				'lost',
+			);
+		}
+		const result = startResultSchema.parse(await this.rawRequest('start', parsed));
+		if (result.attempt_id !== parsed.attempt_id) {
+			throw new CerastreamConnectionError(
+				'Start reply did not echo the attempt ID',
+				undefined,
+				'lost',
+			);
+		}
+		return result;
+	}
+	async prepareStart(): Promise<PrepareStartResult> {
+		const socket = this.socket;
+		if (!socket || socket !== this.scopedSocket) {
+			throw new CerastreamConnectionError(
+				'attempt-scoped Start was not negotiated on this socket',
+				undefined,
+				'lost',
+			);
+		}
+		const prepared = prepareStartResultSchema.parse(
+			await this.rawRequest('prepare-start', undefined),
+		);
+		if (socket !== this.socket) {
+			throw new CerastreamConnectionError(
+				'Start preparation socket was replaced',
+				undefined,
+				'lost',
+			);
+		}
+		const now = performance.now();
+		for (const [id, expires] of this.prepared) {
+			if (expires <= now) this.prepared.delete(id);
+		}
+		this.prepared.set(prepared.attempt_id, now + prepared.expires_in_ms);
+		return prepared;
+	}
+	async cancelStart(params: CancelStart): Promise<CancelStart> {
+		const parsed = cancelStartSchema.parse(params);
+		const result = cancelStartSchema.parse(await this.rawRequest('cancel-start', parsed));
+		if (result.attempt_id !== parsed.attempt_id) {
+			throw new CerastreamConnectionError(
+				'Cancel reply did not echo the attempt ID',
+				undefined,
+				'lost',
+			);
+		}
+		return result;
 	}
 	stop(params?: StopParams): Promise<StopResult> {
 		return this.call('stop', params);
@@ -304,7 +382,16 @@ class ClientImpl implements CerastreamClient {
 		return listSwitchTargetsResultSchema.parse(await this.rawRequest('list-switch-targets', {}));
 	}
 	async getCapabilities(): Promise<GetCapabilitiesResult> {
-		return getCapabilitiesResultSchema.parse(await this.rawRequest('get-capabilities', undefined));
+		const socket = this.socket;
+		const caps = getCapabilitiesResultSchema.parse(
+			await this.rawRequest('get-capabilities', undefined),
+		);
+		if (socket === this.socket) {
+			this.scopedSocket = caps.features?.includes(ATTEMPT_SCOPED_START_FEATURE)
+				? socket
+				: undefined;
+		}
+		return caps;
 	}
 	async changeConfig(params: ChangeConfigParams): Promise<ChangeConfigResult> {
 		return changeConfigResultSchema.parse(
@@ -334,6 +421,8 @@ class ClientImpl implements CerastreamClient {
 
 	async close(): Promise<void> {
 		this.intentionalClose = true;
+		this.scopedSocket = undefined;
+		this.prepared.clear();
 		for (const sub of this.subscriptions) sub.close();
 		const conn = new CerastreamConnectionError('client closed', undefined, 'closed');
 		this.rejectAllPending(conn);
@@ -446,6 +535,8 @@ class ClientImpl implements CerastreamClient {
 
 	private onClose(err?: Error): void {
 		this.socket = undefined;
+		this.scopedSocket = undefined;
+		this.prepared.clear();
 		if (this.intentionalClose) return;
 		const conn = new CerastreamConnectionError('control connection lost', err, 'lost');
 		this.rejectAllPending(conn);

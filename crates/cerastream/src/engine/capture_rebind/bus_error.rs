@@ -38,6 +38,8 @@ use cerastream_core::graph::GraphSpec;
 use cerastream_core::sources::DiscoveredDevice;
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::Event;
+use cerastream_ipc::messages::StreamState;
+use cerastream_ipc::EventBus;
 
 use crate::engine::capture::{capture_leg_spec, CaptureLegBuild, CaptureLegSpecError};
 use crate::engine::capture_resilience::capture_degraded_notice;
@@ -244,6 +246,24 @@ pub(crate) struct CaptureErrorRouter {
 impl CaptureErrorRouter {
     pub(in crate::engine) fn new(inner: Arc<Mutex<Inner>>) -> Self {
         Self { inner: Some(inner) }
+    }
+
+    pub(crate) fn publish_eos(&self, pipeline_bus: &gst::Bus, bus: &EventBus) {
+        // Hold the authority check through publication: teardown may have
+        // detached this graph even if its bus worker already dequeued EOS.
+        let active = self.inner.as_ref().map(|inner| inner.lock());
+        if active.as_ref().is_some_and(|inner| {
+            inner.state != StreamState::Streaming
+                || inner
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.pipeline.bus())
+                    .as_ref()
+                    != Some(pipeline_bus)
+        }) {
+            return;
+        }
+        bus.publish(Event::status(StreamState::Idle, false, None));
     }
 
     /// The event the bus watch should publish for one pipeline `Error`, or `None`

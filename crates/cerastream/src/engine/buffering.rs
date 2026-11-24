@@ -76,13 +76,18 @@ pub(crate) enum DrainBatch {
 /// preserving FIFO order — until [`DiskSpool::drain_next`] disengages it under the
 /// ring lock and a resumed-streaming status is published. The blocking
 /// `transport.send`s run WITHOUT holding `inner`.
-pub(crate) fn drain_step(ctx: &EgressCtx, stop: &AtomicBool, slice: Option<Duration>) -> bool {
-    let (transport, spool, mut first_packet, active_profile, active_encode, preview_realized) = {
+pub(crate) fn drain_step(
+    ctx: &EgressCtx,
+    stop: &AtomicBool,
+    slice: Option<Duration>,
+    ring: Option<&Arc<super::catchup::CatchUpRing>>,
+) -> bool {
+    let (transport, spool, mut first_packet, generation) = {
         let inner = ctx.inner.lock();
         let Some(session) = inner.session.as_ref() else {
             return false;
         };
-        if !session.draining {
+        if !session.draining || ring.is_some_and(|ring| !Arc::ptr_eq(ring, &session.egress.ring)) {
             return false;
         }
         let Some(spool) = session.spool.clone() else {
@@ -92,9 +97,7 @@ pub(crate) fn drain_step(ctx: &EgressCtx, stop: &AtomicBool, slice: Option<Durat
             Arc::clone(&session.transport),
             spool,
             session.drain_first_packet,
-            session.active_profile.clone(),
-            session.active_encode(),
-            session.preview_encoder_realized(),
+            inner.counter,
         )
     };
 
@@ -132,6 +135,13 @@ pub(crate) fn drain_step(ctx: &EgressCtx, stop: &AtomicBool, slice: Option<Durat
     }
     {
         let mut inner = ctx.inner.lock();
+        if inner.counter != generation
+            || (inner.attempt_owner.is_some()
+                && inner.state != cerastream_ipc::messages::StreamState::Streaming)
+        {
+            return false;
+        }
+        let attempt_id = inner.attempt_id();
         if let Some(session) = inner.session.as_mut() {
             session.drain_first_packet = first_packet;
             if !matches!(result, DrainBatch::More) {
@@ -140,16 +150,18 @@ pub(crate) fn drain_step(ctx: &EgressCtx, stop: &AtomicBool, slice: Option<Durat
             if matches!(result, DrainBatch::SendFailed) {
                 session.reconnect_request.store(true, Ordering::Release);
             }
+            if matches!(result, DrainBatch::Done | DrainBatch::ReadFailed) {
+                ctx.publish(
+                    streaming_status(
+                        None,
+                        session.active_profile.clone(),
+                        session.active_encode(),
+                        session.preview_encoder_realized(),
+                    )
+                    .with_attempt(attempt_id),
+                );
+            }
         }
-    }
-
-    if matches!(result, DrainBatch::Done | DrainBatch::ReadFailed) {
-        ctx.publish(streaming_status(
-            None,
-            active_profile,
-            active_encode,
-            preview_realized,
-        ));
     }
     matches!(result, DrainBatch::More)
 }
@@ -185,7 +197,7 @@ impl Engine {
     #[cfg(test)]
     pub fn drain_tick(&self) {
         let never = AtomicBool::new(false);
-        drain_step(&self.egress_ctx(), &never, None);
+        drain_step(&self.egress_ctx(), &never, None, None);
     }
 
     /// Publish rate-limited egress-spool buffering telemetry (Task 32). Driven
@@ -230,6 +242,17 @@ impl Engine {
             warning = spool_disk_warning(disk, budget);
         }
         let now = self.now_ms();
+        let inner = self.inner.lock();
+        let current = inner
+            .session
+            .as_ref()
+            .is_some_and(|session| Arc::ptr_eq(&ring, &session.egress.ring));
+        if !current
+            || (inner.attempt_owner.is_some()
+                && inner.state != cerastream_ipc::messages::StreamState::Streaming)
+        {
+            return;
+        }
 
         let publish = {
             let mut st = self.buffering.lock();
@@ -248,7 +271,10 @@ impl Engine {
         };
 
         if publish {
-            self.publish(Event::buffering_status(engaged, spooled, headroom, warning));
+            self.publish(
+                Event::buffering_status(engaged, spooled, headroom, warning)
+                    .with_attempt(inner.attempt_id()),
+            );
         }
     }
 
@@ -276,8 +302,14 @@ impl Engine {
         {
             return;
         }
-        let (status, restart, subject) = {
+        let (restart, subject) = {
             let mut inner = self.inner.lock();
+            if inner.attempt_owner.is_some()
+                && inner.state != cerastream_ipc::messages::StreamState::Streaming
+            {
+                return;
+            }
+            let attempt_id = inner.attempt_id();
             let Some(session) = inner.session.as_mut() else {
                 return;
             };
@@ -287,16 +319,16 @@ impl Engine {
                 .encoder_health_subject()
                 .unwrap_or_default()
                 .to_string();
-            (
+            self.publish(
                 streaming_status(
                     Some(session.active.clone()),
                     session.active_profile.clone(),
                     session.active_encode(),
                     session.preview_encoder_realized(),
-                ),
-                restart,
-                subject,
-            )
+                )
+                .with_attempt(attempt_id),
+            );
+            (restart, subject)
         };
         self.liveness_heartbeat_ms.store(now, Ordering::Relaxed);
         if let Some(delta) = restart {
@@ -310,6 +342,5 @@ impl Engine {
                 delta.kernel_faults_report(),
             );
         }
-        self.publish(status);
     }
 }

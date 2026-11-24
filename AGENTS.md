@@ -69,7 +69,7 @@ and read the contract for the subsystem you touch. This index routes every prese
 | CI cache contracts | [CI CACHE CONTRACT](docs/agents/ci-cache-contract.md) |
 | Soak timing | [SOAK GATING (PR-fast vs release-full)](docs/agents/soak-gating-pr-fast-vs-release-full.md) |
 | Subsystem inventory | [WHERE TO LOOK](docs/agents/where-to-look.md) |
-| Wire capabilities / sources / output route / audio mix and geometry schema 0.23.0 | [CAPABILITY CONTRACT [PARTIAL]](docs/agents/capability-contract.md) |
+| Wire capabilities and scoped Start/Cancel | [Capability contract](docs/agents/capability-contract.md), [IPC schema](docs/adr/schema.md) |
 | Program audio, live controls, levels and synthetic fixture admission | [PROGRAM AUDIO](docs/agents/audio-switching-phase-1-5.md) |
 | PipeWire capture clock policy and bounded hand-over | [Isolated audio harness](docs/notes/audio-clock-characterization.md) |
 | ALSA drift characterization and qualification limits | [ALSA clock notes](docs/notes/alsa-drift.md) |

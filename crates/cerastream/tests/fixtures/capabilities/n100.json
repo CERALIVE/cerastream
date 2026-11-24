@@ -44,7 +44,8 @@
     "audio-pcm-spec",
     "capture-standby",
     "failover-rate-policy",
-    "capture-selection-clear"
+    "capture-selection-clear",
+    "attempt-scoped-start"
   ],
   "fec_capable": true,
   "latency_range": {

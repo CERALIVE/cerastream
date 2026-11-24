@@ -80,15 +80,26 @@ impl EgressCtx {
 
     /// The resumed-streaming `Status` for the live session, or `None` if it went
     /// away underneath us.
-    fn resumed_status(&self) -> Option<Event> {
+    fn publish_resumed_status(&self, ring: &Arc<CatchUpRing>) {
         let inner = self.inner.lock();
-        let session = inner.session.as_ref()?;
-        Some(streaming_status(
-            None,
-            session.active_profile.clone(),
-            session.active_encode(),
-            session.preview_encoder_realized(),
-        ))
+        let Some(session) = inner.session.as_ref() else {
+            return;
+        };
+        if !Arc::ptr_eq(ring, &session.egress.ring)
+            || (inner.attempt_owner.is_some()
+                && inner.state != cerastream_ipc::messages::StreamState::Streaming)
+        {
+            return;
+        }
+        self.publish(
+            streaming_status(
+                None,
+                session.active_profile.clone(),
+                session.active_encode(),
+                session.preview_encoder_realized(),
+            )
+            .with_attempt(inner.attempt_id()),
+        );
     }
 }
 
@@ -368,9 +379,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 if resume_pending {
                     // §9.3 — the resume is announced by a delivered byte, never
                     // by a socket that merely connected.
-                    if let Some(status) = worker.ctx.resumed_status() {
-                        worker.ctx.publish(status);
-                    }
+                    worker.ctx.publish_resumed_status(&worker.handles.ring);
                     resume_pending = false;
                 }
             }
@@ -413,7 +422,12 @@ fn drain_spool(worker: &EgressWorker, buf: &mut Vec<u8>) {
     let slice = Duration::from_millis(DRAIN_SLICE_MS);
     while spool.is_engaged() && !worker.handles.stop.load(Ordering::Acquire) {
         absorb_into_spool_tail(worker, spool, buf);
-        if !drain_step(&worker.ctx, &worker.handles.stop, Some(slice)) {
+        if !drain_step(
+            &worker.ctx,
+            &worker.handles.stop,
+            Some(slice),
+            Some(&worker.handles.ring),
+        ) {
             break;
         }
     }

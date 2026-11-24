@@ -190,6 +190,23 @@ event.
   per-request timeout. Commands are defined to be idempotent where the underlying
   operation allows it (e.g. `stop` while already stopped succeeds).
 
+Scoped Start is the exception to transparent reconnect: negotiate
+`attempt-scoped-start`, prepare, and submit on one physical connection.
+The server watches for EOF while a scoped Start is pending. It keeps dispatch
+serial, buffering at most 64 pipelined lines and 1 MiB plus the framing byte
+while waiting. Overflow closes the connection. Closure revokes this socket's
+reservations and signals cancellation before commit, not after it.
+Continue cleanup on a separately handshaked socket with `cancel-start` for
+that attempt only. Device-wide `stop` is an explicit operator action, never
+an automatic fallback for an ambiguous Start. A Cancel receipt covers its
+target, not current device liveness.
+
+Once admitted, graph-changing jobs outlive their reply waiters; a failed or
+blocked socket write cannot abandon a native graph. Shutdown seals job
+admission (including requests still validating on already-accepted sockets)
+before draining owners and tearing down the runtime. See
+[the wire contract](schema.md#0250--attempt-scoped-start-and-cancel).
+
 ### What this replaces
 
 | Legacy mechanism | Replacement |

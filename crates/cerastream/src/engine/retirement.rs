@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cerastream_core::preview::{LegControl, PreviewActivation, PreviewSourceFailure};
+use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::StreamState;
 use parking_lot::Mutex;
 use tokio::task::JoinSet;
 
+use super::start_attempt::{AttemptOwner, Settlement};
 use super::teardown::TeardownTimeout;
 use super::{Engine, Inner, Session, SharedPreviewLeg};
 
@@ -15,20 +17,42 @@ pub(super) struct SessionRetirement {
     task: JoinSet<Result<(), Box<Session>>>,
     failed: bool,
     failed_session: Option<Box<Session>>,
+    attempt: Option<Arc<AttemptOwner>>,
 }
 
 impl SessionRetirement {
+    pub(super) fn track_attempt(&mut self, owner: Arc<AttemptOwner>) {
+        *owner.settlement.lock() = if self.failed {
+            Settlement::Quarantined
+        } else {
+            Settlement::Retiring
+        };
+        self.attempt = Some(owner);
+    }
+
+    pub(super) fn attempt_owner(&self) -> Option<&Arc<AttemptOwner>> {
+        self.attempt.as_ref()
+    }
+
     fn poll(&mut self) -> bool {
         if self.failed {
             return false;
         }
         match self.task.try_join_next() {
-            Some(Ok(Ok(()))) => true,
+            Some(Ok(Ok(()))) => {
+                if let Some(owner) = self.attempt.as_ref() {
+                    *owner.settlement.lock() = Settlement::Released;
+                }
+                true
+            }
             Some(result) => {
                 if let Ok(Err(session)) = result {
                     self.failed_session = Some(session);
                 }
                 self.failed = true;
+                if let Some(owner) = self.attempt.as_ref() {
+                    *owner.settlement.lock() = Settlement::Quarantined;
+                }
                 cerastream_core::jlog!(
                     Error,
                     "session retirement failed; capture remains fenced until service restart"
@@ -47,11 +71,22 @@ impl Engine {
         let mut inner = self.inner.lock();
         inner.current_params = None;
         inner.state = StreamState::Idle;
-        let Some(mut session) = inner.session.take() else {
+        let Some(session) = inner.session.take() else {
             return;
         };
+        self.install_retirement(&mut inner, session, None);
+    }
+
+    /// Transfer a graph even if it never reached `Inner.session`.
+    pub(super) fn install_retirement(
+        &self,
+        inner: &mut Inner,
+        mut session: Session,
+        restore_audio: Option<cerastream_core::config::AudioBackend>,
+    ) {
         let preview = Arc::clone(&self.preview_leg);
         let meter = Arc::clone(&self.audio_meter);
+        let monitor = Arc::clone(&self.audio_monitor);
         let bus = Arc::clone(&self.bus);
         let mut task = JoinSet::new();
         task.spawn_blocking(move || {
@@ -63,6 +98,16 @@ impl Engine {
             // Neither the NULL return nor teardown's last statement acknowledges them.
             drop(session);
             super::meter_bridge::release_stream_meter(&meter, &bus);
+            if let Some(backend) = restore_audio {
+                if let Err(error) =
+                    super::audio_backend::apply_audio_backend(&monitor, &meter, backend)
+                {
+                    cerastream_core::jlog!(
+                        Error,
+                        "audio backend restore after retirement: {error}"
+                    );
+                }
+            }
             preview.leave_session();
             Ok(())
         });
@@ -70,6 +115,7 @@ impl Engine {
             task,
             failed: false,
             failed_session: None,
+            attempt: None,
         });
     }
 
@@ -83,6 +129,10 @@ impl Engine {
                     return false;
                 }
                 inner.retiring = None;
+                if inner.state == StreamState::Stopping {
+                    inner.state = StreamState::Idle;
+                    self.publish(Event::status(StreamState::Idle, false, None));
+                }
                 true
             }
             None => true,
@@ -91,6 +141,15 @@ impl Engine {
 
     pub(super) async fn await_session_retirement(&self) {
         while !self.poll_session_retirement() {
+            if self
+                .inner
+                .lock()
+                .retiring
+                .as_ref()
+                .is_some_and(|retirement| retirement.failed)
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
@@ -98,7 +157,11 @@ impl Engine {
     pub(crate) async fn teardown_bounded(&self, deadline: Duration) -> Result<(), TeardownTimeout> {
         tokio::time::timeout(deadline, self.await_session_retirement())
             .await
-            .map_err(|_| TeardownTimeout)
+            .map_err(|_| TeardownTimeout)?;
+        if self.inner.lock().retiring.is_some() {
+            return Err(TeardownTimeout);
+        }
+        Ok(())
     }
 
     /// Reap only completed ownership; native teardown and preview rearm run on the

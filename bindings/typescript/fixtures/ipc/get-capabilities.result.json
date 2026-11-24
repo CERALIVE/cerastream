@@ -81,7 +81,8 @@
   "features": [
     "video-passthrough",
     "composition",
-    "capture-selection-clear"
+    "capture-selection-clear",
+    "attempt-scoped-start"
   ],
   "pixel_paths": "silicon-only"
 }

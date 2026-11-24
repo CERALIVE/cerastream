@@ -364,7 +364,7 @@ impl Engine {
                     .input_id
                     .clone()
                     .unwrap_or_else(|| source_kind.as_str().to_string());
-                let codec_cell = Arc::new(NetworkCodecCell::new(
+                let codec_cell = NetworkCodecCell::new(
                     Arc::clone(&input_codec),
                     self.bus.get().cloned(),
                     Some(net_active.clone()),
@@ -382,7 +382,7 @@ impl Engine {
                         )
                     },
                     preview_encode.realized(),
-                ));
+                );
                 match splice_network_leg(
                     &pipeline,
                     &switch,
@@ -392,7 +392,7 @@ impl Engine {
                     legs.len(),
                     audio_branch,
                     Arc::clone(&audio_delay_ms),
-                    Some(codec_cell),
+                    Some(Arc::new(codec_cell.for_scoped_build(self))),
                     self.plan,
                 ) {
                     Ok(pad) => legs.push(passive_leg(source_kind.as_str().to_string(), pad)),
