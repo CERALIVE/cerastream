@@ -757,9 +757,7 @@ mod live {
             assert!(matches!(state, SidecarState::Closed));
         }
 
-        /// A worker that vanished without answering must not strand the sidecar in
-        /// `ReleaseInFlight` forever — there is no longer anything to resume — and it
-        /// must not read as released either.
+        /// A vanished worker is neither in flight nor confirmed released.
         #[test]
         fn a_release_worker_that_disappears_is_unconfirmed_rather_than_in_flight() {
             let (tx, rx) = std::sync::mpsc::channel::<bool>();
