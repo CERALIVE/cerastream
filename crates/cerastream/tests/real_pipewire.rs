@@ -216,6 +216,7 @@ fn capture() -> Pipeline {
 fn engine_capture() -> (Pipeline, Pipeline, mpsc::Receiver<gst::ClockTime>) {
     gst::init().expect("GStreamer");
     let program = Pipeline(gst::Pipeline::new());
+    audio_bridge::fix_clock(&program.0);
     let input = audio_bridge::program_source(&program.0, "program-capture").unwrap();
     let sink = gstreamer_app::AppSink::builder()
         .sync(false)

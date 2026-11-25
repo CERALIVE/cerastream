@@ -1,6 +1,6 @@
 //! Program audio mix admission is checked before any pipeline is opened.
 use cerastream_core::config::Config;
-use cerastream_core::sources::{DiscoveredDevice, NullSink};
+use cerastream_core::sources::{DiscoveredDevice, NullSink, PipeWireNodeIdentity};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use super::Engine;
 
 #[path = "audio_mix/harness.rs"]
-mod harness;
+pub(in crate::engine) mod harness;
 use harness::*;
 
 #[path = "audio_mix/live.rs"]
@@ -22,18 +22,32 @@ mod live;
 #[path = "audio_mix/recovery.rs"]
 mod recovery;
 
+#[path = "audio_mix/session_report.rs"]
+mod session_report;
+
+/// A card both backends can open: by its ALSA id, or by its PipeWire node.
+fn card(id: &str) -> DiscoveredDevice {
+    DiscoveredDevice::audio(id, &format!("hw:CARD={id}"))
+        .with_alsa_card_id(id)
+        .with_pipewire_node(PipeWireNodeIdentity {
+            node_name: Some(format!("node-{id}")),
+            alsa_card_id: Some(id.into()),
+            ..PipeWireNodeIdentity::default()
+        })
+}
+
 fn engine() -> Engine {
+    engine_with(|id| DiscoveredDevice::audio(id, &format!("hw:CARD={id}")).with_alsa_card_id(id))
+}
+
+fn engine_with(card: impl Fn(&str) -> DiscoveredDevice) -> Engine {
     gstreamer::init().unwrap();
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     let mut registry =
         cerastream_core::sources::DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
     let now = Instant::now();
-    for id in ["A", "B", "C", "D", "E"] {
-        let selection = format!("hw:CARD={id}");
-        registry.observe_added(
-            DiscoveredDevice::audio(id, &selection).with_alsa_card_id(id),
-            now,
-        );
+    for id in ["A", "B", "C", "D", "E", "USB"] {
+        registry.observe_added(card(id), now);
     }
     registry.flush(now);
     *engine.device_registry.lock().unwrap() = registry;
@@ -110,6 +124,16 @@ async fn audio_mix_validation_rejects_each_invalid_contract_before_building() {
             json!({"inputs": [{"input_id": "embedded", "tracks": [1]}]}),
             "audio-mix-embedded-without-network-source",
         ),
+        (
+            json!({"inputs": [{"input_id": "source", "device": "embedded", "tracks": [1]}]}),
+            "audio-mix-embedded-without-network-source",
+        ),
+        (
+            json!({"inputs": [
+                {"input_id": "silent-source", "silent": true, "device": "hw:CARD=A", "tracks": [1]}
+            ]}),
+            "audio-mix-silent-with-device",
+        ),
     ];
     for (audio, token) in cases {
         let engine = engine();
@@ -147,7 +171,9 @@ fn audio_mix_available_plugins_advertise_the_contract() {
     assert_eq!(mix.gain_db_min, -60.0);
     assert_eq!(mix.gain_db_max, 12.0);
     assert_eq!(mix.delay_ms_max, 2000);
-    assert!(caps.features.unwrap().contains(&"audio-mix".into()));
+    let features = caps.features.unwrap();
+    assert!(features.contains(&"audio-mix".into()));
+    assert!(features.contains(&"audio-mix-source-follow".into()));
 }
 
 #[test]
@@ -305,16 +331,7 @@ fn audio_mix_device_two_loss_keeps_device_one_audible() {
     ]}));
     h.play();
     assert!(goertzel(&h.window(1, 200, 1200), 1000.0) > -30.0);
-    let second_switch = h
-        .pipeline
-        .by_name("a_in_vol_1")
-        .unwrap()
-        .static_pad("sink")
-        .unwrap()
-        .peer()
-        .unwrap()
-        .parent_element()
-        .unwrap();
+    let second_switch = h.capture_switch(1);
     assert!(!second_switch.property::<bool>("auto-switch"));
     assert_eq!(
         second_switch
@@ -431,8 +448,12 @@ fn audio_mix_capability_requires_both_factories() {
             .capabilities_impl_with_audio_mix(false, None, ready)
             .unwrap();
         assert_eq!(caps.audio_mix.is_some(), mixer && volume);
+        let features = caps.features.unwrap();
+        assert!(features
+            .contains(&cerastream_ipc::constants::AUDIO_IDLE_INPUT_METERS_FEATURE.to_owned()));
+        assert_eq!(features.contains(&"audio-mix".into()), mixer && volume);
         assert_eq!(
-            caps.features.unwrap().contains(&"audio-mix".into()),
+            features.contains(&"audio-mix-source-follow".into()),
             mixer && volume
         );
     }

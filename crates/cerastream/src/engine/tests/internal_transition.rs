@@ -209,6 +209,31 @@ async fn an_internal_transition_publishes_no_config_change_event() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_transition_runs_the_mix_as_it_was_changed_live_since_its_request() {
+    let (engine, counts, _rx) = streaming(vec![Plan::healthy()]).await;
+    let with_gain = |gain: f64| {
+        let mut start = params();
+        start.audio = serde_json::from_value(serde_json::json!({"inputs": [
+            {"input_id": "silent-source", "silent": true, "tracks": [1], "gain_db": gain}
+        ]}))
+        .unwrap();
+        start
+    };
+    let (requested, changed) = (with_gain(0.0), with_gain(-6.0));
+    request(&engine, TransitionKind::Restore, requested);
+    {
+        let mut inner = engine.inner.lock();
+        inner.current_params = Some(changed.clone());
+        inner.intent.intended = Some(changed.clone());
+    }
+    engine.internal_transition_tick(&tokio::runtime::Handle::current());
+    settled(&engine, &counts, 2).await;
+    let inner = engine.inner.lock();
+    assert_eq!(inner.current_params.as_ref(), Some(&changed));
+    assert!(!inner.intent.projection_diverged);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_operator_stop_during_an_internal_transition_ends_idle_without_building_a_second_session(
 ) {
     let (engine, counts, _) = streaming(vec![Plan {

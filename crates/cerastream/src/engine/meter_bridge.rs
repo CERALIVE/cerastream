@@ -17,7 +17,9 @@ use cerastream_core::preview::{
 use cerastream_ipc::events::{
     Event, MeterOwner as WireOwner, MeterUnavailableReason as WireReason,
 };
-use cerastream_ipc::messages::{EventTopic, SetMeterTargetsParams, SetMeterTargetsResult};
+use cerastream_ipc::messages::{
+    EventTopic, SetMeterTargetsParams, SetMeterTargetsResult, StreamState,
+};
 
 use super::audio_meter::mode::MeterMode;
 pub(crate) use super::audio_mix::levels::StreamingLevelTap;
@@ -72,28 +74,39 @@ impl Engine {
     /// the resulting `audio-level` events. Driven from `run.rs` alongside the other
     /// periodic ticks.
     pub fn audio_meter_tick(&self) {
+        let readings = self.streaming_levels.take();
+        self.advance_audio_meter(readings, Instant::now());
+    }
+
+    pub(super) fn advance_audio_meter(
+        &self,
+        readings: super::audio_mix::levels::MeterReadings,
+        now: Instant,
+    ) {
         let registry = self.device_registry_guard();
         let mut meter = self.audio_meter.lock();
-        let now = Instant::now();
-        let readings = self.streaming_levels.take();
-        // A delivery on the deadline tick is not a stall, even when some mix
-        // inputs haven't delivered their first reading yet.
-        if readings.program_delivered {
+        // The tap and graph locks are already released. Keep the session fence through
+        // publication so Stop cannot overtake a current delivery.
+        let inner = self.inner.lock();
+        let current = inner.state != StreamState::Stopping
+            && inner
+                .session
+                .as_ref()
+                .is_some_and(|session| readings.measured_by(session));
+        // A fresh tail on the deadline is not a stall, even before all inputs report.
+        if current && readings.program_delivered {
             meter.note_program_delivery(now);
         }
         let mut events = meter.tick(&registry, now);
-        // Reconcile above resolved the non-mix identity. A mix names its own
-        // primary input in this frame, not in a possibly superseded session.
-        if let Some(frame) = readings.frame {
-            let mix_identity = frame
-                .1
-                .first()
-                .and_then(|primary| registry.get(&primary.input_id))
+        if let Some(frame) = readings.frame.filter(|_| current) {
+            let mix_identity = readings
+                .card
+                .as_deref()
+                .and_then(|card| registry.get(card))
                 .and_then(cerastream_core::sources::stable_identity);
             events.extend(meter.publish_program_level(frame, mix_identity, now));
         }
-        // Under the meter lock, so no reading of a replaced target is published after
-        // its replacement applied. The bus send does not block.
+        // The meter lock also fences replaced idle rosters. The bus send does not block.
         for event in events {
             self.publish(event);
         }
@@ -113,7 +126,7 @@ impl Engine {
         let mut meter = self.audio_meter.lock();
         // The previous bus worker is joined before another launch is admitted.
         // Clear its last queued sample before the new program can own the meter.
-        self.streaming_levels.configure(&[]);
+        self.streaming_levels.configure(None);
         let events = meter.begin_stream(mode, backend, Instant::now())?;
         for event in events {
             self.publish(event);

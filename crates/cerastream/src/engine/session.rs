@@ -444,10 +444,10 @@ impl Engine {
             origin: self.origin,
             audio: audio.legacy,
             audio_mix: audio.mix,
+            launch: audio.launch,
             audio_delay_ms: Arc::new(Mutex::new(initial_audio_delay_ms(params.audio.as_ref()))),
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
-            active_audio: audio.active,
             input_codec: Arc::new(Mutex::new(input_token)),
             bounds: Arc::new(LiveBitrateBounds::new(BitrateBounds::new(
                 params.bitrate.min_bitrate,

@@ -32,7 +32,7 @@ use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 mod drift_tests;
 mod preflight;
 
-use super::audio_bridge::{attach_capture, program_source as pipewire_program_source};
+use super::audio_bridge::{attach_capture, fix_clock, program_source as pipewire_program_source};
 use super::encode::{link, make, make_from_spec, set_audio_delay_signed};
 use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
@@ -55,6 +55,9 @@ pub(super) fn initial_audio_delay_ms(audio: Option<&AudioConfig>) -> i32 {
 const OPAQUE_REBUILD_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const PIPEWIRE_BRIDGE_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 const PIPEWIRE_BRIDGE_CHANNEL: &str = "cerastream-program-audio";
+/// Longer than any silence buffer the companion may still have on its way out of the
+/// switch when the device is selected again.
+const COMPANION_TAIL_NS: u64 = 100_000_000;
 
 pub(super) type AudioSourceFactory =
     dyn Fn(&ElementSpec) -> Result<gst::Element, EngineError> + Send + Sync;
@@ -155,7 +158,8 @@ impl FailureLogLimiter {
 /// leg's `is-healthy`, drives `active-pad`, and rebuilds the selected backend
 /// source in place on a starve.
 pub(crate) struct ProgramAudioBranch {
-    pipeline: gst::Pipeline,
+    /// Where this branch's elements live: the program itself, or a mix capture's own bin.
+    container: gst::Bin,
     switch: gst::Element,
     device_id: String,
     device: ResolvedAudioDevice,
@@ -170,6 +174,12 @@ pub(crate) struct ProgramAudioBranch {
     rebuild_failure_log: Option<FailureLogLimiter>,
     availability: AudioDeviceAvailability,
     delivered_buffers: Arc<AtomicU64>,
+    /// Running time from which the output carries only the device, or `u64::MAX` while it
+    /// carries the silence companion.
+    device_since: Arc<AtomicU64>,
+    /// Set once a mix re-bind or Stop closes this capture; later actuator ticks leave it
+    /// closed.
+    released: bool,
 }
 
 #[derive(Default)]
@@ -275,15 +285,35 @@ impl ProgramAudioBranch {
     /// Point `active-pad` at `leg` and record it (so reporting/`switch-audio`
     /// agree with the actuator).
     pub(super) fn select(&mut self, leg: AudioLeg) -> Result<(), EngineError> {
+        if self.released {
+            return Ok(());
+        }
         let pad = match leg {
             AudioLeg::Device => &self.device_pad,
-            AudioLeg::Silence => &self.silence_pad,
+            AudioLeg::Silence => {
+                self.device_since.store(u64::MAX, Ordering::Release);
+                &self.silence_pad
+            }
         };
         self.switch
             .set_property_checked("active-pad", pad)
             .map_err(property_error)?;
+        if leg == AudioLeg::Device && self.active != leg {
+            let now = self
+                .container
+                .current_running_time()
+                .unwrap_or_default()
+                .nseconds();
+            self.device_since
+                .store(now + COMPANION_TAIL_NS, Ordering::Release);
+        }
         self.active = leg;
         Ok(())
+    }
+
+    /// When the output last became the device's alone, readable while the branch is busy.
+    pub(super) fn device_since(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.device_since)
     }
 
     /// The operator device selection this branch opened (`hw:CARD=…`).
@@ -316,6 +346,9 @@ impl ProgramAudioBranch {
     /// Recreate the backend source, re-link it into the leg head, and sync its
     /// state — the explicit recovery a starved/errored source cannot do itself.
     pub(super) fn rebuild(&mut self) -> Result<(), EngineError> {
+        if self.released {
+            return Ok(());
+        }
         if self.device.backend() == AudioBackend::Pipewire {
             return self.rebuild_pipewire_bridge();
         }
@@ -325,9 +358,9 @@ impl ProgramAudioBranch {
             .ok_or_else(|| EngineError::Internal("audio device leg head has no sink pad".into()))?;
         let _blocked_device_leg = BlockedPad::install(device_head_sink)?;
         let _ = self.source.set_state(gst::State::Null);
-        let _ = self.pipeline.remove(&self.source);
+        let _ = self.container.remove(&self.source);
         let src = super::alsa_drift::source((self.source_factory)(&self.source_spec)?)?;
-        self.pipeline
+        self.container
             .add(&src)
             .map_err(|e| EngineError::Internal(format!("re-add audio source: {e}")))?;
         link(&src, &self.device_head)?;
@@ -352,7 +385,7 @@ impl ProgramAudioBranch {
             Arc::clone(&self.source_factory),
             &self.source,
         )?;
-        self.capture_bridge = Some(bridge);
+        self.capture_bridge = bridge.into_owned();
         self.availability
             .note_rebuilt(self.delivered_buffers.load(Ordering::Relaxed));
         Ok(())
@@ -371,14 +404,20 @@ impl ProgramAudioBranch {
     pub(super) fn output(&self) -> &gst::Element {
         &self.switch
     }
-}
 
-impl Drop for ProgramAudioBranch {
-    fn drop(&mut self) {
+    /// Close the capture for good: neither `select` nor `rebuild` reopens it.
+    pub(super) fn release(&mut self) {
+        self.released = true;
         let _ = self.source.set_state(gst::State::Null);
         if let Some(bridge) = self.capture_bridge.take() {
             let _ = bridge.set_state(gst::State::Null);
         }
+    }
+}
+
+impl Drop for ProgramAudioBranch {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -401,15 +440,15 @@ pub(crate) fn resolve_audio_codec(codec: Option<&str>) -> AudioCodec {
 /// a fresh `switch` sink pad at `priority`, and return the (head sink element,
 /// switch sink pad).
 pub(crate) fn build_audio_leg_chain(
-    pipeline: &gst::Pipeline,
+    container: &impl IsA<gst::Bin>,
     switch: &gst::Element,
     priority: u32,
 ) -> Result<(gst::Element, gst::Pad), EngineError> {
-    build_audio_leg_chain_named(pipeline, switch, priority, None)
+    build_audio_leg_chain_named(container, switch, priority, None)
 }
 
 pub(super) fn build_audio_leg_chain_named(
-    pipeline: &gst::Pipeline,
+    container: &impl IsA<gst::Bin>,
     switch: &gst::Element,
     priority: u32,
     name: Option<&str>,
@@ -429,7 +468,7 @@ pub(super) fn build_audio_leg_chain_named(
         .map_err(property_error)?;
     let queue = make("queue")?;
     for e in [&convert, &resample, &capsfilter, &queue] {
-        pipeline
+        container
             .add(e)
             .map_err(|err| EngineError::Internal(format!("add audio leg element: {err}")))?;
     }
@@ -470,8 +509,9 @@ fn build_pipewire_capture_bridge(
     source_spec: &ElementSpec,
     source_factory: Arc<AudioSourceFactory>,
     input: &gst::Element,
-) -> Result<gst::Pipeline, EngineError> {
+) -> Result<OpenBridge, EngineError> {
     let pipeline = gst::Pipeline::new();
+    let bridge = OpenBridge(Some(pipeline.clone()));
     let source = source_factory(source_spec)?;
     let sink = attach_capture(&pipeline, &source, input)?;
     let delivered_buffers = watch_audio_delivery(&sink)?;
@@ -481,12 +521,29 @@ fn build_pipewire_capture_bridge(
     let deadline = Instant::now() + PIPEWIRE_BRIDGE_OPEN_TIMEOUT;
     while delivered_buffers.load(Ordering::Relaxed) == 0 {
         if Instant::now() >= deadline {
-            let _ = pipeline.set_state(gst::State::Null);
             return Err(audio_device_unavailable(AudioBackend::Pipewire, target));
         }
         thread::sleep(Duration::from_millis(10));
     }
-    Ok(pipeline)
+    Ok(bridge)
+}
+
+/// A capture bridge until a branch owns it: an open that fails later stops it.
+#[derive(Default)]
+struct OpenBridge(Option<gst::Pipeline>);
+
+impl OpenBridge {
+    fn into_owned(mut self) -> Option<gst::Pipeline> {
+        self.0.take()
+    }
+}
+
+impl Drop for OpenBridge {
+    fn drop(&mut self) {
+        if let Some(bridge) = self.0.take() {
+            let _ = bridge.set_state(gst::State::Null);
+        }
+    }
 }
 
 /// Build the shared audio tail `queue → level → a_delay(identity) → encoder →
@@ -592,13 +649,33 @@ pub(crate) fn make_audio_encode_pair(
 /// Attach a single silent-audio leg (`audiotestsrc wave=silence`) into the program
 /// mux. A valid, always-present audio track that is NEVER a test tone — the
 /// `default`/no-device capture case and the device-branch's own companion source.
-pub(crate) fn make_silence_source() -> Result<gst::Element, EngineError> {
+/// In a running `program` it stamps from the current running time: from zero it would
+/// replay everything the program has run so far before it is of any use.
+pub(crate) fn make_silence_source(
+    program: &impl IsA<gst::Element>,
+) -> Result<gst::Element, EngineError> {
     let src = make("audiotestsrc")?;
     src.set_property_checked("is-live", true)
         .map_err(property_error)?;
     src.set_property_from_str_checked("wave", "silence")
         .map_err(property_error)?;
+    if let Some(now) = program.current_running_time() {
+        src.set_property_checked(
+            "timestamp-offset",
+            i64::try_from(now.nseconds()).unwrap_or(i64::MAX),
+        )
+        .map_err(property_error)?;
+    }
     Ok(src)
+}
+
+/// Fix the program's clock while it is built, for every capture opened now or later: an
+/// open on the running program takes its clock and base time as they are.
+pub(super) fn fix_program_clock(pipeline: &gst::Pipeline, backend: AudioBackend) {
+    match backend {
+        AudioBackend::Alsa => pipeline.use_clock(Some(&gst::SystemClock::obtain())),
+        AudioBackend::Pipewire => fix_clock(pipeline),
+    }
 }
 
 /// Attach the silence-only program audio branch (no switch, no actuator) into
@@ -609,7 +686,7 @@ pub(crate) fn attach_silence_audio(
     branch: &NetworkAudioBranch,
     delay_ms: i32,
 ) -> Result<(), EngineError> {
-    let src = make_silence_source()?;
+    let src = make_silence_source(pipeline)?;
     let convert = make("audioconvert")?;
     let resample = make("audioresample")?;
     let capsfilter = make("capsfilter")?;
@@ -699,6 +776,7 @@ fn attach_device_audio_initial(
     initially_lost: bool,
 ) -> Result<ProgramAudioBranch, EngineError> {
     let (encoder, parser) = make_audio_encode_pair(attach.branch)?;
+    fix_program_clock(pipeline, attach.device.backend());
     let branch = build_device_audio_source(
         pipeline,
         attach.device_id,
@@ -712,17 +790,17 @@ fn attach_device_audio_initial(
     Ok(branch)
 }
 
+/// Build the device/silence branch inside `container`, whose program's clock is fixed
+/// ([`fix_program_clock`]).
 pub(super) fn build_device_audio_source(
-    pipeline: &gst::Pipeline,
+    container: &impl IsA<gst::Bin>,
     device_id: &str,
     device: &ResolvedAudioDevice,
     source_factory: Arc<AudioSourceFactory>,
     initially_lost: bool,
     channel: &str,
 ) -> Result<ProgramAudioBranch, EngineError> {
-    if device.backend() == AudioBackend::Alsa {
-        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
-    }
+    let container = container.upcast_ref::<gst::Bin>();
     let switch = make("fallbackswitch")?;
     switch
         .set_property_checked("auto-switch", false)
@@ -730,48 +808,48 @@ pub(super) fn build_device_audio_source(
     switch
         .set_property_checked("timeout", DEFAULT_FAILOVER_TIMEOUT_MS * 1_000_000)
         .map_err(property_error)?;
-    pipeline
+    container
         .add(&switch)
         .map_err(|e| EngineError::Internal(format!("add audio fallbackswitch: {e}")))?;
 
     let source_spec = program_audio_source_spec(device.backend(), device.target());
     let (source, capture_bridge) = if initially_lost {
         let source = match device.backend() {
-            AudioBackend::Alsa => make_silence_source()?,
-            AudioBackend::Pipewire => pipewire_program_source(pipeline, channel)?,
+            AudioBackend::Alsa => make_silence_source(container)?,
+            AudioBackend::Pipewire => pipewire_program_source(container, channel)?,
         };
-        (source, None)
+        (source, OpenBridge::default())
     } else {
         match device.backend() {
             AudioBackend::Alsa => {
                 let source = source_factory(&source_spec)
                     .map_err(|_| audio_device_unavailable(device.backend(), device.selection()))?;
-                (super::alsa_drift::source(source)?, None)
+                (super::alsa_drift::source(source)?, OpenBridge::default())
             }
             AudioBackend::Pipewire => {
-                let source = pipewire_program_source(pipeline, channel)?;
+                let source = pipewire_program_source(container, channel)?;
                 let bridge = build_pipewire_capture_bridge(
                     device.target(),
                     &source_spec,
                     Arc::clone(&source_factory),
                     &source,
                 )?;
-                (source, Some(bridge))
+                (source, bridge)
             }
         }
     };
-    pipeline
+    container
         .add(&source)
         .map_err(|e| EngineError::Internal(format!("add audio source: {e}")))?;
-    let (device_head, device_pad) = build_audio_leg_chain(pipeline, &switch, 0)?;
+    let (device_head, device_pad) = build_audio_leg_chain(container, &switch, 0)?;
     let delivered_buffers = watch_audio_delivery(&device_head)?;
     link(&source, &device_head)?;
 
-    let silence = make_silence_source()?;
-    pipeline
+    let silence = make_silence_source(container)?;
+    container
         .add(&silence)
         .map_err(|e| EngineError::Internal(format!("add silence source: {e}")))?;
-    let (silence_head, silence_pad) = build_audio_leg_chain(pipeline, &switch, 1)?;
+    let (silence_head, silence_pad) = build_audio_leg_chain(container, &switch, 1)?;
     link(&silence, &silence_head)?;
 
     switch
@@ -786,7 +864,7 @@ pub(super) fn build_device_audio_source(
         .map_err(property_error)?;
 
     Ok(ProgramAudioBranch {
-        pipeline: pipeline.clone(),
+        container: container.clone(),
         switch,
         device_id: device_id.to_string(),
         device: device.clone(),
@@ -795,7 +873,7 @@ pub(super) fn build_device_audio_source(
         device_head,
         source_spec,
         source,
-        capture_bridge,
+        capture_bridge: capture_bridge.into_owned(),
         source_factory,
         active: if initially_lost {
             AudioLeg::Silence
@@ -812,6 +890,8 @@ pub(super) fn build_device_audio_source(
             delivery_floor: None,
         },
         delivered_buffers,
+        device_since: Arc::new(AtomicU64::new(if initially_lost { u64::MAX } else { 0 })),
+        released: false,
     })
 }
 

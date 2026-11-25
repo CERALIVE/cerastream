@@ -79,7 +79,8 @@ export const STATUS_SNAPSHOT_FEATURE = 'status-snapshot' as const;
 export const AUDIO_IDLE_INPUT_METERS_FEATURE = 'audio-idle-input-meters' as const;
 /**
  * `switch-audio.input_id` re-binds a running mix leg, Start accepts the Source and
- * silent Source legs, and `get-audio-mix` reads the session. Not yet in {@link ENGINE_FEATURES}.
+ * silent Source legs, and `get-audio-mix` reads the session. Advertised only with
+ * {@link AUDIO_MIX_FEATURE}.
  */
 export const AUDIO_MIX_SOURCE_FOLLOW_FEATURE = 'audio-mix-source-follow' as const;
 
@@ -169,6 +170,7 @@ export const ENGINE_FEATURES = [
 	ATTEMPT_SCOPED_START_FEATURE,
 	STATUS_SNAPSHOT_FEATURE,
 	AUDIO_IDLE_INPUT_METERS_FEATURE,
+	AUDIO_MIX_SOURCE_FOLLOW_FEATURE,
 ] as const;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */

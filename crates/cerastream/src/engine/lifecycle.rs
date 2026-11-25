@@ -87,7 +87,8 @@ async fn play_graph(pipeline: gst::Pipeline) -> Result<(), EngineError> {
 }
 
 // Preserve the legacy partial-Start unwind. Scoped graphs use retained release.
-async fn unwind_legacy_start(session: &mut Session) {
+async fn unwind_legacy_start(inner: &parking_lot::Mutex<Inner>, session: &mut Session) {
+    inner.lock().assembling = None;
     let pipeline = session.pipeline.clone();
     let transport = Arc::clone(&session.transport);
     let router = session.allocation_router.take();
@@ -258,6 +259,7 @@ impl Engine {
                 }
             }
             let mut inner = engine.inner.lock();
+            inner.assembling = None;
             inner.state = StreamState::Idle;
             if initial.is_some() {
                 inner.finish_attempt();
@@ -341,7 +343,7 @@ impl Engine {
                 self.retire_failed_start(session, initial.is_some());
                 return Err(e);
             }
-            unwind_legacy_start(&mut session).await;
+            unwind_legacy_start(&self.inner, &mut session).await;
             return Err(fail_idle(self, e));
         }
         if cancelled() {
@@ -362,7 +364,7 @@ impl Engine {
                 self.retire_failed_start(session, initial.is_some());
                 return Err(error);
             }
-            unwind_legacy_start(&mut session).await;
+            unwind_legacy_start(&self.inner, &mut session).await;
             return Err(fail_idle(self, error));
         }
 
@@ -372,7 +374,7 @@ impl Engine {
                     self.retire_failed_start(session, initial.is_some());
                     return Err(EngineError::ParamsInvalid(error.to_string()));
                 }
-                unwind_legacy_start(&mut session).await;
+                unwind_legacy_start(&self.inner, &mut session).await;
                 return Err(fail_idle(
                     self,
                     EngineError::ParamsInvalid(error.to_string()),
@@ -422,6 +424,7 @@ impl Engine {
             }
         }
         let session_id;
+        let session_audio;
         {
             let mut inner = self.inner.lock();
             if cancelled() {
@@ -439,13 +442,17 @@ impl Engine {
             inner.counter += 1;
             session_id = format!("cs-{}", inner.counter);
             session.session_id = session_id.clone();
+            session.launch.seq = inner.counter;
+            session_audio = session.audio_report();
             let status = streaming_status(
                 Some(session.active.clone()),
                 session.active_profile.clone(),
                 session.active_encode(),
                 session.preview_encoder_realized(),
+                session_audio.clone(),
             )
             .with_attempt(attempt_id);
+            inner.assembling = None;
             inner.session = Some(session);
             inner.state = StreamState::Streaming;
             inner.current_params = Some(params.clone());
@@ -475,7 +482,7 @@ impl Engine {
         Ok(StartResult {
             session_id,
             state: StreamState::Streaming,
-            session_audio: Default::default(),
+            session_audio,
         })
     }
 
@@ -680,13 +687,7 @@ impl Engine {
         if let Some(gst_bus) = session.pipeline.bus() {
             let bus = self.bus.get().cloned();
             let levels = self.streaming_levels.clone();
-            levels.configure(
-                session
-                    .audio_mix
-                    .as_ref()
-                    .map(|mix| mix.input_ids.as_slice())
-                    .unwrap_or_default(),
-            );
+            levels.configure(Some(session));
             // The bus thread's only reach into engine state, and it degrades a leg
             // under the SAME lock the run-loop ticks take — so a bus-error degrade
             // and a hotplug degrade can never double-process one leg.

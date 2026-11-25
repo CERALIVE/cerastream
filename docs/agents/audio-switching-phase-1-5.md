@@ -48,21 +48,95 @@ The actuator checks every device independently; loss of one input leaves the
 others running. An `embedded` input starts on silence and receives the selected
 network source's audio when its pad arrives.
 
-After each switch, `volume -> level -> identity -> tee` feeds a queue for each
-assigned track. Input delay is a running-time offset on the identity's source
+Each capture opens once per session and feeds a tee; each input takes one branch
+of it. After that branch, `volume -> level -> identity -> tee` feeds a queue for
+each assigned track. Input delay is a running-time offset on the identity's source
 pad. Each queue holds the maximum configured input delay plus one second, with
 buffer and byte limits disabled. Each `audiomixer` feeds today's S16LE/48 kHz/
 stereo caps and encoded audio tail. Track 1 retains `program_level` and
 `a_delay`; later tracks suffix those names with their track number. The global
 delay moves every track together. No `audio.inputs` means today's graph, live
-source switch and meter stay unchanged. `switch-audio` on a mix session returns
-`audio-mix-active`. `set-audio-mix` changes each named input's gain, mute and
+source switch and meter stay unchanged. `switch-audio` without `input_id` on a mix
+session returns `audio-mix-active`.
+`set-audio-mix` changes each named input's gain, mute and
 source-pad delay without replacing the pipeline or changing track assignments.
 Omitted values stay as applied; the reply includes all three applied values for
 each updated input. The whole batch is validated before any write. Unknown inputs
 return `cerastream.audio.device_not_found`; idle and select-one sessions return
 `audio-mix-inactive`. Applied values are retained in both current session params
 and operator intent for rebuilds and reconnects.
+
+**Source follow [EXISTS; synthetic live sources only].** `switch-audio` with
+`input_id` re-binds that running leg to another device, to `silence`, or (network
+sources) to `embedded`, without rebuilding the mux or the other legs. A re-bind is a
+transaction (`engine/audio_mix/rebind.rs`):
+
+- **Owns.** Its turn until it commits, so saved bindings and events keep request order, the
+  capture it opens, the branch pad it requests and the probes it installs. A capture (`engine/audio_mix/graph.rs`) is one tee plus one bin that holds
+  everything else it added, so a failed open takes out exactly that and nothing another
+  part of the engine added meanwhile.
+- **May touch.** Its own leg's upstream link and binding, and the mixer-pad mutes of
+  legs that share a capture on one track. Never another capture, the mux or the clock.
+- **Clock.** The program's clock, and on PipeWire its start and base time, are fixed once
+  when the mix is built, whatever its legs capture. An open on a running program reads
+  them; a bridge on a program whose clock is not fixed is refused.
+- **Swap.** The leg is relinked at an IDLE point of its old capture, never holding the
+  graph lock across that wait. A joining capture is gated on its own tee pad until the
+  overlapping mutes are armed, so no buffer reaches two feeds of one track and the
+  capture's owner never waits. Each leg's delay element answers no allocation query: a
+  serialized one would hold a joining capture behind all the audio the delay holds back.
+- **Drain.** The reply waits for the audio the leg already sent to pass each of its
+  encoder inputs and the pipeline clock, bounded by the delays and queues. If that cannot
+  be shown, or the old capture never goes idle behind a full queue, the request is refused
+  with `audio-mix-drain-timeout` and the leg is put back on its previous capture at once.
+- **Commit.** Saved binding, `switch` event and reply happen together, under the engine
+  lock, after every wait and only while this session still runs the mix. A request that
+  was refused, or whose session Stop or a config change retired, saves nothing. A re-bind
+  whose client disconnected still commits and sends its event.
+- **Stop.** `Session::unwind` first retires the mix (nothing opens any more and the drain
+  ends), waits up to two seconds for an open under way, brings the pipeline to NULL and then
+  closes every device capture the mix ever opened that still lives, also one a re-bind
+  holds. When it returns nothing of the mix captures, on either backend, except a card whose
+  open takes longer than that: it closes itself when its open ends. The bound keeps a config
+  change inside its teardown deadline, past which it would stop the stream.
+
+A capture no leg reads is closed by the re-bind that left it, state-locked so the pipeline
+cannot restart it on its way out; a refused one closes once its thread has left the leg,
+and until then its close holds nothing Stop takes (an element's state lock, the branch).
+Unread device captures are excluded from program EOS before their cleanup waits. EOS on
+a native source can wait for a blocked buffer push, even if no leg reads it anymore;
+its capture owner still brings it to NULL. Connected captures retain their EOS path.
+An opened candidate enters the program without EOS enrollment. The native pad splice,
+reader update and EOS enrollment share a handoff with Stop's classification. The wait for
+an idle pad is outside the handoff: a pending splice cannot connect after retirement,
+and a completed splice stays Stop's reader even if the rebind cannot restore or reply.
+Capture bins suppress automatic propagation of the native source flag from children.
+Only the mix route sets EOS participation, so replacing an ALSA source child cannot
+re-enroll a retired unread capture. PipeWire replaces its separate bridge without
+changing the program appsrc. After NULL, teardown disposes of any live-opened captures
+that the graph still owns.
+The network source's `embedded` capture belongs to the session: every network mix with a
+`source`, `silent-source` or `embedded` input builds and keeps it, read or not, so the leg
+can go back to it after any rebuild. Legs on one device share one capture: on a track both
+feed, the leg whose `input_id` is the device (else the first) feeds it, and the others are
+muted on that mixer pad. The mix actuator follows live captures by serial, so it never
+reopens a released one or re-selects a re-bound leg.
+
+The saved binding follows the picture. A config change builds its graph from what was
+changed live up to the moment the old session retired, keeps a switch or re-bind made
+while the candidate proves itself, and on a rollback puts the legs' bindings back together
+with the picture. A live gain, mute or delay is not on the graph a rollback restores; it
+stays operator intent and comes back with the next applied change.
+
+A program level names the first leg's card only when that card is all Track 1 carried for
+the whole measured interval: the leg is on its device (not failed over, not starved), it
+and any leg that shares its card there are unmuted, and every other leg on Track 1 is
+silent or muted. Missing PCM breaks coverage; a one-nanosecond join from separately
+rounding PTS and duration does not. Otherwise it names none: for two audible legs, for
+a muted, silent, embedded or failed-over first leg, for one off Track 1, while a re-bind, mute or delay
+change is still on its way out, and after a refused re-bind until the next one. The level
+keeps the interval and the graph that measured it, and is published under the meter and
+engine locks, in that order, only for the session that still runs.
 
 The bus routes `a_in_level_<i>` readings by configured input id and keeps
 `program_level` exclusively for Track 1. At the existing meter cadence,
@@ -132,7 +206,8 @@ Where to look:
 |------|----------|
 | Audio switcher graph | `crates/cerastream-core/src/switching/audio_graph.rs` |
 | Program mix builder and actuator | `crates/cerastream/src/engine/audio_mix.rs` |
-| Live input writes and meter aggregation | `crates/cerastream/src/engine/audio_mix/{live,levels}.rs` |
+| Live input writes, `get-audio-mix` and meter aggregation | `crates/cerastream/src/engine/audio_mix/{live,levels}.rs` |
+| Mix captures, shared-device tracks and live re-bind | `crates/cerastream/src/engine/audio_mix/{graph,rebind}.rs` |
 | Synthetic live mix measurements | `crates/cerastream/src/engine/tests/audio_mix.rs` |
 | Audio switch IPC dispatch | `crates/cerastream-ipc/src/dispatch.rs` (`switch-audio` arm) |
 | Audio switch engine wiring | `crates/cerastream/src/engine.rs` (`drive_audio_switch`, `Session.audio_switch`) |

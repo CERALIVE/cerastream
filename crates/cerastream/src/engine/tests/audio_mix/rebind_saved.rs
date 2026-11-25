@@ -1,0 +1,251 @@
+//! A saved binding is the one the last answer gave, and a picture keeps its own sound
+//! through a config change, its rollback and every graph they build.
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use cerastream_ipc::engine::EngineControl;
+use cerastream_ipc::messages::{ChangeConfigParams, ConfigChangePhase, StartParams, StreamState};
+use parking_lot::Mutex;
+
+use super::super::super::config_change::TestChangeIo;
+use super::super::harness::*;
+use super::super::Engine;
+use super::live_harness::Live;
+use super::rebind::source_and_mic;
+use super::rebind_guards::{poll_once, reached, refused_unheard, subscribe};
+use super::rebind_transaction::switch_source;
+
+const STEPS: [&str; 6] = [
+    "admitted", "opened", "swapped", "draining", "drained", "closing",
+];
+
+also_on_pipewire!(
+    audio_mix_config_change_at_every_step_never_saves_an_unanswered_rebind,
+    audio_mix_rollback_at_every_step_never_saves_an_unanswered_rebind,
+    audio_mix_rollback_puts_the_sound_back_with_the_picture,
+    audio_mix_rollback_keeps_the_operators_levels_as_intent,
+    audio_mix_switch_made_while_a_change_waits_reaches_its_graph,
+    audio_mix_switch_made_while_a_candidate_proves_itself_outlives_it,
+    audio_mix_switch_made_while_a_rollback_proves_itself_outlives_it,
+);
+
+type Opened = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+fn source_device(start: &StartParams) -> Option<String> {
+    let inputs = start.audio.as_ref()?.inputs.as_ref()?;
+    inputs[0].device.clone()
+}
+
+fn pair(picture: &str, sound: &str) -> (Option<String>, Option<String>) {
+    (Some(picture.into()), Some(sound.into()))
+}
+
+/// Picture A and its sound, started and proven good.
+fn proven() -> Live {
+    let live = Live::new(source_and_mic("hw:CARD=A"));
+    assert!(goertzel(&live.h.window(1, 200, 500), 440.0) > -30.0);
+    let start = {
+        let mut inner = live.h.engine.inner.lock();
+        let mut start = inner.current_params.clone().unwrap();
+        start.input_id = Some("video-A".into());
+        inner.current_params = Some(start.clone());
+        inner.intent.on_operator_start(start.clone());
+        start
+    };
+    live.h.engine.force_known_good(start);
+    live
+}
+
+/// The real transaction, with `committed` in place of each graph it starts: the pair that
+/// graph was built for, then the engine it runs on. The first `refused` fail their gate.
+fn changes(
+    live: &Live,
+    refused: usize,
+    committed: impl Fn(&Engine, usize) + Send + Sync + 'static,
+) -> Opened {
+    let opened = Opened::default();
+    let (seen, calls) = (Arc::clone(&opened), AtomicUsize::new(0));
+    *live.h.engine.test_change_io.lock() = Some(Arc::new(TestChangeIo::starting(Box::new(
+        move |engine, params| {
+            seen.lock()
+                .push((params.input_id.clone(), source_device(params)));
+            {
+                let mut inner = engine.inner.lock();
+                inner.current_params = Some(params.clone());
+                inner.state = StreamState::Streaming;
+                inner.session = Some(super::super::super::Session::fake(Arc::new(NullTransport)));
+            }
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            committed(engine, call);
+            if call < refused {
+                return Err("the new graph never gated".into());
+            }
+            Ok(())
+        },
+    ))));
+    opened
+}
+
+fn resize() -> ChangeConfigParams {
+    ChangeConfigParams {
+        resolution: Some("1280x720".into()),
+        ..Default::default()
+    }
+}
+
+fn intended(live: &Live) -> (Option<String>, Option<String>) {
+    let inner = live.h.engine.inner.lock();
+    let intended = inner.intent.intended.as_ref().unwrap();
+    (intended.input_id.clone(), source_device(intended))
+}
+
+/// The live switch of a picture and, as another client does it, of its sound.
+fn switch(engine: &Engine, leg_device: &str, picture: &str) {
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| switch_source(engine, leg_device));
+        client.join().unwrap().unwrap();
+    });
+    engine.inner.lock().intent.on_switch_input(picture);
+}
+
+#[tokio::test]
+async fn audio_mix_config_change_at_every_step_never_saves_an_unanswered_rebind() {
+    for step in STEPS {
+        let live = proven();
+        let mut events = subscribe(&live);
+        let opened = changes(&live, 0, |_, _| ());
+        let (at_step, release) = live.h.mix.hold_at(step);
+        let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+        assert!(!poll_once(request.as_mut()));
+        reached(at_step).await;
+        let change = live.h.engine.change_config(resize()).await.unwrap();
+        assert_eq!(change.phase, ConfigChangePhase::Applied, "{step}");
+        assert_eq!(live.h.capturing(), Vec::<String>::new(), "{step}");
+        drop(release);
+        refused_unheard(request.await, &mut events);
+        assert_eq!(*opened.lock(), [pair("video-A", "hw:CARD=A")], "{step}");
+        assert_eq!(intended(&live), pair("video-A", "hw:CARD=A"), "{step}");
+    }
+}
+
+#[tokio::test]
+async fn audio_mix_rollback_at_every_step_never_saves_an_unanswered_rebind() {
+    for step in STEPS {
+        let live = proven();
+        let mut events = subscribe(&live);
+        let opened = changes(&live, 1, |_, _| ());
+        let (at_step, release) = live.h.mix.hold_at(step);
+        let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+        assert!(!poll_once(request.as_mut()));
+        reached(at_step).await;
+        let change = live.h.engine.change_config(resize()).await.unwrap();
+        assert_eq!(change.phase, ConfigChangePhase::Reverted, "{step}");
+        drop(release);
+        refused_unheard(request.await, &mut events);
+        let a = pair("video-A", "hw:CARD=A");
+        assert_eq!(*opened.lock(), [a.clone(), a.clone()], "{step}");
+        assert_eq!(intended(&live), a, "{step}");
+    }
+}
+
+#[tokio::test]
+async fn audio_mix_rollback_puts_the_sound_back_with_the_picture() {
+    let live = proven();
+    let opened = changes(&live, 1, |_, _| ());
+    live.h.engine.inner.lock().intent.on_switch_input("video-C");
+    live.rebind("source", "hw:CARD=C").await.unwrap();
+    assert_eq!(intended(&live), pair("video-C", "hw:CARD=C"));
+    let first = live.h.engine.change_config(resize()).await.unwrap();
+    assert_eq!(first.phase, ConfigChangePhase::Reverted);
+    assert_eq!(intended(&live), pair("video-A", "hw:CARD=A"));
+    let second = live.h.engine.change_config(resize()).await.unwrap();
+    assert_eq!(second.phase, ConfigChangePhase::Applied);
+    assert_eq!(
+        *opened.lock(),
+        [
+            pair("video-C", "hw:CARD=C"),
+            pair("video-A", "hw:CARD=A"),
+            pair("video-A", "hw:CARD=A"),
+        ]
+    );
+}
+
+/// The operator's gain, mute and delay are intent, and stay it.
+#[tokio::test]
+async fn audio_mix_rollback_keeps_the_operators_levels_as_intent() {
+    let live = proven();
+    changes(&live, 1, |_, _| ());
+    live.update(serde_json::json!([{"input_id": "source", "gain_db": -6.0, "mute": true}]))
+        .await;
+    live.rebind("source", "silence").await.unwrap();
+    live.h.engine.change_config(resize()).await.unwrap();
+    let kept = live.h.engine.inner.lock().intent.intended.clone().unwrap();
+    let source = kept.audio.unwrap().inputs.unwrap().remove(0);
+    assert_eq!((source.gain_db, source.mute), (Some(-6.0), Some(true)));
+    assert_eq!(
+        (source.device.as_deref(), source.silent),
+        (Some("hw:CARD=A"), None)
+    );
+}
+
+#[tokio::test]
+async fn audio_mix_switch_made_while_a_change_waits_reaches_its_graph() {
+    let live = proven();
+    let opened = changes(&live, 0, |_, _| ());
+    let lifecycle = live.h.engine.lifecycle.lock().await;
+    let mut change = Box::pin(live.h.engine.change_config(resize()));
+    assert!(!poll_once(change.as_mut()), "the change waits its turn");
+    switch(&live.h.engine, "hw:CARD=C", "video-C");
+    drop(lifecycle);
+    assert_eq!(change.await.unwrap().phase, ConfigChangePhase::Applied);
+    assert_eq!(*opened.lock(), [pair("video-C", "hw:CARD=C")]);
+    assert_eq!(intended(&live), pair("video-C", "hw:CARD=C"));
+}
+
+/// A session that runs `next`, switched to picture and sound C before it has proven itself.
+fn switched_candidate(next: &Harness, at: usize) -> impl Fn(&Engine, usize) + Send + Sync {
+    let session = Mutex::new(Some(next.session()));
+    move |engine, call| {
+        if call == at {
+            engine.inner.lock().session = session.lock().take();
+            switch(engine, "hw:CARD=C", "video-C");
+        }
+    }
+}
+
+#[tokio::test]
+async fn audio_mix_switch_made_while_a_candidate_proves_itself_outlives_it() {
+    let live = proven();
+    let next = Harness::new(source_and_mic("hw:CARD=A"));
+    next.play();
+    assert!(goertzel(&next.window(1, 200, 500), 440.0) > -30.0);
+    let opened = changes(&live, 0, switched_candidate(&next, 0));
+    live.h.engine.change_config(resize()).await.unwrap();
+    assert_eq!(intended(&live), pair("video-C", "hw:CARD=C"));
+    live.h.engine.change_config(resize()).await.unwrap();
+    assert_eq!(
+        *opened.lock(),
+        [pair("video-A", "hw:CARD=A"), pair("video-C", "hw:CARD=C")]
+    );
+}
+
+#[tokio::test]
+async fn audio_mix_switch_made_while_a_rollback_proves_itself_outlives_it() {
+    let live = proven();
+    let next = Harness::new(source_and_mic("hw:CARD=A"));
+    next.play();
+    assert!(goertzel(&next.window(1, 200, 500), 440.0) > -30.0);
+    let opened = changes(&live, 1, switched_candidate(&next, 1));
+    let change = live.h.engine.change_config(resize()).await.unwrap();
+    assert_eq!(change.phase, ConfigChangePhase::Reverted);
+    assert_eq!(intended(&live), pair("video-C", "hw:CARD=C"));
+    live.h.engine.change_config(resize()).await.unwrap();
+    assert_eq!(
+        *opened.lock(),
+        [
+            pair("video-A", "hw:CARD=A"),
+            pair("video-A", "hw:CARD=A"),
+            pair("video-C", "hw:CARD=C"),
+        ]
+    );
+}

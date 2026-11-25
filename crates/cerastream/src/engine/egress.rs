@@ -97,6 +97,7 @@ impl EgressCtx {
                 session.active_profile.clone(),
                 session.active_encode(),
                 session.preview_encoder_realized(),
+                session.audio_report(),
             )
             .with_attempt(inner.attempt_id()),
         );

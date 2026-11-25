@@ -243,6 +243,13 @@ impl Session {
 
     fn unwind(&mut self, retain_egress: bool) -> bool {
         let mut released = true;
+        // Before anything else: a re-bind in flight opens nothing more on this graph and
+        // ends its waits while the steps below run.
+        if let Some(mix) = &self.audio_mix {
+            mix.retire();
+            #[cfg(test)]
+            mix.reach("before-program-eos");
+        }
         // FIRST, while the graph is still whole: flush the encoder/muxer tail. The
         // control threads below feed no media — they drive properties and pads —
         // but the allocation router and the NULL transition both tear down the
@@ -254,6 +261,10 @@ impl Session {
             Duration::from_millis(DRAIN_EOS_MS),
         );
         let eos_ms = eos_started.elapsed().as_millis();
+        #[cfg(test)]
+        if let Some(mix) = &self.audio_mix {
+            mix.reach("after-program-eos");
+        }
 
         if let Some(router) = self.allocation_router.as_ref() {
             router.close();
@@ -270,6 +281,10 @@ impl Session {
         // NULL transition produces cannot be re-published as a spurious
         // runtime_error after a clean stop; the join still happens last.
         self.bus_stop.store(true, Ordering::Release);
+        // An open under way would add a capture to a graph already at NULL.
+        if let Some(mix) = &self.audio_mix {
+            mix.wait_opened();
+        }
         let null_requested = self.pipeline.set_state(gst::State::Null).is_ok();
         if retain_egress {
             let (result, current, _) = self.pipeline.state(gst::ClockTime::ZERO);
@@ -278,6 +293,9 @@ impl Session {
             }
         }
         released &= null_requested;
+        if let Some(mix) = &self.audio_mix {
+            mix.close(&self.pipeline);
+        }
         // The producer is stopped; retire the egress worker BEFORE closing the
         // transport. Order is load-bearing twice over: `transport.stop()` closes a
         // socket whose `SRTO_LINGER` is libsrt's LIVE-mode `{0, 0}` default and

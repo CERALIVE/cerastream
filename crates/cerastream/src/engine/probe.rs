@@ -201,10 +201,17 @@ impl NetworkCodecCell {
         }
     }
 
-    pub(super) fn for_scoped_build(mut self, engine: &super::Engine) -> Self {
-        if engine.inner.lock().attempt_owner.is_some() {
-            self.graph = Some(Arc::downgrade(&engine.inner));
-        }
+    /// Attach the engine whose CURRENT session a late status is built from. An unscoped
+    /// build is the one being assembled until it commits or fails; a scoped build never
+    /// reports before its commit, whose own status reads the slot.
+    pub(super) fn for_engine(mut self, engine: &super::Engine) -> Self {
+        let mut inner = engine.inner.lock();
+        inner.assembling = inner
+            .attempt_owner
+            .is_none()
+            .then(|| Arc::clone(&self.input_codec));
+        drop(inner);
+        self.graph = Some(Arc::downgrade(&engine.inner));
         self
     }
 
@@ -222,35 +229,51 @@ impl NetworkCodecCell {
         if self.published.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(graph) = self.graph.as_ref() {
-            let Some(inner) = graph.upgrade() else { return };
-            let inner = inner.lock();
-            if inner.state != cerastream_ipc::messages::StreamState::Streaming {
-                return;
+        let Some(bus) = self.bus.as_ref() else {
+            return;
+        };
+        let Some(graph) = self.graph.as_ref() else {
+            // No engine built this cell, so it has no session to belong to.
+            self.announce(bus, token);
+            return;
+        };
+        let Some(inner) = graph.upgrade() else { return };
+        // Held through the publish: a commit or a Stop is wholly before it or after it.
+        let inner = inner.lock();
+        let mine = |slot: &Arc<Mutex<Option<String>>>| Arc::ptr_eq(slot, &self.input_codec);
+        match inner.session.as_ref() {
+            Some(session)
+                if mine(&session.input_codec)
+                    && inner.state == cerastream_ipc::messages::StreamState::Streaming =>
+            {
+                bus.publish(
+                    streaming_status(
+                        Some(session.active.clone()),
+                        session.active_profile.clone(),
+                        session.active_encode(),
+                        session.preview_encoder_realized(),
+                        session.audio_report(),
+                    )
+                    .with_attempt(inner.attempt_id()),
+                );
             }
-            if let (Some(bus), Some(session)) = (&self.bus, &inner.session) {
-                if Arc::ptr_eq(&session.input_codec, &self.input_codec) {
-                    bus.publish(
-                        streaming_status(
-                            Some(session.active.clone()),
-                            session.active_profile.clone(),
-                            session.active_encode(),
-                            session.preview_encoder_realized(),
-                        )
-                        .with_attempt(inner.attempt_id()),
-                    );
-                }
-            }
-        } else if let Some(bus) = self.bus.as_ref() {
-            let mut encode = self.encode.clone();
-            encode.input_codec = Some(token);
-            bus.publish(streaming_status(
-                self.active_input.clone(),
-                self.active_profile.clone(),
-                encode,
-                self.preview_realized.clone(),
-            ));
+            None if inner.assembling.as_ref().is_some_and(mine) => self.announce(bus, token),
+            // Retired, replaced, failed or stopping: nobody's status any more.
+            _ => {}
         }
+    }
+
+    /// What a build knows about itself before it has a session.
+    fn announce(&self, bus: &EventBus, token: String) {
+        let mut encode = self.encode.clone();
+        encode.input_codec = Some(token);
+        bus.publish(streaming_status(
+            self.active_input.clone(),
+            self.active_profile.clone(),
+            encode,
+            self.preview_realized.clone(),
+            Default::default(),
+        ));
     }
 }
 

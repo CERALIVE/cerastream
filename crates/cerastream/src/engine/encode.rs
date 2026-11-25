@@ -81,6 +81,7 @@ pub(crate) fn streaming_status(
     active_profile: String,
     active_encode: ActiveEncode,
     preview_encoder_realized: Option<PreviewEncoderRealized>,
+    session_audio: cerastream_ipc::messages::SessionAudio,
 ) -> Event {
     Event::Status {
         seq: 0,
@@ -96,7 +97,7 @@ pub(crate) fn streaming_status(
         disk_warning: None,
         active_encode: Some(Box::new(active_encode)),
         preview_encoder_realized,
-        session_audio: Default::default(),
+        session_audio,
     }
 }
 

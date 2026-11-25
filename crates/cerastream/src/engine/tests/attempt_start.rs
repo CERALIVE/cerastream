@@ -970,7 +970,7 @@ async fn codec_resolution_during_play_is_reported_only_with_the_committed_graph(
         ActiveEncode::new("h264".into(), "1920x1080".into(), 30.0),
         None,
     )
-    .for_scoped_build(&engine)
+    .for_engine(&engine)
     .resolve("h265".into());
     while let Ok(event) = events.try_recv() {
         assert!(

@@ -67,15 +67,24 @@ pub(super) fn attach_capture(
     Ok(sink.upcast())
 }
 
+/// Fix a program's clock and base time, once, while it is built: every capture's samples
+/// are stamped on them, and a later change would move a running program's time.
+pub(super) fn fix_clock(pipeline: &gst::Pipeline) {
+    let clock = gst::SystemClock::obtain();
+    pipeline.use_clock(Some(&clock));
+    pipeline.set_start_time(gst::ClockTime::NONE);
+    pipeline.set_base_time(clock.time());
+}
+
+/// The program end of a bridge, for a `program` (or a bin in it) whose clock is fixed.
 pub(super) fn program_source(
-    pipeline: &gst::Pipeline,
+    program: &impl IsA<gst::Element>,
     name: &str,
 ) -> Result<gst::Element, EngineError> {
-    let clock = gst::SystemClock::obtain();
-    if pipeline.start_time().is_some() {
-        pipeline.use_clock(Some(&clock));
-        pipeline.set_start_time(gst::ClockTime::NONE);
-        pipeline.set_base_time(clock.time());
+    if program.start_time().is_some() {
+        return Err(EngineError::Internal(
+            "audio program clock is not fixed".into(),
+        ));
     }
     let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS)
         .map_err(|e| EngineError::Internal(format!("audio caps '{DEFAULT_AUDIO_CAPS}': {e}")))?;
@@ -90,7 +99,7 @@ pub(super) fn program_source(
         .leaky_type(gst_app::AppLeakyType::Downstream)
         .build();
     source.set_base_time(
-        pipeline
+        program
             .base_time()
             .ok_or_else(|| EngineError::Internal("audio program has no base time".into()))?,
     );

@@ -13,6 +13,30 @@ use super::{engine, harness::*, params};
 mod live_harness;
 use live_harness::Live;
 
+#[path = "rebind.rs"]
+mod rebind;
+
+#[path = "rebind_boundary.rs"]
+mod rebind_boundary;
+
+#[path = "rebind_stop_eos.rs"]
+mod rebind_stop_eos;
+
+#[path = "rebind_guards.rs"]
+mod rebind_guards;
+
+#[path = "meter_identity.rs"]
+mod meter_identity;
+
+#[path = "rebind_injection.rs"]
+mod rebind_injection;
+
+#[path = "rebind_transaction.rs"]
+mod rebind_transaction;
+
+#[path = "rebind_saved.rs"]
+mod rebind_saved;
+
 fn two_inputs() -> Value {
     json!({"inputs": [
         {"input_id": "hw:CARD=A", "tracks": [1]},
