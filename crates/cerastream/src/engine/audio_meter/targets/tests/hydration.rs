@@ -90,3 +90,32 @@ fn the_single_preference_level_is_not_hydrated_once_targets_are_acknowledged() {
         "the first target's top level must not be another card's"
     );
 }
+
+#[test]
+fn hostless_program_level_is_not_hydrated_after_release() {
+    let now = Instant::now();
+    let mut meter = AudioMeter::with_factory(AudioBackend::Alsa, FakeFactory::default());
+    meter.set_targets(&[target("mic", USB)]);
+    meter
+        .begin_stream(&MeterMode::ProgramAudio, AudioBackend::Alsa, now)
+        .unwrap();
+    meter.confirm_stream(true, now);
+    let events = meter.note_streaming_level(AudioLevel::new(0, vec![-24.0], vec![-11.0]), now);
+    assert!(matches!(
+        events.as_slice(),
+        [Event::AudioLevel {
+            source: Some(source),
+            rms_db: Some(_),
+            ..
+        }] if source.owner == WireOwner::Streaming
+    ));
+    assert_eq!(meter.snapshot().as_ref(), events.first());
+
+    meter.stream_stopping(now);
+    meter.stream_released(now);
+
+    assert!(
+        meter.snapshot().is_none(),
+        "released hostless program level must not hydrate a subscriber"
+    );
+}
