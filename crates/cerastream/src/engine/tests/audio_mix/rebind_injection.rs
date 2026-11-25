@@ -16,9 +16,27 @@ use super::rebind_guards::{
     poll_once, reached, refused_unheard, refused_with, stall_encoder, subscribe, Events,
 };
 
-/// Opened its capture; swapped and not yet saved; saved and about to drain; drained;
-/// about to close the previous capture.
-const STEPS: [&str; 5] = ["opened", "swapped", "draining", "drained", "closing"];
+/// Got its turn; opened its capture; swapped; about to drain; drained; about to close the previous
+/// capture. It commits (saves, announces and answers) after all of them.
+const STEPS: [&str; 6] = [
+    "admitted", "opened", "swapped", "draining", "drained", "closing",
+];
+
+also_on_pipewire!(
+    audio_mix_stop_at_every_step_of_a_rebind_refuses_it_unheard,
+    audio_mix_stop_while_a_swap_waits_for_an_idle_point_refuses_the_rebind,
+    audio_mix_pipeline_never_waits_for_a_capture_that_waits_for_it,
+    audio_mix_stop_while_a_refused_capture_closes_leaves_nothing_running,
+    audio_mix_queued_device_rebind_opens_nothing_once_stop_retires_the_mix,
+    audio_mix_queued_unknown_device_is_refused_as_inactive_after_stop,
+    audio_mix_rebind_never_touches_the_session_that_replaced_its_own,
+    audio_mix_disconnect_at_every_step_keeps_the_rebind_and_tells_the_others,
+    audio_mix_disconnect_from_a_refused_rebind_tells_nobody,
+    audio_mix_second_rebind_waits_out_the_first_at_every_step,
+    audio_mix_disconnect_while_waiting_its_turn_changes_nothing,
+    audio_mix_disconnected_rebind_is_not_announced_after_stop,
+    audio_mix_controls_are_refused_once_stop_has_begun,
+);
 
 fn playing() -> Live {
     let live = Live::new(source_and_mic("hw:CARD=A"));
@@ -27,6 +45,11 @@ fn playing() -> Live {
 }
 
 fn all_stopped(live: &Live, step: &str) {
+    program_stopped(live, step);
+    assert_eq!(live.h.capturing(), Vec::<String>::new(), "{step}: captures");
+}
+
+fn program_stopped(live: &Live, step: &str) {
     for element in live.h.pipeline.iterate_recurse() {
         let element = element.unwrap();
         assert_eq!(
@@ -59,12 +82,17 @@ async fn audio_mix_stop_at_every_step_of_a_rebind_refuses_it_unheard() {
         assert!(!poll_once(request.as_mut()));
         reached(at_step).await;
         live.h.engine.stop(None).await.unwrap();
+        all_stopped(&live, step);
         assert!(!poll_once(request.as_mut()), "{step}: still held");
         drop(release);
         refused_unheard(request.await, &mut events);
         all_stopped(&live, step);
         let left = live.h.captures("A") + live.h.captures("C");
-        assert_eq!(left, 1, "{step}: the leg's own capture only");
+        // A closed PipeWire bridge is gone with its source; the program keeps its elements.
+        let own = usize::from(!on_pipewire());
+        assert_eq!(left, own, "{step}: the leg's own capture only");
+        let opens = usize::from(step != "admitted");
+        assert_eq!(live.h.opens("C"), opens, "{step}: opened once Stop began");
     }
 }
 
@@ -159,7 +187,7 @@ async fn audio_mix_pipeline_never_waits_for_a_capture_that_waits_for_it() {
         drop(live.h.mix.hold_turn().await);
         assert!(finished, "{moment}: the pipeline waited for the capture");
         assert_eq!(live.h.captures("C"), 0, "{moment}");
-        all_stopped(&live, moment);
+        program_stopped(&live, moment);
     }
 }
 
@@ -214,7 +242,7 @@ async fn audio_mix_queued_unknown_device_is_refused_as_inactive_after_stop() {
 
 #[tokio::test]
 async fn audio_mix_rebind_never_touches_the_session_that_replaced_its_own() {
-    for step in ["opened", "swapped", "drained"] {
+    for step in ["admitted", "opened", "swapped", "drained"] {
         let live = playing();
         let next = Harness::new(source_and_mic("hw:CARD=USB"));
         let mut events = subscribe(&live);

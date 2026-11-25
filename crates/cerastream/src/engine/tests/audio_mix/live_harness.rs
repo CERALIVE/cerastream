@@ -23,7 +23,15 @@ pub struct Live {
 
 impl Live {
     pub fn new(audio: Value) -> Self {
-        let h = Harness::new(audio.clone());
+        Self::on(Harness::new(audio.clone()), audio)
+    }
+
+    /// A mix whose program comes from a network source.
+    pub fn network(audio: Value) -> Self {
+        Self::on(Harness::network(audio.clone()), audio)
+    }
+
+    fn on(h: Harness, audio: Value) -> Self {
         let bus = cerastream_ipc::EventBus::new();
         let events = bus.subscribe();
         h.engine.set_bus(bus);

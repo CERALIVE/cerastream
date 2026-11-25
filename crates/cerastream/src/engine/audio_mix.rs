@@ -12,7 +12,8 @@ use cerastream_core::sources::{DeviceKind, DeviceRegistry};
 use cerastream_core::switching::{DEFAULT_AUDIO_CAPS, DEFAULT_FAILOVER_TIMEOUT_MS};
 use cerastream_ipc::constants::{
     AUDIO_DELAY_MAX_MS, AUDIO_GAIN_DB_MAX, AUDIO_GAIN_DB_MIN, AUDIO_MIX_MAX_INPUTS,
-    AUDIO_MIX_MAX_TRACKS, AUDIO_SILENCE_INPUT_ID,
+    AUDIO_MIX_MAX_TRACKS, AUDIO_SILENCE_INPUT_ID, AUDIO_SILENT_SOURCE_INPUT_ID,
+    AUDIO_SOURCE_INPUT_ID,
 };
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
@@ -24,9 +25,9 @@ use parking_lot::Mutex;
 
 use super::audio::{
     build_audio_leg_chain, build_audio_leg_chain_named, build_program_audio_tail_named,
-    can_reprobe, initial_audio_delay_ms, make_audio_encode_pair, make_silence_source,
-    probe_audio_open, probe_audio_open_with_timeout, realize_audio_source, resolve_selected_audio,
-    AudioSourceFactory, ProgramAudioBranch, AUDIO_SILENCE_LEG_ID,
+    can_reprobe, fix_program_clock, initial_audio_delay_ms, make_audio_encode_pair,
+    make_silence_source, probe_audio_open, probe_audio_open_with_timeout, realize_audio_source,
+    resolve_selected_audio, AudioSourceFactory, ProgramAudioBranch, AUDIO_SILENCE_LEG_ID,
 };
 use super::audio_meter::mode::MeterMode;
 use super::capture_resilience::StartOrigin;
@@ -35,11 +36,13 @@ use super::network::resolve_network_audio_branch;
 use super::{Engine, AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 use crate::audio::{resolve_audio_plan, AudioAction, AudioActuator, AudioLeg, AudioPlan};
 
+mod fence;
 mod graph;
 pub(super) mod levels;
 mod live;
-mod rebind;
+pub(super) mod rebind;
 
+use fence::Fence;
 use graph::{CaptureOpen, Leg, MixGraph};
 
 #[derive(Clone)]
@@ -50,6 +53,7 @@ pub(super) struct ProgramAudioMix {
     backend: AudioBackend,
     /// One re-bind at a time, in request order.
     rebinding: Arc<tokio::sync::Mutex<()>>,
+    fence: Arc<Fence>,
     /// Steps where a test holds the next re-bind that gets there.
     #[cfg(test)]
     holds: Arc<Mutex<Vec<RebindHold>>>,
@@ -75,10 +79,34 @@ impl ProgramAudioMix {
         branches
     }
 
+    /// Stop's first step: nothing opens from here on, and no re-bind waits on this graph.
+    pub(super) fn retire(&self) {
+        self.fence.retire();
+    }
+
+    /// Wait for the one open a re-bind may have under way.
+    pub(super) fn wait_opened(&self) {
+        self.fence.wait_opened();
+    }
+
+    /// Close every device capture, also those a re-bind still holds. A PipeWire capture
+    /// runs outside the program, so stopping that does not stop it.
+    pub(super) fn close(&self) {
+        let branches = self.graph.lock().open_branches();
+        for branch in branches {
+            branch.lock().release();
+        }
+    }
+
     /// Keeps the next re-bind waiting its turn until dropped.
     #[cfg(test)]
     pub(super) async fn hold_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.rebinding).lock_owned().await
+    }
+
+    #[cfg(test)]
+    pub(super) fn fence_owners(&self) -> usize {
+        Arc::strong_count(&self.fence)
     }
 
     /// Keeps a re-bind from touching the graph until dropped.
@@ -182,6 +210,13 @@ impl super::Session {
     }
 }
 
+/// Whether this input reads a network source's embedded audio, or is a Source leg a later
+/// re-bind may put (back) on it.
+pub(super) fn may_read_embedded(input: &AudioInputConfig) -> bool {
+    [input.input_id.as_str(), capture_key(input)].contains(&"embedded")
+        || [AUDIO_SOURCE_INPUT_ID, AUDIO_SILENT_SOURCE_INPUT_ID].contains(&input.input_id.as_str())
+}
+
 /// What an input captures: `silence`, `embedded` or a device id. Its leg keeps `input_id`.
 pub(super) fn capture_key(input: &AudioInputConfig) -> &str {
     if input.silent == Some(true) {
@@ -232,6 +267,7 @@ pub(super) struct MixBuild<'a> {
     pub pipeline: &'a gst::Pipeline,
     pub mux: &'a gst::Element,
     pub audio: &'a AudioConfig,
+    pub is_network: bool,
     pub backend: AudioBackend,
     pub origin: StartOrigin,
     /// Inputs whose card re-probe returned a node; only these bypass the listing check.
@@ -451,6 +487,7 @@ impl Engine {
                 pipeline: build.pipeline,
                 mux: build.mux,
                 audio,
+                is_network: build.is_network,
                 backend,
                 origin: build.origin,
                 recovered: &recovered,
@@ -490,6 +527,7 @@ pub(super) fn build_program_mix_with_factory(
     if !available() {
         return Err(invalid("audio-mix-unsupported"));
     }
+    fix_program_clock(build.pipeline, build.backend);
     let track_count = inputs
         .iter()
         .flat_map(|input| &input.tracks)
@@ -545,7 +583,7 @@ pub(super) fn build_program_mix_with_factory(
         if !graph.captures.contains_key(&key) {
             let capture = open.capture(&key, graph.next_serial, registry)?;
             graph.next_serial += 1;
-            graph.captures.insert(key.clone(), capture);
+            graph.insert(key.clone(), capture);
         }
         let volume = named("volume", &format!("a_in_vol_{index}"))?;
         volume
@@ -562,6 +600,11 @@ pub(super) fn build_program_mix_with_factory(
             .set_property_checked("interval", PROGRAM_LEVEL_INTERVAL_NS)
             .map_err(property_error)?;
         let delay = named("identity", &format!("a_in_delay_{index}"))?;
+        // Serialized, the query would hold a joining capture's thread behind all the audio
+        // this delay holds back.
+        delay
+            .set_property_checked("drop-allocation", true)
+            .map_err(property_error)?;
         source_pad(&delay)?.set_offset(i64::from(input.delay_ms.unwrap_or(0)) * 1_000_000);
         let tee = named("tee", &format!("a_in_tee_{index}"))?;
         build
@@ -600,8 +643,15 @@ pub(super) fn build_program_mix_with_factory(
             &input.tracks,
             upstream,
             &volume,
+            source_pad(&delay)?,
             &tee,
         )?);
+    }
+    let embedded = build.is_network && inputs.iter().any(may_read_embedded);
+    if embedded && !graph.captures.contains_key("embedded") {
+        let capture = open.capture("embedded", graph.next_serial, registry)?;
+        graph.next_serial += 1;
+        graph.insert("embedded".to_string(), capture);
     }
     for (leg, track) in graph::suppressed(&graph.legs, None) {
         graph::mixer_pad(build.pipeline, leg, track)?
@@ -615,6 +665,7 @@ pub(super) fn build_program_mix_with_factory(
         factory,
         backend: build.backend,
         rebinding: Arc::default(),
+        fence: Arc::default(),
         #[cfg(test)]
         holds: Arc::default(),
     })
@@ -655,7 +706,7 @@ fn build_embedded_switch(pipeline: &gst::Pipeline) -> Result<gst::Element, Engin
         .add(&switch)
         .map_err(|e| EngineError::Internal(e.to_string()))?;
     build_audio_leg_chain_named(pipeline, &switch, 0, Some("a_in_embedded_head"))?;
-    let silence = make_silence_source()?;
+    let silence = make_silence_source(pipeline)?;
     pipeline
         .add(&silence)
         .map_err(|e| EngineError::Internal(e.to_string()))?;

@@ -1,0 +1,79 @@
+//! What Stop and the re-bind in flight on its mix tell each other: nothing opens once Stop
+//! began, no wait outlives it, and Stop waits for the open it found under way.
+use std::time::Instant;
+
+use parking_lot::{Condvar, Mutex};
+
+#[derive(Default)]
+struct State {
+    retired: bool,
+    opening: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Fence {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+/// An open under way, registered with Stop until dropped.
+pub(super) struct Opening<'a>(&'a Fence);
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().opening = false;
+        self.0.changed.notify_all();
+    }
+}
+
+impl Fence {
+    /// Nothing opens from here on, and every wait ends.
+    pub(super) fn retire(&self) {
+        self.state.lock().retired = true;
+        self.changed.notify_all();
+    }
+
+    pub(super) fn retired(&self) -> bool {
+        self.state.lock().retired
+    }
+
+    /// Wait for the open that was under way, so its capture is known and can be closed.
+    pub(super) fn wait_opened(&self) {
+        let mut state = self.state.lock();
+        while state.opening {
+            self.changed.wait(&mut state);
+        }
+    }
+
+    /// Begin the one open a mix's turn allows at a time, unless the mix is retired.
+    pub(super) fn open(&self) -> Option<Opening<'_>> {
+        let mut state = self.state.lock();
+        if state.retired {
+            return None;
+        }
+        state.opening = true;
+        Some(Opening(self))
+    }
+
+    pub(super) fn wake(&self) {
+        // Taken, so a wait between its look and its sleep does not miss this.
+        drop(self.state.lock());
+        self.changed.notify_all();
+    }
+
+    /// Whether `done` held by `deadline`; `false` at once when the mix is retired.
+    pub(super) fn wait_until(&self, deadline: Instant, done: impl Fn() -> bool) -> bool {
+        let mut state = self.state.lock();
+        loop {
+            if state.retired {
+                return false;
+            }
+            if done() {
+                return true;
+            }
+            if self.changed.wait_until(&mut state, deadline).timed_out() {
+                return !state.retired && done();
+            }
+        }
+    }
+}

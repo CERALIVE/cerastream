@@ -3,7 +3,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, PoisonError};
+use std::sync::{mpsc, Arc, PoisonError, Weak};
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::properties::CheckedPropertyExt;
@@ -25,10 +25,20 @@ use super::{build_embedded_switch, element, named, set_caps, source_pad};
 pub(super) struct Capture {
     pub serial: u64,
     pub tee: gst::Element,
+    /// What else this capture added to the program, or none for the network source's
+    /// embedded audio, which the session keeps until it ends.
+    bin: Option<gst::Bin>,
     pub branch: Option<Arc<Mutex<ProgramAudioBranch>>>,
+    /// See [`ProgramAudioBranch::device_since`].
+    device_since: Arc<AtomicU64>,
 }
 
 impl Capture {
+    /// Everything this capture owns in the program, downstream first.
+    fn elements(&self) -> impl Iterator<Item = &gst::Element> {
+        std::iter::once(&self.tee).chain(self.bin.as_ref().map(|bin| bin.upcast_ref()))
+    }
+
     pub(super) fn request_pad(&self) -> Result<gst::Pad, EngineError> {
         self.tee
             .request_pad_simple("src_%u")
@@ -49,13 +59,27 @@ pub(super) struct Leg {
     pub bound: String,
     pub tracks: Vec<u8>,
     pub upstream: gst::Pad,
+    volume: gst::Element,
+    delay: gst::Pad,
     /// Running time at which the last buffer this leg took from its capture ends.
     pub last_end: Arc<AtomicU64>,
-    /// Latest running time this leg's audio reaches after its delay, whatever that delay was.
-    pub out_end: Arc<AtomicU64>,
-    /// Running time from which the mix carries only this binding's audio from this leg.
+    out: Arc<Mutex<Out>>,
+    /// Running time from which the mix carries this leg only as it is now (its capture, its
+    /// mute and its delay).
     pub since: u64,
 }
+
+/// What this leg sent to the mix after its delay, whatever that delay was.
+#[derive(Default)]
+struct Out {
+    /// Where its unbroken run so far starts.
+    run: u64,
+    /// The latest running time it reached.
+    end: u64,
+}
+
+/// A longer silence between two buffers breaks a leg's run.
+const RUN_GAP_NS: u64 = 20_000_000;
 
 impl Leg {
     pub(super) fn new(
@@ -64,6 +88,7 @@ impl Leg {
         tracks: &[u8],
         upstream: gst::Pad,
         volume: &gst::Element,
+        delay: gst::Pad,
         tee: &gst::Element,
     ) -> Result<Self, EngineError> {
         let last_end = Arc::new(AtomicU64::new(0));
@@ -74,11 +99,15 @@ impl Leg {
             }
             gst::PadProbeReturn::Ok
         });
-        let out_end = Arc::new(AtomicU64::new(0));
-        let observed = Arc::clone(&out_end);
+        let out = Arc::<Mutex<Out>>::default();
+        let observed = Arc::clone(&out);
         sink_pad(tee)?.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-            if let Some((_, end)) = info.buffer().and_then(|buffer| running_span(pad, buffer)) {
-                observed.fetch_max(end, Ordering::AcqRel);
+            if let Some((start, end)) = info.buffer().and_then(|b| running_span(pad, b)) {
+                let mut out = observed.lock();
+                if start > out.end + RUN_GAP_NS {
+                    out.run = start;
+                }
+                out.end = out.end.max(end);
             }
             gst::PadProbeReturn::Ok
         });
@@ -87,10 +116,23 @@ impl Leg {
             bound,
             tracks: tracks.to_vec(),
             upstream,
+            volume: volume.clone(),
+            delay,
             last_end,
-            out_end,
+            out,
             since: 0,
         })
+    }
+
+    /// Running time by which all this leg has taken so far has reached the mix.
+    pub(super) fn settled(&self) -> u64 {
+        let taken = self.last_end.load(Ordering::Acquire);
+        let queued = self.out.lock().end;
+        queued.max(taken.saturating_add_signed(self.delay.offset()))
+    }
+
+    fn muted(&self) -> bool {
+        self.volume.property("mute")
     }
 }
 
@@ -100,14 +142,51 @@ pub(super) struct MixGraph {
     pub legs: Vec<Leg>,
     /// Never reused, so a reopened device gets fresh element and channel names.
     pub next_serial: u64,
+    /// Every device capture that may still run, also one on its way out of `captures`.
+    open: Vec<Weak<Mutex<ProgramAudioBranch>>>,
 }
 
 impl MixGraph {
-    /// The card the first leg carried into Track 1 from running time `start` on.
-    pub(super) fn card_at(&self, start: u64) -> Option<String> {
-        let leg = self.legs.first()?;
-        let card = leg.bound != "embedded" && leg.bound != AUDIO_SILENCE_INPUT_ID;
-        (card && leg.tracks.contains(&1) && start >= leg.since).then(|| leg.bound.clone())
+    pub(super) fn insert(&mut self, key: String, capture: Capture) {
+        self.open.retain(|branch| branch.strong_count() > 0);
+        self.open
+            .extend(capture.branch.as_ref().map(Arc::downgrade));
+        self.captures.insert(key, capture);
+    }
+
+    pub(super) fn open_branches(&self) -> Vec<Arc<Mutex<ProgramAudioBranch>>> {
+        self.open.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// The first leg's card, when it is all Track 1 carried from running time `start` to
+    /// `end`: on its device and unmuted all along, beside nothing but silent or muted legs.
+    pub(super) fn card_between(&self, start: u64, end: u64) -> Option<String> {
+        let first = self.legs.first().filter(|leg| leg.tracks.contains(&1))?;
+        let card = first.bound.as_str();
+        let device_since = match card {
+            "embedded" | AUDIO_SILENCE_INPUT_ID => return None,
+            card => self
+                .captures
+                .get(card)?
+                .device_since
+                .load(Ordering::Acquire),
+        };
+        let alone = self
+            .legs
+            .iter()
+            .filter(|leg| leg.tracks.contains(&1))
+            .all(|leg| {
+                if start < leg.since {
+                    return false;
+                }
+                if leg.bound != card {
+                    return leg.bound == AUDIO_SILENCE_INPUT_ID || leg.muted();
+                }
+                let out = leg.out.lock();
+                let device = device_since.saturating_add_signed(leg.delay.offset());
+                !leg.muted() && start >= device.max(out.run) && end <= out.end
+            });
+        alone.then(|| card.to_string())
     }
 }
 
@@ -125,31 +204,63 @@ impl CaptureOpen<'_> {
         serial: u64,
         registry: &std::sync::Mutex<DeviceRegistry>,
     ) -> Result<Capture, EngineError> {
-        let (head, branch) = match key {
-            AUDIO_SILENCE_INPUT_ID => (self.silence()?, None),
-            "embedded" => (build_embedded_switch(self.pipeline)?, None),
-            device => {
-                let branch = self.device(device, serial, registry)?;
-                (branch.output().clone(), Some(Arc::new(Mutex::new(branch))))
-            }
-        };
         let tee = named("tee", &format!("a_cap_tee_{serial}"))?;
         // Between a re-bind's open and its swap the tee has no branch yet.
         tee.set_property_checked("allow-not-linked", true)
             .map_err(property_error)?;
-        self.pipeline
-            .add(&tee)
-            .map_err(|e| EngineError::Internal(e.to_string()))?;
-        link(&head, &tee)?;
-        Ok(Capture {
+        let mut capture = Capture {
             serial,
             tee,
-            branch,
-        })
+            bin: (key != "embedded").then(|| gst::Bin::with_name(&format!("a_cap_{serial}"))),
+            branch: None,
+            device_since: Arc::default(),
+        };
+        let opened = self.fill(&mut capture, key, registry);
+        if opened.is_err() {
+            discard(self.pipeline, &capture);
+        }
+        opened.map(|()| capture)
+    }
+
+    fn fill(
+        &self,
+        capture: &mut Capture,
+        key: &str,
+        registry: &std::sync::Mutex<DeviceRegistry>,
+    ) -> Result<(), EngineError> {
+        let head = match &capture.bin {
+            None => build_embedded_switch(self.pipeline)?,
+            Some(bin) => {
+                self.add(bin.upcast_ref())?;
+                let head = if key == AUDIO_SILENCE_INPUT_ID {
+                    silence(bin)?
+                } else {
+                    let branch = self.device(bin, key, capture.serial, registry)?;
+                    let head = branch.output().clone();
+                    capture.device_since = branch.device_since();
+                    capture.branch = Some(Arc::new(Mutex::new(branch)));
+                    head
+                };
+                let out = gst::GhostPad::with_target(&source_pad(&head)?)
+                    .map_err(|e| EngineError::Internal(format!("audio capture pad: {e}")))?;
+                bin.add_pad(&out)
+                    .map_err(|e| EngineError::Internal(format!("audio capture pad: {e}")))?;
+                bin.clone().upcast()
+            }
+        };
+        self.add(&capture.tee)?;
+        link(&head, &capture.tee)
+    }
+
+    fn add(&self, element: &gst::Element) -> Result<(), EngineError> {
+        self.pipeline
+            .add(element)
+            .map_err(|e| EngineError::Internal(e.to_string()))
     }
 
     fn device(
         &self,
+        bin: &gst::Bin,
         device: &str,
         serial: u64,
         registry: &std::sync::Mutex<DeviceRegistry>,
@@ -168,7 +279,7 @@ impl CaptureOpen<'_> {
             (resolved, lost)
         };
         build_device_audio_source(
-            self.pipeline,
+            bin,
             device,
             &resolved,
             Arc::clone(self.factory),
@@ -176,30 +287,20 @@ impl CaptureOpen<'_> {
             &format!("cerastream-program-audio-{serial}"),
         )
     }
+}
 
-    fn silence(&self) -> Result<gst::Element, EngineError> {
-        let source = make_silence_source()?;
-        // Opened on a live pipeline it stamps from the current running time, not from zero.
-        if let Some(now) = self.pipeline.current_running_time() {
-            source
-                .set_property_checked(
-                    "timestamp-offset",
-                    i64::try_from(now.nseconds()).unwrap_or(i64::MAX),
-                )
-                .map_err(property_error)?;
-        }
-        let convert = make("audioconvert")?;
-        let resample = make("audioresample")?;
-        let caps = make("capsfilter")?;
-        set_caps(&caps)?;
-        self.pipeline
-            .add_many([&source, &convert, &resample, &caps])
-            .map_err(|e| EngineError::Internal(e.to_string()))?;
-        link(&source, &convert)?;
-        link(&convert, &resample)?;
-        link(&resample, &caps)?;
-        Ok(caps)
-    }
+fn silence(bin: &gst::Bin) -> Result<gst::Element, EngineError> {
+    let source = make_silence_source(bin)?;
+    let convert = make("audioconvert")?;
+    let resample = make("audioresample")?;
+    let caps = make("capsfilter")?;
+    set_caps(&caps)?;
+    bin.add_many([&source, &convert, &resample, &caps])
+        .map_err(|e| EngineError::Internal(e.to_string()))?;
+    link(&source, &convert)?;
+    link(&convert, &resample)?;
+    link(&resample, &caps)?;
+    Ok(caps)
 }
 
 /// Legs reading one capture feed an overlapping track once: the leg whose id is the
@@ -333,32 +434,25 @@ pub(super) fn running_span(pad: &gst::Pad, buffer: &gst::BufferRef) -> Option<(u
     ))
 }
 
-/// Every element feeding `tee`, the tee first and the sources last.
-fn upstream_of(tee: &gst::Element) -> Vec<gst::Element> {
-    let mut found = vec![tee.clone()];
-    let mut next = 0;
-    while let Some(element) = found.get(next).cloned() {
-        next += 1;
-        for pad in element.sink_pads() {
-            if let Some(parent) = pad.peer().and_then(|peer| peer.parent_element()) {
-                if !found.contains(&parent) {
-                    found.push(parent);
-                }
-            }
-        }
-    }
-    found
-}
-
 /// Bring a capture opened on a running pipeline up downstream first, so no source
-/// pushes into an element that is not yet running.
-pub(super) fn start(tee: &gst::Element) -> Result<(), EngineError> {
-    for element in upstream_of(tee) {
+/// pushes into an element that is not yet running; one that does not start is taken out.
+pub(super) fn start(pipeline: &gst::Pipeline, capture: Capture) -> Result<Capture, EngineError> {
+    let started = capture.elements().try_for_each(|element| {
         element
             .sync_state_with_parent()
-            .map_err(|e| EngineError::Internal(format!("start audio capture: {e}")))?;
+            .map_err(|e| EngineError::Internal(format!("start audio capture: {e}")))
+    });
+    if started.is_err() {
+        discard(pipeline, &capture);
     }
-    Ok(())
+    started.map(|()| capture)
+}
+
+/// Take what a failed open added out again, and nothing else.
+fn discard(pipeline: &gst::Pipeline, capture: &Capture) {
+    for element in capture.elements().filter(|e| e.parent().is_some()) {
+        remove(pipeline, element);
+    }
 }
 
 /// Close a capture no leg reads. Its thread may still be inside a leg behind a stalled
@@ -366,15 +460,14 @@ pub(super) fn start(tee: &gst::Element) -> Result<(), EngineError> {
 /// anything Stop takes: an element's state lock, or the branch.
 pub(super) fn release(pipeline: &gst::Pipeline, capture: Capture) {
     park(&capture.tee);
-    let elements = upstream_of(&capture.tee);
     {
         let mut branch = capture.branch.as_ref().map(|branch| branch.lock());
-        for element in &elements {
+        for element in capture.elements() {
             element.set_locked_state(true);
         }
         // Downstream first, and all of them before any leaves: the parked thread may have
         // the source waiting behind it, and an unlinked source reports an error.
-        for element in &elements {
+        for element in capture.elements() {
             // `remove` reports an element that would not stop.
             let _ = element.set_state(gst::State::Null);
         }
@@ -382,7 +475,7 @@ pub(super) fn release(pipeline: &gst::Pipeline, capture: Capture) {
             branch.release();
         }
     }
-    for element in &elements {
+    for element in capture.elements() {
         remove(pipeline, element);
     }
 }
@@ -392,6 +485,11 @@ fn park(tee: &gst::Element) {
     let Some(feed) = tee.static_pad("sink").and_then(|sink| sink.peer()) else {
         return;
     };
+    // Inside the bin: stopping the pad's own element frees a thread parked there.
+    let target = feed
+        .downcast_ref::<gst::GhostPad>()
+        .and_then(|ghost| ghost.target());
+    let feed = target.unwrap_or(feed);
     let (tx, parked) = mpsc::channel();
     feed.add_probe(
         gst::PadProbeType::IDLE | gst::PadProbeType::BLOCK_DOWNSTREAM,

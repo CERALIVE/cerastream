@@ -1,6 +1,6 @@
 //! Program audio mix admission is checked before any pipeline is opened.
 use cerastream_core::config::Config;
-use cerastream_core::sources::{DiscoveredDevice, NullSink};
+use cerastream_core::sources::{DiscoveredDevice, NullSink, PipeWireNodeIdentity};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
@@ -25,18 +25,29 @@ mod recovery;
 #[path = "audio_mix/session_report.rs"]
 mod session_report;
 
+/// A card both backends can open: by its ALSA id, or by its PipeWire node.
+fn card(id: &str) -> DiscoveredDevice {
+    DiscoveredDevice::audio(id, &format!("hw:CARD={id}"))
+        .with_alsa_card_id(id)
+        .with_pipewire_node(PipeWireNodeIdentity {
+            node_name: Some(format!("node-{id}")),
+            alsa_card_id: Some(id.into()),
+            ..PipeWireNodeIdentity::default()
+        })
+}
+
 fn engine() -> Engine {
+    engine_with(|id| DiscoveredDevice::audio(id, &format!("hw:CARD={id}")).with_alsa_card_id(id))
+}
+
+fn engine_with(card: impl Fn(&str) -> DiscoveredDevice) -> Engine {
     gstreamer::init().unwrap();
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     let mut registry =
         cerastream_core::sources::DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
     let now = Instant::now();
     for id in ["A", "B", "C", "D", "E", "USB"] {
-        let selection = format!("hw:CARD={id}");
-        registry.observe_added(
-            DiscoveredDevice::audio(id, &selection).with_alsa_card_id(id),
-            now,
-        );
+        registry.observe_added(card(id), now);
     }
     registry.flush(now);
     *engine.device_registry.lock().unwrap() = registry;

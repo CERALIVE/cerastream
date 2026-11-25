@@ -493,3 +493,122 @@ async fn a_single_device_session_reports_its_fixed_device_and_the_selected_leg()
         session.teardown();
     }
 }
+
+fn single(seq: Option<u64>, device: &str, silenced: bool) -> SessionAudio {
+    SessionAudio {
+        session_seq: seq,
+        audio_launch: Some(AudioLaunch::Single),
+        audio_device: Some(device.into()),
+        audio_silenced: Some(silenced),
+    }
+}
+
+/// A streaming status, as a codec announced now has the engine build one for the session
+/// that owns `slot`.
+fn status_now(
+    engine: &Engine,
+    slot: &Arc<parking_lot::Mutex<Option<String>>>,
+    events: &mut Receiver<Arc<EventEnvelope>>,
+) -> SessionAudio {
+    reports(events);
+    *slot.lock() = None;
+    super::super::probe::NetworkCodecCell::new(
+        Arc::clone(slot),
+        Some(engine.bus.get().unwrap().clone()),
+        Some("test".into()),
+        "test".into(),
+        cerastream_ipc::events::ActiveEncode::new("h264".into(), "640x480".into(), 30.0),
+        None,
+    )
+    .for_engine(engine)
+    .resolve("h264".into());
+    engine.inner.lock().assembling = None;
+    streaming_status(events)
+}
+
+#[tokio::test]
+async fn a_single_start_reports_its_device_in_the_result_and_in_every_status() {
+    for (what, audio, device, selected) in [
+        (
+            "device",
+            json!({"codec": "opus", "device": "hw:CARD=A"}),
+            "hw:CARD=A",
+            true,
+        ),
+        (
+            "lost device",
+            json!({"codec": "opus", "device": "hw:CARD=A"}),
+            "hw:CARD=A",
+            false,
+        ),
+        ("embedded", json!({"codec": "opus"}), "embedded", true),
+    ] {
+        let (engine, mut events) = engine_and_events();
+        let slot = Arc::new(parking_lot::Mutex::new(None));
+        let mut start = params(audio);
+        if device == "embedded" {
+            start.pipeline = "rtmp".into();
+        }
+        let (owner, build, codec) = (Arc::downgrade(&engine), start.clone(), Arc::clone(&slot));
+        engine.set_test_session_factory(Arc::new(move || {
+            let engine = owner.upgrade().expect("engine owns its factory");
+            // No ALSA card here: an internal start runs the leg on its silence placeholder.
+            let mut session = engine.build_session_with_origin(
+                &build,
+                AudioBackend::Alsa,
+                StartOrigin::Internal,
+            )?;
+            if let Some(branch) = session.audio.as_ref().filter(|_| selected) {
+                branch.lock().set_active_by_id("hw:CARD=A")?;
+            }
+            if device == "embedded" {
+                // Nobody publishes to it here, so what it launched runs on a graph that plays.
+                let plain = params(json!({"mode": "none"}));
+                let launch = std::mem::take(&mut session.launch);
+                session = engine.build_session_with_audio_backend(&plain, AudioBackend::Alsa)?;
+                session.launch = launch;
+            }
+            session.transport = Arc::new(NullTransport);
+            session.input_codec = Arc::clone(&codec);
+            Ok(session)
+        }));
+        let result = engine.start(start).await.unwrap();
+        // Else its recovery decides which leg is selected meanwhile.
+        let recovery = {
+            let mut inner = engine.inner.lock();
+            let session = inner.session.as_mut().unwrap();
+            session.audio_stop.store(true, Ordering::Release);
+            session.audio_thread.take()
+        };
+        if let Some(recovery) = recovery {
+            recovery.join().unwrap();
+        }
+        let seq = result.session_audio.session_seq;
+        assert!(seq.is_some(), "{what}");
+        let expected = single(seq, device, !selected);
+        assert_eq!(result.session_audio, expected, "{what}: start result");
+        assert_eq!(
+            streaming_status(&mut events),
+            expected,
+            "{what}: its status"
+        );
+        let later = status_now(&engine, &slot, &mut events);
+        assert_eq!(later, expected, "{what}: later");
+        for target in ["hw:CARD=A", "silence", "hw:CARD=A"] {
+            let switched = engine
+                .switch_audio(serde_json::from_value(json!({"audio_input_id": target})).unwrap())
+                .await;
+            if device == "embedded" {
+                switched.unwrap_err();
+                continue;
+            }
+            switched.unwrap();
+            assert_eq!(
+                status_now(&engine, &slot, &mut events),
+                single(seq, device, target == "silence"),
+                "{what}: switched to {target}"
+            );
+        }
+        engine.stop(None).await.unwrap();
+    }
+}

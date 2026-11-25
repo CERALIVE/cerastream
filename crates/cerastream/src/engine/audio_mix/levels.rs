@@ -13,8 +13,8 @@ use super::ProgramAudioMix;
 
 #[derive(Default)]
 struct StreamingLevels {
-    /// With the running time its measured interval starts at.
-    program: Option<(AudioLevel, Option<u64>)>,
+    /// With the running times its measured interval starts and ends at.
+    program: Option<(AudioLevel, Option<(u64, u64)>)>,
     inputs: Vec<(String, Option<AudioLevel>)>,
     mix: Option<Weak<Mutex<MixGraph>>>,
 }
@@ -25,7 +25,7 @@ pub(in crate::engine) struct ProgramReading {
     pub inputs: Vec<AudioInputLevel>,
     /// The mix that measured it, or none for a single-device program.
     graph: Option<Weak<Mutex<MixGraph>>>,
-    /// The card of that mix's first leg, when it carried the whole level.
+    /// The card of that mix's first leg, when it alone carried the whole level.
     pub card: Option<String>,
 }
 
@@ -91,10 +91,12 @@ impl StreamingLevelTap {
         let name = source.name();
         let mut latest = self.0.lock();
         if name == PROGRAM_LEVEL_ELEMENT {
-            let start = message
-                .structure()
-                .and_then(|structure| structure.get("running-time").ok());
-            latest.program = Some((level, start));
+            let span = message.structure().and_then(|structure| {
+                let start: u64 = structure.get("running-time").ok()?;
+                let duration: u64 = structure.get("duration").ok()?;
+                Some((start, start + duration))
+            });
+            latest.program = Some((level, span));
         } else if let Some(input) = name
             .strip_prefix("a_in_level_")
             .and_then(|index| index.parse::<usize>().ok())
@@ -105,7 +107,7 @@ impl StreamingLevelTap {
     }
 
     pub(in crate::engine) fn take(&self) -> Option<ProgramReading> {
-        let (level, start, inputs, mix) = {
+        let (level, span, inputs, mix) = {
             let mut latest = self.0.lock();
             // Do not invent a silent entry before an input has produced its first reading.
             let inputs = latest
@@ -129,17 +131,17 @@ impl StreamingLevelTap {
                     })
                 })
                 .collect::<Option<Vec<_>>>()?;
-            let (level, start) = latest.program.take()?;
-            (level, start, inputs, latest.mix.clone())
+            let (level, span) = latest.program.take()?;
+            (level, span, inputs, latest.mix.clone())
         };
         #[cfg(test)]
         self.pass_gate();
-        // By the level's own start: a re-bind since then must not lend it another card.
+        // By the level's own interval: a change since then must not lend it another card.
         let card = mix
             .as_ref()
             .and_then(Weak::upgrade)
-            .zip(start)
-            .and_then(|(graph, start)| graph.lock().card_at(start));
+            .zip(span)
+            .and_then(|(graph, (start, end))| graph.lock().card_between(start, end));
         Some(ProgramReading {
             level,
             inputs,

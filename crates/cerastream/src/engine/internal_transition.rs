@@ -293,13 +293,12 @@ async fn run_internal_transition(engine: Arc<Engine>) {
                 p.video_passthrough != Some(cerastream_ipc::messages::VideoPassthrough::Off)
                     && p.composition.is_none()
             });
-    let primary_ok = attempt_and_gate(
-        &engine,
-        request.projection.clone(),
-        deadlines,
-        require_passthrough,
-    )
-    .await;
+    // The request is older than what was changed live on the session just retired.
+    let mut projection = request.projection.clone();
+    if let Some(intended) = engine.inner.lock().intent.intended.as_ref() {
+        projection.audio = intended.audio.clone();
+    }
+    let primary_ok = attempt_and_gate(&engine, projection, deadlines, require_passthrough).await;
 
     if cancel.load(Ordering::SeqCst) {
         if engine.inner.lock().session.is_some() {

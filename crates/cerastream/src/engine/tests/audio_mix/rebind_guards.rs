@@ -16,6 +16,24 @@ use super::super::harness::*;
 use super::live_harness::Live;
 use super::rebind::{encoder_window, source_and_mic};
 
+also_on_pipewire!(
+    audio_mix_rebind_refuses_when_old_audio_cannot_leave_the_encoder_input,
+    audio_mix_refused_rebind_keeps_a_shared_track_single,
+    audio_mix_refused_rebind_leaves_no_branch_on_the_shared_capture,
+    audio_mix_rebind_waits_out_audio_queued_under_a_larger_delay,
+    audio_mix_rebind_never_feeds_a_shared_track_twice_while_arming,
+    audio_mix_program_meter_never_names_a_card_it_no_longer_carries,
+    audio_mix_program_meter_names_no_card_while_the_old_audio_drains,
+    audio_mix_a_queued_noop_rebind_is_refused_once_stop_retires_the_mix,
+    audio_mix_stop_during_the_drain_refuses_the_rebind,
+    audio_mix_stop_while_a_capture_opens_waits_for_it_and_releases_it,
+    audio_mix_released_capture_stays_stopped_through_a_pipeline_state_change,
+    audio_mix_stop_between_the_swap_and_the_reply_refuses_the_rebind,
+    audio_mix_stop_while_the_old_capture_closes_refuses_the_rebind,
+    audio_mix_stop_completed_during_the_drain_refuses_the_rebind,
+    audio_mix_rebind_is_refused_once_stop_has_begun,
+);
+
 pub fn refused_with(error: &EngineError, token: &str) -> bool {
     matches!(error, EngineError::ParamsInvalid(message)
         if message.split(':').next() == Some(token))
@@ -312,7 +330,7 @@ async fn audio_mix_rebind_never_feeds_a_shared_track_twice_while_arming() {
 }
 
 /// The next program `audio-level` identity, after a tick that produced one.
-fn program_identity(
+pub fn program_identity(
     live: &Live,
     events: &mut tokio::sync::broadcast::Receiver<Arc<cerastream_ipc::events::EventEnvelope>>,
 ) -> serde_json::Value {
@@ -334,7 +352,7 @@ fn program_identity(
 }
 
 /// The program level names `card` once it measures that card's audio, and no card before.
-fn names_next(live: &Live, events: &mut Events, card: &str) {
+pub fn names_next(live: &Live, events: &mut Events, card: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let identity = program_identity(live, events);
@@ -350,10 +368,10 @@ fn names_next(live: &Live, events: &mut Events, card: &str) {
 async fn audio_mix_program_meter_never_names_a_card_it_no_longer_carries() {
     let live = Live::new(json!({"inputs": [
         {"input_id": "hw:CARD=A", "tracks": [1]},
-        {"input_id": "hw:CARD=C", "tracks": [1]}
+        {"input_id": "hw:CARD=C", "tracks": [2]}
     ]}));
     let mut events = live.h.engine.bus.get().unwrap().subscribe();
-    assert_eq!(program_identity(&live, &mut events), json!("card:A"));
+    names_next(&live, &mut events, "card:A");
     live.rebind("hw:CARD=A", "hw:CARD=B").await.unwrap();
     names_next(&live, &mut events, "card:B");
     live.rebind("hw:CARD=A", "silence").await.unwrap();
@@ -364,16 +382,21 @@ async fn audio_mix_program_meter_never_names_a_card_it_no_longer_carries() {
 async fn audio_mix_program_meter_names_no_card_while_the_old_audio_drains() {
     let live = Live::new(json!({"inputs": [
         {"input_id": "hw:CARD=A", "tracks": [1], "delay_ms": 2000},
-        {"input_id": "hw:CARD=C", "tracks": [1]}
+        {"input_id": "hw:CARD=C", "tracks": [2]}
     ]}));
     assert!(goertzel(&live.h.window(1, 2200, 2700), 440.0) > -30.0);
     let mut events = live.h.engine.bus.get().unwrap().subscribe();
+    names_next(&live, &mut events, "card:A");
     let (draining, release) = live.h.mix.hold_at("draining");
     let mut request = Box::pin(live.rebind("hw:CARD=A", "hw:CARD=B"));
     assert!(!poll_once(request.as_mut()));
     reached(draining).await;
     assert_eq!(live.bound("hw:CARD=A").await, "hw:CARD=B");
-    assert_eq!(program_identity(&live, &mut events), json!(null));
+    // Every level while the delayed audio of the old card is on its way out.
+    let from = live.h.running_ns();
+    while live.h.running_ns() < from + 1_200_000_000 {
+        assert_eq!(program_identity(&live, &mut events), json!(null));
+    }
     drop(release);
     request.await.unwrap();
     names_next(&live, &mut events, "card:B");
@@ -398,8 +421,12 @@ async fn audio_mix_a_queued_noop_rebind_is_refused_once_stop_retires_the_mix() {
 
 #[tokio::test]
 async fn audio_mix_stop_during_the_drain_refuses_the_rebind() {
-    let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    // Two seconds of delay: the drain is bound by that and the queues, over five seconds.
+    let live = Live::new(json!({"inputs": [
+        {"input_id": "source", "device": "hw:CARD=A", "tracks": [1], "delay_ms": 2000},
+        {"input_id": "hw:CARD=B", "tracks": [1]}
+    ]}));
+    assert!(goertzel(&live.h.window(1, 200, 1200), 1000.0) > -30.0);
     let (_encoder, _stall) = stall_encoder(&live);
     let (draining, release) = live.h.mix.hold_at("draining");
     let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
@@ -407,8 +434,10 @@ async fn audio_mix_stop_during_the_drain_refuses_the_rebind() {
     reached(draining).await;
     drop(release);
     live.h.engine.stop(None).await.unwrap();
-    let error = request
+    assert_eq!(live.h.capturing(), Vec::<String>::new(), "outlived Stop");
+    let error = tokio::time::timeout(Duration::from_secs(3), request)
         .await
+        .expect("Stop ends the drain")
         .expect_err("Stop retired the session during the drain");
     assert!(refused_with(&error, "audio-mix-inactive"), "{error:?}");
     for element in live.h.pipeline.iterate_recurse() {
@@ -423,29 +452,31 @@ async fn audio_mix_stop_during_the_drain_refuses_the_rebind() {
 }
 
 #[tokio::test]
-async fn audio_mix_stop_while_a_capture_opens_releases_it() {
+async fn audio_mix_stop_while_a_capture_opens_waits_for_it_and_releases_it() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
     assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
     let (opening_tx, opening) = mpsc::channel();
-    let (stopped, stopped_rx) = mpsc::channel();
-    let stopped_rx = Mutex::new(stopped_rx);
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    // The last element an open adds: on PipeWire its bridge already captures.
     live.h.pipeline.connect_element_added(move |_, element| {
         if element.name().starts_with("a_cap_tee_") {
             let _ = opening_tx.send(());
-            let _ = stopped_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10));
+            let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(20));
         }
     });
     let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    let _ = std::future::Future::poll(request.as_mut(), &mut context);
+    assert!(!poll_once(request.as_mut()));
     opening
         .recv_timeout(Duration::from_secs(5))
         .expect("the re-bind opens its capture");
-    live.h.engine.stop(None).await.unwrap();
-    stopped.send(()).unwrap();
+    let mut stop = Box::pin(live.h.engine.stop(None));
+    tokio::time::timeout(Duration::from_secs(3), stop.as_mut())
+        .await
+        .expect_err("Stop returned while a capture was opening");
+    drop(release);
+    stop.await.unwrap();
+    assert_eq!(live.h.capturing(), Vec::<String>::new(), "outlived Stop");
     let error = request
         .await
         .expect_err("Stop retired the session during the open");
@@ -522,10 +553,12 @@ async fn audio_mix_stop_between_the_swap_and_the_reply_refuses_the_rebind() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
     assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
     let mut events = subscribe(&live);
+    let (finished, release) = live.h.mix.hold_at("finished");
     let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
     assert!(!poll_once(request.as_mut()));
-    // The turn is free once the swap, its drain and the release are all done.
-    drop(live.h.mix.hold_turn().await);
+    // The swap, its drain and the close of the old capture are all done.
+    reached(finished).await;
+    drop(release);
     live.h.engine.stop(None).await.unwrap();
     refused_unheard(request.await, &mut events);
 }

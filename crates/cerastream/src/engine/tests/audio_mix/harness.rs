@@ -11,7 +11,7 @@ use cerastream_ipc::messages::AudioConfig;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 use gst::prelude::*;
 use gstreamer as gst;
-use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
+use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
 use serde_json::Value;
 
 use super::super::audio_mix::{build_program_mix_with_factory, MixBuild, ProgramAudioMix};
@@ -19,6 +19,46 @@ use super::super::capture_resilience::StartOrigin;
 
 // Independent live graphs compete for clock deadlines; rebuild fixtures nest on one test thread.
 static FIXTURE_LOCK: ReentrantMutex<()> = ReentrantMutex::new(());
+
+thread_local! {
+    static BACKEND: std::cell::Cell<AudioBackend> = const { std::cell::Cell::new(AudioBackend::Alsa) };
+}
+
+/// Builds this thread's fixtures on PipeWire, the shipped default, until dropped.
+pub struct OnPipeWire(());
+
+impl OnPipeWire {
+    pub fn new() -> Self {
+        BACKEND.with(|backend| backend.set(AudioBackend::Pipewire));
+        Self(())
+    }
+}
+
+impl Drop for OnPipeWire {
+    fn drop(&mut self) {
+        BACKEND.with(|backend| backend.set(AudioBackend::Alsa));
+    }
+}
+
+pub fn on_pipewire() -> bool {
+    BACKEND.with(std::cell::Cell::get) == AudioBackend::Pipewire
+}
+
+/// Runs each of these tests once more on PipeWire.
+macro_rules! also_on_pipewire {
+    ($($test:ident),+ $(,)?) => {
+        mod pipewire {
+            $(
+                #[test]
+                fn $test() {
+                    let _on = super::OnPipeWire::new();
+                    super::$test();
+                }
+            )+
+        }
+    };
+}
+pub(crate) use also_on_pipewire;
 
 pub struct PipelineStop(pub gst::Pipeline);
 
@@ -76,8 +116,13 @@ fn left_channel(buffer: &gst::BufferRef) -> Vec<f64> {
         .collect()
 }
 
+/// Every capture source the factory handed out, by card. Kept, so one that is dropped
+/// without being stopped still shows.
+type Sources = Arc<Mutex<Vec<(String, gst::Element)>>>;
+
 pub struct Harness {
     _stop: PipelineStop,
+    sources: Sources,
     pub pipeline: gst::Pipeline,
     pub engine: super::Engine,
     pub mix: ProgramAudioMix,
@@ -88,9 +133,20 @@ pub struct Harness {
 
 impl Harness {
     pub fn new(config: Value) -> Self {
+        Self::build(config, false)
+    }
+
+    /// A mix whose program comes from a network source.
+    pub fn network(config: Value) -> Self {
+        Self::build(config, true)
+    }
+
+    fn build(config: Value, is_network: bool) -> Self {
         let serial = FIXTURE_LOCK.lock();
+        let backend = BACKEND.with(std::cell::Cell::get);
+        let sources = Sources::default();
         gst::init().unwrap();
-        let engine = super::engine();
+        let engine = super::engine_with(super::card);
         let mut audio: AudioConfig = serde_json::from_value(config).unwrap();
         audio.codec = Some("opus".into());
         let pipeline = gst::Pipeline::new();
@@ -112,7 +168,8 @@ impl Harness {
                 pipeline: &pipeline,
                 mux: &mux,
                 audio: &audio,
-                backend: AudioBackend::Alsa,
+                is_network,
+                backend,
                 origin: StartOrigin::Operator,
                 recovered: &std::collections::BTreeSet::new(),
             },
@@ -120,15 +177,34 @@ impl Harness {
             {
                 let opened = AtomicUsize::new(0);
                 let live = pipeline.downgrade();
+                let sources = Arc::clone(&sources);
                 Arc::new(move |spec| {
-                    let (card, frequency) = match spec.prop_value("device").unwrap() {
-                        "hw:CARD=A" => ("A", 440.0),
-                        "hw:CARD=B" => ("B", 1000.0),
-                        "hw:CARD=C" => ("C", 660.0),
-                        "hw:CARD=USB" => ("USB", 880.0),
+                    let target = spec
+                        .prop_value("device")
+                        .or_else(|| spec.prop_value("target-object"))
+                        .unwrap();
+                    let card = target
+                        .trim_start_matches("hw:CARD=")
+                        .trim_start_matches("node-");
+                    let source = match card {
+                        "A" => tone(440.0),
+                        "B" => tone(1000.0),
+                        "C" => tone(660.0),
+                        "USB" => tone(880.0),
+                        // Refused at the open.
+                        "D" => {
+                            return Err(cerastream_ipc::error::EngineError::Internal("busy".into()))
+                        }
+                        // Opens, and fails once it has to run.
+                        "E" => {
+                            let source = make("filesrc");
+                            source.set_property("location", "/nonexistent/cerastream-test");
+                            sources.lock().push((card.into(), source.clone()));
+                            return Ok(source);
+                        }
                         other => panic!("unexpected device {other}"),
                     };
-                    let source = tone(frequency);
+                    sources.lock().push((card.into(), source.clone()));
                     // One name per open, so a second capture of one card is countable.
                     let open = opened.fetch_add(1, Ordering::Relaxed);
                     source.set_property("name", format!("test_{card}_{open}"));
@@ -165,6 +241,7 @@ impl Harness {
         }
         Self {
             _stop: stop,
+            sources,
             pipeline,
             engine,
             mix,
@@ -235,18 +312,41 @@ impl Harness {
     }
 
     fn sources(&self, card: &str) -> Vec<gst::Element> {
-        let prefix = format!("test_{card}_");
-        self.pipeline
-            .iterate_recurse()
-            .into_iter()
-            .map(Result::unwrap)
-            .filter(|element| element.name().starts_with(&prefix))
+        let in_a_pipeline = |source: &gst::Element| {
+            let mut top = source.parent();
+            while let Some(parent) = top.as_ref().and_then(GstObjectExt::parent) {
+                top = Some(parent);
+            }
+            top.is_some_and(|top| top.is::<gst::Pipeline>())
+        };
+        self.sources
+            .lock()
+            .iter()
+            .filter(|(of, source)| of == card && in_a_pipeline(source))
+            .map(|(_, source)| source.clone())
             .collect()
     }
 
-    /// Capture sources this card has open in the pipeline now.
+    /// How often this card was opened.
+    pub fn opens(&self, card: &str) -> usize {
+        let sources = self.sources.lock();
+        sources.iter().filter(|(of, _)| of == card).count()
+    }
+
+    /// Capture sources this card has in a graph now: the program on ALSA, its own bridge
+    /// on PipeWire.
     pub fn captures(&self, card: &str) -> usize {
         self.sources(card).len()
+    }
+
+    /// The capture sources that still run, whichever graph they are in.
+    pub fn capturing(&self) -> Vec<String> {
+        self.sources
+            .lock()
+            .iter()
+            .filter(|(_, source)| source.current_state() != gst::State::Null)
+            .map(|(_, source)| source.name().to_string())
+            .collect()
     }
 
     pub fn stop_source(&self, id: &str) {
@@ -267,7 +367,19 @@ impl Harness {
         };
         let tee = upstream(&self.pipeline.by_name(&format!("a_in_vol_{index}")).unwrap());
         assert_eq!(tee.factory().unwrap().name(), "tee");
-        upstream(&tee)
+        let capture = tee.static_pad("sink").unwrap().peer().unwrap();
+        let switch = capture
+            .downcast::<gst::GhostPad>()
+            .unwrap()
+            .target()
+            .unwrap();
+        switch.parent_element().unwrap()
+    }
+
+    /// The bin that owns the capture input `index` reads.
+    pub fn capture_bin(&self, index: usize) -> gst::Bin {
+        let switch = self.capture_switch(index);
+        switch.parent().unwrap().downcast().unwrap()
     }
 
     pub fn running_ns(&self) -> u64 {
@@ -475,6 +587,30 @@ impl Capture {
         assert!(samples.len() >= 57_600);
         samples[9600..57_600].to_vec()
     }
+}
+
+/// The tone's level in each 100 ms. Over a whole second one 2.5 ms dropout in another tone
+/// reads as this one above -70 dB, and one in this tone as a lower level.
+fn slices(samples: &[f64], frequency: f64) -> Vec<f64> {
+    let slices = samples.as_chunks::<4800>().0;
+    assert!(!slices.is_empty());
+    slices.iter().map(|s| goertzel(s, frequency)).collect()
+}
+
+/// No slice carries the tone, whatever leaks into one from a neighbour's dropout.
+pub fn absent(samples: &[f64], frequency: f64, what: &str) {
+    let levels = slices(samples, frequency);
+    assert!(
+        levels.iter().all(|db| *db < -30.0) && levels.iter().any(|db| *db < -70.0),
+        "{what}: {frequency}Hz is on air: {levels:.1?}"
+    );
+}
+
+/// The tone's level where no dropout lowers it.
+pub fn tone_db(samples: &[f64], frequency: f64) -> f64 {
+    slices(samples, frequency)
+        .into_iter()
+        .fold(f64::MIN, f64::max)
 }
 
 pub fn goertzel(samples: &[f64], frequency: f64) -> f64 {

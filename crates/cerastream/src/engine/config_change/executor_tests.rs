@@ -63,6 +63,7 @@ fn fixture(returned_node: &str, outcome: BarrierOutcome) -> (Engine, Arc<Mutex<V
     registry.flush(now);
     *engine.device_registry_guard() = registry;
     *engine.test_change_io.lock() = Some(Arc::new(TestChangeIo {
+        retire: false,
         barrier: Some(UsbIdentity {
             vendor_id: Some("2ca3".into()),
             product_id: Some("0023".into()),
@@ -128,6 +129,7 @@ async fn assert_resolved_target(node: &str, explicit_selection: bool) {
             PreparedChange {
                 intended: intended.clone(),
                 projection: intended,
+                claimed: None,
             },
             ChangeDeadlines::PRODUCTION,
         )
@@ -188,6 +190,7 @@ async fn an_unavailable_fresh_target_never_falls_back_to_the_reused_node() {
             PreparedChange {
                 intended: intended.clone(),
                 projection: intended,
+                claimed: None,
             },
             ChangeDeadlines::PRODUCTION,
         )
@@ -213,6 +216,7 @@ async fn barrier_failure_never_starts_or_accepts_the_candidate() {
                 PreparedChange {
                     intended: intended.clone(),
                     projection: intended,
+                    claimed: None,
                 },
                 ChangeDeadlines::PRODUCTION,
             )
@@ -241,6 +245,7 @@ fn fail_candidate_gate(engine: &Engine, opened: &Arc<Mutex<Vec<Opened>>>) {
     let original = engine.test_change_io.lock().clone().unwrap();
     let recorded = Arc::clone(opened);
     *engine.test_change_io.lock() = Some(Arc::new(TestChangeIo {
+        retire: false,
         barrier: original.barrier.clone(),
         outcome: original.outcome.clone(),
         start: Box::new(move |engine, params| {
@@ -305,6 +310,7 @@ async fn assert_confirmed_rollback(serial: &str, expected_node: &str) {
             PreparedChange {
                 intended: intended.clone(),
                 projection: intended,
+                claimed: None,
             },
             ChangeDeadlines::PRODUCTION,
         )

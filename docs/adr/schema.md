@@ -808,7 +808,8 @@ Additive (0.27.0): with `input_id`, the request re-binds that running mix leg to
 the device `audio_input_id` names, or to silence with the reserved value
 `silence`. The result names the leg in `active_audio_input` and the device in
 `bound_device`. A re-bound leg keeps the `input_id` it was started with, its gain,
-mute, delay and tracks, and keeps the new device across rebuilds and reconnects.
+mute, delay and tracks, and keeps the new device across rebuilds and reconnects from
+the reply on; a config change that rolls back puts the device back with the picture.
 A request without `input_id` is unchanged, including `audio-mix-active` while
 mixing. Send `input_id` only when the running engine advertises
 `audio-mix-source-follow`.
@@ -820,9 +821,10 @@ and global delays and the queue bounds; if that audio cannot be shown to have le
 within the bound the request is refused with `audio-mix-drain-timeout`
 (`cerastream.params.invalid`) and the leg goes back to the device it had. Re-binds
 run one at a time in request order. An unknown leg or device is
-`cerastream.audio.device_not_found` and changes nothing; with no mix running, or
-once Stop begins before the reply, it is `audio-mix-inactive` and no `switch` event
-is sent. A client that disconnects mid-request does not undo its re-bind, and the
+`cerastream.audio.device_not_found`, a device that does not open is
+`audio-device-unavailable`, and either changes nothing; with no mix running, or once
+Stop begins or a config change replaces the session before the reply, it is
+`audio-mix-inactive`, nothing is saved and no `switch` event is sent. A client that disconnects mid-request does not undo its re-bind, and the
 other subscribers still receive the `switch` event.
 
 The `switch` event (below) carries an additive optional `media_class` field so a

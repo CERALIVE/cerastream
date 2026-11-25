@@ -58,10 +58,7 @@ pub(crate) fn network_embedded_audio_enabled(
 ) -> bool {
     let is_network = matches!(kind, InputKind::RtmpLocalhost | InputKind::SrtIngest { .. });
     if let Some(inputs) = audio.and_then(|audio| audio.inputs.as_ref()) {
-        return is_network
-            && inputs
-                .iter()
-                .any(|input| super::audio_mix::capture_key(input) == "embedded");
+        return is_network && inputs.iter().any(super::audio_mix::may_read_embedded);
     }
     matches!(
         resolve_audio_plan(

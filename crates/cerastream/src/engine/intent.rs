@@ -144,6 +144,22 @@ impl IntentState {
         self.intended = Some(merged);
     }
 
+    /// Carry what the operator changed on the running session since `before` into `next`,
+    /// which was derived from an older snapshot: a switched picture and the mix it goes
+    /// with. No delta carries audio, so the live one is always the newest.
+    pub(crate) fn carry_live(&self, before: Option<&StartParams>, next: &mut StartParams) {
+        let Some((before, live)) = before.zip(self.intended.as_ref()) else {
+            return;
+        };
+        if live.audio != before.audio {
+            next.audio = live.audio.clone();
+        }
+        if (&live.input_id, &live.composition) != (&before.input_id, &before.composition) {
+            next.input_id = live.input_id.clone();
+            next.composition = live.composition.clone();
+        }
+    }
+
     /// Latest-wins internal-transition request.
     pub(crate) fn set_pending(
         &mut self,

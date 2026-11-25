@@ -538,7 +538,6 @@ impl Engine {
         self.audio_meter_stream_stopping();
         let restore = finish.then(|| self.cfg.lock().audio.backend);
         let mut inner = self.inner.lock();
-        inner.assembling = None;
         inner.state = StreamState::Idle;
         self.install_retirement(&mut inner, session, restore);
         if finish {

@@ -51,7 +51,7 @@ impl Engine {
         params: SetAudioMixParams,
     ) -> Result<SetAudioMixResult, EngineError> {
         let mut inner = self.inner.lock();
-        let (session, _) = inner
+        let (session, mix) = inner
             .running_mix()
             .ok_or_else(|| invalid("audio-mix-inactive"))?;
         let mut audio = inner
@@ -84,6 +84,7 @@ impl Engine {
             let volume = element(&session.pipeline, &format!("a_in_vol_{index}"))?;
             let delay = element(&session.pipeline, &format!("a_in_delay_{index}"))?;
             writes.push((
+                index,
                 volume,
                 source_pad(&delay)?,
                 i64::from(input.delay_ms.unwrap_or(0)) - i64::from(previous_delay_ms),
@@ -100,7 +101,10 @@ impl Engine {
             validate(Some(&audio), true)?;
         }
         let mut applied = Vec::with_capacity(writes.len());
-        for (volume, delay, delay_change_ms, state) in writes {
+        // Held from the first write, so no level is named between a leg's change and the
+        // time that change is heard from.
+        let mut graph = mix.graph.lock();
+        for (index, volume, delay, delay_change_ms, state) in writes {
             volume
                 .set_property_checked("volume", 10.0f64.powf(state.gain_db / 20.0))
                 .map_err(property_error)?;
@@ -108,8 +112,12 @@ impl Engine {
                 .set_property_checked("mute", state.mute)
                 .map_err(property_error)?;
             delay.set_offset(delay.offset() + delay_change_ms * 1_000_000);
+            if let Some(leg) = graph.legs.get_mut(index) {
+                leg.since = leg.since.max(leg.settled());
+            }
             applied.push(state);
         }
+        drop(graph);
         let super::super::Inner {
             current_params,
             intent,
