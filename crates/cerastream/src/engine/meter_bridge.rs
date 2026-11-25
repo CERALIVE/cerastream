@@ -16,6 +16,7 @@ use cerastream_core::preview::{
 use cerastream_ipc::events::{
     Event, MeterOwner as WireOwner, MeterUnavailableReason as WireReason,
 };
+use cerastream_ipc::messages::StreamState;
 
 use super::audio_meter::mode::MeterMode;
 pub(crate) use super::audio_mix::levels::StreamingLevelTap;
@@ -83,48 +84,53 @@ impl Engine {
     /// periodic ticks.
     pub fn audio_meter_tick(&self) {
         let now = Instant::now();
-        let mix_primary = self
-            .inner
-            .lock()
-            .session
-            .as_ref()
-            .and_then(|session| session.audio_mix.as_ref())
-            .map(|mix| mix.primary_device());
         let registry = self.device_registry_guard();
         let mut meter = self.audio_meter.lock();
         let mut events = meter.tick(&registry, now);
         // AFTER the tick, so the tick's own reconcile has already resolved this
         // session's streaming identity for the sample about to be published.
         let reading = self.streaming_levels.take();
-        if let Some(primary) = mix_primary {
+        // The card comes with the level it measured, never from a second look.
+        let identity = reading
+            .as_ref()
+            .and_then(|reading| reading.card.as_deref())
+            .and_then(|card| {
+                registry
+                    .list()
+                    .into_iter()
+                    .find(|device| device.id == card)
+                    .and_then(cerastream_core::sources::stable_identity)
+            });
+        drop(registry);
+        // Every wait is over. Held through the publish (meter, then engine), so a level
+        // belongs to the session that still runs, or Stop came first and it is dropped.
+        let inner = self.inner.lock();
+        let session = inner.session.as_ref();
+        let mixing = session.is_some_and(|session| session.audio_mix.is_some());
+        if mixing {
             // A live mix owns its meters even when no idle capture sidecar exists.
             events.clear();
-            if let Some((level, inputs)) = reading {
-                // The card is the first leg's current one, never the one it started with.
-                let identity = primary.and_then(|primary| {
-                    registry
-                        .list()
-                        .into_iter()
-                        .find(|device| device.id == primary)
-                        .and_then(cerastream_core::sources::stable_identity)
-                });
+        }
+        let running = session.filter(|_| inner.state != StreamState::Stopping);
+        let reading = reading.filter(|reading| {
+            running.is_some_and(|session| reading.measured_by(session.audio_mix.as_ref()))
+        });
+        match reading {
+            Some(reading) if mixing => {
                 let mut event = Event::audio_level(
                     WireOwner::Streaming,
                     identity,
-                    &level.rms_db,
-                    &level.peak_db,
+                    &reading.level.rms_db,
+                    &reading.level.peak_db,
                 );
                 if let Event::AudioLevel { inputs: target, .. } = &mut event {
-                    *target = inputs;
+                    *target = reading.inputs;
                 }
                 events.push(event);
             }
-        } else if let Some((level, _)) = reading {
-            let mut program_events = meter.note_streaming_level(level, now);
-            events.append(&mut program_events);
+            Some(reading) => events.append(&mut meter.note_streaming_level(reading.level, now)),
+            None => {}
         }
-        drop(meter);
-        drop(registry);
         for event in events {
             self.publish(event);
         }

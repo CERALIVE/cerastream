@@ -16,13 +16,13 @@ use super::super::harness::*;
 use super::live_harness::Live;
 use super::rebind::{encoder_window, source_and_mic};
 
-fn refused_with(error: &EngineError, token: &str) -> bool {
+pub fn refused_with(error: &EngineError, token: &str) -> bool {
     matches!(error, EngineError::ParamsInvalid(message)
         if message.split(':').next() == Some(token))
 }
 
 /// Stalls Track 1 at its encoder input; the returned probe id releases it.
-fn stall_encoder(live: &Live) -> (gst::Pad, gst::PadProbeId) {
+pub fn stall_encoder(live: &Live) -> (gst::Pad, gst::PadProbeId) {
     let encoder = live
         .h
         .pipeline
@@ -47,11 +47,43 @@ fn stall_encoder(live: &Live) -> (gst::Pad, gst::PadProbeId) {
     (encoder, probe)
 }
 
-/// The swap is done and saved, and the re-bind waits for the old audio to drain.
-async fn drain_started(live: &Live) {
-    tokio::time::timeout(Duration::from_secs(5), live.h.mix.draining.notified())
+pub type Events = tokio::sync::broadcast::Receiver<Arc<cerastream_ipc::events::EventEnvelope>>;
+
+pub fn subscribe(live: &Live) -> Events {
+    live.h.engine.bus.get().unwrap().subscribe()
+}
+
+pub fn poll_once(request: std::pin::Pin<&mut impl std::future::Future>) -> bool {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    std::future::Future::poll(request, &mut context).is_ready()
+}
+
+/// Stop retired the mix, so the re-bind is refused and no client hears of a switch.
+pub fn refused_unheard(
+    outcome: Result<cerastream_ipc::messages::SwitchAudioResult, EngineError>,
+    events: &mut Events,
+) {
+    let switches = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|envelope| matches!(envelope.params, Event::Switch { .. }))
+        .count();
+    assert_eq!(
+        (
+            outcome
+                .as_ref()
+                .is_err_and(|error| refused_with(error, "audio-mix-inactive")),
+            switches
+        ),
+        (true, 0),
+        "{outcome:?}"
+    );
+}
+
+/// The re-bind held at a step got there.
+pub async fn reached(step: tokio::sync::oneshot::Receiver<()>) {
+    tokio::time::timeout(Duration::from_secs(5), step)
         .await
-        .expect("the re-bind never reached its drain");
+        .expect("the re-bind never got to its step")
+        .expect("the step is held");
 }
 
 #[tokio::test]
@@ -301,6 +333,19 @@ fn program_identity(
     }
 }
 
+/// The program level names `card` once it measures that card's audio, and no card before.
+fn names_next(live: &Live, events: &mut Events, card: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let identity = program_identity(live, events);
+        if identity == json!(card) {
+            return;
+        }
+        assert_eq!(identity, json!(null));
+        assert!(Instant::now() < deadline, "{card} was never named");
+    }
+}
+
 #[tokio::test]
 async fn audio_mix_program_meter_never_names_a_card_it_no_longer_carries() {
     let live = Live::new(json!({"inputs": [
@@ -310,7 +355,7 @@ async fn audio_mix_program_meter_never_names_a_card_it_no_longer_carries() {
     let mut events = live.h.engine.bus.get().unwrap().subscribe();
     assert_eq!(program_identity(&live, &mut events), json!("card:A"));
     live.rebind("hw:CARD=A", "hw:CARD=B").await.unwrap();
-    assert_eq!(program_identity(&live, &mut events), json!("card:B"));
+    names_next(&live, &mut events, "card:B");
     live.rebind("hw:CARD=A", "silence").await.unwrap();
     assert_eq!(program_identity(&live, &mut events), json!(null));
 }
@@ -318,19 +363,20 @@ async fn audio_mix_program_meter_never_names_a_card_it_no_longer_carries() {
 #[tokio::test]
 async fn audio_mix_program_meter_names_no_card_while_the_old_audio_drains() {
     let live = Live::new(json!({"inputs": [
-        {"input_id": "hw:CARD=A", "tracks": [1], "delay_ms": 800},
+        {"input_id": "hw:CARD=A", "tracks": [1], "delay_ms": 2000},
         {"input_id": "hw:CARD=C", "tracks": [1]}
     ]}));
-    assert!(goertzel(&live.h.window(1, 1000, 1500), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 2200, 2700), 440.0) > -30.0);
     let mut events = live.h.engine.bus.get().unwrap().subscribe();
+    let (draining, release) = live.h.mix.hold_at("draining");
     let mut request = Box::pin(live.rebind("hw:CARD=A", "hw:CARD=B"));
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    let _ = std::future::Future::poll(request.as_mut(), &mut context);
-    drain_started(&live).await;
+    assert!(!poll_once(request.as_mut()));
+    reached(draining).await;
     assert_eq!(live.bound("hw:CARD=A").await, "hw:CARD=B");
     assert_eq!(program_identity(&live, &mut events), json!(null));
+    drop(release);
     request.await.unwrap();
-    assert_eq!(program_identity(&live, &mut events), json!("card:B"));
+    names_next(&live, &mut events, "card:B");
 }
 
 #[tokio::test]
@@ -355,10 +401,11 @@ async fn audio_mix_stop_during_the_drain_refuses_the_rebind() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
     assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
     let (_encoder, _stall) = stall_encoder(&live);
+    let (draining, release) = live.h.mix.hold_at("draining");
     let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    let _ = std::future::Future::poll(request.as_mut(), &mut context);
-    drain_started(&live).await;
+    assert!(!poll_once(request.as_mut()));
+    reached(draining).await;
+    drop(release);
     live.h.engine.stop(None).await.unwrap();
     let error = request
         .await
@@ -468,4 +515,70 @@ async fn audio_mix_released_capture_stays_stopped_through_a_pipeline_state_chang
         running.is_empty(),
         "released but running again: {running:?}"
     );
+}
+
+#[tokio::test]
+async fn audio_mix_stop_between_the_swap_and_the_reply_refuses_the_rebind() {
+    let live = Live::new(source_and_mic("hw:CARD=A"));
+    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    let mut events = subscribe(&live);
+    let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+    assert!(!poll_once(request.as_mut()));
+    // The turn is free once the swap, its drain and the release are all done.
+    drop(live.h.mix.hold_turn().await);
+    live.h.engine.stop(None).await.unwrap();
+    refused_unheard(request.await, &mut events);
+}
+
+#[tokio::test]
+async fn audio_mix_stop_while_the_old_capture_closes_refuses_the_rebind() {
+    let live = Live::new(source_and_mic("hw:CARD=A"));
+    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    let mut events = subscribe(&live);
+    let (closing_tx, closing) = mpsc::channel();
+    let (stopped, stopped_rx) = mpsc::channel::<()>();
+    let stopped_rx = Mutex::new(stopped_rx);
+    live.h.pipeline.connect_element_removed(move |_, element| {
+        if element.name().starts_with("a_cap_tee_") {
+            let _ = closing_tx.send(());
+            let _ = stopped_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }
+    });
+    let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+    assert!(!poll_once(request.as_mut()));
+    closing
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the old capture closes");
+    live.h.engine.stop(None).await.unwrap();
+    drop(stopped);
+    refused_unheard(request.await, &mut events);
+}
+
+#[tokio::test]
+async fn audio_mix_stop_completed_during_the_drain_refuses_the_rebind() {
+    let live = Live::new(source_and_mic("hw:CARD=A"));
+    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    let mut events = subscribe(&live);
+    let (drained, release) = live.h.mix.hold_at("drained");
+    let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+    assert!(!poll_once(request.as_mut()));
+    reached(drained).await;
+    live.h.engine.stop(None).await.unwrap();
+    assert!(!poll_once(request.as_mut()), "still in its drain");
+    drop(release);
+    refused_unheard(request.await, &mut events);
+}
+
+#[tokio::test]
+async fn audio_mix_rebind_is_refused_once_stop_has_begun() {
+    let live = Live::new(source_and_mic("hw:CARD=A"));
+    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    let mut events = subscribe(&live);
+    live.h.engine.inner.lock().state = cerastream_ipc::messages::StreamState::Stopping;
+    for device in ["hw:CARD=A", "hw:CARD=C"] {
+        refused_unheard(live.rebind("source", device).await, &mut events);
+    }
 }

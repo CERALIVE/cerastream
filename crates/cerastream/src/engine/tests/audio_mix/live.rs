@@ -19,6 +19,12 @@ mod rebind;
 #[path = "rebind_guards.rs"]
 mod rebind_guards;
 
+#[path = "meter_identity.rs"]
+mod meter_identity;
+
+#[path = "rebind_injection.rs"]
+mod rebind_injection;
+
 fn two_inputs() -> Value {
     json!({"inputs": [
         {"input_id": "hw:CARD=A", "tracks": [1]},

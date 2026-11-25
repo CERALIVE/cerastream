@@ -1,4 +1,5 @@
 //! Each start reports its session sequence and effective audio launch.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use cerastream_core::config::{AudioBackend, Config};
@@ -6,7 +7,10 @@ use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::{Event, EventEnvelope};
-use cerastream_ipc::messages::{AudioLaunch, SessionAudio, StartParams};
+use cerastream_ipc::messages::{AudioLaunch, SessionAudio, StartParams, StreamState};
+use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+use gstreamer as gst;
+use gstreamer::prelude::*;
 use serde_json::{json, Value};
 use tokio::sync::broadcast::Receiver;
 
@@ -155,6 +159,242 @@ async fn a_late_network_codec_status_carries_the_running_session_audio() {
     engine.stop(None).await.unwrap();
 }
 
+/// Every streaming status published since the last look.
+fn reports(events: &mut Receiver<Arc<EventEnvelope>>) -> Vec<(Option<String>, SessionAudio)> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|envelope| match &envelope.params {
+            Event::Status {
+                active_encode: Some(encode),
+                session_audio,
+                ..
+            } => Some((encode.input_codec.clone(), session_audio.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+type Legs = Arc<parking_lot::Mutex<Vec<gst::Pipeline>>>;
+
+/// A silent mix Start whose codec slot belongs to a production `network` leg, kept in
+/// `legs`; `before_commit` sees the leg and the program once both graphs are built.
+fn network_start(
+    engine: &Arc<Engine>,
+    network: &'static str,
+    transport: Arc<dyn Transport>,
+    legs: &Legs,
+    before_commit: fn(&gst::Pipeline, &gst::Pipeline),
+) -> StartParams {
+    let start = params(silent_mix());
+    let (owner, build, kept) = (Arc::downgrade(engine), start.clone(), Arc::clone(legs));
+    engine.set_test_session_factory(Arc::new(move || {
+        let engine = owner.upgrade().expect("engine owns its factory");
+        let mut source = params(json!({"codec": "opus"}));
+        source.pipeline = network.into();
+        let leg = engine.build_session(&source)?;
+        let mut session = engine.build_session_with_audio_backend(&build, AudioBackend::Alsa)?;
+        session.transport = Arc::clone(&transport);
+        session.input_codec = Arc::clone(&leg.input_codec);
+        before_commit(&leg.pipeline, &session.pipeline);
+        kept.lock().push(leg.pipeline);
+        Ok(session)
+    }));
+    start
+}
+
+/// The leg's demuxer finds an H.264 stream.
+fn announce(leg: &gst::Pipeline) {
+    let caps = gst::Caps::builder("video/x-h264").build();
+    let source = gst::ElementFactory::make("capsfilter")
+        .property("caps", &caps)
+        .build()
+        .unwrap();
+    let pad = source.static_pad("src").unwrap();
+    let mut heard = false;
+    for element in leg.children() {
+        match element.factory().unwrap().name().as_str() {
+            "decodebin" => {
+                heard |= element.emit_by_name::<bool>("autoplug-continue", &[&pad, &caps])
+            }
+            "flvdemux" => {
+                element.emit_by_name::<()>("pad-added", &[&pad]);
+                heard = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(heard, "the production demuxer heard the stream");
+}
+
+#[tokio::test]
+async fn a_retired_network_codec_callback_reports_nothing_after_stop() {
+    let mut reported = Vec::new();
+    for network in ["rtmp", "srt"] {
+        let (engine, mut events) = engine_and_events();
+        let legs = Legs::default();
+        let start = network_start(&engine, network, Arc::new(NullTransport), &legs, |_, _| {});
+        engine.start(start).await.unwrap();
+        engine.stop(None).await.unwrap();
+        reports(&mut events);
+        announce(&legs.lock()[0]);
+        reported.extend(reports(&mut events).into_iter().map(|late| (network, late)));
+    }
+    assert!(reported.is_empty(), "{reported:?}");
+}
+
+#[tokio::test]
+async fn a_retired_network_codec_callback_reports_nothing_while_another_session_runs() {
+    let (engine, mut events) = engine_and_events();
+    let legs = Legs::default();
+    for _ in 0..2 {
+        let start = network_start(&engine, "srt", Arc::new(NullTransport), &legs, |_, _| {});
+        engine.start(start).await.unwrap();
+        if legs.lock().len() == 1 {
+            engine.stop(None).await.unwrap();
+        }
+    }
+    reports(&mut events);
+    announce(&legs.lock()[0]);
+    assert!(reports(&mut events).is_empty());
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_network_codec_callback_reports_nothing_once_stop_has_begun() {
+    let (engine, mut events) = engine_and_events();
+    let legs = Legs::default();
+    let start = network_start(&engine, "srt", Arc::new(NullTransport), &legs, |_, _| {});
+    engine.start(start).await.unwrap();
+    reports(&mut events);
+    engine.inner.lock().state = StreamState::Stopping;
+    announce(&legs.lock()[0]);
+    assert!(reports(&mut events).is_empty());
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_retired_network_codec_callback_reports_nothing_while_the_next_start_builds() {
+    let (engine, mut events) = engine_and_events();
+    let legs = Legs::default();
+    let start = network_start(&engine, "srt", Arc::new(NullTransport), &legs, |_, _| {});
+    engine.start(start).await.unwrap();
+    engine.stop(None).await.unwrap();
+    reports(&mut events);
+    let (owner, next) = (Arc::downgrade(&engine), params(silent_mix()));
+    let build = next.clone();
+    engine.set_test_session_factory(Arc::new(move || {
+        let engine = owner.upgrade().expect("engine owns its factory");
+        let mut source = params(json!({"codec": "opus"}));
+        source.pipeline = "srt".into();
+        let leg = engine.build_session(&source)?;
+        let mut session = engine.build_session_with_audio_backend(&build, AudioBackend::Alsa)?;
+        session.transport = Arc::new(NullTransport);
+        session.input_codec = Arc::clone(&leg.input_codec);
+        announce(&legs.lock()[0]);
+        Ok(session)
+    }));
+    let result = engine.start(next).await.unwrap();
+    assert_eq!(reports(&mut events), [(None, result.session_audio)]);
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_network_codec_callback_of_a_failed_start_reports_nothing() {
+    struct Unreachable;
+    impl Transport for Unreachable {
+        fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
+            Err(TransportError::Connect(-1))
+        }
+        fn send(&self, _: &[u8]) -> Result<usize, TransportError> {
+            Err(TransportError::Send(-1))
+        }
+        fn stats(&self) -> Result<TransportStats, TransportError> {
+            Ok(TransportStats::default())
+        }
+        fn stop(&self) {}
+    }
+    let mut reported = Vec::new();
+    for network in ["rtmp", "srt"] {
+        let (engine, mut events) = engine_and_events();
+        let legs = Legs::default();
+        let start = network_start(&engine, network, Arc::new(Unreachable), &legs, |_, _| {});
+        engine.start(start).await.unwrap_err();
+        reports(&mut events);
+        announce(&legs.lock()[0]);
+        reported.extend(reports(&mut events).into_iter().map(|late| (network, late)));
+    }
+    assert!(reported.is_empty(), "{reported:?}");
+}
+
+#[tokio::test]
+async fn a_network_codec_callback_while_a_failed_start_unwinds_reports_nothing() {
+    /// Its stop is the last step of the unwind.
+    struct Unwinding(Legs, AtomicBool);
+    impl Transport for Unwinding {
+        fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn send(&self, bytes: &[u8]) -> Result<usize, TransportError> {
+            Ok(bytes.len())
+        }
+        fn stats(&self) -> Result<TransportStats, TransportError> {
+            Ok(TransportStats::default())
+        }
+        fn stop(&self) {
+            announce(&self.0.lock()[0]);
+            self.1.store(true, Ordering::Release);
+        }
+    }
+    let mut reported = Vec::new();
+    for network in ["rtmp", "srt"] {
+        let (engine, mut events) = engine_and_events();
+        let legs = Legs::default();
+        let transport = Arc::new(Unwinding(Arc::clone(&legs), AtomicBool::new(false)));
+        let start = network_start(&engine, network, transport.clone(), &legs, |_, program| {
+            let absent = gst::ElementFactory::make("filesrc")
+                .property("location", "/nonexistent/cerastream-test")
+                .build()
+                .unwrap();
+            program.add(&absent).unwrap();
+        });
+        engine.start(start).await.unwrap_err();
+        assert!(transport.1.load(Ordering::Acquire), "{network}: unwound");
+        reported.extend(reports(&mut events).into_iter().map(|late| (network, late)));
+    }
+    assert!(reported.is_empty(), "{reported:?}");
+}
+
+#[tokio::test]
+async fn a_network_codec_known_before_commit_reaches_start_and_status_with_the_session() {
+    for network in ["rtmp", "srt"] {
+        let (engine, mut events) = engine_and_events();
+        let legs = Legs::default();
+        let start = network_start(
+            &engine,
+            network,
+            Arc::new(NullTransport),
+            &legs,
+            |leg, _| {
+                announce(leg);
+            },
+        );
+        let result = engine.start(start).await.unwrap();
+        assert!(result.session_audio.session_seq.is_some(), "{network}");
+        assert_eq!(result.session_audio.audio_launch, Some(AudioLaunch::Mix));
+        let h264 = Some("h264".to_string());
+        assert_eq!(
+            reports(&mut events),
+            [
+                (h264.clone(), SessionAudio::default()),
+                (h264, result.session_audio)
+            ],
+            "{network}: announced once while assembling, then by the commit"
+        );
+        announce(&legs.lock()[0]);
+        assert!(reports(&mut events).is_empty(), "{network}: known already");
+        engine.stop(None).await.unwrap();
+    }
+}
+
 #[test]
 fn network_sources_and_mixes_classify_their_audio_launch() {
     let engine = engine();
@@ -232,6 +472,22 @@ async fn a_single_device_session_reports_its_fixed_device_and_the_selected_leg()
             "{target}"
         );
     }
+    let bus = cerastream_ipc::EventBus::new();
+    let mut events = bus.subscribe();
+    engine.set_bus(bus);
+    engine.inner.lock().state = StreamState::Stopping;
+    let refused = engine
+        .switch_audio(serde_json::from_value(json!({"audio_input_id": "silence"})).unwrap())
+        .await;
+    assert!(
+        matches!(refused, Err(EngineError::NotStreaming)),
+        "Stop has begun: {refused:?}"
+    );
+    assert!(events.try_recv().is_err(), "no switch is announced");
+    assert_eq!(
+        report(&engine),
+        (Some(AudioLaunch::Single), device.clone(), Some(false))
+    );
     let session = engine.inner.lock().session.take();
     if let Some(mut session) = session {
         session.teardown();

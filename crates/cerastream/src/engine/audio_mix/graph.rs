@@ -3,7 +3,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{mpsc, Arc, PoisonError};
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::properties::CheckedPropertyExt;
@@ -53,8 +53,8 @@ pub(super) struct Leg {
     pub last_end: Arc<AtomicU64>,
     /// Latest running time this leg's audio reaches after its delay, whatever that delay was.
     pub out_end: Arc<AtomicU64>,
-    /// A re-bind's previous audio has not yet left the encoder inputs.
-    pub settling: bool,
+    /// Running time from which the mix carries only this binding's audio from this leg.
+    pub since: u64,
 }
 
 impl Leg {
@@ -89,7 +89,7 @@ impl Leg {
             upstream,
             last_end,
             out_end,
-            settling: false,
+            since: 0,
         })
     }
 }
@@ -100,6 +100,15 @@ pub(super) struct MixGraph {
     pub legs: Vec<Leg>,
     /// Never reused, so a reopened device gets fresh element and channel names.
     pub next_serial: u64,
+}
+
+impl MixGraph {
+    /// The card the first leg carried into Track 1 from running time `start` on.
+    pub(super) fn card_at(&self, start: u64) -> Option<String> {
+        let leg = self.legs.first()?;
+        let card = leg.bound != "embedded" && leg.bound != AUDIO_SILENCE_INPUT_ID;
+        (card && leg.tracks.contains(&1) && start >= leg.since).then(|| leg.bound.clone())
+    }
 }
 
 pub(super) struct CaptureOpen<'a> {
@@ -352,13 +361,48 @@ pub(super) fn start(tee: &gst::Element) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// Close a capture no leg reads. Its thread may still be inside a leg behind a stalled
+/// encoder, where only Stop frees it, so this waits for that thread before it takes
+/// anything Stop takes: an element's state lock, or the branch.
 pub(super) fn release(pipeline: &gst::Pipeline, capture: Capture) {
-    if let Some(branch) = &capture.branch {
-        branch.lock().release();
+    park(&capture.tee);
+    let elements = upstream_of(&capture.tee);
+    {
+        let mut branch = capture.branch.as_ref().map(|branch| branch.lock());
+        for element in &elements {
+            element.set_locked_state(true);
+        }
+        // Downstream first, and all of them before any leaves: the parked thread may have
+        // the source waiting behind it, and an unlinked source reports an error.
+        for element in &elements {
+            // `remove` reports an element that would not stop.
+            let _ = element.set_state(gst::State::Null);
+        }
+        if let Some(branch) = branch.as_mut() {
+            branch.release();
+        }
     }
-    for element in upstream_of(&capture.tee).into_iter().rev() {
-        remove(pipeline, &element);
+    for element in &elements {
+        remove(pipeline, element);
     }
+}
+
+/// Hold back what feeds `tee`, once the push it is in has returned.
+fn park(tee: &gst::Element) {
+    let Some(feed) = tee.static_pad("sink").and_then(|sink| sink.peer()) else {
+        return;
+    };
+    let (tx, parked) = mpsc::channel();
+    feed.add_probe(
+        gst::PadProbeType::IDLE | gst::PadProbeType::BLOCK_DOWNSTREAM,
+        move |_, _| {
+            // Only the first report is awaited.
+            let _ = tx.send(());
+            gst::PadProbeReturn::Ok
+        },
+    );
+    // A dropped probe means the pad is gone, and its thread with it.
+    let _ = parked.recv();
 }
 
 /// Stop `element` and take it out of `pipeline`, state-locked: the pipeline's own state

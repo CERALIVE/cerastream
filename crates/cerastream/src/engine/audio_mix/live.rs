@@ -21,9 +21,7 @@ impl Engine {
         }
         let inner = self.inner.lock();
         let (session, mix) = inner
-            .session
-            .as_ref()
-            .and_then(|session| Some((session, session.audio_mix.as_ref()?)))
+            .running_mix()
             .ok_or_else(|| invalid("audio-mix-inactive"))?;
         let inputs = inner
             .current_params
@@ -53,10 +51,8 @@ impl Engine {
         params: SetAudioMixParams,
     ) -> Result<SetAudioMixResult, EngineError> {
         let mut inner = self.inner.lock();
-        let session = inner
-            .session
-            .as_ref()
-            .filter(|session| session.audio_mix.is_some())
+        let (session, _) = inner
+            .running_mix()
             .ok_or_else(|| invalid("audio-mix-inactive"))?;
         let mut audio = inner
             .current_params

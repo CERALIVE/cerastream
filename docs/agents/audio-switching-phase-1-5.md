@@ -83,8 +83,16 @@ binding is kept in the saved params for rebuilds and reconnects. The mix actuato
 follows live captures by serial, so it never reopens a released one or re-selects a
 re-bound leg. A joining capture is gated on its own tee pad until the overlapping
 mutes are armed, so no buffer reaches two feeds of one track and the capture's owner
-never waits. The program meter names the first leg's current card, and no card while
-its previous audio drains or it has none.
+never waits. A program level names the first
+leg's card only when that card carried the whole measured interval: the level keeps the
+running time it starts at and the graph that measured it, and the leg keeps the time its
+binding alone is in the mix. A leg off Track 1, silent or embedded names none, nor does one whose
+re-bind was refused, until its next re-bind. The reply and its `switch` event are
+assembled under the engine lock after every wait, so neither follows a Stop, and a
+re-bind whose client disconnected still sends its event. A level is published under the
+meter and engine locks, in that order, and only for the session that still runs.
+A refused capture closes once its thread has left the leg, and until then its close
+holds nothing Stop takes (an element's state lock, the branch): Stop flushes that thread.
 
 The bus routes `a_in_level_<i>` readings by configured input id and keeps
 `program_level` exclusively for Track 1. At the existing meter cadence,

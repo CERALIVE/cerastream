@@ -174,6 +174,15 @@ impl Harness {
         }
     }
 
+    /// A session that runs this graph's mix.
+    pub fn session(&self) -> super::super::Session {
+        let mut session = super::super::Session::fake(Arc::new(NullTransport));
+        session.pipeline = self.pipeline.clone();
+        session.encoder = None;
+        session.audio_mix = Some(self.mix.clone());
+        session
+    }
+
     pub fn play(&self) {
         self.pipeline.set_state(gst::State::Playing).unwrap();
     }

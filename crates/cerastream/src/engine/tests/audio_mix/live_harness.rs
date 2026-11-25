@@ -12,7 +12,7 @@ use gst::prelude::*;
 use gstreamer as gst;
 use serde_json::{json, Value};
 
-use super::super::super::{audio_meter::mode::MeterMode, Session};
+use super::super::super::audio_meter::mode::MeterMode;
 use super::super::{harness::*, params};
 
 pub struct Live {
@@ -44,10 +44,7 @@ impl Live {
                 }
                 gst::BusSyncReply::Pass
             });
-        let mut session = Session::fake(std::sync::Arc::new(NullTransport));
-        session.pipeline = h.pipeline.clone();
-        session.encoder = None;
-        session.audio_mix = Some(h.mix.clone());
+        let mut session = h.session();
         h.engine
             .spawn_threads(&mut session, BalancerAlgorithm::Fixed);
         {

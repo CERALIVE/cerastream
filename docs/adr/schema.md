@@ -821,7 +821,9 @@ within the bound the request is refused with `audio-mix-drain-timeout`
 (`cerastream.params.invalid`) and the leg goes back to the device it had. Re-binds
 run one at a time in request order. An unknown leg or device is
 `cerastream.audio.device_not_found` and changes nothing; with no mix running, or
-once Stop retired the mix the request was waiting for, it is `audio-mix-inactive`.
+once Stop begins before the reply, it is `audio-mix-inactive` and no `switch` event
+is sent. A client that disconnects mid-request does not undo its re-bind, and the
+other subscribers still receive the `switch` event.
 
 The `switch` event (below) carries an additive optional `media_class` field so a
 subscriber can tell an audio program switch (`media_class:"audio"`, emitted by
@@ -1531,7 +1533,8 @@ route: `passthrough`, `passthrough-off`, `adaptive-active`, `gop-too-long`,
 `gop-unknown`, `not-compressed`, `cross-codec`, `overlay-enabled`, `caps-change`,
 `composition`, or `passthrough-suspended`. Ordinary transcode reuses the existing
 passthrough decision's reason; composition and the suspended passthrough transcode
-session have their own tokens. Network codec announcements preserve the reason.
+session have their own tokens. Network codec announcements preserve the reason; a retired or failed build
+announces nothing.
 `ROUTE_REASONS` lists the known values in Rust and TypeScript; the wire decoders
 accept plain strings so newer values remain readable by older consumers.
 Both fields default to absent and are omitted when unset. No feature token,

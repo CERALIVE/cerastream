@@ -15,7 +15,9 @@ use cerastream_ipc::constants::{
     AUDIO_MIX_MAX_TRACKS, AUDIO_SILENCE_INPUT_ID,
 };
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::messages::{AudioConfig, AudioInputConfig, AudioLaunch, AudioMode};
+use cerastream_ipc::messages::{
+    AudioConfig, AudioInputConfig, AudioLaunch, AudioMode, StreamState,
+};
 use gst::prelude::*;
 use gstreamer as gst;
 use parking_lot::Mutex;
@@ -48,14 +50,21 @@ pub(super) struct ProgramAudioMix {
     backend: AudioBackend,
     /// One re-bind at a time, in request order.
     rebinding: Arc<tokio::sync::Mutex<()>>,
-    /// Signals that a saved re-bind starts draining its previous audio.
+    /// Steps where a test holds the next re-bind that gets there.
     #[cfg(test)]
-    pub draining: Arc<tokio::sync::Notify>,
+    holds: Arc<Mutex<Vec<RebindHold>>>,
 }
+
+#[cfg(test)]
+type RebindHold = (
+    &'static str,
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
 
 impl ProgramAudioMix {
     /// Device captures in open order, for the actuator that drives their switches.
-    fn device_branches(&self) -> Vec<(u64, Arc<Mutex<ProgramAudioBranch>>)> {
+    pub(super) fn device_branches(&self) -> Vec<(u64, Arc<Mutex<ProgramAudioBranch>>)> {
         let graph = self.graph.lock();
         let mut branches: Vec<_> = graph
             .captures
@@ -64,15 +73,6 @@ impl ProgramAudioMix {
             .collect();
         branches.sort_by_key(|(serial, _)| *serial);
         branches
-    }
-
-    /// The card behind the first leg, unless its previous audio is still draining or it
-    /// carries no card.
-    pub(super) fn primary_device(&self) -> Option<String> {
-        let graph = self.graph.lock();
-        let leg = graph.legs.first()?;
-        (!leg.settling && leg.bound != "embedded" && leg.bound != AUDIO_SILENCE_INPUT_ID)
-            .then(|| leg.bound.clone())
     }
 
     /// Keeps the next re-bind waiting its turn until dropped.
@@ -87,12 +87,52 @@ impl ProgramAudioMix {
         self.graph.lock()
     }
 
+    /// Holds the next re-bind at `step` until the sender is dropped; the receiver says
+    /// that it got there.
+    #[cfg(test)]
+    pub(super) fn hold_at(
+        &self,
+        step: &'static str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (reached, at_step) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        self.holds.lock().push((step, reached, held));
+        (at_step, release)
+    }
+
+    #[cfg(test)]
+    fn reach(&self, step: &str) {
+        let hold = {
+            let mut holds = self.holds.lock();
+            let index = holds.iter().position(|(held, ..)| *held == step);
+            index.map(|index| holds.remove(index))
+        };
+        if let Some((_, reached, held)) = hold {
+            let _ = reached.send(());
+            let _ = held.recv_timeout(std::time::Duration::from_secs(20));
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn active_ids(&self) -> Vec<String> {
         self.device_branches()
             .iter()
             .map(|(_, branch)| branch.lock().active_id())
             .collect()
+    }
+}
+
+impl super::Inner {
+    /// The running session and its mix, until its Stop begins.
+    pub(super) fn running_mix(&self) -> Option<(&super::Session, &ProgramAudioMix)> {
+        let session = self
+            .session
+            .as_ref()
+            .filter(|_| self.state != StreamState::Stopping)?;
+        Some((session, session.audio_mix.as_ref()?))
     }
 }
 
@@ -576,7 +616,7 @@ pub(super) fn build_program_mix_with_factory(
         backend: build.backend,
         rebinding: Arc::default(),
         #[cfg(test)]
-        draining: Arc::default(),
+        holds: Arc::default(),
     })
 }
 

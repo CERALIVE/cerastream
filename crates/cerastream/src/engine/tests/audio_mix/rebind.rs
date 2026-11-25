@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use cerastream_ipc::dispatch::{handle_method, Dispatch, HandshakeConfig};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
+use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::StreamState;
 use gstreamer::prelude::*;
 use serde_json::{json, Value};
@@ -438,9 +439,25 @@ async fn audio_mix_rebind_survives_a_dropped_request() {
 async fn audio_mix_stop_during_a_rebind_leaves_nothing_running() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
     assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    let mut events = live.h.engine.bus.get().unwrap().subscribe();
     let (rebound, stopped) =
         tokio::join!(live.rebind("source", "hw:CARD=C"), live.h.engine.stop(None));
     stopped.unwrap();
+    let order: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|envelope| match &envelope.params {
+            Event::Switch { .. } => Some("switch"),
+            Event::Status {
+                state: StreamState::Stopping,
+                ..
+            } => Some("stopping"),
+            _ => None,
+        })
+        .collect();
+    let expected: &[&str] = match &rebound {
+        Ok(_) => &["switch", "stopping"],
+        Err(_) => &["stopping"],
+    };
+    assert_eq!(order, expected, "a switch is only heard before Stop");
     if let Err(error) = rebound {
         assert!(
             matches!(&error, EngineError::ParamsInvalid(message)
@@ -503,7 +520,17 @@ async fn audio_mix_rebind_is_kept_for_rebuilds_and_reconnects() {
         goertzel(&samples, 660.0) > -30.0,
         "rebuild reopens the re-bound camera"
     );
-    assert!(goertzel(&samples, 440.0) < -70.0);
+    assert_eq!((h.captures("A"), h.captures("C")), (0, 1));
+    // One short dropout in another tone reads as 440Hz over the whole second; a camera on
+    // air is loud in some slice of it.
+    let slices: Vec<f64> = samples
+        .as_chunks::<4800>()
+        .0
+        .iter()
+        .map(|slice| goertzel(slice, 440.0))
+        .collect();
+    assert!(slices.iter().all(|db| *db < -30.0), "{slices:?}");
+    assert!(slices.iter().any(|db| *db < -70.0), "{slices:?}");
     drop(h);
     live.rebind("source", "silence").await.unwrap();
     let saved = live.h.engine.inner.lock().current_params.clone().unwrap();

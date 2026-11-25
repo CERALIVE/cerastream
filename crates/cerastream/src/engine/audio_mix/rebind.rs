@@ -1,7 +1,7 @@
 //! `switch-audio` with `input_id`: re-bind one running mix leg to another capture,
 //! keeping the leg's id, gain, mute, delay and tracks.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, PoisonError};
+use std::sync::{mpsc, Arc, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cerastream_core::sources::{DeviceKind, DeviceRegistry};
@@ -9,8 +9,9 @@ use cerastream_ipc::constants::AUDIO_SILENCE_INPUT_ID;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
-    AudioInputConfig, MediaClass, SwitchAudioParams, SwitchAudioResult,
+    AudioInputConfig, InputMode, MediaClass, SwitchAudioParams, SwitchAudioResult,
 };
+use cerastream_ipc::EventBus;
 use gst::prelude::*;
 use gstreamer as gst;
 use parking_lot::Mutex;
@@ -31,47 +32,42 @@ impl Engine {
     ) -> Result<SwitchAudioResult, EngineError> {
         let mode = params.mode.unwrap_or_default();
         let target = params.audio_input_id;
-        let (mix, pipeline) = self.running_mix()?;
-        let turn = Arc::clone(&mix.rebinding).lock_owned().await;
-        // Stop may have retired the mix while this request waited its turn.
-        if !owns_graph(&self.inner.lock(), &mix) {
-            return Err(invalid("audio-mix-inactive"));
-        }
-        let (index, current, open) = {
-            let graph = mix.graph.lock();
-            let index = graph
-                .legs
-                .iter()
-                .position(|candidate| candidate.input_id == leg)
-                .ok_or_else(|| EngineError::AudioDeviceNotFound(leg.clone()))?;
-            let current = graph.legs[index].bound.clone();
-            (index, current, graph.captures.contains_key(&target))
+        let (mix, pipeline) = {
+            let inner = self.inner.lock();
+            let (session, mix) = inner
+                .running_mix()
+                .ok_or_else(|| invalid("audio-mix-inactive"))?;
+            (mix.clone(), session.pipeline.clone())
         };
-        if current != target {
-            if !open && target != AUDIO_SILENCE_INPUT_ID && !self.lists_audio_device(&target) {
-                return Err(EngineError::AudioDeviceNotFound(target));
+        let turn = Arc::clone(&mix.rebinding).lock_owned().await;
+        match self.planned(&mix, &leg, &target) {
+            Ok(Some(index)) => {
+                let job = Rebind {
+                    mix,
+                    pipeline,
+                    inner: Arc::clone(&self.inner),
+                    bus: Arc::clone(&self.bus),
+                    registry: self.device_registry(),
+                    index,
+                    leg: leg.clone(),
+                    key: target.clone(),
+                    mode,
+                };
+                // The job owns its turn, saves its own binding and answers for itself: a
+                // client that disconnects drops this future, and must leave neither a
+                // half-applied re-bind nor one nobody heard of.
+                tokio::task::spawn_blocking(move || job.run(turn))
+                    .await
+                    .map_err(|error| EngineError::Internal(format!("audio re-bind task: {error}")))?
+                    .give()?;
             }
-            let job = Rebind {
-                mix,
-                pipeline,
-                inner: Arc::clone(&self.inner),
-                registry: self.device_registry(),
-                index,
-                leg: leg.clone(),
-                key: target.clone(),
-            };
-            // The job owns its turn and saves its own binding: a client that disconnects
-            // drops this future, and must not leave a half-applied re-bind behind.
-            tokio::task::spawn_blocking(move || job.run(turn))
-                .await
-                .map_err(|error| EngineError::Internal(format!("audio re-bind task: {error}")))??;
-            self.publish(Event::Switch {
-                seq: 0,
-                active_input: leg.clone(),
-                mode,
-                reason: Some("manual".to_string()),
-                media_class: Some(MediaClass::Audio),
-            });
+            planned => {
+                // Stop may have retired the mix while this request waited its turn.
+                if !owns_graph(&self.inner.lock(), &mix) {
+                    return Err(invalid("audio-mix-inactive"));
+                }
+                planned?;
+            }
         }
         Ok(SwitchAudioResult {
             active_audio_input: leg,
@@ -80,13 +76,30 @@ impl Engine {
         })
     }
 
-    fn running_mix(&self) -> Result<(ProgramAudioMix, gst::Pipeline), EngineError> {
-        let inner = self.inner.lock();
-        inner
-            .session
-            .as_ref()
-            .and_then(|session| Some((session.audio_mix.clone()?, session.pipeline.clone())))
-            .ok_or_else(|| invalid("audio-mix-inactive"))
+    /// The index of the leg to move onto `target`, or none when it already reads it.
+    fn planned(
+        &self,
+        mix: &ProgramAudioMix,
+        leg: &str,
+        target: &str,
+    ) -> Result<Option<usize>, EngineError> {
+        let (index, open) = {
+            let graph = mix.graph.lock();
+            let index = graph
+                .legs
+                .iter()
+                .position(|candidate| candidate.input_id == leg)
+                .ok_or_else(|| EngineError::AudioDeviceNotFound(leg.to_string()))?;
+            if graph.legs[index].bound == target {
+                return Ok(None);
+            }
+            (index, graph.captures.contains_key(target))
+        };
+        if open || target == AUDIO_SILENCE_INPUT_ID || self.lists_audio_device(target) {
+            Ok(Some(index))
+        } else {
+            Err(EngineError::AudioDeviceNotFound(target.to_string()))
+        }
     }
 
     fn lists_audio_device(&self, id: &str) -> bool {
@@ -97,12 +110,60 @@ impl Engine {
     }
 }
 
+/// Whether the running session still owns this mix.
 fn owns_graph(inner: &Inner, mix: &ProgramAudioMix) -> bool {
     inner
-        .session
-        .as_ref()
-        .and_then(|session| session.audio_mix.as_ref())
-        .is_some_and(|running| Arc::ptr_eq(&running.graph, &mix.graph))
+        .running_mix()
+        .is_some_and(|(_, running)| Arc::ptr_eq(&running.graph, &mix.graph))
+}
+
+/// A finished re-bind's answer. Dropped unread, because the client went away, it still
+/// tells everyone else.
+struct Answer {
+    mix: ProgramAudioMix,
+    inner: Arc<Mutex<Inner>>,
+    bus: Arc<OnceLock<EventBus>>,
+    leg: String,
+    mode: InputMode,
+    outcome: Option<Result<(), EngineError>>,
+}
+
+impl Answer {
+    fn give(mut self) -> Result<(), EngineError> {
+        self.assemble()
+    }
+
+    /// Every wait is over. Held through the event, so it and the reply belong to the
+    /// session that still owns the mix, or Stop came first and neither is sent.
+    fn assemble(&mut self) -> Result<(), EngineError> {
+        let Some(outcome) = self.outcome.take() else {
+            return Ok(());
+        };
+        let inner = self.inner.lock();
+        if !owns_graph(&inner, &self.mix) {
+            return Err(invalid("audio-mix-inactive"));
+        }
+        outcome?;
+        if let Some(bus) = self.bus.get() {
+            bus.publish(Event::Switch {
+                seq: 0,
+                active_input: self.leg.clone(),
+                mode: self.mode,
+                reason: Some("manual".to_string()),
+                media_class: Some(MediaClass::Audio),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        // Nobody is left to read a refusal.
+        let _ = self.assemble();
+        #[cfg(test)]
+        self.mix.reach("answered");
+    }
 }
 
 fn bind(input: &mut AudioInputConfig, key: &str) {
@@ -115,31 +176,47 @@ struct Rebind {
     mix: ProgramAudioMix,
     pipeline: gst::Pipeline,
     inner: Arc<Mutex<Inner>>,
+    bus: Arc<OnceLock<EventBus>>,
     registry: Arc<std::sync::Mutex<DeviceRegistry>>,
     index: usize,
     leg: String,
     key: String,
+    mode: InputMode,
 }
 
 impl Rebind {
-    fn run(self, turn: tokio::sync::OwnedMutexGuard<()>) -> Result<(), EngineError> {
+    fn run(self, turn: tokio::sync::OwnedMutexGuard<()>) -> Answer {
+        let outcome = self.apply(turn);
+        Answer {
+            mix: self.mix,
+            inner: self.inner,
+            bus: self.bus,
+            leg: self.leg,
+            mode: self.mode,
+            outcome: Some(outcome),
+        }
+    }
+
+    fn apply(&self, turn: tokio::sync::OwnedMutexGuard<()>) -> Result<(), EngineError> {
         if !owns_graph(&self.inner.lock(), &self.mix) {
             return Err(invalid("audio-mix-inactive"));
         }
         let opened = self.open_target()?;
-        let swapped = self.mix.swap(&self.pipeline, self.index, &self.key);
-        let running = self.save(swapped.is_ok(), &self.key);
-        let result = match (running, swapped) {
-            (false, _) => Err(invalid("audio-mix-inactive")),
-            (true, Err(error)) => Err(error),
-            (true, Ok(swapped)) => self.settle(swapped),
-        };
+        #[cfg(test)]
+        self.mix.reach("opened");
+        let result = self
+            .mix
+            .swap(&self.pipeline, self.index, &self.key)
+            .and_then(|swapped| {
+                #[cfg(test)]
+                self.mix.reach("swapped");
+                if self.save() {
+                    self.settle(swapped)
+                } else {
+                    Err(invalid("audio-mix-inactive"))
+                }
+            });
         let running = owns_graph(&self.inner.lock(), &self.mix);
-        let result = if running {
-            result
-        } else {
-            Err(invalid("audio-mix-inactive"))
-        };
         let unread = if running {
             self.mix.take_unread()
         } else {
@@ -150,7 +227,9 @@ impl Rebind {
                 .into_iter()
                 .collect()
         };
-        let pipeline = self.pipeline;
+        #[cfg(test)]
+        self.mix.reach("closing");
+        let pipeline = self.pipeline.clone();
         let close = move || {
             for capture in unread {
                 graph::release(&pipeline, capture);
@@ -170,25 +249,22 @@ impl Rebind {
     /// Wait for the previous audio to leave the encoder inputs, else put the leg back.
     fn settle(&self, swapped: Swapped) -> Result<(), EngineError> {
         if swapped.from == AUDIO_SILENCE_INPUT_ID {
-            self.mix.settled(self.index);
             return Ok(());
         }
         #[cfg(test)]
-        self.mix.draining.notify_one();
+        self.mix.reach("draining");
         let drained = drain(&self.pipeline, self.index, &swapped.tracks, swapped.out_end);
-        if drained.is_ok() || !owns_graph(&self.inner.lock(), &self.mix) {
-            self.mix.settled(self.index);
+        #[cfg(test)]
+        self.mix.reach("drained");
+        // Held through the restore and its saved binding: Stop comes before both or after.
+        let mut inner = self.inner.lock();
+        if drained.is_ok() || !owns_graph(&inner, &self.mix) {
             return drained;
         }
+        let from = swapped.from.clone();
         self.mix.restore(&self.pipeline, self.index, swapped)?;
-        self.save(true, &self.previous())
-            .then_some(())
-            .ok_or_else(|| invalid("audio-mix-inactive"))?;
+        self.keep(&mut inner, &from);
         drained
-    }
-
-    fn previous(&self) -> String {
-        self.mix.graph.lock().legs[self.index].bound.clone()
     }
 
     /// Whether this job opened the target, rather than joining a capture already open.
@@ -207,29 +283,32 @@ impl Rebind {
         Ok(true)
     }
 
-    /// Keep the leg's binding for rebuilds and reconnects; `false` once this mix stopped.
-    fn save(&self, swapped: bool, key: &str) -> bool {
+    /// Keep the leg's new binding; `false` once this mix stopped.
+    fn save(&self) -> bool {
         let mut inner = self.inner.lock();
         let running = owns_graph(&inner, &self.mix);
-        if running && swapped {
-            let Inner {
-                current_params,
-                intent,
-                ..
-            } = &mut *inner;
-            for saved in [current_params.as_mut(), intent.intended.as_mut()]
-                .into_iter()
-                .flatten()
-            {
-                let inputs = saved.audio.as_mut().and_then(|audio| audio.inputs.as_mut());
-                let input = inputs
-                    .and_then(|inputs| inputs.iter_mut().find(|input| input.input_id == self.leg));
-                if let Some(input) = input {
-                    bind(input, key);
-                }
-            }
+        if running {
+            self.keep(&mut inner, &self.key);
         }
         running
+    }
+
+    /// Keep the leg bound to `key` for rebuilds and reconnects.
+    fn keep(&self, inner: &mut Inner, key: &str) {
+        for saved in [
+            inner.current_params.as_mut(),
+            inner.intent.intended.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let inputs = saved.audio.as_mut().and_then(|audio| audio.inputs.as_mut());
+            let input = inputs
+                .and_then(|inputs| inputs.iter_mut().find(|input| input.input_id == self.leg));
+            if let Some(input) = input {
+                bind(input, key);
+            }
+        }
     }
 }
 
@@ -259,12 +338,6 @@ impl ProgramAudioMix {
         keys.iter()
             .filter_map(|capture| graph.captures.remove(capture))
             .collect()
-    }
-
-    fn settled(&self, index: usize) {
-        if let Some(leg) = self.graph.lock().legs.get_mut(index) {
-            leg.settling = false;
-        }
     }
 
     /// Put leg `index` back on the capture it left, at once: behind a stalled encoder no
@@ -301,7 +374,9 @@ impl ProgramAudioMix {
         let leg = graph.legs.get_mut(index).ok_or_else(missing)?;
         leg.upstream = pad;
         leg.bound = swapped.from;
-        leg.settling = false;
+        // A buffer of the refused capture may still be on its way in, so no level names
+        // this leg's card until the next re-bind.
+        leg.since = u64::MAX;
         Ok(())
     }
 
@@ -368,7 +443,7 @@ impl ProgramAudioMix {
         let mut graph = self.graph.lock();
         let leg = graph.legs.get_mut(index).ok_or_else(missing)?;
         leg.upstream = new;
-        leg.settling = true;
+        leg.since = out_end;
         let from = std::mem::replace(&mut leg.bound, key.to_string());
         let tracks = leg.tracks.clone();
         let pending = Arc::new(Mutex::new(true));

@@ -648,6 +648,8 @@ pub(crate) struct Inner {
     session: Option<Session>,
     reservations: start_attempt::Reservations,
     attempt_owner: Option<Arc<start_attempt::AttemptOwner>>,
+    /// The codec slot of the unscoped build being assembled, until it commits or fails.
+    assembling: Option<Arc<Mutex<Option<String>>>>,
     retiring: Option<retirement::SessionRetirement>,
     state: StreamState,
     counter: u64,
@@ -799,6 +801,7 @@ impl Engine {
                 session: None,
                 reservations: start_attempt::Reservations::default(),
                 attempt_owner: None,
+                assembling: None,
                 retiring: None,
                 state: StreamState::Idle,
                 counter: 0,
@@ -1166,21 +1169,23 @@ impl EngineControl for Engine {
             return self.rebind_audio_leg(leg, params).await;
         }
         let mode = params.mode.unwrap_or_default();
-        let active = {
-            let inner = self.inner.lock();
-            let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
-            if session.audio_mix.is_some() {
-                return Err(EngineError::ParamsInvalid(
-                    "audio-mix-active: switch-audio is unavailable while mixing inputs".into(),
-                ));
-            }
-            let branch = session
-                .audio
-                .as_ref()
-                .ok_or_else(|| EngineError::AudioDeviceNotFound(params.audio_input_id.clone()))?;
-            let active = branch.lock().set_active_by_id(&params.audio_input_id)?;
-            active
-        };
+        // Held through the event, so no switch of a stopped session is announced.
+        let inner = self.inner.lock();
+        let session = inner
+            .session
+            .as_ref()
+            .filter(|_| inner.state != StreamState::Stopping)
+            .ok_or(EngineError::NotStreaming)?;
+        if session.audio_mix.is_some() {
+            return Err(EngineError::ParamsInvalid(
+                "audio-mix-active: switch-audio is unavailable while mixing inputs".into(),
+            ));
+        }
+        let branch = session
+            .audio
+            .as_ref()
+            .ok_or_else(|| EngineError::AudioDeviceNotFound(params.audio_input_id.clone()))?;
+        let active = branch.lock().set_active_by_id(&params.audio_input_id)?;
         self.publish(Event::Switch {
             seq: 0,
             active_input: active.clone(),
