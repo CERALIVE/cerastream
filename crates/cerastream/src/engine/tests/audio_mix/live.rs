@@ -19,6 +19,9 @@ mod rebind;
 #[path = "rebind_boundary.rs"]
 mod rebind_boundary;
 
+#[path = "rebind_stop_eos.rs"]
+mod rebind_stop_eos;
+
 #[path = "rebind_guards.rs"]
 mod rebind_guards;
 

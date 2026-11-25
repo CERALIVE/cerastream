@@ -88,8 +88,9 @@ async fn audio_mix_stop_at_every_step_of_a_rebind_refuses_it_unheard() {
         refused_unheard(request.await, &mut events);
         all_stopped(&live, step);
         let left = live.h.captures("A") + live.h.captures("C");
-        // A closed PipeWire bridge is gone with its source; the program keeps its elements.
-        let own = usize::from(!on_pipewire());
+        // Stop disposes live-opened C after NULL; at closing, the rebind already
+        // took initial A out of the graph. Other ALSA arms still retain initial A at NULL.
+        let own = usize::from(!on_pipewire() && step != "closing");
         assert_eq!(left, own, "{step}: the leg's own capture only");
         let opens = usize::from(step != "admitted");
         assert_eq!(live.h.opens("C"), opens, "{step}: opened once Stop began");
@@ -201,12 +202,16 @@ async fn audio_mix_pipeline_never_waits_for_a_capture_that_waits_for_it() {
         }
         let (stopped_tx, stopped) = mpsc::channel();
         let pipeline = live.h.pipeline.clone();
+        let mix = live.h.mix.clone();
         let stopper = std::thread::spawn(move || {
             for (_, branch) in branches {
                 drop(branch.lock());
             }
             pipeline.send_event(gst::event::Eos::new());
             let _ = pipeline.set_state(gst::State::Null);
+            if moment == "stopping" {
+                mix.close(&pipeline);
+            }
             let _ = stopped_tx.send(());
         });
         let finished = stopped.recv_timeout(Duration::from_secs(5)).is_ok();

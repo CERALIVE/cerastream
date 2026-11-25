@@ -1,5 +1,4 @@
 //! What a re-bind adds to the running program and who takes it out again.
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -179,19 +178,19 @@ async fn audio_mix_failed_open_takes_out_only_what_it_added() {
         let recovery = mic_recovery(&live);
         let count = || live.h.pipeline.iterate_recurse().into_iter().count();
         let before = count();
-        let (once, pipeline) = (AtomicBool::new(false), live.h.pipeline.downgrade());
-        live.h.pipeline.connect_element_added(move |_, element| {
-            let opening = element.name().starts_with("a_cap_");
-            if opening && !once.swap(true, Ordering::SeqCst) {
-                recovery();
-                let foreign = gst::ElementFactory::make("identity")
-                    .name("foreign")
-                    .build()
-                    .unwrap();
-                pipeline.upgrade().unwrap().add(&foreign).unwrap();
-            }
-        });
-        let error = live.rebind("source", device).await.unwrap_err();
+        let (opening, let_open) = live.h.mix.hold_at("opening-capture");
+        let mut request = Box::pin(live.rebind("source", device));
+        assert!(!poll_once(request.as_mut()));
+        reached(opening).await;
+        // A rejected candidate need not reach the program to race another owner.
+        recovery();
+        let foreign = gst::ElementFactory::make("identity")
+            .name("foreign")
+            .build()
+            .unwrap();
+        live.h.pipeline.add(&foreign).unwrap();
+        drop(let_open);
+        let error = request.await.unwrap_err();
         assert!(
             refused_with(&error, "audio-device-unavailable"),
             "{device}: {error:?}"

@@ -39,18 +39,20 @@ impl Capture {
         std::iter::once(&self.tee).chain(self.bin.as_ref().map(|bin| bin.upcast_ref()))
     }
 
-    pub(super) fn exclude_from_program_eos(&self) {
+    pub(super) fn program_eos(&self, reading: bool) {
         // BaseSrc can wait for its streaming task even to submit EOS. A disconnected
         // capture cannot drain the program, and its owner still brings it to NULL.
         if let Some(bin) = &self.bin {
-            bin.unset_element_flags(gst::ElementFlags::SOURCE);
+            if reading {
+                bin.set_element_flags(gst::ElementFlags::SOURCE);
+            } else {
+                bin.unset_element_flags(gst::ElementFlags::SOURCE);
+            }
         }
     }
 
     pub(super) fn request_pad(&self) -> Result<gst::Pad, EngineError> {
-        self.tee
-            .request_pad_simple("src_%u")
-            .ok_or_else(|| EngineError::Internal("audio capture tee denied a pad".into()))
+        request_branch(&self.tee)
     }
 
     pub(super) fn branch_to(&self, volume: &gst::Element) -> Result<gst::Pad, EngineError> {
@@ -59,6 +61,11 @@ impl Capture {
             .map_err(|e| EngineError::Internal(format!("link audio capture to its leg: {e}")))?;
         Ok(pad)
     }
+}
+
+pub(super) fn request_branch(tee: &gst::Element) -> Result<gst::Pad, EngineError> {
+    tee.request_pad_simple("src_%u")
+        .ok_or_else(|| EngineError::Internal("audio capture tee denied a pad".into()))
 }
 
 pub(super) struct Leg {
@@ -149,6 +156,7 @@ pub(super) struct MixGraph {
     pub legs: Vec<Leg>,
     /// Never reused, so a reopened device gets fresh element and channel names.
     pub next_serial: u64,
+    pub first_live_serial: u64,
     /// Every device capture that may still run, also one on its way out of `captures`.
     open: Vec<Weak<Mutex<ProgramAudioBranch>>>,
 }
@@ -156,6 +164,14 @@ pub(super) struct MixGraph {
 impl MixGraph {
     pub(super) fn reads_capture(&self, key: &str) -> bool {
         key == "embedded" || self.legs.iter().any(|leg| leg.bound == key)
+    }
+
+    pub(super) fn take_live_captures(&mut self) -> Vec<Capture> {
+        let serial = self.first_live_serial;
+        self.captures
+            .extract_if(.., |_, capture| capture.serial >= serial)
+            .map(|(_, capture)| capture)
+            .collect()
     }
 
     pub(super) fn insert(&mut self, key: String, capture: Capture) {
@@ -214,6 +230,7 @@ impl CaptureOpen<'_> {
         key: &str,
         serial: u64,
         registry: &std::sync::Mutex<DeviceRegistry>,
+        program_eos: bool,
     ) -> Result<Capture, EngineError> {
         let tee = named("tee", &format!("a_cap_tee_{serial}"))?;
         // Between a re-bind's open and its swap the tee has no branch yet.
@@ -226,7 +243,7 @@ impl CaptureOpen<'_> {
             branch: None,
             device_since: Arc::default(),
         };
-        let opened = self.fill(&mut capture, key, registry);
+        let opened = self.fill(&mut capture, key, registry, program_eos);
         if opened.is_err() {
             discard(self.pipeline, &capture);
         }
@@ -238,11 +255,19 @@ impl CaptureOpen<'_> {
         capture: &mut Capture,
         key: &str,
         registry: &std::sync::Mutex<DeviceRegistry>,
+        program_eos: bool,
     ) -> Result<(), EngineError> {
         let head = match &capture.bin {
             None => build_embedded_switch(self.pipeline)?,
             Some(bin) => {
-                self.add(bin.upcast_ref())?;
+                // Build off-pipeline: adding source children changes the bin's SOURCE
+                // flag. An open in flight must never enroll itself in Stop's EOS fan-out.
+                bin.set_clock(self.pipeline.clock().as_ref())
+                    .map_err(|e| EngineError::Internal(format!("audio capture clock: {e}")))?;
+                if let Some(base) = self.pipeline.base_time() {
+                    bin.set_base_time(base);
+                }
+                bin.set_start_time(self.pipeline.start_time());
                 let head = if key == AUDIO_SILENCE_INPUT_ID {
                     silence(bin)?
                 } else {
@@ -256,6 +281,8 @@ impl CaptureOpen<'_> {
                     .map_err(|e| EngineError::Internal(format!("audio capture pad: {e}")))?;
                 bin.add_pad(&out)
                     .map_err(|e| EngineError::Internal(format!("audio capture pad: {e}")))?;
+                capture.program_eos(program_eos);
+                self.add(bin.upcast_ref())?;
                 bin.clone().upcast()
             }
         };
@@ -460,7 +487,7 @@ pub(super) fn start(pipeline: &gst::Pipeline, capture: Capture) -> Result<Captur
 }
 
 /// Take what a failed open added out again, and nothing else.
-fn discard(pipeline: &gst::Pipeline, capture: &Capture) {
+pub(super) fn discard(pipeline: &gst::Pipeline, capture: &Capture) {
     for element in capture.elements().filter(|e| e.parent().is_some()) {
         remove(pipeline, element);
     }

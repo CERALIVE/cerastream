@@ -247,6 +247,8 @@ impl Session {
         // ends its waits while the steps below run.
         if let Some(mix) = &self.audio_mix {
             mix.retire();
+            #[cfg(test)]
+            mix.reach("before-program-eos");
         }
         // FIRST, while the graph is still whole: flush the encoder/muxer tail. The
         // control threads below feed no media — they drive properties and pads —
@@ -259,6 +261,10 @@ impl Session {
             Duration::from_millis(DRAIN_EOS_MS),
         );
         let eos_ms = eos_started.elapsed().as_millis();
+        #[cfg(test)]
+        if let Some(mix) = &self.audio_mix {
+            mix.reach("after-program-eos");
+        }
 
         if let Some(router) = self.allocation_router.as_ref() {
             router.close();
@@ -288,7 +294,7 @@ impl Session {
         }
         released &= null_requested;
         if let Some(mix) = &self.audio_mix {
-            mix.close();
+            mix.close(&self.pipeline);
         }
         // The producer is stopped; retire the egress worker BEFORE closing the
         // transport. Order is load-bearing twice over: `transport.stop()` closes a

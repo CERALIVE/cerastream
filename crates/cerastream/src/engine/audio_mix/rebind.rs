@@ -1,7 +1,7 @@
 //! `switch-audio` with `input_id`: re-bind one running mix leg to another capture,
 //! keeping the leg's id, gain, mute, delay and tracks.
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, OnceLock, PoisonError};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use cerastream_core::sources::{DeviceKind, DeviceRegistry};
@@ -116,6 +116,18 @@ fn owns_graph(inner: &Inner, mix: &ProgramAudioMix) -> bool {
     inner
         .running_mix()
         .is_some_and(|(_, running)| Arc::ptr_eq(&running.graph, &mix.graph))
+}
+
+/// Admit a pad operation under the same handoff Stop uses to classify EOS sources.
+fn route<'a>(
+    mix: &'a ProgramAudioMix,
+    inner: &Mutex<Inner>,
+) -> Result<parking_lot::MutexGuard<'a, ()>, EngineError> {
+    let routing = mix.routing.lock();
+    if mix.fence.retired() || !owns_graph(&inner.lock(), mix) {
+        return Err(invalid("audio-mix-inactive"));
+    }
+    Ok(routing)
 }
 
 /// One re-bind's place in request order.
@@ -274,25 +286,23 @@ impl Rebind {
         self.mix.reach("opened");
         let result = self
             .mix
-            .swap(&self.pipeline, self.index, &self.key)
+            .swap(&self.inner, &self.pipeline, self.index, &self.key)
             .and_then(|swapped| {
                 #[cfg(test)]
                 self.mix.reach("swapped");
                 self.settle(swapped)
             });
-        let inner = self.inner.lock();
-        let unread = if owns_graph(&inner, &self.mix) {
-            self.mix.take_unread()
-        } else {
-            // Stop raced the open: what this job added may have missed the NULL transition.
-            opened
-                .then(|| self.mix.graph.lock().captures.remove(&self.key))
-                .flatten()
-                .into_iter()
-                .inspect(|capture| capture.exclude_from_program_eos())
-                .collect()
+        let unread = {
+            let _routing = self.mix.routing.lock();
+            let current = owns_graph(&self.inner.lock(), &self.mix);
+            if current {
+                self.mix.take_unread(|_| true)
+            } else {
+                // A late open may miss Stop's cleanup, but an attached capture
+                // belongs to that Stop until the connected program drains.
+                self.mix.take_unread(|key| opened && key == self.key)
+            }
         };
-        drop(inner);
         #[cfg(test)]
         self.mix.reach("closing");
         (result, unread)
@@ -308,12 +318,11 @@ impl Rebind {
         let drained = self.drain(&swapped);
         #[cfg(test)]
         self.mix.reach("drained");
-        // Held through the restore: Stop comes before it or after.
-        let inner = self.inner.lock();
-        if drained.is_ok() || !owns_graph(&inner, &self.mix) {
+        if drained.is_ok() {
             return drained;
         }
-        self.mix.restore(&self.pipeline, self.index, swapped)?;
+        self.mix
+            .restore(&self.inner, &self.pipeline, self.index, swapped)?;
         drained
     }
 
@@ -326,6 +335,8 @@ impl Rebind {
         let Some(_opening) = self.mix.fence.open() else {
             return Err(invalid("audio-mix-inactive"));
         };
+        #[cfg(test)]
+        self.mix.reach("opening-capture");
         let capture = self
             .mix
             .open_live(&self.pipeline, &self.key, &self.registry)?;
@@ -446,17 +457,17 @@ struct Swapped {
 
 impl ProgramAudioMix {
     /// The captures no leg reads: the previous one, or a new one after a failed re-bind.
-    fn take_unread(&self) -> Vec<Capture> {
+    fn take_unread(&self, dispose: impl Fn(&str) -> bool) -> Vec<Capture> {
         let mut graph = self.graph.lock();
         let keys: Vec<String> = graph
             .captures
             .keys()
-            .filter(|capture| !graph.reads_capture(capture))
+            .filter(|capture| dispose(capture) && !graph.reads_capture(capture))
             .cloned()
             .collect();
         keys.iter()
             .filter_map(|capture| graph.captures.remove(capture))
-            .inspect(|capture| capture.exclude_from_program_eos())
+            .inspect(|capture| capture.program_eos(false))
             .collect()
     }
 
@@ -464,40 +475,57 @@ impl ProgramAudioMix {
     /// idle point may ever come.
     fn restore(
         &self,
+        inner: &Mutex<Inner>,
         pipeline: &gst::Pipeline,
         index: usize,
         swapped: Swapped,
     ) -> Result<(), EngineError> {
-        let mut graph = self.graph.lock();
+        let Ok(routing) = route(self, inner) else {
+            return Ok(());
+        };
         *swapped.pending.lock() = false;
-        let before = graph::suppressed(&graph.legs, None);
-        let after = graph::suppressed(&graph.legs, Some((index, &swapped.from)));
-        let changes = graph::mute_changes(pipeline, &before, &after)?;
-        let (leg, capture) = graph
-            .legs
-            .get(index)
-            .zip(graph.captures.get(&swapped.from))
-            .ok_or_else(missing)?;
-        let (current, pad) = (leg.upstream.clone(), capture.request_pad()?);
+        let (current, tee, changes) = {
+            let graph = self.graph.lock();
+            let before = graph::suppressed(&graph.legs, None);
+            let after = graph::suppressed(&graph.legs, Some((index, &swapped.from)));
+            let (leg, capture) = graph
+                .legs
+                .get(index)
+                .zip(graph.captures.get(&swapped.from))
+                .ok_or_else(missing)?;
+            (
+                leg.upstream.clone(),
+                capture.tee.clone(),
+                graph::mute_changes(pipeline, &before, &after)?,
+            )
+        };
+        let pad = graph::request_branch(&tee)?;
         // Muted before it joins, unmuted only once it left: never two feeds on one track.
         for change in changes.iter().filter(|change| change.mute) {
             change.set()?;
         }
         if let Err(error) = relink(&current, &pad) {
+            drop(routing);
             release_branch(&pad);
             return Err(EngineError::Internal(format!("audio leg restore: {error}")));
         }
-        release_branch(&current);
-        for change in changes.iter().filter(|change| !change.mute) {
-            change.set()?;
+        {
+            let mut graph = self.graph.lock();
+            let leg = &mut graph.legs[index];
+            leg.upstream = pad;
+            leg.bound = swapped.from;
+            // A buffer of the refused capture can still be arriving.
+            leg.since = u64::MAX;
         }
-        let leg = graph.legs.get_mut(index).ok_or_else(missing)?;
-        leg.upstream = pad;
-        leg.bound = swapped.from;
-        // A buffer of the refused capture may still be on its way in, so no level names
-        // this leg's card until the next re-bind.
-        leg.since = u64::MAX;
-        Ok(())
+        let unmute = changes
+            .iter()
+            .filter(|change| !change.mute)
+            .try_for_each(|change| change.set());
+        // A removed pad can still be returning from a push. Stop need not wait
+        // for it to release the routing handoff or classify the connected reader.
+        drop(routing);
+        release_branch(&current);
+        unmute
     }
 
     fn open_live(
@@ -517,7 +545,7 @@ impl ProgramAudioMix {
             origin: StartOrigin::Operator,
             factory: &self.factory,
         };
-        open.capture(key, serial, registry)
+        open.capture(key, serial, registry, false)
             .and_then(|capture| graph::start(pipeline, capture))
             .map_err(|error| match error {
                 EngineError::Internal(_) if key != AUDIO_SILENCE_INPUT_ID => {
@@ -530,11 +558,13 @@ impl ProgramAudioMix {
     /// Move leg `index` onto capture `key`, gated until the mutes it changes are armed.
     fn swap(
         &self,
+        inner: &Arc<Mutex<Inner>>,
         pipeline: &gst::Pipeline,
         index: usize,
         key: &str,
     ) -> Result<Swapped, EngineError> {
         let (old, new, changes) = {
+            let _routing = route(self, inner)?;
             let graph = self.graph.lock();
             let (leg, capture) = graph
                 .legs
@@ -543,34 +573,52 @@ impl ProgramAudioMix {
                 .ok_or_else(missing)?;
             let before = graph::suppressed(&graph.legs, None);
             let after = graph::suppressed(&graph.legs, Some((index, key)));
-            (
-                leg.upstream.clone(),
-                capture.request_pad()?,
-                graph::mute_changes(pipeline, &before, &after)?,
-            )
+            let (old, tee) = (leg.upstream.clone(), capture.tee.clone());
+            drop(graph);
+            let changes = graph::mute_changes(pipeline, &before, &after)?;
+            (old, graph::request_branch(&tee)?, changes)
         };
         let open_at = gate(&new);
-        idle_swap(&old, &new).inspect_err(|_| release_branch(&new))?;
-        release_branch(&old);
-        let mut graph = self.graph.lock();
-        let leg = graph.legs.get_mut(index).ok_or_else(missing)?;
-        // The old capture was idle and the new one is gated: nothing more reaches the leg.
-        let (boundary, out_end) = (leg.last_end.load(Ordering::Acquire), leg.settled());
-        leg.upstream = new;
-        leg.since = out_end;
-        let from = std::mem::replace(&mut leg.bound, key.to_string());
-        let tracks = leg.tracks.clone();
-        let pending = Arc::new(Mutex::new(true));
-        for change in &changes {
-            change.arm(boundary.saturating_add_signed(change.delay), &pending);
-        }
-        open_at.store(boundary, Ordering::Release);
-        Ok(Swapped {
-            from,
-            out_end,
-            tracks,
-            pending,
+        let mix = self.clone();
+        let inner = Arc::clone(inner);
+        let key = key.to_owned();
+        let pad = new.clone();
+        let swapped = idle_swap(&old, move |old| {
+            #[cfg(test)]
+            mix.reach("idle-splice");
+            let _routing = route(&mix, &inner)?;
+            relink(old, &pad)
+                .map_err(|e| EngineError::Internal(format!("audio leg re-bind: {e}")))?;
+            let (boundary, out_end, from, tracks) = {
+                let mut graph = mix.graph.lock();
+                graph
+                    .captures
+                    .get(&key)
+                    .ok_or_else(missing)?
+                    .program_eos(true);
+                let leg = graph.legs.get_mut(index).ok_or_else(missing)?;
+                let boundary = leg.last_end.load(Ordering::Acquire);
+                let out_end = leg.settled();
+                leg.upstream = pad;
+                leg.since = out_end;
+                let from = std::mem::replace(&mut leg.bound, key);
+                (boundary, out_end, from, leg.tracks.clone())
+            };
+            let pending = Arc::new(Mutex::new(true));
+            for change in &changes {
+                change.arm(boundary.saturating_add_signed(change.delay), &pending);
+            }
+            open_at.store(boundary, Ordering::Release);
+            Ok(Swapped {
+                from,
+                out_end,
+                tracks,
+                pending,
+            })
         })
+        .inspect_err(|_| release_branch(&new))?;
+        release_branch(&old);
+        Ok(swapped)
     }
 }
 
@@ -600,43 +648,37 @@ fn gate(branch: &gst::Pad) -> Arc<AtomicU64> {
     open_at
 }
 
-type PendingSwap = Option<(gst::Pad, mpsc::SyncSender<Result<(), String>>)>;
-
 /// Relink the leg from `old` to `new` while no buffer is in flight on `old`.
-fn idle_swap(old: &gst::Pad, new: &gst::Pad) -> Result<(), EngineError> {
+fn idle_swap<T: Send + 'static>(
+    old: &gst::Pad,
+    splice: impl FnOnce(&gst::Pad) -> Result<T, EngineError> + Send + 'static,
+) -> Result<T, EngineError> {
     let (tx, rx) = mpsc::sync_channel(1);
-    let pending: Arc<std::sync::Mutex<PendingSwap>> =
-        Arc::new(std::sync::Mutex::new(Some((new.clone(), tx))));
+    let pending = Arc::new(Mutex::new(Some((splice, tx))));
     let job = Arc::clone(&pending);
     let probe = old.add_probe(gst::PadProbeType::IDLE, move |old, _| {
-        let taken = job.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some((new, tx)) = taken {
-            // A dropped receiver already reported the timeout.
-            let _ = tx.send(relink(old, &new));
+        let taken = job.lock().take();
+        if let Some((splice, tx)) = taken {
+            let _ = tx.send(splice(old));
         }
         gst::PadProbeReturn::Remove
     });
-    let outcome = match rx.recv_timeout(SWAP_IDLE_TIMEOUT) {
+    match rx.recv_timeout(SWAP_IDLE_TIMEOUT) {
         Ok(outcome) => outcome,
         // Taken back before the probe ran, so it never will.
-        Err(_)
-            if pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-                .is_some() =>
-        {
+        Err(_) if pending.lock().take().is_some() => {
             if let Some(probe) = probe {
                 old.remove_probe(probe);
             }
             // Its audio is stuck ahead of the encoder: no drain could end either.
-            return Err(drain_timeout(SWAP_IDLE_TIMEOUT));
+            Err(drain_timeout(SWAP_IDLE_TIMEOUT))
         }
-        Err(_) => rx
-            .recv()
-            .unwrap_or_else(|_| Err("the swap was abandoned".to_string())),
-    };
-    outcome.map_err(|error| EngineError::Internal(format!("audio leg re-bind: {error}")))
+        Err(_) => rx.recv().unwrap_or_else(|_| {
+            Err(EngineError::Internal(
+                "audio leg re-bind: the swap was abandoned".into(),
+            ))
+        }),
+    }
 }
 
 fn relink(old: &gst::Pad, new: &gst::Pad) -> Result<(), String> {
@@ -644,8 +686,11 @@ fn relink(old: &gst::Pad, new: &gst::Pad) -> Result<(), String> {
         .peer()
         .ok_or_else(|| "the leg has no capture".to_string())?;
     old.unlink(&sink).map_err(|error| error.to_string())?;
-    if let Err(error) = new.link(&sink) {
-        if let Err(restore) = old.link(&sink) {
+    // Both captures already offer the same normalized PCM. Do not send a
+    // synchronous upstream reconfigure while serializing the handoff.
+    let checks = gst::PadLinkCheck::DEFAULT | gst::PadLinkCheck::NO_RECONFIGURE;
+    if let Err(error) = new.link_full(&sink, checks) {
+        if let Err(restore) = old.link_full(&sink, checks) {
             cerastream_core::jlog!(Error, "audio leg lost its capture: {restore:?}");
         }
         return Err(format!("{error:?}"));

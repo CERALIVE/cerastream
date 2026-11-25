@@ -49,6 +49,8 @@ use graph::{CaptureOpen, Leg, MixGraph};
 pub(super) struct ProgramAudioMix {
     pub input_ids: Vec<String>,
     graph: Arc<Mutex<MixGraph>>,
+    /// Serializes physical links and EOS enrollment with retirement, never the idle wait.
+    routing: Arc<Mutex<()>>,
     factory: Arc<AudioSourceFactory>,
     backend: AudioBackend,
     /// One re-bind at a time, in request order.
@@ -82,10 +84,11 @@ impl ProgramAudioMix {
     /// Stop's first step: nothing opens from here on, and no re-bind waits on this graph.
     pub(super) fn retire(&self) {
         self.fence.retire();
+        let _routing = self.routing.lock();
         let graph = self.graph.lock();
         for (key, capture) in &graph.captures {
             if !graph.reads_capture(key) {
-                capture.exclude_from_program_eos();
+                capture.program_eos(false);
             }
         }
     }
@@ -97,10 +100,24 @@ impl ProgramAudioMix {
 
     /// Close every device capture, also those a re-bind still holds. A PipeWire capture
     /// runs outside the program, so stopping that does not stop it.
-    pub(super) fn close(&self) {
-        let branches = self.graph.lock().open_branches();
+    pub(super) fn close(&self, pipeline: &gst::Pipeline) {
+        let (branches, live) = {
+            let mut graph = self.graph.lock();
+            let branches = graph.open_branches();
+            let live = if pipeline.current_state() == gst::State::Null {
+                // Live-opened readers belong to Stop through EOS and NULL, not
+                // to the job that lost ownership of their route.
+                graph.take_live_captures()
+            } else {
+                Vec::new()
+            };
+            (branches, live)
+        };
         for branch in branches {
             branch.lock().release();
+        }
+        for capture in live {
+            graph::discard(pipeline, &capture);
         }
     }
 
@@ -138,7 +155,7 @@ impl ProgramAudioMix {
     }
 
     #[cfg(test)]
-    fn reach(&self, step: &str) {
+    pub(super) fn reach(&self, step: &str) {
         let hold = {
             let mut holds = self.holds.lock();
             let index = holds.iter().position(|(held, ..)| *held == step);
@@ -587,7 +604,7 @@ pub(super) fn build_program_mix_with_factory(
         input_ids.push(input.input_id.clone());
         let key = capture_key(input).to_string();
         if !graph.captures.contains_key(&key) {
-            let capture = open.capture(&key, graph.next_serial, registry)?;
+            let capture = open.capture(&key, graph.next_serial, registry, true)?;
             graph.next_serial += 1;
             graph.insert(key.clone(), capture);
         }
@@ -655,7 +672,7 @@ pub(super) fn build_program_mix_with_factory(
     }
     let embedded = build.is_network && inputs.iter().any(may_read_embedded);
     if embedded && !graph.captures.contains_key("embedded") {
-        let capture = open.capture("embedded", graph.next_serial, registry)?;
+        let capture = open.capture("embedded", graph.next_serial, registry, true)?;
         graph.next_serial += 1;
         graph.insert("embedded".to_string(), capture);
     }
@@ -665,9 +682,11 @@ pub(super) fn build_program_mix_with_factory(
             .map_err(property_error)?;
     }
     set_audio_delay_signed(build.pipeline, initial_audio_delay_ms(Some(build.audio)))?;
+    graph.first_live_serial = graph.next_serial;
     Ok(ProgramAudioMix {
         input_ids,
         graph: Arc::new(Mutex::new(graph)),
+        routing: Arc::default(),
         factory,
         backend: build.backend,
         rebinding: Arc::default(),
