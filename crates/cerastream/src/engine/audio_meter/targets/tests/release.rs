@@ -320,3 +320,87 @@ async fn non_mix_meter_bridge_keeps_program_hydration_when_the_idle_sidecar_erro
         (Err(TryRecvError::Empty), None)
     );
 }
+
+#[tokio::test]
+async fn fresh_mix_tail_at_the_deadline_waits_for_all_inputs_without_a_stall() {
+    use crate::engine::{Config, Engine, HardwareKind, PROGRAM_LEVEL_ELEMENT};
+    use cerastream_ipc::{audio_level::AudioInputLevel, engine::EngineControl, EventBus};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    fn level_message(name: &str, volume: f64) -> (gst::Message, AudioLevel) {
+        let pipeline = gst::parse::launch(&format!(
+            "audiotestsrc volume={volume} num-buffers=30 ! level name={name} ! fakesink"
+        ))
+        .expect("synthetic level graph")
+        .downcast::<gst::Pipeline>()
+        .expect("pipeline");
+        let bus = pipeline.bus().expect("level bus");
+        pipeline.set_state(gst::State::Playing).expect("PLAYING");
+        let message = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(2),
+            &[gst::MessageType::Element],
+        );
+        pipeline.set_state(gst::State::Null).expect("NULL");
+        let message = message.expect("synthetic GStreamer level");
+        let reading = AudioLevel::from_structure(message.structure().expect("level payload"))
+            .expect("valid tone reading");
+        (message, reading)
+    }
+
+    gst::init().expect("GStreamer");
+    let (tail_msg, tail) = level_message(PROGRAM_LEVEL_ELEMENT, 0.75);
+    let (second_msg, second) = level_message("a_in_level_1", 0.35);
+    let (primary_msg, primary) = level_message("a_in_level_0", 0.15);
+    assert!(primary.rms_db[0] < second.rms_db[0] && second.rms_db[0] < tail.rms_db[0]);
+
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let bus = EventBus::new();
+    let mut subscriber = bus.subscribe();
+    engine.set_bus(bus);
+    let now = Instant::now();
+    let watchdog_interval = Duration::from_secs(2);
+    let started = now.checked_sub(watchdog_interval).expect("test clock");
+    *engine.device_registry_guard() = registry(&[("audio0", "usbaudio"), ("audio1", "MINI")], now);
+    {
+        let mut meter = engine.audio_meter.lock();
+        meter
+            .begin_stream(&MeterMode::ProgramAudio, AudioBackend::Alsa, now)
+            .expect("program launch");
+        meter.confirm_stream(true, started);
+    }
+    let levels = &engine.streaming_levels;
+    // The old deadline is already due, but the primary has not delivered yet.
+    levels.configure(&["audio1".to_owned(), "audio0".to_owned()]);
+    levels.note_message(&tail_msg);
+    levels.note_message(&second_msg);
+    engine.audio_meter_tick();
+    assert_eq!(
+        subscriber.try_recv(),
+        Err(TryRecvError::Empty),
+        "fresh tail delivery with an incomplete mix must not publish a stall or a level"
+    );
+    assert_eq!(engine.audio_meter_snapshot().await, None);
+
+    // Give the complete frame a fresh tail too, independent of time between ticks.
+    levels.note_message(&primary_msg);
+    levels.note_message(&tail_msg);
+    engine.audio_meter_tick();
+    let actual = subscriber.try_recv().expect("complete mix publishes");
+    let inputs = [("audio1", primary), ("audio0", second)].map(|(id, level)| AudioInputLevel {
+        input_id: id.to_owned(),
+        channels: 1,
+        rms_db: level.rms_db,
+        peak_db: level.peak_db,
+    });
+    let mut expected = Event::audio_level(
+        WireOwner::Streaming,
+        Some("card:MINI".to_owned()),
+        &tail.rms_db,
+        &tail.peak_db,
+    );
+    if let Event::AudioLevel { inputs: slot, .. } = &mut expected {
+        *slot = inputs.to_vec();
+    }
+    assert_eq!(actual.params, expected);
+    assert_eq!(engine.audio_meter_snapshot().await, Some(expected));
+}
