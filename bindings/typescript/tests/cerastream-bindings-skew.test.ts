@@ -68,6 +68,7 @@ describe('cerastream bindings version-skew guard', () => {
 	test('idle input meter and mix source-follow tokens are defined at their wire values', () => {
 		expect(bindings.AUDIO_IDLE_INPUT_METERS_FEATURE).toBe('audio-idle-input-meters');
 		expect(bindings.AUDIO_MIX_SOURCE_FOLLOW_FEATURE).toBe('audio-mix-source-follow');
+		expect([...bindings.ENGINE_FEATURES]).toContain('audio-mix-source-follow');
 	});
 
 	test.each(['camlink', 'raw_video', 'unknown'])('preserves classified kind %s', (kind) => {

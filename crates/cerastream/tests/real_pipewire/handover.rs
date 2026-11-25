@@ -9,6 +9,7 @@ use super::{audio_bridge, Pipeline};
 pub fn characterize() {
     gst::init().expect("GStreamer");
     let program = Pipeline(gst::Pipeline::new());
+    audio_bridge::fix_clock(&program.0);
     let input = audio_bridge::program_source(&program.0, "characterization").unwrap();
     let capture = Pipeline(gst::Pipeline::new());
     let source = gst::ElementFactory::make("audiotestsrc")

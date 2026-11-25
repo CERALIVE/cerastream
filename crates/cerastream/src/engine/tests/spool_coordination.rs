@@ -757,6 +757,7 @@ fn network_input_codec_late_resolution_publishes_once_and_self_repairs() {
         "srt".to_string(),
         initial,
         session.preview_encoder_realized(),
+        session.audio_report(),
     ));
     let first = rx.try_recv().expect("initial status published");
     match &first.params {
@@ -848,6 +849,7 @@ fn raw_capture_reports_no_input_codec_and_no_extra_publish() {
             session.active_profile.clone(),
             session.active_encode(),
             session.preview_encoder_realized(),
+            session.audio_report(),
         )
     };
     engine.publish(status);

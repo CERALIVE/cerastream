@@ -67,6 +67,7 @@ use cerastream_core::sources::{BarrierOutcome, DeviceKind, InputKind, UsbIdentit
 /// transaction, and the bounded barrier that proves the node came back.
 pub(crate) mod mode_switch;
 
+use super::audio_mix::rebind::copy_bindings;
 use super::capture::{
     network_leg, requested_capture_mode, resolve_input_kind_in_mode, CaptureIntent,
 };
@@ -93,12 +94,29 @@ pub(super) struct TestChangeIo {
     barrier: Option<UsbIdentity>,
     outcome: BarrierOutcome,
     start: Box<ChangeStart>,
+    /// Retire the running session for real.
+    retire: bool,
+}
+
+#[cfg(test)]
+impl TestChangeIo {
+    /// The real transaction and retirement, over `start` in place of the new graph.
+    pub(super) fn starting(start: Box<ChangeStart>) -> Self {
+        Self {
+            barrier: None,
+            outcome: BarrierOutcome::Timeout,
+            start,
+            retire: true,
+        }
+    }
 }
 
 /// Operator intent and the running projection may differ during a suspension.
 struct PreparedChange {
     intended: StartParams,
     projection: StartParams,
+    /// The intent both were derived from.
+    claimed: Option<StartParams>,
 }
 
 /// How often the outcome gate re-samples the session.
@@ -129,7 +147,7 @@ impl Engine {
         // Claim the transaction BEFORE reaching for the lifecycle mutex. Queueing a
         // second change behind the first would double the worst-case bound the
         // orchestrator sizes on, so a concurrent change is refused, not delayed.
-        let (attempt_id, base, generation) = {
+        let (attempt_id, base, claimed, generation) = {
             let mut inner = self.inner.lock();
             if inner.change_in_flight {
                 return Err(EngineError::AlreadyStreaming);
@@ -143,7 +161,12 @@ impl Engine {
             let base = inner.intent.merge_base(running);
             inner.change_counter += 1;
             inner.change_in_flight = true;
-            (format!("cc-{}", inner.change_counter), base, inner.counter)
+            (
+                format!("cc-{}", inner.change_counter),
+                base,
+                inner.intent.intended.clone(),
+                inner.counter,
+            )
         };
         let _claim = ChangeClaim {
             inner: Arc::clone(&self.inner),
@@ -206,6 +229,7 @@ impl Engine {
                 PreparedChange {
                     intended: merged,
                     projection,
+                    claimed,
                 },
                 deadlines,
             )
@@ -262,14 +286,25 @@ impl Engine {
         let PreparedChange {
             mut intended,
             mut projection,
+            claimed,
         } = change;
         // Resolved BEFORE the teardown, while the outgoing session's device is
         // still identifiable: after the teardown the leg is gone and with it the
         // only record of which physical unit was being held.
-        let barrier = self.pending_mode_barrier(&projection);
+        let mut barrier = self.pending_mode_barrier(&projection);
         if self.teardown_for_change(deadlines).await.is_err() {
             return self.terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT);
         }
+        // The old session is retired, so this is all that was changed on it live.
+        let retired = {
+            let inner = self.inner.lock();
+            let planned = projection.input_id.clone();
+            for params in [&mut intended, &mut projection] {
+                inner.intent.carry_live(claimed.as_ref(), params);
+            }
+            barrier = barrier.filter(|_| projection.input_id == planned);
+            inner.intent.intended.clone()
+        };
         // The libuvc hold is released only now that the teardown is complete. The
         // node returns asynchronously and possibly renumbered, so the incoming
         // v4l2 leg must not open ANYTHING until the device is proven back.
@@ -314,6 +349,8 @@ impl Engine {
                 {
                     let mut inner = self.inner.lock();
                     inner.failover_rate_policy = intended.failover_rate_policy.unwrap_or_default();
+                    // What the operator changed on the candidate while it was proving itself.
+                    inner.intent.carry_live(retired.as_ref(), &mut intended);
                     inner.intent.set_intended(intended, &projection);
                 }
                 self.publish(Event::config_change(
@@ -347,6 +384,7 @@ impl Engine {
         let Some(good) = self.known_good.lock().confirmed_target() else {
             return self.terminal_idle(attempt_id, &format!("{cause}; {REASON_NO_KNOWN_GOOD}"));
         };
+        let retired = self.inner.lock().intent.intended.clone();
         match self.start_and_gate(&good.params, deadlines).await {
             Ok(()) => {
                 self.known_good
@@ -354,9 +392,17 @@ impl Engine {
                     .confirm(good.params.clone(), good.input_identity);
                 {
                     let mut inner = self.inner.lock();
+                    let inner = &mut *inner;
                     if let Some(intended) = inner.intent.intended.as_mut() {
-                        if intended.input_id.is_some() {
+                        // Unless the operator switched it while the restore proved itself.
+                        let as_retired = retired.is_some_and(|r| r.input_id == intended.input_id);
+                        if intended.input_id.is_some() && as_retired {
                             intended.input_id = good.params.input_id.clone();
+                        }
+                        // The picture put back goes with the sound the restored session
+                        // runs, not with what was bound for the other picture.
+                        if let Some(running) = inner.current_params.as_ref() {
+                            copy_bindings(running, intended);
                         }
                     }
                     inner.intent.projection_diverged = inner
@@ -484,7 +530,12 @@ impl Engine {
     async fn teardown_for_change(&self, deadlines: ChangeDeadlines) -> Result<(), TeardownTimeout> {
         self.known_good.lock().forget_candidate();
         #[cfg(test)]
-        if self.test_change_io.lock().is_some() {
+        if self
+            .test_change_io
+            .lock()
+            .as_ref()
+            .is_some_and(|io| !io.retire)
+        {
             let mut inner = self.inner.lock();
             inner.current_params = None;
             inner.state = StreamState::Idle;

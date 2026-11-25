@@ -455,6 +455,7 @@ fn streaming_status_carries_active_encode_payload() {
         "balanced".to_string(),
         ae.clone(),
         None,
+        Default::default(),
     ) {
         Event::Status {
             state,

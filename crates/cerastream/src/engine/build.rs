@@ -392,7 +392,7 @@ impl Engine {
                     legs.len(),
                     audio_branch,
                     Arc::clone(&audio_delay_ms),
-                    Some(Arc::new(codec_cell.for_scoped_build(self))),
+                    Some(Arc::new(codec_cell.for_engine(self))),
                     self.plan,
                 ) {
                     Ok(pad) => legs.push(passive_leg(source_kind.as_str().to_string(), pad)),
@@ -563,10 +563,10 @@ impl Engine {
             origin: self.origin,
             audio: audio.legacy,
             audio_mix: audio.mix,
+            launch: audio.launch,
             audio_delay_ms,
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
-            active_audio: audio.active,
             input_codec,
             bounds: Arc::new(LiveBitrateBounds::new(BitrateBounds::new(
                 params.bitrate.min_bitrate,

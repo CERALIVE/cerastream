@@ -2,15 +2,17 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use cerastream_core::preview::AudioLevel;
+use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
-    BalancerAlgorithm, SetAudioMixParams, SetAudioMixResult, StreamState,
+    BalancerAlgorithm, GetAudioMixResult, SetAudioMixParams, SetAudioMixResult, StreamState,
+    SwitchAudioResult,
 };
 use gst::prelude::*;
 use gstreamer as gst;
 use serde_json::{json, Value};
 
-use super::super::super::{audio_meter::mode::MeterMode, Session};
+use super::super::super::audio_meter::mode::MeterMode;
 use super::super::{harness::*, params};
 
 pub struct Live {
@@ -21,15 +23,25 @@ pub struct Live {
 
 impl Live {
     pub fn new(audio: Value) -> Self {
-        let h = Harness::new(audio.clone());
+        Self::on(Harness::new(audio.clone()), audio)
+    }
+
+    /// A mix whose program comes from a network source.
+    pub fn network(audio: Value) -> Self {
+        Self::on(Harness::network(audio.clone()), audio)
+    }
+
+    fn on(h: Harness, audio: Value) -> Self {
         let bus = cerastream_ipc::EventBus::new();
         let events = bus.subscribe();
         h.engine.set_bus(bus);
+        let backend = if on_pipewire() {
+            cerastream_core::config::AudioBackend::Pipewire
+        } else {
+            cerastream_core::config::AudioBackend::Alsa
+        };
         h.engine
-            .audio_meter_begin_stream(
-                &MeterMode::ProgramAudio,
-                cerastream_core::config::AudioBackend::Pipewire,
-            )
+            .audio_meter_begin_stream(&MeterMode::ProgramAudio, backend)
             .unwrap();
         h.engine.audio_meter_confirm_stream(true);
         let (tx, levels) = mpsc::channel();
@@ -45,10 +57,7 @@ impl Live {
                 }
                 gst::BusSyncReply::Pass
             });
-        let mut session = Session::fake(std::sync::Arc::new(NullTransport));
-        session.pipeline = h.pipeline.clone();
-        session.encoder = None;
-        session.audio_mix = Some(h.mix.clone());
+        let mut session = h.session();
         h.engine
             .spawn_threads(&mut session, BalancerAlgorithm::Fixed);
         {
@@ -72,6 +81,29 @@ impl Live {
             )
             .await
             .unwrap()
+    }
+
+    /// `switch-audio { audio_input_id: device, input_id: leg }` on the running mix.
+    pub async fn rebind(&self, leg: &str, device: &str) -> Result<SwitchAudioResult, EngineError> {
+        use cerastream_ipc::engine::EngineControl;
+        self.h
+            .engine
+            .switch_audio(
+                serde_json::from_value(json!({"audio_input_id": device, "input_id": leg})).unwrap(),
+            )
+            .await
+    }
+
+    pub async fn mix_state(&self) -> GetAudioMixResult {
+        use cerastream_ipc::engine::EngineControl;
+        self.h.engine.get_audio_mix().await.unwrap()
+    }
+
+    /// The `bound_device` `get-audio-mix` reports for `leg`.
+    pub async fn bound(&self, leg: &str) -> String {
+        let state = self.mix_state().await;
+        let input = state.inputs.iter().find(|input| input.input_id == leg);
+        input.and_then(|input| input.bound_device.clone()).unwrap()
     }
 
     pub fn level(&self, name: &str, accepts: impl Fn(&AudioLevel) -> bool) -> AudioLevel {

@@ -157,6 +157,7 @@ pub(crate) fn drain_step(
                         session.active_profile.clone(),
                         session.active_encode(),
                         session.preview_encoder_realized(),
+                        session.audio_report(),
                     )
                     .with_attempt(attempt_id),
                 );
@@ -325,6 +326,7 @@ impl Engine {
                     session.active_profile.clone(),
                     session.active_encode(),
                     session.preview_encoder_realized(),
+                    session.audio_report(),
                 )
                 .with_attempt(attempt_id),
             );
