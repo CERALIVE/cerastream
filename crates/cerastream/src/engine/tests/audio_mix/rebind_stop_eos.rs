@@ -1,6 +1,7 @@
 //! The stopped graph must drain the physical reader, not the admitted request.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use cerastream_ipc::engine::EngineControl;
 use gst::prelude::*;
@@ -32,7 +33,12 @@ fn eos_at(pad: &gst::Pad) -> mpsc::Receiver<()> {
     received
 }
 
-async fn stop_during_splice(connected: bool) {
+fn eos_program() -> (
+    Live,
+    gst_app::AppSink,
+    mpsc::Receiver<()>,
+    mpsc::Receiver<()>,
+) {
     let audio = source_and_mic("hw:CARD=A");
     let h = Harness::new(audio.clone());
     let mux = h
@@ -81,6 +87,11 @@ async fn stop_during_splice(connected: bool) {
         .unwrap()
         .program_sink = sink.clone().upcast();
     assert!(goertzel(&live.h.window(1, 200, 400), 440.0) > -30.0);
+    (live, sink, mux_eos, encoder_eos)
+}
+
+async fn stop_during_splice(connected: bool) {
+    let (live, sink, mux_eos, encoder_eos) = eos_program();
     let leg = live
         .h
         .pipeline
@@ -156,14 +167,14 @@ async fn stop_during_splice(connected: bool) {
         actual_reader, expected,
         "retirement must prevent the pending idle splice"
     );
+    assert!(
+        encoder_ended && program_ended && still_playing,
+        "connected encoder and mux output must receive EOS before NULL"
+    );
     assert_eq!(
         (old_in_eos, candidate_in_eos),
         (!connected, connected),
         "only the physical reader should participate in EOS"
-    );
-    assert!(
-        encoder_ended && program_ended && still_playing,
-        "connected encoder and mux output must receive EOS before NULL"
     );
     assert_eq!(
         requests.load(Ordering::Relaxed),
@@ -191,4 +202,139 @@ async fn audio_mix_stop_keeps_the_physically_swapped_reader_in_program_eos() {
 #[tokio::test]
 async fn audio_mix_stop_cancels_the_pending_idle_splice_before_program_eos() {
     stop_during_splice(false).await;
+}
+
+#[tokio::test]
+async fn audio_mix_stop_drains_past_an_unread_capture_recovering_at_eos() {
+    let (live, sink, mux_eos, encoder_eos) = eos_program();
+    let a = live
+        .h
+        .pipeline
+        .by_name("a_cap_0")
+        .unwrap()
+        .downcast::<gst::Bin>()
+        .unwrap();
+    let c_tee = || live.h.pipeline.by_name("a_cap_tee_2").unwrap();
+    let leg = live
+        .h
+        .pipeline
+        .by_name("a_in_vol_0")
+        .unwrap()
+        .static_pad("sink")
+        .unwrap();
+    let (_, a_branch) = live
+        .h
+        .mix
+        .device_branches()
+        .into_iter()
+        .find(|(serial, _)| *serial == 0)
+        .unwrap();
+    let initial = live.h.sources("A").pop().unwrap();
+    let (swapped, finish_drain) = live.h.mix.hold_at("draining");
+    let (readied, enter_eos) = live.h.mix.hold_at("before-program-eos");
+    let (mut drained, finish_stop) = live.h.mix.hold_at("after-program-eos");
+    let mut events = subscribe(&live);
+    let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+    assert!(!poll_once(request.as_mut()));
+    reached(swapped).await;
+    assert_eq!(leg.peer().unwrap().parent_element().unwrap(), c_tee());
+
+    let (opening, in_factory) = tokio::sync::oneshot::channel();
+    let (resume_recovery, recovering) = mpsc::channel::<()>();
+    live.h.on_source_open("A", move || {
+        opening.send(()).unwrap();
+        let _ = recovering.recv();
+    });
+    // Same snapshot and branch operation as an already-admitted actuator rebuild.
+    let rebuild = tokio::task::spawn_blocking(move || a_branch.lock().rebuild());
+    reached(in_factory).await;
+    assert_eq!(initial.current_state(), gst::State::Null);
+
+    let (held, in_push) = mpsc::sync_channel(1);
+    let (resume_source, source_held) = mpsc::channel::<()>();
+    let source_held = parking_lot::Mutex::new(Some(source_held));
+    let (replacement, added) = tokio::sync::oneshot::channel();
+    let replacement = parking_lot::Mutex::new(Some(replacement));
+    a.connect_element_added(move |_, element| {
+        if !element.is::<gst::Bin>() {
+            return;
+        }
+        let Some(replacement) = replacement.lock().take() else {
+            return;
+        };
+        let src = element
+            .clone()
+            .downcast::<gst::Bin>()
+            .unwrap()
+            .iterate_sources()
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        let held = held.clone();
+        let wait = source_held.lock().take().unwrap();
+        let wait = parking_lot::Mutex::new(Some(wait));
+        src.static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let receipt = wait.lock().take();
+                if let Some(wait) = receipt {
+                    held.try_send(()).unwrap();
+                    let _ = wait.recv();
+                }
+                gst::PadProbeReturn::Remove
+            })
+            .unwrap();
+        replacement.send(src).unwrap();
+    });
+
+    let mut stop = Box::pin(live.h.engine.stop(None));
+    assert!(!poll_once(stop.as_mut()));
+    reached(readied).await;
+    assert!(!a.element_flags().contains(gst::ElementFlags::SOURCE));
+    drop(resume_recovery);
+    let recovered = tokio::time::timeout(Duration::from_secs(5), added)
+        .await
+        .unwrap()
+        .unwrap();
+    in_push
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the replacement native source is inside its streaming push");
+    let unread_source_flag = a.element_flags().contains(gst::ElementFlags::SOURCE);
+    assert_eq!(leg.peer().unwrap().parent_element().unwrap(), c_tee());
+    drop(enter_eos);
+    let before_release = tokio::time::timeout(
+        Duration::from_millis(super::super::super::teardown::DRAIN_EOS_MS),
+        &mut drained,
+    )
+    .await
+    .is_ok();
+    let encoder_ended = encoder_eos.try_recv().is_ok();
+    let program_ended = mux_eos.try_recv().is_ok() && sink.is_eos();
+    let still_playing = live.h.pipeline.current_state() == gst::State::Playing;
+    drop(resume_source);
+    if !before_release {
+        reached(drained).await;
+    }
+    rebuild.await.unwrap().unwrap();
+    drop(finish_drain);
+    drop(finish_stop);
+    stop.await.unwrap();
+    refused_unheard(request.await, &mut events);
+    assert_eq!(recovered.current_state(), gst::State::Null);
+    assert!(live.h.capturing().is_empty());
+    assert_eq!(live.h.captures("C"), 0);
+    eprintln!("unread_source_flag={unread_source_flag} eos_while_held={before_release} encoder_eos={encoder_ended} program_eos={program_ended} playing={still_playing}");
+    assert!(
+        before_release,
+        "Stop EOS waited for the unread recovering native source"
+    );
+    assert!(
+        !unread_source_flag,
+        "recovery must not re-enroll an unread program bin at EOS entry"
+    );
+    assert!(
+        encoder_ended && program_ended && still_playing,
+        "the physically connected encoder and mux must receive EOS before NULL"
+    );
 }

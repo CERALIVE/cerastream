@@ -119,10 +119,12 @@ fn left_channel(buffer: &gst::BufferRef) -> Vec<f64> {
 /// Every capture source the factory handed out, by card. Kept, so one that is dropped
 /// without being stopped still shows.
 type Sources = Arc<Mutex<Vec<(String, gst::Element)>>>;
+type OpenHook = Arc<Mutex<Option<(String, Box<dyn FnOnce() + Send>)>>>;
 
 pub struct Harness {
     _stop: PipelineStop,
     sources: Sources,
+    open_hook: OpenHook,
     pub pipeline: gst::Pipeline,
     pub engine: super::Engine,
     pub mix: ProgramAudioMix,
@@ -145,6 +147,7 @@ impl Harness {
         let serial = FIXTURE_LOCK.lock();
         let backend = BACKEND.with(std::cell::Cell::get);
         let sources = Sources::default();
+        let open_hook = OpenHook::default();
         gst::init().unwrap();
         let engine = super::engine_with(super::card);
         let mut audio: AudioConfig = serde_json::from_value(config).unwrap();
@@ -178,6 +181,7 @@ impl Harness {
                 let opened = AtomicUsize::new(0);
                 let live = pipeline.downgrade();
                 let sources = Arc::clone(&sources);
+                let open_hook = Arc::clone(&open_hook);
                 Arc::new(move |spec| {
                     let target = spec
                         .prop_value("device")
@@ -186,6 +190,17 @@ impl Harness {
                     let card = target
                         .trim_start_matches("hw:CARD=")
                         .trim_start_matches("node-");
+                    let hook = {
+                        let mut hook = open_hook.lock();
+                        if hook.as_ref().is_some_and(|(target, _)| target == card) {
+                            hook.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((_, hook)) = hook {
+                        hook();
+                    }
                     let source = match card {
                         "A" => tone(440.0),
                         "B" => tone(1000.0),
@@ -242,6 +257,7 @@ impl Harness {
         Self {
             _stop: stop,
             sources,
+            open_hook,
             pipeline,
             engine,
             mix,
@@ -249,6 +265,14 @@ impl Harness {
             path,
             _serial: serial,
         }
+    }
+
+    pub fn on_source_open(&self, card: &str, hook: impl FnOnce() + Send + 'static) {
+        assert!(self
+            .open_hook
+            .lock()
+            .replace((card.into(), Box::new(hook)))
+            .is_none());
     }
 
     /// A session that runs this graph's mix.

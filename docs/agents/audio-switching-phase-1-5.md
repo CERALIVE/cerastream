@@ -110,7 +110,11 @@ An opened candidate enters the program without EOS enrollment. The native pad sp
 reader update and EOS enrollment share a handoff with Stop's classification. The wait for
 an idle pad is outside the handoff: a pending splice cannot connect after retirement,
 and a completed splice stays Stop's reader even if the rebind cannot restore or reply.
-After NULL, teardown disposes of any live-opened captures that the graph still owns.
+Capture bins suppress automatic propagation of the native source flag from children.
+Only the mix route sets EOS participation, so replacing an ALSA source child cannot
+re-enroll a retired unread capture. PipeWire replaces its separate bridge without
+changing the program appsrc. After NULL, teardown disposes of any live-opened captures
+that the graph still owns.
 The network source's `embedded` capture belongs to the session: every network mix with a
 `source`, `silent-source` or `embedded` input builds and keeps it, read or not, so the leg
 can go back to it after any rebuild. Legs on one device share one capture: on a track both

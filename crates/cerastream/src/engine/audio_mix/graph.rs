@@ -239,7 +239,13 @@ impl CaptureOpen<'_> {
         let mut capture = Capture {
             serial,
             tee,
-            bin: (key != "embedded").then(|| gst::Bin::with_name(&format!("a_cap_{serial}"))),
+            bin: (key != "embedded").then(|| {
+                let bin = gst::Bin::with_name(&format!("a_cap_{serial}"));
+                // Only the mix route owns EOS enrollment, even when an admitted
+                // rebuild adds or removes a source child during teardown.
+                bin.set_suppressed_flags(gst::ElementFlags::SOURCE);
+                bin
+            }),
             branch: None,
             device_since: Arc::default(),
         };

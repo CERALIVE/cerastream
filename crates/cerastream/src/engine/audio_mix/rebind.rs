@@ -335,8 +335,6 @@ impl Rebind {
         let Some(_opening) = self.mix.fence.open() else {
             return Err(invalid("audio-mix-inactive"));
         };
-        #[cfg(test)]
-        self.mix.reach("opening-capture");
         let capture = self
             .mix
             .open_live(&self.pipeline, &self.key, &self.registry)?;
@@ -546,7 +544,11 @@ impl ProgramAudioMix {
             factory: &self.factory,
         };
         open.capture(key, serial, registry, false)
-            .and_then(|capture| graph::start(pipeline, capture))
+            .and_then(|capture| {
+                #[cfg(test)]
+                self.reach("starting-capture");
+                graph::start(pipeline, capture)
+            })
             .map_err(|error| match error {
                 EngineError::Internal(_) if key != AUDIO_SILENCE_INPUT_ID => {
                     audio_device_unavailable(self.backend, key)

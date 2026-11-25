@@ -25,6 +25,7 @@ also_on_pipewire!(
     audio_mix_rebind_of_a_lone_silent_source_keeps_the_program_clock,
     audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in,
     audio_mix_failed_open_takes_out_only_what_it_added,
+    audio_mix_failed_start_takes_out_only_what_it_added,
     audio_mix_mic_recovery_at_every_step_of_a_rebind_keeps_the_mic,
     audio_mix_failed_open_queued_at_every_step_keeps_the_first_rebind,
     audio_mix_rebind_behind_a_full_leg_queue_is_refused_by_its_own_token,
@@ -49,7 +50,11 @@ fn heard(live: &Live, frequency: f64, what: &str) {
 }
 
 /// What the actuator does when this card drops and comes back.
-fn recover(branch: &mut ProgramAudioBranch, registry: &std::sync::Mutex<DeviceRegistry>, id: &str) {
+fn recover(
+    branch: &parking_lot::Mutex<ProgramAudioBranch>,
+    registry: &std::sync::Mutex<DeviceRegistry>,
+    id: &str,
+) {
     let selection = format!("hw:CARD={id}");
     for present in [false, true] {
         let mut registry = registry.lock().unwrap();
@@ -60,9 +65,10 @@ fn recover(branch: &mut ProgramAudioBranch, registry: &std::sync::Mutex<DeviceRe
             registry.observe_removed(&selection, now);
         }
         registry.flush(now);
-        branch.observed_healthy(&registry);
+        // Match the actuator's registry -> branch order.
+        branch.lock().observed_healthy(&registry);
     }
-    branch.rebuild().unwrap();
+    branch.lock().rebuild().unwrap();
 }
 
 /// Recovers the mic of `live` when called.
@@ -73,7 +79,7 @@ fn mic_recovery(live: &Live) -> impl Fn() + Send + Sync + 'static {
         .find(|(_, branch)| branch.lock().device() == "hw:CARD=B")
         .unwrap();
     let registry = live.h.engine.device_registry();
-    move || recover(&mut mic.lock(), &registry, "B")
+    move || recover(&mic, &registry, "B")
 }
 
 /// Re-binds the Source leg as another client, on a thread of its own.
@@ -172,44 +178,68 @@ async fn audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in() {
 /// another part of the engine adds an element of its own.
 #[tokio::test]
 async fn audio_mix_failed_open_takes_out_only_what_it_added() {
-    for device in ["hw:CARD=D", "hw:CARD=E"] {
-        let live = playing();
-        let one = live.h.encoder_input(1);
-        let recovery = mic_recovery(&live);
-        let count = || live.h.pipeline.iterate_recurse().into_iter().count();
-        let before = count();
-        let (opening, let_open) = live.h.mix.hold_at("opening-capture");
-        let mut request = Box::pin(live.rebind("source", device));
-        assert!(!poll_once(request.as_mut()));
-        reached(opening).await;
-        // A rejected candidate need not reach the program to race another owner.
-        recovery();
-        let foreign = gst::ElementFactory::make("identity")
-            .name("foreign")
-            .build()
-            .unwrap();
-        live.h.pipeline.add(&foreign).unwrap();
-        drop(let_open);
-        let error = request.await.unwrap_err();
-        assert!(
-            refused_with(&error, "audio-device-unavailable"),
-            "{device}: {error:?}"
-        );
-        assert!(
-            live.h.pipeline.by_name("foreign").is_some(),
-            "{device}: the failed open took out what others added"
-        );
-        assert_eq!(count(), before + 1, "{device}: elements");
-        assert_eq!(live.bound("source").await, "hw:CARD=A", "{device}");
-        let mut capturing = live.h.capturing();
-        capturing.retain(|name| !name.starts_with("test_A_") && !name.starts_with("test_B_"));
-        assert_eq!(capturing, Vec::<String>::new(), "{device}: still open");
-        assert_eq!((live.h.captures("A"), live.h.captures("B")), (1, 1));
-        let now = live.h.running_ns();
-        let mic = encoder_window(&one, now + 300_000_000, now + 1_300_000_000);
-        assert!(tone_db(&mic, 1000.0) > -30.0, "{device}: the mic went");
-        assert!(tone_db(&mic, 440.0) > -30.0, "{device}: Source went");
-    }
+    failed_attempt_takes_out_only_what_it_added("D").await;
+}
+
+#[tokio::test]
+async fn audio_mix_failed_start_takes_out_only_what_it_added() {
+    failed_attempt_takes_out_only_what_it_added("E").await;
+}
+
+async fn failed_attempt_takes_out_only_what_it_added(card: &str) {
+    let device = format!("hw:CARD={card}");
+    // ALSA E fails at program-bin startup; PipeWire E fails starting the
+    // separate capture bridge while building the detached program bin.
+    let published = card == "E" && !on_pipewire();
+    let live = playing();
+    let one = live.h.encoder_input(1);
+    let recovery = mic_recovery(&live);
+    let count = || live.h.pipeline.iterate_recurse().into_iter().count();
+    let before = count();
+    let (opening, let_open) = if published {
+        live.h.mix.hold_at("starting-capture")
+    } else {
+        let (entered, opening) = tokio::sync::oneshot::channel();
+        let (let_open, held) = mpsc::channel();
+        live.h.on_source_open(card, move || {
+            entered.send(()).unwrap();
+            let _ = held.recv();
+        });
+        (opening, let_open)
+    };
+    let mut request = Box::pin(live.rebind("source", &device));
+    assert!(!poll_once(request.as_mut()));
+    reached(opening).await;
+    assert_eq!(live.h.pipeline.by_name("a_cap_2").is_some(), published);
+    recovery();
+    let foreign = gst::ElementFactory::make("identity")
+        .name("foreign")
+        .build()
+        .unwrap();
+    live.h.pipeline.add(&foreign).unwrap();
+    eprintln!(
+        "{device}: foreign element added during open (program capture published={published})"
+    );
+    drop(let_open);
+    let error = request.await.unwrap_err();
+    assert!(
+        refused_with(&error, "audio-device-unavailable"),
+        "{device}: {error:?}"
+    );
+    assert!(
+        live.h.pipeline.by_name("foreign").as_ref() == Some(&foreign),
+        "{device}: the failed open took out what others added"
+    );
+    assert_eq!(count(), before + 1, "{device}: elements");
+    assert_eq!(live.bound("source").await, "hw:CARD=A", "{device}");
+    let mut capturing = live.h.capturing();
+    capturing.retain(|name| !name.starts_with("test_A_") && !name.starts_with("test_B_"));
+    assert_eq!(capturing, Vec::<String>::new(), "{device}: still open");
+    assert_eq!((live.h.captures("A"), live.h.captures("B")), (1, 1));
+    let now = live.h.running_ns();
+    let mic = encoder_window(&one, now + 300_000_000, now + 1_300_000_000);
+    assert!(tone_db(&mic, 1000.0) > -30.0, "{device}: the mic went");
+    assert!(tone_db(&mic, 440.0) > -30.0, "{device}: Source went");
 }
 
 #[tokio::test]
