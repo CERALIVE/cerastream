@@ -30,11 +30,14 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     /// sidecar running concurrently. This changes no lease state and performs no
     /// device open or close.
     pub fn set_concurrent_streaming(&mut self, active: bool, now: Instant) {
-        self.concurrent_streaming = active;
+        let was_active = std::mem::replace(&mut self.concurrent_streaming, active);
         if active {
             self.arm_streaming_deadline(now);
         } else {
             self.streaming_deadline = None;
+            if was_active {
+                self.emit_lease_unavailable(None);
+            }
         }
     }
 

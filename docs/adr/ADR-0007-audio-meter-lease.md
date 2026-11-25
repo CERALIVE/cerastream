@@ -778,7 +778,13 @@ running engine advertises `audio-idle-input-meters`.
   no barrier and changes nothing. A session with no single-preference host to carry its
   program-tail levels (it began under targets, which may be cleared meanwhile, or without
   a sidecar) publishes them directly while it plays, and a mix publishes its own
-  per-input levels as before. Every state is published again on release.
+  per-input levels as before. While a retained PipeWire host reports the playing
+  program, an idle sidecar error or loss of delivery can still park or release the
+  capture, but cannot publish an idle unavailable marker or replace the program
+  snapshot. The program's own two-second delivery watchdog still reports a real
+  stall. Stop or replacement ends that reporting ownership and invalidates its
+  snapshot even if the sidecar is already parked. Every target state is published
+  again on release.
 - **The top-level fields mirror the FIRST target**, the client's main input: its own
   level under its own identity, or `unavailable` mapped from its state (`busy` to
   `device_busy`, `stale` to `handoff`, the rest to `no_device`). `reason` therefore

@@ -364,7 +364,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
                     }
                     LeaseAction::ParkUnavailable => {
                         self.release_parked_handle();
-                        self.emit_unavailable();
+                        self.emit_lease_unavailable(None);
                     }
                     LeaseAction::ReleaseSidecar { .. } | LeaseAction::StartStreaming { .. } => {}
                 }
@@ -406,9 +406,10 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     fn set_owner(&mut self, source: MeterSource, now: Instant) {
         self.owner = owner_of(source);
         match self.owner {
-            None => self.emit_unavailable(),
+            None => self.emit_lease_unavailable(None),
             // The streaming leg is on the clock from the moment it takes the meter.
             Some(MeterOwner::Streaming) => self.arm_streaming_deadline(now),
+            Some(MeterOwner::Sidecar) if self.concurrent_streaming => {}
             Some(MeterOwner::Sidecar) => self.streaming_deadline = None,
         }
     }

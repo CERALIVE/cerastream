@@ -173,8 +173,8 @@ impl Engine {
     /// before teardown, and reacquire once teardown has run (`audio_meter_stream_released`,
     /// which an ordinary stop calls whether or not the pipeline reached NULL).
     pub(super) fn audio_meter_stream_stopping(&self) {
-        let events = self.audio_meter.lock().stream_stopping(Instant::now());
-        for event in events {
+        let mut meter = self.audio_meter.lock();
+        for event in meter.stream_stopping(Instant::now()) {
             self.publish(event);
         }
     }
@@ -210,9 +210,7 @@ pub(super) fn release_stream_meter(
 ) {
     let mut meter = meter.lock();
     meter.set_streaming_device(None);
-    let events = meter.stream_released(Instant::now());
-    drop(meter);
-    for event in events {
+    for event in meter.stream_released(Instant::now()) {
         if let Some(bus) = bus.get() {
             bus.publish(event);
         }

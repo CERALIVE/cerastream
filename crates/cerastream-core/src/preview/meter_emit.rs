@@ -18,14 +18,16 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     /// Report missing sidecar delivery without surrendering a still-valid shared
     /// capture handle. Fresh samples recover normally; program-tail ownership wins.
     pub fn note_sidecar_unavailable(&mut self) {
-        if !self.concurrent_streaming {
-            self.emit_unavailable_reason(UnavailableReason::NoDevice);
-        }
+        self.emit_lease_unavailable(Some(UnavailableReason::NoDevice));
     }
 
-    pub(super) fn emit_unavailable(&mut self) {
-        let reason = self
-            .fail_reason
+    pub(super) fn emit_lease_unavailable(&mut self, reason: Option<UnavailableReason>) {
+        // The shared sidecar still releases and parks, but does not own the report.
+        if self.concurrent_streaming {
+            return;
+        }
+        let reason = reason
+            .or(self.fail_reason)
             .unwrap_or_else(|| self.unavailable_reason());
         self.emit_unavailable_reason(reason);
     }

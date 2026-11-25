@@ -221,3 +221,76 @@ fn a_parked_preference_that_never_released_refuses_the_next_start_too() {
         }
     }
 }
+
+#[tokio::test]
+async fn non_mix_meter_bridge_keeps_program_hydration_when_the_idle_sidecar_errors() {
+    use crate::engine::{Config, Engine, HardwareKind, PROGRAM_LEVEL_ELEMENT};
+    use cerastream_ipc::{engine::EngineControl, EventBus};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    use super::super::super::{AudioMeterHost, CaptureRoute, Live, MeterTarget};
+
+    gst::init().expect("GStreamer");
+    let mut factory = ScriptedFactory {
+        tone: Tone::default(),
+        release: |pipeline| {
+            pipeline.set_state(gst::State::Null).expect("NULL");
+            let (tx, rx) = channel();
+            tx.send(true).expect("release receiver");
+            rx
+        },
+    };
+    let backend = AudioBackend::Pipewire;
+    let sidecar = factory
+        .open(backend, USB)
+        .unwrap_or_else(|_| panic!("synthetic sidecar must open"));
+    let sidecar_bus = sidecar.pipeline().bus().expect("sidecar bus");
+    let timeout = gst::ClockTime::from_seconds(2);
+    let tone_level = sidecar_bus
+        .timed_pop_filtered(timeout, &[gst::MessageType::Element])
+        .expect("synthetic tone level");
+    let reading = tone_level.structure().expect("level payload");
+    let level = AudioLevel::from_structure(reading).expect("valid tone reading");
+    let tap = gst::ElementFactory::make("level")
+        .name(PROGRAM_LEVEL_ELEMENT)
+        .build()
+        .expect("program level tap");
+    let message = gst::message::Element::builder(reading.to_owned());
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let bus = EventBus::new();
+    let mut subscriber = bus.subscribe();
+    engine.set_bus(bus);
+    {
+        let mut meter = engine.audio_meter.lock();
+        meter.reconfigure_backend(backend);
+        meter.live = Some(Live {
+            host: AudioMeterHost::new(sidecar, None),
+            route: CaptureRoute::new(backend, &MeterTarget::opaque(USB.to_owned())),
+            owning_since: None,
+        });
+        let now = Instant::now();
+        meter
+            .begin_stream(&MeterMode::ProgramAudio, backend, now)
+            .expect("compatible launch");
+        meter.confirm_stream(true, now);
+        // Keep the legacy host; this target cannot realize a capture on the workstation.
+        meter.set_targets(&[target("net", "embedded")]);
+    }
+
+    let levels = &engine.streaming_levels;
+    levels.note_message(&message.src(&tap).build());
+    engine.audio_meter_tick();
+    let program = Event::audio_level(WireOwner::Streaming, None, &level.rms_db, &level.peak_db);
+    assert_eq!(subscriber.try_recv().unwrap().params, program);
+
+    sidecar_bus
+        .post(gst::message::Error::builder(gst::ResourceError::Read, "idle capture failed").build())
+        .expect("post idle sidecar error");
+    engine.audio_meter_tick();
+
+    assert_eq!(
+        (subscriber.try_recv(), engine.audio_meter_snapshot().await),
+        (Err(TryRecvError::Empty), Some(program)),
+        "existing and fresh subscribers must not see the idle error as a program gap"
+    );
+}

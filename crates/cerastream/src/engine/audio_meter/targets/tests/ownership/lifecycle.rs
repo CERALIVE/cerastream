@@ -1,4 +1,5 @@
 use super::*;
+use cerastream_ipc::events::MeterUnavailableReason;
 
 const ALIAS: &str = "plughw:CARD=DJIPocket3,DEV=0";
 
@@ -104,10 +105,16 @@ fn a_parked_preference_releases_only_on_positive_ack_while_program_levels_contin
         rig.refresh_dji(NEW);
         rig.meter.set_targets(&[target("mic", CARD)]);
         rig.tick(2);
-        assert_program_level(&mut rig);
+        let program = assert_program_level(&mut rig);
 
         rig.meter.factory.device_error.set(true);
-        rig.tick(3);
+        let parking = rig.tick(1);
+        assert_eq!(
+            (parking, rig.meter.snapshot()),
+            (vec![], Some(program)),
+            "idle parking must not publish or hydrate over the last program sample"
+        );
+        rig.tick(2);
         assert!(rig.first_held.get(), "parking and timeout are not release");
         rig.assert_routes(&[(PW, OLD)]);
         assert_program_level(&mut rig);
@@ -128,17 +135,60 @@ fn a_parked_preference_releases_only_on_positive_ack_while_program_levels_contin
             rig.assert_routes(&[(PW, OLD)]);
         }
         assert_program_level(&mut rig);
+
+        let now = rig.clock.now();
+        let unavailable = Event::audio_level_unavailable(MeterUnavailableReason::NoDevice);
+        assert_eq!(
+            rig.meter.stream_stopping(now).as_slice(),
+            std::slice::from_ref(&unavailable)
+        );
+        assert_eq!(rig.meter.snapshot(), Some(unavailable));
+        rig.meter.stream_released(now);
+        assert_eq!(
+            rig.meter.snapshot(),
+            None,
+            "do not hydrate the ended program"
+        );
+        if reply == Some(true) {
+            let idle = rig.tick(1);
+            expect_states(&idle, &[("mic", MeterInputState::Level)]);
+            assert_eq!(inputs(last_targets_event(&idle)), ["mic"]);
+        }
     }
 }
 
-fn assert_program_level(rig: &mut Rig) {
+#[test]
+fn a_shared_program_stall_reports_no_device_even_when_the_idle_sidecar_delivers() {
+    let (mut rig, _ack) = Rig::new();
+    rig.tick(2);
+    rig.meter
+        .begin_stream(&MeterMode::Device(CARD.to_owned()), PW, rig.clock.now())
+        .expect("PipeWire program shares with the preference");
+    rig.meter.confirm_stream(true, rig.clock.now());
+    let program = assert_program_level(&mut rig);
+
+    // A 200 ms tick from the sample through 1.8 s; the next tick is exactly 2 s.
+    assert_eq!(rig.tick(10), []);
+    assert_eq!(rig.meter.snapshot(), Some(program));
+    let unavailable = Event::audio_level_unavailable(MeterUnavailableReason::NoDevice);
+    assert_eq!(
+        rig.tick(1).as_slice(),
+        std::slice::from_ref(&unavailable),
+        "program watchdog expiry"
+    );
+    assert_eq!(rig.meter.snapshot(), Some(unavailable));
+    assert_program_level(&mut rig);
+}
+
+fn assert_program_level(rig: &mut Rig) -> Event {
     let expected = Event::audio_level(WireOwner::Streaming, None, &[-32.0], &[-19.0]);
     let events = rig.meter.note_streaming_level(
         AudioLevel::new(0, vec![-32.0], vec![-19.0]),
         rig.clock.now(),
     );
     assert_eq!(events.as_slice(), std::slice::from_ref(&expected));
-    assert_eq!(rig.meter.snapshot(), Some(expected));
+    assert_eq!(rig.meter.snapshot().as_ref(), Some(&expected));
+    expected
 }
 
 #[test]
