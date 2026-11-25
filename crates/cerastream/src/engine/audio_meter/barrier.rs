@@ -8,15 +8,20 @@
 //! take a card, a launch races its own meter, which is exactly the
 //! `audio-device-unavailable` the board saw. The return leg is that race mirrored: the
 //! program is still CLOSING the handle rather than opening it. So the claim spans the
-//! whole session, from the first release to the positively-acked final one, and names
-//! no card: a mix opens inputs the launch does not name, and a running program reopens
-//! a card that came back.
+//! whole session, from the first release until the engine reports the teardown finished,
+//! and names no card: a mix opens inputs the launch does not name, and a running program
+//! reopens a card that came back.
+//!
+//! That report is not always a verified release. Retirement reports only after the
+//! pipeline verifiably reached NULL; an ordinary stop, a failed graph build and a failed
+//! start without an attempt id report without that check.
 
 use std::time::{Duration, Instant};
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::StartFailure;
 
+use super::mode::MeterMode;
 use super::{AudioMeter, SidecarFactory};
 
 /// Backstop on a launch. The engine resolves every start it begins, so this only
@@ -32,31 +37,61 @@ pub(super) const LAUNCH_BARRIER_MAX: Duration = Duration::from_secs(30);
 /// transition).
 const TEARDOWN_BARRIER_MAX: Duration = Duration::from_secs(30);
 
-/// A lease-taking session in flight, from its launch until teardown released the
-/// device. The engine resolves a launch and a teardown POSITIVELY (`confirm_stream`,
-/// `stream_released`); the expiry is the liveness backstop for a caller that dies
-/// mid-launch or mid-stop (ADR-0007 §5.2).
+/// What a launch fixed about its program, until the engine reports it gone. The meter's
+/// backend, the registry and the configuration may all change meanwhile, and none of
+/// them says what the program holds.
+pub(super) struct Program {
+    pub(super) mode: MeterMode,
+    /// What the program opens its cards through, which the meter may no longer use.
+    backend: AudioBackend,
+    /// `None` for a program without audio, and once a backstop expired.
+    barrier: Option<Barrier>,
+}
+
+impl Program {
+    pub(super) const fn new(mode: MeterMode, backend: AudioBackend) -> Self {
+        Self {
+            mode,
+            backend,
+            barrier: None,
+        }
+    }
+}
+
+/// The barrier of a lease-taking program, up until the engine resolves its launch
+/// (`confirm_stream`) as failed or its teardown (`stream_released`) as finished. The
+/// expiry is the liveness backstop for a caller that dies mid-launch or mid-stop
+/// (ADR-0007 §5.2).
 #[derive(Clone, Copy)]
 pub(super) struct Barrier {
     /// `None` while the program plays: it demonstrably owns its cards, so only a stop
     /// may end that.
     expires_at: Option<Instant>,
-    /// Recorded at launch: a backend change does not move the cards a program holds.
-    alsa_program: bool,
 }
 
 impl<F: SidecarFactory> AudioMeter<F> {
+    pub(super) fn barrier(&self) -> Option<Barrier> {
+        self.program.as_ref().and_then(|program| program.barrier)
+    }
+
+    fn set_barrier(&mut self, barrier: Option<Barrier>) {
+        if let Some(program) = self.program.as_mut() {
+            program.barrier = barrier;
+        }
+    }
+
     /// Whether the program in flight bars every capture through `backend`: ALSA never
     /// shares a capture handle, and an ALSA program cannot open a card a PipeWire node
     /// is holding.
-    pub(super) fn barred(&self, backend: AudioBackend) -> bool {
-        self.barrier
-            .is_some_and(|barrier| barrier.alsa_program || matches!(backend, AudioBackend::Alsa))
+    pub(in crate::engine) fn barred(&self, backend: AudioBackend) -> bool {
+        self.program.as_ref().is_some_and(|program| {
+            program.barrier.is_some() && [program.backend, backend].contains(&AudioBackend::Alsa)
+        })
     }
 
     /// A program is past its launch and not yet stopping.
     pub(super) fn program_is_playing(&self) -> bool {
-        self.barrier
+        self.barrier()
             .is_some_and(|barrier| barrier.expires_at.is_none())
     }
 
@@ -74,15 +109,20 @@ impl<F: SidecarFactory> AudioMeter<F> {
     }
 
     /// A lease-taking launch begins: hold every capture that cannot share its card
-    /// off the device until teardown completes. A live, removed or quarantined one
-    /// each gets its bounded release; `Err` is the typed `audio.device_busy` when any
-    /// could not be confirmed, since a mix may open a card the mode does not name.
+    /// off the device until the engine reports the program gone. A live, removed or
+    /// quarantined one each gets its bounded release; `Err` is the typed
+    /// `audio.device_busy` when any could not be confirmed, since a mix may open a card
+    /// the mode does not name.
     pub(super) fn raise_barrier(&mut self, now: Instant) -> Result<(), &'static str> {
-        self.barrier = Some(Barrier {
+        self.set_barrier(Some(Barrier {
             expires_at: Some(now + LAUNCH_BARRIER_MAX),
-            alsa_program: self.uses_exclusive_lease(),
-        });
+        }));
         self.release_barred_captures(now);
+        // The lease hands an ALSA sidecar over itself. A PipeWire one has no lease, and an
+        // ALSA program bars it too when the backend changed before the launch got here.
+        if !self.uses_exclusive_lease() {
+            self.release_barred_live(now);
+        }
         if !self.barred_release_outstanding() {
             return Ok(());
         }
@@ -90,55 +130,47 @@ impl<F: SidecarFactory> AudioMeter<F> {
         Err(StartFailure::DeviceBusy.as_str())
     }
 
-    /// The launch resolved: a program now playing keeps the barrier for its whole
-    /// session; a failed one returns every card to the idle meter.
-    pub(super) fn confirm_barrier(&mut self, started: bool, now: Instant) {
-        if !started {
-            self.lower_barrier();
-            return;
-        }
-        let lapsed = self.barrier.is_none();
-        self.advance_barrier(None);
+    /// The program now plays and keeps the barrier for its whole session.
+    pub(super) fn confirm_barrier(&mut self, now: Instant) {
+        let lapsed = self.barrier().is_none();
+        self.set_barrier(Some(Barrier { expires_at: None }));
         if lapsed {
             // The launch outlived its backstop and captures opened under it. The program
             // is already playing, so nothing can be refused: a release that is not
             // confirmed stays quarantined.
             self.release_barred_captures(now);
-            if self.barred(self.backend) {
-                if let Some(live) = self.live.take() {
-                    self.retire_closing(live, now);
-                }
-            }
+            self.release_barred_live(now);
         }
     }
 
     pub(super) fn barrier_teardown(&mut self, now: Instant) {
-        self.advance_barrier(Some(now + TEARDOWN_BARRIER_MAX));
+        self.set_barrier(Some(Barrier {
+            expires_at: Some(now + TEARDOWN_BARRIER_MAX),
+        }));
     }
 
-    fn advance_barrier(&mut self, expires_at: Option<Instant>) {
-        let alsa_program = self
-            .barrier
-            .map_or(self.uses_exclusive_lease(), |barrier| barrier.alsa_program);
-        self.barrier = Some(Barrier {
-            expires_at,
-            alsa_program,
-        });
-    }
-
-    /// Teardown released the device (or the launch failed): captures re-acquire on
-    /// the next tick and every state is published again.
+    /// The start was refused or a backstop lapsed: captures re-acquire on the next tick
+    /// and every state is published again. A program that is gone takes its barrier along.
     pub(super) fn lower_barrier(&mut self) {
-        self.barrier = None;
+        self.set_barrier(None);
         self.targets.forget_published();
     }
 
     pub(super) fn expire_barrier(&mut self, now: Instant) {
         if self
-            .barrier
+            .barrier()
             .is_some_and(|barrier| barrier.expires_at.is_some_and(|at| now >= at))
         {
             self.lower_barrier();
+        }
+    }
+
+    /// Give the single-preference sidecar its bounded release if the program bars it.
+    fn release_barred_live(&mut self, now: Instant) {
+        if self.barred(self.backend) {
+            if let Some(live) = self.live.take() {
+                self.retire_closing(live, now);
+            }
         }
     }
 }

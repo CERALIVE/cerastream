@@ -7,10 +7,10 @@
 //!
 //! A capture that cannot share its card with the program (an ALSA capture, or any
 //! capture under an ALSA program) is released at the launch barrier and re-acquired
-//! only after teardown completed; a PipeWire capture under a PipeWire program keeps
-//! running beside it. While a lease-taking session is in flight the program owns the
-//! `audio-level` topic, so no idle state is published; a session without audio opens
-//! no card and changes nothing here.
+//! only once the engine reports the program gone (see [`super::barrier`]); a PipeWire
+//! capture under a PipeWire program keeps running beside it. While a lease-taking
+//! session is in flight the program owns the `audio-level` topic, so no idle state is
+//! published; a session without audio opens no card and changes nothing here.
 
 use std::time::{Duration, Instant};
 
@@ -357,7 +357,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             self.drive_capture(capture, resolved, now);
         }
         self.targets.captures = captures;
-        if self.barrier.is_some() {
+        if self.barrier().is_some() {
             return Vec::new();
         }
         self.publish_targets(now)

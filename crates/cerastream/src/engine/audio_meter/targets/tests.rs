@@ -361,7 +361,11 @@ fn under_pipewire_an_alsa_hdmi_target_is_released_before_start_opens_it() {
     assert_eq!(*held.borrow(), held_set(&[HDMI, USB]));
 
     meter
-        .begin_stream(&MeterMode::Device(HDMI.to_string()), clock.now())
+        .begin_stream(
+            &MeterMode::Device(HDMI.to_string()),
+            AudioBackend::Pipewire,
+            clock.now(),
+        )
         .expect("the barrier releases the HDMI-IN lease");
     // The program's ALSA open of HDMI-IN now finds the card free: no `busy`.
     assert_eq!(
@@ -388,7 +392,7 @@ fn under_pipewire_an_alsa_hdmi_target_is_released_before_start_opens_it() {
     clock.run(&mut meter, &devices, 1);
     assert!(
         held.borrow().contains(HDMI),
-        "re-acquired once teardown completed"
+        "re-acquired once the engine reports the program gone"
     );
     assert_eq!(hdmi_opens(), 2);
 }
@@ -416,7 +420,11 @@ fn under_alsa_the_barrier_releases_every_lease_and_reacquires_none_before_teardo
     assert_eq!(*held.borrow(), held_set(&[USB, MINI]));
 
     meter
-        .begin_stream(&MeterMode::Device(USB.to_string()), clock.now())
+        .begin_stream(
+            &MeterMode::Device(USB.to_string()),
+            AudioBackend::Alsa,
+            clock.now(),
+        )
         .expect("every lease is released");
     assert!(
         held.borrow().is_empty(),
@@ -436,7 +444,7 @@ fn under_alsa_the_barrier_releases_every_lease_and_reacquires_none_before_teardo
         let events = clock.run(&mut meter, &devices, 1);
         assert!(
             held.borrow().is_empty(),
-            "step {step}: no lease re-acquired before teardown completes"
+            "step {step}: no lease re-acquired before the engine reports the program gone"
         );
         assert!(
             events.is_empty(),
@@ -471,7 +479,11 @@ fn a_failed_launch_hands_every_lease_back() {
     clock.run(&mut meter, &devices, 5);
 
     meter
-        .begin_stream(&MeterMode::Device(USB.to_string()), clock.now())
+        .begin_stream(
+            &MeterMode::Device(USB.to_string()),
+            AudioBackend::Alsa,
+            clock.now(),
+        )
         .expect("every lease is released");
     assert!(held.borrow().is_empty());
     meter.confirm_stream(false, clock.now());
@@ -546,7 +558,11 @@ fn a_lease_that_will_not_release_fails_the_start_closed_and_is_retained() {
 
     // The barrier cannot know every card a mix will open, so it fails closed.
     let refusal = meter
-        .begin_stream(&MeterMode::Device(MINI.to_string()), clock.now())
+        .begin_stream(
+            &MeterMode::Device(MINI.to_string()),
+            AudioBackend::Alsa,
+            clock.now(),
+        )
         .unwrap_err();
 
     assert_eq!(refusal, StartFailure::DeviceBusy.as_str());
@@ -851,7 +867,11 @@ fn program_levels_are_published_while_a_targets_session_plays() {
     let level = || AudioLevel::new(0, vec![-20.0, -21.0], vec![-9.0, -10.0]);
 
     meter
-        .begin_stream(&MeterMode::Device(USB.to_string()), clock.now())
+        .begin_stream(
+            &MeterMode::Device(USB.to_string()),
+            AudioBackend::Alsa,
+            clock.now(),
+        )
         .expect("released");
     assert!(
         meter.note_streaming_level(level(), clock.now()).is_empty(),

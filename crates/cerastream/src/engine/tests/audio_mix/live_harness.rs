@@ -26,7 +26,10 @@ impl Live {
         let events = bus.subscribe();
         h.engine.set_bus(bus);
         h.engine
-            .audio_meter_begin_stream(&MeterMode::ProgramAudio)
+            .audio_meter_begin_stream(
+                &MeterMode::ProgramAudio,
+                cerastream_core::config::AudioBackend::Pipewire,
+            )
             .unwrap();
         h.engine.audio_meter_confirm_stream(true);
         let (tx, levels) = mpsc::channel();

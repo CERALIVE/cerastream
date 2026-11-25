@@ -105,7 +105,11 @@ fn start_is_refused_until_null_is_verified(release: Release, holder: Holder) {
     }
 
     for attempt in 0..3 {
-        let refusal = meter.begin_stream(&MeterMode::Device(USB.to_string()), clock.now());
+        let refusal = meter.begin_stream(
+            &MeterMode::Device(USB.to_string()),
+            AudioBackend::Alsa,
+            clock.now(),
+        );
         assert_eq!(
             refusal.err(),
             Some(StartFailure::DeviceBusy.as_str()),
@@ -119,7 +123,11 @@ fn start_is_refused_until_null_is_verified(release: Release, holder: Holder) {
     tone.stop();
     assert!(
         meter
-            .begin_stream(&MeterMode::Device(USB.to_string()), clock.now())
+            .begin_stream(
+                &MeterMode::Device(USB.to_string()),
+                AudioBackend::Alsa,
+                clock.now()
+            )
             .is_ok(),
         "a release verified at NULL no longer refuses"
     );
@@ -200,7 +208,11 @@ fn a_parked_preference_that_never_released_refuses_the_next_start_too() {
         for attempt in 0..3 {
             assert_eq!(
                 meter
-                    .begin_stream(&MeterMode::Device(device.to_string()), clock.now())
+                    .begin_stream(
+                        &MeterMode::Device(device.to_string()),
+                        AudioBackend::Alsa,
+                        clock.now()
+                    )
                     .err(),
                 Some(StartFailure::DeviceBusy.as_str()),
                 "{device}: start {attempt}"

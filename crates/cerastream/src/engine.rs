@@ -751,6 +751,8 @@ pub struct Engine {
     #[cfg(test)]
     start_validation_barrier: Mutex<Option<lifecycle_jobs::StartBarrier>>,
     #[cfg(test)]
+    start_meter_barrier: Mutex<Option<lifecycle_jobs::StartBarrier>>,
+    #[cfg(test)]
     start_commit_barrier: Mutex<Option<lifecycle_jobs::StartBarrier>>,
     known_good: Mutex<change_policy::KnownGood>,
     /// Per-phase deadlines the config-change transaction runs under. Production
@@ -836,6 +838,8 @@ impl Engine {
             lifecycle_jobs: Arc::new(lifecycle_jobs::LifecycleJobs::default()),
             #[cfg(test)]
             start_validation_barrier: Mutex::new(None),
+            #[cfg(test)]
+            start_meter_barrier: Mutex::new(None),
             #[cfg(test)]
             start_commit_barrier: Mutex::new(None),
             known_good: Mutex::new(change_policy::KnownGood::default()),

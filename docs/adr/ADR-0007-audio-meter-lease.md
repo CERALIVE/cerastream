@@ -27,8 +27,9 @@ identically on both arms.
 [`ADR-0010`](ADR-0010-pipewire-capture.md) §1.1 and is not restated here** — one
 table, one place to edit. Read it before changing anything below; a rule this ADR
 states unconditionally may be an ALSA-only rule there. In summary: §1-§4, §5's
-transient lease timers, §5.2's whole-launch card reservation, §5.3's one-handle
-lease around an opaque PCM, §6's generation fence and §9's FSM table tests are
+transient lease timers, §5.2's whole-launch claim (since §14 a session barrier, which
+under a PipeWire program still bars ALSA-backend captures), §5.3's one-handle lease
+around an opaque PCM, §6's generation fence and §9's FSM table tests are
 **exclusivity-only** (bypassed on PipeWire, still enforced on ALSA); §5's honest
 hotplug terminal, §5.1's parking close/reopen and single unfiltered bus drain,
 §5.3's device vocabulary and typed absence, §7's `audio.mode` truth, §8's event
@@ -150,6 +151,8 @@ handle.**
 - **Return (`Restoring → Reacquiring`)** is symmetric: it requires
   `StreamingReleaseAck` (streaming reached NULL, handle closed) **before** the
   sidecar is told to reopen — the no-double-open invariant (§5).
+  The shipped engine sends it once the program's teardown has run: retirement verifies
+  NULL first, an ordinary stop does not (§14).
 - **Re-entry to `IdleMeter`** happens on **one** input only:
   `SidecarOwnershipConfirmed` in `Reacquiring` (a fresh ack that the sidecar holds,
   or has reacquired, the handle). There is **no bare revert** to `IdleMeter` from
@@ -275,7 +278,8 @@ own meter.
 **Decision: a stream launch RESERVES the ALSA card it will open, for the whole
 launch, and the idle meter treats a reserved card as ineligible.** (Amended
 2026-11-24, §14: the claim now covers every card for the whole session. What follows
-holds with the barrier in the reservation's place.) The reservation
+holds with the barrier in the reservation's place, and §14 says which reports of a
+failed launch or a finished teardown verify a release.) The reservation
 is taken *before* the release, on every path including the one where the meter holds
 no sidecar at all (a bare release is a no-op there, and the next reconcile was free
 to claim the card). A reserved card is not a §10 candidate, is never opened by the
@@ -312,7 +316,7 @@ other addresses as `Opaque(String)`. The original device string is always passed
 `alsasrc` unchanged. Card targets retain registry-based preference, hotplug, and
 identity matching. An explicitly selected opaque target is injected into the meter's
 candidate set independently of the registry, so unrelated card add/remove events
-cannot park or replace it. Lease and reservation equality for cards uses `card_id`;
+cannot park or replace it. Target equality for cards uses `card_id`;
 opaque equality uses the complete trimmed PCM string.
 
 Start validation remains fail-closed: an absent opaque PCM returns the existing
@@ -722,8 +726,9 @@ running engine advertises `audio-idle-input-meters`.
   already removed and one whose earlier release is still quarantined. An unconfirmed
   release fails the start with `audio.device_busy`, because the barrier cannot know
   every card a mix opens; a release that is never confirmed refuses every lease-taking
-  start until it is. Under an ALSA engine this covers §10-§13's own sidecar too,
-  whichever card it is on, also when its host is parked, where §4 takes no release step.
+  start until it is. A barred §10-§13 sidecar is covered too, whichever card it is on,
+  also when its host is parked, where §4 takes no release step: an ALSA one through the
+  lease, a PipeWire one under an ALSA program by its own bounded release.
   A release that reports failure, or whose worker is lost, is not an acknowledgement: it
   stays fenced until the pipeline and every element in it are verified at NULL, and each
   later attempt retries it.
@@ -734,11 +739,28 @@ running engine advertises `audio-idle-input-meters`.
   capture is opened or reopened: not a target (kept, replaced, or set mid-session), not
   §10-§13's sidecar (selected anew when the targets are cleared, replugged, re-armed or
   parked), and not by the lease's own `Acquiring` and `Restoring` timers, which the
-  engine resolves instead, also in the teardown of a cancelled launch. What the program
-  holds is recorded at its launch, so a backend change does not lift it. The 30 s
+  engine resolves instead, also in the teardown of a cancelled launch. The 30 s
   backstops (launch, teardown) bound a caller that dies mid-transition; a launch that
   outlives its backstop gives every barred capture that reopened its bounded release when
-  it plays. A PipeWire capture under a PipeWire program keeps running beside the program.
+  it plays. One that is cancelled instead raises the barrier again for its teardown: no
+  barred capture opens, and one that reopened meanwhile stays open. A PipeWire capture
+  under a PipeWire program keeps running beside the program.
+- **The launch fixes what the barrier knows.** `begin_stream` receives the §7 row and the
+  backend the start resolved for its own graph, and the meter keeps both until the engine
+  reports the program gone. `reload-config` may move the meter to another backend before
+  the launch reaches it, during the launch, in an ordinary stop's teardown or after a
+  backstop lapsed: none of that changes what is barred, whether the program is metered or
+  which device its levels belong to (the live registry names that device). The barrier
+  records no card and no session id: a program may open any card, and the engine admits
+  one program at a time. The registry is re-enumerated under the new backend, as before
+  this change.
+- **The end of a program is reported, not always verified.** Retirement (a cancelled or
+  failed start attempt, its stop, `change-config` and internal transitions) calls
+  `stream_released` only after the pipeline verifiably reached NULL; a retirement that
+  fails leaves the barrier to its backstop. An ordinary stop calls it once its teardown
+  has run, whether or not the pipeline reached NULL, and a failed graph build or a failed
+  start without an attempt id lowers the barrier without that check. There a capture may
+  try a card the program still holds; an ALSA open then fails closed (a target: `busy`).
 - **The program owns the topic while a lease-taking session is in flight.** No idle
   state is published from launch to release; a session without audio (§7 `none`) raises
   no barrier and changes nothing. A session with no single-preference host to carry its

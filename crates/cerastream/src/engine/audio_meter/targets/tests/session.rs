@@ -1,7 +1,7 @@
 //! While a program is in flight no meter capture opens a card it may need, whichever
 //! path would open it (ADR-0007 section 14). A competing event is injected at every
 //! engine step of a start, a session and a stop, before and after that step's own call,
-//! and the meter must recover once the program released.
+//! and the meter must recover once the engine reports the program gone.
 use super::lease::SlowReleaseFactory;
 use super::*;
 
@@ -95,17 +95,39 @@ impl Rig {
         }
     }
 
+    /// Tick until a launch or teardown begun now has outlived its backstop.
+    fn run_past_the_backstop(&mut self) {
+        let begun = self.now();
+        while self.now() < begun + BACKSTOP {
+            self.tick();
+        }
+    }
+
     /// Every open that takes a card from the program: any capture beside an ALSA
-    /// program, an ALSA capture beside any program.
+    /// program, an ALSA capture beside any program. Only an ALSA sidecar is ever reopened.
     fn opens(&self) -> usize {
         let routes = self.routes.borrow();
-        match self.program {
-            AudioBackend::Alsa => routes.len() + self.reopens.get(),
+        let built = match self.program {
+            AudioBackend::Alsa => routes.len(),
             AudioBackend::Pipewire => routes
                 .iter()
                 .filter(|(backend, _)| *backend == AudioBackend::Alsa)
                 .count(),
-        }
+        };
+        built + self.reopens.get()
+    }
+
+    /// Every capture that takes a card from the program, by the same rule.
+    fn held_from_the_program(&self) -> Vec<String> {
+        let targets = self.meter.targets.captures.iter();
+        self.meter
+            .live
+            .iter()
+            .chain(targets.filter_map(|capture| capture.live.as_ref()))
+            .filter(|live| [self.program, live.backend].contains(&AudioBackend::Alsa))
+            .filter(|live| live.host.holds_device())
+            .map(|live| live.device.clone())
+            .collect()
     }
 
     fn holds_a_card(&self) -> bool {
@@ -126,6 +148,11 @@ impl Rig {
             "{context:?}: opened under the program: {:?}",
             self.routes.borrow().last()
         );
+        assert_eq!(
+            self.held_from_the_program(),
+            [""; 0],
+            "{context:?}: held under the program"
+        );
         if self.program == AudioBackend::Alsa {
             assert!(
                 !self.holds_a_card(),
@@ -140,7 +167,7 @@ impl Rig {
         match call {
             Call::Start => {
                 self.meter
-                    .begin_stream(row, now)
+                    .begin_stream(row, self.program, now)
                     .expect("every capture is released");
                 self.take_off();
             }
@@ -243,14 +270,11 @@ fn to_alsa(rig: &mut Rig) {
 
 /// Run `calls` once per row and injection point, applying `competitor` on consecutive
 /// steps from that point.
-fn compete_from(from: u32, setup: fn() -> Rig, calls: &[(u32, Call)], competitor: &[fn(&mut Rig)]) {
+fn compete_in(calls: &[(u32, Call)], setup: fn() -> Rig, competitor: &[fn(&mut Rig)]) {
     let last = calls.last().expect("a flight").0;
     for (name, row) in rows() {
-        for at in from..=last + 2 {
+        for at in 0..=last + 2 {
             for before in [true, false] {
-                if (at, before) == (from, true) && from > 0 {
-                    continue;
-                }
                 let mut rig = setup();
                 for step in 0..=last + RECOVERY {
                     let context = (name, at, before, step);
@@ -283,7 +307,7 @@ fn compete_from(from: u32, setup: fn() -> Rig, calls: &[(u32, Call)], competitor
 }
 
 fn compete(setup: fn() -> Rig, competitor: &[fn(&mut Rig)]) {
-    compete_from(0, setup, &FLIGHT, competitor);
+    compete_in(&FLIGHT, setup, competitor);
 }
 
 #[test]
@@ -341,27 +365,161 @@ fn a_silent_rearm_opens_no_card_under_a_program() {
     compete(all_silent, &[prefer_another_card]);
 }
 
-/// The backend may change under a program that keeps the cards it opened. Injected from
-/// the start on: before it, the change picks the program's own backend.
+/// The meter's backend may change under a program that keeps the cards it opened, also
+/// just before the launch reaches the meter: the program's own backend is fixed first.
 #[test]
 fn a_backend_change_opens_no_target_under_an_alsa_program() {
-    compete_from(FLIGHT[0].0, targets, &FLIGHT, &[to_pipewire]);
+    compete(targets, &[to_pipewire]);
 }
 
 #[test]
 fn a_backend_change_opens_no_preference_under_an_alsa_program() {
-    compete_from(FLIGHT[0].0, preference, &FLIGHT, &[to_pipewire]);
+    compete(preference, &[to_pipewire]);
 }
 
 #[test]
 fn a_backend_change_opens_no_alsa_card_under_a_pipewire_program() {
-    compete_from(FLIGHT[0].0, pipewire_preference, &FLIGHT, &[to_alsa]);
-    compete_from(
-        FLIGHT[0].0,
-        pipewire_with_an_alsa_target,
-        &FLIGHT,
-        &[to_alsa],
-    );
+    compete(pipewire_preference, &[to_alsa]);
+    compete(pipewire_with_an_alsa_target, &[to_alsa]);
+}
+
+/// A setup with the backend change that moves the meter off its program's backend.
+type BackendChange = (fn() -> Rig, fn(&mut Rig));
+
+const BACKEND_CHANGES: [BackendChange; 4] = [
+    (preference, to_pipewire),
+    (targets, to_pipewire),
+    (pipewire_preference, to_alsa),
+    (pipewire_with_an_alsa_target, to_alsa),
+];
+
+/// When the backend changes around a launch that outlives its backstop.
+const CHANGED: [&str; 4] = [
+    "before launch",
+    "mid-launch",
+    "at the lapse",
+    "after the lapse",
+];
+
+/// Launch `row`, let it outlive its backstop and apply `change` at `changed`.
+fn launch_past_the_backstop(rig: &mut Rig, row: &MeterMode, changed: &str, change: fn(&mut Rig)) {
+    rig.run(5);
+    if changed == "before launch" {
+        change(rig);
+    }
+    rig.call(Call::Start, row);
+    rig.in_flight = None;
+    if changed == "mid-launch" {
+        change(rig);
+    }
+    rig.run_past_the_backstop();
+    if changed == "at the lapse" {
+        change(rig);
+    }
+    rig.run(2);
+    if changed == "after the lapse" {
+        change(rig);
+        rig.run(2);
+    }
+}
+
+/// A late launch that plays takes back what its own program bars, whatever the meter's
+/// backend became since it was fixed.
+#[test]
+fn a_backend_change_leaves_no_card_with_the_meter_under_a_late_launch() {
+    for (name, row) in rows() {
+        for (index, (setup, change)) in BACKEND_CHANGES.into_iter().enumerate() {
+            for changed in CHANGED {
+                let mut rig = setup();
+                launch_past_the_backstop(&mut rig, &row, changed, change);
+                assert!(rig.holds_a_card(), "{name}: the backstop lapsed");
+
+                rig.call(Call::Playing, &row);
+                rig.take_off();
+                for step in 0..60 {
+                    rig.check(&(name, index, changed, step));
+                    rig.tick();
+                }
+                rig.call(Call::Stop, &row);
+                for step in 0..12 {
+                    rig.tick();
+                    rig.check(&(name, index, changed, step));
+                }
+                rig.call(Call::Released, &row);
+                rig.run(RECOVERY);
+                assert!(rig.holds_a_card(), "{name}: the meter recovers");
+            }
+        }
+    }
+}
+
+/// The same late launch cancelled instead: its teardown bars what its own program bars.
+#[test]
+fn a_backend_change_reopens_no_returning_card_under_a_late_cancelled_launch() {
+    for (name, row) in rows() {
+        for (index, (setup, change)) in BACKEND_CHANGES.into_iter().enumerate() {
+            for changed in CHANGED {
+                let mut rig = setup();
+                launch_past_the_backstop(&mut rig, &row, changed, change);
+                unplug(&mut rig);
+                clear_targets(&mut rig);
+                rig.run(2);
+
+                rig.call(Call::Stop, &row);
+                rig.take_off();
+                plug(&mut rig);
+                for step in 0..12 {
+                    rig.tick();
+                    rig.check(&(name, index, changed, step));
+                }
+                rig.call(Call::Released, &row);
+                rig.run(RECOVERY);
+                assert!(rig.holds_a_card(), "{name}: the meter recovers");
+            }
+        }
+    }
+}
+
+/// What a playing program meters is its own too: its levels keep reaching the operator
+/// under its own card, also when the backend changes back.
+#[test]
+fn a_backend_change_keeps_the_sessions_program_levels() {
+    let row = MeterMode::Device(USB.to_string());
+    for (index, (setup, change)) in BACKEND_CHANGES.into_iter().enumerate() {
+        for late in [false, true] {
+            for back in [false, true] {
+                let mut rig = setup();
+                let restore = match rig.program {
+                    AudioBackend::Alsa => to_alsa,
+                    AudioBackend::Pipewire => to_pipewire,
+                };
+                rig.run(5);
+                rig.call(Call::Start, &row);
+                if late {
+                    rig.run_past_the_backstop();
+                }
+                rig.call(Call::Playing, &row);
+                rig.run(2);
+                change(&mut rig);
+                rig.run(2);
+                if back {
+                    restore(&mut rig);
+                    rig.run(2);
+                }
+
+                let level = AudioLevel::new(0, vec![-24.0], vec![-11.0]);
+                let events = rig.meter.note_streaming_level(level, rig.now());
+
+                let context = (index, late, back);
+                assert!(is_program_level(events.last()), "{context:?}: {events:?}");
+                assert_eq!(
+                    identity(events.last()),
+                    Some("card:usbaudio"),
+                    "{context:?}: the program's own card"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -403,8 +561,8 @@ fn a_cancelled_launch_opens_no_card_before_it_released() {
 #[test]
 fn a_cancelled_launch_opens_no_card_when_its_targets_are_cleared() {
     let calls = [(5, Call::Start), (12, Call::Stop), (40, Call::Released)];
-    compete_from(0, targets, &calls, &[clear_targets]);
-    compete_from(0, preference, &calls, &[unplug, plug]);
+    compete_in(&calls, targets, &[clear_targets]);
+    compete_in(&calls, preference, &[unplug, plug]);
 }
 
 #[test]
@@ -420,9 +578,9 @@ fn a_restart_after_stop_opens_no_card_in_either_session() {
             (13 + gap, Call::Stop),
             (15 + gap, Call::Released),
         ];
-        compete_from(0, targets, &calls, &[clear_targets]);
-        compete_from(0, preference, &calls, &[set_targets]);
-        compete_from(0, preference, &calls, &[unplug, plug]);
+        compete_in(&calls, targets, &[clear_targets]);
+        compete_in(&calls, preference, &[set_targets]);
+        compete_in(&calls, preference, &[unplug, plug]);
     }
 }
 
@@ -503,10 +661,7 @@ fn a_launch_that_outlives_its_backstop_takes_every_card_back() {
                 rig.run(5);
                 rig.call(Call::Start, &row);
                 rig.in_flight = None;
-                let launched = rig.now();
-                while rig.now() < launched + BACKSTOP {
-                    rig.tick();
-                }
+                rig.run_past_the_backstop();
                 rig.run(late);
                 assert!(rig.holds_a_card(), "{name}: the backstop lapsed");
 
@@ -543,10 +698,7 @@ fn a_late_cancelled_launch_reopens_no_returning_card() {
                 rig.run(5);
                 rig.call(Call::Start, &row);
                 rig.in_flight = None;
-                let launched = rig.now();
-                while rig.now() < launched + BACKSTOP {
-                    rig.tick();
-                }
+                rig.run_past_the_backstop();
                 rig.run(2);
                 unplug(&mut rig);
                 rig.run(2);
@@ -582,7 +734,11 @@ fn a_quarantined_release_that_completes_under_a_program_opens_no_card() {
         let mut meter = AudioMeter::with_factory(AudioBackend::Pipewire, factory);
         clock.run(&mut meter, &devices, 2);
         meter
-            .begin_stream(&MeterMode::Device(USB.to_string()), clock.now())
+            .begin_stream(
+                &MeterMode::Device(USB.to_string()),
+                AudioBackend::Pipewire,
+                clock.now(),
+            )
             .expect("a PipeWire program shares the card");
         meter.reconfigure_backend(AudioBackend::Alsa);
         assert!(held.get(), "the release is outstanding in quarantine");
@@ -618,25 +774,27 @@ fn a_preference_still_holding_any_card_refuses_the_start() {
         let mut meter = AudioMeter::with_factory(AudioBackend::Alsa, FalseAckFactory);
         clock.run(&mut meter, &devices, 2);
         assert_eq!(
-            meter.begin_stream(&row, clock.now()).err(),
+            meter
+                .begin_stream(&row, AudioBackend::Alsa, clock.now())
+                .err(),
             Some(StartFailure::DeviceBusy.as_str())
         );
     }
 }
 
 /// A refused start took nothing: the idle meter carries on before the engine even
-/// reports the failure, whichever release it was refused for.
+/// reports the failure, whichever release the ALSA program was refused for.
 #[test]
 fn a_refused_start_bars_nothing() {
-    fn refuse<F: SidecarFactory>(factory: F, held_by: &[WireTarget]) {
+    fn refuse<F: SidecarFactory>(factory: F, meter: AudioBackend, held_by: &[WireTarget]) {
         let mut clock = Clock::new();
         let devices = registry(&[("a-usb", "usbaudio")], clock.t0);
-        let mut meter = AudioMeter::with_factory(AudioBackend::Alsa, factory);
+        let mut meter = AudioMeter::with_factory(meter, factory);
         meter.set_targets(held_by);
         clock.run(&mut meter, &devices, 3);
         assert_eq!(
             meter
-                .begin_stream(&MeterMode::ProgramAudio, clock.now())
+                .begin_stream(&MeterMode::ProgramAudio, AudioBackend::Alsa, clock.now())
                 .err(),
             Some(StartFailure::DeviceBusy.as_str())
         );
@@ -646,9 +804,11 @@ fn a_refused_start_bars_nothing() {
 
         expect_states(&events, &[("net", MeterInputState::Unsupported)]);
     }
-    refuse(UnreleasableFactory::default(), &[target("a", USB)]);
-    refuse(UnreleasableFactory::default(), &[]);
-    refuse(FalseAckFactory, &[]);
+    for meter in [AudioBackend::Alsa, AudioBackend::Pipewire] {
+        refuse(UnreleasableFactory::default(), meter, &[target("a", USB)]);
+        refuse(UnreleasableFactory::default(), meter, &[]);
+    }
+    refuse(FalseAckFactory, AudioBackend::Alsa, &[]);
 }
 
 #[test]
@@ -672,24 +832,50 @@ fn clearing_the_targets_keeps_the_sessions_program_levels() {
     );
 }
 
-/// A launch without audio takes no lease, and a backend change mid-launch does not make
-/// the meter forget that: its idle states keep being published.
+/// A launch without audio takes no lease, and neither a backend change mid-launch nor a
+/// late one makes the meter forget that: its idle states keep being published.
 #[test]
 fn a_backend_change_never_makes_a_silent_launch_take_the_lease() {
-    let mut rig = targets();
-    rig.run(5);
-    rig.meter
-        .begin_stream(&MeterMode::ModeNone, rig.now())
-        .expect("no lease to take");
-    to_pipewire(&mut rig);
-    rig.meter.confirm_stream(true, rig.now());
+    for late in [false, true] {
+        let mut rig = targets();
+        rig.run(5);
+        rig.meter
+            .begin_stream(&MeterMode::ModeNone, AudioBackend::Alsa, rig.now())
+            .expect("no lease to take");
+        if late {
+            rig.run_past_the_backstop();
+        }
+        to_pipewire(&mut rig);
+        rig.meter.confirm_stream(true, rig.now());
 
-    let published: Vec<Event> = (0..5).flat_map(|_| rig.tick()).collect();
+        let published: Vec<Event> = (0..5).flat_map(|_| rig.tick()).collect();
 
-    assert!(
-        published.iter().any(|event| !states(event).is_empty()),
-        "a session without audio keeps publishing idle states"
-    );
+        assert!(
+            published.iter().any(|event| !states(event).is_empty()),
+            "late={late}: a session without audio keeps publishing idle states"
+        );
+    }
+}
+
+/// A failed launch is over: nothing of it is left to bar or to meter.
+#[test]
+fn a_failed_launch_leaves_no_program_behind() {
+    for (name, row) in rows() {
+        for setup in [preference, pipewire_preference] {
+            let mut rig = setup();
+            rig.run(5);
+            rig.call(Call::Start, &row);
+            rig.meter.confirm_stream(false, rig.now());
+            assert!(rig.meter.program.is_none(), "{name}");
+        }
+    }
+}
+
+fn identity(event: Option<&Event>) -> Option<&str> {
+    match event {
+        Some(Event::AudioLevel { source, .. }) => source.as_ref()?.identity.as_deref(),
+        _ => None,
+    }
 }
 
 fn is_program_level(event: Option<&Event>) -> bool {

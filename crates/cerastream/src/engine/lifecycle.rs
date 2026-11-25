@@ -242,9 +242,9 @@ impl Engine {
         };
         let algo = params.bitrate.balancer;
         let fail_idle = |engine: &Self, err: EngineError| {
-            // Re-arm the idle preview off the now-released device (leave_session
-            // rebuilds it if a consumer is still connected) on every start-failure
-            // path, mirroring the clean-stop teardown.
+            // Re-arm the idle preview (leave_session rebuilds it if a consumer is still
+            // connected) on every start-failure path, mirroring the stop teardown. Here
+            // too nothing verified that a failed graph released its devices.
             engine.preview_leg.leave_session();
             // Return the audio-meter sidecar to the device on every post-handoff
             // failure (a no-op/fenced when the handoff never advanced past idle).
@@ -288,11 +288,20 @@ impl Engine {
         if cancelled() {
             return Err(fail_idle(self, EngineError::StartCancelled));
         }
-        // ALSA releases and bars the meter sidecar before program open
-        // (ADR-0007); PipeWire deliberately leaves it running as a concurrent
-        // consumer (ADR-0010). The coordinator owns that backend distinction.
+        #[cfg(test)]
+        {
+            let barrier = self.start_meter_barrier.lock().take();
+            if let Some((entered, resume)) = barrier {
+                entered.send(()).expect("meter handoff observer");
+                resume.await.expect("resume meter handoff");
+            }
+        }
+        // Before the program opens its cards, every meter capture that cannot share them
+        // is released and barred (ADR-0007 §14); a PipeWire capture keeps running beside a
+        // PipeWire program (ADR-0010). The meter is told the program's own backend: a
+        // `reload-config` may have moved the meter to another since it was fixed above.
         let meter_mode = meter_mode_for(&params);
-        if let Err(code) = self.audio_meter_begin_stream(&meter_mode) {
+        if let Err(code) = self.audio_meter_begin_stream(&meter_mode, audio_backend) {
             return Err(fail_idle(self, EngineError::Internal(code.to_string())));
         }
         if cancelled() {
@@ -602,9 +611,9 @@ impl Engine {
             inner.session.take()
         };
         self.known_good.lock().forget_candidate();
-        // ALSA enters Restoring before teardown and reacquires only after release;
-        // PipeWire only clears concurrent program-tail reporting. The coordinator
-        // owns that distinction on both calls.
+        // ALSA enters Restoring before teardown and reacquires once teardown has run,
+        // whether or not the pipeline reached NULL; PipeWire only clears concurrent
+        // program-tail reporting. The coordinator owns that distinction on both calls.
         self.audio_meter_stream_stopping();
         if let Some(session) = session {
             teardown_off_worker(session).await;
@@ -613,8 +622,8 @@ impl Engine {
         if let Err(error) = self.restore_persisted_audio_backend() {
             cerastream_core::jlog!(Error, "audio backend restore after stop: {error}");
         }
-        // Drop the now-dead program preview leg and leave session mode: the device
-        // is released, so re-arm the idle preview pipeline if a consumer is still
+        // Drop the now-dead program preview leg and leave session mode: the teardown
+        // has run, so re-arm the idle preview pipeline if a consumer is still
         // connected (Todo 58). The desired-active flag survives the transition.
         self.preview_leg.leave_session();
         {

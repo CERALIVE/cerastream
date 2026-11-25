@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 
+use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::{
     AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar, UnavailableReason,
 };
@@ -129,12 +130,20 @@ impl Engine {
     }
 
     /// Enter the launch's ADR-0007 §7 meter row: for a row with audio, bar
-    /// and release the captures that cannot share their card; for the `none`/silence
-    /// row, do neither. `Ok` after each is positively released and off-limits to the
-    /// meter (the program graph may now open them); `Err` is the typed
-    /// `audio.device_busy`/`audio.start_failed` code the start fails with.
-    pub(super) fn audio_meter_begin_stream(&self, mode: &MeterMode) -> Result<(), &'static str> {
-        let events = self.audio_meter.lock().begin_stream(mode, Instant::now())?;
+    /// and release the captures that cannot share a card with a program that opens it
+    /// through `backend`; for the `none`/silence row, do neither. `Ok` after each is
+    /// positively released and off-limits to the meter (the program graph may now open
+    /// them); `Err` is the typed `audio.device_busy`/`audio.start_failed` code the start
+    /// fails with.
+    pub(super) fn audio_meter_begin_stream(
+        &self,
+        mode: &MeterMode,
+        backend: AudioBackend,
+    ) -> Result<(), &'static str> {
+        let events = self
+            .audio_meter
+            .lock()
+            .begin_stream(mode, backend, Instant::now())?;
         for event in events {
             self.publish(event);
         }
@@ -160,8 +169,9 @@ impl Engine {
         }
     }
 
-    /// Return the idle sidecar to the device after a stream stop: begin the release
-    /// (before teardown) and confirm it (after teardown), reacquiring the sidecar.
+    /// Return the idle sidecar to the device around a stream stop: begin the return
+    /// before teardown, and reacquire once teardown has run (`audio_meter_stream_released`,
+    /// which an ordinary stop calls whether or not the pipeline reached NULL).
     pub(super) fn audio_meter_stream_stopping(&self) {
         let events = self.audio_meter.lock().stream_stopping(Instant::now());
         for event in events {

@@ -145,16 +145,16 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
 
     /// True while the sidecar has released and the program pipeline is opening the
     /// device — the window whose bounded timer reopens the sidecar, which a caller
-    /// that can positively resolve the handoff itself must be able to suppress.
+    /// that resolves the handoff itself must be able to suppress.
     #[must_use]
     pub fn is_acquiring(&self) -> bool {
         self.machine.state() == LeaseState::Acquiring
     }
 
-    /// True while the program pipeline is tearing down and has not yet confirmed it
-    /// closed the device — the mirror of [`Self::is_acquiring`] on the return leg,
-    /// and the window whose bounded timer PARKS the lease. A caller that can
-    /// positively resolve the stop itself must be able to suppress it, or a teardown
+    /// True while the program pipeline is tearing down and the caller has not yet
+    /// reported it gone: the mirror of [`Self::is_acquiring`] on the return leg,
+    /// and the window whose bounded timer PARKS the lease. A caller that resolves
+    /// the stop itself must be able to suppress it, or a teardown
     /// that outruns the bound parks the meter and the next reconcile reopens a device
     /// the program is still closing.
     #[must_use]
@@ -283,15 +283,16 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
 
     /// A stream stop has begun: the program pipeline is tearing down (`Active →
     /// Restoring`), arming the release timeout. Pair with [`Self::on_stream_released`]
-    /// once teardown confirms the device is closed; if that confirmation never
+    /// once the caller reports the teardown finished; if that report never
     /// arrives, the tick timeout parks `Unavailable` (reopening could double-open).
     pub fn on_stream_stopping(&mut self, now: Instant) {
         let _ = self.drive(LeaseInput::StreamStopRequested, now);
     }
 
-    /// The program pipeline reached NULL and released the device: reopen the idle
-    /// sidecar (`Restoring → Reacquiring → IdleMeter`). A no-op unless a stop is
-    /// in flight (`Restoring`).
+    /// The caller reports the program's teardown finished: reopen the idle sidecar
+    /// (`Restoring → Reacquiring → IdleMeter`). A no-op unless a stop is in flight
+    /// (`Restoring`). The report does not prove the pipeline reached NULL (an ordinary
+    /// engine stop makes it either way), and the reopen is confirmation-gated.
     pub fn on_stream_released(&mut self, now: Instant) {
         if self.machine.state() == LeaseState::Restoring {
             let g = self.machine.generation();

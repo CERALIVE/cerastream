@@ -65,7 +65,11 @@ fn start_is_refused_while_a_just_removed_target_still_holds_its_device() {
     clock.run(&mut meter, &devices, 3);
 
     meter.set_targets(&[]);
-    let refusal = meter.begin_stream(&MeterMode::Device(USB.to_string()), clock.now());
+    let refusal = meter.begin_stream(
+        &MeterMode::Device(USB.to_string()),
+        AudioBackend::Alsa,
+        clock.now(),
+    );
 
     assert_eq!(refusal.err(), Some(StartFailure::DeviceBusy.as_str()));
     assert_eq!(
@@ -88,7 +92,11 @@ fn start_is_refused_while_a_quarantined_target_still_holds_its_device() {
     clock.run(&mut meter, &devices, 1);
 
     for attempt in 0..2 {
-        let refusal = meter.begin_stream(&MeterMode::Device(USB.to_string()), clock.now());
+        let refusal = meter.begin_stream(
+            &MeterMode::Device(USB.to_string()),
+            AudioBackend::Alsa,
+            clock.now(),
+        );
         assert_eq!(
             refusal.err(),
             Some(StartFailure::DeviceBusy.as_str()),
@@ -113,7 +121,11 @@ fn start_waits_for_a_quarantined_release_that_completes_within_its_bound() {
     assert!(held.get(), "its release is still outstanding in quarantine");
 
     meter
-        .begin_stream(&MeterMode::Device(USB.to_string()), clock.now())
+        .begin_stream(
+            &MeterMode::Device(USB.to_string()),
+            AudioBackend::Pipewire,
+            clock.now(),
+        )
         .expect("a release that completes within the bound does not refuse the start");
 
     assert!(!held.get(), "released before the program may open the card");
@@ -133,7 +145,11 @@ fn a_quarantined_shared_capture_never_refuses_a_pipewire_program() {
     assert_eq!(live.get(), 1, "outstanding in quarantine");
 
     assert!(meter
-        .begin_stream(&MeterMode::Device(USB.to_string()), clock.now())
+        .begin_stream(
+            &MeterMode::Device(USB.to_string()),
+            AudioBackend::Pipewire,
+            clock.now()
+        )
         .is_ok());
 }
 
