@@ -16,16 +16,20 @@ use super::meter_types::{MeterObservation, MeterOwner, MeterSidecar, Unavailable
 
 impl<S: MeterSidecar> AudioMeterHost<S> {
     /// Report missing sidecar delivery without surrendering a still-valid shared
-    /// capture handle. Fresh samples recover normally; program-tail ownership wins.
+    /// capture handle. Fresh samples recover normally.
     pub fn note_sidecar_unavailable(&mut self) {
         self.emit_lease_unavailable(Some(UnavailableReason::NoDevice));
     }
 
+    /// Discard private idle observations made while the caller reported a program.
+    /// Report the handoff instead of restoring a cached idle level.
+    pub fn resume_idle_reporting(&mut self) {
+        self.last = None;
+        self.pending.clear();
+        self.emit_lease_unavailable(None);
+    }
+
     pub(super) fn emit_lease_unavailable(&mut self, reason: Option<UnavailableReason>) {
-        // The shared sidecar still releases and parks, but does not own the report.
-        if self.concurrent_streaming {
-            return;
-        }
         let reason = reason
             .or(self.fail_reason)
             .unwrap_or_else(|| self.unavailable_reason());
@@ -63,9 +67,6 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
         if owner == MeterOwner::Sidecar {
             self.produced_level = true;
             self.last_sidecar_delivery = Some(now);
-        }
-        if owner == MeterOwner::Sidecar && self.concurrent_streaming {
-            return;
         }
         if !self.throttle.should_emit(self.now_us(now)) {
             return;

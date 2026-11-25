@@ -23,23 +23,11 @@ use super::audio_meter::mode::MeterMode;
 pub(crate) use super::audio_mix::levels::StreamingLevelTap;
 use super::Engine;
 
-pub(super) fn drain_events<S: MeterSidecar>(
-    host: &mut AudioMeterHost<S>,
-    streaming_identity: Option<&str>,
-) -> Vec<Event> {
+pub(super) fn drain_events<S: MeterSidecar>(host: &mut AudioMeterHost<S>) -> Vec<Event> {
     let sidecar_identity = host.identity().map(str::to_owned);
     host.drain()
         .iter()
-        .map(|obs| {
-            let identity = match obs {
-                MeterObservation::Level {
-                    owner: MeterOwner::Streaming,
-                    ..
-                } => streaming_identity,
-                _ => sidecar_identity.as_deref(),
-            };
-            observation_to_event(obs, identity)
-        })
+        .map(|obs| observation_to_event(obs, sidecar_identity.as_deref()))
         .collect()
 }
 
@@ -84,43 +72,25 @@ impl Engine {
     /// the resulting `audio-level` events. Driven from `run.rs` alongside the other
     /// periodic ticks.
     pub fn audio_meter_tick(&self) {
-        let now = Instant::now();
-        let mix_primary = self
-            .inner
-            .lock()
-            .session
-            .as_ref()
-            .and_then(|session| session.audio_mix.as_ref())
-            .and_then(|mix| mix.input_ids.first().cloned());
         let registry = self.device_registry_guard();
         let mut meter = self.audio_meter.lock();
+        let now = Instant::now();
+        let readings = self.streaming_levels.take();
+        // A delivery on the deadline tick is not a stall, even when some mix
+        // inputs haven't delivered their first reading yet.
+        if readings.program_delivered {
+            meter.note_program_delivery(now);
+        }
         let mut events = meter.tick(&registry, now);
-        // AFTER the tick, so the tick's own reconcile has already resolved this
-        // session's streaming identity for the sample about to be published.
-        let reading = self.streaming_levels.take();
-        if let Some(primary) = mix_primary {
-            // A live mix owns its meters even when no idle capture sidecar exists.
-            events.clear();
-            if let Some((level, inputs)) = reading {
-                let identity = registry
-                    .list()
-                    .into_iter()
-                    .find(|device| device.id == primary)
-                    .and_then(cerastream_core::sources::stable_identity);
-                let mut event = Event::audio_level(
-                    WireOwner::Streaming,
-                    identity,
-                    &level.rms_db,
-                    &level.peak_db,
-                );
-                if let Event::AudioLevel { inputs: target, .. } = &mut event {
-                    *target = inputs;
-                }
-                events.push(event);
-            }
-        } else if let Some((level, _)) = reading {
-            let mut program_events = meter.note_streaming_level(level, now);
-            events.append(&mut program_events);
+        // Reconcile above resolved the non-mix identity. A mix names its own
+        // primary input in this frame, not in a possibly superseded session.
+        if let Some(frame) = readings.frame {
+            let mix_identity = frame
+                .1
+                .first()
+                .and_then(|primary| registry.get(&primary.input_id))
+                .and_then(cerastream_core::sources::stable_identity);
+            events.extend(meter.publish_program_level(frame, mix_identity, now));
         }
         // Under the meter lock, so no reading of a replaced target is published after
         // its replacement applied. The bus send does not block.
@@ -140,10 +110,11 @@ impl Engine {
         mode: &MeterMode,
         backend: AudioBackend,
     ) -> Result<(), &'static str> {
-        let events = self
-            .audio_meter
-            .lock()
-            .begin_stream(mode, backend, Instant::now())?;
+        let mut meter = self.audio_meter.lock();
+        // The previous bus worker is joined before another launch is admitted.
+        // Clear its last queued sample before the new program can own the meter.
+        self.streaming_levels.configure(&[]);
+        let events = meter.begin_stream(mode, backend, Instant::now())?;
         for event in events {
             self.publish(event);
         }
@@ -163,7 +134,6 @@ impl Engine {
             meter.set_streaming_device(None);
         }
         let events = meter.confirm_stream(started, Instant::now());
-        drop(meter);
         for event in events {
             self.publish(event);
         }

@@ -12,12 +12,10 @@
 //! session is in flight the program owns the `audio-level` topic, so no idle state is
 //! published; a session without audio opens no card and changes nothing here.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use cerastream_core::config::AudioBackend;
-use cerastream_core::preview::{
-    AudioLevel, AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar,
-};
+use cerastream_core::preview::{AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar};
 use cerastream_core::sources::{AlsaPcmSpec, DeviceRegistry};
 use cerastream_ipc::constants::AUDIO_SILENCE_INPUT_ID;
 use cerastream_ipc::events::{
@@ -29,15 +27,13 @@ use cerastream_ipc::messages::MeterTarget as WireTarget;
 use super::super::audio_backend::backend_from_wire;
 use super::super::meter_select::{select_idle_candidates, MeterTarget, MeterTargetKind};
 use super::demotion::{Live, SILENT_PROBE_WINDOW, SILENT_RETRY_WINDOW};
+use super::program_report::EMIT_INTERVAL;
 use super::quarantine::CaptureRoute;
 use super::{AudioMeter, SidecarFactory};
 
 /// The peak under which a delivering input reads `quiet`: the -60 dBFS floor the
 /// operator's meter draws as an empty bar.
 const QUIET_PEAK_DB: f64 = -60.0;
-
-/// The ≤10 Hz cadence every `audio-level` publisher keeps (ADR-0007 §8).
-const EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Why a capture holds no live sidecar.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -236,7 +232,7 @@ impl<S: MeterSidecar> Targets<S> {
             .chain(&self.retiring)
     }
 
-    /// The hydration snapshot for a late subscriber when no host carries it.
+    /// The last idle roster report for a late subscriber.
     pub(super) fn snapshot(&self) -> Option<Event> {
         self.last_event.clone()
     }
@@ -508,30 +504,6 @@ impl<F: SidecarFactory> AudioMeter<F> {
         }
         self.targets.last_emit = Some(now);
         self.targets.published = Some(states);
-        self.targets.last_event = Some(event.clone());
-        vec![event]
-    }
-
-    /// Publish one program-tail level of a session no host carries: it began under
-    /// targets, which retire the single-preference host, or without a sidecar at all.
-    pub(super) fn publish_program_level(&mut self, level: AudioLevel, now: Instant) -> Vec<Event> {
-        let throttled = self
-            .targets
-            .last_emit
-            .is_some_and(|at| now.saturating_duration_since(at) < EMIT_INTERVAL);
-        if !self.program_is_playing()
-            || throttled
-            || (level.rms_db.is_empty() && level.peak_db.is_empty())
-        {
-            return Vec::new();
-        }
-        let event = Event::audio_level(
-            WireOwner::Streaming,
-            self.streaming_identity.clone(),
-            &level.rms_db,
-            &level.peak_db,
-        );
-        self.targets.last_emit = Some(now);
         self.targets.last_event = Some(event.clone());
         vec![event]
     }

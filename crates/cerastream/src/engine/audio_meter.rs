@@ -14,6 +14,7 @@
 mod barrier;
 mod demotion;
 pub(super) mod mode;
+mod program_report;
 mod quarantine;
 mod targets;
 
@@ -21,14 +22,11 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use cerastream_core::config::AudioBackend;
-use cerastream_core::preview::{
-    AudioLevel, AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar, MeterSidecarPipeline,
-    StartFailure,
-};
+use cerastream_core::preview::{AudioMeterHost, MeterSidecar, MeterSidecarPipeline, StartFailure};
 use cerastream_core::sources::DeviceRegistry;
 use cerastream_ipc::events::Event;
 
-use self::barrier::Program;
+use self::barrier::{Barrier, Program};
 use self::demotion::Live;
 use self::mode::MeterMode;
 use self::quarantine::{CaptureRoute, Quarantine, ReleaseHealth};
@@ -257,14 +255,14 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// is the SYNTHETIC floor of an `audiotestsrc wave=silence`. Publishing that as a
     /// streaming level is precisely the "never a real level" row of ADR-0007 §7
     /// reporting one.
-    pub(crate) fn note_streaming_level(&mut self, level: AudioLevel, now: Instant) -> Vec<Event> {
-        if !self.program_takes_the_lease() {
-            return Vec::new();
-        }
-        if self.live.is_none() {
-            return self.publish_program_level(level, now);
-        }
-        self.with_host(|host| host.note_streaming_level(level, now))
+    #[cfg(test)]
+    pub(crate) fn note_streaming_level(
+        &mut self,
+        level: cerastream_core::preview::AudioLevel,
+        now: Instant,
+    ) -> Vec<Event> {
+        self.note_program_delivery(now);
+        self.publish_program_level((level, Vec::new()), None, now)
     }
 
     /// Whether the stream in flight (if any) hands the meter to its streaming leg.
@@ -299,9 +297,14 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 live.host.tick(now);
             }
             live.note_owner_window(now);
-            events = drain_events(&mut live.host, self.streaming_identity.as_deref());
+            events = drain_events(&mut live.host);
         }
         events.extend(self.tick_targets(registry, now));
+        // The captures above still advance their leases and delivery health,
+        // but only the playing program may report while it owns the topic.
+        if let Some(report) = self.program_report_mut() {
+            return report.stall(now);
+        }
         events
     }
 
@@ -346,7 +349,6 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if !self.uses_exclusive_lease() {
             return Ok(Vec::new());
         }
-        let streaming = self.streaming_identity.clone();
         let Some(live) = self.live.as_mut() else {
             return Ok(Vec::new());
         };
@@ -359,7 +361,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if unreleased {
             live.host.cancel_stream_handoff(now);
         }
-        let events = drain_events(&mut live.host, streaming.as_deref());
+        let events = drain_events(&mut live.host);
         if let Err(failure) = outcome {
             self.lower_barrier();
             return Err(failure.as_str());
@@ -386,10 +388,10 @@ impl<F: SidecarFactory> AudioMeter<F> {
         } else {
             self.targets.forget_published();
         }
-        if !self.uses_exclusive_lease() {
-            return self.with_host(|host| host.set_concurrent_streaming(started, now));
+        if self.uses_exclusive_lease() {
+            return self.with_host(|host| host.confirm_capture_started(started, now));
         }
-        self.with_host(|host| host.confirm_stream_started(started, now))
+        Vec::new()
     }
 
     /// A stream stop began. The barrier stays up until the engine reports the teardown
@@ -398,11 +400,15 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if !self.program_takes_the_lease() {
             return Vec::new();
         }
-        self.barrier_teardown(now);
-        if !self.uses_exclusive_lease() {
-            return self.with_host(|host| host.set_concurrent_streaming(false, now));
-        }
-        self.with_host(|host| host.on_stream_stopping(now))
+        let prior = self.barrier_teardown(now);
+        let idle = if self.uses_exclusive_lease() {
+            self.with_host(|host| host.on_stream_stopping(now))
+        } else if prior.is_some() {
+            self.with_host(AudioMeterHost::resume_idle_reporting)
+        } else {
+            Vec::new()
+        };
+        self.report_program_end(prior, idle)
     }
 
     /// The engine reports the program gone (see [`barrier`] for what that report
@@ -410,7 +416,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// routing without touching the sidecar.
     pub(crate) fn stream_released(&mut self, now: Instant) -> Vec<Event> {
         let metered = self.program_takes_the_lease();
-        self.program = None;
+        let prior = self.program.take().and_then(Program::into_last_report);
         if !metered {
             return Vec::new();
         }
@@ -420,42 +426,30 @@ impl<F: SidecarFactory> AudioMeter<F> {
             if let Some(live) = self.live.take() {
                 self.retire_closing(live, now);
             }
-            return Vec::new();
+            return self.report_program_end(prior, Vec::new());
         }
-        if !self.uses_exclusive_lease() {
-            return self.with_host(|host| host.set_concurrent_streaming(false, now));
-        }
-        self.with_host(|host| host.on_stream_released(now))
+        let idle = if self.uses_exclusive_lease() {
+            self.with_host(|host| host.on_stream_released(now))
+        } else if prior.is_some() {
+            self.with_host(AudioMeterHost::resume_idle_reporting)
+        } else {
+            Vec::new()
+        };
+        self.report_program_end(prior, idle)
     }
 
     /// The current hydration snapshot for a late `audio-level` subscriber, or
     /// `None` when no meter is configured (the server then sends no hydration).
     pub(crate) fn snapshot(&self) -> Option<Event> {
-        // With targets set, only a session that began before them still reports
-        // through the host.
+        if let Some(Barrier::Playing(report)) = self.barrier() {
+            return report.last.clone();
+        }
         if self.live.is_none() || (self.targets.is_active() && self.barrier().is_none()) {
             return self.targets.snapshot();
         }
-        self.live.as_ref().map(|live| {
-            let obs = live.host.snapshot();
-            observation_to_event(&obs, self.identity_for(&obs, live.host.identity()))
-        })
-    }
-
-    /// A `Streaming`-owner observation names the PROGRAM's card; everything else
-    /// names the sidecar's.
-    fn identity_for<'a>(
-        &'a self,
-        obs: &MeterObservation,
-        sidecar: Option<&'a str>,
-    ) -> Option<&'a str> {
-        match obs {
-            MeterObservation::Level {
-                owner: MeterOwner::Streaming,
-                ..
-            } => self.streaming_identity.as_deref(),
-            _ => sidecar,
-        }
+        self.live
+            .as_ref()
+            .map(|live| observation_to_event(&live.host.snapshot(), live.host.identity()))
     }
 
     /// (Re)build the live host when the selected device changes, but only while the
@@ -546,24 +540,18 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 return None;
             }
         };
-        let mut host = AudioMeterHost::new(sidecar, target.identity.clone());
-        // A host built now shares the playing program's cards, or it would be barred.
-        if self.program_is_playing() {
-            host.set_concurrent_streaming(true, now);
-        }
         Some(Live {
-            host,
+            host: AudioMeterHost::new(sidecar, target.identity.clone()),
             route: CaptureRoute::new(self.backend, target),
             owning_since: None,
         })
     }
 
     fn with_host(&mut self, f: impl FnOnce(&mut AudioMeterHost<F::Sidecar>)) -> Vec<Event> {
-        let streaming = self.streaming_identity.clone();
         match self.live.as_mut() {
             Some(live) => {
                 f(&mut live.host);
-                drain_events(&mut live.host, streaming.as_deref())
+                drain_events(&mut live.host)
             }
             None => Vec::new(),
         }

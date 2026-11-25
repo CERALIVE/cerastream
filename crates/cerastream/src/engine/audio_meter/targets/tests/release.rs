@@ -255,7 +255,9 @@ async fn non_mix_meter_bridge_keeps_program_hydration_when_the_idle_sidecar_erro
         .name(PROGRAM_LEVEL_ELEMENT)
         .build()
         .expect("program level tap");
-    let message = gst::message::Element::builder(reading.to_owned());
+    let message = gst::message::Element::builder(reading.to_owned())
+        .src(&tap)
+        .build();
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     let bus = EventBus::new();
     let mut subscriber = bus.subscribe();
@@ -278,7 +280,7 @@ async fn non_mix_meter_bridge_keeps_program_hydration_when_the_idle_sidecar_erro
     }
 
     let levels = &engine.streaming_levels;
-    levels.note_message(&message.src(&tap).build());
+    levels.note_message(&message);
     engine.audio_meter_tick();
     let program = Event::audio_level(WireOwner::Streaming, None, &level.rms_db, &level.peak_db);
     assert_eq!(subscriber.try_recv().unwrap().params, program);
@@ -292,5 +294,29 @@ async fn non_mix_meter_bridge_keeps_program_hydration_when_the_idle_sidecar_erro
         (subscriber.try_recv(), engine.audio_meter_snapshot().await),
         (Err(TryRecvError::Empty), Some(program)),
         "existing and fresh subscribers must not see the idle error as a program gap"
+    );
+
+    engine.audio_meter_stream_stopping();
+    let mut stopped =
+        Event::audio_level_unavailable(cerastream_ipc::events::MeterUnavailableReason::NoDevice);
+    if let Event::AudioLevel { seq, .. } = &mut stopped {
+        *seq = 1;
+    }
+    assert_eq!(subscriber.try_recv().unwrap().params, stopped);
+    engine.audio_meter_stream_released();
+    assert_eq!(engine.audio_meter_snapshot().await, None);
+    assert_eq!(subscriber.try_recv(), Err(TryRecvError::Empty));
+
+    // The just-retired bus can have left an unconsumed sample, but the next
+    // program has not delivered any level yet.
+    levels.note_message(&message);
+    engine
+        .audio_meter_begin_stream(&MeterMode::ProgramAudio, backend)
+        .expect("replacement launch");
+    engine.audio_meter_confirm_stream(true);
+    engine.audio_meter_tick();
+    assert_eq!(
+        (subscriber.try_recv(), engine.audio_meter_snapshot().await),
+        (Err(TryRecvError::Empty), None)
     );
 }

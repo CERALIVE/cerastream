@@ -775,16 +775,16 @@ running engine advertises `audio-idle-input-meters`.
   try a card the program still holds; an ALSA open then fails closed (a target: `busy`).
 - **The program owns the topic while a lease-taking session is in flight.** No idle
   state is published from launch to release; a session without audio (§7 `none`) raises
-  no barrier and changes nothing. A session with no single-preference host to carry its
-  program-tail levels (it began under targets, which may be cleared meanwhile, or without
-  a sidecar) publishes them directly while it plays, and a mix publishes its own
-  per-input levels as before. While a retained PipeWire host reports the playing
-  program, an idle sidecar error or loss of delivery can still park or release the
-  capture, but cannot publish an idle unavailable marker or replace the program
-  snapshot. The program's own two-second delivery watchdog still reports a real
-  stall. Stop or replacement ends that reporting ownership and invalidates its
-  snapshot even if the sidecar is already parked. Every target state is published
-  again on release.
+  no barrier and changes nothing. While Playing, the program owns the exact last
+  published snapshot and the two-second delivery watchdog, with or without an idle
+  capture host. A compatible idle capture still advances its lease and delivery
+  health, but parking, retirement, a failed or successful reopen, and roster changes
+  cannot publish an idle marker, discard the program snapshot, or re-arm its clock.
+  A mix still waits for its per-input readings; real tail deliveries count for the
+  watchdog even before all of those readings arrive. Stop or replacement discards
+  the outgoing report and deadline under the publication lock. The next program
+  starts its own clock at Playing. The idle roster publishes its states again on
+  release.
 - **The top-level fields mirror the FIRST target**, the client's main input: its own
   level under its own identity, or `unavailable` mapped from its state (`busy` to
   `device_busy`, `stale` to `handoff`, the rest to `no_device`). `reason` therefore

@@ -1,8 +1,7 @@
 //! The host that wires the pure [`AudioLeaseMachine`] (ADR-0007) to a real sidecar
 //! effect — turning the FSM's [`LeaseAction`]s into device open/close calls and
-//! per-owner level observations, throttled to ≤10 Hz. ADR-0010's concurrent mode
-//! leaves that machine idle and overlays program-tail source routing without a
-//! device handoff.
+//! per-owner level observations, throttled to ≤10 Hz. Engine callers can drive
+//! only the capture handoff when they own program-tail reporting separately.
 //!
 //! The device effect is abstracted behind [`MeterSidecar`] so the wiring is
 //! exercised end-to-end with a fake (counting opens, asserting single-open) and
@@ -18,6 +17,7 @@ use super::audio_lease::{
     AudioLeaseMachine, LeaseAction, LeaseInput, LeaseState, MeterSource, StartFailure,
 };
 use super::levels::LevelThrottle;
+use super::meter_streaming::ProgramWatchdog;
 use super::meter_types::{owner_of, reason_of};
 
 pub use super::meter_types::{
@@ -57,13 +57,8 @@ pub struct AudioMeterHost<S: MeterSidecar> {
     /// emit within the same drive (e.g. a `device_busy` release timeout), cleared
     /// after it is consumed.
     pub(super) fail_reason: Option<UnavailableReason>,
-    /// When the streaming leg's [`STREAMING_LEVEL_TIMEOUT`] expires. Armed while the
-    /// streaming leg owns the meter, re-armed by every delivered sample.
-    pub(super) streaming_deadline: Option<Instant>,
-    /// PipeWire keeps the idle sidecar open while the program also captures. During
-    /// that overlap the sidecar still proves device delivery, but program-tail
-    /// levels are the operator-facing source.
-    pub(super) concurrent_streaming: bool,
+    /// Armed only when the caller delegates program reporting to this host.
+    pub(super) streaming_watchdog: Option<ProgramWatchdog>,
 }
 
 impl<S: MeterSidecar> AudioMeterHost<S> {
@@ -85,8 +80,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             produced_level: false,
             last_sidecar_delivery: None,
             fail_reason: None,
-            streaming_deadline: None,
-            concurrent_streaming: false,
+            streaming_watchdog: None,
         }
     }
 
@@ -114,8 +108,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             produced_level: false,
             last_sidecar_delivery: None,
             fail_reason: None,
-            streaming_deadline: None,
-            concurrent_streaming: false,
+            streaming_watchdog: None,
         }
     }
 
@@ -272,6 +265,15 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     /// (reacquire the sidecar). Called after the caller acts on a successful
     /// [`Self::begin_stream_handoff`].
     pub fn confirm_stream_started(&mut self, started: bool, now: Instant) {
+        let was_streaming = self.owner == Some(MeterOwner::Streaming);
+        self.confirm_capture_started(started, now);
+        if !was_streaming && self.owner == Some(MeterOwner::Streaming) {
+            self.streaming_watchdog = Some(ProgramWatchdog::new(now));
+        }
+    }
+
+    /// Resolve the capture handoff when the caller owns program-tail reporting.
+    pub fn confirm_capture_started(&mut self, started: bool, now: Instant) {
         let g = self.machine.generation();
         let input = if started {
             LeaseInput::StreamingStarted { generation: g }
@@ -357,7 +359,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
                             LeaseInput::SidecarReopenFailed { generation }
                         });
                     }
-                    LeaseAction::Meter(source) => self.set_owner(source, now),
+                    LeaseAction::Meter(source) => self.set_owner(source),
                     LeaseAction::FailStart(f) => {
                         failure = Some(f);
                         self.fail_reason = Some(reason_of(f));
@@ -403,14 +405,13 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
         }
     }
 
-    fn set_owner(&mut self, source: MeterSource, now: Instant) {
+    fn set_owner(&mut self, source: MeterSource) {
         self.owner = owner_of(source);
-        match self.owner {
-            None => self.emit_lease_unavailable(None),
-            // The streaming leg is on the clock from the moment it takes the meter.
-            Some(MeterOwner::Streaming) => self.arm_streaming_deadline(now),
-            Some(MeterOwner::Sidecar) if self.concurrent_streaming => {}
-            Some(MeterOwner::Sidecar) => self.streaming_deadline = None,
+        if self.owner != Some(MeterOwner::Streaming) {
+            self.streaming_watchdog = None;
+        }
+        if self.owner.is_none() {
+            self.emit_lease_unavailable(None);
         }
     }
 

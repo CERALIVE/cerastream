@@ -20,8 +20,10 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::StartFailure;
+use cerastream_ipc::events::Event;
 
 use super::mode::MeterMode;
+use super::program_report::ProgramReport;
 use super::{AudioMeter, SidecarFactory};
 
 /// Backstop on a launch. The engine resolves every start it begins, so this only
@@ -56,22 +58,43 @@ impl Program {
             barrier: None,
         }
     }
+
+    pub(super) fn into_last_report(self) -> Option<Event> {
+        self.barrier.and_then(Barrier::into_last_report)
+    }
 }
 
 /// The barrier of a lease-taking program, up until the engine resolves its launch
 /// (`confirm_stream`) as failed or its teardown (`stream_released`) as finished. The
 /// expiry is the liveness backstop for a caller that dies mid-launch or mid-stop
 /// (ADR-0007 §5.2).
-#[derive(Clone, Copy)]
-pub(super) struct Barrier {
-    /// `None` while the program plays: it demonstrably owns its cards, so only a stop
-    /// may end that.
-    expires_at: Option<Instant>,
+pub(super) enum Barrier {
+    Transition {
+        expires_at: Instant,
+    },
+    /// The program demonstrably owns its cards, so only a stop may end this state.
+    Playing(Box<ProgramReport>),
+}
+
+impl Barrier {
+    fn into_last_report(self) -> Option<Event> {
+        match self {
+            Self::Transition { .. } => None,
+            Self::Playing(report) => report.last,
+        }
+    }
 }
 
 impl<F: SidecarFactory> AudioMeter<F> {
-    pub(super) fn barrier(&self) -> Option<Barrier> {
-        self.program.as_ref().and_then(|program| program.barrier)
+    pub(super) fn barrier(&self) -> Option<&Barrier> {
+        self.program.as_ref()?.barrier.as_ref()
+    }
+
+    pub(super) fn program_report_mut(&mut self) -> Option<&mut ProgramReport> {
+        match self.program.as_mut()?.barrier.as_mut()? {
+            Barrier::Playing(report) => Some(report),
+            Barrier::Transition { .. } => None,
+        }
     }
 
     fn set_barrier(&mut self, barrier: Option<Barrier>) {
@@ -90,9 +113,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
     }
 
     /// A program is past its launch and not yet stopping.
+    #[cfg(test)]
     pub(super) fn program_is_playing(&self) -> bool {
-        self.barrier()
-            .is_some_and(|barrier| barrier.expires_at.is_none())
+        matches!(self.barrier(), Some(Barrier::Playing(_)))
     }
 
     /// Whether the engine, not the lease's own bounded timer, resolves the transition
@@ -114,8 +137,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// `audio.device_busy` when any could not be confirmed, since a mix may open a card
     /// the mode does not name.
     pub(super) fn raise_barrier(&mut self, now: Instant) -> Result<(), &'static str> {
-        self.set_barrier(Some(Barrier {
-            expires_at: Some(now + LAUNCH_BARRIER_MAX),
+        self.set_barrier(Some(Barrier::Transition {
+            expires_at: now + LAUNCH_BARRIER_MAX,
         }));
         self.release_barred_captures(now);
         // The lease hands an ALSA sidecar over itself. A PipeWire one has no lease, and an
@@ -133,7 +156,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// The program now plays and keeps the barrier for its whole session.
     pub(super) fn confirm_barrier(&mut self, now: Instant) {
         let lapsed = self.barrier().is_none();
-        self.set_barrier(Some(Barrier { expires_at: None }));
+        self.set_barrier(Some(Barrier::Playing(Box::new(ProgramReport::new(now)))));
         if lapsed {
             // The launch outlived its backstop and captures opened under it. The program
             // is already playing, so nothing can be refused: a release that is not
@@ -143,10 +166,14 @@ impl<F: SidecarFactory> AudioMeter<F> {
         }
     }
 
-    pub(super) fn barrier_teardown(&mut self, now: Instant) {
-        self.set_barrier(Some(Barrier {
-            expires_at: Some(now + TEARDOWN_BARRIER_MAX),
-        }));
+    pub(super) fn barrier_teardown(&mut self, now: Instant) -> Option<Event> {
+        self.program
+            .as_mut()?
+            .barrier
+            .replace(Barrier::Transition {
+                expires_at: now + TEARDOWN_BARRIER_MAX,
+            })
+            .and_then(Barrier::into_last_report)
     }
 
     /// The start was refused or a backstop lapsed: captures re-acquire on the next tick
@@ -157,9 +184,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     }
 
     pub(super) fn expire_barrier(&mut self, now: Instant) {
-        if self
-            .barrier()
-            .is_some_and(|barrier| barrier.expires_at.is_some_and(|at| now >= at))
+        if matches!(self.barrier(), Some(Barrier::Transition { expires_at }) if now >= *expires_at)
         {
             self.lower_barrier();
         }

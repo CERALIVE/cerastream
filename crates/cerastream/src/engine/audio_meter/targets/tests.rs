@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::{AudioLevel, MeterSidecar, StartFailure};
 use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, NullSink, PipeWireNodeIdentity};
-use cerastream_ipc::events::{Event, MeterInputState, MeterOwner as WireOwner};
+use cerastream_ipc::events::{
+    Event, MeterInputState, MeterOwner as WireOwner, MeterUnavailableReason,
+};
 use cerastream_ipc::messages::{AudioBackendWire, MeterTarget as WireTarget};
 
 use super::super::demotion::SILENT_PROBE_WINDOW;
@@ -447,9 +449,14 @@ fn under_alsa_the_barrier_releases_every_lease_and_reacquires_none_before_teardo
             held.borrow().is_empty(),
             "step {step}: no lease re-acquired before the engine reports the program gone"
         );
-        assert!(
-            events.is_empty(),
-            "step {step}: idle states are not published while a session is in flight"
+        // Nothing fed the program tap after Playing at step 20. This is a
+        // program stall, not an idle roster update during the reservation.
+        let stall =
+            (step == 30).then(|| Event::audio_level_unavailable(MeterUnavailableReason::NoDevice));
+        assert_eq!(
+            events.as_slice(),
+            stall.as_slice(),
+            "step {step}: only the program's genuine stall may publish"
         );
     }
     assert_eq!(opened.borrow().len(), 2);

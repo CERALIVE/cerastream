@@ -5,6 +5,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use super::*;
 
 mod lifecycle;
+mod program_reporting;
 
 const CARD: &str = "hw:CARD=DJIPocket3";
 const OLD: &str = "71";
@@ -67,6 +68,7 @@ struct Factory {
     device_error: Rc<Cell<bool>>,
     first_release: Option<(Receiver<bool>, Rc<Cell<bool>>)>,
     fail_first_open: bool,
+    fail_next_open: bool,
 }
 
 impl SidecarFactory for Factory {
@@ -78,6 +80,9 @@ impl SidecarFactory for Factory {
         address: &str,
     ) -> Result<CaptureIo, Option<CaptureIo>> {
         self.routes.push((backend, address.to_owned()));
+        if std::mem::take(&mut self.fail_next_open) {
+            return Err(None);
+        }
         let release = self.first_release.take();
         if let Some((_, held)) = &release {
             held.set(true);
@@ -111,6 +116,7 @@ impl Rig {
             device_error: Rc::new(Cell::new(false)),
             first_release: Some((receiver, Rc::clone(&first_held))),
             fail_first_open: false,
+            fail_next_open: false,
         };
         let mut rig = Self {
             clock: Clock::new(),
