@@ -31,7 +31,7 @@ impl Live {
         Self::on(Harness::network(audio.clone()), audio)
     }
 
-    fn on(h: Harness, audio: Value) -> Self {
+    pub(super) fn on(h: Harness, audio: Value) -> Self {
         let bus = cerastream_ipc::EventBus::new();
         let events = bus.subscribe();
         h.engine.set_bus(bus);

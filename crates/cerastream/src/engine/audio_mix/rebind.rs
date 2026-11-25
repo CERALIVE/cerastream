@@ -280,7 +280,8 @@ impl Rebind {
                 self.mix.reach("swapped");
                 self.settle(swapped)
             });
-        let unread = if owns_graph(&self.inner.lock(), &self.mix) {
+        let inner = self.inner.lock();
+        let unread = if owns_graph(&inner, &self.mix) {
             self.mix.take_unread()
         } else {
             // Stop raced the open: what this job added may have missed the NULL transition.
@@ -288,8 +289,10 @@ impl Rebind {
                 .then(|| self.mix.graph.lock().captures.remove(&self.key))
                 .flatten()
                 .into_iter()
+                .inspect(|capture| capture.exclude_from_program_eos())
                 .collect()
         };
+        drop(inner);
         #[cfg(test)]
         self.mix.reach("closing");
         (result, unread)
@@ -448,14 +451,12 @@ impl ProgramAudioMix {
         let keys: Vec<String> = graph
             .captures
             .keys()
-            .filter(|capture| {
-                capture.as_str() != "embedded"
-                    && !graph.legs.iter().any(|leg| &leg.bound == *capture)
-            })
+            .filter(|capture| !graph.reads_capture(capture))
             .cloned()
             .collect();
         keys.iter()
             .filter_map(|capture| graph.captures.remove(capture))
+            .inspect(|capture| capture.exclude_from_program_eos())
             .collect()
     }
 

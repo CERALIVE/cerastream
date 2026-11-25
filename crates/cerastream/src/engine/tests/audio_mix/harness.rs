@@ -311,7 +311,7 @@ impl Harness {
         }
     }
 
-    fn sources(&self, card: &str) -> Vec<gst::Element> {
+    pub fn sources(&self, card: &str) -> Vec<gst::Element> {
         let in_a_pipeline = |source: &gst::Element| {
             let mut top = source.parent();
             while let Some(parent) = top.as_ref().and_then(GstObjectExt::parent) {
@@ -386,21 +386,24 @@ impl Harness {
         self.pipeline.current_running_time().unwrap().nseconds()
     }
 
-    /// Left-channel PCM reaching `track`'s audio encoder, with its running time there.
-    pub fn encoder_input(&self, track: u8) -> mpsc::Receiver<Timed> {
+    pub fn encoder_sink(&self, track: u8) -> gst::Pad {
         let name = if track == 1 {
             "a_delay".to_string()
         } else {
             format!("a_delay_{track}")
         };
-        let pad = self
-            .pipeline
+        self.pipeline
             .by_name(&name)
             .unwrap()
             .static_pad("src")
             .unwrap()
             .peer()
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Left-channel PCM reaching `track`'s audio encoder, with its running time there.
+    pub fn encoder_input(&self, track: u8) -> mpsc::Receiver<Timed> {
+        let pad = self.encoder_sink(track);
         let (tx, rx) = mpsc::channel();
         pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
             let buffer = info.buffer().unwrap();

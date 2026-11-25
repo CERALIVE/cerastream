@@ -103,6 +103,9 @@ transaction (`engine/audio_mix/rebind.rs`):
 A capture no leg reads is closed by the re-bind that left it, state-locked so the pipeline
 cannot restart it on its way out; a refused one closes once its thread has left the leg,
 and until then its close holds nothing Stop takes (an element's state lock, the branch).
+Unread device captures are excluded from program EOS before their cleanup waits. EOS on
+a native source can wait for a blocked buffer push, even if no leg reads it anymore;
+its capture owner still brings it to NULL. Connected captures retain their EOS path.
 The network source's `embedded` capture belongs to the session: every network mix with a
 `source`, `silent-source` or `embedded` input builds and keeps it, read or not, so the leg
 can go back to it after any rebuild. Legs on one device share one capture: on a track both
@@ -119,8 +122,9 @@ stays operator intent and comes back with the next applied change.
 A program level names the first leg's card only when that card is all Track 1 carried for
 the whole measured interval: the leg is on its device (not failed over, not starved), it
 and any leg that shares its card there are unmuted, and every other leg on Track 1 is
-silent or muted. Otherwise it names none: for two audible legs, for a muted, silent,
-embedded or failed-over first leg, for one off Track 1, while a re-bind, mute or delay
+silent or muted. Missing PCM breaks coverage; a one-nanosecond join from separately
+rounding PTS and duration does not. Otherwise it names none: for two audible legs, for
+a muted, silent, embedded or failed-over first leg, for one off Track 1, while a re-bind, mute or delay
 change is still on its way out, and after a refused re-bind until the next one. The level
 keeps the interval and the graph that measured it, and is published under the meter and
 engine locks, in that order, only for the session that still runs.

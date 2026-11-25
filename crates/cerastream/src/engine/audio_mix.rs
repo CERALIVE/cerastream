@@ -82,6 +82,12 @@ impl ProgramAudioMix {
     /// Stop's first step: nothing opens from here on, and no re-bind waits on this graph.
     pub(super) fn retire(&self) {
         self.fence.retire();
+        let graph = self.graph.lock();
+        for (key, capture) in &graph.captures {
+            if !graph.reads_capture(key) {
+                capture.exclude_from_program_eos();
+            }
+        }
     }
 
     /// Wait for the one open a re-bind may have under way.

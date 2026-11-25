@@ -39,6 +39,14 @@ impl Capture {
         std::iter::once(&self.tee).chain(self.bin.as_ref().map(|bin| bin.upcast_ref()))
     }
 
+    pub(super) fn exclude_from_program_eos(&self) {
+        // BaseSrc can wait for its streaming task even to submit EOS. A disconnected
+        // capture cannot drain the program, and its owner still brings it to NULL.
+        if let Some(bin) = &self.bin {
+            bin.unset_element_flags(gst::ElementFlags::SOURCE);
+        }
+    }
+
     pub(super) fn request_pad(&self) -> Result<gst::Pad, EngineError> {
         self.tee
             .request_pad_simple("src_%u")
@@ -78,9 +86,6 @@ struct Out {
     end: u64,
 }
 
-/// A longer silence between two buffers breaks a leg's run.
-const RUN_GAP_NS: u64 = 20_000_000;
-
 impl Leg {
     pub(super) fn new(
         input_id: &str,
@@ -104,7 +109,9 @@ impl Leg {
         sink_pad(tee)?.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
             if let Some((start, end)) = info.buffer().and_then(|b| running_span(pad, b)) {
                 let mut out = observed.lock();
-                if start > out.end + RUN_GAP_NS {
+                // Separate conversion of PCM PTS and duration to integer nanoseconds
+                // can make adjacent buffers appear one nanosecond apart.
+                if out.end == 0 || start.saturating_sub(out.end) > 1 {
                     out.run = start;
                 }
                 out.end = out.end.max(end);
@@ -147,6 +154,10 @@ pub(super) struct MixGraph {
 }
 
 impl MixGraph {
+    pub(super) fn reads_capture(&self, key: &str) -> bool {
+        key == "embedded" || self.legs.iter().any(|leg| leg.bound == key)
+    }
+
     pub(super) fn insert(&mut self, key: String, capture: Capture) {
         self.open.retain(|branch| branch.strong_count() > 0);
         self.open
@@ -515,3 +526,7 @@ pub(super) fn remove(pipeline: &gst::Pipeline, element: &gst::Element) {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/audio_mix/coverage.rs"]
+mod coverage_tests;

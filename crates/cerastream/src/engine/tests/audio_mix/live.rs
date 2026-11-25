@@ -16,6 +16,9 @@ use live_harness::Live;
 #[path = "rebind.rs"]
 mod rebind;
 
+#[path = "rebind_boundary.rs"]
+mod rebind_boundary;
+
 #[path = "rebind_guards.rs"]
 mod rebind_guards;
 

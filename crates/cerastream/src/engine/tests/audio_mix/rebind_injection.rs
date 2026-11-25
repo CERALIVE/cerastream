@@ -145,9 +145,42 @@ async fn audio_mix_pipeline_never_waits_for_a_capture_that_waits_for_it() {
         let (encoder, stall) = stall_encoder(&live);
         let (drained, let_drained) = live.h.mix.hold_at("drained");
         let (closing, let_closing) = live.h.mix.hold_at("closing");
+        let pressure =
+            (moment == "refused" && !on_pipewire()).then(|| live.h.mix.hold_at("opened"));
         let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
         assert!(!poll_once(request.as_mut()));
+        let full_capture = if let Some((opened, let_opened)) = pressure {
+            reached(opened).await;
+            let [source]: [gst::Element; 1] = live.h.sources("C").try_into().unwrap();
+            let switch = std::iter::successors(source.parent(), GstObjectExt::parent)
+                .take_while(|parent| !parent.is::<gst::Pipeline>())
+                .filter_map(|parent| parent.downcast::<gst::Bin>().ok())
+                .flat_map(|bin| bin.children())
+                .find(|element| {
+                    element
+                        .factory()
+                        .is_some_and(|factory| factory.name() == "fallbackswitch")
+                })
+                .expect("the new native capture has a device switch");
+            let active = switch.property::<gst::Pad>("active-pad");
+            let queue = active.peer().unwrap().parent_element().unwrap();
+            let (full_tx, full) = mpsc::sync_channel(1);
+            queue.connect("overrun", false, move |_| {
+                let _ = full_tx.try_send(());
+                None
+            });
+            // Retain the native source's push while its downstream leg is stalled.
+            queue.set_property("max-size-buffers", 1u32);
+            drop(let_opened);
+            Some(full)
+        } else {
+            None
+        };
         reached(drained).await;
+        if let Some(full) = full_capture {
+            full.recv_timeout(Duration::from_secs(5))
+                .expect("the refused native source backed up behind its own queue");
+        }
         // The old capture was idle at the swap, so this is the new one's thread.
         full.recv_timeout(Duration::from_secs(10))
             .expect("the new capture's thread is stuck in the leg");
