@@ -174,6 +174,13 @@ export interface CerastreamClient {
 	 * an engine older than schema 0.27.0 has no such method and answers
 	 * `cerastream.protocol.method_not_found`; one at schema 0.27.0 or later without the
 	 * token answers `cerastream.internal` (not supported).
+	 *
+	 * On this connection a level received before the reply was published before the
+	 * change, and when the list changed none published before it follows the reply. The
+	 * order is of publication, not of sampling: a capture that stays open may publish a
+	 * slightly older sample after the change, under an id that names its device. On
+	 * another connection a level or hydration snapshot already picked for delivery when
+	 * the change applied may still arrive.
 	 */
 	setMeterTargets(params: SetMeterTargetsParams): Promise<SetMeterTargetsResult>;
 

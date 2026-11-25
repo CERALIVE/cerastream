@@ -74,7 +74,7 @@ export const ATTEMPT_SCOPED_START_FEATURE = 'attempt-scoped-start' as const;
 export const STATUS_SNAPSHOT_FEATURE = 'status-snapshot' as const;
 /**
  * `set-meter-targets` meters each local input while idle and reports
- * `audio-level.input_states`. Defined for negotiation; not yet in {@link ENGINE_FEATURES}.
+ * `audio-level.input_states`.
  */
 export const AUDIO_IDLE_INPUT_METERS_FEATURE = 'audio-idle-input-meters' as const;
 /**
@@ -168,6 +168,7 @@ export const ENGINE_FEATURES = [
 	CAPTURE_SELECTION_CLEAR_FEATURE,
 	ATTEMPT_SCOPED_START_FEATURE,
 	STATUS_SNAPSHOT_FEATURE,
+	AUDIO_IDLE_INPUT_METERS_FEATURE,
 ] as const;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */

@@ -27,8 +27,9 @@ identically on both arms.
 [`ADR-0010`](ADR-0010-pipewire-capture.md) §1.1 and is not restated here** — one
 table, one place to edit. Read it before changing anything below; a rule this ADR
 states unconditionally may be an ALSA-only rule there. In summary: §1-§4, §5's
-transient lease timers, §5.2's whole-launch card reservation, §5.3's one-handle
-lease around an opaque PCM, §6's generation fence and §9's FSM table tests are
+transient lease timers, §5.2's whole-launch claim (since §14 a session barrier, which
+under a PipeWire program still bars ALSA-backend captures), §5.3's one-handle lease
+around an opaque PCM, §6's generation fence and §9's FSM table tests are
 **exclusivity-only** (bypassed on PipeWire, still enforced on ALSA); §5's honest
 hotplug terminal, §5.1's parking close/reopen and single unfiltered bus drain,
 §5.3's device vocabulary and typed absence, §7's `audio.mode` truth, §8's event
@@ -150,6 +151,8 @@ handle.**
 - **Return (`Restoring → Reacquiring`)** is symmetric: it requires
   `StreamingReleaseAck` (streaming reached NULL, handle closed) **before** the
   sidecar is told to reopen — the no-double-open invariant (§5).
+  The shipped engine sends it once the program's teardown has run: retirement verifies
+  NULL first, an ordinary stop does not (§14).
 - **Re-entry to `IdleMeter`** happens on **one** input only:
   `SidecarOwnershipConfirmed` in `Reacquiring` (a fresh ack that the sidecar holds,
   or has reacquired, the handle). There is **no bare revert** to `IdleMeter` from
@@ -273,7 +276,10 @@ while the program's ALSA pre-flight was still opening it. On hardware this faile
 own meter.
 
 **Decision: a stream launch RESERVES the ALSA card it will open, for the whole
-launch, and the idle meter treats a reserved card as ineligible.** The reservation
+launch, and the idle meter treats a reserved card as ineligible.** (Amended
+2026-11-24, §14: the claim now covers every card for the whole session. What follows
+holds with the barrier in the reservation's place, and §14 says which reports of a
+failed launch or a finished teardown verify a release.) The reservation
 is taken *before* the release, on every path including the one where the meter holds
 no sidecar at all (a bare release is a no-op there, and the next reconcile was free
 to claim the card). A reserved card is not a §10 candidate, is never opened by the
@@ -310,7 +316,7 @@ other addresses as `Opaque(String)`. The original device string is always passed
 `alsasrc` unchanged. Card targets retain registry-based preference, hotplug, and
 identity matching. An explicitly selected opaque target is injected into the meter's
 candidate set independently of the registry, so unrelated card add/remove events
-cannot park or replace it. Lease and reservation equality for cards uses `card_id`;
+cannot park or replace it. Target equality for cards uses `card_id`;
 opaque equality uses the complete trimmed PCM string.
 
 Start validation remains fail-closed: an absent opaque PCM returns the existing
@@ -646,6 +652,149 @@ The §13 `STREAMING_LEVEL_TIMEOUT` fallback is explicitly NOT what saved this ca
 no `unavailable` was emitted either, so the "stated, never silently dark" guarantee
 did not hold for this shape. Its arming is a separate open question; the tap makes it
 unreachable on the ingest path rather than resolving it.
+
+### 14. Amendment (2026-11-24): every named local input is metered while idle [EXISTS, host tests only]
+
+§10-§13 meter ONE device while idle: the engine's pick, ordered by the operator's
+preference. That cannot show an operator every microphone before going live, and
+when the selected card delivers nothing §10 moves the meter to another card, which
+the UI then has to hide as a foreign reading. On the Rock 5B+ (2026-11-24) the idle
+meter read the onboard codec while HDMI-IN was selected.
+
+**Decision: `set-meter-targets` pins a list of local inputs, each reported under its
+own `input_id`, and no target is ever resolved to another device.** It lives in
+`engine/audio_meter/targets.rs`, beside the single-preference coordinator rather
+than inside it. An empty list returns the meter to §10-§13 unchanged, and the
+running engine advertises `audio-idle-input-meters`.
+
+- **One capture per device and backend.** Targets whose `device` names the same card
+  (`AlsaPcmSpec::same_endpoint`) through the same effective backend share one
+  capture, and each reports that capture's level under its own id. A target's
+  `backend` overrides the engine's configured one, so `hw:CARD=X` through ALSA and
+  through PipeWire are two captures. Display names play no part.
+- **An idle replacement waits for confirmed release.** A sidecar keeps its selected
+  endpoint, backend and native address until release is confirmed, even if the target
+  is removed or PipeWire assigns the same card a new address. The coordinator retires
+  displaced captures before admitting opens and checks actual live, retiring and
+  quarantined owners at each open, including failures that returned a sidecar earlier
+  in the tick. Within a backend, no idle sidecar can open an endpoint or native address
+  another sidecar may still hold. A parked single-preference host consumes delayed
+  release acknowledgements without blocking or changing program level reporting.
+  Other routes remain eligible; the program's launch barrier is separate.
+- **Pinned, never substituted.** A target resolves only to the endpoint it names: a
+  registry candidate with that card, an opaque ALSA PCM verbatim, or, under a
+  PipeWire engine whose registry lists PipeWire nodes only, the ALSA card opened
+  directly (HDMI-IN with no node). Anything else is `absent`. `embedded` and
+  `silence` are not local captures and read `unsupported`; a network source's own
+  sound gets no idle target.
+- **The PipeWire stream is pinned too.** `target.object` alone is not a pin: when it is
+  missing, WirePlumber falls through to the default source, and metadata may replace it.
+  A target's stream sets `node.dont-fallback`, which makes a missing target an error that
+  destroys the stream, and `node.dont-move`, which makes the policy ignore metadata.
+  `node.dont-reconnect` is set as well, but not by us: `pipewiresrc` 1.4.2 (the image's)
+  always connects with `PW_STREAM_FLAG_DONT_RECONNECT`, on every stream, program and
+  single preference included. Under WirePlumber 0.5.8 (the image's) a stream that was
+  already handled is then never linked again and gets no error, so a target that is back
+  before the policy looks leaves the stream silent: it reads `no_signal`, and its one
+  fresh realization (§5.1) opens a new stream. The single-preference and program streams get no
+  new property. Source-proven from WirePlumber 0.5.8 and 0.5.19 and PipeWire 1.4.2;
+  the properties are unit-tested, one test reading them back from a real `pipewiresrc`.
+  Nothing here is board-observed, and no live session manager has exercised it.
+- **A rebound id never replays its old device.** Every `set-meter-targets` and every
+  backend change drops the hydration snapshot of the targets. A changed list also fences
+  the `audio-level` events already queued to existing subscribers: levels are published,
+  and the fence is set, under the meter lock, and the server withholds a fenced event it
+  has not yet picked for delivery. So on the connection that sent the changed list, a
+  level before the reply was published before the change, and none published before the
+  change follows the reply. The order is of publication, not of sampling: a capture that
+  stays open may publish a slightly older sample after the change, always under an id
+  that names its device. On another connection no level published before the change is
+  picked for delivery once the change applied; a level or hydration snapshot already
+  picked can still arrive, and only that connection's own order relates to it. A withheld
+  event leaves a gap in the topic's `seq`, as a lagged subscriber already sees. Re-sending
+  the same list fences nothing.
+- **States are delivery truth.** `level`, or `quiet` when every channel peaks under
+  -60 dBFS (the empty bar of the operator's meter), needs a sample inside the §10
+  window (2 s) of the current owner window. An open capture with no sample yet is
+  `stale`; a whole window without one is `no_signal`, as is a device error on a
+  listed device. `absent` is a card the registry does not list and `busy` a failed
+  open. `muted` is never reported idle: mute belongs to the program mix. `inputs[]`
+  lists exactly the targets reading `level` or `quiet`.
+- **Recovery is bounded.** A silent ALSA card is re-realized once per §10 retry
+  window (10 s); a silent PipeWire node gets one fresh realization (§5.1) and then
+  stays open. A failed open whose release is confirmed is retried every 2 s, and the
+  sidecar it realized is retired through the §5.1 quarantine, never dropped. Release
+  failure history follows the selected endpoint and backend across native address
+  changes; it cannot delay a different card that reuses an address after verified
+  release. GstBin undoes a failed step
+  only to the state it began in, so a start that fails after the open (READY to
+  PAUSED, where `pipewiresrc` connects its stream) left every element at READY;
+  `MeterSidecarPipeline` now tries, within its bounded wait, to return a failed PLAYING
+  attempt to NULL itself, which also covers §10-§13's own failed opens. A missing ALSA card fails at NULL to READY
+  and was already rolled back.
+- **The launch barrier.** On a lease-taking launch (§7), every capture that cannot
+  share its card (an ALSA-backend capture, or any capture under an ALSA program) is
+  closed within the sidecar's bound BEFORE the program opens, including one the client
+  already removed and one whose earlier release is still quarantined. An unconfirmed
+  release fails the start with `audio.device_busy`, because the barrier cannot know
+  every card a mix opens; a release that is never confirmed refuses every lease-taking
+  start until it is. A barred §10-§13 sidecar is covered too, whichever card it is on,
+  also when its host is parked, where §4 takes no release step: an ALSA one through the
+  lease, a PipeWire one under an ALSA program by its own bounded release.
+  A release that reports failure, or whose worker is lost, is not an acknowledgement: it
+  stays fenced until the pipeline and every element in it are verified at NULL, and each
+  later attempt retries it.
+- **The barrier covers every card for the whole session.** It replaces §5.2's claim on
+  one card: a mix names its primary input by registry id and opens inputs the launch
+  does not name, a network program names no card, and a running program reopens a card
+  that came back. Until `stream_released`, a refused start or a failed launch, no barred
+  capture is opened or reopened: not a target (kept, replaced, or set mid-session), not
+  §10-§13's sidecar (selected anew when the targets are cleared, replugged, re-armed or
+  parked), and not by the lease's own `Acquiring` and `Restoring` timers, which the
+  engine resolves instead, also in the teardown of a cancelled launch. The 30 s
+  backstops (launch, teardown) bound a caller that dies mid-transition; a launch that
+  outlives its backstop gives every barred capture that reopened its bounded release when
+  it plays. One that is cancelled instead raises the barrier again for its teardown: no
+  barred capture opens, and one that reopened meanwhile stays open. A PipeWire capture
+  under a PipeWire program keeps running beside the program.
+- **The launch fixes what the barrier knows.** `begin_stream` receives the §7 row and the
+  backend the start resolved for its own graph, and the meter keeps both until the engine
+  reports the program gone. `reload-config` may move the meter to another backend before
+  the launch reaches it, during the launch, in an ordinary stop's teardown or after a
+  backstop lapsed: none of that changes what is barred, whether the program is metered or
+  which device its levels belong to (the live registry names that device). The barrier
+  records no card and no session id: a program may open any card, and the engine admits
+  one program at a time. The registry is re-enumerated under the new backend, as before
+  this change.
+- **The end of a program is reported, not always verified.** Retirement (a cancelled or
+  failed start attempt, its stop, `change-config` and internal transitions) calls
+  `stream_released` only after the pipeline verifiably reached NULL; a retirement that
+  fails leaves the barrier to its backstop. An ordinary stop calls it once its teardown
+  has run, whether or not the pipeline reached NULL, and a failed graph build or a failed
+  start without an attempt id lowers the barrier without that check. There a capture may
+  try a card the program still holds; an ALSA open then fails closed (a target: `busy`).
+- **The program owns the topic while a lease-taking session is in flight.** No idle
+  state is published from launch to release; a session without audio (§7 `none`) raises
+  no barrier and changes nothing. While Playing, the program owns the exact last
+  published snapshot and the two-second delivery watchdog, with or without an idle
+  capture host. A compatible idle capture still advances its lease and delivery
+  health, but parking, retirement, a failed or successful reopen, and roster changes
+  cannot publish an idle marker, discard the program snapshot, or re-arm its clock.
+  A mix still waits for its per-input readings; real tail deliveries count for the
+  watchdog even before all of those readings arrive. Stop or replacement discards
+  the outgoing report and deadline under the publication lock. The next program
+  starts its own clock at Playing. The idle roster publishes its states again on
+  release.
+- **The top-level fields mirror the FIRST target**, the client's main input: its own
+  level under its own identity, or `unavailable` mapped from its state (`busy` to
+  `device_busy`, `stale` to `handoff`, the rest to `no_device`). `reason` therefore
+  stays within §8, and earlier bindings keep parsing.
+
+The lease FSM is untouched, and §10-§13 select as before while no program bars them. Host tests:
+`engine/audio_meter/targets/tests.rs` and `targets/tests/` (fake devices, an injected clock and
+`/proc/self/fd` counts) and `preview/meter_sidecar.rs`
+`a_failed_open_leaves_every_element_at_null`. Device CPU per idle target is owed to
+the live-audio plan's device acceptance; no board ran this change.
 
 ## Consequences
 

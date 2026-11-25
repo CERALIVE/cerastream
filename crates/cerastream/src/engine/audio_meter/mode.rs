@@ -39,8 +39,8 @@ pub(crate) enum MeterMode {
 }
 
 impl MeterMode {
-    /// The ALSA-address-space target the launch will open. The ALSA backend reserves
-    /// it for the launch; PipeWire accepts the same vocabulary without a reservation.
+    /// The ALSA-address-space target the launch will open. A mix names its primary
+    /// input here, and opens others this does not name.
     pub(crate) fn alsa_device(&self) -> Option<&str> {
         match self {
             Self::Device(device) => Some(device),

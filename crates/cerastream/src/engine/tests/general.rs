@@ -1666,6 +1666,113 @@ fn the_feature_catalog_is_filtered_not_reordered() {
     );
 }
 
+/// Todo 11: the engine advertises idle per-input meters, and the real RPC changes
+/// what the meter reports, not only the reply. None of these devices is opened.
+#[tokio::test]
+async fn idle_input_meter_targets_are_advertised_and_applied() {
+    use cerastream_ipc::constants::AUDIO_IDLE_INPUT_METERS_FEATURE;
+    use cerastream_ipc::dispatch::{handle_method, Dispatch, HandshakeConfig};
+    use cerastream_ipc::events::MeterInputState;
+    use serde_json::json;
+
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let caps = engine.get_capabilities().await.expect("get-capabilities");
+    assert!(caps
+        .features
+        .unwrap_or_default()
+        .iter()
+        .any(|feature| feature == AUDIO_IDLE_INPUT_METERS_FEATURE));
+
+    let mic = json!({ "input_id": "mic", "device": "hw:CARD=CerastreamNoSuchMic" });
+    let net = json!({ "input_id": "net", "device": "embedded" });
+    let swapped = json!({ "input_id": "mic", "device": "embedded" });
+    for (targets, expected) in [
+        (
+            json!([mic, net]),
+            vec![
+                ("mic", MeterInputState::Absent),
+                ("net", MeterInputState::Unsupported),
+            ],
+        ),
+        (json!([net]), vec![("net", MeterInputState::Unsupported)]),
+        (
+            json!([swapped]),
+            vec![("mic", MeterInputState::Unsupported)],
+        ),
+    ] {
+        let reply = handle_method(
+            &engine,
+            &HandshakeConfig::default(),
+            true,
+            "set-meter-targets",
+            Some(json!({ "targets": targets })),
+        )
+        .await;
+        assert!(
+            matches!(&reply, Ok(Dispatch::Reply(reply)) if reply["targets"] == targets),
+            "set-meter-targets refused {targets}"
+        );
+
+        engine.audio_meter_tick();
+
+        let Some(Event::AudioLevel { input_states, .. }) = engine.audio_meter_snapshot().await
+        else {
+            panic!("the meter reports nothing for {targets}");
+        };
+        let observed: Vec<(&str, MeterInputState)> = input_states
+            .iter()
+            .map(|state| (state.input_id.as_str(), state.state))
+            .collect();
+        assert_eq!(observed, expected, "the meter's own state after {targets}");
+    }
+}
+
+/// A level published before the targets changed is fenced for every existing subscriber; a
+/// re-sent list, another topic and anything published later are not.
+#[tokio::test]
+async fn changed_meter_targets_fence_the_levels_already_queued() {
+    use cerastream_ipc::events::MeterOwner as Owner;
+    use cerastream_ipc::messages::{MeterTarget, SetMeterTargetsParams};
+
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let bus = EventBus::new();
+    engine.set_bus(bus.clone());
+    let mut events = bus.subscribe();
+    let level = || Event::audio_level(Owner::Sidecar, None, &[-11.0], &[-11.0]);
+    let targets = |device: &str| SetMeterTargetsParams {
+        targets: vec![MeterTarget {
+            input_id: "x".to_string(),
+            device: device.to_string(),
+            backend: None,
+        }],
+    };
+
+    for (device, fenced) in [
+        ("hw:CARD=CerastreamNoSuchA", true),
+        ("hw:CARD=CerastreamNoSuchA", false),
+        ("hw:CARD=CerastreamNoSuchB", true),
+    ] {
+        bus.publish(Event::Bitrate {
+            seq: 0,
+            current_bitrate: 1,
+            max_bitrate: 2,
+        });
+        bus.publish(level());
+        engine
+            .set_meter_targets(targets(device))
+            .await
+            .expect("set-meter-targets");
+        bus.publish(level());
+        let other = events.recv().await.expect("bitrate");
+        let old = events.recv().await.expect("the old level");
+        let new = events.recv().await.expect("the new level");
+
+        assert!(!bus.is_fenced(&other), "{device}: another topic");
+        assert_eq!(bus.is_fenced(&old), fenced, "{device}: the queued level");
+        assert!(!bus.is_fenced(&new), "{device}: a later level");
+    }
+}
+
 fn preview_encoder_factory(video: VideoCodec, platform: PlatformProfile) -> String {
     let base = graph::build(
         platform,

@@ -34,7 +34,9 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::MeterSidecar;
+use cerastream_core::sources::AlsaPcmSpec;
 
 use crate::engine::meter_select::MeterTarget;
 
@@ -55,12 +57,40 @@ const MAX_CONSECUTIVE_RELEASE_FAILURES: u32 = 3;
 /// restarted — is not locked out for the life of the process.
 const RELEASE_BACKOFF_WINDOW: Duration = Duration::from_secs(300);
 
-/// A sidecar retired while its release was still outstanding, retained (never
-/// dropped) so [`AudioMeter::poll_quarantine`] can reap it the moment release
-/// actually completes instead of abandoning it to `Drop`.
+/// The selected endpoint and native address of a capture, both fixed at open time.
+pub(super) struct CaptureRoute {
+    pub(super) backend: AudioBackend,
+    pub(super) device: String,
+    pub(super) capture_target: String,
+}
+
+impl CaptureRoute {
+    pub(super) fn new(backend: AudioBackend, target: &MeterTarget) -> Self {
+        Self {
+            backend,
+            device: target.device.clone(),
+            capture_target: target.capture_target.clone(),
+        }
+    }
+
+    fn conflicts(&self, backend: AudioBackend, target: &MeterTarget) -> bool {
+        self.backend == backend
+            && (self.capture_target == target.capture_target || target.same_endpoint(&self.device))
+    }
+}
+
+fn release_key(backend: AudioBackend, device: &str) -> (&'static str, String) {
+    let endpoint = match AlsaPcmSpec::classify(device) {
+        AlsaPcmSpec::Card { card_id, .. } => format!("hw:CARD={card_id}"),
+        AlsaPcmSpec::Opaque(pcm) => pcm,
+    };
+    (backend.as_str(), endpoint)
+}
+
+/// Retain both the sidecar and the ownership it still holds until release is confirmed.
 pub(super) struct Quarantined<S> {
     sidecar: S,
-    target: String,
+    route: CaptureRoute,
 }
 
 /// A target's recent release history: how many retirements in a row failed to
@@ -79,7 +109,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// its still-releasing pipeline exactly as described above.
     pub(super) fn retire_live(&mut self, now: Instant) {
         if let Some(live) = self.live.take() {
-            self.retire_sidecar(live.host.into_sidecar(), live.capture_target, now);
+            self.retire_sidecar(live.host.into_sidecar(), live.route, now);
         }
     }
 
@@ -88,11 +118,16 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// releases every resource normally). A poll that has not completed is
     /// quarantined rather than dropped, and the target's failure streak is
     /// recorded so a target that keeps failing eventually backs off.
-    pub(super) fn retire_sidecar(&mut self, mut sidecar: F::Sidecar, target: String, now: Instant) {
+    pub(super) fn retire_sidecar(
+        &mut self,
+        mut sidecar: F::Sidecar,
+        route: CaptureRoute,
+        now: Instant,
+    ) {
         let released_cleanly = sidecar.poll_release();
-        self.record_release_outcome(&target, released_cleanly, now);
+        self.record_release_outcome(&route, released_cleanly, now);
         if !released_cleanly {
-            self.quarantine.push(Quarantined { sidecar, target });
+            self.quarantine.push(Quarantined { sidecar, route });
         }
     }
 
@@ -105,20 +140,42 @@ impl<F: SidecarFactory> AudioMeter<F> {
             .retain_mut(|quarantined| !quarantined.sidecar.poll_release());
     }
 
-    /// Whether `target` may currently be (re)opened. Blocked while its own
-    /// quarantined release is still outstanding — the hard bound that caps the
-    /// leak at one outstanding pipeline per target rather than one per retry —
-    /// or while its consecutive-failure backoff has not yet elapsed.
-    pub(super) fn target_blocked(&self, target: &str, now: Instant) -> bool {
-        if self
-            .quarantine
+    /// Give every quarantined capture the program in flight bars its bounded release;
+    /// one that completes leaves the quarantine.
+    pub(super) fn close_barred_quarantine(&mut self) {
+        let mut quarantine = std::mem::take(&mut self.quarantine);
+        quarantine.retain_mut(|held| !(self.barred(held.route.backend) && held.sidecar.close()));
+        self.quarantine = quarantine;
+    }
+
+    /// Whether a quarantined capture may still hold a card a launching program needs.
+    pub(super) fn barred_release_outstanding(&self) -> bool {
+        self.quarantine
             .iter()
-            .any(|quarantined| quarantined.target == target)
+            .any(|held| self.barred(held.route.backend))
+    }
+
+    /// Refuse another idle capture while its device or native address is still owned.
+    pub(super) fn target_blocked(
+        &self,
+        backend: AudioBackend,
+        target: &MeterTarget,
+        now: Instant,
+    ) -> bool {
+        if self
+            .live
+            .iter()
+            .chain(self.targets.owners())
+            .any(|live| live.host.holds_device() && live.route.conflicts(backend, target))
+            || self
+                .quarantine
+                .iter()
+                .any(|held| held.route.conflicts(backend, target))
         {
             return true;
         }
         self.release_health
-            .get(target)
+            .get(&release_key(backend, &target.device))
             .and_then(|health| health.blocked_until)
             .is_some_and(|until| now < until)
     }
@@ -130,23 +187,31 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// than inheriting a stale backoff for a device that is not even the same
     /// physical unit any more.
     pub(super) fn prune_release_health(&mut self, candidates: &[MeterTarget]) {
-        self.release_health.retain(|target, _| {
-            candidates
-                .iter()
-                .any(|candidate| &candidate.capture_target == target)
+        self.release_health.retain(|(backend, endpoint), _| {
+            *backend != self.backend.as_str()
+                || candidates
+                    .iter()
+                    .any(|candidate| candidate.same_endpoint(endpoint))
         });
     }
 
-    fn record_release_outcome(&mut self, target: &str, released_cleanly: bool, now: Instant) {
-        let health = self.release_health.entry(target.to_string()).or_default();
+    fn record_release_outcome(
+        &mut self,
+        route: &CaptureRoute,
+        released_cleanly: bool,
+        now: Instant,
+    ) {
+        let key = release_key(route.backend, &route.device);
         if released_cleanly {
-            *health = TargetHealth::default();
+            self.release_health.remove(&key);
             return;
         }
+        let health = self.release_health.entry(key).or_default();
         health.consecutive_failures += 1;
         if health.consecutive_failures >= MAX_CONSECUTIVE_RELEASE_FAILURES {
             let blocked_until = now + RELEASE_BACKOFF_WINDOW;
             health.blocked_until = Some(blocked_until);
+            let target = &route.capture_target;
             cerastream_core::jlog!(
                 Info,
                 "WARN meter-sidecar-backoff: {target} failed to release cleanly \
@@ -159,7 +224,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
 
 /// The two fields [`AudioMeter`] carries for this module — declared here so the
 /// struct definition and its field list stay next to the behaviour that owns
-/// them, the same split [`super::reservation`] and [`super::demotion`] use for
+/// them, the same split [`super::barrier`] and [`super::demotion`] use for
 /// their own state.
 pub(super) type Quarantine<S> = Vec<Quarantined<S>>;
-pub(super) type ReleaseHealth = BTreeMap<String, TargetHealth>;
+pub(super) type ReleaseHealth = BTreeMap<(&'static str, String), TargetHealth>;

@@ -134,7 +134,7 @@ pub const ATTEMPT_SCOPED_START_FEATURE: &str = "attempt-scoped-start";
 /// `subscribe-events` supports a private current lifecycle snapshot.
 pub const STATUS_SNAPSHOT_FEATURE: &str = "status-snapshot";
 /// `set-meter-targets` meters each local input while idle and reports
-/// `audio-level.input_states`. Defined for negotiation; not yet in the catalog.
+/// `audio-level.input_states`.
 pub const AUDIO_IDLE_INPUT_METERS_FEATURE: &str = "audio-idle-input-meters";
 /// `switch-audio.input_id` re-binds a running mix leg, Start accepts the Source and
 /// silent Source legs, and `get-audio-mix` reads the session. Not yet in the catalog.
@@ -156,7 +156,7 @@ pub const AUDIO_SILENT_SOURCE_INPUT_ID: &str = "silent-source";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 12] = [
+pub const ENGINE_FEATURES: [&str; 13] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
@@ -169,6 +169,7 @@ pub const ENGINE_FEATURES: [&str; 12] = [
     CAPTURE_SELECTION_CLEAR_FEATURE,
     ATTEMPT_SCOPED_START_FEATURE,
     STATUS_SNAPSHOT_FEATURE,
+    AUDIO_IDLE_INPUT_METERS_FEATURE,
 ];
 
 #[cfg(test)]

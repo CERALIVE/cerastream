@@ -1,6 +1,6 @@
 <!-- Moved verbatim from AGENTS.md on 2026-10-05 by lean-rules-docs-landing-latam -->
 
-## A STREAM LAUNCH RESERVES ITS ALSA CARD (2026-07-30) [EXISTS — ALSA ONLY]
+## A STREAM LAUNCH RESERVES ITS ALSA CARD (2026-07-30) [EXISTS, as the ADR-0007 §14 barrier]
 
 The ADR-0007 handoff released the idle sidecar before the program graph opened the
 device, synchronously and fail-closed — and starts still failed
@@ -20,10 +20,23 @@ the timer was itself the re-acquirer — and the reservation carries a 30 s expi
 the liveness backstop for a caller that dies mid-launch. The FSM is unchanged; this
 is a rule in the layer above it. See ADR-0007 §5.2.
 
-`backend = "pipewire"` deliberately does none of this. PipeWire multiplexes the
-selected device, so `AudioMeter::begin_stream` creates no reservation and invokes no
-release handoff; `confirm_stream` selects the program-tail meter logically while the
-sidecar continues polling; stop clears that selection without a reacquire. A genuine
-device removal still closes and parks the sidecar — only stream-lifecycle exclusivity
-is retired. ADR-0010 §1.1 classifies every ADR-0007 rule on the two arms.
+**Amended 2026-11-24 (ADR-0007 §14).** The claim no longer names one card. A mix names
+its primary input by registry id and opens others, a network program names none, and a
+running program reopens a card that came back, so one reserved card left the rest free
+for the meter to open mid-session. `engine/audio_meter/barrier.rs` now bars every
+capture that cannot share its card, targets and single preference alike, from the
+launch until `stream_released`, a refused start or a failed launch, with the same 30 s
+backstops. Both the launch row and the backend are the program's own, fixed before the
+meter is told, so a later backend change does not move the barrier. `stream_released` is
+a verified release only from retirement: an ordinary stop calls it whether or not the
+pipeline reached NULL.
+
+Under a PipeWire program the barrier is up as well, and it bars ALSA-backend captures
+only: an ALSA target (HDMI-IN with no node) is released before the program opens its
+cards and opens again only once the engine reports the program gone. A PipeWire capture
+is left alone there, because PipeWire multiplexes the device: it gets no release handoff,
+`confirm_stream` selects the program-tail meter logically while the sidecar continues
+polling, and stop clears that selection without a reacquire. A genuine device removal
+still closes and parks the sidecar; only stream-lifecycle exclusivity is retired.
+ADR-0010 §1.1 classifies every ADR-0007 rule on the two arms.
 

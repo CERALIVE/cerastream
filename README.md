@@ -853,9 +853,10 @@ The always-on meter sidecar uses the same source seam and the same negotiated
 conversion/resample/fixed-caps chain on PipeWire; a bare `pipewiresrc → level`
 stalls in PAUSED on the shipped system-mode stack just as the old preflight did.
 ALSA retains ADR-0007's
-exclusive reservation and acknowledged release/reacquire; PipeWire keeps the
-sidecar open concurrently with the program leg and performs no stream-lifecycle
-handoff. Delivery-confirmed demotion, operator preference, unavailable parking,
+acknowledged release/reacquire behind the §14 session barrier. A PipeWire sidecar
+stays open concurrently with a PipeWire program and performs no stream-lifecycle
+handoff; an ALSA-backend meter target is barred and released there too.
+Delivery-confirmed demotion, operator preference, unavailable parking,
 and program-tail level attribution remain identical signal-truth rules on both
 arms. On a real PipeWire node removal the parked source proxy cannot be reused:
 the add transition rebuilds the sidecar against the fresh registry record, while

@@ -33,6 +33,7 @@ persisted card selection did not change. An opened-but-silent PipeWire target ge
 fresh-proxy retry after the two-second delivery window before ordinary demotion, covering
 the provider-add-before-capture-ready race without pinning a genuinely dead node. ALSA
 keeps its same-pipeline reopen. A destructive filtered bus read is no safer just
-because the daemon shares the device. Only the reservation/handoff arms below are
-no-ops on PipeWire.
+because the daemon shares the device. Only the handoff arms below are no-ops, and only for
+a PipeWire capture under a PipeWire program: an ALSA-backend target is barred and released
+there too (ADR-0007 §14).
 

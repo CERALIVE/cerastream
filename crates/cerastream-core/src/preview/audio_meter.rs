@@ -1,8 +1,7 @@
 //! The host that wires the pure [`AudioLeaseMachine`] (ADR-0007) to a real sidecar
 //! effect — turning the FSM's [`LeaseAction`]s into device open/close calls and
-//! per-owner level observations, throttled to ≤10 Hz. ADR-0010's concurrent mode
-//! leaves that machine idle and overlays program-tail source routing without a
-//! device handoff.
+//! per-owner level observations, throttled to ≤10 Hz. Engine callers can drive
+//! only the capture handoff when they own program-tail reporting separately.
 //!
 //! The device effect is abstracted behind [`MeterSidecar`] so the wiring is
 //! exercised end-to-end with a fake (counting opens, asserting single-open) and
@@ -18,6 +17,7 @@ use super::audio_lease::{
     AudioLeaseMachine, LeaseAction, LeaseInput, LeaseState, MeterSource, StartFailure,
 };
 use super::levels::LevelThrottle;
+use super::meter_streaming::ProgramWatchdog;
 use super::meter_types::{owner_of, reason_of};
 
 pub use super::meter_types::{
@@ -57,13 +57,8 @@ pub struct AudioMeterHost<S: MeterSidecar> {
     /// emit within the same drive (e.g. a `device_busy` release timeout), cleared
     /// after it is consumed.
     pub(super) fail_reason: Option<UnavailableReason>,
-    /// When the streaming leg's [`STREAMING_LEVEL_TIMEOUT`] expires. Armed while the
-    /// streaming leg owns the meter, re-armed by every delivered sample.
-    pub(super) streaming_deadline: Option<Instant>,
-    /// PipeWire keeps the idle sidecar open while the program also captures. During
-    /// that overlap the sidecar still proves device delivery, but program-tail
-    /// levels are the operator-facing source.
-    pub(super) concurrent_streaming: bool,
+    /// Armed only when the caller delegates program reporting to this host.
+    pub(super) streaming_watchdog: Option<ProgramWatchdog>,
 }
 
 impl<S: MeterSidecar> AudioMeterHost<S> {
@@ -85,8 +80,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             produced_level: false,
             last_sidecar_delivery: None,
             fail_reason: None,
-            streaming_deadline: None,
-            concurrent_streaming: false,
+            streaming_watchdog: None,
         }
     }
 
@@ -114,8 +108,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             produced_level: false,
             last_sidecar_delivery: None,
             fail_reason: None,
-            streaming_deadline: None,
-            concurrent_streaming: false,
+            streaming_watchdog: None,
         }
     }
 
@@ -145,16 +138,16 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
 
     /// True while the sidecar has released and the program pipeline is opening the
     /// device — the window whose bounded timer reopens the sidecar, which a caller
-    /// that can positively resolve the handoff itself must be able to suppress.
+    /// that resolves the handoff itself must be able to suppress.
     #[must_use]
     pub fn is_acquiring(&self) -> bool {
         self.machine.state() == LeaseState::Acquiring
     }
 
-    /// True while the program pipeline is tearing down and has not yet confirmed it
-    /// closed the device — the mirror of [`Self::is_acquiring`] on the return leg,
-    /// and the window whose bounded timer PARKS the lease. A caller that can
-    /// positively resolve the stop itself must be able to suppress it, or a teardown
+    /// True while the program pipeline is tearing down and the caller has not yet
+    /// reported it gone: the mirror of [`Self::is_acquiring`] on the return leg,
+    /// and the window whose bounded timer PARKS the lease. A caller that resolves
+    /// the stop itself must be able to suppress it, or a teardown
     /// that outruns the bound parks the meter and the next reconcile reopens a device
     /// the program is still closing.
     #[must_use]
@@ -197,7 +190,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     /// sidecar acked but did not perform would hand out a device we still hold.
     #[must_use]
     pub fn holds_device(&self) -> bool {
-        self.sidecar.is_open()
+        self.sidecar.may_hold_device()
     }
 
     /// Take ownership of the sidecar, discarding the rest of the host. For a
@@ -231,6 +224,11 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     /// (state `Acquiring`, the program may now start), or `Err` typed
     /// [`StartFailure::DeviceBusy`] when the release could not be confirmed.
     pub fn begin_stream_handoff(&mut self, now: Instant) -> HandoffResult {
+        // A parked host starts with no release step (§4), so its sidecar must already
+        // have released, or do so now within its bound.
+        if self.is_parked() && self.sidecar.may_hold_device() && !self.sidecar.close() {
+            return Err(StartFailure::DeviceBusy);
+        }
         self.on_stream_starting(now);
         self.complete_stream_handoff(now)
     }
@@ -267,6 +265,15 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     /// (reacquire the sidecar). Called after the caller acts on a successful
     /// [`Self::begin_stream_handoff`].
     pub fn confirm_stream_started(&mut self, started: bool, now: Instant) {
+        let was_streaming = self.owner == Some(MeterOwner::Streaming);
+        self.confirm_capture_started(started, now);
+        if !was_streaming && self.owner == Some(MeterOwner::Streaming) {
+            self.streaming_watchdog = Some(ProgramWatchdog::new(now));
+        }
+    }
+
+    /// Resolve the capture handoff when the caller owns program-tail reporting.
+    pub fn confirm_capture_started(&mut self, started: bool, now: Instant) {
         let g = self.machine.generation();
         let input = if started {
             LeaseInput::StreamingStarted { generation: g }
@@ -278,15 +285,16 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
 
     /// A stream stop has begun: the program pipeline is tearing down (`Active →
     /// Restoring`), arming the release timeout. Pair with [`Self::on_stream_released`]
-    /// once teardown confirms the device is closed; if that confirmation never
+    /// once the caller reports the teardown finished; if that report never
     /// arrives, the tick timeout parks `Unavailable` (reopening could double-open).
     pub fn on_stream_stopping(&mut self, now: Instant) {
         let _ = self.drive(LeaseInput::StreamStopRequested, now);
     }
 
-    /// The program pipeline reached NULL and released the device: reopen the idle
-    /// sidecar (`Restoring → Reacquiring → IdleMeter`). A no-op unless a stop is
-    /// in flight (`Restoring`).
+    /// The caller reports the program's teardown finished: reopen the idle sidecar
+    /// (`Restoring → Reacquiring → IdleMeter`). A no-op unless a stop is in flight
+    /// (`Restoring`). The report does not prove the pipeline reached NULL (an ordinary
+    /// engine stop makes it either way), and the reopen is confirmation-gated.
     pub fn on_stream_released(&mut self, now: Instant) {
         if self.machine.state() == LeaseState::Restoring {
             let g = self.machine.generation();
@@ -323,6 +331,10 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             } else if let Some(level) = self.sidecar.poll_level() {
                 self.emit_level(MeterOwner::Sidecar, level, now);
             }
+        } else if self.is_parked() && self.holds_device() {
+            // Parking does not prove release. Consume a delayed acknowledgement
+            // without touching program reporting or repeating the bounded close.
+            self.sidecar.poll_release();
         }
         self.check_streaming_delivery(now);
     }
@@ -347,14 +359,14 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
                             LeaseInput::SidecarReopenFailed { generation }
                         });
                     }
-                    LeaseAction::Meter(source) => self.set_owner(source, now),
+                    LeaseAction::Meter(source) => self.set_owner(source),
                     LeaseAction::FailStart(f) => {
                         failure = Some(f);
                         self.fail_reason = Some(reason_of(f));
                     }
                     LeaseAction::ParkUnavailable => {
                         self.release_parked_handle();
-                        self.emit_unavailable();
+                        self.emit_lease_unavailable(None);
                     }
                     LeaseAction::ReleaseSidecar { .. } | LeaseAction::StartStreaming { .. } => {}
                 }
@@ -393,13 +405,13 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
         }
     }
 
-    fn set_owner(&mut self, source: MeterSource, now: Instant) {
+    fn set_owner(&mut self, source: MeterSource) {
         self.owner = owner_of(source);
-        match self.owner {
-            None => self.emit_unavailable(),
-            // The streaming leg is on the clock from the moment it takes the meter.
-            Some(MeterOwner::Streaming) => self.arm_streaming_deadline(now),
-            Some(MeterOwner::Sidecar) => self.streaming_deadline = None,
+        if self.owner != Some(MeterOwner::Streaming) {
+            self.streaming_watchdog = None;
+        }
+        if self.owner.is_none() {
+            self.emit_lease_unavailable(None);
         }
     }
 

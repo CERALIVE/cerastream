@@ -5,6 +5,7 @@ use std::{
     task::Poll,
 };
 
+use cerastream_core::config::AudioBackend;
 use cerastream_ipc::server::{bind_at, IpcServer};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -479,6 +480,38 @@ async fn a_failed_native_release_leaves_the_attempt_quarantined() {
 }
 
 #[tokio::test]
+async fn retirement_returning_failure_keeps_the_meter_barred() {
+    let (engine, probe, server) = setup();
+    let mut peer = Peer::connect(&server).await;
+    let id = peer.prepare().await;
+    let mut params = start_with(&id);
+    params["pipeline"] = json!("rtmp");
+    assert_eq!(peer.call("start", params).await["result"]["attempt_id"], id);
+    assert!(engine.audio_meter.lock().barred(AudioBackend::Alsa));
+
+    // A joined worker failure makes teardown return false instead of unwinding
+    // the retirement task itself, as the transport panic above does.
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        assert!(session.audio_thread.is_none());
+        session.audio_thread = Some(std::thread::spawn(|| {
+            panic!("injected audio worker failure")
+        }));
+    }
+    let reply = peer.call("cancel-start", json!({"attempt_id": id})).await;
+    assert_eq!(
+        reply["error"]["message"],
+        "internal engine error: Start attempt release is quarantined"
+    );
+    assert_eq!(probe.stopped.load(Ordering::SeqCst), 1);
+    assert!(
+        engine.audio_meter.lock().barred(AudioBackend::Alsa),
+        "failed retirement must not release the meter barrier"
+    );
+}
+
+#[tokio::test]
 async fn blocked_writer_loses_cancel_waiter_without_releasing_the_admission_fence() {
     let (engine, _, server) = setup();
     let mut launch = Peer::connect(&server).await;
@@ -538,15 +571,16 @@ async fn cancellation_cannot_acknowledge_a_still_retiring_graph() {
         closed: closed.clone(),
     }));
     engine.set_test_session_factory(Arc::new(move || Ok(Session::fake(transport.clone()))));
-    assert_eq!(
-        a.call("start", start_with(&id)).await["result"]["attempt_id"],
-        id
-    );
+    let mut params = start_with(&id);
+    params["pipeline"] = json!("rtmp");
+    assert_eq!(a.call("start", params).await["result"]["attempt_id"], id);
+    assert!(engine.audio_meter.lock().barred(AudioBackend::Alsa));
 
     let reply = b.call("cancel-start", json!({"attempt_id": id})).await;
     timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
+    let barred_during_stop = engine.audio_meter.lock().barred(AudioBackend::Alsa);
     assert_eq!(reply["error"]["data"]["code"], "cerastream.internal");
     assert_eq!(closed.load(Ordering::SeqCst), 0);
     let params = serde_json::to_value(race_start_params()).unwrap();
@@ -560,6 +594,42 @@ async fn cancellation_cannot_acknowledge_a_still_retiring_graph() {
     engine.shutdown().await;
     assert_eq!(closed.load(Ordering::SeqCst), 1);
     assert!(engine.inner.lock().retiring.is_none());
+    assert!(
+        barred_during_stop,
+        "the meter barrier must stay up while native Stop is held"
+    );
+    assert!(
+        !engine.audio_meter.lock().barred(AudioBackend::Alsa),
+        "verified retirement must release the meter barrier"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_reports_meter_release_only_for_scoped_retirement() {
+    for scoped in [true, false] {
+        let (engine, probe, server) = setup();
+        let mut peer = Peer::connect(&server).await;
+        let mut params = if scoped {
+            start_with(&peer.prepare().await)
+        } else {
+            serde_json::to_value(race_start_params()).unwrap()
+        };
+        params["pipeline"] = json!("rtmp");
+        let reply = peer.call("start", params).await;
+        assert!(reply.get("result").is_some(), "{reply}");
+        assert!(engine.audio_meter.lock().barred(AudioBackend::Alsa));
+
+        timeout(Duration::from_secs(5), engine.shutdown())
+            .await
+            .expect("shutdown must finish");
+
+        assert_eq!(probe.stopped.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            engine.audio_meter.lock().barred(AudioBackend::Alsa),
+            !scoped,
+            "meter barrier after shutdown (scoped={scoped})"
+        );
+    }
 }
 
 #[tokio::test]

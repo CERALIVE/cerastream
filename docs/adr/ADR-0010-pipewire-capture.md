@@ -30,8 +30,9 @@ device↔silence switch and actuator timing are unchanged. The meter sidecar now
 the same source seam and the same conversion/resample/fixed-caps negotiation on
 PipeWire; the bare sidecar graph stalls in PAUSED on the shipped system-mode stack.
 On PipeWire it stays open concurrently
-with the program leg; stream launch and stop perform no reservation, release,
-handoff, or reacquire. Stable PipeWire-node identity and provider-driven hotplug are
+with a PipeWire program leg, whose launch and stop neither release nor reacquire it; an
+ALSA-backend meter target is barred and released there too (ADR-0007 §14).
+Stable PipeWire-node identity and provider-driven hotplug are
 implemented: the unchanged persisted card vocabulary resolves to the live node for
 both program and sidecar opens, and the PipeWire arm consumes only PipeWire-provider
 audio devices. Bluetooth-node policy is implemented. The target-image program,
@@ -128,9 +129,10 @@ being the thing standing between an operator and their audio.
 
 The shipped coordinator implements that distinction in
 `crates/cerastream/src/engine/audio_meter.rs`. `backend = "alsa"` retains the full
-reservation and acknowledged-handoff path byte-for-byte. `backend = "pipewire"`
+acknowledged-handoff path, with ADR-0007 §14's session barrier in place of §5.2's
+reservation. `backend = "pipewire"`
 keeps the sidecar pipeline in `Open` while the program opens another `pipewiresrc`
-for the same target: no stream-launch action can move the sidecar to
+for the same target: no launch of a PipeWire program can move a PipeWire sidecar to
 `ReleaseInFlight`, and stop cannot reopen something that never closed. Once the
 program reaches PLAYING, the unchanged program-tail `level` remains the live meter
 source while the still-running sidecar continues to prove delivery for candidate
@@ -154,7 +156,7 @@ differs.
 | §5 hotplug terminal must be honest (`Unavailable`, never a fake level) | Signal-truth | Kept. A missing or failed sidecar parks honestly even though a healthy program may continue producing its own attributed levels. |
 | §5.1 parking closes a failed sidecar and a return performs a real reopen | Signal-truth | Kept for device loss/recovery. ALSA reopens the same pipeline; PipeWire rebuilds the sidecar against the fresh registry node because the old source proxy remains tied to the vanished node. Only stream-launch release/reacquire is bypassed. |
 | §5.1 one unfiltered bus drain for error plus level messages | Signal-truth | Kept unchanged; backend sharing does not make destructive filtered bus reads safe. |
-| §5.2 whole-launch card reservation and acquire-timeout suppression | Exclusivity-only | Retired on PipeWire. No reservation is created, and the sidecar remains open for the whole launch/session/teardown. |
+| §5.2 whole-launch card reservation and acquire-timeout suppression (ALSA now takes the §14 barrier instead) | Exclusivity-only | Retired for PipeWire captures under a PipeWire program: their sidecar remains open for the whole launch/session/teardown. An ALSA-backend capture takes the §14 barrier there too. |
 | §5.3 stable card/opaque target vocabulary and typed absence | Signal-truth | Kept. Physical-card spellings resolve through `pw_identity` to the matching live node; a node with no ALSA card resolves through its own `node.name`/`object.serial` in the same resolver; absence still fails typed and never substitutes another node. Opaque ALSA plugin PCMs remain an ALSA-arm contract. |
 | §5.3 one-handle lease around an opaque ALSA PCM | Exclusivity-only | Retained only on the ALSA arm; PipeWire targets are shared daemon nodes. |
 | §6 generation fence for stale acknowledgements | Exclusivity-only | Retained in the ALSA reference FSM; PipeWire emits no handoff acknowledgement to fence. |
@@ -165,6 +167,8 @@ differs.
 | §11 operator preference orders candidates but never pins a dead one | Signal-truth | Kept unchanged on both arms. |
 | §12 candidate presence and honest unavailable parking | Signal-truth | Kept. ALSA uses the procfs reconciler; PipeWire uses its GStreamer provider's add/remove bus messages through the existing registry, whose production sink projects committed transitions onto the IPC `device` topic. |
 | §13 program-tail `level`, streaming delivery timeout, and program-device attribution | Signal-truth | Kept unchanged. The in-stream meter still reads the program tail; concurrent sidecar samples never overwrite the streaming source on the wire. |
+| §14 pinned idle targets, per-target states and no substitution | Signal-truth | Kept unchanged on both arms: a target opens only the endpoint it names through its own backend and reports only under its own `input_id`. |
+| §14 launch barrier for captures that cannot share their card | Exclusivity-only | A PipeWire-backend capture keeps running beside a PipeWire program. An ALSA-backend target (HDMI-IN with no node) is still released before the launch and re-acquired only once the engine reports the program gone. Under an ALSA program no capture of either backend opens until then, the single-preference sidecar included, also when the meter's own backend changed meanwhile. |
 
 The hotplug half comes free from the same place. PipeWire enumerates ALSA devices
 through its udev enumeration plugin and its session manager creates and removes
@@ -570,7 +574,7 @@ Concretely, and non-negotiably:
 - `backend = "alsa"` restores the ALSA behaviour end to end: the `alsasrc` idle
   sidecar, the ADR-0007 lease with its full transition table and generation fence,
   the `/proc/asound` hotplug reconcile, delivery-confirmed candidate selection, the
-  launch reservation, and the program audio tail's `level` tap.
+  session barrier (ADR-0007 §14), and the program audio tail's `level` tap.
 - The switch is a config change plus a service restart. It requires no re-flash, no
   package change and no operator-visible migration.
 - ADR-0007 remains ACCEPTED and remains the canonical contract for that path. Its

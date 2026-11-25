@@ -2,7 +2,7 @@
 //! whose sidecar owns its capture source without producing fresh samples is not
 //! metering, and the bounded re-arm that lets such a card back in.
 //!
-//! Split out of [`super`] alongside [`super::reservation`] so the coordinator keeps
+//! Split out of [`super`] alongside [`super::barrier`] so the coordinator keeps
 //! only the lease/lifecycle behaviour. [`crate::engine::meter_select`] answers
 //! "which cards, in what order"; this answers "which of them actually works".
 
@@ -12,25 +12,25 @@ use cerastream_core::preview::{AudioMeterHost, MeterSidecar};
 
 use crate::engine::meter_select::MeterTarget;
 
+use super::quarantine::CaptureRoute;
 use super::{AudioMeter, SidecarFactory};
 
 /// How long a candidate may own the sidecar source without a fresh sample before
 /// it is demoted. Generous enough for a slow USB card to start (the
 /// sidecar's own open budget is 1500 ms) and short enough that an operator sees the
 /// meter settle on a working card within a couple of seconds of boot or hotplug.
-const SILENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
+pub(super) const SILENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
 
 /// How long the meter stays parked once EVERY candidate has been demoted, before it
 /// re-probes them all. Bounds the open/close churn of a board whose only audio card
 /// is switched off, while still picking that card up on its own once it is switched
 /// on — no operator action, no restart.
-const SILENT_RETRY_WINDOW: Duration = Duration::from_secs(10);
+pub(super) const SILENT_RETRY_WINDOW: Duration = Duration::from_secs(10);
 
 /// The live meter for one selected device.
 pub(super) struct Live<S: MeterSidecar> {
     pub(super) host: AudioMeterHost<S>,
-    pub(super) device: String,
-    pub(super) capture_target: String,
+    pub(super) route: CaptureRoute,
     /// When the sidecar most recently became the confirmed owner. Only time spent
     /// owning the handle counts toward [`SILENT_PROBE_WINDOW`] — time spent
     /// streaming or mid-handoff was never this device's chance to deliver a sample.
@@ -47,7 +47,7 @@ impl<S: MeterSidecar> Live<S> {
     }
 
     /// The card has held the handle for the whole probe window without a delivery.
-    fn is_untriggered(&self, now: Instant) -> bool {
+    pub(super) fn is_untriggered(&self, now: Instant) -> bool {
         let Some(owning_since) = self.owning_since else {
             return false;
         };
@@ -75,12 +75,14 @@ impl<F: SidecarFactory> AudioMeter<F> {
         let Some(live) = self.live.as_mut() else {
             return false;
         };
-        if live.device == target.device
-            && live.capture_target == target.capture_target
+        if live.route.device == target.device
+            && live.route.capture_target == target.capture_target
             && live.host.is_metering()
             && live.host.holds_device()
             && live.is_untriggered(now)
-            && self.pipewire_retried_targets.contains(&live.capture_target)
+            && self
+                .pipewire_retried_targets
+                .contains(&live.route.capture_target)
         {
             live.host.note_sidecar_unavailable();
             return true;
@@ -100,12 +102,12 @@ impl<F: SidecarFactory> AudioMeter<F> {
             if self.backend == cerastream_core::config::AudioBackend::Pipewire
                 && self
                     .pipewire_retried_targets
-                    .insert(live.capture_target.clone())
+                    .insert(live.route.capture_target.clone())
             {
                 self.retire_live(now);
                 return;
             }
-            self.untriggered.insert(live.device.clone());
+            self.untriggered.insert(live.route.device.clone());
         }
     }
 

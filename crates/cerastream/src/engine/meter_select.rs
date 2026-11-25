@@ -19,6 +19,7 @@ pub(super) enum MeterTargetKind {
 }
 
 /// The idle ALSA device the meter should sample, plus its stable identity.
+#[derive(Clone)]
 pub(super) struct MeterTarget {
     pub(super) device: String,
     pub(super) capture_target: String,

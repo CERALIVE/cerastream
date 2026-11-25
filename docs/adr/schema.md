@@ -1251,9 +1251,12 @@ export const sessionAudioSchema = z.object({
 });
 ```
 
-Wire types only [PARTIAL]: no engine implements them yet, and neither token is
-in `ENGINE_FEATURES` or advertised. Every field is optional on an existing
-payload, so a 0.26.0 reader strips the new keys and keeps the event or reply.
+`set-meter-targets` and `audio-level.input_states` are implemented, and the
+running engine advertises `audio-idle-input-meters` (ADR-0007 §14). The rest are
+wire types only [PARTIAL]: no engine implements them yet, and
+`audio-mix-source-follow` is not in `ENGINE_FEATURES` or advertised. Every field
+is optional on an existing payload, so a 0.26.0 reader strips the new keys and
+keeps the event or reply.
 
 - `set-meter-targets` replaces the idle meter target list. Each target reports
   under its own `input_id`. `reload-config.audio.meter_device` keeps working, and
@@ -1266,7 +1269,14 @@ payload, so a 0.26.0 reader strips the new keys and keeps the event or reply.
   schema version), not on the error code: an engine older than schema 0.27.0 has
   no such method and answers `cerastream.protocol.method_not_found`; one at
   schema 0.27.0 or later without the token answers `cerastream.internal` (not
-  supported).
+  supported). Replies and events on one connection are ordered: a level received
+  before the reply was published before the change, and once a changed list is
+  acknowledged no level published before the change follows the reply. The order
+  is of publication, not of sampling: a capture that stays open may publish a
+  slightly older sample after the change, under an id that names its device. On
+  another connection a level or hydration snapshot already picked for delivery
+  when the change applied may still arrive. Withheld levels leave a gap in the
+  topic's `seq`; re-sending the same list withholds none.
 - `audio-level.input_states` lists every meter target with a `state`:
   `level`, `quiet`, `muted`, `no_signal`, `absent`, `busy`, `unsupported` or
   `stale` (`METER_INPUT_STATES`). `inputs` keeps its exact shape and lists only

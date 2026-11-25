@@ -12,7 +12,13 @@ use super::super::PROGRAM_LEVEL_ELEMENT;
 #[derive(Default)]
 struct StreamingLevels {
     program: Option<AudioLevel>,
+    program_delivered: bool,
     inputs: Vec<(String, Option<AudioLevel>)>,
+}
+
+pub(crate) struct MeterReadings {
+    pub(crate) program_delivered: bool,
+    pub(crate) frame: Option<(AudioLevel, Vec<AudioInputLevel>)>,
 }
 
 /// Latest-wins handoff from the session bus to the engine's meter tick.
@@ -23,6 +29,7 @@ impl StreamingLevelTap {
     pub(crate) fn configure(&self, input_ids: &[String]) {
         *self.0.lock() = StreamingLevels {
             program: None,
+            program_delivered: false,
             inputs: input_ids.iter().map(|id| (id.clone(), None)).collect(),
         };
     }
@@ -36,6 +43,7 @@ impl StreamingLevelTap {
         let mut latest = self.0.lock();
         if name == PROGRAM_LEVEL_ELEMENT {
             latest.program = Some(level);
+            latest.program_delivered = true;
         } else if let Some(input) = name
             .strip_prefix("a_in_level_")
             .and_then(|index| index.parse::<usize>().ok())
@@ -45,8 +53,15 @@ impl StreamingLevelTap {
         }
     }
 
-    pub(crate) fn take(&self) -> Option<(AudioLevel, Vec<AudioInputLevel>)> {
+    pub(crate) fn take(&self) -> MeterReadings {
         let mut latest = self.0.lock();
+        let mut readings = MeterReadings {
+            program_delivered: std::mem::take(&mut latest.program_delivered),
+            frame: None,
+        };
+        if latest.program.is_none() {
+            return readings;
+        }
         // Do not invent a silent entry before an input has produced its first reading.
         let inputs = latest
             .inputs
@@ -68,7 +83,8 @@ impl StreamingLevelTap {
                     peak_db: level.peak_db.iter().map(finite).collect(),
                 })
             })
-            .collect::<Option<Vec<_>>>()?;
-        Some((latest.program.take()?, inputs))
+            .collect::<Option<Vec<_>>>();
+        readings.frame = inputs.and_then(|inputs| Some((latest.program.take()?, inputs)));
+        readings
     }
 }

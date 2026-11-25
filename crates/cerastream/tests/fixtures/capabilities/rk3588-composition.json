@@ -47,7 +47,8 @@
     "failover-rate-policy",
     "capture-selection-clear",
     "attempt-scoped-start",
-    "status-snapshot"
+    "status-snapshot",
+    "audio-idle-input-meters"
   ],
   "fec_capable": true,
   "latency_range": {

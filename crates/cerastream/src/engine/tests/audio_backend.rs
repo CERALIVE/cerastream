@@ -254,6 +254,70 @@ fn live_reload_persists_for_next_session_without_touching_monitor_or_graph() {
     assert_eq!(factory.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
+/// The program opens its cards through the backend its launch resolved. A reload that moves
+/// the meter between that and the meter handoff does not change what the barrier records.
+#[tokio::test]
+async fn a_reload_during_a_start_never_changes_what_the_barrier_records() {
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    const BOUND: Duration = Duration::from_secs(5);
+    gstreamer::init().expect("GStreamer initializes for the fake session");
+    for (program, reloaded) in [
+        (AudioBackend::Alsa, AudioBackendWire::Pipewire),
+        (AudioBackend::Pipewire, AudioBackendWire::Alsa),
+    ] {
+        let mut cfg = Config::default();
+        cfg.audio.backend = program;
+        let engine = Arc::new(Engine::new(cfg, HardwareKind::Generic));
+        engine.set_test_session_factory(Arc::new(|| Ok(Session::fake(Arc::new(NoopTransport)))));
+        let (entered, at_handoff) = oneshot::channel();
+        let (resume_handoff, resume) = oneshot::channel();
+        *engine.start_meter_barrier.lock() = Some((entered, resume));
+        let (entered, at_commit) = oneshot::channel();
+        let (resume_commit, resume) = oneshot::channel();
+        *engine.start_commit_barrier.lock() = Some((entered, resume));
+        let mut params = start_params(None);
+        params.pipeline = "rtmp".to_string();
+        let start = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.start_impl(params).await }
+        });
+        timeout(BOUND, at_handoff)
+            .await
+            .expect("bounded")
+            .expect("the start fixed its backend");
+
+        engine
+            .reload_config_impl(ReloadConfigParams {
+                audio: Some(ReloadAudioConfig {
+                    backend: Some(reloaded),
+                    ..ReloadAudioConfig::default()
+                }),
+                ..ReloadConfigParams::default()
+            })
+            .expect("a reload during a start applies");
+        resume_handoff.send(()).expect("the start waits");
+        timeout(BOUND, at_commit)
+            .await
+            .expect("bounded")
+            .expect("the program plays");
+
+        let barred = |backend| engine.audio_meter.lock().barred(backend);
+        assert!(barred(AudioBackend::Alsa), "{program}: an ALSA capture");
+        assert_eq!(
+            barred(AudioBackend::Pipewire),
+            program == AudioBackend::Alsa,
+            "{program}: a PipeWire capture"
+        );
+
+        resume_commit.send(()).expect("the start waits");
+        start.await.expect("joined").expect("the start commits");
+        engine.stop_impl(None).await.expect("stopped");
+        assert!(!barred(AudioBackend::Alsa), "{program}: gone");
+    }
+}
+
 #[test]
 fn capabilities_list_factory_supported_backends_and_effective_active_backend() {
     let mut cfg = Config::default();
