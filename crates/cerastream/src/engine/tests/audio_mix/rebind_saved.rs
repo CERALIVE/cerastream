@@ -23,6 +23,7 @@ also_on_pipewire!(
     audio_mix_config_change_at_every_step_never_saves_an_unanswered_rebind,
     audio_mix_rollback_at_every_step_never_saves_an_unanswered_rebind,
     audio_mix_rollback_puts_the_sound_back_with_the_picture,
+    audio_mix_rollback_keeps_the_operators_levels_as_intent,
     audio_mix_switch_made_while_a_change_waits_reaches_its_graph,
     audio_mix_switch_made_while_a_candidate_proves_itself_outlives_it,
     audio_mix_switch_made_while_a_rollback_proves_itself_outlives_it,

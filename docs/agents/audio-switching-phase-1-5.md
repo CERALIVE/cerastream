@@ -94,9 +94,11 @@ transaction (`engine/audio_mix/rebind.rs`):
   was refused, or whose session Stop or a config change retired, saves nothing. A re-bind
   whose client disconnected still commits and sends its event.
 - **Stop.** `Session::unwind` first retires the mix (nothing opens any more and the drain
-  ends), waits for an open under way, brings the pipeline to NULL and then closes every
-  device capture the mix ever opened that still lives, also one a re-bind holds. When it
-  returns nothing of the mix captures, on either backend.
+  ends), waits up to two seconds for an open under way, brings the pipeline to NULL and then
+  closes every device capture the mix ever opened that still lives, also one a re-bind
+  holds. When it returns nothing of the mix captures, on either backend, except a card whose
+  open takes longer than that: it closes itself when its open ends. The bound keeps a config
+  change inside its teardown deadline, past which it would stop the stream.
 
 A capture no leg reads is closed by the re-bind that left it, state-locked so the pipeline
 cannot restart it on its way out; a refused one closes once its thread has left the leg,

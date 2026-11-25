@@ -27,6 +27,7 @@ also_on_pipewire!(
     audio_mix_a_queued_noop_rebind_is_refused_once_stop_retires_the_mix,
     audio_mix_stop_during_the_drain_refuses_the_rebind,
     audio_mix_stop_while_a_capture_opens_waits_for_it_and_releases_it,
+    audio_mix_stop_does_not_wait_out_an_open_that_takes_too_long,
     audio_mix_released_capture_stays_stopped_through_a_pipeline_state_change,
     audio_mix_stop_between_the_swap_and_the_reply_refuses_the_rebind,
     audio_mix_stop_while_the_old_capture_closes_refuses_the_rebind,
@@ -471,7 +472,7 @@ async fn audio_mix_stop_while_a_capture_opens_waits_for_it_and_releases_it() {
         .recv_timeout(Duration::from_secs(5))
         .expect("the re-bind opens its capture");
     let mut stop = Box::pin(live.h.engine.stop(None));
-    tokio::time::timeout(Duration::from_secs(3), stop.as_mut())
+    tokio::time::timeout(Duration::from_secs(1), stop.as_mut())
         .await
         .expect_err("Stop returned while a capture was opening");
     drop(release);
@@ -491,6 +492,37 @@ async fn audio_mix_stop_while_a_capture_opens_waits_for_it_and_releases_it() {
             element.name()
         );
     }
+}
+
+/// A config change must be torn down in five seconds, so a card that will not open is not
+/// waited for: its late capture closes itself.
+#[tokio::test]
+async fn audio_mix_stop_does_not_wait_out_an_open_that_takes_too_long() {
+    let live = Live::new(source_and_mic("hw:CARD=A"));
+    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    let mut events = subscribe(&live);
+    let (opening_tx, opening) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    live.h.pipeline.connect_element_added(move |_, element| {
+        if element.name().starts_with("a_cap_tee_") {
+            let _ = opening_tx.send(());
+            let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        }
+    });
+    let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+    assert!(!poll_once(request.as_mut()));
+    opening
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the re-bind opens its capture");
+    tokio::time::timeout(Duration::from_secs(5), live.h.engine.stop(None))
+        .await
+        .expect("Stop waits for that open without end")
+        .unwrap();
+    drop(release);
+    refused_unheard(request.await, &mut events);
+    assert_eq!(live.h.captures("C"), 0, "the late capture is taken out");
+    assert_eq!(live.h.capturing(), Vec::<String>::new(), "and stopped");
 }
 
 #[tokio::test]

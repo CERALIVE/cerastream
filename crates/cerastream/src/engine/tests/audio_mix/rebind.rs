@@ -20,6 +20,7 @@ also_on_pipewire!(
     audio_mix_start_source_leg_on_a_device_leg_opens_one_capture,
     audio_mix_shared_capture_feeds_an_overlapping_track_once,
     audio_mix_rebind_onto_another_legs_device_shares_its_capture,
+    audio_mix_source_leg_carries_embedded_audio_under_its_own_id,
     audio_mix_rebind_reply_follows_the_last_old_sample_at_the_encoder,
     audio_mix_rebound_leg_stays_silent_while_its_old_capture_drops_and_recovers,
     audio_mix_rebind_to_an_unknown_device_changes_nothing,
