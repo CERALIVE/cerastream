@@ -124,9 +124,9 @@ impl Rig {
             .live
             .iter()
             .chain(targets.filter_map(|capture| capture.live.as_ref()))
-            .filter(|live| [self.program, live.backend].contains(&AudioBackend::Alsa))
+            .filter(|live| [self.program, live.route.backend].contains(&AudioBackend::Alsa))
             .filter(|live| live.host.holds_device())
-            .map(|live| live.device.clone())
+            .map(|live| live.route.device.clone())
             .collect()
     }
 

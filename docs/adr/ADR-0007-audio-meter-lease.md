@@ -672,6 +672,13 @@ running engine advertises `audio-idle-input-meters`.
   capture, and each reports that capture's level under its own id. A target's
   `backend` overrides the engine's configured one, so `hw:CARD=X` through ALSA and
   through PipeWire are two captures. Display names play no part.
+- **An idle replacement waits for confirmed release.** A retiring sidecar keeps its
+  selected endpoint, backend and native address until release is confirmed, even if
+  the target is removed or PipeWire assigns the same card a new address. Within a
+  backend, another idle sidecar cannot open either that endpoint or that native address.
+  A retained single-preference sidecar can carry program levels without giving up its
+  capture, so it fences the same route while it may still hold the device. Other idle
+  routes remain eligible; the program's launch barrier is separate.
 - **Pinned, never substituted.** A target resolves only to the endpoint it names: a
   registry candidate with that card, an opaque ALSA PCM verbatim, or, under a
   PipeWire engine whose registry lists PipeWire nodes only, the ALSA card opened

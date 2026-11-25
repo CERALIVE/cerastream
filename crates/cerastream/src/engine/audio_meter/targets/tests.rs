@@ -23,6 +23,7 @@ use super::super::{AudioMeter, SidecarFactory};
 
 mod hydration;
 mod lease;
+mod ownership;
 mod release;
 mod session;
 

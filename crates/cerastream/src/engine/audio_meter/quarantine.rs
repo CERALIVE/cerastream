@@ -56,13 +56,32 @@ const MAX_CONSECUTIVE_RELEASE_FAILURES: u32 = 3;
 /// restarted — is not locked out for the life of the process.
 const RELEASE_BACKOFF_WINDOW: Duration = Duration::from_secs(300);
 
-/// A sidecar retired while its release was still outstanding, retained (never
-/// dropped) so [`AudioMeter::poll_quarantine`] can reap it the moment release
-/// actually completes instead of abandoning it to `Drop`.
+/// The selected endpoint and native address of a capture, both fixed at open time.
+pub(super) struct CaptureRoute {
+    pub(super) backend: AudioBackend,
+    pub(super) device: String,
+    pub(super) capture_target: String,
+}
+
+impl CaptureRoute {
+    pub(super) fn new(backend: AudioBackend, target: &MeterTarget) -> Self {
+        Self {
+            backend,
+            device: target.device.clone(),
+            capture_target: target.capture_target.clone(),
+        }
+    }
+
+    fn conflicts(&self, backend: AudioBackend, target: &MeterTarget) -> bool {
+        self.backend == backend
+            && (self.capture_target == target.capture_target || target.same_endpoint(&self.device))
+    }
+}
+
+/// Retain both the sidecar and the ownership it still holds until release is confirmed.
 pub(super) struct Quarantined<S> {
     sidecar: S,
-    backend: AudioBackend,
-    target: String,
+    route: CaptureRoute,
 }
 
 /// A target's recent release history: how many retirements in a row failed to
@@ -81,12 +100,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// its still-releasing pipeline exactly as described above.
     pub(super) fn retire_live(&mut self, now: Instant) {
         if let Some(live) = self.live.take() {
-            self.retire_sidecar(
-                live.host.into_sidecar(),
-                live.backend,
-                live.capture_target,
-                now,
-            );
+            self.retire_sidecar(live.host.into_sidecar(), live.route, now);
         }
     }
 
@@ -98,18 +112,13 @@ impl<F: SidecarFactory> AudioMeter<F> {
     pub(super) fn retire_sidecar(
         &mut self,
         mut sidecar: F::Sidecar,
-        backend: AudioBackend,
-        target: String,
+        route: CaptureRoute,
         now: Instant,
     ) {
         let released_cleanly = sidecar.poll_release();
-        self.record_release_outcome(&target, released_cleanly, now);
+        self.record_release_outcome(&route.capture_target, released_cleanly, now);
         if !released_cleanly {
-            self.quarantine.push(Quarantined {
-                sidecar,
-                backend,
-                target,
-            });
+            self.quarantine.push(Quarantined { sidecar, route });
         }
     }
 
@@ -126,29 +135,38 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// one that completes leaves the quarantine.
     pub(super) fn close_barred_quarantine(&mut self) {
         let mut quarantine = std::mem::take(&mut self.quarantine);
-        quarantine.retain_mut(|held| !(self.barred(held.backend) && held.sidecar.close()));
+        quarantine.retain_mut(|held| !(self.barred(held.route.backend) && held.sidecar.close()));
         self.quarantine = quarantine;
     }
 
     /// Whether a quarantined capture may still hold a card a launching program needs.
     pub(super) fn barred_release_outstanding(&self) -> bool {
-        self.quarantine.iter().any(|held| self.barred(held.backend))
+        self.quarantine
+            .iter()
+            .any(|held| self.barred(held.route.backend))
     }
 
-    /// Whether `target` may currently be (re)opened. Blocked while its own
-    /// quarantined release is still outstanding — the hard bound that caps the
-    /// leak at one outstanding pipeline per target rather than one per retry —
-    /// or while its consecutive-failure backoff has not yet elapsed.
-    pub(super) fn target_blocked(&self, target: &str, now: Instant) -> bool {
+    /// Refuse another idle capture while its device or native address is still owned.
+    pub(super) fn target_blocked(
+        &self,
+        backend: AudioBackend,
+        target: &MeterTarget,
+        now: Instant,
+    ) -> bool {
+        // Targets can be set while a program still uses the legacy host for levels.
         if self
-            .quarantine
-            .iter()
-            .any(|quarantined| quarantined.target == target)
+            .live
+            .as_ref()
+            .is_some_and(|live| live.host.holds_device() && live.route.conflicts(backend, target))
+            || self
+                .quarantine
+                .iter()
+                .any(|held| held.route.conflicts(backend, target))
         {
             return true;
         }
         self.release_health
-            .get(target)
+            .get(&target.capture_target)
             .and_then(|health| health.blocked_until)
             .is_some_and(|until| now < until)
     }

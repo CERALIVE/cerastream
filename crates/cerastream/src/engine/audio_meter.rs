@@ -31,7 +31,7 @@ use cerastream_ipc::events::Event;
 use self::barrier::Program;
 use self::demotion::Live;
 use self::mode::MeterMode;
-use self::quarantine::{Quarantine, ReleaseHealth};
+use self::quarantine::{CaptureRoute, Quarantine, ReleaseHealth};
 use super::meter_bridge::{drain_events, observation_to_event};
 use super::meter_select::{select_idle_candidates, MeterTarget, MeterTargetKind};
 
@@ -487,9 +487,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
             .iter()
             .find(|c| !self.untriggered.contains(&c.device));
         match (target, self.live.as_mut()) {
-            (Some(t), Some(live)) if live.device == t.device => {
+            (Some(t), Some(live)) if live.route.device == t.device => {
                 let target_changed = self.backend == AudioBackend::Pipewire
-                    && live.capture_target != t.capture_target;
+                    && live.route.capture_target != t.capture_target;
                 if target_changed {
                     self.retire_live(now);
                     self.live = self.build_live(t, now);
@@ -534,14 +534,14 @@ impl<F: SidecarFactory> AudioMeter<F> {
         // failed enough times in a row to trip the backoff, is refused a fresh
         // sidecar entirely — this is what caps a permanently-errored node's cost
         // at one outstanding pipeline instead of one more every reconcile cycle.
-        if self.target_blocked(&target.capture_target, now) {
+        if self.target_blocked(self.backend, target, now) {
             return None;
         }
         let sidecar = match self.factory.open(self.backend, &target.capture_target) {
             Ok(sidecar) => sidecar,
             Err(failed) => {
                 if let Some(sidecar) = failed {
-                    self.retire_sidecar(sidecar, self.backend, target.capture_target.clone(), now);
+                    self.retire_sidecar(sidecar, CaptureRoute::new(self.backend, target), now);
                 }
                 return None;
             }
@@ -553,9 +553,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         }
         Some(Live {
             host,
-            backend: self.backend,
-            device: target.device.clone(),
-            capture_target: target.capture_target.clone(),
+            route: CaptureRoute::new(self.backend, target),
             owning_since: None,
         })
     }
@@ -1165,13 +1163,17 @@ mod tests {
         let mut meter: AudioMeter<FailsOnceThenReleasesFactory> =
             AudioMeter::with_factory(AudioBackend::Alsa, FailsOnceThenReleasesFactory);
         let t0 = Instant::now();
-        let target = DJI.to_string();
+        let target = MeterTarget::opaque(DJI.to_string());
 
         for i in 0..3 {
             let sidecar = FailsOnceThenReleases {
                 polls: Cell::new(0),
             };
-            meter.retire_sidecar(sidecar, AudioBackend::Alsa, target.clone(), t0 + TICK * i);
+            meter.retire_sidecar(
+                sidecar,
+                CaptureRoute::new(AudioBackend::Alsa, &target),
+                t0 + TICK * i,
+            );
             meter.poll_quarantine();
         }
         assert!(
@@ -1181,15 +1183,15 @@ mod tests {
         );
 
         assert!(
-            meter.target_blocked(&target, t0 + TICK * 3),
+            meter.target_blocked(AudioBackend::Alsa, &target, t0 + TICK * 3),
             "three consecutive release failures in a row must trip the backoff",
         );
         assert!(
-            meter.target_blocked(&target, t0 + Duration::from_secs(299)),
+            meter.target_blocked(AudioBackend::Alsa, &target, t0 + Duration::from_secs(299)),
             "and the backoff must still hold just before its window elapses",
         );
         assert!(
-            !meter.target_blocked(&target, t0 + Duration::from_secs(301)),
+            !meter.target_blocked(AudioBackend::Alsa, &target, t0 + Duration::from_secs(301)),
             "but clear once the window has elapsed, so a target that recovers \
              is retried again rather than staying blocked for the process's life",
         );
@@ -1517,7 +1519,7 @@ mod tests {
 
         assert_eq!(&*opened.borrow(), &[TARGET.to_string()]);
         assert_eq!(
-            meter.live.as_ref().map(|live| live.device.as_str()),
+            meter.live.as_ref().map(|live| live.route.device.as_str()),
             Some(SELECTION),
             "reporting and preferences retain the persisted card vocabulary"
         );

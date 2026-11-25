@@ -29,6 +29,7 @@ use cerastream_ipc::messages::MeterTarget as WireTarget;
 use super::super::audio_backend::backend_from_wire;
 use super::super::meter_select::{select_idle_candidates, MeterTarget, MeterTargetKind};
 use super::demotion::{Live, SILENT_PROBE_WINDOW, SILENT_RETRY_WINDOW};
+use super::quarantine::CaptureRoute;
 use super::{AudioMeter, SidecarFactory};
 
 /// The peak under which a delivering input reads `quiet`: the -60 dBFS floor the
@@ -329,7 +330,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     pub(super) fn retire_closing(&mut self, live: Live<F::Sidecar>, now: Instant) {
         let mut sidecar = live.host.into_sidecar();
         sidecar.close();
-        self.retire_sidecar(sidecar, live.backend, live.capture_target, now);
+        self.retire_sidecar(sidecar, live.route, now);
     }
 
     pub(super) fn tick_targets(&mut self, registry: &DeviceRegistry, now: Instant) -> Vec<Event> {
@@ -383,7 +384,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             }
         };
         let replaced = capture.live.as_ref().is_some_and(|live| {
-            live.capture_target != target.capture_target || live.host.is_parked()
+            live.route.capture_target != target.capture_target || live.host.is_parked()
         });
         if replaced {
             if let Some(live) = capture.live.take() {
@@ -413,7 +414,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         target: &MeterTarget,
         now: Instant,
     ) {
-        if self.target_blocked(&target.capture_target, now) {
+        if self.target_blocked(capture.backend, target, now) {
             capture.idle = Idle::Busy;
             return;
         }
@@ -424,20 +425,13 @@ impl<F: SidecarFactory> AudioMeter<F> {
             Ok(sidecar) => {
                 capture.live = Some(Live {
                     host: AudioMeterHost::new(sidecar, target.identity.clone()),
-                    backend: capture.backend,
-                    device: target.device.clone(),
-                    capture_target: target.capture_target.clone(),
+                    route: CaptureRoute::new(capture.backend, target),
                     owning_since: None,
                 });
             }
             Err(failed) => {
                 if let Some(sidecar) = failed {
-                    self.retire_sidecar(
-                        sidecar,
-                        capture.backend,
-                        target.capture_target.clone(),
-                        now,
-                    );
+                    self.retire_sidecar(sidecar, CaptureRoute::new(capture.backend, target), now);
                 }
                 capture.idle = Idle::Busy;
                 capture.silent = false;
