@@ -329,6 +329,10 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             } else if let Some(level) = self.sidecar.poll_level() {
                 self.emit_level(MeterOwner::Sidecar, level, now);
             }
+        } else if self.is_parked() && self.holds_device() {
+            // Parking does not prove release. Consume a delayed acknowledgement
+            // without touching program reporting or repeating the bounded close.
+            self.sidecar.poll_release();
         }
         self.check_streaming_delivery(now);
     }

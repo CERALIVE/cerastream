@@ -143,6 +143,37 @@ impl<S: MeterSidecar> Capture<S> {
         retry
     }
 
+    /// Advance a capture and hand any displaced owner back for retirement.
+    fn advance(&mut self, resolved: &Result<MeterTarget, Idle>, now: Instant) -> Option<Live<S>> {
+        let target = match resolved {
+            Ok(target) => target,
+            Err(idle) => {
+                self.idle = *idle;
+                self.silent = false;
+                self.retry_at = None;
+                self.reading = None;
+                return self.live.take();
+            }
+        };
+        if let Some(live) = self.live.as_ref() {
+            let parked = live.host.is_parked();
+            if parked || live.route.capture_target != target.capture_target {
+                // A parked host hit a device error on a listed device: no signal,
+                // retried at the silent cadence rather than every tick.
+                if parked {
+                    self.silent = true;
+                    self.retry_at = Some(now + SILENT_RETRY_WINDOW);
+                }
+                self.reading = None;
+                return self.live.take();
+            }
+        }
+        if self.poll(target, now) {
+            return self.live.take();
+        }
+        None
+    }
+
     fn state(&self, now: Instant) -> MeterInputState {
         let Some(live) = self.live.as_ref() else {
             if self.silent {
@@ -196,6 +227,13 @@ impl<S: MeterSidecar> Targets<S> {
 
     pub(super) fn is_active(&self) -> bool {
         !self.list.is_empty()
+    }
+
+    pub(super) fn owners(&self) -> impl Iterator<Item = &Live<S>> {
+        self.captures
+            .iter()
+            .filter_map(|capture| capture.live.as_ref())
+            .chain(&self.retiring)
     }
 
     /// The hydration snapshot for a late subscriber when no host carries it.
@@ -340,99 +378,57 @@ impl<F: SidecarFactory> AudioMeter<F> {
         let alsa = select_idle_candidates(registry, AudioBackend::Alsa);
         let pipewire = select_idle_candidates(registry, AudioBackend::Pipewire);
         let registry_lists_cards = self.backend == AudioBackend::Alsa;
-        let mut captures = std::mem::take(&mut self.targets.captures);
-        for capture in &mut captures {
-            if self.barred(capture.backend) {
+        // Retire displaced owners before any new admission, independent of roster order.
+        let mut openings = Vec::new();
+        for index in 0..self.targets.captures.len() {
+            let backend = self.targets.captures[index].backend;
+            if self.barred(backend) {
                 continue;
             }
-            let candidates = match capture.backend {
+            let candidates = match backend {
                 AudioBackend::Alsa => &alsa,
                 AudioBackend::Pipewire => &pipewire,
             };
-            let resolved = resolve(
-                &capture.device,
-                capture.backend,
-                candidates,
-                registry_lists_cards,
-            );
-            self.drive_capture(capture, resolved, now);
+            let capture = &mut self.targets.captures[index];
+            let resolved = resolve(&capture.device, backend, candidates, registry_lists_cards);
+            let retiring = capture.advance(&resolved, now);
+            if let Ok(target) = resolved {
+                if capture.live.is_none() && capture.retry_at.is_none_or(|at| now >= at) {
+                    openings.push((index, target));
+                }
+            }
+            if let Some(live) = retiring {
+                self.retire_closing(live, now);
+            }
         }
-        self.targets.captures = captures;
+        for (index, target) in openings {
+            self.open_capture(index, &target, now);
+        }
         if self.barrier().is_some() {
             return Vec::new();
         }
         self.publish_targets(now)
     }
 
-    fn drive_capture(
-        &mut self,
-        capture: &mut Capture<F::Sidecar>,
-        resolved: Result<MeterTarget, Idle>,
-        now: Instant,
-    ) {
-        let target = match resolved {
-            Ok(target) => target,
-            Err(idle) => {
-                if let Some(live) = capture.live.take() {
-                    self.retire_closing(live, now);
-                }
-                capture.idle = idle;
-                capture.silent = false;
-                capture.retry_at = None;
-                capture.reading = None;
-                return;
-            }
-        };
-        let replaced = capture.live.as_ref().is_some_and(|live| {
-            live.route.capture_target != target.capture_target || live.host.is_parked()
-        });
-        if replaced {
-            if let Some(live) = capture.live.take() {
-                // A parked host hit a device error on a listed device: no signal,
-                // retried at the silent cadence rather than every tick.
-                if live.host.is_parked() {
-                    capture.silent = true;
-                    capture.retry_at = Some(now + SILENT_RETRY_WINDOW);
-                }
-                self.retire_closing(live, now);
-            }
-            capture.reading = None;
-        }
-        if capture.poll(&target, now) {
-            if let Some(live) = capture.live.take() {
-                self.retire_closing(live, now);
-            }
-        }
-        if capture.live.is_none() && capture.retry_at.is_none_or(|at| now >= at) {
-            self.open_capture(capture, &target, now);
-        }
-    }
-
-    fn open_capture(
-        &mut self,
-        capture: &mut Capture<F::Sidecar>,
-        target: &MeterTarget,
-        now: Instant,
-    ) {
-        if self.target_blocked(capture.backend, target, now) {
-            capture.idle = Idle::Busy;
+    fn open_capture(&mut self, index: usize, target: &MeterTarget, now: Instant) {
+        let backend = self.targets.captures[index].backend;
+        if self.target_blocked(backend, target, now) {
+            self.targets.captures[index].idle = Idle::Busy;
             return;
         }
-        match self
-            .factory
-            .open_pinned(capture.backend, &target.capture_target)
-        {
+        match self.factory.open_pinned(backend, &target.capture_target) {
             Ok(sidecar) => {
-                capture.live = Some(Live {
+                self.targets.captures[index].live = Some(Live {
                     host: AudioMeterHost::new(sidecar, target.identity.clone()),
-                    route: CaptureRoute::new(capture.backend, target),
+                    route: CaptureRoute::new(backend, target),
                     owning_since: None,
                 });
             }
             Err(failed) => {
                 if let Some(sidecar) = failed {
-                    self.retire_sidecar(sidecar, CaptureRoute::new(capture.backend, target), now);
+                    self.retire_sidecar(sidecar, CaptureRoute::new(backend, target), now);
                 }
+                let capture = &mut self.targets.captures[index];
                 capture.idle = Idle::Busy;
                 capture.silent = false;
                 capture.retry_at = Some(now + SILENT_PROBE_WINDOW);

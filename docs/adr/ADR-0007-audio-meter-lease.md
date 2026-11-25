@@ -672,13 +672,15 @@ running engine advertises `audio-idle-input-meters`.
   capture, and each reports that capture's level under its own id. A target's
   `backend` overrides the engine's configured one, so `hw:CARD=X` through ALSA and
   through PipeWire are two captures. Display names play no part.
-- **An idle replacement waits for confirmed release.** A retiring sidecar keeps its
-  selected endpoint, backend and native address until release is confirmed, even if
-  the target is removed or PipeWire assigns the same card a new address. Within a
-  backend, another idle sidecar cannot open either that endpoint or that native address.
-  A retained single-preference sidecar can carry program levels without giving up its
-  capture, so it fences the same route while it may still hold the device. Other idle
-  routes remain eligible; the program's launch barrier is separate.
+- **An idle replacement waits for confirmed release.** A sidecar keeps its selected
+  endpoint, backend and native address until release is confirmed, even if the target
+  is removed or PipeWire assigns the same card a new address. The coordinator retires
+  displaced captures before admitting opens and checks actual live, retiring and
+  quarantined owners at each open, including failures that returned a sidecar earlier
+  in the tick. Within a backend, no idle sidecar can open an endpoint or native address
+  another sidecar may still hold. A parked single-preference host consumes delayed
+  release acknowledgements without blocking or changing program level reporting.
+  Other routes remain eligible; the program's launch barrier is separate.
 - **Pinned, never substituted.** A target resolves only to the endpoint it names: a
   registry candidate with that card, an opaque ALSA PCM verbatim, or, under a
   PipeWire engine whose registry lists PipeWire nodes only, the ALSA card opened
@@ -721,7 +723,10 @@ running engine advertises `audio-idle-input-meters`.
 - **Recovery is bounded.** A silent ALSA card is re-realized once per §10 retry
   window (10 s); a silent PipeWire node gets one fresh realization (§5.1) and then
   stays open. A failed open whose release is confirmed is retried every 2 s, and the
-  sidecar it realized is retired through the §5.1 quarantine, never dropped. GstBin undoes a failed step
+  sidecar it realized is retired through the §5.1 quarantine, never dropped. Release
+  failure history follows the selected endpoint and backend across native address
+  changes; it cannot delay a different card that reuses an address after verified
+  release. GstBin undoes a failed step
   only to the state it began in, so a start that fails after the open (READY to
   PAUSED, where `pipewiresrc` connects its stream) left every element at READY;
   `MeterSidecarPipeline` now tries, within its bounded wait, to return a failed PLAYING

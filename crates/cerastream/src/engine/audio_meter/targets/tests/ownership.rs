@@ -4,6 +4,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 
 use super::*;
 
+mod lifecycle;
+
 const CARD: &str = "hw:CARD=DJIPocket3";
 const OLD: &str = "71";
 const NEW: &str = "alsa_input.usb-DJI_MIC_MINI.analog-stereo";

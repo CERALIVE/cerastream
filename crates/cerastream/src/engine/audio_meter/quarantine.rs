@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::MeterSidecar;
+use cerastream_core::sources::AlsaPcmSpec;
 
 use crate::engine::meter_select::MeterTarget;
 
@@ -78,6 +79,14 @@ impl CaptureRoute {
     }
 }
 
+fn release_key(backend: AudioBackend, device: &str) -> (&'static str, String) {
+    let endpoint = match AlsaPcmSpec::classify(device) {
+        AlsaPcmSpec::Card { card_id, .. } => format!("hw:CARD={card_id}"),
+        AlsaPcmSpec::Opaque(pcm) => pcm,
+    };
+    (backend.as_str(), endpoint)
+}
+
 /// Retain both the sidecar and the ownership it still holds until release is confirmed.
 pub(super) struct Quarantined<S> {
     sidecar: S,
@@ -116,7 +125,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         now: Instant,
     ) {
         let released_cleanly = sidecar.poll_release();
-        self.record_release_outcome(&route.capture_target, released_cleanly, now);
+        self.record_release_outcome(&route, released_cleanly, now);
         if !released_cleanly {
             self.quarantine.push(Quarantined { sidecar, route });
         }
@@ -153,11 +162,11 @@ impl<F: SidecarFactory> AudioMeter<F> {
         target: &MeterTarget,
         now: Instant,
     ) -> bool {
-        // Targets can be set while a program still uses the legacy host for levels.
         if self
             .live
-            .as_ref()
-            .is_some_and(|live| live.host.holds_device() && live.route.conflicts(backend, target))
+            .iter()
+            .chain(self.targets.owners())
+            .any(|live| live.host.holds_device() && live.route.conflicts(backend, target))
             || self
                 .quarantine
                 .iter()
@@ -166,7 +175,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             return true;
         }
         self.release_health
-            .get(&target.capture_target)
+            .get(&release_key(backend, &target.device))
             .and_then(|health| health.blocked_until)
             .is_some_and(|until| now < until)
     }
@@ -178,23 +187,31 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// than inheriting a stale backoff for a device that is not even the same
     /// physical unit any more.
     pub(super) fn prune_release_health(&mut self, candidates: &[MeterTarget]) {
-        self.release_health.retain(|target, _| {
-            candidates
-                .iter()
-                .any(|candidate| &candidate.capture_target == target)
+        self.release_health.retain(|(backend, endpoint), _| {
+            *backend != self.backend.as_str()
+                || candidates
+                    .iter()
+                    .any(|candidate| candidate.same_endpoint(endpoint))
         });
     }
 
-    fn record_release_outcome(&mut self, target: &str, released_cleanly: bool, now: Instant) {
-        let health = self.release_health.entry(target.to_string()).or_default();
+    fn record_release_outcome(
+        &mut self,
+        route: &CaptureRoute,
+        released_cleanly: bool,
+        now: Instant,
+    ) {
+        let key = release_key(route.backend, &route.device);
         if released_cleanly {
-            *health = TargetHealth::default();
+            self.release_health.remove(&key);
             return;
         }
+        let health = self.release_health.entry(key).or_default();
         health.consecutive_failures += 1;
         if health.consecutive_failures >= MAX_CONSECUTIVE_RELEASE_FAILURES {
             let blocked_until = now + RELEASE_BACKOFF_WINDOW;
             health.blocked_until = Some(blocked_until);
+            let target = &route.capture_target;
             cerastream_core::jlog!(
                 Info,
                 "WARN meter-sidecar-backoff: {target} failed to release cleanly \
@@ -210,4 +227,4 @@ impl<F: SidecarFactory> AudioMeter<F> {
 /// them, the same split [`super::barrier`] and [`super::demotion`] use for
 /// their own state.
 pub(super) type Quarantine<S> = Vec<Quarantined<S>>;
-pub(super) type ReleaseHealth = BTreeMap<String, TargetHealth>;
+pub(super) type ReleaseHealth = BTreeMap<(&'static str, String), TargetHealth>;
