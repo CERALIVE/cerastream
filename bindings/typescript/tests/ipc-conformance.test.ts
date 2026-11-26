@@ -38,6 +38,7 @@ import {
 	switchAudioResultSchema,
 	V1_METHODS,
 } from '../src/messages.js';
+import { checkMicRoutesParamsSchema, checkMicRoutesResultSchema } from '../src/mic-routes.js';
 import {
 	listSwitchTargetsParamsSchema,
 	listSwitchTargetsResultSchema,
@@ -84,6 +85,10 @@ const additiveMethodSchemas: Record<string, { params: z.ZodTypeAny; result: z.Zo
 	'get-audio-mix': {
 		params: getAudioMixParamsSchema,
 		result: getAudioMixResultSchema,
+	},
+	'check-mic-routes': {
+		params: checkMicRoutesParamsSchema,
+		result: checkMicRoutesResultSchema,
 	},
 };
 
@@ -142,10 +147,29 @@ function schemaFor(entry: FixtureEntry): z.ZodTypeAny {
 }
 
 describe('Rust IPC fixtures conform to the TS Zod contract', () => {
+	test('microphone verify rejects missing or malformed proof rather than admitting', () => {
+		const request = checkMicRoutesParamsSchema.parse(loadJson('check-mic-routes.params.json'));
+		expect(request.operation.kind).toBe('verify');
+		if (request.operation.kind !== 'verify') throw new Error('fixture must verify a saved proof');
+		const [proof] = request.operation.expected;
+		expect(
+			checkMicRoutesParamsSchema.safeParse({
+				...request,
+				operation: { kind: 'verify' },
+			}).success,
+		).toBe(false);
+		expect(
+			checkMicRoutesParamsSchema.safeParse({
+				...request,
+				operation: { kind: 'verify', expected: [`${proof}\n`] },
+			}).success,
+		).toBe(false);
+	});
+
 	test('manifest is well-formed and protocol-pinned', () => {
 		expect(manifest.protocol).toBe('cerastream-ipc/1');
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
-		expect(manifest.fixtures.length).toBe(67);
+		expect(manifest.fixtures.length).toBe(70);
 	});
 
 	test('every fixture parses against its schema and re-encodes stably', () => {

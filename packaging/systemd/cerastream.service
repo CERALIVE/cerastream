@@ -31,6 +31,11 @@ RuntimeDirectoryMode=0750
 StateDirectory=cerastream
 StateDirectoryMode=0750
 
+# Select the stock image's engine-private UCM tree. Ordinary direct PCM lookup
+# does not consult it; other in-process UCM users would see this same setting.
+# The global ALSA_CONFIG_PATH and the separate PipeWire daemon are unchanged.
+Environment=ALSA_CONFIG_UCM2=/usr/share/cerastream/mic-ucm
+
 # The package always creates /etc/cerastream.toml. Running without --config enters
 # the simulation-only supervisor and exposes no control socket or preview service.
 ExecStart=/usr/bin/cerastream run --config /etc/cerastream.toml
@@ -72,10 +77,10 @@ WatchdogSec=90
 # SIGKILL of MainPID, WatchdogSec SIGABRT): 0/15 repairs completed under `mixed`,
 # 15/15 under `process`. Reproduce with packaging/tests/killmode-helper-survival/.
 #
-# The daemon itself forks NOTHING — GStreamer runs in-process threads and the
-# SRTLA sender is a separate unit reached over a socket — so `process` gives up
-# no cleanup this unit was relying on. The only cgroup survivor is that helper,
-# which exits on its own within ~2 s of finishing the rebind.
+# GStreamer runs in-process threads and the SRTLA sender is a separate unit.
+# A qualified microphone observer can run a time-limited pw-dump child. Its
+# timeout bounds the child even if the engine exits; keep the UVC repair helper
+# free to finish its rebind.
 KillMode=process
 SyslogIdentifier=cerastream
 

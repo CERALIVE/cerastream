@@ -66,6 +66,12 @@ import {
 	switchAudioParamsSchema,
 	switchAudioResultSchema,
 } from './messages.js';
+import {
+	type CheckMicRoutesParams,
+	type CheckMicRoutesResult,
+	checkMicRoutesParamsSchema,
+	checkMicRoutesResultSchema,
+} from './mic-routes.js';
 import { controlSocketPath } from './paths.js';
 import { type ListSwitchTargetsResult, listSwitchTargetsResultSchema } from './session-switch.js';
 import {
@@ -167,6 +173,8 @@ export interface CerastreamClient {
 	 * when no mix runs.
 	 */
 	getAudioMix(): Promise<GetAudioMixResult>;
+	/** Read-only observation. Require the running engine's `mic-route-check` token. */
+	checkMicRoutes?(params: CheckMicRoutesParams): Promise<CheckMicRoutesResult>;
 
 	/**
 	 * Replace the idle per-input meter targets. Gate on `audio-idle-input-meters` in the
@@ -264,6 +272,7 @@ export interface CerastreamClient {
 
 interface Pending {
 	method: string;
+	proof?: { socket: LineSocket; deadline: number };
 	resolve(value: unknown): void;
 	reject(err: Error): void;
 	timer: ReturnType<typeof setTimeout>;
@@ -280,6 +289,10 @@ const DEFAULTS = {
 	reconnectInitialDelayMs: 200,
 	reconnectMaxDelayMs: 5_000,
 } as const;
+
+const proofSuccessEnvelopeSchema = rpcResponseSchema.strict();
+const proofErrorEnvelopeSchema = rpcErrorSchema.strict();
+const verifiedStartResultSchema = startResultSchema.required({ attempt_id: true }).strict();
 
 class ClientImpl implements CerastreamClient {
 	hello!: HelloResult;
@@ -319,7 +332,7 @@ class ClientImpl implements CerastreamClient {
 		const socket = new LineSocket(this.socketPath);
 		try {
 			await socket.open({
-				onLine: (line) => this.onLine(line),
+				onLine: (line) => this.onLine(socket, line),
 				onClose: (err) => this.onClose(err),
 			});
 		} catch (err) {
@@ -343,6 +356,13 @@ class ClientImpl implements CerastreamClient {
 	async start(params: StartParams): Promise<StartResult> {
 		const parsed = startParamsSchema.parse(params);
 		if (parsed.attempt_id === undefined) {
+			if (parsed.mic_route_proofs !== undefined) {
+				throw new CerastreamConnectionError(
+					'Verified Start requires a prepared attempt',
+					undefined,
+					'lost',
+				);
+			}
 			return startResultSchema.parse(await this.rawRequest('start', parsed));
 		}
 		const socket = this.socket;
@@ -353,7 +373,12 @@ class ClientImpl implements CerastreamClient {
 				'lost',
 			);
 		}
-		const result = startResultSchema.parse(await this.rawRequest('start', parsed));
+		const method = parsed.mic_route_proofs === undefined ? 'start' : 'start-verified';
+		const raw = await this.rawRequest(method, parsed);
+		const result =
+			method === 'start-verified'
+				? verifiedStartResultSchema.parse(raw)
+				: startResultSchema.parse(raw);
 		if (result.attempt_id !== parsed.attempt_id) {
 			throw new CerastreamConnectionError(
 				'Start reply did not echo the attempt ID',
@@ -418,6 +443,20 @@ class ClientImpl implements CerastreamClient {
 	}
 	async getAudioMix(): Promise<GetAudioMixResult> {
 		return getAudioMixResultSchema.parse(await this.rawRequest('get-audio-mix', {}));
+	}
+	async checkMicRoutes(params: CheckMicRoutesParams): Promise<CheckMicRoutesResult> {
+		const request = checkMicRoutesParamsSchema.parse(params);
+		const operation = request.operation;
+		return checkMicRoutesResultSchema
+			.refine(
+				(reply) =>
+					operation.kind !== 'verify' ||
+					reply.status !== 'checked' ||
+					(reply.proofs.length === operation.expected.length &&
+						reply.proofs.every((proof, index) => proof === operation.expected[index])),
+				'microphone verification reply did not match the requested proof batch',
+			)
+			.parse(await this.rawRequest('check-mic-routes', request));
 	}
 	async setMeterTargets(params: SetMeterTargetsParams): Promise<SetMeterTargetsResult> {
 		return setMeterTargetsResultSchema.parse(
@@ -533,6 +572,9 @@ class ClientImpl implements CerastreamClient {
 			}, this.requestTimeoutMs);
 			this.pending.set(id, {
 				method,
+				...(method === 'check-mic-routes' || method === 'start-verified'
+					? { proof: { socket, deadline: performance.now() + this.requestTimeoutMs } }
+					: {}),
 				resolve(value) {
 					try {
 						resolve(decode(value));
@@ -555,7 +597,7 @@ class ClientImpl implements CerastreamClient {
 		});
 	}
 
-	private onLine(line: string): void {
+	private onLine(socket: LineSocket, line: string): void {
 		let msg: unknown;
 		try {
 			msg = JSON.parse(line);
@@ -564,22 +606,50 @@ class ClientImpl implements CerastreamClient {
 		}
 		if (!isObject(msg)) return;
 
+		const id = msg.id;
+		const pending =
+			typeof id === 'number' || typeof id === 'string' ? this.pending.get(id) : undefined;
+		if (pending?.proof && (typeof id === 'number' || typeof id === 'string')) {
+			if (pending.proof.socket !== socket || this.socket !== socket) return;
+			this.pending.delete(id);
+			clearTimeout(pending.timer);
+			if (performance.now() >= pending.proof.deadline) {
+				pending.reject(new CerastreamTimeoutError(pending.method, this.requestTimeoutMs));
+				return;
+			}
+			const success = proofSuccessEnvelopeSchema.safeParse(msg);
+			if (success.success && 'result' in msg) {
+				pending.resolve(success.data.result);
+				return;
+			}
+			const failure = proofErrorEnvelopeSchema.safeParse(msg);
+			if (failure.success) {
+				const { error } = failure.data;
+				pending.reject(
+					new CerastreamRpcError(error.code, error.message, error.data?.code, id, error.data),
+				);
+				return;
+			}
+			pending.reject(new CerastreamConnectionError('invalid microphone proof response envelope'));
+			return;
+		}
+
 		if (msg.method === 'event') {
 			this.dispatchEvent(msg.params);
 			return;
 		}
 
 		if (!('id' in msg)) return;
-		const id = msg.id as RequestId | null;
+		const legacyId = msg.id as RequestId | null;
 
 		if ('error' in msg) {
 			this.settleError(msg);
 			return;
 		}
-		if ('result' in msg && id != null) {
-			const pending = this.pending.get(id);
+		if ('result' in msg && legacyId != null) {
+			const pending = this.pending.get(legacyId);
 			if (!pending) return;
-			this.pending.delete(id);
+			this.pending.delete(legacyId);
 			clearTimeout(pending.timer);
 			const parsed = rpcResponseSchema.safeParse(msg);
 			if (parsed.success) pending.resolve(parsed.data.result);

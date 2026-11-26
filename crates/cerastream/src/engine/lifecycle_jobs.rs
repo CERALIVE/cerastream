@@ -104,7 +104,18 @@ impl Engine {
         if self.inner.lock().attempt_owner.is_some() {
             self.retire_scoped_stream();
         }
-        self.await_session_retirement().await;
+        let idle_reload = self
+            .inner
+            .lock()
+            .retiring
+            .as_ref()
+            .is_some_and(super::retirement::SessionRetirement::has_idle_reload);
+        if idle_reload {
+            let budget = self.change_deadlines.lock().teardown();
+            let _settlement = self.teardown_bounded(budget).await;
+        } else {
+            self.await_session_retirement().await;
+        }
         // A failed native release remains fenced for the rest of this process.
         if self.inner.lock().retiring.is_some() {
             return;

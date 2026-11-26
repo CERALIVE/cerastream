@@ -24,6 +24,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod messages;
+pub mod mic_routes;
 pub mod protocol;
 pub mod server;
 pub mod session_switch;

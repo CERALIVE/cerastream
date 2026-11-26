@@ -10,10 +10,13 @@
 //! delay) or records a persistent fact the next session build reads
 //! ([`ReloadConfigParams::preview_encode`]).
 
+use std::future::Future;
+
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
     BitrateControl, ReloadApplies, ReloadConfigParams, ReloadConfigResult,
 };
+use tokio::time::{timeout_at, Instant};
 
 use super::bitrate_bounds::resolve_reload_bounds;
 use super::encode::{
@@ -24,21 +27,20 @@ use super::preview_encode::config_mode_from_wire;
 use super::{Engine, STANDBY_LEG_ID};
 
 impl Engine {
-    pub(crate) fn reload_config_impl(
+    pub(crate) async fn reload_config_impl(
         &self,
         params: ReloadConfigParams,
     ) -> Result<ReloadConfigResult, EngineError> {
-        self.reload_config_with_bitrate_commit_hook(params, || {})
+        self.reload_config_with_commit_hooks(params, || {}, std::future::ready(()))
+            .await
     }
 
-    fn reload_config_with_bitrate_commit_hook<F>(
+    pub(super) async fn reload_config_with_commit_hooks(
         &self,
         params: ReloadConfigParams,
-        before_bitrate_commit: F,
-    ) -> Result<ReloadConfigResult, EngineError>
-    where
-        F: FnOnce(),
-    {
+        before_bitrate_commit: impl FnOnce(),
+        before_backend_commit: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<ReloadConfigResult, EngineError> {
         let mut applied = params.clone();
         // A bitrate-bearing reload is a NO-OP during passthrough (no encoder to
         // drive) — report it honestly rather than let the loop think it adapted.
@@ -115,14 +117,38 @@ impl Engine {
         if let Some(audio) = applied.audio.as_mut() {
             if let Some(backend) = audio.backend {
                 let backend = super::audio_backend::backend_from_wire(backend);
-                let live = {
-                    let inner = self.inner.lock();
-                    inner.session.is_some() || inner.retiring.is_some()
-                };
-                if !live {
-                    self.apply_audio_backend(backend)?;
+                if !self.save_next_audio_backend(backend) {
+                    let budget = self.change_deadlines.lock().teardown();
+                    let end = Instant::now() + budget;
+                    // A clean rebuild gap is not idle ownership. Hold lifecycle
+                    // only long enough to classify and install the retained job.
+                    let lifecycle = timeout_at(end, self.lifecycle.lock()).await.map_err(|_| {
+                        EngineError::Internal(
+                            "idle audio backend reload admission timed out".into(),
+                        )
+                    })?;
+                    if !self.save_next_audio_backend(backend) {
+                        let mut receipt = self.lifecycle_jobs.while_open(|| {
+                            Ok(self.install_idle_audio_reload(backend, before_backend_commit))
+                        })?;
+                        drop(lifecycle);
+                        timeout_at(end, async {
+                            let mut reap = tokio::time::interval(std::time::Duration::from_millis(2));
+                            loop {
+                                tokio::select! {
+                                    result = &mut receipt => return result.map_err(|_| {
+                                        EngineError::Internal("idle audio backend settlement lost".into())
+                                    })?,
+                                    _ = reap.tick() => self.session_retirement_tick(),
+                                }
+                            }
+                        })
+                        .await
+                        .map_err(|_| EngineError::Internal(
+                            "idle audio backend apply timed out; settlement is pending".into(),
+                        ))??;
+                    }
                 }
-                self.cfg.lock().audio.backend = backend;
                 applies = Some(ReloadApplies::NextSession);
             }
             // Idle-safe by design: the meter's selection policy sits above the lease,
@@ -243,12 +269,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn inverted_partial_bitrate_bounds_are_rejected_before_session_mutation() {
+    #[tokio::test]
+    async fn inverted_partial_bitrate_bounds_are_rejected_before_session_mutation() {
         let engine = Engine::new(Config::default(), HardwareKind::Generic);
 
         assert!(matches!(
-            engine.reload_config_impl(reload_bitrate(Some(6_000), Some(500))),
+            engine
+                .reload_config_impl(reload_bitrate(Some(6_000), Some(500)))
+                .await,
             Err(EngineError::ParamsInvalid(_))
         ));
     }
@@ -256,13 +284,15 @@ mod tests {
     /// The rejection must leave the live pair exactly as it was — a reload that
     /// mutated `min` and only then discovered `max` was smaller would install the
     /// inverted range it just refused.
-    #[test]
-    fn a_rejected_reload_leaves_the_live_bounds_untouched() {
+    #[tokio::test]
+    async fn a_rejected_reload_leaves_the_live_bounds_untouched() {
         let engine = engine_with_fake_session();
         let before = live_bounds(&engine);
 
         assert!(matches!(
-            engine.reload_config_impl(reload_bitrate(Some(before.max_kbps + 1), None)),
+            engine
+                .reload_config_impl(reload_bitrate(Some(before.max_kbps + 1), None))
+                .await,
             Err(EngineError::ParamsInvalid(_))
         ));
 
@@ -272,36 +302,39 @@ mod tests {
     /// A min-only reload used to update `Session::min_kbps` and nothing else, so
     /// the running balancer kept its spawn-time floor forever. The pair the loop
     /// reads is the assertion, because the loop is the consumer that was wrong.
-    #[test]
-    fn a_min_only_reload_reaches_the_live_pair_the_balancer_reads() {
+    #[tokio::test]
+    async fn a_min_only_reload_reaches_the_live_pair_the_balancer_reads() {
         let engine = engine_with_fake_session();
         let max = live_bounds(&engine).max_kbps;
 
         engine
             .reload_config_impl(reload_bitrate(Some(2_500), None))
+            .await
             .expect("a min-only update inside the live ceiling is accepted");
 
         assert_eq!(live_bounds(&engine), BitrateBounds::new(2_500, max));
     }
 
-    #[test]
-    fn a_max_only_reload_keeps_the_live_floor() {
+    #[tokio::test]
+    async fn a_max_only_reload_keeps_the_live_floor() {
         let engine = engine_with_fake_session();
         let min = live_bounds(&engine).min_kbps;
 
         engine
             .reload_config_impl(reload_bitrate(None, Some(9_000)))
+            .await
             .expect("a max-only update above the live floor is accepted");
 
         assert_eq!(live_bounds(&engine), BitrateBounds::new(min, 9_000));
     }
 
-    #[test]
-    fn an_atomic_pair_reload_installs_both_halves_at_once() {
+    #[tokio::test]
+    async fn an_atomic_pair_reload_installs_both_halves_at_once() {
         let engine = engine_with_fake_session();
 
         engine
             .reload_config_impl(reload_bitrate(Some(3_000), Some(12_000)))
+            .await
             .expect("a complete valid pair is accepted");
 
         assert_eq!(live_bounds(&engine), BitrateBounds::new(3_000, 12_000));
@@ -319,13 +352,17 @@ mod tests {
 
         let min_engine = Arc::clone(&engine);
         let min_task = std::thread::spawn(move || {
-            min_engine.reload_config_with_bitrate_commit_hook(
-                reload_bitrate(Some(2_500), None),
-                move || {
-                    paused_tx.send(()).expect("signal the paused reload");
-                    release_rx.recv().expect("release the paused reload");
-                },
-            )
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(min_engine.reload_config_with_commit_hooks(
+                    reload_bitrate(Some(2_500), None),
+                    move || {
+                        paused_tx.send(()).expect("signal the paused reload");
+                        release_rx.recv().expect("release the paused reload");
+                    },
+                    std::future::ready(()),
+                ))
         });
         paused_rx
             .recv_timeout(Duration::from_secs(1))
@@ -338,7 +375,10 @@ mod tests {
             max_started_tx
                 .send(())
                 .expect("signal the concurrent reload");
-            max_engine.reload_config_impl(reload_bitrate(None, Some(9_000)))
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(max_engine.reload_config_impl(reload_bitrate(None, Some(9_000))))
         });
         max_started_rx
             .recv_timeout(Duration::from_secs(1))

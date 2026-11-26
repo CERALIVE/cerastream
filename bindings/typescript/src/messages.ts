@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { failoverRatePolicyInputSchema } from './capture-status.js';
 import { AUDIO_DELAY_MAX_MS } from './constants.js';
 import { helloParamsSchema, helloResultSchema } from './envelope.js';
+import { micRouteProofsSchema } from './mic-routes.js';
 import { startAttemptIdSchema } from './start-attempt.js';
 import {
 	audioBackendSchema,
@@ -27,6 +28,7 @@ import {
 // ---- 1. start ----
 export const startParamsSchema = cerastreamConfigSchema.extend({
 	attempt_id: startAttemptIdSchema.optional(),
+	mic_route_proofs: micRouteProofsSchema.optional(),
 });
 export type StartParams = z.infer<typeof startParamsSchema>;
 

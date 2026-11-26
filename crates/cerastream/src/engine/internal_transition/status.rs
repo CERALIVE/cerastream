@@ -63,22 +63,12 @@ pub(super) fn internal_transition_failed_error(reason: &str) -> Event {
     }
 }
 
-/// `stop_locked` returns early when the session is already absent; terminal
-/// internal paths must restore the persisted backend and publish Idle themselves.
-pub(super) fn publish_idle_and_restore(engine: &Engine) {
-    if let Err(error) = engine.restore_persisted_audio_backend() {
-        cerastream_core::jlog!(
-            Error,
-            "audio backend restore after internal transition: {error}"
-        );
-    }
-    {
-        let mut inner = engine.inner.lock();
-        inner.state = StreamState::Idle;
-        inner.current_params = None;
-        inner.transition_cancel = None;
-        inner.intent.projection_diverged = false;
-        inner.finish_attempt();
-        engine.publish_lifecycle(Event::status(StreamState::Idle, false, None));
-    }
+pub(super) fn publish_terminal_idle(engine: &Engine) {
+    let mut inner = engine.inner.lock();
+    inner.state = StreamState::Idle;
+    inner.current_params = None;
+    inner.transition_cancel = None;
+    inner.intent.projection_diverged = false;
+    inner.finish_attempt();
+    engine.publish_lifecycle(Event::status(StreamState::Idle, false, None));
 }

@@ -181,8 +181,8 @@ fn absent_wire_backend_uses_persisted_toml_backend() {
     assert_eq!(resolved.audio_backend, AudioBackend::Alsa);
 }
 
-#[test]
-fn idle_reload_persists_backend_restarts_monitor_and_reports_next_session() {
+#[tokio::test]
+async fn idle_reload_persists_backend_restarts_monitor_and_reports_next_session() {
     let mut cfg = Config::default();
     cfg.audio.backend = AudioBackend::Pipewire;
     let engine = Engine::new(cfg, HardwareKind::Generic);
@@ -199,6 +199,7 @@ fn idle_reload_persists_backend_restarts_monitor_and_reports_next_session() {
             }),
             ..ReloadConfigParams::default()
         })
+        .await
         .expect("idle backend reload applies");
 
     assert_eq!(result.applies, Some(ReloadApplies::NextSession));
@@ -226,8 +227,8 @@ fn idle_reload_persists_backend_restarts_monitor_and_reports_next_session() {
     assert_eq!(resolved.audio_backend, engine.monitor_backend().unwrap());
 }
 
-#[test]
-fn live_reload_persists_for_next_session_without_touching_monitor_or_graph() {
+#[tokio::test]
+async fn live_reload_persists_for_next_session_without_touching_monitor_or_graph() {
     gstreamer::init().expect("GStreamer initializes for the fake session");
     let mut cfg = Config::default();
     cfg.audio.backend = AudioBackend::Pipewire;
@@ -246,6 +247,7 @@ fn live_reload_persists_for_next_session_without_touching_monitor_or_graph() {
             }),
             ..ReloadConfigParams::default()
         })
+        .await
         .expect("live backend reload records the next-session setting");
 
     assert_eq!(result.applies, Some(ReloadApplies::NextSession));
@@ -296,6 +298,7 @@ async fn a_reload_during_a_start_never_changes_what_the_barrier_records() {
                 }),
                 ..ReloadConfigParams::default()
             })
+            .await
             .expect("a reload during a start applies");
         resume_handoff.send(()).expect("the start waits");
         timeout(BOUND, at_commit)

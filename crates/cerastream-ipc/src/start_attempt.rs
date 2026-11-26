@@ -57,6 +57,14 @@ pub struct StartRequest {
     pub attempt_id: Option<StartAttemptId>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct VerifiedStartRequest {
+    #[serde(flatten)]
+    pub config: StartParams,
+    pub attempt_id: StartAttemptId,
+    pub mic_route_proofs: Vec<String>,
+}
+
 fn present_attempt<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<StartAttemptId>, D::Error> {

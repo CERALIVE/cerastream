@@ -496,6 +496,7 @@ impl Engine {
                         composition,
                         geometry: readiness.geometry,
                     },
+                    self.mic_routes_ready(),
                 )
                 .into_iter()
                 .filter(|feature| {
@@ -591,6 +592,7 @@ fn encoder_4k60_gate(
 pub(crate) fn advertised_features(
     pipewire_capture: bool,
     readiness: impl Into<CompositionReadiness>,
+    mic_routes: bool,
 ) -> Vec<String> {
     let readiness = readiness.into();
     ENGINE_FEATURES
@@ -600,6 +602,7 @@ pub(crate) fn advertised_features(
                 && (readiness.composition || **feature != COMPOSITION_FEATURE)
                 && ((readiness.composition && readiness.geometry)
                     || **feature != COMPOSITION_GEOMETRY_FEATURE)
+                && (mic_routes || **feature != cerastream_ipc::constants::MIC_ROUTE_CHECK_FEATURE)
         })
         .map(|feature| (*feature).to_owned())
         .collect()

@@ -306,6 +306,9 @@ pub enum EngineError {
     /// The requested preview tier is not available.
     #[error("preview tier not available: {0}")]
     PreviewUnsupportedTier(String),
+    /// An overlapping preference save replaced a still-pending idle reload.
+    #[error("idle audio backend reload superseded by a newer save")]
+    AudioBackendReloadSuperseded,
     /// An engine-internal failure (maps to `cerastream.internal`).
     #[error("internal engine error: {0}")]
     Internal(String),
@@ -327,7 +330,7 @@ impl EngineError {
             Self::AudioDeviceNotFound(_) => RpcErrorCode::AudioDeviceNotFound,
             Self::BitrateOutOfRange { .. } => RpcErrorCode::BitrateOutOfRange,
             Self::PreviewUnsupportedTier(_) => RpcErrorCode::PreviewUnsupportedTier,
-            Self::Internal(_) => RpcErrorCode::Internal,
+            Self::AudioBackendReloadSuperseded | Self::Internal(_) => RpcErrorCode::Internal,
         }
     }
 
@@ -337,6 +340,9 @@ impl EngineError {
         match self {
             Self::CaptureUnavailable { capture_causes, .. } => {
                 Some(json!({ "capture_causes": capture_causes }))
+            }
+            Self::AudioBackendReloadSuperseded => {
+                Some(json!({ "reason": "audio-backend-reload-superseded" }))
             }
             Self::NotStreaming
             | Self::AlreadyStreaming

@@ -205,8 +205,8 @@ fn adapt_restores_the_operator_mode_when_the_intended_camera_is_stable() {
     assert_eq!(request.projection, *inner.intent.intended.as_ref().unwrap());
 }
 
-#[test]
-fn a_reload_switches_the_policy_live() {
+#[tokio::test]
+async fn a_reload_switches_the_policy_live() {
     let engine = engine_with_backup(None);
     let failover = fail_over(&engine);
     let result = engine
@@ -214,6 +214,7 @@ fn a_reload_switches_the_policy_live() {
             failover_rate_policy: Some(FailoverRatePolicy::Adapt),
             ..Default::default()
         })
+        .await
         .expect("reload applied");
     assert_eq!(
         result.applied.failover_rate_policy,

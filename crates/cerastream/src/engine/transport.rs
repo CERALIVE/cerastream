@@ -250,6 +250,14 @@ impl Engine {
     /// `spawn_blocking` thread by [`EngineControl::start`] (C4), since on a flaky
     /// link the SRT/SRTLA handshake can stall the async worker for seconds.
     pub(crate) fn make_transport_unconnected(&self) -> Result<Arc<dyn Transport>, EngineError> {
+        #[cfg(test)]
+        if let Some(transport) = self
+            .mic_proof
+            .as_ref()
+            .and_then(|proof| proof.synthetic_transport.clone())
+        {
+            return Ok(transport);
+        }
         // The relay protocol is a device config setting (CeraUI's relay.schema.ts),
         // so the engine resolves the transport through the one make_transport seam
         // rather than naming a concrete one. `rist` resolves only when built

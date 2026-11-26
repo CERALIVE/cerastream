@@ -414,6 +414,7 @@ jobs:
             -p "dist/cerastream_${VERSION}_${ARCH}.deb" \
             build-output/usr/=/usr/ \
             packaging/systemd/cerastream.service=/usr/lib/systemd/system/cerastream.service \
+            packaging/mic-ucm/=/usr/share/cerastream/mic-ucm/ \
             packaging/cerastream.toml.example=/usr/share/cerastream/cerastream.toml.example
 
           # Binary archive (parity with ceracoder release assets).

@@ -29,6 +29,7 @@ use gstreamer::prelude::*;
 use cerastream_ipc::error::EngineError;
 
 use super::super::encode::{link, make};
+use super::super::mic_routes::CaptureRelease;
 use super::{program_audio_source_spec, AudioSourceFactory};
 use cerastream_core::config::AudioBackend;
 use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
@@ -91,7 +92,7 @@ pub(crate) fn probe_audio_open_with_timeout(
     )
 }
 
-pub(super) fn probe_audio_open_with_factory(
+pub(crate) fn probe_audio_open_with_factory(
     backend: AudioBackend,
     device: &str,
     timeout: Duration,
@@ -135,15 +136,79 @@ fn probe_audio_open_once(
     outcome
 }
 
+pub(in crate::engine) fn probe_verified_audio(
+    backend: AudioBackend,
+    device: &str,
+    deadline: std::time::Instant,
+    source_factory: std::sync::Arc<AudioSourceFactory>,
+    release: &CaptureRelease,
+) -> Result<(), EngineError> {
+    let probe = || {
+        if std::time::Instant::now() >= deadline {
+            return Err(super::super::mic_routes::unavailable());
+        }
+        let pipeline = build_audio_probe_pipeline_owned(
+            backend,
+            device,
+            source_factory.as_ref(),
+            Some(release),
+        )?;
+        release.retain(&pipeline);
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let playing = release.transition(&pipeline, remaining, move |pipeline| {
+            if pipeline.set_state(gst::State::Playing).is_err() {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let (status, current, _) = pipeline.state(gst::ClockTime::from_nseconds(
+                u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX),
+            ));
+            status.is_ok() && current == gst::State::Playing
+        });
+        if !release.close(&pipeline) || std::time::Instant::now() >= deadline {
+            return Err(super::super::mic_routes::unavailable());
+        }
+        match playing {
+            Some(true) => Ok(()),
+            Some(false) => Err(audio_device_unavailable(backend, device)),
+            None => Err(super::super::mic_routes::unavailable()),
+        }
+    };
+    match backend {
+        AudioBackend::Alsa => {
+            let window = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(ALSA_BUSY_RETRY_WINDOW);
+            retry_while_unavailable(window, ALSA_BUSY_RETRY_INTERVAL, probe)
+        }
+        AudioBackend::Pipewire => probe(),
+    }
+}
+
 fn build_audio_probe_pipeline(
     backend: AudioBackend,
     device: &str,
     source_factory: &AudioSourceFactory,
 ) -> Result<gst::Pipeline, EngineError> {
+    build_audio_probe_pipeline_owned(backend, device, source_factory, None)
+}
+
+fn build_audio_probe_pipeline_owned(
+    backend: AudioBackend,
+    device: &str,
+    source_factory: &AudioSourceFactory,
+    release: Option<&CaptureRelease>,
+) -> Result<gst::Pipeline, EngineError> {
     let pipeline = gst::Pipeline::new();
     let source_spec = program_audio_source_spec(backend, device);
-    let src =
-        source_factory(&source_spec).map_err(|_| audio_device_unavailable(backend, device))?;
+    let src = source_factory(&source_spec).map_err(|error| {
+        if release.is_some() {
+            error
+        } else {
+            audio_device_unavailable(backend, device)
+        }
+    })?;
+    let leaf = release.map(|release| release.guard(&src));
     let sink = make("fakesink")?;
     sink.set_property_checked("sync", false)
         .map_err(property_error)?;
@@ -177,6 +242,9 @@ fn build_audio_probe_pipeline(
         }
     }
 
+    if let Some(leaf) = leaf {
+        leaf.transfer();
+    }
     Ok(pipeline)
 }
 

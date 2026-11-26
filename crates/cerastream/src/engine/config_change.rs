@@ -50,6 +50,7 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use tokio::time::Instant;
 
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
@@ -293,7 +294,9 @@ impl Engine {
         // only record of which physical unit was being held.
         let mut barrier = self.pending_mode_barrier(&projection);
         if self.teardown_for_change(deadlines).await.is_err() {
-            return self.terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT);
+            return self
+                .terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT, None)
+                .await;
         }
         // The old session is retired, so this is all that was changed on it live.
         let retired = {
@@ -340,12 +343,20 @@ impl Engine {
                 }
             }
         }
-        match self.start_and_gate(&projection, deadlines).await {
+        let binding = self.inner.lock().intent.bound_audio.clone();
+        match self
+            .start_and_gate(&projection, binding.clone(), deadlines)
+            .await
+        {
             Ok(()) => {
                 let input_identity = self.capture_input_identity(&projection);
                 self.known_good
                     .lock()
-                    .confirm(projection.clone(), input_identity);
+                    .confirm(super::change_policy::KnownGoodTarget {
+                        params: projection.clone(),
+                        input_identity,
+                        bound_audio: binding,
+                    });
                 {
                     let mut inner = self.inner.lock();
                     inner.failover_rate_policy = intended.failover_rate_policy.unwrap_or_default();
@@ -378,21 +389,46 @@ impl Engine {
         cause: &str,
         deadlines: ChangeDeadlines,
     ) -> ChangeConfigResult {
-        if self.teardown_for_change(deadlines).await.is_err() {
-            return self.terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT);
-        }
-        let Some(good) = self.known_good.lock().confirmed_target() else {
-            return self.terminal_idle(attempt_id, &format!("{cause}; {REASON_NO_KNOWN_GOOD}"));
+        let Ok(teardown_end) = self.teardown_for_change(deadlines).await else {
+            return self
+                .terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT, None)
+                .await;
         };
-        let retired = self.inner.lock().intent.intended.clone();
-        match self.start_and_gate(&good.params, deadlines).await {
+        let confirmed = self.known_good.lock().confirmed_target();
+        let Some(mut good) = confirmed else {
+            return self
+                .terminal_idle(
+                    attempt_id,
+                    &format!("{cause}; {REASON_NO_KNOWN_GOOD}"),
+                    Some(teardown_end),
+                )
+                .await;
+        };
+        let (retired, same_binding) = {
+            let inner = self.inner.lock();
+            let current = &inner.intent.bound_audio;
+            let same = match (current, &good.bound_audio) {
+                (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
+                (None, None) => true,
+                _ => false,
+            };
+            if current.is_some() && good.bound_audio.is_none() {
+                // An implicit rollback may restore quiet/embedded audio, not authorize
+                // an ordinary local open in a stream that required proof.
+                good.bound_audio = Some(Arc::new(super::mic_routes::BoundAudio::no_local()));
+            }
+            (inner.intent.intended.clone(), same)
+        };
+        match self
+            .start_and_gate(&good.params, good.bound_audio.clone(), deadlines)
+            .await
+        {
             Ok(()) => {
-                self.known_good
-                    .lock()
-                    .confirm(good.params.clone(), good.input_identity);
+                self.known_good.lock().confirm(good.clone());
                 {
                     let mut inner = self.inner.lock();
                     let inner = &mut *inner;
+                    inner.intent.bound_audio.clone_from(&good.bound_audio);
                     if let Some(intended) = inner.intent.intended.as_mut() {
                         // Unless the operator switched it while the restore proved itself.
                         let as_retired = retired.is_some_and(|r| r.input_id == intended.input_id);
@@ -402,7 +438,11 @@ impl Engine {
                         // The picture put back goes with the sound the restored session
                         // runs, not with what was bound for the other picture.
                         if let Some(running) = inner.current_params.as_ref() {
-                            copy_bindings(running, intended);
+                            if same_binding {
+                                copy_bindings(running, intended);
+                            } else {
+                                intended.audio.clone_from(&running.audio);
+                            }
                         }
                     }
                     inner.intent.projection_diverged = inner
@@ -425,10 +465,17 @@ impl Engine {
                 }
             }
             Err(rollback_cause) => {
-                if self.teardown_for_change(deadlines).await.is_err() {
-                    return self.terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT);
-                }
-                self.terminal_idle(attempt_id, &format!("{cause}; rollback: {rollback_cause}"))
+                let Ok(teardown_end) = self.teardown_for_change(deadlines).await else {
+                    return self
+                        .terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT, None)
+                        .await;
+                };
+                self.terminal_idle(
+                    attempt_id,
+                    &format!("{cause}; rollback: {rollback_cause}"),
+                    Some(teardown_end),
+                )
+                .await
             }
         }
     }
@@ -527,7 +574,11 @@ impl Engine {
     /// ordered unwind but publishes NO `Stopping`/`Idle` status: mid-transaction the
     /// stream is being REPLACED, not stopped, and a status flash would make every
     /// consumer render a stop that never happened.
-    async fn teardown_for_change(&self, deadlines: ChangeDeadlines) -> Result<(), TeardownTimeout> {
+    async fn teardown_for_change(
+        &self,
+        deadlines: ChangeDeadlines,
+    ) -> Result<Instant, TeardownTimeout> {
+        let deadline = Instant::now() + deadlines.teardown();
         self.known_good.lock().forget_candidate();
         #[cfg(test)]
         if self
@@ -539,13 +590,14 @@ impl Engine {
             let mut inner = self.inner.lock();
             inner.current_params = None;
             inner.state = StreamState::Idle;
-            return Ok(());
+            return Ok(deadline);
         }
         if self.inner.lock().session.is_some() {
             self.audio_meter_stream_stopping();
         }
         self.retire_session();
-        self.teardown_bounded(deadlines.teardown()).await
+        self.teardown_until(deadline).await?;
+        Ok(deadline)
     }
 
     /// Build → connect → PLAYING through the SAME proven start path (device
@@ -554,6 +606,7 @@ impl Engine {
     async fn start_and_gate(
         &self,
         params: &StartParams,
+        binding: Option<Arc<super::mic_routes::BoundAudio>>,
         deadlines: ChangeDeadlines,
     ) -> Result<(), String> {
         #[cfg(test)]
@@ -566,6 +619,7 @@ impl Engine {
         self.start_locked(
             params.clone(),
             super::capture_resilience::StartOrigin::Operator,
+            binding,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -596,18 +650,24 @@ impl Engine {
     /// todo 12's renderer — sees the honest cause before anything else reacts),
     /// then settle the engine on Idle. A stopped stream is the truthful state; a
     /// silent dead pipeline is not.
-    fn terminal_idle(&self, attempt_id: &str, reason: &str) -> ChangeConfigResult {
+    async fn terminal_idle(
+        &self,
+        attempt_id: &str,
+        reason: &str,
+        deadline: Option<Instant>,
+    ) -> ChangeConfigResult {
         {
             let mut inner = self.inner.lock();
             inner.session = None;
             inner.current_params = None;
             inner.state = StreamState::Idle;
-            inner.finish_attempt();
         }
+        let native_released = self.settle_terminal_audio(deadline).await;
+        self.inner.lock().finish_attempt();
         self.known_good.lock().forget_candidate();
         // Retirement owns preview release, including after a timeout. Idle is a
         // wire state, not evidence that capture/encoder ownership was released.
-        if self.inner.lock().retiring.is_none() {
+        if native_released {
             self.preview_leg.leave_session();
         }
         self.publish(Event::config_change(
@@ -632,6 +692,10 @@ impl Engine {
     /// itself block on the gate — the alternative would add the gate window to every
     /// start latency, for a value only `change-config` ever reads.
     pub fn known_good_tick(&self) {
+        // Leave gate samples and candidate promotion on the same lifecycle turn.
+        let Ok(_lifecycle) = self.lifecycle.try_lock() else {
+            return;
+        };
         if !self.known_good.lock().has_candidate() {
             return;
         }

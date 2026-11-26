@@ -145,6 +145,24 @@ exactly ONE device reports it, and it falls through to the USB bus/address
 otherwise. `physical_group_id`, `stable_identity`, and `hardware_serial`'s
 diagnostic-only status are all unchanged; nothing in that path persists a serial.
 
+**Separate microphone report proof (2026-11-26).** A pre-Start microphone check
+may use a serial-derived *provider report* only on an explicitly qualified
+USB capture path. This is neither `hardware_serial` nor a new selector or
+physical-unit identity. The producer joins the vetted udev report
+to an explicit current capture PCM and counts distinct attachments in the
+independently observed USB vendor/product cohort. A multi-PCM receiver is
+one attachment. A cohort member that has not produced required route
+evidence prevents proof. On PipeWire the current Node, Device and sound-card
+generation must also agree before the verified source links by Node serial.
+On ALSA the verified source opens the checked PCM through a private profile.
+The production qualification table is empty.
+Only a device-local keyed proof crosses IPC or survives in the armed-stream
+marker; the raw report is not logged, returned, or stored in preferences.
+Model-only, placeholder, missing, incomplete and multiple current matches
+cannot authorize a Start. One current match may be a different receiver that
+reports the very same eligible value. No route possession or capture
+guarantee follows. See [the microphone check contract](schema.md#check-mic-routes).
+
 ### 5. Collision, stability, and move semantics — stated honestly
 
 | Situation | Behavior | Verdict |

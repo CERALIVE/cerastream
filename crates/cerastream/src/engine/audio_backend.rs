@@ -14,12 +14,19 @@ use cerastream_ipc::messages::{AudioBackendWire, AudioConfig};
 
 pub(crate) trait AudioMonitorHandle: Send {
     fn wait_initial_enumeration(&self, bound: Duration) -> bool;
+    fn initial_enumeration_settled(&self) -> bool {
+        false
+    }
     fn stop(&mut self);
 }
 
 impl AudioMonitorHandle for DeviceMonitor {
     fn wait_initial_enumeration(&self, bound: Duration) -> bool {
         Self::wait_initial_enumeration(self, bound)
+    }
+
+    fn initial_enumeration_settled(&self) -> bool {
+        Self::initial_enumeration_settled(self)
     }
 
     fn stop(&mut self) {
@@ -57,6 +64,7 @@ impl AudioMonitorFactory for GstAudioMonitorFactory {
 struct RunningMonitor {
     backend: AudioBackend,
     handle: Box<dyn AudioMonitorHandle>,
+    enumerated: bool,
 }
 
 pub(crate) struct AudioMonitorController {
@@ -64,6 +72,7 @@ pub(crate) struct AudioMonitorController {
     factory: Arc<dyn AudioMonitorFactory>,
     running: Option<RunningMonitor>,
     initialized: bool,
+    generation: u64,
 }
 
 impl AudioMonitorController {
@@ -80,6 +89,7 @@ impl AudioMonitorController {
             factory,
             running: None,
             initialized: false,
+            generation: 0,
         }
     }
 
@@ -96,6 +106,7 @@ impl AudioMonitorController {
     }
 
     fn restart(&mut self, backend: AudioBackend) -> Result<bool, String> {
+        self.generation = self.generation.wrapping_add(1);
         let previous_backend = self.active_backend();
         if let Some(mut running) = self.running.take() {
             running.handle.stop();
@@ -113,10 +124,11 @@ impl AudioMonitorController {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clear();
                     if let Ok(handle) = self.factory.start(Arc::clone(&self.registry), previous) {
-                        let _ = handle.wait_initial_enumeration(INITIAL_ENUMERATION_BOUND);
+                        let enumerated = handle.wait_initial_enumeration(INITIAL_ENUMERATION_BOUND);
                         self.running = Some(RunningMonitor {
                             backend: previous,
                             handle,
+                            enumerated,
                         });
                     }
                 }
@@ -124,12 +136,22 @@ impl AudioMonitorController {
             }
         };
         let enumerated = handle.wait_initial_enumeration(INITIAL_ENUMERATION_BOUND);
-        self.running = Some(RunningMonitor { backend, handle });
+        self.running = Some(RunningMonitor {
+            backend,
+            handle,
+            enumerated,
+        });
         Ok(enumerated)
     }
 
     pub(crate) fn active_backend(&self) -> Option<AudioBackend> {
         self.running.as_ref().map(|running| running.backend)
+    }
+
+    pub(super) fn observed_generation(&self) -> Option<(AudioBackend, u64)> {
+        let running = self.running.as_ref()?;
+        (running.enumerated || running.handle.initial_enumeration_settled())
+            .then_some((running.backend, self.generation))
     }
 }
 

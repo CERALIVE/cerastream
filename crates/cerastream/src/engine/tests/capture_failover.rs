@@ -820,8 +820,8 @@ fn standby_clamps_bitrate_to_the_floor_and_restores_it() {
 /// A `reload-config` bitrate edit that arrives WHILE the session is on standby
 /// updates only the SAVED pair — the live floor stays clamped — and that
 /// reload-adjusted pair is what standby exit restores.
-#[test]
-fn a_reload_during_standby_updates_the_restored_bounds() {
+#[tokio::test]
+async fn a_reload_during_standby_updates_the_restored_bounds() {
     gstreamer::init().expect("GStreamer");
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     let transport: Arc<dyn Transport> = Arc::new(NoopTransport);
@@ -840,6 +840,7 @@ fn a_reload_during_standby_updates_the_restored_bounds() {
             }),
             ..ReloadConfigParams::default()
         })
+        .await
         .expect("a min-only reload during standby is accepted");
     assert_eq!(result.bitrate_control, Some(BitrateControl::Encoder));
 

@@ -414,7 +414,11 @@ pub(super) fn capture(delay: i32, live_delay: Option<u32>) -> Capture {
         change_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("source reached live update point");
-        engine.reload_config_impl(super::reload(delay)).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(engine.reload_config_impl(super::reload(delay)))
+            .unwrap();
     }
     let message = pipeline
         .bus()

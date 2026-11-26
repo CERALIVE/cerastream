@@ -20,7 +20,7 @@ use crate::engine::capture::source_mode::{resolve_source_mode, SourceModeClass};
 use crate::engine::capture::{
     capture_input_codec_token, resolve_input_kind, CaptureIntent, CaptureLegBuild, CaptureLegTarget,
 };
-use crate::engine::capture_rebind::{CaptureRebindCtx, ProbedCaptureLeg, START_PROBE_TIMEOUT};
+use crate::engine::capture_rebind::{CaptureProbe, CaptureRebindCtx, ProbedCaptureLeg};
 use crate::engine::capture_resilience::OwnedCaptureLegBuild;
 use crate::engine::devices::CaptureFamily;
 use crate::engine::held_devices::held_for;
@@ -76,6 +76,7 @@ impl Engine {
             rectangle: super::geometry::pad_rectangle(config, SECONDARY_PAD_INDEX, frame),
         };
 
+        let probe = CaptureProbe::Start(resolved.capture_release());
         let mut legs = Vec::with_capacity(2);
         let primary = match self.realize_capture_leg_probed(
             pipeline,
@@ -83,7 +84,7 @@ impl Engine {
             &primary_build,
             &selection.primary,
             PRIMARY_PAD_INDEX as usize,
-            START_PROBE_TIMEOUT,
+            probe,
         )? {
             ProbedCaptureLeg::Playable(primary) => primary,
             ProbedCaptureLeg::Unavailable(cause) => {
@@ -110,7 +111,7 @@ impl Engine {
             &secondary_build,
             &selection.secondary,
             SECONDARY_PAD_INDEX as usize,
-            START_PROBE_TIMEOUT,
+            probe,
         )? {
             ProbedCaptureLeg::Playable(secondary) => legs.push(Leg {
                 id: selection.secondary.id.clone(),

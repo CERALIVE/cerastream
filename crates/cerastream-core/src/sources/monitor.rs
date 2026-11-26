@@ -162,6 +162,12 @@ impl DeviceMonitor {
         self.initial.wait(bound)
     }
 
+    /// Nonblocking readiness check, including a seed that settled after the startup wait.
+    #[must_use]
+    pub fn initial_enumeration_settled(&self) -> bool {
+        self.initial.is_settled()
+    }
+
     /// The shared registry, for `list()` / `select()` from the caller's thread.
     #[must_use]
     pub fn registry(&self) -> &Arc<Mutex<DeviceRegistry>> {

@@ -11,6 +11,7 @@ export * from './envelope.js';
 export * from './errors.js';
 export * from './events.js';
 export * from './messages.js';
+export * from './mic-routes.js';
 export * from './paths.js';
 export * from './session-switch.js';
 export * from './start-attempt.js';

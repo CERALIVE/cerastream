@@ -1,6 +1,77 @@
 use cerastream_core::config::Config;
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::dispatch::{handle_method, DispatchError, HandshakeConfig};
+
+#[tokio::test]
+async fn microphone_route_check_dispatch_distinguishes_no_local_leg_and_unqualified_runtime() {
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let cfg = HandshakeConfig::default();
+    for (audio, expected) in [
+        (serde_json::json!({"mode":"none"}), "not_required"),
+        (serde_json::json!({"mode":"default"}), "not_required"),
+        (
+            serde_json::json!({"mode":"default","inputs":[{"input_id":"silent-source","tracks":[1],"silent":true}]}),
+            "not_required",
+        ),
+        (
+            serde_json::json!({"mode":"default","inputs":[{"input_id":"source","tracks":[1],"device":"hw:CARD=never_open","mute":true}]}),
+            "unavailable",
+        ),
+        (
+            serde_json::json!({"mode":"device","device":"hw:CARD=never_open"}),
+            "unavailable",
+        ),
+    ] {
+        let result = handle_method(
+            &engine,
+            &cfg,
+            true,
+            "check-mic-routes",
+            Some(serde_json::json!({"audio":audio,"network":false,"operation":{"kind":"admit"}})),
+        )
+        .await
+        .expect("microphone route check is dispatched");
+        assert!(matches!(result, cerastream_ipc::Dispatch::Reply(value)
+            if value == serde_json::json!({"status":expected})));
+    }
+    let caps = engine.capabilities_impl().expect("capabilities");
+    assert!(!caps
+        .features
+        .unwrap_or_default()
+        .iter()
+        .any(|feature| feature == "mic-route-check"));
+    for (operation, message) in [
+        (
+            json!({"kind":"verify","expected":[]}),
+            "invalid params: mic-route-proof-count",
+        ),
+        (
+            json!({"kind":"verify","expected":["private-report-must-not-be-echoed"]}),
+            "mic-route-proof-invalid",
+        ),
+        (json!({"kind":"verify"}), "mic-route-request-invalid"),
+    ] {
+        let error = handle_method(
+            &engine,
+            &cfg,
+            true,
+            "check-mic-routes",
+            Some(json!({
+                "audio":{"mode":"device","device":"hw:CARD=never_open"},
+                "network":false,"operation":operation
+            })),
+        )
+        .await
+        .expect_err("malformed restore does not fall through to admission");
+        let wire = serde_json::to_value(error.into_response(None)).unwrap();
+        assert_eq!(
+            wire["error"],
+            json!({
+                "code":-32602,"message":message,"data":{"code":"cerastream.params.invalid"}
+            })
+        );
+    }
+}
 use serde_json::{json, Value};
 
 use super::Engine;

@@ -50,6 +50,7 @@ use cerastream_ipc::messages::{
     SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough,
     VideoSourceCap,
 };
+use cerastream_ipc::mic_routes::{CheckMicRoutesParams, CheckMicRoutesResult, MicRouteOperation};
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 use cerastream_ipc::session_switch::{
     ListSwitchTargetsResult, SessionSwitchTarget, SessionSwitchTargetKind,
@@ -872,9 +873,40 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_capture_statuses(&mut e);
     emit_envelopes(&mut e);
     emit_idle_meters_and_source_follow(&mut e);
+    emit_mic_routes(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 67, "fixture corpus count drifted");
+    assert_eq!(count, 70, "fixture corpus count drifted");
+}
+
+fn emit_mic_routes(e: &mut Emitter) {
+    let proof = format!("mic-report-v1:{}", "ab".repeat(32));
+    e.method_params(
+        "check-mic-routes",
+        &CheckMicRoutesParams {
+            audio: AudioConfig {
+                backend: Some(AudioBackendWire::Alsa),
+                mode: Some(AudioMode::Device),
+                device: Some("hw:CARD=USB,DEV=0".into()),
+                ..AudioConfig::default()
+            },
+            network: false,
+            operation: MicRouteOperation::Verify {
+                expected: vec![proof.clone()],
+            },
+        },
+    );
+    e.method_result(
+        "check-mic-routes",
+        &CheckMicRoutesResult::Checked {
+            proofs: vec![proof],
+        },
+    );
+    e.emit(
+        "check-mic-routes.unavailable-result",
+        json!({ "group": "method-result", "method": "check-mic-routes" }),
+        &CheckMicRoutesResult::Unavailable,
+    );
 }
 
 fn emit_attempt_methods(e: &mut Emitter) {

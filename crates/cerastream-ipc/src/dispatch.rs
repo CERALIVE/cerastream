@@ -282,6 +282,24 @@ pub(crate) async fn handle_connected_method(
                 .and_then(to_value)
                 .map(Dispatch::Reply)
         }
+        "check-mic-routes" => {
+            let p: crate::mic_routes::CheckMicRoutesParams =
+                required(params).map_err(|_| invalid_params("mic-route-request-invalid"))?;
+            if p.operation.expected().is_some_and(|proofs| {
+                proofs.len() > usize::from(crate::constants::AUDIO_MIX_MAX_INPUTS)
+                    || proofs
+                        .iter()
+                        .any(|proof| !crate::mic_routes::valid_proof(proof))
+            }) {
+                return Err(invalid_params("mic-route-proof-invalid"));
+            }
+            engine
+                .check_mic_routes(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
         "prepare-start" => {
             if params.is_some_and(|value| !value.is_null()) {
                 return Err(invalid_params("prepare-start takes no params"));
@@ -294,6 +312,7 @@ pub(crate) async fn handle_connected_method(
             to_value(prepared).map(Dispatch::Reply)
         }
         "start" => dispatch_start(engine, negotiated, params).await,
+        "start-verified" => dispatch_verified_start(engine, negotiated, params).await,
         "cancel-start" => {
             let result = engine
                 .cancel_start(required(params)?)
@@ -429,8 +448,15 @@ async fn dispatch_start(
 ) -> Result<Dispatch, DispatchError> {
     use crate::start_attempt::StartRequest;
 
-    // Flattened Serde structs require a map. Without the new key, preserve
-    // the original decoder, including positional requests and error text.
+    // Keep malformed proof values out of errors on the ordinary Start path.
+    if params
+        .as_ref()
+        .is_some_and(|value| value.get("mic_route_proofs").is_some())
+    {
+        return Err(invalid_params("mic-route-proof-requires-verified-start"));
+    }
+    // Flattened Serde structs require a map. Without the attempt key, preserve
+    // the original Start decoder, including positional requests and error text.
     let StartRequest { config, attempt_id } = if params
         .as_ref()
         .is_some_and(|value| value.get("attempt_id").is_some())
@@ -457,6 +483,49 @@ async fn dispatch_start(
             })
         }
     }
+    .map(Dispatch::Reply)
+}
+
+async fn dispatch_verified_start(
+    engine: &dyn EngineControl,
+    negotiated: Option<crate::start_attempt::StartConnection>,
+    params: Option<Value>,
+) -> Result<Dispatch, DispatchError> {
+    use crate::start_attempt::{AttemptStartResult, VerifiedStartRequest};
+
+    let Some(object) = params.as_ref().and_then(Value::as_object) else {
+        return Err(invalid_params("mic-route-request-invalid"));
+    };
+    if !object.contains_key("mic_route_proofs") {
+        return Err(invalid_params("mic-route-proof-required"));
+    }
+    if !object.contains_key("attempt_id") {
+        return Err(engine_fail(EngineError::NotOwner));
+    }
+    let VerifiedStartRequest {
+        config,
+        attempt_id,
+        mic_route_proofs,
+    } = required(params).map_err(|_| invalid_params("mic-route-request-invalid"))?;
+    validate_start_params(&config)?;
+    let connection = negotiated.ok_or_else(|| engine_fail(EngineError::NotOwner))?;
+    if mic_route_proofs.len() > usize::from(crate::constants::AUDIO_MIX_MAX_INPUTS)
+        || mic_route_proofs
+            .iter()
+            .any(|proof| !crate::mic_routes::valid_proof(proof))
+    {
+        return Err(engine_fail(EngineError::ParamsInvalid(
+            "mic-route-proof-invalid".into(),
+        )));
+    }
+    let started = engine
+        .start_verified_attempt(config, attempt_id.clone(), connection, mic_route_proofs)
+        .await
+        .map_err(engine_fail)?;
+    to_value(AttemptStartResult {
+        started,
+        attempt_id,
+    })
     .map(Dispatch::Reply)
 }
 

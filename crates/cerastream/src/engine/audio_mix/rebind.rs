@@ -96,7 +96,13 @@ impl Engine {
             }
             (index, graph.captures.contains_key(target))
         };
-        if open || target == AUDIO_SILENCE_INPUT_ID || self.lists_audio_device(target) {
+        if open
+            || target == AUDIO_SILENCE_INPUT_ID
+            || mix.bound.as_ref().map_or_else(
+                || self.lists_audio_device(target),
+                |bound| bound.contains(target),
+            )
+        {
             Ok(Some(index))
         } else {
             Err(EngineError::AudioDeviceNotFound(target.to_string()))
@@ -542,6 +548,7 @@ impl ProgramAudioMix {
             backend: self.backend,
             origin: StartOrigin::Operator,
             factory: &self.factory,
+            bound: self.bound.as_deref(),
         };
         open.capture(key, serial, registry, false)
             .and_then(|capture| {

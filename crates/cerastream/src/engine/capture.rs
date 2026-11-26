@@ -21,8 +21,9 @@ use super::capture_resilience::LegReadiness;
 use super::devices::CaptureFamily;
 use super::encode::{link, make, make_from_spec};
 use super::hardware::{source_kind_from_pipeline, TEST_PATTERN_ALIASES};
+use super::mic_routes::CaptureRelease;
 use super::platform_plan::PlatformPlan;
-use super::probe::resolve_leg_decoder;
+use super::probe::{resolve_leg_decoder, run_video_probe};
 
 #[cfg(test)]
 #[path = "capture/tests/allocation_tests.rs"]
@@ -389,6 +390,7 @@ pub(crate) fn realize_capture_leg_into(
 pub(crate) fn probe_capture_leg_spec(
     leg: &GraphSpec,
     timeout: std::time::Duration,
+    owner: Option<&CaptureRelease>,
 ) -> Result<LegReadiness, EngineError> {
     let leg = probe_caps::for_sink(leg)?;
     let pipeline = gst::Pipeline::new();
@@ -433,34 +435,37 @@ pub(crate) fn probe_capture_leg_spec(
         link(tail, sink)?;
     }
 
-    let reached_playing = pipeline.set_state(gst::State::Playing).is_ok();
-    let sample_received = if reached_playing {
-        let sample = appsink.try_pull_sample(gst::ClockTime::from_mseconds(
-            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-        ));
-        sample.is_some()
-    } else {
-        false
-    };
-    let bus_error = pipeline.bus().and_then(|bus| {
-        while let Some(message) = bus.pop() {
-            if matches!(message.view(), gst::MessageView::Error(_)) {
-                return Some(message);
+    let end = owner.and_then(CaptureRelease::build_deadline);
+    run_video_probe(&pipeline, owner, move |pipeline| {
+        let reached_playing = pipeline.set_state(gst::State::Playing).is_ok();
+        let sample_received = reached_playing && {
+            let timeout = end.map_or(timeout, |end| {
+                timeout.min(end.saturating_duration_since(std::time::Instant::now()))
+            });
+            appsink
+                .try_pull_sample(gst::ClockTime::from_nseconds(
+                    u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX),
+                ))
+                .is_some()
+        };
+        let bus_error = pipeline.bus().and_then(|bus| {
+            while let Some(message) = bus.pop() {
+                if matches!(message.view(), gst::MessageView::Error(_)) {
+                    return Some(message);
+                }
             }
-        }
-        None
-    });
-    let error = bus_error.as_ref().and_then(|message| match message.view() {
-        gst::MessageView::Error(error) => Some(error),
-        _ => None,
-    });
-    let readiness = classify_capture_probe_outcome(CaptureProbeOutcome::Pipeline {
-        reached_playing,
-        sample_received,
-        error,
-    });
-    let _ = pipeline.set_state(gst::State::Null);
-    Ok(readiness)
+            None
+        });
+        let error = bus_error.as_ref().and_then(|message| match message.view() {
+            gst::MessageView::Error(error) => Some(error),
+            _ => None,
+        });
+        classify_capture_probe_outcome(CaptureProbeOutcome::Pipeline {
+            reached_playing,
+            sample_received,
+            error,
+        })
+    })
 }
 
 pub(crate) enum CaptureProbeOutcome<'a> {
@@ -664,7 +669,7 @@ mod tests {
         init();
         let leg = leg_with("rc-mode", "cbr");
         assert!(matches!(
-            probe_capture_leg_spec(&leg, Duration::from_millis(50)),
+            probe_capture_leg_spec(&leg, Duration::from_millis(50), None),
             Err(EngineError::Internal(_))
         ));
     }
@@ -674,7 +679,7 @@ mod tests {
         init();
         let leg = leg_with("pattern", "not-a-pattern");
         assert!(matches!(
-            probe_capture_leg_spec(&leg, Duration::from_millis(50)),
+            probe_capture_leg_spec(&leg, Duration::from_millis(50), None),
             Err(EngineError::Internal(_))
         ));
     }
@@ -712,6 +717,36 @@ mod tests {
     fn an_accepted_property_still_realizes_and_probes() {
         init();
         let leg = leg_with("pattern", "ball");
-        assert!(probe_capture_leg_spec(&leg, Duration::from_millis(500)).is_ok());
+        assert!(probe_capture_leg_spec(&leg, Duration::from_millis(500), None).is_ok());
+    }
+
+    #[test]
+    fn successive_capture_probes_spend_only_the_remaining_build_time() {
+        init();
+        let mut leg = GraphSpec::new();
+        let video = leg.push(ElementSpec::new("videotestsrc").prop("num-buffers", "1"));
+        let delay = leg.push(ElementSpec::new("identity").prop("sleep-time", "550000"));
+        leg.link(video, delay);
+        let start = std::time::Instant::now();
+        let owner = CaptureRelease::building(start + Duration::from_millis(950));
+        let wait = Duration::from_secs(2);
+        assert!(matches!(
+            probe_capture_leg_spec(&leg, wait, Some(&owner)),
+            Ok(LegReadiness::Playable)
+        ));
+        let second = probe_capture_leg_spec(&leg, wait, Some(&owner));
+        let elapsed = start.elapsed();
+        assert!(
+            owner.release_all(),
+            "the late capture probe must reach NULL"
+        );
+        assert_eq!(
+            second.unwrap_err().to_string(),
+            "internal engine error: guarded build deadline exhausted"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_080),
+            "fresh second frame wait escaped the build budget: {elapsed:?}"
+        );
     }
 }

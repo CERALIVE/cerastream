@@ -110,6 +110,68 @@ test('cancelStart keeps an old engine refusal and never falls back to Stop', asy
 	);
 });
 
+test('a legacy scoped engine cannot turn verified microphone recovery into an ordinary Start', async () => {
+	const attempts: string[] = [];
+	const proof = `mic-report-v1:${'a'.repeat(64)}`;
+	await withServer(
+		(request) => {
+			switch (request.method) {
+				case 'hello':
+					return hello(true);
+				case 'get-capabilities':
+					return {
+						result: {
+							platform: {
+								supports_h265: false,
+								hardware_accelerated: false,
+								max_resolution: '1080p',
+							},
+							encoder: { codecs: ['h264'], bitrate_range: { min: 500, max: 6000, unit: 'kbps' } },
+							sources: [],
+							features: ['attempt-scoped-start'],
+						},
+					};
+				case 'prepare-start':
+					return { result: { attempt_id: attemptId, expires_in_ms: 30000 } };
+				case 'start':
+					attempts.push(request.method);
+					return {
+						result: { session_id: 'unexpected', state: 'streaming', attempt_id: attemptId },
+					};
+				case 'start-verified':
+					attempts.push(request.method);
+					return {
+						error: {
+							code: -32601,
+							message: 'unknown method',
+							data: { code: 'cerastream.protocol.method_not_found' },
+						},
+					};
+				default:
+					throw new Error(`unexpected ${request.method}`);
+			}
+		},
+		async (path) => {
+			const client = await connect({ socketPath: path, autoReconnect: false });
+			try {
+				await client.getCapabilities();
+				const { attempt_id } = await client.prepareStart();
+				const params = {
+					...config,
+					audio: { device: 'hw:CARD=Mic4' },
+					attempt_id,
+					mic_route_proofs: [proof],
+				};
+				await expect(client.start(params)).rejects.toMatchObject({ code: -32601 });
+				expect(attempts).toEqual(['start-verified']);
+				expect(cerastreamConfigSchema.parse(params)).not.toHaveProperty('mic_route_proofs');
+			} finally {
+				await client.close();
+			}
+		},
+	);
+});
+
 test('an attempt prepared on an old socket cannot launch on a downgrade socket', async () => {
 	const reconnected = Promise.withResolvers<void>();
 	let launchSocket: WireSocket | undefined;

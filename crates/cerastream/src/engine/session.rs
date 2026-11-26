@@ -38,6 +38,7 @@ use super::egress::EgressHandles;
 use super::encode::{map_graph_error, resolved_encode_wire, video_codec_label};
 use super::encoder_probe::{ensure_encoder_survives, EncoderProbeRequest};
 use super::hardware::{platform_profile, resolve_video_codec};
+use super::mic_routes::BoundAudio;
 use super::pipeline::attach_appsink;
 use super::probe::probe_gop;
 #[cfg(test)]
@@ -90,6 +91,16 @@ pub(crate) struct ResolvedEncode {
     pub(crate) base: GraphSpec,
     pub(crate) intent: CaptureIntent,
     pub(crate) audio_backend: AudioBackend,
+    pub(super) bound_audio: Option<Arc<BoundAudio>>,
+}
+
+impl ResolvedEncode {
+    pub(super) fn capture_release(&self) -> Option<&super::mic_routes::CaptureRelease> {
+        self.bound_audio
+            .as_deref()
+            .and_then(BoundAudio::capture_release)
+            .map(Arc::as_ref)
+    }
 }
 
 /// Resolve the field-driven encode graph for a `start` request: reverse-map the
@@ -129,19 +140,40 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
         base,
         intent,
         audio_backend,
+        bound_audio: None,
     })
 }
 
 // === IMPL ENGINE (methods) ===
 impl Engine {
+    pub(super) fn attach_program_audio(
+        &self,
+        pipeline: &gstreamer::Pipeline,
+        mux: &gstreamer::Element,
+        params: &StartParams,
+        resolved: &ResolvedEncode,
+        origin: StartOrigin,
+    ) -> Result<super::audio_mix::SessionAudio, EngineError> {
+        self.build_session_audio(super::audio_mix::ProgramAudioBuild {
+            pipeline,
+            mux,
+            audio: params.audio.as_ref(),
+            is_network: network_leg(resolved.intent).is_some(),
+            backend: resolved.audio_backend,
+            origin,
+            bound: resolved.bound_audio.as_ref(),
+        })
+    }
+
     /// The session-build seam `start` goes through. In production it is exactly
     /// `build_session`; under test it can be swapped for a hook that sleeps and
     /// returns a fake session, to exercise the lifecycle race deterministically.
-    pub(crate) fn make_session(
+    pub(super) fn make_session(
         &self,
         params: &StartParams,
         audio_backend: AudioBackend,
         origin: StartOrigin,
+        bound_audio: Option<Arc<BoundAudio>>,
     ) -> Result<Session, EngineError> {
         #[cfg(test)]
         {
@@ -150,7 +182,7 @@ impl Engine {
                 return factory();
             }
         }
-        self.build_session_with_origin(params, audio_backend, origin)
+        self.build_session_bound(params, audio_backend, origin, bound_audio)
     }
 
     #[cfg(test)]
@@ -170,14 +202,38 @@ impl Engine {
         self.build_session_with_origin(params, audio_backend, StartOrigin::Operator)
     }
 
+    #[cfg(test)]
     pub(crate) fn build_session_with_origin(
         &self,
         params: &StartParams,
         audio_backend: AudioBackend,
         origin: StartOrigin,
     ) -> Result<Session, EngineError> {
-        let resolved =
+        self.build_session_bound(params, audio_backend, origin, None)
+    }
+
+    fn build_session_bound(
+        &self,
+        params: &StartParams,
+        audio_backend: AudioBackend,
+        origin: StartOrigin,
+        bound_audio: Option<Arc<BoundAudio>>,
+    ) -> Result<Session, EngineError> {
+        let mut resolved =
             resolve_session_encode_with_audio_backend(self.platform, params, audio_backend)?;
+        resolved.bound_audio = bound_audio;
+        let preflight_encoder = || {
+            ensure_encoder_survives(
+                self.plan,
+                EncoderProbeRequest {
+                    platform: self.platform,
+                    codec: resolved.video,
+                    resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
+                    framerate: resolved.overrides.framerate.unwrap_or(Framerate::F30),
+                },
+                resolved.capture_release(),
+            )
+        };
         // The operator's geometry is now RESOLVED and realizable. Recording it here
         // — rather than after a successful start — is what lets the idle preview
         // follow the configuration even when the stream itself never connects, and
@@ -195,15 +251,7 @@ impl Engine {
                     "video_passthrough=force cannot be combined with composition".to_string(),
                 ));
             }
-            ensure_encoder_survives(
-                self.plan,
-                EncoderProbeRequest {
-                    platform: self.platform,
-                    codec: resolved.video,
-                    resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
-                    framerate: resolved.overrides.framerate.unwrap_or(Framerate::F30),
-                },
-            )?;
+            preflight_encoder()?;
             return self.build_transcode_session(
                 params,
                 resolved,
@@ -230,15 +278,7 @@ impl Engine {
                 }
                 // Only the transcode path has an encoder to survive; a passthrough
                 // session never initializes one.
-                ensure_encoder_survives(
-                    self.plan,
-                    EncoderProbeRequest {
-                        platform: self.platform,
-                        codec: resolved.video,
-                        resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
-                        framerate: resolved.overrides.framerate.unwrap_or(Framerate::F30),
-                    },
-                )?;
+                preflight_encoder()?;
                 let route_reason = if origin == StartOrigin::Internal
                     && params.video_passthrough == Some(VideoPassthrough::Off)
                     && self.inner.lock().intent.suspended_input_id.is_some()
@@ -292,11 +332,20 @@ impl Engine {
         );
         let adaptive_active = params.bitrate.balancer != BalancerAlgorithm::Fixed;
         let probe_kind = static_result.as_ref().ok().cloned();
-        decide_passthrough(mode, adaptive_active, static_result, || match &probe_kind {
-            Some(kind) => probe_gop(kind),
-            None => GopProbe::Unknown { duration_ms: 0 },
-        })
-        .map_err(|reason| {
+        let mut probe_failure = None;
+        let decision = decide_passthrough(mode, adaptive_active, static_result, || {
+            if let Some(kind) = &probe_kind {
+                match probe_gop(kind, resolved.capture_release()) {
+                    Ok(gop) => return gop,
+                    Err(error) => probe_failure = Some(error),
+                }
+            }
+            GopProbe::Unknown { duration_ms: 0 }
+        });
+        if let Some(error) = probe_failure {
+            return Err(error);
+        }
+        decision.map_err(|reason| {
             EngineError::ParamsInvalid(format!(
                 "video_passthrough=force is not eligible: {}",
                 reason.reason()
@@ -404,14 +453,7 @@ impl Engine {
         let mux = pipeline.by_name("mux").ok_or_else(|| {
             EngineError::Internal("passthrough graph has no program mux".to_string())
         })?;
-        let audio = self.build_session_audio(super::audio_mix::ProgramAudioBuild {
-            pipeline: &pipeline,
-            mux: &mux,
-            audio: params.audio.as_ref(),
-            is_network: false,
-            backend: resolved.audio_backend,
-            origin,
-        })?;
+        let audio = self.attach_program_audio(&pipeline, &mux, params, resolved, origin)?;
 
         Ok(Session {
             failover_rate_policy: params.failover_rate_policy.unwrap_or_default(),
@@ -444,6 +486,7 @@ impl Engine {
             origin: self.origin,
             audio: audio.legacy,
             audio_mix: audio.mix,
+            mic_release: audio.mic_release,
             launch: audio.launch,
             audio_delay_ms: Arc::new(Mutex::new(initial_audio_delay_ms(params.audio.as_ref()))),
             audio_stop: Arc::new(AtomicBool::new(false)),

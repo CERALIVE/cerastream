@@ -83,6 +83,8 @@ export const AUDIO_IDLE_INPUT_METERS_FEATURE = 'audio-idle-input-meters' as cons
  * {@link AUDIO_MIX_FEATURE}.
  */
 export const AUDIO_MIX_SOURCE_FOLLOW_FEATURE = 'audio-mix-source-follow' as const;
+/** The running engine can observe qualified microphone reports before Start. */
+export const MIC_ROUTE_CHECK_FEATURE = 'mic-route-check' as const;
 
 /** Reserved `switch-audio.audio_input_id` that binds the addressed leg to silence. */
 export const AUDIO_SILENCE_INPUT_ID = 'silence' as const;
@@ -171,6 +173,7 @@ export const ENGINE_FEATURES = [
 	STATUS_SNAPSHOT_FEATURE,
 	AUDIO_IDLE_INPUT_METERS_FEATURE,
 	AUDIO_MIX_SOURCE_FOLLOW_FEATURE,
+	MIC_ROUTE_CHECK_FEATURE,
 ] as const;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */
