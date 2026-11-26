@@ -31,7 +31,29 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
-## [2026.11.5] - schema 0.27.0 (unreleased)
+## [2026.11.6] - schema 0.27.0 (unreleased)
+
+- Add `check-mic-routes` and `client.checkMicRoutes()` to check the exact
+  prospective local microphone legs without opening capture, reserving Start,
+  or changing the selection. Admission returns an ordered batch of opaque
+  proofs for a qualified route. Verification requires the same batch; a
+  non-proof result never supplies an alternative selector.
+- Add attempt-scoped `start-verified`. The client sends this method when
+  `client.start()` includes `mic_route_proofs` for an attempt prepared on the
+  same socket. Both new calls require a matching JSON-RPC reply on that socket.
+  The engine rechecks the binding at preflight and at the single or mixed
+  program source's open. ALSA uses the package-owned private UCM profile;
+  PipeWire pins the node serial and disallows fallback, moves and reconnects.
+  A changed or missing binding refuses the launch rather than picking another
+  microphone. Failed opens stay owned by the original Start attempt through
+  teardown.
+- Export `MIC_ROUTE_CHECK_FEATURE` (`mic-route-check`). Require the running
+  engine to advertise it on the Start connection. No receiver is qualified, so
+  the capability remains inert. The schema version, protocol major, frozen
+  V1 method set and all 67 legacy fixture files are unchanged; microphone
+  checks add their own conformance cases.
+
+## [2026.11.5] - schema 0.27.0 (published 2026-11-26)
 
 - Add `set-meter-targets` and `client.setMeterTargets()` to replace the idle
   meter target list. Each target has an `input_id`, capture `device` and

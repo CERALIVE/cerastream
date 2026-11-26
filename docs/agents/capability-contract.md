@@ -2,6 +2,18 @@
 
 ## CAPABILITY CONTRACT [PARTIAL]
 
+**Verified microphone routes (schema 0.27.0; bindings `2026.11.6`, unreleased).**
+`MIC_ROUTE_CHECK_FEATURE` (`mic-route-check`) gates `check-mic-routes` and
+`start-verified`. Require the token from the running engine on the same socket
+as the prepared Start. The package version and exported catalog are not
+evidence of support. Use the ordered proofs for the exact prospective local
+legs and never retry a failed verified Start as ordinary Start. The engine
+rechecks the exact binding when opening the route. The production qualification
+list is empty, so the engine does not advertise the token. Publication does not
+qualify any receiver or enable a service route. See the
+[wire contract](../adr/schema.md#check-mic-routes) and
+[program audio contract](audio-switching-phase-1-5.md).
+
 **Idle input meters and mix source follow (schema 0.27.0).** Gate both on
 `get-capabilities.features` from the running engine.
 `AUDIO_IDLE_INPUT_METERS_FEATURE` (`audio-idle-input-meters`) gates
