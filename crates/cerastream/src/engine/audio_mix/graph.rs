@@ -222,6 +222,7 @@ pub(super) struct CaptureOpen<'a> {
     pub backend: AudioBackend,
     pub origin: StartOrigin,
     pub factory: &'a Arc<AudioSourceFactory>,
+    pub bound: Option<&'a super::BoundAudio>,
 }
 
 impl CaptureOpen<'_> {
@@ -309,6 +310,18 @@ impl CaptureOpen<'_> {
         serial: u64,
         registry: &std::sync::Mutex<DeviceRegistry>,
     ) -> Result<ProgramAudioBranch, EngineError> {
+        if let Some(bound) = self.bound {
+            let (resolved, source, initially_lost) =
+                bound.source(self.backend, device, self.origin)?;
+            return build_device_audio_source(
+                bin,
+                device,
+                &resolved,
+                source,
+                initially_lost,
+                &format!("cerastream-program-audio-{serial}"),
+            );
+        }
         let (resolved, lost) = {
             let registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
             let resolved =

@@ -125,10 +125,24 @@ async fn the_longest_path_runs_exactly_the_teardowns_and_starts_the_bound_assume
 /// declared deadline the bound silently stops holding — so assert the domination.
 #[test]
 fn production_deadlines_dominate_their_mechanisms() {
+    use crate::engine::audio::PIPEWIRE_BRIDGE_OPEN_TIMEOUT;
+    use crate::engine::mic_routes::{CaptureRelease, BUDGET, RELEASE_WAIT, VERIFIED_PROBE_MAX};
+
     let d = ChangeDeadlines::PRODUCTION;
     assert!(
         d.build_ms >= GOP_PROBE_MAX.as_millis() as u64,
         "build deadline must dominate the GOP preflight probe",
+    );
+    let after_gop = std::time::Instant::now();
+    let end = after_gop + d.build().saturating_sub(GOP_PROBE_MAX);
+    let audio = CaptureRelease::building(end);
+    // Four mixed inputs can each run preflight, reopen READY independently,
+    // move the bridge to PLAYING, wait for first delivery, and need NULL.
+    let offered =
+        4 * (VERIFIED_PROBE_MAX + BUDGET + 2 * PIPEWIRE_BRIDGE_OPEN_TIMEOUT + 2 * RELEASE_WAIT);
+    assert!(
+        audio.deadline(offered) <= end,
+        "serial guarded audio waits must fit after GOP preflight"
     );
     assert!(
         d.connect_ms >= 6_000,

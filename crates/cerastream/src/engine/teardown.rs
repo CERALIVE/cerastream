@@ -285,6 +285,9 @@ impl Session {
         if let Some(mix) = &self.audio_mix {
             mix.wait_opened();
         }
+        if let Some(capture) = &self.mic_release {
+            released &= capture.join_native();
+        }
         let null_requested = self.pipeline.set_state(gst::State::Null).is_ok();
         if retain_egress {
             let (result, current, _) = self.pipeline.state(gst::ClockTime::ZERO);

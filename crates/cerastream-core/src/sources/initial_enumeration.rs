@@ -29,6 +29,10 @@ impl InitialEnumeration {
         *guard
     }
 
+    pub(crate) fn is_settled(&self) -> bool {
+        self.settled.0.try_lock().is_ok_and(|settled| *settled)
+    }
+
     pub(crate) fn seed_settles_at(&self, debounce: Duration) -> Instant {
         Instant::now() + debounce
     }

@@ -1,0 +1,331 @@
+use super::*;
+use gst::glib;
+use gst::subclass::prelude::*;
+use std::sync::mpsc;
+
+struct CloseGate {
+    entered: oneshot::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+mod imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct UnlinkableSource {
+        pub(super) close: Mutex<Option<CloseGate>>,
+        pub(super) refuse_null: AtomicBool,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for UnlinkableSource {
+        const NAME: &'static str = "CerastreamTestUnlinkableVerifiedMic";
+        type Type = super::UnlinkableSource;
+        type ParentType = gst::Element;
+    }
+
+    impl ObjectImpl for UnlinkableSource {}
+    impl GstObjectImpl for UnlinkableSource {}
+    impl ElementImpl for UnlinkableSource {
+        fn change_state(
+            &self,
+            step: gst::StateChange,
+        ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            if step == gst::StateChange::ReadyToNull {
+                let gate = self.close.lock().take();
+                if let Some(gate) = gate {
+                    let _ = gate.entered.send(());
+                    let _ = gate.resume.recv_timeout(Duration::from_secs(5));
+                }
+                if self.refuse_null.load(Ordering::Acquire) {
+                    return Err(gst::StateChangeError);
+                }
+            }
+            self.parent_change_state(step)
+        }
+    }
+}
+
+#[tokio::test]
+async fn internal_timeout_restores_opposed_backend_only_on_late_native_ack() {
+    for refuse_null in [false, true] {
+        internal_timeout_release(refuse_null, false).await;
+    }
+}
+
+#[tokio::test]
+async fn internal_timeout_restores_the_backend_saved_while_null_was_held() {
+    internal_timeout_release(false, true).await;
+}
+
+async fn internal_timeout_release(refuse_null: bool, reload: bool) {
+    use cerastream_ipc::events::{Event, TransitionKind};
+    use cerastream_ipc::messages::StreamState;
+    use cerastream_ipc::EventBus;
+
+    let fixture = Fixture::new();
+    let (engine, _) = test_engine(&fixture, AudioBackend::Alsa);
+    engine.cfg.lock().audio.backend = AudioBackend::Pipewire;
+    engine.apply_audio_backend(AudioBackend::Pipewire).unwrap();
+    fixture.open_with(&engine, |_| Ok(tone()));
+    let bus = EventBus::new();
+    let mut events = bus.subscribe();
+    engine.set_bus(bus);
+    let engine = Arc::new(engine);
+    let server = Server::new(engine.clone());
+    let mut peer = Peer::connect(&server).await;
+    started(
+        &launch(
+            &mut peer,
+            json!({"device":"hw:4,0","backend":"alsa","codec":"opus"}),
+            FIRST,
+        )
+        .await,
+    );
+
+    let native = glib::Object::new::<UnlinkableSource>();
+    native.set_state(gst::State::Ready).unwrap();
+    native
+        .imp()
+        .refuse_null
+        .store(refuse_null, Ordering::Release);
+    let (closing, entered) = oneshot::channel();
+    let (resume, blocked) = mpsc::channel();
+    *native.imp().close.lock() = Some(CloseGate {
+        entered: closing,
+        resume: blocked,
+    });
+    {
+        let mut inner = engine.inner.lock();
+        inner
+            .session
+            .as_ref()
+            .unwrap()
+            .mic_release
+            .as_ref()
+            .unwrap()
+            .retain(&native);
+        let projection = inner.current_params.clone().unwrap();
+        Engine::request_internal_transition(&mut inner, TransitionKind::Suspend, projection);
+    }
+    engine.change_deadlines.lock().teardown_ms = 400;
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+    timeout(Duration::from_secs(3), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let Event::Error {
+                reason: Some(reason),
+                ..
+            } = &events.recv().await.unwrap().params
+            {
+                if reason == "internal capture transition failed: teardown_timeout" {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(engine.inner.lock().state, StreamState::Idle);
+    let backend_before_ack = engine.monitor_backend();
+    if reload {
+        let reply = peer
+            .call("reload-config", json!({"audio":{"backend":"alsa"}}))
+            .await;
+        assert_eq!(reply["result"]["applies"], "next-session", "{reply}");
+        assert_eq!(engine.cfg.lock().audio.backend, AudioBackend::Alsa);
+        assert_eq!(engine.monitor_backend(), Some(AudioBackend::Alsa));
+        assert_eq!(
+            engine.audio_meter.lock().configured_backend(),
+            AudioBackend::Alsa
+        );
+    }
+
+    resume.send(()).unwrap();
+    let _lifecycle = engine.lifecycle.lock().await;
+    let released = timeout(Duration::from_secs(3), engine.await_session_retirement()).await;
+    released.unwrap();
+    if refuse_null {
+        assert!(
+            engine.inner.lock().retiring.is_some(),
+            "failed close must quarantine"
+        );
+        assert_eq!(engine.monitor_backend(), Some(AudioBackend::Alsa));
+        native.imp().refuse_null.store(false, Ordering::Release);
+        native.set_state(gst::State::Null).unwrap();
+    } else {
+        assert_eq!(native.current_state(), gst::State::Null);
+        assert!(engine.inner.lock().retiring.is_none());
+        let saved = if reload {
+            AudioBackend::Alsa
+        } else {
+            AudioBackend::Pipewire
+        };
+        assert_eq!(engine.monitor_backend(), Some(saved));
+        assert_eq!(engine.audio_meter.lock().configured_backend(), saved);
+        assert_eq!(engine.cfg.lock().audio.backend, saved);
+    }
+    assert_eq!(
+        backend_before_ack,
+        Some(AudioBackend::Alsa),
+        "Idle did not acknowledge NULL"
+    );
+}
+
+#[tokio::test]
+async fn quiet_closes_the_unread_pipewire_bridge_while_a_different_open_is_pending() {
+    let fixture = Fixture::new();
+    let (engine, _) = test_engine(&fixture, AudioBackend::Pipewire);
+    fixture.add_second_pipewire_card();
+    engine.cfg.lock().audio.backend = AudioBackend::Alsa;
+    engine.apply_audio_backend(AudioBackend::Alsa).unwrap();
+    let second_program = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&second_program);
+    fixture.open_with(&engine, move |spec| {
+        let source = tone();
+        if spec.prop_value("target-object") == Some("78") {
+            observed.lock().push(source.clone());
+        }
+        Ok(source)
+    });
+    let engine = Arc::new(engine);
+    let server = Server::new(engine.clone());
+    let mut peer = Peer::connect(&server).await;
+    let audio = json!({"codec":"opus","backend":"pipewire","inputs":[
+        {"input_id":"source","device":"hw:CARD=Mic4","tracks":[1]},
+        {"input_id":"other","device":"hw:CARD=Mic5","tracks":[2]}
+    ]});
+    started(&launch_proofs(&mut peer, audio, &[FIRST, SECOND]).await);
+    let source_b = second_program.lock()[1].clone();
+    let bridge_b = source_b
+        .parent()
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    assert_eq!(bridge_b.current_state(), gst::State::Playing);
+
+    // Model the native owner left by a timed-out A re-open. It has no ancestry
+    // relationship with B's independently playing capture pipeline.
+    let attempt_a = tone();
+    attempt_a.set_state(gst::State::Ready).unwrap();
+    let owner = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .mic_release
+        .clone()
+        .unwrap();
+    owner.retain(&attempt_a);
+    let (resume, stalled) = mpsc::channel();
+    let (entered, started_work) = mpsc::channel();
+    assert_eq!(
+        owner.transition(&attempt_a, Duration::from_millis(20), move |_| {
+            entered.send(()).unwrap();
+            stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+        }),
+        None
+    );
+    started_work.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let reply = peer
+        .call(
+            "switch-audio",
+            json!({"input_id":"other","audio_input_id":"silence"}),
+        )
+        .await;
+    assert_eq!(reply["result"]["bound_device"], "silence", "{reply}");
+    let quiet_state = bridge_b.current_state();
+    let open_while_stalled = owner.can_open();
+
+    resume.send(()).unwrap();
+    assert!(owner.join_native());
+    assert_eq!(attempt_a.current_state(), gst::State::Null);
+    let reply = peer
+        .call(
+            "switch-audio",
+            json!({"input_id":"other","audio_input_id":"hw:CARD=Mic5"}),
+        )
+        .await;
+    assert_eq!(reply["result"]["bound_device"], "hw:CARD=Mic5", "{reply}");
+    assert_eq!(second_program.lock().len(), 4);
+    stop(&mut peer).await;
+    assert_eq!(quiet_state, gst::State::Null, "quiet left B capturing");
+    assert!(!open_while_stalled, "closing B does not acknowledge A");
+}
+
+glib::wrapper! {
+    pub struct UnlinkableSource(ObjectSubclass<imp::UnlinkableSource>)
+        @extends gst::Element, gst::Object;
+}
+
+#[tokio::test]
+async fn post_ready_assembly_failure_fences_retry_and_meter_backend_restore_until_null() {
+    let fixture = Fixture::new();
+    let (engine, _) = test_engine(&fixture, AudioBackend::Alsa);
+    engine.cfg.lock().audio.backend = AudioBackend::Pipewire;
+    engine.apply_audio_backend(AudioBackend::Pipewire).unwrap();
+    let (closing, entered) = oneshot::channel();
+    let (resume, blocked) = mpsc::channel();
+    let gate = Mutex::new(Some(CloseGate {
+        entered: closing,
+        resume: blocked,
+    }));
+    let opens = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&opens);
+    fixture.open_with(&engine, move |_| {
+        if count.fetch_add(1, Ordering::AcqRel) == 1 {
+            // Only the program open is unlinkable. It reaches READY, then fails
+            // to link to the first ALSA drift adapter before a Session exists.
+            let source = glib::Object::new::<UnlinkableSource>();
+            *source.imp().close.lock() = gate.lock().take();
+            return Ok(source.upcast());
+        }
+        Ok(tone())
+    });
+    let engine = Arc::new(engine);
+    let server = Server::new(engine.clone());
+    let mut peer = Peer::connect(&server).await;
+    // Explicit PCM keeps observation valid even when the synthetic monitor's
+    // post-switch roster has not yet been seeded.
+    let audio = json!({"device":"hw:4,0","codec":"opus","backend":"alsa"});
+    let reply = launch(&mut peer, audio.clone(), FIRST).await;
+    assert_eq!(
+        reply["error"]["data"]["code"], "cerastream.internal",
+        "{reply}"
+    );
+    timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("the READY source was told to close")
+        .unwrap();
+
+    assert_eq!(
+        engine.monitor_backend(),
+        Some(AudioBackend::Alsa),
+        "meter restore must remain fenced"
+    );
+    let reply = launch(&mut peer, audio.clone(), FIRST).await;
+    assert_eq!(
+        reply["error"]["data"]["code"], "cerastream.state.already_streaming",
+        "{reply}"
+    );
+    assert_eq!(
+        opens.load(Ordering::Acquire),
+        2,
+        "no replacement open before NULL"
+    );
+
+    resume.send(()).unwrap();
+    engine
+        .teardown_bounded(Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(engine.monitor_backend(), Some(AudioBackend::Pipewire));
+    started(&launch(&mut peer, audio, FIRST).await);
+    assert_eq!(opens.load(Ordering::Acquire), 4);
+    stop(&mut peer).await;
+}

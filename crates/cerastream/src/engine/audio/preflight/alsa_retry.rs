@@ -43,7 +43,9 @@ where
             Ok(()) => return Ok(()),
             Err(e) => e,
         };
-        if Instant::now() + interval >= deadline {
+        if !matches!(&failure, EngineError::ParamsInvalid(reason) if reason.starts_with("audio-device-unavailable:"))
+            || Instant::now() + interval >= deadline
+        {
             return Err(failure);
         }
         thread::sleep(interval);

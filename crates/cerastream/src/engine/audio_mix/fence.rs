@@ -43,10 +43,17 @@ impl Fence {
 
     /// Wait for the open that was under way, so its capture is known and can be closed. One
     /// that takes longer finds the mix retired and closes what it opened itself.
-    pub(super) fn wait_opened(&self) {
+    pub(super) fn wait_opened(&self, retained: bool) {
         let deadline = Instant::now() + OPEN_WAIT;
         let mut state = self.state.lock();
-        while state.opening && !self.changed.wait_until(&mut state, deadline).timed_out() {}
+        while state.opening {
+            if retained {
+                // The lifecycle worker owns the wait past the caller's deadline.
+                self.changed.wait(&mut state);
+            } else if self.changed.wait_until(&mut state, deadline).timed_out() {
+                break;
+            }
+        }
     }
 
     /// Begin the one open a mix's turn allows at a time, unless the mix is retired.

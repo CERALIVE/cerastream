@@ -10,6 +10,7 @@ consumed by `image-building-pipeline` (`v2/lib/fetch-debs.sh` `REPOS`).
 | `systemd/cerastream.service` | `Type=notify` unit (`WatchdogSec=90`, `KillMode=process`), installed to `/usr/lib/systemd/system/`. |
 | `postinst` | fpm `--after-install`: legacy migration or native config seed + `daemon-reload`. |
 | `cerastream.toml.example` | Commented reference config (the `/etc/cerastream.toml` schema, every key optional). Documents the additive `[platform] hardware` selector and the `[audio] backend` capture-backend switch. |
+| `mic-ucm/` | Private virtual use-case profile for a verified ALSA source; not a system PCM alias or a device enablement. |
 | `tests/killmode-helper-survival/` | Hardware-free systemd probe proving the unit's `KillMode` lets libuvc's reattach helper finish its repair. Manual — CI containers have no systemd. |
 | `../.github/workflows/publish-release.yml` | CalVer build (per arch) → fpm `.deb` → clean-container install smoke → signed apt repo → R2 + GitHub release. |
 
@@ -38,6 +39,13 @@ if the directive ever changes back.
   (`docs/notes/gst-plugins-packaging.md`). It lands on the default
   `GST_PLUGIN_SYSTEM_PATH`, so `cerastream.service` needs no `GST_PLUGIN_PATH`.
 - `/usr/lib/systemd/system/cerastream.service` — the unit above.
+- `/usr/share/cerastream/mic-ucm/` — the engine's exact verified ALSA profile.
+  The unit sets `ALSA_CONFIG_UCM2` for the entire engine process, not
+  `ALSA_CONFIG_PATH`. Only the guarded ALSA source requests this virtual
+  manager in the stock image. An in-process site plugin that uses UCM
+  would also see this search root; separate WirePlumber policy is unchanged.
+  Qualification must check the actual package owners, modes, unit/drop-ins,
+  service UID, libasound ABI, and profile accessibility before enabling a tuple.
 - `/usr/share/cerastream/cerastream.toml.example` — package-owned default used to seed
   `/etc/cerastream.toml` on a fresh install.
 

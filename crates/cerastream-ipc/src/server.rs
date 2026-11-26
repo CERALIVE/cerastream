@@ -282,7 +282,7 @@ impl IpcServer {
                 let id = req.id.clone();
                 let capabilities_call = req.method == "get-capabilities";
                 let scoped_start = negotiated.is_some()
-                    && req.method == "start"
+                    && matches!(req.method.as_str(), "start" | "start-verified")
                     && req
                         .params
                         .as_ref()
@@ -458,7 +458,7 @@ async fn drive_request(
     let permit = if handshaked
         && matches!(
             req.method.as_str(),
-            "start" | "stop" | "cancel-start" | "change-config"
+            "start" | "start-verified" | "stop" | "cancel-start" | "change-config"
         ) {
         engine
             .lifecycle_permit()

@@ -165,11 +165,13 @@ dependencies = [
  "gstreamer-check",
  "gstreamer-video",
  "libc",
+ "libloading",
  "parking_lot",
  "rustix",
  "sd-notify",
  "serde_json",
  "signal-hook",
+ "tempfile",
  "tokio",
 ]
 

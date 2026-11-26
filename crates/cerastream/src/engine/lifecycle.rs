@@ -8,6 +8,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -31,6 +32,7 @@ use super::capture_resilience::{capture_degraded_notice, capture_degraded_select
 use super::egress::{egress_loop, EgressWorker};
 use super::encode::{codec_str, set_encoder_bitrate, streaming_status};
 use super::hardware::{platform_profile, resolve_video_codec};
+use super::mic_routes::BoundAudio;
 use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
 use super::preview_leg::CaptureLeaseError;
 use super::start_attempt::AttemptOwner;
@@ -78,9 +80,23 @@ fn start_degradation_reason(cause: Option<CaptureCause>) -> &'static str {
     }
 }
 
-async fn play_graph(pipeline: gst::Pipeline) -> Result<(), EngineError> {
+async fn play_graph(
+    pipeline: gst::Pipeline,
+    verified: Option<Arc<super::mic_routes::CaptureRelease>>,
+) -> Result<(), EngineError> {
     tokio::task::spawn_blocking(move || {
-        super::play_state::start(&pipeline, gst::ClockTime::from_seconds(5))
+        let Some(verified) = verified else {
+            return super::play_state::start(&pipeline, gst::ClockTime::from_seconds(5));
+        };
+        verified.retain(&pipeline);
+        verified
+            .transition(&pipeline, Duration::from_secs(5), |pipeline| {
+                let pipeline = pipeline.downcast_ref::<gst::Pipeline>().ok_or_else(|| {
+                    EngineError::Internal("verified program is not a pipeline".into())
+                })?;
+                super::play_state::start(pipeline, gst::ClockTime::from_seconds(5))
+            })
+            .unwrap_or_else(|| Err(super::mic_routes::unavailable()))
     })
     .await
     .map_err(|error| EngineError::Internal(format!("play task failed: {error}")))?
@@ -119,10 +135,11 @@ impl Engine {
                 record_operator_start(&mut inner, &params);
             }
         }
-        self.validate_start_config(&params, StartOrigin::Operator)?;
+        self.validate_start_config(&params, StartOrigin::Operator, None)?;
         self.lifecycle_jobs
             .while_open(|| self.claim_start(&params, StartOrigin::Operator))?;
-        self.launch_graph(params, StartOrigin::Operator, None).await
+        self.launch_graph(params, StartOrigin::Operator, None, None)
+            .await
     }
 
     pub(super) async fn start_attempt_impl(
@@ -130,6 +147,7 @@ impl Engine {
         params: StartParams,
         id: StartAttemptId,
         connection: StartConnection,
+        proofs: Option<Vec<String>>,
     ) -> Result<StartResult, EngineError> {
         self.inner.lock().reservations.check(&id, connection)?;
         let _lifecycle = self.lifecycle.lock().await;
@@ -143,13 +161,22 @@ impl Engine {
                 resume.await.expect("resume validation");
             }
         }
-        let validity = self
-            .validate_start_config(&params, StartOrigin::Operator)
-            .and_then(|()| self.validate_start_encoder(&params));
-        if let Err(error) = validity {
-            self.inner.lock().reservations.consume(&id);
-            return Err(error);
-        }
+        let binding = match proofs {
+            Some(proofs) => self.bind_mic_start(&params, proofs).await,
+            None => Ok(None),
+        };
+        self.inner.lock().reservations.check(&id, connection)?;
+        let binding = match binding.and_then(|binding| {
+            self.validate_start_config(&params, StartOrigin::Operator, binding.as_deref())?;
+            self.validate_start_encoder(&params)?;
+            Ok(binding)
+        }) {
+            Ok(binding) => binding,
+            Err(error) => {
+                self.inner.lock().reservations.consume(&id);
+                return Err(error);
+            }
+        };
         let owner = self.lifecycle_jobs.while_open(|| {
             let mut inner = self.inner.lock();
             inner.reservations.check(&id, connection)?;
@@ -163,7 +190,7 @@ impl Engine {
             );
             Ok(owner)
         })?;
-        self.launch_graph(params, StartOrigin::Operator, Some(owner))
+        self.launch_graph(params, StartOrigin::Operator, Some(owner), binding)
             .await
     }
 
@@ -171,14 +198,15 @@ impl Engine {
     /// the config-change transaction can rebuild a session through the same proven
     /// path (device handoff → connect → PLAYING → threads) without re-entering the
     /// mutex it is itself holding. Behaviour is byte-identical to the old inline body.
-    pub(crate) async fn start_locked(
+    pub(super) async fn start_locked(
         &self,
         params: StartParams,
         origin: StartOrigin,
+        binding: Option<Arc<BoundAudio>>,
     ) -> Result<StartResult, EngineError> {
-        self.validate_start_config(&params, origin)?;
+        self.validate_start_config(&params, origin, binding.as_deref())?;
         self.claim_start(&params, origin)?;
-        self.launch_graph(params, origin, None).await
+        self.launch_graph(params, origin, None, binding).await
     }
 
     fn claim_start(&self, params: &StartParams, origin: StartOrigin) -> Result<(), EngineError> {
@@ -198,6 +226,7 @@ impl Engine {
         &self,
         params: &StartParams,
         origin: StartOrigin,
+        binding: Option<&BoundAudio>,
     ) -> Result<(), EngineError> {
         let is_network = super::capture::capture_intent_from_pipeline(&params.pipeline)
             .is_ok_and(|intent| super::capture::network_leg(intent).is_some());
@@ -206,7 +235,12 @@ impl Engine {
             params.audio.as_ref(),
             &self.device_registry_guard(),
             origin,
-            &super::audio::can_reprobe,
+            &|key| {
+                binding.map_or_else(
+                    || super::audio::can_reprobe(key),
+                    |routes| routes.contains(key),
+                )
+            },
         )?;
         if let Some(composition) = &params.composition {
             super::composition::validate_geometry_support(composition)?;
@@ -234,6 +268,7 @@ impl Engine {
         params: StartParams,
         origin: StartOrigin,
         initial: Option<Arc<AttemptOwner>>,
+        binding: Option<Arc<BoundAudio>>,
     ) -> Result<StartResult, EngineError> {
         let attempt_id = self.inner.lock().attempt_id();
         let cancelled = || {
@@ -250,6 +285,13 @@ impl Engine {
             // Return the audio-meter sidecar to the device on every post-handoff
             // failure (a no-op/fenced when the handoff never advanced past idle).
             engine.audio_meter_confirm_stream(false);
+            {
+                let mut inner = engine.inner.lock();
+                inner.assembling = None;
+                // End next-session saves for this launch before reading the
+                // preference. Idle reloads wait for the lifecycle owner.
+                inner.state = StreamState::Idle;
+            }
             if origin == StartOrigin::Operator {
                 if let Err(restore) = engine.restore_persisted_audio_backend() {
                     cerastream_core::jlog!(
@@ -259,8 +301,6 @@ impl Engine {
                 }
             }
             let mut inner = engine.inner.lock();
-            inner.assembling = None;
-            inner.state = StreamState::Idle;
             if initial.is_some() {
                 inner.finish_attempt();
             }
@@ -283,7 +323,11 @@ impl Engine {
         if cancelled() {
             return Err(fail_idle(self, EngineError::StartCancelled));
         }
-        let audio_backend = match self.prepare_audio_backend(params.audio.as_ref()) {
+        let prepared = match binding.as_ref().and_then(|plan| plan.backend()) {
+            Some(backend) => self.apply_audio_backend(backend).map(|()| backend),
+            None => self.prepare_audio_backend(params.audio.as_ref()),
+        };
+        let audio_backend = match prepared {
             Ok(backend) => backend,
             Err(error) => return Err(fail_idle(self, error)),
         };
@@ -309,10 +353,26 @@ impl Engine {
         if cancelled() {
             return Err(fail_idle(self, EngineError::StartCancelled));
         }
-        let mut session = match self.make_session(&params, audio_backend, origin) {
+        // Start the graph's budget before video preflight, not at its first
+        // audio open. Candidate and rollback each reach this same boundary.
+        let capture = binding.as_ref().map(|plan| {
+            plan.for_graph(std::time::Instant::now() + self.change_deadlines.lock().build())
+        });
+        let release = capture.as_ref().and_then(|plan| plan.capture_owner());
+        let mut session = match self.make_session(&params, audio_backend, origin, capture) {
             Ok(s) => s,
-            Err(e) => return Err(fail_idle(self, e)),
+            Err(error) => {
+                if let Some(release) = release {
+                    self.retire_failed_capture(release, origin, initial.is_some());
+                    return Err(error);
+                }
+                return Err(fail_idle(self, error));
+            }
         };
+        if release.as_ref().is_some_and(|owner| !owner.finish_build()) {
+            self.retire_failed_start(session, initial.is_some());
+            return Err(super::mic_routes::unavailable());
+        }
         if cancelled() {
             self.retire_failed_start(session, initial.is_some());
             return Err(EngineError::StartCancelled);
@@ -326,7 +386,7 @@ impl Engine {
             .connect_graph(&params, Arc::clone(&session.transport))
             .await
         {
-            if attempt_id.is_some() {
+            if attempt_id.is_some() || session.mic_release.is_some() {
                 self.retire_failed_start(session, initial.is_some());
                 return Err(e);
             }
@@ -338,8 +398,8 @@ impl Engine {
         }
 
         // Offload the PLAYING transition + its up-to-5 s state wait the same way.
-        if let Err(e) = play_graph(session.pipeline.clone()).await {
-            if attempt_id.is_some() {
+        if let Err(e) = play_graph(session.pipeline.clone(), session.mic_release.clone()).await {
+            if attempt_id.is_some() || session.mic_release.is_some() {
                 self.retire_failed_start(session, initial.is_some());
                 return Err(e);
             }
@@ -360,7 +420,7 @@ impl Engine {
         // (an explicit `start.input_id` on the HDMI-RX rendered the USB camera)
         // while status still reports the requested input.
         if let Err(error) = session.reassert_active_pad() {
-            if attempt_id.is_some() {
+            if attempt_id.is_some() || session.mic_release.is_some() {
                 self.retire_failed_start(session, initial.is_some());
                 return Err(error);
             }
@@ -370,7 +430,7 @@ impl Engine {
 
         if let Some(audit) = session.pixel_audit.as_ref() {
             if let Err(error) = audit.violation() {
-                if attempt_id.is_some() {
+                if attempt_id.is_some() || session.mic_release.is_some() {
                     self.retire_failed_start(session, initial.is_some());
                     return Err(EngineError::ParamsInvalid(error.to_string()));
                 }
@@ -434,6 +494,7 @@ impl Engine {
             }
             if initial.is_some() {
                 record_operator_start(&mut inner, &params);
+                inner.intent.bound_audio.clone_from(&binding);
             }
             if origin == StartOrigin::Internal {
                 super::rate_adapt::preserve_intended_route(&inner, &mut session);
@@ -466,7 +527,16 @@ impl Engine {
         // outcome gate (`known_good_tick`).
         if origin == StartOrigin::Operator {
             let input_identity = self.capture_input_identity(&params);
-            self.known_good.lock().propose(params, input_identity);
+            let mut known_good = self.known_good.lock();
+            if let Some(binding) = binding {
+                known_good.propose_target(super::change_policy::KnownGoodTarget {
+                    params,
+                    input_identity,
+                    bound_audio: Some(binding),
+                });
+            } else {
+                known_good.propose(params, input_identity);
+            }
         }
 
         for input in &degraded {
@@ -545,10 +615,26 @@ impl Engine {
 
     fn retire_failed_start(&self, session: Session, finish: bool) {
         self.audio_meter_stream_stopping();
-        let restore = finish.then(|| self.cfg.lock().audio.backend);
         let mut inner = self.inner.lock();
         inner.state = StreamState::Idle;
-        self.install_retirement(&mut inner, session, restore);
+        self.install_retirement(&mut inner, session, finish);
+        if finish {
+            inner.finish_attempt();
+            self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
+        }
+    }
+
+    fn retire_failed_capture(
+        &self,
+        release: Arc<super::mic_routes::CaptureRelease>,
+        origin: StartOrigin,
+        finish: bool,
+    ) {
+        self.audio_meter_stream_stopping();
+        let mut inner = self.inner.lock();
+        inner.state = StreamState::Idle;
+        let terminal = origin == StartOrigin::Operator && !inner.change_in_flight;
+        self.install_capture_retirement(&mut inner, release, terminal);
         if finish {
             inner.finish_attempt();
             self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
@@ -557,7 +643,6 @@ impl Engine {
 
     /// Called with lifecycle held, after comparing the logical owner for scoped Cancel.
     pub(super) fn retire_scoped_stream(&self) {
-        let backend = self.cfg.lock().audio.backend;
         let had_session = {
             let mut inner = self.inner.lock();
             inner.intent.clear_transaction();
@@ -578,7 +663,7 @@ impl Engine {
             let mut inner = self.inner.lock();
             inner.current_params = None;
             if let Some(session) = inner.session.take() {
-                self.install_retirement(&mut inner, session, Some(backend));
+                self.install_retirement(&mut inner, session, true);
             }
             let state = if inner.retiring.is_some() {
                 StreamState::Stopping
@@ -597,6 +682,22 @@ impl Engine {
     /// The `stop` body, with the caller ALREADY holding `lifecycle` (see
     /// [`Self::start_locked`] for why the split exists).
     pub(crate) async fn stop_locked(&self) -> Result<StopResult, EngineError> {
+        let guarded = self
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .is_some_and(|s| s.mic_release.is_some());
+        if guarded {
+            self.retire_scoped_stream();
+            let deadline = self.change_deadlines.lock().teardown();
+            self.teardown_bounded(deadline).await.map_err(|_| {
+                EngineError::Internal("verified microphone release unconfirmed".into())
+            })?;
+            return Ok(StopResult {
+                state: StreamState::Idle,
+            });
+        }
         {
             let mut inner = self.inner.lock();
             if inner.session.is_none() {

@@ -1,28 +1,119 @@
 //! Program-session retirement ownership, independent of the RPC waiter's lifetime.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::{LegControl, PreviewActivation, PreviewSourceFailure};
+use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::StreamState;
 use parking_lot::Mutex;
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
+use super::mic_routes::CaptureRelease;
 use super::start_attempt::{AttemptOwner, Settlement};
 use super::teardown::TeardownTimeout;
 use super::{Engine, Inner, Session, SharedPreviewLeg};
 
 pub(super) struct SessionRetirement {
-    task: JoinSet<Result<(), Box<Session>>>,
-    failed: bool,
-    failed_session: Option<Box<Session>>,
+    task: JoinSet<Result<Option<AudioBackend>, RetirementFailure>>,
+    failure: Option<RetirementFailure>,
     attempt: Option<Arc<AttemptOwner>>,
+    restore_audio: bool,
+    applied_backend: Option<AudioBackend>,
+    idle_reload: Option<IdleReload>,
+    runtime: tokio::runtime::Handle,
+}
+
+enum IdleReload {
+    Pending {
+        backend: AudioBackend,
+        reply: oneshot::Sender<Result<(), EngineError>>,
+    },
+    Settling,
+}
+
+impl IdleReload {
+    fn fail_request(&mut self, error: EngineError) {
+        if let Self::Pending { reply, .. } = std::mem::replace(self, Self::Settling) {
+            let _caller = reply.send(Err(error));
+        }
+    }
+}
+
+enum Unreleased {
+    Session { _session: Box<Session> },
+    Capture { _capture: Arc<CaptureRelease> },
+}
+
+enum RetirementFailure {
+    Native {
+        _held: Unreleased,
+    },
+    BackendApply {
+        error: EngineError,
+        agreement: Option<AudioBackend>,
+    },
+    Worker(tokio::task::JoinError),
 }
 
 impl SessionRetirement {
+    pub(super) fn has_idle_reload(&self) -> bool {
+        self.idle_reload.is_some()
+    }
+
+    fn can_retry_idle_reload(&self) -> bool {
+        self.has_idle_reload()
+            && matches!(self.failure, Some(RetirementFailure::BackendApply { .. }))
+    }
+
+    fn new(restore_audio: bool) -> Self {
+        Self {
+            task: JoinSet::new(),
+            failure: None,
+            attempt: None,
+            restore_audio,
+            applied_backend: None,
+            idle_reload: None,
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+
+    fn apply_backend(
+        &mut self,
+        engine: &Engine,
+        backend: AudioBackend,
+        before_commit: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let monitor = Arc::clone(&engine.audio_monitor);
+        let meter = Arc::clone(&engine.audio_meter);
+        self.task.spawn_on(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    super::audio_backend::apply_audio_backend(&monitor, &meter, backend).map_err(
+                        |error| {
+                            let active = monitor.lock().active_backend();
+                            let agreement = active
+                                .filter(|backend| meter.lock().configured_backend() == *backend);
+                            RetirementFailure::BackendApply { error, agreement }
+                        },
+                    )
+                })
+                .await
+                .map_err(RetirementFailure::Worker)??;
+                before_commit.await;
+                Ok(Some(backend))
+            },
+            &self.runtime,
+        );
+    }
+
     pub(super) fn track_attempt(&mut self, owner: Arc<AttemptOwner>) {
-        *owner.settlement.lock() = if self.failed {
+        *owner.settlement.lock() = if self.failure.is_some() {
             Settlement::Quarantined
         } else {
             Settlement::Retiring
@@ -35,36 +126,105 @@ impl SessionRetirement {
     }
 
     fn poll(&mut self) -> bool {
-        if self.failed {
+        if self.failure.is_some() {
             return false;
         }
-        match self.task.try_join_next() {
-            Some(Ok(Ok(()))) => {
-                if let Some(owner) = self.attempt.as_ref() {
-                    *owner.settlement.lock() = Settlement::Released;
-                }
-                true
+        let failure = match self.task.try_join_next() {
+            Some(Ok(Ok(applied))) => {
+                self.applied_backend = applied;
+                return true;
             }
-            Some(result) => {
-                if let Ok(Err(session)) = result {
-                    self.failed_session = Some(session);
-                }
-                self.failed = true;
-                if let Some(owner) = self.attempt.as_ref() {
-                    *owner.settlement.lock() = Settlement::Quarantined;
-                }
-                cerastream_core::jlog!(
-                    Error,
-                    "session retirement failed; capture remains fenced until service restart"
-                );
-                false
+            Some(Ok(Err(failure))) => failure,
+            Some(Err(error)) => RetirementFailure::Worker(error),
+            None => return self.task.is_empty(),
+        };
+        if let Some(owner) = self.attempt.as_ref() {
+            *owner.settlement.lock() = Settlement::Quarantined;
+        }
+        match &failure {
+            RetirementFailure::Native { .. } => cerastream_core::jlog!(
+                Error,
+                "session retirement failed; capture remains fenced until service restart"
+            ),
+            RetirementFailure::BackendApply { error, .. } => {
+                cerastream_core::jlog!(Error, "audio backend settlement apply failed: {error}")
             }
-            None => false,
+            RetirementFailure::Worker(error) => cerastream_core::jlog!(
+                Error,
+                "session retirement worker failed: {error}; lifecycle remains fenced"
+            ),
+        }
+        self.failure = Some(failure);
+        false
+    }
+}
+
+impl Inner {
+    /// Terminal paths restore the current preference; an intermediate graph
+    /// replacement only waits for native release and keeps its bound backend.
+    /// Returns true when native release has already settled and only restore is owed.
+    fn request_terminal_audio_restore(&mut self) -> bool {
+        if let Some(retiring) = self.retiring.as_mut() {
+            retiring.restore_audio = true;
+            false
+        } else {
+            self.retiring = Some(SessionRetirement::new(true));
+            true
         }
     }
 }
 
 impl Engine {
+    /// Save without applying when a launch or retirement already owns audio.
+    pub(super) fn save_next_audio_backend(&self, backend: AudioBackend) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.session.is_none()
+            && inner
+                .retiring
+                .as_ref()
+                .is_none_or(SessionRetirement::can_retry_idle_reload)
+            && inner.state != StreamState::Starting
+        {
+            return false;
+        }
+        self.cfg.lock().audio.backend = backend;
+        if let Some(reload) = inner
+            .retiring
+            .as_mut()
+            .and_then(|owner| owner.idle_reload.as_mut())
+        {
+            reload.fail_request(EngineError::AudioBackendReloadSuperseded);
+        }
+        true
+    }
+
+    /// Install under lifecycle before yielding it. The same slot that fences
+    /// Start during retirement now owns the apply and its pending preference.
+    pub(super) fn install_idle_audio_reload(
+        &self,
+        backend: AudioBackend,
+        before_commit: impl Future<Output = ()> + Send + 'static,
+    ) -> oneshot::Receiver<Result<(), EngineError>> {
+        let (reply, receipt) = oneshot::channel();
+        let mut owner = SessionRetirement::new(true);
+        owner.idle_reload = Some(IdleReload::Pending { backend, reply });
+        let mut inner = self.inner.lock();
+        owner.apply_backend(self, backend, before_commit);
+        inner.retiring = Some(owner);
+        receipt
+    }
+
+    /// Called under lifecycle, which also orders idle backend owner installation.
+    /// Clean terminals can settle before replying, but restoration only gets
+    /// the time left in teardown. A late release keeps the request on its slot.
+    pub(super) async fn settle_terminal_audio(&self, deadline: Option<Instant>) -> bool {
+        let native_released = self.inner.lock().request_terminal_audio_restore();
+        if let Some(deadline) = deadline.filter(|_| native_released) {
+            let _settlement = self.teardown_until(deadline).await;
+        }
+        native_released
+    }
+
     // lifecycle → inner. The task never locks inner, and the slot is installed
     // before releasing inner; cancellation at any later await cannot lose it.
     pub(super) fn retire_session(&self) {
@@ -74,7 +234,7 @@ impl Engine {
         let Some(session) = inner.session.take() else {
             return;
         };
-        self.install_retirement(&mut inner, session, None);
+        self.install_retirement(&mut inner, session, false);
     }
 
     /// Transfer a graph even if it never reached `Inner.session`.
@@ -82,41 +242,61 @@ impl Engine {
         &self,
         inner: &mut Inner,
         mut session: Session,
-        restore_audio: Option<cerastream_core::config::AudioBackend>,
+        restore_audio: bool,
+    ) {
+        self.install_release(inner, restore_audio, move || {
+            if !session.teardown_retained() {
+                return Err(Unreleased::Session {
+                    _session: Box::new(session),
+                });
+            }
+            // A release is not acknowledged until the independent captures and
+            // the transport's field-owned reaper are gone as well.
+            if let Some(capture) = session.mic_release.take() {
+                if !capture.release_all() {
+                    session.mic_release = Some(capture);
+                    return Err(Unreleased::Session {
+                        _session: Box::new(session),
+                    });
+                }
+            }
+            drop(session);
+            Ok(())
+        });
+    }
+
+    pub(super) fn install_capture_retirement(
+        &self,
+        inner: &mut Inner,
+        capture: Arc<CaptureRelease>,
+        restore_audio: bool,
+    ) {
+        self.install_release(inner, restore_audio, move || {
+            if capture.release_all() {
+                Ok(())
+            } else {
+                Err(Unreleased::Capture { _capture: capture })
+            }
+        });
+    }
+
+    fn install_release(
+        &self,
+        inner: &mut Inner,
+        restore_audio: bool,
+        release: impl FnOnce() -> Result<(), Unreleased> + Send + 'static,
     ) {
         let preview = Arc::clone(&self.preview_leg);
         let meter = Arc::clone(&self.audio_meter);
-        let monitor = Arc::clone(&self.audio_monitor);
         let bus = Arc::clone(&self.bus);
-        let mut task = JoinSet::new();
-        task.spawn_blocking(move || {
-            let released = session.teardown_retained();
-            if !released {
-                return Err(Box::new(session));
-            }
-            // The independent audio bridge and SRT reaper release in field Drop.
-            // Neither the NULL return nor teardown's last statement acknowledges them.
-            drop(session);
+        let mut retiring = SessionRetirement::new(restore_audio);
+        retiring.task.spawn_blocking(move || {
+            release().map_err(|held| RetirementFailure::Native { _held: held })?;
             super::meter_bridge::release_stream_meter(&meter, &bus);
-            if let Some(backend) = restore_audio {
-                if let Err(error) =
-                    super::audio_backend::apply_audio_backend(&monitor, &meter, backend)
-                {
-                    cerastream_core::jlog!(
-                        Error,
-                        "audio backend restore after retirement: {error}"
-                    );
-                }
-            }
             preview.leave_session();
-            Ok(())
+            Ok(None)
         });
-        inner.retiring = Some(SessionRetirement {
-            task,
-            failed: false,
-            failed_session: None,
-            attempt: None,
-        });
+        inner.retiring = Some(retiring);
     }
 
     pub(super) fn poll_session_retirement(&self) -> bool {
@@ -126,12 +306,48 @@ impl Engine {
         match inner.retiring.as_mut() {
             Some(retiring) => {
                 if !retiring.poll() {
+                    if let (Some(failure), Some(reload)) =
+                        (&retiring.failure, retiring.idle_reload.as_mut())
+                    {
+                        let (error, agreement) = match failure {
+                            RetirementFailure::BackendApply { error, agreement } => {
+                                (error.clone(), *agreement)
+                            }
+                            _ => (
+                                EngineError::Internal("idle audio backend worker failed".into()),
+                                None,
+                            ),
+                        };
+                        reload.fail_request(error);
+                        if agreement == Some(self.cfg.lock().audio.backend) {
+                            inner.retiring = None;
+                            return true;
+                        }
+                    }
                     return false;
                 }
+                if let Some(IdleReload::Pending { backend, .. }) = &retiring.idle_reload {
+                    self.cfg.lock().audio.backend = *backend;
+                }
+                if retiring.restore_audio {
+                    let backend = self.cfg.lock().audio.backend;
+                    // A newer accepted choice keeps the slot until applied.
+                    if retiring.applied_backend != Some(backend) {
+                        retiring.apply_backend(self, backend, std::future::ready(()));
+                        return false;
+                    }
+                }
+                if let Some(owner) = retiring.attempt.as_ref() {
+                    *owner.settlement.lock() = Settlement::Released;
+                }
+                let reload = retiring.idle_reload.take();
                 inner.retiring = None;
                 if inner.state == StreamState::Stopping {
                     inner.state = StreamState::Idle;
                     self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
+                }
+                if let Some(IdleReload::Pending { reply, .. }) = reload {
+                    let _caller = reply.send(Ok(()));
                 }
                 true
             }
@@ -146,7 +362,7 @@ impl Engine {
                 .lock()
                 .retiring
                 .as_ref()
-                .is_some_and(|retirement| retirement.failed)
+                .is_some_and(|retirement| retirement.failure.is_some())
             {
                 break;
             }
@@ -155,7 +371,11 @@ impl Engine {
     }
 
     pub(crate) async fn teardown_bounded(&self, deadline: Duration) -> Result<(), TeardownTimeout> {
-        tokio::time::timeout(deadline, self.await_session_retirement())
+        self.teardown_until(Instant::now() + deadline).await
+    }
+
+    pub(super) async fn teardown_until(&self, deadline: Instant) -> Result<(), TeardownTimeout> {
+        tokio::time::timeout_at(deadline, self.await_session_retirement())
             .await
             .map_err(|_| TeardownTimeout)?;
         if self.inner.lock().retiring.is_some() {

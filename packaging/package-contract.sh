@@ -15,6 +15,8 @@ grep -qx 'KillMode=process' "${unit}"
 grep -q 'CERASTREAM_DEFAULT_CONFIG="/usr/share/cerastream/cerastream.toml.example"' "${postinst}"
 grep -q "install -D -m 0644 \"\\\$CERASTREAM_DEFAULT_CONFIG\" \"\\\$CERASTREAM_TOML\"" "${postinst}"
 grep -q 'packaging/cerastream.toml.example=/usr/share/cerastream/cerastream.toml.example' "${workflow}"
+grep -Fxq 'Environment=ALSA_CONFIG_UCM2=/usr/share/cerastream/mic-ucm' "${unit}"
+grep -Fq 'packaging/mic-ucm/=/usr/share/cerastream/mic-ucm/' "${workflow}"
 grep -q 'relay_protocol = "srtla"' "${config}"
 grep -Fq -- '--depends "gstreamer1.0-libuvcsrc"' "${workflow}"
 grep -Fq 'dpkg --ignore-depends=libsrt1.5-ceralive,gstreamer1.0-libuvcsrc -i' \

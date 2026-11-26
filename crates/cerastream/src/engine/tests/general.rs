@@ -1644,13 +1644,22 @@ fn the_features_array_is_gated_by_the_configured_audio_backend() {
 /// Host-independent half of the gate: the filter itself, both ways.
 #[test]
 fn the_feature_catalog_is_filtered_not_reordered() {
-    let with = advertised_features(true, true);
-    let without = advertised_features(false, true);
+    use cerastream_ipc::constants::{
+        COMPOSITION_GEOMETRY_FEATURE, ENGINE_FEATURES, MIC_ROUTE_CHECK_FEATURE,
+    };
+    let with = advertised_features(true, true, false);
+    let without = advertised_features(false, true, false);
+    let withheld = [COMPOSITION_GEOMETRY_FEATURE, MIC_ROUTE_CHECK_FEATURE];
 
+    assert_eq!(with.len() + withheld.len(), ENGINE_FEATURES.len());
     assert_eq!(
-        with.len() + 1,
-        cerastream_ipc::constants::ENGINE_FEATURES.len()
+        with,
+        ENGINE_FEATURES
+            .into_iter()
+            .filter(|feature| !withheld.contains(feature))
+            .collect::<Vec<_>>()
     );
+    assert!(!with.contains(&MIC_ROUTE_CHECK_FEATURE.to_string()));
     assert!(!with.contains(&"composition-geometry".to_string()));
     assert!(with.contains(&"capture-standby".to_string()));
     assert!(with.contains(&"failover-rate-policy".to_string()));

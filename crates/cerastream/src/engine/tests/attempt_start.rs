@@ -17,8 +17,12 @@ use tokio::time::timeout;
 use super::*;
 use crate::engine::probe::NetworkCodecCell;
 
+#[path = "idle_backend_reload.rs"]
+mod idle_backend_reload;
 #[path = "status_snapshot.rs"]
 mod status_snapshot;
+#[path = "verified_graph.rs"]
+mod verified_graph;
 
 struct Server {
     path: PathBuf,
@@ -128,6 +132,141 @@ fn start_with(id: &Value) -> Value {
     let mut params = serde_json::to_value(race_start_params()).unwrap();
     params["attempt_id"] = id.clone();
     params
+}
+
+#[tokio::test]
+async fn verified_start_uses_the_same_exact_route_for_probe_and_single_or_mix_open() {
+    use crate::engine::mic_routes::tests::{Fixture, FIRST};
+    use parking_lot::Mutex;
+
+    gstreamer::init().unwrap();
+    for backend in [AudioBackend::Pipewire, AudioBackend::Alsa] {
+        for (mix, replace) in [(false, false), (true, false), (false, true), (true, true)] {
+            let fixture = Arc::new(Fixture::new());
+            let engine = Arc::new(fixture.routed_engine(backend));
+            let opens = Arc::new(Mutex::new(Vec::new()));
+            let observed = Arc::clone(&opens);
+            let fixture_by_source = Arc::clone(&fixture);
+            fixture.open_with(&engine, move |spec| {
+                let call = {
+                    let mut seen = observed.lock();
+                    seen.push(spec.clone());
+                    seen.len()
+                };
+                if call == 2 {
+                    // Real graph construction has reached its independently
+                    // created program source. End here, before network/PLAYING.
+                    return Err(EngineError::Internal("synthetic-program-open".into()));
+                }
+                let source = gst::ElementFactory::make("audiotestsrc")
+                    .property("is-live", true)
+                    .build()
+                    .unwrap();
+                if replace {
+                    fixture_by_source.replace_after_probe(backend, &source);
+                }
+                Ok(source)
+            });
+            let server = Server::new(engine.clone());
+            let mut owner = Peer::connect(&server).await;
+            let id = owner.prepare().await;
+            let mut request = start_with(&id);
+            request["video_passthrough"] = json!("off");
+            request["audio"] = if mix {
+                request["pipeline"] = json!("rtmp");
+                json!({"codec":"opus","inputs":[
+                    {"input_id":"embedded","tracks":[1]},
+                    {"input_id":"source","device":"hw:CARD=Mic4","tracks":[1],"mute":true},
+                    {"input_id":"quiet","tracks":[2],"silent":true}
+                ]})
+            } else {
+                json!({"codec":"opus","device":"hw:CARD=Mic4"})
+            };
+            request["mic_route_proofs"] = json!([FIRST]);
+            let reply = owner.call("start-verified", request).await;
+            let (code, reason) = if replace {
+                (
+                    "cerastream.params.invalid",
+                    "invalid params: mic-route-proof-unavailable",
+                )
+            } else {
+                (
+                    "cerastream.internal",
+                    "internal engine error: synthetic-program-open",
+                )
+            };
+            assert_eq!(
+                reply["error"]["data"]["code"], code,
+                "{backend:?} mix={mix}: {reply}"
+            );
+            assert_eq!(
+                reply["error"]["message"], reason,
+                "{backend:?} mix={mix}: {reply}"
+            );
+            let opens = opens.lock();
+            assert_eq!(
+                opens.len(),
+                if replace { 1 } else { 2 },
+                "{backend:?} mix={mix}: {reply}"
+            );
+            for spec in opens.iter() {
+                match backend {
+                    AudioBackend::Pipewire => {
+                        assert_eq!(spec.factory, "pipewiresrc");
+                        assert_eq!(spec.prop_value("target-object"), Some("77"));
+                        let props = spec.prop_value("stream-properties").unwrap();
+                        for pin in [
+                            "node.dont-fallback",
+                            "node.dont-move",
+                            "node.dont-reconnect",
+                        ] {
+                            assert!(props.contains(&format!("{pin}=(string)true")));
+                        }
+                    }
+                    AudioBackend::Alsa => {
+                        assert_eq!(spec.factory, "alsasrc");
+                        assert_eq!(spec.prop_value("device"), Some("hw:4,0"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn verified_start_refuses_foreign_or_unavailable_proof_but_keeps_no_audio() {
+    use crate::engine::mic_routes::tests::FIRST;
+
+    let (_engine, _, server) = setup();
+    let mut owner = Peer::connect(&server).await;
+    let mut foreign = Peer::connect(&server).await;
+    foreign.call("get-capabilities", Value::Null).await;
+    let id = owner.prepare().await;
+    let mut local = start_with(&id);
+    local["audio"] = json!({"device":"hw:CARD=Mic4"});
+    local["mic_route_proofs"] = json!([FIRST]);
+    let refused = foreign.call("start-verified", local.clone()).await;
+    assert_eq!(
+        refused["error"]["data"]["code"],
+        "cerastream.state.not_owner"
+    );
+    let refused = owner.call("start-verified", local).await;
+    assert_eq!(
+        refused["error"]["data"]["code"],
+        "cerastream.params.invalid"
+    );
+    assert_eq!(
+        refused["error"]["message"],
+        "invalid params: mic-route-proof-unavailable"
+    );
+
+    let id = owner.prepare().await;
+    let mut quiet = start_with(&id);
+    quiet["audio"] = json!({"mode":"none"});
+    quiet["mic_route_proofs"] = json!([]);
+    let started = owner.call("start-verified", quiet).await;
+    assert_eq!(started["result"]["attempt_id"], id, "{started}");
+    owner.call("stop", Value::Null).await;
 }
 
 async fn queue<F: Future>(mut future: Pin<&mut F>) {

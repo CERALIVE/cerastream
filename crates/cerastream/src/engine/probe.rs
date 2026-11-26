@@ -20,6 +20,7 @@ use cerastream_ipc::EventBus;
 
 use super::capture::input_kind_decoder_codec;
 use super::encode::streaming_status;
+use super::mic_routes::CaptureRelease;
 use super::GopProbe;
 
 /// The passthrough GOP-preflight bound: the probe observes the capture for at most
@@ -35,16 +36,21 @@ pub(crate) const GOP_ELIGIBLE_MAX_INTERVAL_MS: u128 = 2000;
 /// classify. ELIGIBLE when ≥2 keyframes were seen and the widest gap ≤ 2 s;
 /// INELIGIBLE (`gop-too-long`) when keyframes are too sparse; UNKNOWN
 /// (`gop-unknown`) on any build/timeout/no-keyframe outcome — never a silent pass.
-pub(crate) fn probe_gop(kind: &InputKind) -> GopProbe {
+pub(super) fn probe_gop(
+    kind: &InputKind,
+    owner: Option<&CaptureRelease>,
+) -> Result<GopProbe, EngineError> {
     let started = Instant::now();
-    let unknown = |started: Instant| GopProbe::Unknown {
-        duration_ms: started.elapsed().as_millis() as u64,
+    let unknown = || {
+        Ok(GopProbe::Unknown {
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
     };
 
     let parser = match kind {
         InputKind::UvcH264 { .. } => VideoCodec::H264.info().parser_factory,
         InputKind::UvcH265 { .. } => VideoCodec::H265.info().parser_factory,
-        _ => return unknown(started),
+        _ => return unknown(),
     };
 
     let source = SourceSpec::build(kind.clone());
@@ -66,53 +72,97 @@ pub(crate) fn probe_gop(kind: &InputKind) -> GopProbe {
     probe.link(parse_idx, sink_idx);
 
     let Ok(realized) = RealizedGraph::realize(&probe) else {
-        return unknown(started);
+        return unknown();
     };
     let pipeline = realized.pipeline().clone();
     let Some(sink_el) = realized.program_sink().map(|h| h.element().clone()) else {
-        return unknown(started);
+        return unknown();
     };
     drop(realized);
     let Ok(appsink) = sink_el.dynamic_cast::<gst_app::AppSink>() else {
-        return unknown(started);
+        return unknown();
     };
+    observe_gop(&pipeline, appsink, started, owner)
+}
 
-    if pipeline.set_state(gst::State::Playing).is_err() {
-        let _ = pipeline.set_state(gst::State::Null);
-        return unknown(started);
-    }
+pub(super) fn observe_gop(
+    pipeline: &gst::Pipeline,
+    appsink: gst_app::AppSink,
+    started: Instant,
+    owner: Option<&CaptureRelease>,
+) -> Result<GopProbe, EngineError> {
+    let local = started + GOP_PROBE_MAX;
+    let until = owner
+        .and_then(CaptureRelease::build_deadline)
+        .map_or(local, |end| end.min(local));
+    let observed = run_video_probe(pipeline, owner, move |pipeline| {
+        if pipeline.set_state(gst::State::Playing).is_err() {
+            return (Vec::new(), false);
+        }
 
-    let mut keyframe_ns: Vec<u64> = Vec::new();
-    let mut seen_any = false;
-    while started.elapsed() < GOP_PROBE_MAX {
-        let remaining = GOP_PROBE_MAX.saturating_sub(started.elapsed());
-        let timeout = gst::ClockTime::from_mseconds(remaining.as_millis().min(500) as u64);
-        match appsink.try_pull_sample(timeout) {
-            Some(sample) => {
-                seen_any = true;
-                if let Some(buffer) = sample.buffer() {
-                    let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
-                    if is_keyframe {
-                        if let Some(pts) = buffer.pts() {
-                            keyframe_ns.push(pts.nseconds());
+        let mut keyframe_ns: Vec<u64> = Vec::new();
+        let mut seen_any = false;
+        while Instant::now() < until {
+            let remaining = until
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500));
+            let timeout = gst::ClockTime::from_nseconds(
+                u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX),
+            );
+            match appsink.try_pull_sample(timeout) {
+                Some(sample) => {
+                    seen_any = true;
+                    if let Some(buffer) = sample.buffer() {
+                        let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                        if is_keyframe {
+                            if let Some(pts) = buffer.pts() {
+                                keyframe_ns.push(pts.nseconds());
+                            }
                         }
                     }
+                    if keyframe_ns.len() >= 3 {
+                        break;
+                    }
                 }
-                if keyframe_ns.len() >= 3 {
-                    break;
-                }
-            }
-            None => {
-                if appsink.is_eos() {
-                    break;
+                None => {
+                    if appsink.is_eos() {
+                        break;
+                    }
                 }
             }
         }
-    }
-    let _ = pipeline.set_state(gst::State::Null);
+        (keyframe_ns, seen_any)
+    })?;
+    Ok(classify_gop(
+        &observed.0,
+        observed.1,
+        started.elapsed().as_millis() as u64,
+    ))
+}
 
-    let duration_ms = started.elapsed().as_millis() as u64;
-    classify_gop(&keyframe_ns, seen_any, duration_ms)
+/// An armed guard owns the probe even if native PLAYING or NULL takes longer
+/// than the graph's remaining budget. Ordinary probes keep their usual unwind.
+pub(super) fn run_video_probe<T: Send + 'static>(
+    pipeline: &gst::Pipeline,
+    owner: Option<&CaptureRelease>,
+    observe: impl FnOnce(&gst::Element) -> T + Send + 'static,
+) -> Result<T, EngineError> {
+    if let Some((owner, end)) =
+        owner.and_then(|owner| owner.build_deadline().map(|end| (owner, end)))
+    {
+        owner.retain(pipeline);
+        let result = owner.transition_until(pipeline, end, observe);
+        let released = owner.close(pipeline);
+        if Instant::now() >= end {
+            return Err(super::change_policy::build_timeout());
+        }
+        return result.filter(|_| released).ok_or_else(|| {
+            EngineError::Internal("guarded video probe release unconfirmed".into())
+        });
+    }
+    let result = observe(pipeline.upcast_ref());
+    let _ = pipeline.set_state(gst::State::Null);
+    Ok(result)
 }
 
 /// Classify observed keyframe timestamps into a [`GopProbe`] (pure, so the cadence

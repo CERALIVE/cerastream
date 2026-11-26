@@ -23,6 +23,67 @@ format.
   / methods / events are minor; any removal or semantic change bumps the major
   (ADR-0002 §4).
 
+## `check-mic-routes`
+
+Additive, outside the frozen `V1_METHODS`. Gate on `mic-route-check` from
+the **running engine** on the same connection as Start, not on the binding
+version or the exported catalog. This candidate has no qualified tuple. A
+future positive needs a complete receiver cohort, a trusted persistent key,
+a settled monitor for the running backend, and a supported capture route.
+The check does not open a capture stream, reserve a Start attempt, or change
+configuration or selectors.
+
+- Params: `{ audio: AudioConfig, network: boolean, operation }`. Pass the
+  exact prospective Start audio and source kind (network or local).
+  Pass the retained `audio.backend` when restoring a session, even if it
+  differs from the engine's saved next-start backend.
+  `operation` is `{ kind: "admit" }` for an explicit current choice, or
+  `{ kind: "verify", expected: string[] }` for previously frozen admission
+  evidence, in effective local-leg order (at most four entries). A verifier
+  must never retry as admission when evidence is absent or rejected.
+- Result: `{ status: "checked", proofs: string[] }` for the whole batch, in
+  that same order. Tokens have form `mic-report-v1:` plus 64 lowercase hex
+  digits. Non-proof results are `{ status: "unavailable" | "ambiguous" |
+  "mismatch" }` with no proofs. A valid plan with no used local leg returns
+  `{ status: "not_required" }`. Malformed requests and wrong proof counts
+  are parameter errors. No result names an alternative selector.
+- The proof SDK method requires a valid JSON-RPC response envelope with the
+  exact pending request ID on its live socket, before that request's deadline.
+  `start-verified` has the same envelope rule. Legacy methods retain their
+  existing envelope tolerance.
+  For admission the caller must check the returned proof count against the
+  effective local-leg order it froze; the SDK does not duplicate Start planning.
+- A stock card ID can select one current, qualified PCM independently of its
+  display or saved ID. An explicit PCM must agree with the actual route.
+  Opaque plugins, changing backend/monitor, incomplete backend identity and
+  unsupported service setups are non-proof.
+- At admission, freeze the checked proof separately from the selection.
+  Retain it only in the device-local armed-stream marker after that launch or
+  action applies. For rekey, pass the actual prospective new selection in a
+  verify request with the old proof; a display roster can suggest a route,
+  but cannot authorize it. An old/absent token, loss of attempt ownership,
+  timeout or any non-proof must not dispatch a local-mic Start. No audio,
+  one-shot Start without audio and valid modes with no used local leg use
+  ordinary Start without the proof RPC.
+
+## `start-verified`
+
+An additive, attempt-scoped method, outside the frozen `V1_METHODS`. Send the
+same Start fields and prepared `attempt_id` as for scoped `start`, plus
+`mic_route_proofs`: the ordered opaque proofs for the exact local legs in
+the request. The response has the same shape as scoped Start. Older engines
+refuse the distinct method; do not retry it as `start`.
+
+The owner connection and the actual Start plan are verified in the engine,
+not delegated to the earlier `check-mic-routes` result. The engine retains
+only an in-memory route binding for that plan. Program preflight and the
+independently built single or mixed source use that binding and recheck it
+at the open boundary. A missing or changed binding does not invoke ordinary
+reprobe, default source selection or another backend. Any teardown after a
+failed open stays with the same Start owner. This is not persistent hardware
+possession or a claim that sysfs observations are atomic with kernel open.
+See the [engineering contract](../agents/audio-switching-phase-1-5.md).
+
 ## Envelope
 
 ```ts
@@ -932,7 +993,7 @@ BEHIND the transaction and resolves within this same bound.
 | phase | ms | bounded by | dominates |
 |-------|---:|------------|-----------|
 | `teardown` | 5 000 | explicit timeout on the ordered unwind | previously UNBOUNDED |
-| `build` | 8 000 | the graph builder's preflight budget | `GOP_PROBE_MAX` = 4 000 ms |
+| `build` | 8 000 | one absolute deadline for a graph with verified local audio | GOP, encoder child, video frame and audio waits share the budget |
 | `connect` | 8 000 | `SRTO_CONNTIMEO` per transport role | SRTLA feed connect = 6 000 ms |
 | `play` | 6 000 | the PLAYING state wait in the start path | 5 000 ms |
 | `gate` | 3 000 | the outcome-gate window | `DEFAULT_STALL_MS` = 3 000 ms |
@@ -948,12 +1009,10 @@ session that reached PLAYING but failed the gate is still committed, and droppin
 it without the ordered unwind would leave its control threads running and its
 pipeline out of NULL, so the capture device would never be released.
 
-`build`/`connect`/`play` have no timer of their own: they are declared to DOMINATE
-the internal budget that already bounds them, because cancelling a half-built
-pipeline would abandon a PLAYING graph still holding the capture device — strictly
-worse than the overrun such a timer would prevent. The engine asserts each
-domination at test time and logs the bound at boot, so shrinking an upstream
-budget fails the build rather than silently invalidating the published number.
+The guarded build checks its deadline at the probe owners, not by cancelling
+the graph build. A video or audio probe still releasing after expiry stays
+owned by retirement. The `connect` and `play` phases keep their own underlying
+waits; the engine logs the transaction bound at boot.
 
 A **teardown**-deadline overrun is special: it is a terminal supervisor escalation
 published as `phase:"rollback_failed"` with the distinct `reason:"teardown_timeout"`.

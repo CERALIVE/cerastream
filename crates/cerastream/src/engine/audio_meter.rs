@@ -154,6 +154,10 @@ impl AudioMeter<GstSidecarFactory> {
 }
 
 impl<F: SidecarFactory> AudioMeter<F> {
+    pub(super) fn configured_backend(&self) -> AudioBackend {
+        self.backend
+    }
+
     fn with_factory(backend: AudioBackend, factory: F) -> Self {
         Self {
             factory,

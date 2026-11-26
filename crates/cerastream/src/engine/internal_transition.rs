@@ -57,10 +57,9 @@
 //!   attempt overran its budget. Terminal.
 //!
 //! The three non-success terminals each publish EXACTLY ONE `Idle` status and
-//! run the persisted-audio-backend restore directly — `stop_locked`'s early
-//! return on an already-empty session (`lifecycle.rs`) would otherwise leave
-//! both silently unrun once this module has already cleared the session out
-//! from under it. The two FAILURE terminals (safe-harbor-also-fails,
+//! request the persisted-audio-backend restore from the release owner. Idle is
+//! not an acknowledgment: retirement may still own the graph after a timeout.
+//! The two FAILURE terminals (safe-harbor-also-fails,
 //! teardown-timeout/no-admission) additionally publish one
 //! `Event::Error { code: capture_video_error, .. }` — reusing the existing
 //! code, never inventing a new one. `Event::ConfigChange` is NEVER published
@@ -72,6 +71,7 @@ use std::sync::Arc;
 
 use cerastream_ipc::events::TransitionKind;
 use cerastream_ipc::messages::{StartParams, StreamState};
+use tokio::time::Instant;
 
 use super::capture_resilience::StartOrigin;
 use super::change_policy::ChangeDeadlines;
@@ -79,7 +79,7 @@ use super::intent::{standby_only_projection, suspension_after_success};
 use super::{Engine, Session};
 
 mod status;
-use status::{internal_transition_failed_error, publish_idle_and_restore, transition_status_event};
+use status::{internal_transition_failed_error, publish_terminal_idle, transition_status_event};
 
 /// How often the outcome gate re-samples the session — the same cadence
 /// `config_change.rs::await_gate` polls at. Duplicated rather than shared:
@@ -188,7 +188,11 @@ async fn attempt_and_gate(
     deadlines: ChangeDeadlines,
     require_passthrough: bool,
 ) -> bool {
-    match engine.start_locked(projection, StartOrigin::Internal).await {
+    let binding = engine.inner.lock().intent.bound_audio.clone();
+    match engine
+        .start_locked(projection, StartOrigin::Internal, binding)
+        .await
+    {
         Ok(_) => {
             if require_passthrough
                 && !engine
@@ -208,14 +212,25 @@ async fn attempt_and_gate(
 
 /// Retire whatever session is currently committed (a no-op when there is none)
 /// and wait for it under the bound — the SAME retained-retirement path every
-/// other transaction's teardown goes through. Returns `false` on a timeout.
-async fn retire_and_wait(engine: &Engine, deadlines: ChangeDeadlines) -> bool {
+/// other transaction's teardown goes through. A clean exit returns the deadline
+/// so a terminal restore spends only the remaining teardown time.
+async fn retire_and_wait(engine: &Engine, deadlines: ChangeDeadlines) -> Option<Instant> {
+    let deadline = Instant::now() + deadlines.teardown();
     engine.known_good.lock().forget_candidate();
     if engine.inner.lock().session.is_some() {
         engine.audio_meter_stream_stopping();
     }
     engine.retire_session();
-    engine.teardown_bounded(deadlines.teardown()).await.is_ok()
+    engine
+        .teardown_until(deadline)
+        .await
+        .ok()
+        .map(|()| deadline)
+}
+
+async fn finish_terminal(engine: &Engine, deadline: Option<Instant>) {
+    engine.settle_terminal_audio(deadline).await;
+    publish_terminal_idle(engine);
 }
 
 /// The spawned execution task. See the module doc for the full outcome table.
@@ -267,17 +282,17 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     // Phase boundary: the mandatory teardown of the CURRENT (about to be
     // replaced) session always runs first, whether or not this attempt ends up
     // cancelled or successful.
-    if !retire_and_wait(&engine, deadlines).await {
-        publish_idle_and_restore(&engine);
+    let Some(teardown_end) = retire_and_wait(&engine, deadlines).await else {
+        finish_terminal(&engine, None).await;
         engine.publish(internal_transition_failed_error("teardown_timeout"));
         drop(claim);
         return;
-    }
+    };
 
     // Phase boundary: between the teardown that just ran and the primary start
     // attempt — the checkpoint the fast stop-during-transition path reaches.
     if cancel.load(Ordering::SeqCst) {
-        publish_idle_and_restore(&engine);
+        finish_terminal(&engine, Some(teardown_end)).await;
         drop(claim);
         return;
     }
@@ -301,10 +316,9 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     let primary_ok = attempt_and_gate(&engine, projection, deadlines, require_passthrough).await;
 
     if cancel.load(Ordering::SeqCst) {
-        if engine.inner.lock().session.is_some() {
-            let _ = retire_and_wait(&engine, deadlines).await;
-        }
-        publish_idle_and_restore(&engine);
+        // A bounded wait cannot grant release if retirement still owns it.
+        let teardown_end = retire_and_wait(&engine, deadlines).await;
+        finish_terminal(&engine, teardown_end).await;
         drop(claim);
         return;
     }
@@ -337,21 +351,21 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     // The primary attempt failed (build/connect/play or the outcome gate).
     // Retire whatever it may have committed FIRST — a committed session that
     // failed its gate is still a live pipeline holding the capture device.
-    if !retire_and_wait(&engine, deadlines).await {
-        publish_idle_and_restore(&engine);
+    let Some(teardown_end) = retire_and_wait(&engine, deadlines).await else {
+        finish_terminal(&engine, None).await;
         engine.publish(internal_transition_failed_error("teardown_timeout"));
         drop(claim);
         return;
-    }
+    };
     if cancel.load(Ordering::SeqCst) {
-        publish_idle_and_restore(&engine);
+        finish_terminal(&engine, Some(teardown_end)).await;
         drop(claim);
         return;
     }
 
     let intended = engine.inner.lock().intent.intended.clone();
     let Some(intended) = intended else {
-        publish_idle_and_restore(&engine);
+        finish_terminal(&engine, Some(teardown_end)).await;
         engine.publish(internal_transition_failed_error(
             "no operator intent recorded",
         ));
@@ -362,10 +376,8 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     let harbor_ok = attempt_and_gate(&engine, harbor_params, deadlines, false).await;
 
     if cancel.load(Ordering::SeqCst) {
-        if engine.inner.lock().session.is_some() {
-            let _ = retire_and_wait(&engine, deadlines).await;
-        }
-        publish_idle_and_restore(&engine);
+        let teardown_end = retire_and_wait(&engine, deadlines).await;
+        finish_terminal(&engine, teardown_end).await;
         drop(claim);
         return;
     }
@@ -405,8 +417,8 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     // The safe harbor also failed its gate. Retire it (a no-op if it never
     // committed) and settle Idle with the typed notice.
     let torn_down = retire_and_wait(&engine, deadlines).await;
-    publish_idle_and_restore(&engine);
-    engine.publish(internal_transition_failed_error(if torn_down {
+    finish_terminal(&engine, torn_down).await;
+    engine.publish(internal_transition_failed_error(if torn_down.is_some() {
         "standby safe harbor failed to establish"
     } else {
         "teardown_timeout"

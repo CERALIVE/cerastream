@@ -501,9 +501,12 @@ fn composition_feature_is_emitted_only_for_an_rk3588_ready_trial() {
     let failed_trial = available_with(PlatformPlan::new(HardwareKind::Rk3588), |_| false);
     let wrong_platform = available_with(PlatformPlan::new(HardwareKind::Generic), |_| true);
 
-    assert!(advertised_features(false, ready).contains(&COMPOSITION_FEATURE.to_string()));
-    assert!(!advertised_features(false, failed_trial).contains(&COMPOSITION_FEATURE.to_string()));
-    assert!(!advertised_features(false, wrong_platform).contains(&COMPOSITION_FEATURE.to_string()));
+    assert!(advertised_features(false, ready, false).contains(&COMPOSITION_FEATURE.to_string()));
+    assert!(
+        !advertised_features(false, failed_trial, false).contains(&COMPOSITION_FEATURE.to_string())
+    );
+    assert!(!advertised_features(false, wrong_platform, false)
+        .contains(&COMPOSITION_FEATURE.to_string()));
 
     let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
     seed_inventory(

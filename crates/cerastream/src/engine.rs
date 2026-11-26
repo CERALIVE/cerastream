@@ -39,8 +39,6 @@ use cerastream_core::sources::{
 };
 use cerastream_core::switching::SwitchEngine;
 use cerastream_hal::{BitrateUnit, HardwareKind};
-use cerastream_ipc::engine::EngineControl;
-use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::{DeviceChange, Event, RetimeCounters};
 use cerastream_ipc::messages::{
     AppliedBitrate, BitrateControl, ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult,
@@ -52,6 +50,7 @@ use cerastream_ipc::messages::{
     VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
+use cerastream_ipc::{engine::EngineControl, error::EngineError};
 use cerastream_transport::reconnect::ReconnectEpisode;
 use cerastream_transport::{Transport, TransportConfig, TransportError};
 
@@ -116,6 +115,7 @@ mod lifecycle_jobs;
 mod memory_cycles;
 mod meter_bridge;
 mod meter_select;
+mod mic_routes;
 mod network;
 mod passthrough_suspend;
 #[cfg(test)]
@@ -407,6 +407,7 @@ pub(crate) struct Session {
     /// no audio at all. A session-owned actuator thread drives its `active-pad`.
     audio: Option<Arc<Mutex<ProgramAudioBranch>>>,
     audio_mix: Option<audio_mix::ProgramAudioMix>,
+    mic_release: Option<Arc<mic_routes::CaptureRelease>>,
     launch: audio_mix::LaunchReport,
     /// Serialize live delay writes with the network pad handler's late tail build.
     audio_delay_ms: Arc<Mutex<i32>>,
@@ -552,6 +553,7 @@ impl Session {
             origin: Instant::now(),
             audio: None,
             audio_mix: None,
+            mic_release: None,
             launch: audio_mix::LaunchReport::default(),
             audio_delay_ms: Arc::new(Mutex::new(0)),
             audio_stop: Arc::new(AtomicBool::new(false)),
@@ -725,6 +727,7 @@ pub struct Engine {
     /// `device_registry` with `list-devices` and reseeds it before a backend
     /// change is acknowledged.
     audio_monitor: audio_backend::SharedAudioMonitorController,
+    mic_proof: Option<Arc<mic_routes::ProofState>>,
     /// Last-published egress-spool telemetry for the rate-limited buffering
     /// `Status` stream (Task 32), owned by [`Engine::buffering_tick`].
     buffering: Mutex<BufferingState>,
@@ -831,6 +834,7 @@ impl Engine {
             audio_monitor: Arc::new(Mutex::new(
                 audio_backend::AudioMonitorController::production(device_registry),
             )),
+            mic_proof: mic_routes::ProofState::for_service().map(Arc::new),
             buffering: Mutex::new(BufferingState::default()),
             audio_meter: Arc::new(Mutex::new(audio_meter::AudioMeter::with_backend(
                 audio_backend,
@@ -954,7 +958,18 @@ impl EngineControl for Engine {
         id: cerastream_ipc::start_attempt::StartAttemptId,
         connection: cerastream_ipc::start_attempt::StartConnection,
     ) -> Result<StartResult, EngineError> {
-        self.start_attempt_impl(params, id, connection).await
+        self.start_attempt_impl(params, id, connection, None).await
+    }
+
+    async fn start_verified_attempt(
+        &self,
+        params: StartParams,
+        id: cerastream_ipc::start_attempt::StartAttemptId,
+        connection: cerastream_ipc::start_attempt::StartConnection,
+        proofs: Vec<String>,
+    ) -> Result<StartResult, EngineError> {
+        self.start_attempt_impl(params, id, connection, Some(proofs))
+            .await
     }
 
     async fn cancel_start(
@@ -981,6 +996,13 @@ impl EngineControl for Engine {
         self.start_impl(params).await
     }
 
+    async fn check_mic_routes(
+        &self,
+        params: cerastream_ipc::mic_routes::CheckMicRoutesParams,
+    ) -> Result<cerastream_ipc::mic_routes::CheckMicRoutesResult, EngineError> {
+        self.check_mic_routes_impl(params).await
+    }
+
     async fn stop(&self, params: Option<StopParams>) -> Result<StopResult, EngineError> {
         self.stop_impl(params).await
     }
@@ -989,7 +1011,7 @@ impl EngineControl for Engine {
         &self,
         params: ReloadConfigParams,
     ) -> Result<ReloadConfigResult, EngineError> {
-        self.reload_config_impl(params)
+        self.reload_config_impl(params).await
     }
 
     async fn set_bitrate(&self, params: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {

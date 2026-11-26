@@ -2,6 +2,81 @@
 
 ## AUDIO SWITCHING (Phase 1.5)
 
+**Vetted microphone recovery [PARTIAL; synthetic host evidence only].**
+`check-mic-routes` enumerates the USB report cohort independently of sound,
+joins current capture/control and udev evidence and compares two bounded snapshots.
+Incomplete members cannot establish uniqueness, including before a receiver
+has registered a sound card. The requested backend is checked even when
+it differs from the saved next-start default. If the monitor is currently
+on the other backend, Check resolves the requested route against native PCM
+and, for PipeWire, daemon evidence without switching the monitor or meter.
+Contention on the configuration, monitor or registry returns non-proof
+without waiting for the lock; the observer holds its singleton permit until
+the worker returns. It does not open capture or reserve a Start. PipeWire
+observation uses a bounded registry read on the selected service socket.
+
+The qualification list is empty. Before adding a row, qualify the exact USB
+revision/configuration/interface/capture PCM and report grammar under the
+stock service. Verify the effective PCM and known signal at preflight and
+at the independently opened single/mix source on both backends. Prove the
+service can read the entire relevant USB cohort and
+finish within budget. Cover incomplete, model-only, placeholder and duplicate
+reports, same-key different reports, reattach, port move and reboot. Provision
+the high-entropy 32-byte key separately at
+`/var/lib/cerastream/mic-route-proof.key`, as the effective engine uid, mode
+0600, regular and single-linked. The engine opens each parent without following
+symlinks and rejects writable ancestors or unexpected owners. The key is loaded
+once at startup; replacing it and restarting invalidates old proofs.
+
+The scoped, distinct `start-verified` rechecks the retained proof on the
+prospective audio plan and carries the binding through graph construction.
+In ALSA, a stock card ID names a unique qualified capture PCM, not every PCM
+on that card. Both opens use stock `alsasrc` with a live private UCM prefix,
+an exact `hw` card/device/subdevice definition and no global PCM alias lookup.
+The files and the loaded private tree must match the package-owned profile.
+The source retains its manager until disposal. Ordinary ALSA capture and
+meters still resolve in the global PCM namespace.
+
+In PipeWire, the registry row must agree with the current Node, parent
+Device, sound-card udev generation and exact PCM. The guarded stock source
+authenticates its own daemon connection in READY before linking by Node
+serial, with no fallback, move or automatic reconnect to a different node.
+Each guarded source rechecks the bound attachment, including the USB address
+generation, and does not perform ordinary reprobe. A reused roster key
+cannot replace the verified serial. Rebind can reopen only a local route
+in the launch binding, and rollback carries the binding from the same
+known-good record as the configuration. Quiet and embedded audio require
+no local proof. The graph owner retains every guarded READY transition;
+an unfinished release fences retry and meter reacquisition, including
+when graph assembly fails before there is a session. An internal transition
+or terminal `change-config` can report Idle before retirement acknowledges
+NULL; only a release acknowledgment permits restoring the latest saved
+backend, including changes accepted while native teardown was pending.
+The retirement slot clears only after both monitor and meter apply the
+saved choice. A reload that sees a clean rebuild gap waits for the lifecycle
+owner and checks again. An idle reload uses lifecycle only to install a
+backend job in the same slot. The job owns the monitor apply and preference
+commit even if the RPC disconnects or the five-second engine deadline
+expires. Start stays fenced, but an unrelated idle Stop does not wait for the
+monitor. A reload that finds an installed slot saves immediately without
+applying and supersedes any pending idle save. The older request receives a
+superseded error (`error.data.reason: "audio-backend-reload-superseded"`), not
+an acknowledgment for a choice that was never saved.
+The owner applies the latest accepted choice before clearing. A failed idle
+switch still reports an error when fallback succeeds. It lifts the fence
+only if the actual monitor and configured meter both match the saved choice.
+Otherwise Start stays fenced and a new reload can retry the completed idle
+failure. A failed terminal restore stays quarantined. Intermediate rebuilds
+keep their bound backend.
+An unread PipeWire
+bridge closes independently of an unrelated pending native job.
+For a graph with verified local audio, GOP, hardware encoder and video frame
+preflights share the build deadline with audio probes, READY opens, bridge
+transitions and first-buffer waits across every leg. Native cleanup remains
+owned after expiry. Neither backend is enabled by the synthetic evidence.
+See the
+[wire contract](../adr/schema.md#check-mic-routes).
+
 **Selected card re-enumeration [PARTIAL; host tests only].**
 The PipeWire preflight can request the image's executable
 `ceralive-audio-reprobe` helper once for a selected ALSA card that the kernel

@@ -140,6 +140,8 @@ pub const AUDIO_IDLE_INPUT_METERS_FEATURE: &str = "audio-idle-input-meters";
 /// silent Source legs, and `get-audio-mix` reads the session. The engine filters it
 /// from the wire with [`AUDIO_MIX_FEATURE`] when the mix elements are missing.
 pub const AUDIO_MIX_SOURCE_FOLLOW_FEATURE: &str = "audio-mix-source-follow";
+/// A runtime can observe qualified microphone reports before Start.
+pub const MIC_ROUTE_CHECK_FEATURE: &str = "mic-route-check";
 
 /// Reserved `switch-audio.audio_input_id` that binds the addressed leg to silence.
 pub const AUDIO_SILENCE_INPUT_ID: &str = "silence";
@@ -157,7 +159,7 @@ pub const AUDIO_SILENT_SOURCE_INPUT_ID: &str = "silent-source";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 14] = [
+pub const ENGINE_FEATURES: [&str; 15] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
@@ -172,6 +174,7 @@ pub const ENGINE_FEATURES: [&str; 14] = [
     STATUS_SNAPSHOT_FEATURE,
     AUDIO_IDLE_INPUT_METERS_FEATURE,
     AUDIO_MIX_SOURCE_FOLLOW_FEATURE,
+    MIC_ROUTE_CHECK_FEATURE,
 ];
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
+#[cfg(test)]
 use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::RealizedGraph;
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
@@ -23,18 +24,20 @@ use cerastream_core::preview::{splice_preview, PreviewEvent, PreviewLeg, Preview
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::ActiveEncode;
-use cerastream_ipc::messages::{
-    AudioConfig, PreviewEncodeFallback, PreviewEncodeMode, StartParams,
-};
+#[cfg(test)]
+use cerastream_ipc::messages::AudioConfig;
+use cerastream_ipc::messages::{PreviewEncodeFallback, PreviewEncodeMode, StartParams};
 use cerastream_transport::reconnect::ReconnectEpisode;
 
 use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
 
 use super::audio::{
-    attach_device_audio, attach_lost_device_audio, attach_silence_audio, audio_device_unavailable,
-    initial_audio_delay_ms, probe_audio_open_with_timeout, resolve_selected_audio,
-    ProgramAudioBranch, ResolvedAudioDevice, AUDIO_SILENCE_LEG_ID,
+    attach_device_audio, attach_device_audio_initial, attach_lost_device_audio,
+    attach_silence_audio, audio_device_unavailable, initial_audio_delay_ms,
+    probe_audio_open_with_timeout, resolve_selected_audio, DeviceAudioAttach, ProgramAudioBranch,
+    ResolvedAudioDevice, AUDIO_SILENCE_LEG_ID,
 };
+use super::audio_mix::ProgramAudioBuild;
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::resolve::active_capture_kind;
 use super::capture::{
@@ -62,6 +65,8 @@ use super::preview_publish::attach_session_preview_publisher;
 use super::probe::NetworkCodecCell;
 use super::session::ResolvedEncode;
 use super::{Engine, Leg, Session, SessionMode, SwitchMetrics, LEG_A, LEG_B, STANDBY_LEG_ID};
+
+type SingleProgramAudio = (Option<Arc<Mutex<ProgramAudioBranch>>>, Option<String>);
 
 #[cfg(test)]
 #[path = "tests/live_preview_tail.rs"]
@@ -279,7 +284,7 @@ impl Engine {
             ref overrides,
             ref base,
             intent,
-            audio_backend,
+            ..
         } = resolved;
 
         // Resolved encode group (reporter-of-record, Todo 10) computed up front so
@@ -425,6 +430,7 @@ impl Engine {
                     &devices,
                     &mut legs,
                     &mut capture_targets,
+                    resolved.capture_release(),
                 )?;
                 degraded = degraded_causes
                     .iter()
@@ -519,23 +525,15 @@ impl Engine {
         // cost) until a WS consumer connects — the server flips `LegControl` then.
         self.attach_built_preview(&pipeline, preview_publisher);
 
-        let audio = self.build_session_audio(super::audio_mix::ProgramAudioBuild {
-            pipeline: &pipeline,
-            mux: &mux,
-            audio: params.audio.as_ref(),
-            is_network: network_leg(intent).is_some(),
-            backend: audio_backend,
-            origin,
-        })?;
+        let audio = self.attach_program_audio(&pipeline, &mux, params, &resolved, origin)?;
 
         preview_encode.report();
-        let allocation_router = self.build_allocation_router(&pipeline, &encoder, &out_caps)?;
         let session = Session {
             failover_rate_policy: params.failover_rate_policy.unwrap_or_default(),
             automatic_failover: None,
+            allocation_router: self.build_allocation_router(&pipeline, &encoder, &out_caps)?,
             pipeline,
             program_sink: appsink,
-            allocation_router,
             mode: SessionMode::transcode(composition.is_some()),
             switch,
             composition,
@@ -563,6 +561,7 @@ impl Engine {
             origin: self.origin,
             audio: audio.legacy,
             audio_mix: audio.mix,
+            mic_release: audio.mic_release,
             launch: audio.launch,
             audio_delay_ms,
             audio_stop: Arc::new(AtomicBool::new(false)),
@@ -645,6 +644,7 @@ impl Engine {
     /// network-embedded attach nothing here. Returns the switched-branch handle
     /// (driven by the actuator thread) and the initial active-leg id.
     #[allow(clippy::type_complexity)]
+    #[cfg(test)]
     pub(crate) fn build_program_audio(
         &self,
         pipeline: &gst::Pipeline,
@@ -653,7 +653,31 @@ impl Engine {
         is_network: bool,
         backend: AudioBackend,
         origin: StartOrigin,
-    ) -> Result<(Option<Arc<Mutex<ProgramAudioBranch>>>, Option<String>), EngineError> {
+    ) -> Result<SingleProgramAudio, EngineError> {
+        self.build_single_program_audio(&ProgramAudioBuild {
+            pipeline,
+            mux,
+            audio,
+            is_network,
+            backend,
+            origin,
+            bound: None,
+        })
+    }
+
+    pub(super) fn build_single_program_audio(
+        &self,
+        build: &ProgramAudioBuild<'_>,
+    ) -> Result<SingleProgramAudio, EngineError> {
+        let ProgramAudioBuild {
+            pipeline,
+            mux,
+            audio,
+            is_network,
+            backend,
+            origin,
+            bound,
+        } = *build;
         let plan = resolve_audio_plan(
             audio.and_then(|a| a.mode),
             audio.and_then(|a| a.device.as_deref()),
@@ -679,6 +703,30 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
+                let device_id = audio
+                    .and_then(|a| a.device.as_deref())
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or(device.as_str())
+                    .to_string();
+                if let Some(bound) = bound {
+                    let (resolved, factory, initially_lost) =
+                        bound.source(backend, &device, origin)?;
+                    let branch = attach_device_audio_initial(
+                        pipeline,
+                        mux,
+                        DeviceAudioAttach {
+                            device_id: &device_id,
+                            device: &resolved,
+                            branch: &enc,
+                            delay_ms,
+                        },
+                        factory,
+                        initially_lost,
+                    )?;
+                    let active = branch.active_id();
+                    return Ok((Some(Arc::new(Mutex::new(branch))), Some(active)));
+                }
                 let resolved_result =
                     resolve_selected_audio(backend, &device, &self.device_registry);
                 let missing = resolved_result.is_err()
@@ -691,12 +739,6 @@ impl Engine {
                 let resolved = resolved_result
                     .map(|(resolved, _)| resolved)
                     .unwrap_or_else(|_| ResolvedAudioDevice::new(backend, &device, &device));
-                let device_id = audio
-                    .and_then(|a| a.device.as_deref())
-                    .map(str::trim)
-                    .filter(|d| !d.is_empty())
-                    .unwrap_or(device.as_str())
-                    .to_string();
                 let branch = if missing {
                     attach_lost_device_audio(pipeline, mux, &device_id, &resolved, &enc, delay_ms)?
                 } else {

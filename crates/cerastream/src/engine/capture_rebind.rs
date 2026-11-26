@@ -35,6 +35,7 @@ use super::capture_resilience::{
 };
 use super::devices::capture_video_devices;
 use super::held_devices::{held_for, merge_held};
+use super::mic_routes::CaptureRelease;
 use super::{Engine, Leg, Session, SessionMode, STANDBY_LEG_ID};
 
 /// The session shape [`plan_capture_loss`] needs to disposition a loss, derived
@@ -69,6 +70,12 @@ mod source_change;
 /// audio `probe_alsa_open`); the mid-stream rebind uses a shorter bound so the
 /// supervision-loop tick that probes a returned device stays responsive.
 pub(super) const START_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+pub(super) enum CaptureProbe<'a> {
+    Start(Option<&'a CaptureRelease>),
+    Rebind,
+}
 const REBIND_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(super) enum ProbedCaptureLeg {
@@ -299,7 +306,7 @@ impl Engine {
         build: &CaptureLegBuild,
         device: &DiscoveredDevice,
         index: usize,
-        timeout: Duration,
+        probe: CaptureProbe<'_>,
     ) -> Result<ProbedCaptureLeg, EngineError> {
         #[cfg(test)]
         let test_realizer = self.test_leg_realizer.lock().clone();
@@ -317,7 +324,11 @@ impl Engine {
             }
             Err(super::capture::CaptureLegSpecError::Engine(error)) => return Err(error),
         };
-        match probe_capture_leg_spec(&spec, timeout)? {
+        let (timeout, owner) = match probe {
+            CaptureProbe::Start(owner) => (START_PROBE_TIMEOUT, owner),
+            CaptureProbe::Rebind => (REBIND_PROBE_TIMEOUT, None),
+        };
+        match probe_capture_leg_spec(&spec, timeout, owner)? {
             LegReadiness::Unavailable(cause) => Ok(ProbedCaptureLeg::Unavailable(cause)),
             LegReadiness::Playable => realize_capture_leg_into(pipeline, target, &spec, index)
                 .map(ProbedCaptureLeg::Playable),
@@ -333,7 +344,7 @@ impl Engine {
         clippy::too_many_arguments,
         reason = "origin extends the existing capture-splice seam without reshaping prior recovery paths"
     )]
-    pub(crate) fn splice_capture_legs(
+    pub(super) fn splice_capture_legs(
         &self,
         origin: StartOrigin,
         pipeline: &gst::Pipeline,
@@ -342,6 +353,7 @@ impl Engine {
         devices: &[DiscoveredDevice],
         legs: &mut Vec<Leg>,
         capture_targets: &mut BTreeMap<String, CaptureLegTarget>,
+        owner: Option<&CaptureRelease>,
     ) -> Result<Vec<CaptureCauseEntry>, EngineError> {
         let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
         let target = CaptureLegTarget::Switch(switch.clone());
@@ -352,14 +364,28 @@ impl Engine {
                 overrides: &overrides,
                 ..*build
             };
-            match self.realize_capture_leg_probed(
+            let probed = self.realize_capture_leg_probed(
                 pipeline,
                 &target,
                 &device_build,
                 device,
                 legs.len(),
-                START_PROBE_TIMEOUT,
-            ) {
+                CaptureProbe::Start(owner),
+            );
+            if let Some(owner) = owner {
+                if owner
+                    .build_deadline()
+                    .is_some_and(|end| Instant::now() >= end)
+                {
+                    return Err(super::change_policy::build_timeout());
+                }
+                if !owner.can_open() {
+                    return Err(EngineError::Internal(
+                        "guarded video probe release unconfirmed".into(),
+                    ));
+                }
+            }
+            match probed {
                 Ok(ProbedCaptureLeg::Playable(realized)) => {
                     legs.push(Leg {
                         id: device.id.clone(),
@@ -707,7 +733,7 @@ impl Engine {
             &job.build.leg_build(),
             &job.device,
             job.index,
-            REBIND_PROBE_TIMEOUT,
+            CaptureProbe::Rebind,
         );
         {
             let mut inner = self.inner.lock();

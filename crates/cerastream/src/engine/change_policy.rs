@@ -27,6 +27,10 @@ pub(crate) const REASON_SESSION_VANISHED: &str = "session_vanished";
 /// was nothing honest to roll back TO.
 pub(crate) const REASON_NO_KNOWN_GOOD: &str = "no_known_good";
 
+pub(super) fn build_timeout() -> cerastream_ipc::error::EngineError {
+    cerastream_ipc::error::EngineError::Internal("guarded build deadline exhausted".into())
+}
+
 /// Per-phase deadlines of one `change-config` attempt.
 ///
 /// ## Where the numbers come from, and what enforces them
@@ -34,18 +38,15 @@ pub(crate) const REASON_NO_KNOWN_GOOD: &str = "no_known_good";
 /// | phase      | ms      | enforced by                                           | dominates                                    |
 /// |------------|---------|-------------------------------------------------------|----------------------------------------------|
 /// | `teardown` | `5_000` | an explicit `tokio::time::timeout` added by this todo  | previously UNBOUNDED (runs up to 3× — see [`MAX_TEARDOWNS`]) |
-/// | `build`    | `8_000` | the graph builder's own preflight budget               | `GOP_PROBE_MAX` = 4 000 ms                   |
+/// | `build`    | `8_000` | one absolute deadline for a graph with verified local audio | GOP, encoder, video frame and audio waits share the budget |
 /// | `connect`  | `8_000` | `SRTO_CONNTIMEO`, set per transport role               | `SRTLA_FEED_CONNECT_TIMEOUT_MS` = 6 000 ms   |
 /// | `play`     | `6_000` | the PLAYING state wait in the start path               | 5 000 ms                                     |
 /// | `gate`     | `3_000` | `Engine::await_gate`                                   | `DEFAULT_STALL_MS` = 3 000 ms                |
 ///
-/// Only `teardown` and `gate` are enforced by a timer. `build`/`connect`/`play` are
-/// declared to DOMINATE the internal budget that already bounds them, which is
-/// deliberate: cancelling a half-built GStreamer pipeline would abandon a PLAYING
-/// graph still holding the capture device — strictly worse than the overrun such a
-/// timer would prevent. `production_deadlines_dominate_their_mechanisms` asserts
-/// each domination, so shrinking a budget upstream fails the build rather than
-/// silently invalidating the bound.
+/// A guarded graph applies the absolute build deadline at the probe owners,
+/// not as a timeout around the graph future. A native probe that has not
+/// released stays with retirement. `connect` and `play` keep their internal
+/// waits; `teardown` and `gate` have explicit timers around their own phases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChangeDeadlines {
     pub(crate) teardown_ms: u64,
@@ -102,6 +103,10 @@ impl ChangeDeadlines {
 
     pub(crate) const fn teardown(self) -> Duration {
         Duration::from_millis(self.teardown_ms)
+    }
+
+    pub(super) const fn build(self) -> Duration {
+        Duration::from_millis(self.build_ms)
     }
 
     pub(crate) const fn gate(self) -> Duration {
@@ -166,15 +171,21 @@ pub(crate) struct KnownGood {
 pub(crate) struct KnownGoodTarget {
     pub(crate) params: StartParams,
     pub(crate) input_identity: Option<UsbIdentity>,
+    pub(super) bound_audio: Option<std::sync::Arc<super::mic_routes::BoundAudio>>,
 }
 
 impl KnownGood {
     /// A session was just committed; it is not proven yet.
-    pub(crate) fn propose(&mut self, params: StartParams, input_identity: Option<UsbIdentity>) {
-        self.candidate = Some(KnownGoodTarget {
+    pub(super) fn propose(&mut self, params: StartParams, input_identity: Option<UsbIdentity>) {
+        self.propose_target(KnownGoodTarget {
             params,
             input_identity,
+            bound_audio: None,
         });
+    }
+
+    pub(super) fn propose_target(&mut self, target: KnownGoodTarget) {
+        self.candidate = Some(target);
     }
 
     /// The pending candidate satisfied the gate.
@@ -185,12 +196,9 @@ impl KnownGood {
     }
 
     /// These params satisfied the gate under direct observation.
-    pub(crate) fn confirm(&mut self, params: StartParams, input_identity: Option<UsbIdentity>) {
+    pub(crate) fn confirm(&mut self, target: KnownGoodTarget) {
         self.candidate = None;
-        self.confirmed = Some(KnownGoodTarget {
-            params,
-            input_identity,
-        });
+        self.confirmed = Some(target);
     }
 
     /// Whether a candidate is still awaiting proof.

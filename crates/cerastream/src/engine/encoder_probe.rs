@@ -43,6 +43,7 @@ use cerastream_hal::{Codec, HardwareKind};
 use cerastream_ipc::error::EngineError;
 use parking_lot::Mutex;
 
+use super::mic_routes::CaptureRelease;
 use super::platform_plan::PlatformPlan;
 
 /// How long a child gets to reach encoder init and exit.
@@ -113,6 +114,7 @@ fn cache() -> &'static Mutex<HashMap<EncoderProbeRequest, EncoderProbeVerdict>> 
 pub(crate) fn ensure_encoder_survives(
     plan: PlatformPlan,
     req: EncoderProbeRequest,
+    owner: Option<&CaptureRelease>,
 ) -> Result<(), EngineError> {
     let codec = match req.codec {
         VideoCodec::H264 => Codec::H264,
@@ -122,7 +124,19 @@ pub(crate) fn ensure_encoder_survives(
     if !plan.from_specific(Slot::Encode(codec)) {
         return Ok(());
     }
-    let verdict = cached_verdict(req, run_probe);
+    let mut failure = None;
+    let verdict = cached_verdict(req, |req| {
+        match run_probe_child(owner, move || spawn_probe(req)) {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                failure = Some(error);
+                EncoderProbeVerdict::Inconclusive
+            }
+        }
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
     if verdict.permits_encode() {
         return Ok(());
     }
@@ -151,11 +165,8 @@ fn cached_verdict(
     verdict
 }
 
-fn run_probe(req: EncoderProbeRequest) -> EncoderProbeVerdict {
-    let Ok(exe) = std::env::current_exe() else {
-        return EncoderProbeVerdict::Inconclusive;
-    };
-    let spawned = Command::new(exe)
+fn spawn_probe(req: EncoderProbeRequest) -> std::io::Result<std::process::Child> {
+    Command::new(std::env::current_exe()?)
         .arg("probe-encoder")
         .args(["--platform", req.platform.as_str()])
         .args(["--codec", codec_token(req.codec)])
@@ -170,28 +181,57 @@ fn run_probe(req: EncoderProbeRequest) -> EncoderProbeVerdict {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
-    match spawned {
-        Ok(child) => await_verdict(child),
-        Err(_) => EncoderProbeVerdict::Inconclusive,
-    }
+        .spawn()
 }
 
-fn await_verdict(mut child: std::process::Child) -> EncoderProbeVerdict {
-    let deadline = Instant::now() + PROBE_DEADLINE;
+pub(super) fn run_probe_child(
+    owner: Option<&CaptureRelease>,
+    spawn: impl FnOnce() -> std::io::Result<std::process::Child> + Send + 'static,
+) -> Result<EncoderProbeVerdict, EngineError> {
+    let build_end = owner.and_then(CaptureRelease::build_deadline);
+    let local_end = Instant::now() + PROBE_DEADLINE;
+    let end = build_end.map_or(local_end, |end| end.min(local_end));
+    let probe = move || {
+        if Instant::now() >= end {
+            return EncoderProbeVerdict::Inconclusive;
+        }
+        match spawn() {
+            Ok(child) => await_verdict(child, end),
+            Err(_) => EncoderProbeVerdict::Inconclusive,
+        }
+    };
+    if let Some((owner, build_end)) = owner.zip(build_end) {
+        // Reaping can outlive the caller. The same slot as capture owns the
+        // worker until the child has actually exited.
+        if Instant::now() >= build_end {
+            return Err(super::change_policy::build_timeout());
+        }
+        let verdict = owner.run_encoder_probe(build_end, probe);
+        if Instant::now() >= build_end {
+            return Err(super::change_policy::build_timeout());
+        }
+        return verdict
+            .ok_or_else(|| EngineError::Internal("guarded encoder probe did not settle".into()));
+    }
+    Ok(probe())
+}
+
+fn await_verdict(mut child: std::process::Child, deadline: Instant) -> EncoderProbeVerdict {
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
         match child.try_wait() {
             Ok(Some(status)) => return classify_exit(&status),
             Ok(None) => {}
-            Err(_) => return EncoderProbeVerdict::Inconclusive,
+            Err(_) => break,
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return EncoderProbeVerdict::Inconclusive;
-        }
-        std::thread::sleep(PROBE_POLL);
+        std::thread::sleep(PROBE_POLL.min(remaining));
     }
+    let _ = child.kill();
+    let _ = child.wait();
+    EncoderProbeVerdict::Inconclusive
 }
 
 /// A child that died on a signal took the encoder's fault with it; one that
@@ -219,6 +259,62 @@ pub(crate) fn codec_token(codec: VideoCodec) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn slow_gop_and_encoder_preflights_cannot_spend_fresh_build_windows() {
+        use gstreamer as gst;
+        use gstreamer::prelude::*;
+        use gstreamer_app as gst_app;
+
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let video = gst::ElementFactory::make("videotestsrc")
+            .property("num-buffers", 1i32)
+            .build()
+            .unwrap();
+        let delay = gst::ElementFactory::make("identity")
+            .property("sleep-time", 750_000u32)
+            .build()
+            .unwrap();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline
+            .add_many([&video, &delay, sink.upcast_ref()])
+            .unwrap();
+        gst::Element::link_many([&video, &delay, sink.upcast_ref()]).unwrap();
+        let start = Instant::now();
+        let end = start + Duration::from_millis(1_400);
+        let owner = CaptureRelease::building(end);
+
+        let gop = super::super::probe::observe_gop(&pipeline, sink, start, Some(&owner)).unwrap();
+        // One frame followed by EOS has no measurable keyframe cadence, so Auto
+        // would try transcode. No video device or hardware encoder is opened.
+        assert!(matches!(gop, super::super::GopProbe::Unknown { .. }));
+        assert_eq!(pipeline.current_state(), gst::State::Null);
+        let (spawned, spawned_child) = std::sync::mpsc::channel();
+        let verdict = run_probe_child(Some(&owner), move || {
+            let child = Command::new("/usr/bin/sleep").arg("1.1").spawn()?;
+            spawned.send(child.id()).unwrap();
+            Ok(child)
+        });
+        let elapsed = start.elapsed();
+        let child_id = spawned_child.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            owner.release_all(),
+            "the retained encoder probe must be joined"
+        );
+        assert!(
+            !std::path::Path::new(&format!("/proc/{child_id}")).exists(),
+            "the probe child must be reaped"
+        );
+        assert_eq!(
+            verdict.unwrap_err().to_string(),
+            "internal engine error: guarded build deadline exhausted",
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_700),
+            "fresh child timeout would overrun: {elapsed:?}"
+        );
+    }
+
     fn request(platform: HardwareKind, codec: VideoCodec) -> EncoderProbeRequest {
         EncoderProbeRequest {
             platform,
@@ -237,11 +333,13 @@ mod tests {
         assert!(ensure_encoder_survives(
             PlatformPlan::new(HardwareKind::Generic),
             request(HardwareKind::Generic, VideoCodec::H264),
+            None,
         )
         .is_ok());
         assert!(ensure_encoder_survives(
             PlatformPlan::new(HardwareKind::Rk3588),
             request(HardwareKind::Rk3588, VideoCodec::X264),
+            None,
         )
         .is_ok());
     }
@@ -259,7 +357,7 @@ mod tests {
         let plan = PlatformPlan::from_chain(req.platform, &CHAIN);
 
         assert!(
-            ensure_encoder_survives(plan, req).is_ok(),
+            ensure_encoder_survives(plan, req, None).is_ok(),
             "a general-layer encoder must bypass the hardware probe verdict"
         );
     }
@@ -272,7 +370,7 @@ mod tests {
         let req = request(HardwareKind::Rk3588, VideoCodec::H265);
         let verdict = cached_verdict(req, |_| EncoderProbeVerdict::Crashed);
         assert_eq!(verdict, EncoderProbeVerdict::Crashed);
-        match ensure_encoder_survives(PlatformPlan::new(req.platform), req) {
+        match ensure_encoder_survives(PlatformPlan::new(req.platform), req, None) {
             Err(EngineError::ParamsInvalid(message)) => {
                 assert!(message.contains("H265"), "{message}");
                 assert!(message.contains("3840x2160"), "{message}");

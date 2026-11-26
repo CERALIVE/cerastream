@@ -26,6 +26,9 @@
 
 use cerastream_ipc::events::{CaptureSuspension, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::StartParams;
+use std::sync::Arc;
+
+use super::mic_routes::BoundAudio;
 
 /// A capture-loss internal transition still queued for execution. Storing a new
 /// request OVERWRITES any not-yet-executed prior one — latest-wins, because only
@@ -65,6 +68,8 @@ pub(crate) struct IntentState {
     /// `None` only before the first `start` of this process. NEVER written by an
     /// internal transition.
     pub(crate) intended: Option<StartParams>,
+    /// Current verified capture bindings stay with intent across internal rebuilds.
+    pub(super) bound_audio: Option<Arc<BoundAudio>>,
     /// `Some` while the running session is a REDUCED projection of `intended`
     /// (e.g. the standby safe harbor), cleared the moment it is fully restored.
     pub(crate) suspension: Option<Suspension>,
@@ -91,6 +96,7 @@ impl IntentState {
     /// behind, so a brand-new session never inherits a stale suspension.
     pub(crate) fn on_operator_start(&mut self, params: StartParams) {
         self.intended = Some(params);
+        self.bound_audio = None;
         self.pending = None;
         self.suspension = None;
         self.resume_attempts = 0;

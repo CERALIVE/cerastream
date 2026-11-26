@@ -42,15 +42,15 @@ fn audio_delay_signed_start_moves_audio_earlier() {
     h.wait_delay(-120, Duration::from_secs(5));
 }
 
-#[test]
-fn audio_delay_live_reload_moves_and_resets_without_replacing_pipeline() {
+#[tokio::test]
+async fn audio_delay_live_reload_moves_and_resets_without_replacing_pipeline() {
     let h = Harness::tail();
     let engine = engine_for_pipeline(&h.pipeline, params("test", 0));
     h.play();
     h.wait_delay(0, Duration::from_secs(5));
     for delay in [800, 0] {
         h.drain();
-        let applied = engine.reload_config_impl(reload(delay)).unwrap();
+        let applied = engine.reload_config_impl(reload(delay)).await.unwrap();
         assert_eq!(applied.applied.audio.unwrap().delay_ms, Some(delay));
         h.wait_segment_delay(i32::try_from(delay).unwrap());
         assert_eq!(
@@ -105,8 +105,8 @@ fn audio_delay_embedded_start_and_live_use_the_same_running_time_shift() {
     h.assert_no_error();
 }
 
-#[test]
-fn audio_delay_reload_before_network_pad_is_used_when_audio_arrives() {
+#[tokio::test]
+async fn audio_delay_reload_before_network_pad_is_used_when_audio_arrives() {
     gst::init().unwrap();
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     let start = params("srt", -120);
@@ -132,7 +132,7 @@ fn audio_delay_reload_before_network_pad_is_used_when_audio_arrives() {
         inner.state = StreamState::Streaming;
     }
     assert!(pipeline.by_name(AUDIO_DELAY_ELEMENT).is_none());
-    let applied = engine.reload_config_impl(reload(300)).unwrap();
+    let applied = engine.reload_config_impl(reload(300)).await.unwrap();
     assert_eq!(applied.applied.audio.unwrap().delay_ms, Some(300));
     let source = live_source();
     pipeline.add(&source).unwrap();
@@ -162,7 +162,7 @@ async fn audio_delay_change_config_rebuild_keeps_the_live_reload() {
     let _original_stop = PipelineStop(original.clone());
     let before = Observer::new(&original, &audio_mux_pad(&original));
     let initial_delay = before.next_delay(Duration::from_secs(5));
-    engine.reload_config_impl(reload(800)).unwrap();
+    engine.reload_config_impl(reload(800)).await.unwrap();
     // The baseline must reach the rebuild even while the old setter moves nothing.
     let result = engine
         .change_config(ChangeConfigParams {

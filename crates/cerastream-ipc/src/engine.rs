@@ -100,6 +100,27 @@ pub trait EngineControl: Send + Sync + 'static {
         ))
     }
 
+    /// Read-only observation of the local routes a prospective Start would use.
+    async fn check_mic_routes(
+        &self,
+        _params: crate::mic_routes::CheckMicRoutesParams,
+    ) -> Result<crate::mic_routes::CheckMicRoutesResult, EngineError> {
+        Ok(crate::mic_routes::CheckMicRoutesResult::Unavailable)
+    }
+
+    /// Refuse guarded Start on engines that cannot bind proof to the real open.
+    async fn start_verified_attempt(
+        &self,
+        _params: StartParams,
+        _id: crate::start_attempt::StartAttemptId,
+        _connection: crate::start_attempt::StartConnection,
+        _proofs: Vec<String>,
+    ) -> Result<StartResult, EngineError> {
+        Err(EngineError::ParamsInvalid(
+            "mic-route-proof-unavailable".into(),
+        ))
+    }
+
     /// Start the streaming pipeline (encode → bond → SRT).
     async fn start(&self, params: StartParams) -> Result<StartResult, EngineError>;
 

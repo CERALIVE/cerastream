@@ -32,6 +32,7 @@ use super::audio::{
 use super::audio_meter::mode::MeterMode;
 use super::capture_resilience::StartOrigin;
 use super::encode::{link, make, property_error, set_audio_delay_signed};
+use super::mic_routes::BoundAudio;
 use super::network::resolve_network_audio_branch;
 use super::{Engine, AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 use crate::audio::{resolve_audio_plan, AudioAction, AudioActuator, AudioLeg, AudioPlan};
@@ -53,6 +54,7 @@ pub(super) struct ProgramAudioMix {
     routing: Arc<Mutex<()>>,
     factory: Arc<AudioSourceFactory>,
     backend: AudioBackend,
+    bound: Option<Arc<BoundAudio>>,
     /// One re-bind at a time, in request order.
     rebinding: Arc<tokio::sync::Mutex<()>>,
     fence: Arc<Fence>,
@@ -95,7 +97,11 @@ impl ProgramAudioMix {
 
     /// Wait for the one open a re-bind may have under way.
     pub(super) fn wait_opened(&self) {
-        self.fence.wait_opened();
+        self.fence.wait_opened(
+            self.bound
+                .as_ref()
+                .is_some_and(|bound| bound.backend().is_some()),
+        );
     }
 
     /// Close every device capture, also those a re-bind still holds. A PipeWire capture
@@ -278,12 +284,14 @@ pub(super) struct ProgramAudioBuild<'a> {
     pub is_network: bool,
     pub backend: AudioBackend,
     pub origin: StartOrigin,
+    pub bound: Option<&'a Arc<BoundAudio>>,
 }
 
 pub(super) struct SessionAudio {
     pub legacy: Option<Arc<Mutex<ProgramAudioBranch>>>,
     pub mix: Option<ProgramAudioMix>,
     pub launch: LaunchReport,
+    pub mic_release: Option<Arc<super::mic_routes::CaptureRelease>>,
 }
 
 pub(super) struct MixBuild<'a> {
@@ -440,14 +448,7 @@ impl Engine {
         open: Arc<AudioOpen>,
     ) -> Result<SessionAudio, EngineError> {
         let Some(audio) = build.audio.filter(|audio| audio.inputs.is_some()) else {
-            let (legacy, active) = self.build_program_audio(
-                build.pipeline,
-                build.mux,
-                build.audio,
-                build.is_network,
-                build.backend,
-                build.origin,
-            )?;
+            let (legacy, active) = self.build_single_program_audio(&build)?;
             let plan = resolve_audio_plan(
                 build.audio.and_then(|audio| audio.mode),
                 build.audio.and_then(|audio| audio.device.as_deref()),
@@ -464,6 +465,7 @@ impl Engine {
             return Ok(SessionAudio {
                 legacy,
                 mix: None,
+                mic_release: build.bound.and_then(|plan| plan.capture_owner()),
                 launch: LaunchReport {
                     seq: 0,
                     kind: Some(launch),
@@ -477,7 +479,7 @@ impl Engine {
         // A failed or unproductive recovery leaves the input on today's path.
         let mut recovery_deadlines = BTreeMap::new();
         let mut recovered = BTreeSet::new();
-        if backend == AudioBackend::Pipewire {
+        if backend == AudioBackend::Pipewire && build.bound.is_none() {
             for input in audio.inputs.as_deref().unwrap_or_default() {
                 let key = capture_key(input);
                 let missing = key != "embedded"
@@ -505,7 +507,7 @@ impl Engine {
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()));
             open(spec, target, budget)
         });
-        let mix = build_program_mix_with_factory(
+        let mix = build_program_mix(
             MixBuild {
                 pipeline: build.pipeline,
                 mux: build.mux,
@@ -517,10 +519,12 @@ impl Engine {
             },
             &self.device_registry,
             factory,
+            build.bound,
         )?;
         Ok(SessionAudio {
             legacy: None,
             mix: Some(mix),
+            mic_release: build.bound.and_then(|plan| plan.capture_owner()),
             launch: LaunchReport {
                 seq: 0,
                 kind: Some(SessionLaunch::Mix),
@@ -529,10 +533,20 @@ impl Engine {
     }
 }
 
+#[cfg(test)]
 pub(super) fn build_program_mix_with_factory(
     build: MixBuild<'_>,
     registry: &std::sync::Mutex<DeviceRegistry>,
     factory: Arc<AudioSourceFactory>,
+) -> Result<ProgramAudioMix, EngineError> {
+    build_program_mix(build, registry, factory, None)
+}
+
+fn build_program_mix(
+    build: MixBuild<'_>,
+    registry: &std::sync::Mutex<DeviceRegistry>,
+    factory: Arc<AudioSourceFactory>,
+    bound: Option<&Arc<BoundAudio>>,
 ) -> Result<ProgramAudioMix, EngineError> {
     let inputs = build
         .audio
@@ -545,7 +559,9 @@ pub(super) fn build_program_mix_with_factory(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
         build.origin,
-        &|input_id| build.recovered.contains(input_id),
+        &|input_id| {
+            build.recovered.contains(input_id) || bound.is_some_and(|plan| plan.contains(input_id))
+        },
     )?;
     if !available() {
         return Err(invalid("audio-mix-unsupported"));
@@ -599,6 +615,7 @@ pub(super) fn build_program_mix_with_factory(
         backend: build.backend,
         origin: build.origin,
         factory: &factory,
+        bound: bound.map(Arc::as_ref),
     };
     for (index, input) in inputs.iter().enumerate() {
         input_ids.push(input.input_id.clone());
@@ -689,6 +706,7 @@ pub(super) fn build_program_mix_with_factory(
         routing: Arc::default(),
         factory,
         backend: build.backend,
+        bound: bound.cloned(),
         rebinding: Arc::default(),
         fence: Arc::default(),
         #[cfg(test)]

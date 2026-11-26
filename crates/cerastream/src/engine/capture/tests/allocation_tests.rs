@@ -136,7 +136,7 @@ fn hdmi_capture_probe_produces_a_frame_without_an_encoder_pool() {
     assert!(!graph.factories().contains_key("mpph264enc"));
 
     // When the production appsink-terminated preflight actually runs.
-    let readiness = probe_capture_leg_spec(&graph, Duration::from_secs(3)).expect("probe");
+    let readiness = probe_capture_leg_spec(&graph, Duration::from_secs(3), None).expect("probe");
 
     // Then a real frame must arrive; PLAYING alone cannot satisfy readiness.
     assert_eq!(readiness, LegReadiness::Playable);
