@@ -1196,8 +1196,7 @@ async fn engine_invalid_scoped_start_consumes_only_its_id_and_preserves_the_live
     assert_eq!(stops, 0);
 }
 
-#[tokio::test]
-async fn validation_failure_keeps_its_typed_diagnosis_if_cancel_revokes_during_validation() {
+async fn cancel_during_start_validation(method: &str, codec: Option<&str>) -> Value {
     let (engine, probe, server) = setup();
     let mut a = Peer::connect(&server).await;
     let mut b = Peer::connect(&server).await;
@@ -1206,8 +1205,13 @@ async fn validation_failure_keeps_its_typed_diagnosis_if_cancel_revokes_during_v
     let (release, resume) = tokio::sync::oneshot::channel();
     *engine.start_validation_barrier.lock() = Some((entered, resume));
     let mut params = start_with(&id);
-    params["codec"] = json!("av1");
-    a.send("start", params).await;
+    if let Some(codec) = codec {
+        params["codec"] = json!(codec);
+    }
+    if method == "start-verified" {
+        params["mic_route_proofs"] = json!([]);
+    }
+    a.send(method, params).await;
     timeout(Duration::from_secs(5), observed)
         .await
         .expect("Start acquired lifecycle before validating")
@@ -1217,12 +1221,36 @@ async fn validation_failure_keeps_its_typed_diagnosis_if_cancel_revokes_during_v
     release.send(()).unwrap();
     let refused = a.next().await;
     assert_eq!(cancelled["result"]["attempt_id"], id);
+    assert_eq!(engine.inner.lock().counter, 0);
+    assert_eq!(probe.stopped.load(Ordering::SeqCst), 0);
+    refused
+}
+
+#[tokio::test]
+async fn validation_failure_keeps_its_typed_diagnosis_if_cancel_revokes_during_validation() {
+    let refused = cancel_during_start_validation("start", Some("av1")).await;
     assert_eq!(
         refused["error"]["data"]["code"],
         "cerastream.params.invalid"
     );
-    assert_eq!(engine.inner.lock().counter, 0);
-    assert_eq!(probe.stopped.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn verified_start_validation_failure_keeps_its_typed_diagnosis_after_cancel() {
+    let refused = cancel_during_start_validation("start-verified", Some("av1")).await;
+    assert_eq!(
+        refused["error"]["data"]["code"],
+        "cerastream.params.invalid"
+    );
+}
+
+#[tokio::test]
+async fn verified_start_that_validates_cannot_claim_after_cancel() {
+    let refused = cancel_during_start_validation("start-verified", None).await;
+    assert_eq!(
+        refused["error"]["data"]["code"],
+        "cerastream.state.not_owner"
+    );
 }
 
 #[tokio::test]

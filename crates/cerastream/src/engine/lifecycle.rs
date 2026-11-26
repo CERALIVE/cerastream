@@ -165,7 +165,7 @@ impl Engine {
             Some(proofs) => self.bind_mic_start(&params, proofs).await,
             None => Ok(None),
         };
-        self.inner.lock().reservations.check(&id, connection)?;
+        // Report validation errors before checking ownership again at claim.
         let binding = match binding.and_then(|binding| {
             self.validate_start_config(&params, StartOrigin::Operator, binding.as_deref())?;
             self.validate_start_encoder(&params)?;
