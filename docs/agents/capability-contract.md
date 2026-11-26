@@ -2,6 +2,19 @@
 
 ## CAPABILITY CONTRACT [PARTIAL]
 
+**Idle input meters and mix source follow (schema 0.27.0).** Gate both on
+`get-capabilities.features` from the running engine.
+`AUDIO_IDLE_INPUT_METERS_FEATURE` (`audio-idle-input-meters`) gates
+`set-meter-targets` and per-target `audio-level.input_states`. The engine
+advertises it independently of mix readiness. `AUDIO_MIX_SOURCE_FOLLOW_FEATURE`
+(`audio-mix-source-follow`) gates targeted `switch-audio` rebinding, the `source`
+and `silent-source` Start forms, and `get-audio-mix`. The engine advertises it
+with `audio-mix` only when both `audiomixer` and `volume` are available.
+`ENGINE_FEATURES` is the full catalog, not evidence of runtime support: gate on
+the engine's own `features` array, not on the package version, the schema
+version alone, or an RPC error. Installing the bindings does not update the
+engine. See [the wire contract](../adr/schema.md), schema 0.27.0.
+
 **Current lifecycle snapshot (schema 0.26.0).** Require the running engine's
 `STATUS_SNAPSHOT_FEATURE` (`status-snapshot`), then subscribe to `status` with
 `snapshot: true`. The one marked status is current lifecycle evidence, not a

@@ -31,7 +31,41 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
-## [2026.11.4] - schema 0.26.0 (unreleased)
+## [2026.11.5] - schema 0.27.0 (unreleased)
+
+- Add `set-meter-targets` and `client.setMeterTargets()` to replace the idle
+  meter target list. Each target has an `input_id`, capture `device` and
+  optional `backend`. An empty list clears the targets and leaves the single
+  `reload-config.audio.meter_device` preference in effect.
+  `audio-level.input_states` optionally reports every target's state by
+  `input_id`, even without a level reading. `inputs` still contains only
+  targets with readings, and `no_signal` is a per-target state, never a new
+  event-level `reason`.
+- Add optional `switch-audio.input_id` to rebind that running mix leg to
+  `audio_input_id`, including the reserved `silence` value. The leg keeps its
+  identity, gain, mute, delay and tracks. The reply reports the leg in
+  `active_audio_input` and its new device in `bound_device`. Omitting
+  `input_id` keeps the existing switch behavior. The bindings expose
+  `client.switchAudio()`.
+- Start's `audio.inputs[]` accepts optional `device` for the `source` leg (a
+  capture id or `embedded`) and `silent: true` for the `silent-source` leg (no
+  device lookup). Export `AUDIO_SOURCE_INPUT_ID`,
+  `AUDIO_SILENT_SOURCE_INPUT_ID` and `AUDIO_SILENCE_INPUT_ID`.
+- The Start result and streaming `status` can report `session_seq` and
+  `audio_launch` (`none`, `silence`, `single` or `mix`). On a `single` launch,
+  `audio_device` is the device or `embedded` fixed at Start, and
+  `audio_silenced` says whether the silence leg is selected. Missing fields are
+  unknown. `get-audio-mix` and `client.getAudioMix()` read the running mix's
+  `session_seq` and applied inputs; mix-state entries can now report
+  `bound_device` and running `tracks`.
+- Export `AUDIO_IDLE_INPUT_METERS_FEATURE` (`audio-idle-input-meters`) and
+  `AUDIO_MIX_SOURCE_FOLLOW_FEATURE` (`audio-mix-source-follow`). Check the
+  running engine's capabilities before using either one. Installing the
+  bindings does not update the engine.
+- Every new field on an existing payload is optional, so a 0.26.0 reader
+  ignores it and keeps the event or reply.
+
+## [2026.11.4] - schema 0.26.0 (published 2026-11-24)
 
 - Opt into one current lifecycle `status` with `subscribe-events.snapshot: true`.
   A supporting engine advertises `status-snapshot` and sends `snapshot: true`
