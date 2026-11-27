@@ -946,7 +946,9 @@ the program encoder is untouched (byte-frozen fixture). Two delivery tiers (ADR-
   end. cerastream is the offerer; the browser answers. Offer/answer + trickle ICE
   ride the **preview WebSocket** with the `webrtc-offer/answer/ice/connected/failed`
   frames (ADR-0006 §2 — the JSON-RPC `preview-session` scaffolding is retained frozen
-  but superseded). A concurrent-session cap (default 2) rejects the third with
+  but superseded). A source failure releases media demand before reporting the
+  error; a stalled WebRTC socket write cannot hold the leg open indefinitely.
+  A concurrent-session cap (default 2) rejects the third with
   `preview-error:rejected-limit`, and an unreachable peer fails typed
   (`ice_failed`/`ice_timeout`) within 30 s. **ICE is host-candidate-only — NO STUN,
   NO TURN** (ADR-0006 §5): the device and browser share a LAN, so host candidates

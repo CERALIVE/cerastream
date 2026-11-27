@@ -37,7 +37,7 @@ cargo test --all # documented fallback when nextest is unavailable
 cargo test --doc --all
 cargo test -p cerastream-ipc
 cargo clippy -p cerastream-core --features webrtc --all-targets -- -D warnings
-cargo nextest run -p cerastream-core --features webrtc --profile ci -E 'binary(webrtc_live) | binary(webrtc_ws_lifecycle) | binary(webrtc_signaling) | binary(preview_ws)'
+# WebRTC Nextest: .github/workflows/ci.yml, rust job, "webrtc feature (clippy + real-webrtcbin tests)".
 python3 -m unittest discover -s scripts/tests -v
 python3 scripts/check_loc.py check-register --base origin/main
 python3 scripts/check_loc.py gate --base origin/main

@@ -153,7 +153,7 @@ The `.deb` declares two virtual packages via fpm `--provides`:
 
 | Virtual | Source | Why |
 |---------|--------|-----|
-| `cerastream-ipc-<major>` | `PROTOCOL_VERSION` major in `crates/cerastream-ipc/src/constants.rs` (`<major>` = `2026` under CalVer) | CeraUI's `.deb` can `Depends` on the protocol major so apt refuses a cross-major IPC skew on-device (ADR-0002 §4). Derived from the single source of truth so the package name can never drift from the wire. |
+| `cerastream-ipc-1` | The `/1` major of `PROTOCOL_VERSION` (`cerastream-ipc/1`) in `crates/cerastream-ipc/src/constants.rs`, not the release CalVer | CeraUI's `.deb` can depend on the protocol major so apt refuses a cross-major IPC skew on-device (ADR-0002 §4). |
 | `cerastream-engine` | static | Board-agnostic engine role — the unit of **board extensibility**. A future per-board build (for example an RK3588 variant) `Provides: cerastream-engine` and uses `Conflicts`/`Replaces` to swap in within one arch dist. Board variation rides Debian `Provides`/`Conflicts` naming, **not** an apt `dists/` board axis. Jetson variants are DEFERRED — not currently planned. |
 
 Keep both — `cerastream-engine` is additive to the existing protocol-major virtual,

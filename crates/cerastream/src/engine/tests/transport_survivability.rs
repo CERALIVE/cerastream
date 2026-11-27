@@ -1547,6 +1547,86 @@ fn an_unattributable_error_with_healthy_egress_keeps_todays_classification() {
 // --------------------------------------------------------------------------
 
 #[test]
+fn egress_join_timeout_is_a_journal_error() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    // Only the subprocess we launch has this argv[0]; inherited env cannot select it.
+    const CHILD: &str = "cerastream-egress-join-stderr-child";
+    if std::env::args_os().next().is_some_and(|arg| arg == CHILD) {
+        let joined = join_bounded(thread::spawn(|| {}), &AtomicBool::new(true), Duration::ZERO);
+
+        let (release, blocked) = mpsc::channel::<()>();
+        let (done, completed) = mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = Arc::clone(&finished);
+        let worker = thread::spawn(move || {
+            blocked.recv().expect("release stub egress worker");
+            worker_finished.store(true, Ordering::Release);
+            done.send(()).expect("acknowledge stub completion");
+        });
+        let detached = !join_bounded(worker, &finished, Duration::ZERO);
+        // The timeout consumed the join handle; acknowledge completion before asserting.
+        release.send(()).expect("release detached worker");
+        completed.recv().expect("stub worker completed");
+        assert!(joined, "a finished worker must join");
+        assert!(
+            detached,
+            "an unfinished worker must detach at zero deadline"
+        );
+        return;
+    }
+
+    // A fresh process exercises real stderr framing without changing the shared journal flag.
+    let (_, module) = module_path!().split_once("::").expect("test module");
+    let test = format!("{module}::egress_join_timeout_is_a_journal_error");
+    for prefix in ["<3>", ""] {
+        let stderr = tempfile::NamedTempFile::new().expect("capture stderr");
+        let metadata = stderr.as_file().metadata().expect("stat stderr");
+        let mut child = Command::new(std::env::current_exe().expect("test executable"));
+        child
+            .arg0(CHILD)
+            .args(["--exact", &test, "--nocapture"])
+            .env_remove("JOURNAL_STREAM")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr.reopen().expect("open child stderr")));
+        if !prefix.is_empty() {
+            child.env(
+                "JOURNAL_STREAM",
+                format!("{}:{}", metadata.dev(), metadata.ino()),
+            );
+        }
+        let mut child = child.spawn().expect("spawn bounded join test child");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                outcome => {
+                    let killed = child.kill();
+                    let reaped = child.wait();
+                    panic!(
+                        "egress join child did not exit: {outcome:?}; kill={killed:?}; reap={reaped:?}"
+                    );
+                }
+            }
+        };
+        let diagnostic = std::fs::read_to_string(stderr.path()).expect("read child stderr");
+        assert!(status.success(), "{diagnostic}");
+        assert_eq!(
+            diagnostic,
+            format!("{prefix}egress worker did not finish within 0ns; detaching\n")
+        );
+        println!("verified stderr (prefix {prefix:?}): {diagnostic:?}");
+    }
+}
+
+#[test]
 fn a_blocked_send_during_stop_still_shuts_down_within_the_bound() {
     if !gst_ready("a_blocked_send_during_stop_still_shuts_down_within_the_bound") {
         return;
