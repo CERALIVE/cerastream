@@ -97,11 +97,16 @@ locks exact release triggers and permission ownership. Behavioral shell contract
 clean authoritative checkout reuse/replacement, complete archive budgeting, and
 least-recently-used repository inventory/eviction.
 
-`release-container-contract.py` is the one gate that parses the workflow as YAML rather
-than as text, because its properties are structural: `container:` has to be attached to
+Two contracts parse the release workflow as YAML rather than as text.
+`release-container-contract.py` checks structural properties: `container:` has to be attached to
 the build job, its image has to be resolved from `resolve-suite`'s output rather than
 written as a literal suite, both matrix arms have to stay on their native runners, the
 GLIBC gate has to name both shipped ELFs, the fpm call has to carry the libc6 floor, and
 `sign-and-publish` has to stay gated on the `publish` input. `--self-test` mutates the
-parsed document eleven ways and fails if any mutation survives. The mutation harness
-runs both gates and treats rejection by either as a pass.
+parsed document and fails if any mutation survives.
+
+`release-notes-contract.py` runs the parsed release body step with synthetic dispatch
+events. It checks optional input, preclaim ordering, byte-identical fallback, literal
+notes, and the UTF-8 size boundary. It requires Python 3.11 or newer and PyYAML,
+and runs through `workflow-cache-contract.sh`. The mutation harness runs that shell
+entry point and the container contract and treats rejection by either as a pass.
