@@ -464,7 +464,7 @@ pub(crate) fn join_bounded(
     while !finished.load(Ordering::Acquire) {
         if start.elapsed() >= deadline {
             cerastream_core::jlog!(
-                Info,
+                Error,
                 "egress worker did not finish within {deadline:?}; detaching"
             );
             return false;

@@ -67,7 +67,7 @@ test-group = "serial-integration"
 retries = 0
 
 # The synthetic-clock watchdog handles capture stalls. Keep a 10 min last-resort
-# kill for native setup/teardown hangs: over twice the 243 s constrained pass.
+# kill for native setup/teardown hangs: over twice the 277.02 s constrained pass.
 [[profile.default.overrides]]
 filter = 'binary_id(=cerastream::alsa_drift) & test(=four_hour_capture_stays_continuous_and_synchronized)'
 threads-required = "num-test-threads"

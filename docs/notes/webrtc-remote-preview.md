@@ -222,16 +222,22 @@ typed `preview-error` and its media consumer detaches. This applies to the omitt
 RK3588 live tap (`pipeline-failed`) and to idle-preview bus errors after PLAYING
 on every profile (`device-busy` or `pipeline-failed`).
 
-The failed connection gives up its media subscription and preview demand without
-waiting for the viewer to leave. Only control remains: the socket answers pings,
-honours `{"action":"webrtc-stop"}` and Close, and uses the same ping cadence and
-pong deadline as the other preview sockets to disconnect silent peers.
+The failed connection gives up its media subscription and registry entry before
+writing the typed error. If it was the last consumer, the normal idle teardown
+debounce starts even if the write is stalled. On successful delivery, only
+control remains: the socket answers pings, honours `{"action":"webrtc-stop"}`
+and Close, and uses the same ping cadence and pong deadline as the other preview
+sockets to disconnect silent peers. WebRTC signaling, heartbeat and close writes
+each have a five-second limit. If a write fails or times out, the connection
+ends rather than reusing a sink that may hold a partial frame.
 
 On a warm re-dial during the same omitted RK3588 live session, the server reads
 the leg's stored failure before replaying cached decoder state or negotiating.
 Post-PLAYING idle-preview errors are broadcast events only and are not replayed
 on a warm re-dial. `webrtc_ws_omitted_preview` covers established and
 reconnecting delivery for the omission, unsubscribe, explicit stop, and eviction.
+In-memory WebSocket tests stall the writer and check actual registry release and
+idle leg deactivation before the write returns, plus heartbeat and Close deadlines.
 
 ## Environment gating (`webrtcbin`)
 

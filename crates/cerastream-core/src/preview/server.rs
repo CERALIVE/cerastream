@@ -11,10 +11,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use futures_util::future::OptionFuture;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex as SyncMutex;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
 use tokio::sync::{broadcast, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -25,7 +25,7 @@ use super::levels::AudioLevel;
 use super::session::{LegState, PreviewTier, SessionRegistry};
 use super::teardown::{PreviewShared, PreviewTimings};
 #[cfg(feature = "webrtc")]
-use super::webrtc::ws::{parse_client_frame, ClientFrame};
+use super::webrtc::ws::{self, SessionEnd};
 use super::webrtc::{RemoteSessionManager, StunConfig};
 #[cfg(feature = "webrtc")]
 use futures_util::stream::{SplitSink, SplitStream};
@@ -35,9 +35,9 @@ use tokio_tungstenite::WebSocketStream;
 /// The split halves of one accepted preview WebSocket, threaded into the WebRTC
 /// signaling driver ([`super::webrtc::ws`], feature `webrtc`).
 #[cfg(feature = "webrtc")]
-pub(crate) type WsWrite = SplitSink<WebSocketStream<TcpStream>, Message>;
+pub(crate) type WsWrite<S> = SplitSink<WebSocketStream<S>, Message>;
 #[cfg(feature = "webrtc")]
-pub(crate) type WsRead = SplitStream<WebSocketStream<TcpStream>>;
+pub(crate) type WsRead<S> = SplitStream<WebSocketStream<S>>;
 
 /// Default fan-out buffer. A consumer that falls this far behind is lagged and
 /// silently skipped — preview tolerates dropped frames (leaky semantics).
@@ -175,7 +175,10 @@ impl PreviewServer {
         }
     }
 
-    async fn handle_conn(self: Arc<Self>, stream: TcpStream) -> Result<(), ()> {
+    async fn handle_conn<S>(self: Arc<Self>, stream: S) -> Result<(), ()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let ws = tokio_tungstenite::accept_async(stream)
             .await
             .map_err(|_| ())?;
@@ -240,32 +243,32 @@ impl PreviewServer {
         } else {
             None
         };
-        let mut seen_keyframe = false;
-        let mut level_seq = 0u64;
-
-        let (mut sent_config, mut reported) = self
-            .open_consumer(&mut write, tier, applied, activate)
-            .await;
+        let opened = self.open_consumer(tier, applied, activate).await;
 
         // WebRTC runs its own offer/answer + trickle-ICE signaling loop over this
         // same WS (ADR-0006 §2) instead of the media render loop; it shares the leg
         // activated above so its `webrtcbin` taps the one encode leg (no 2nd encode).
         #[cfg(feature = "webrtc")]
-        let mut rx = if tier == PreviewTier::Webrtc {
-            if !self
-                .serve_webrtc(&mut write, &mut read, rx, &session_id, reported)
-                .await
-            {
-                return Ok(());
+        if tier == PreviewTier::Webrtc {
+            self.serve_webrtc(&mut write, &mut read, rx, &session_id, opened.err())
+                .await;
+            return Ok(());
+        }
+
+        let (mut sent_config, mut reported) = match opened {
+            Ok(Some(cfg)) => {
+                let _ = write.send(Message::text(cfg.to_json())).await;
+                (true, false)
             }
-            // The failed viewer has only control and uses the same WS keepalive.
-            reported = true;
-            None
-        } else {
-            Some(rx)
+            Err(reason) => {
+                let _ = write.send(Message::text(reason.to_json())).await;
+                (false, true)
+            }
+            Ok(None) => (false, false),
         };
-        #[cfg(not(feature = "webrtc"))]
-        let mut rx = Some(rx);
+        let mut rx = rx;
+        let mut seen_keyframe = false;
+        let mut level_seq = 0u64;
 
         // Server-issued liveness ping: a healthy viewer is application-silent after
         // `start`, so a dead/stale peer is caught by a missed pong deadline (never
@@ -280,9 +283,9 @@ impl PreviewServer {
 
         loop {
             tokio::select! {
-                event = OptionFuture::from(rx.as_mut().map(broadcast::Receiver::recv)), if rx.is_some() => {
+                event = rx.recv() => {
                     match event {
-                        Some(Ok(ev)) => {
+                        Ok(ev) => {
                             let outgoing = self.render(
                                 &ev, tier, &mut sent_config, &mut seen_keyframe, &mut level_seq,
                             );
@@ -292,26 +295,18 @@ impl PreviewServer {
                                 }
                             }
                         }
-                        Some(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                        Some(Err(broadcast::error::RecvError::Closed)) | None => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
                 incoming = read.next() => {
                     match incoming {
                         Some(Ok(Message::Ping(p))) => {
-                            if let (PreviewTier::Webrtc, Err(_)) =
-                                (tier, write.send(Message::Pong(p)).await)
-                            {
-                                break;
-                            }
+                            let _ = write.send(Message::Pong(p)).await;
                         }
                         Some(Ok(Message::Pong(_))) => {
                             last_pong = Instant::now();
                         }
-                        #[cfg(feature = "webrtc")]
-                        Some(Ok(Message::Text(text)))
-                            if tier == PreviewTier::Webrtc
-                                && matches!(parse_client_frame(&text), ClientFrame::Stop) => break,
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                         Some(Ok(_)) => {}
                     }
@@ -338,16 +333,12 @@ impl PreviewServer {
             }
         }
 
-        if rx.is_some() {
-            self.finish_session(&session_id).await;
-        }
+        self.finish_session(&session_id).await;
         Ok(())
     }
 
-    /// Bring the leg up for a connecting consumer and open its tier: replay the
-    /// decoder init when one already exists, or report a typed activation failure.
-    /// Returns `(sent_config, reported)` — whether the tier is open, and whether a
-    /// `preview-error` has already gone out (so the init deadline stays quiet).
+    /// Bring up the leg and return any decoder init to replay or a typed source
+    /// failure. The caller decides how to release demand before reporting failure.
     ///
     /// Activation may build and start a standalone idle-preview pipeline (Todo 58)
     /// — a blocking gst operation — so it runs OFF the tokio worker and outside the
@@ -356,16 +347,12 @@ impl PreviewServer {
     /// The caller MUST have subscribed to the bus before calling this: a leg
     /// publishes its `Config` as soon as it starts producing, and `broadcast` drops
     /// anything sent before the receiver exists.
-    async fn open_consumer<S>(
+    async fn open_consumer(
         self: &Arc<Self>,
-        write: &mut S,
         tier: PreviewTier,
         applied: Option<String>,
         activate: bool,
-    ) -> (bool, bool)
-    where
-        S: SinkExt<Message> + Unpin,
-    {
+    ) -> Result<Option<CodecConfig>, PreviewSourceFailure> {
         if !activate {
             // A warm join may have missed the broadcast edge between sessions.
             // Ask the leg before replaying decoder state from the old publisher.
@@ -376,16 +363,11 @@ impl PreviewServer {
                 .flatten();
             if let Some(reason) = failure {
                 self.config_cache.lock().clear();
-                let _ = write.send(Message::text(reason.to_json())).await;
-                return (false, true);
+                return Err(reason);
             }
             // Warm rejoin: the running leg already published its config and will
             // not publish another, so replay it or this consumer is served nothing.
-            let Some(cfg) = self.config_cache.lock().take_for(tier) else {
-                return (false, false);
-            };
-            let _ = write.send(Message::text(cfg.to_json())).await;
-            return (true, false);
+            return Ok(self.config_cache.lock().take_for(tier));
         }
         self.config_cache.lock().clear();
         let leg = Arc::clone(&self.leg);
@@ -395,55 +377,61 @@ impl PreviewServer {
                 // teardown debounce) would otherwise skip activation and be served
                 // SILENCE instead of this reason — the endless "Connecting…".
                 self.shared.lock().leg_active = false;
-                let _ = write.send(Message::text(reason.to_json())).await;
-                (false, true)
+                Err(reason)
             }
             // An already-running publisher never republishes its init, so the
             // activation carries it ([`PreviewActivation::Resumed`]). Cache it too,
             // so consumers joining this same span are opened as well.
             Ok(PreviewActivation::Resumed(Some(cfg))) => {
                 self.config_cache.lock().record(&cfg);
-                if !cfg.matches_tier(tier) {
-                    return (false, false);
-                }
-                let _ = write.send(Message::text(cfg.to_json())).await;
-                (true, false)
+                Ok(cfg.matches_tier(tier).then_some(cfg))
             }
-            _ => (false, false),
+            _ => Ok(None),
         }
     }
 
-    /// Drive WebRTC media. Return true only when a failure leaves the socket
-    /// open for control, after releasing both preview demand and the receiver.
+    /// Drive WebRTC media, then release demand before any terminal socket write.
     #[cfg(feature = "webrtc")]
-    async fn serve_webrtc(
+    async fn serve_webrtc<S>(
         self: &Arc<Self>,
-        write: &mut WsWrite,
-        read: &mut WsRead,
+        write: &mut WsWrite<S>,
+        read: &mut WsRead<S>,
         mut rx: broadcast::Receiver<PreviewEvent>,
         session_id: &super::session::SessionId,
-        reported: bool,
-    ) -> bool {
-        let failure = if reported {
-            None
-        } else {
-            super::webrtc::ws::run_session(
-                write,
-                read,
-                Arc::clone(&self.remote_preview),
-                self.stun.clone(),
-                &mut rx,
-            )
-            .await
+        activation_failure: Option<PreviewSourceFailure>,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let end = match activation_failure {
+            Some(reason) => SessionEnd::SourceFailed(reason),
+            None => {
+                ws::run_session(
+                    write,
+                    read,
+                    Arc::clone(&self.remote_preview),
+                    self.stun.clone(),
+                    &mut rx,
+                )
+                .await
+            }
         };
         drop(rx);
-        // A bare close masks the typed failure as a generic client reconnect.
-        let keep_control = match failure {
-            Some(reason) => write.send(Message::text(reason.to_json())).await.is_ok(),
-            None => reported,
-        };
         self.finish_session(session_id).await;
-        keep_control
+        match end {
+            SessionEnd::SourceFailed(reason) => {
+                // A bare close masks a typed source failure as a generic reconnect.
+                if ws::write_with_deadline(write.send(Message::text(reason.to_json()))).await {
+                    ws::drive_failed_control(write, read, self.timings).await;
+                }
+            }
+            SessionEnd::NotifyAndDisconnect(message) => {
+                ws::write_with_deadline(write.send(message)).await;
+            }
+            SessionEnd::Close => {
+                ws::write_with_deadline(write.close()).await;
+            }
+            SessionEnd::Disconnected => {}
+        }
     }
 
     /// Release a connection's shared-leg session slot and, if it was the last
@@ -616,6 +604,10 @@ fn parse_start(text: &str) -> StartFrame {
         .map(str::to_owned);
     StartFrame::Start(tier, input_id)
 }
+
+#[cfg(all(test, feature = "webrtc"))]
+#[path = "tests/server_tests.rs"]
+mod webrtc_tests;
 
 #[cfg(test)]
 mod tests {
