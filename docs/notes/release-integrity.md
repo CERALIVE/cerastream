@@ -73,10 +73,13 @@ Publication requires two repository policies, both enabled on 2026-08-31:
   release tag is created.
 
 The workflow verifies both policies before mutating GitHub and refuses an existing
-draft or published release before claiming any tag. It then claims the tag with
-GitHub's create-reference API, an atomic operation that fails if the tag already
-exists, and fetches and peels it back to `source_sha`. Draft creation uses
-`gh release create --verify-tag --draft` and repeats the existing-release refusal
+draft or published release before claiming any tag. It also prepares and writes the
+release body before claiming the tag. Any failure in that step, including a size
+check or a file write failure, stops the run before it claims a tag, so a failed
+preparation cannot leave a protected tag without a release. The workflow then
+claims the tag with GitHub's create-reference API, an atomic operation that fails
+if the tag already exists, and fetches and peels it back to `source_sha`. Draft
+creation uses `gh release create --verify-tag --draft` and repeats the existing-release refusal
 immediately before upload, so a concurrent creator cannot be reused or overwritten.
 The workflow downloads the complete draft asset set and requires every file to be
 present and byte-identical to the locally built package, archive, or checksum before
@@ -103,8 +106,8 @@ When dispatching **Publish Release**, optionally set `release_notes` to Markdown
 describing what changed. Multiline notes appear verbatim above the generated
 build, provenance, package, and installation details. Omitted, empty, or
 whitespace-only notes leave the generated body unchanged. The combined body
-must fit within 120,000 UTF-8 bytes; larger bodies fail before the release tag
-is claimed. Validation runs (`publish=false`) do not require notes.
+must fit within 120,000 UTF-8 bytes. Validation runs (`publish=false`) do not
+require notes.
 
 ## Verification
 
