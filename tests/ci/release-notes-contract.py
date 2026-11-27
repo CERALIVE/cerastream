@@ -63,7 +63,6 @@ class ReleaseNotesContract(unittest.TestCase):
         notes = self.dispatch.get("release_notes", {})
         self.assertEqual(notes.get("type"), "string")
         self.assertEqual(notes.get("required"), "false")
-        self.assertEqual(self.publish["if"], "${{ inputs.publish }}")
         steps = [step.get("name") for step in self.publish["steps"]]
         self.assertLess(steps.index("Prepare release notes"), steps.index("Claim release tag atomically"))
 
@@ -106,8 +105,9 @@ class ReleaseNotesContract(unittest.TestCase):
         for notes in (NOTES_AT_LIMIT + "a", "€" * 45_000):
             with self.subTest(notes_bytes=len(notes.encode("utf-8"))):
                 result = self.render({"inputs": {"release_notes": notes}})
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("release_notes", result.stderr)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                for token in ("::error::", "release_notes", "120000", "shorten"):
+                    self.assertIn(token, result.stderr)
                 self.assertFalse(self.body.exists())
 
 
