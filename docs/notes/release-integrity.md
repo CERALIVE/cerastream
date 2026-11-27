@@ -97,10 +97,20 @@ mismatched event SHAs, wrong tag targets, missing tags, `+unknown`, wrong CalVer
 wrong binary SHAs, mutable-release policy, incomplete tag protection, and ruleset
 bypasses fail.
 
+## Maintainer release notes
+
+When dispatching **Publish Release**, optionally set `release_notes` to Markdown
+describing what changed. Multiline notes appear verbatim above the generated
+build, provenance, package, and installation details. Omitted, empty, or
+whitespace-only notes leave the generated body unchanged. The combined body
+must fit within 120,000 UTF-8 bytes; larger bodies fail before the release tag
+is claimed. Validation runs (`publish=false`) do not require notes.
+
 ## Verification
 
 ```bash
 bash tests/ci/release-integrity-contract.sh
+python3 tests/ci/release-notes-contract.py -v
 bash tests/ci/workflow-cache-contract.sh
 python3 tests/ci/release-container-contract.py --self-test
 

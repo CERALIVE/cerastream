@@ -38,6 +38,10 @@ on:
         description: "Full commit SHA approved for this release (optional)"
         required: false
         type: string
+      release_notes:
+        description: "Release notes describing what changed (optional Markdown)"
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-release-cache-serialized
@@ -565,22 +569,6 @@ jobs:
             exit 1
           fi
 
-      - name: Claim release tag atomically
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.release-source.outputs.source_sha }}
-          TAG: v${{ needs.calculate-version.outputs.version }}
-        run: |
-          set -euo pipefail
-          created_sha="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-            -f ref="refs/tags/${TAG}" -f sha="${SOURCE_SHA}" --jq '.object.sha')"
-          if [ "${created_sha}" != "${SOURCE_SHA}" ]; then
-            echo "::error::GitHub created ${TAG} at ${created_sha}, expected ${SOURCE_SHA}"
-            exit 1
-          fi
-          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
-          bash ci/check-release-integrity.sh tag "${TAG}" "${SOURCE_SHA}"
-
       - name: Prepare release notes
         env:
           VERSION: ${{ needs.calculate-version.outputs.version }}
@@ -591,7 +579,9 @@ jobs:
           RELEASE_NOTES: ${{ runner.temp }}/cerastream-release-notes.md
         run: |
           python3 - <<'PY'
+          import json
           import os
+          import sys
           from pathlib import Path
 
           version = os.environ["VERSION"]
@@ -635,8 +625,33 @@ jobs:
           sudo apt-get install -f
           ```
           """
-          Path(os.environ["RELEASE_NOTES"]).write_text(notes, encoding="utf-8")
+          # Read the event file so even large multibyte inputs stay out of process env and shell source.
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          supplied = (event.get("inputs") or {}).get("release_notes") or ""
+          if supplied.strip():
+              notes = f"{supplied}\n\n{notes}"
+          body = notes.encode("utf-8")
+          if len(body) > 120_000:
+              print("::error::Release body exceeds 120000 UTF-8 bytes; shorten release_notes", file=sys.stderr)
+              sys.exit(1)
+          Path(os.environ["RELEASE_NOTES"]).write_bytes(body)
           PY
+
+      - name: Claim release tag atomically
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.release-source.outputs.source_sha }}
+          TAG: v${{ needs.calculate-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          created_sha="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/${TAG}" -f sha="${SOURCE_SHA}" --jq '.object.sha')"
+          if [ "${created_sha}" != "${SOURCE_SHA}" ]; then
+            echo "::error::GitHub created ${TAG} at ${created_sha}, expected ${SOURCE_SHA}"
+            exit 1
+          fi
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          bash ci/check-release-integrity.sh tag "${TAG}" "${SOURCE_SHA}"
 
       - name: Create new draft GitHub Release
         env:
