@@ -106,7 +106,8 @@ class ReleaseNotesContract(unittest.TestCase):
             with self.subTest(notes_bytes=len(notes.encode("utf-8"))):
                 result = self.render({"inputs": {"release_notes": notes}})
                 self.assertEqual(result.returncode, 1, result.stderr)
-                for token in ("::error::", "release_notes", "120000", "shorten"):
+                self.assertRegex(result.stderr, r"(?<![\w+.-])120000 UTF-8 bytes\b")
+                for token in ("::error::", "release_notes", "shorten"):
                     self.assertIn(token, result.stderr)
                 self.assertFalse(self.body.exists())
 
