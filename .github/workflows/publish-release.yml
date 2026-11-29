@@ -12,8 +12,8 @@ name: Publish Release
 # userland the compiler links against follows the declared device suite.
 #
 # The .deb bundles `libgstfallbackswitch.so` from gst-plugins-rs, built natively
-# for amd64 and arm64 inside the target-suite Debian containers
-# (no distro gstreamer1.0-plugins-rs in the target suite — docs/notes/gst-plugins-packaging.md).
+# for amd64 and arm64 inside the target-suite Debian containers.
+# See docs/agents/the-release-deb-is-built-in-the-target-suite.md.
 # The suite, its GLIBC floor, and the ABI-matched gst-plugins-rs pin all come from
 # ci/cross/target-suite.env via the `resolve-suite` job below — a workflow `env:`
 # block cannot read a file, and `container:` is selected before any step runs, so a
@@ -608,8 +608,7 @@ jobs:
           ### Bundled plugin
           The `.deb` ships `libgstfallbackswitch.so` from `gst-plugins-rs`
           (`{plugin_revision}`), built natively for amd64 and arm64 inside
-          `debian:{suite}-slim` containers. Debian {suite} has no
-          `gstreamer1.0-plugins-rs`. See `docs/notes/gst-plugins-packaging.md`.
+          `debian:{suite}-slim` containers.
 
           ### Config migration
           On install, the postinst migrates a legacy `/etc/ceracoder.conf` to
