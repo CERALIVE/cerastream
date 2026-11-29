@@ -40,6 +40,7 @@ pub(super) fn transition_status_event(
         streaming: true,
         snapshot: false,
         attempt_id,
+        stop_settlement: None,
         active_input: active_encode.active_input.clone(),
         active_profile: None,
         buffering: None,

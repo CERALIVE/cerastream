@@ -98,8 +98,8 @@ describe('ADR-0002 event inventory count', () => {
 });
 
 describe('error-code inventory', () => {
-	test('twelve Tier-1 RPC error codes, each with a numeric mapping', () => {
-		expect(rpcErrorCodeSchema.options.length).toBe(12);
+	test('thirteen Tier-1 RPC error codes, each with a numeric mapping', () => {
+		expect(rpcErrorCodeSchema.options.length).toBe(13);
 		for (const code of rpcErrorCodeSchema.options) {
 			expect(typeof RPC_ERROR_NUMERIC[code]).toBe('number');
 		}

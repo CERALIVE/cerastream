@@ -11,6 +11,7 @@ use crate::error::{CaptureCause, ProcessErrorCode, ProcessErrorSource};
 use crate::messages::{
     CaptureDevice, ConfigChangePhase, EventTopic, InputMode, MediaClass, StreamState,
 };
+use crate::start_attempt::StartAttemptId;
 
 #[cfg(doc)]
 use crate::messages::REASON_TEARDOWN_TIMEOUT;
@@ -41,6 +42,20 @@ pub enum DeviceChange {
     Removed,
 }
 
+/// Terminal release evidence for an ordinary Stop that reported retirement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopSettlement {
+    pub attempt_id: StartAttemptId,
+    pub outcome: StopOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopOutcome {
+    Released,
+    Quarantined,
+}
+
 /// The inner `params` of an `event` notification — one variant per topic,
 /// internally tagged by `type` (mirrors `eventParamsSchema`). The `seq` field is
 /// assigned at publish time by the [`crate::EventBus`]; constructors below take
@@ -61,7 +76,9 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         snapshot: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        attempt_id: Option<crate::start_attempt::StartAttemptId>,
+        attempt_id: Option<StartAttemptId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_settlement: Option<StopSettlement>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_input: Option<String>,
         /// The active SRT receive profile / config the stream is running under
@@ -218,9 +235,7 @@ pub enum Event {
 }
 
 impl Event {
-    pub(crate) fn lifecycle_key(
-        &self,
-    ) -> Option<(StreamState, Option<&crate::start_attempt::StartAttemptId>)> {
+    pub(crate) fn lifecycle_key(&self) -> Option<(StreamState, Option<&StartAttemptId>)> {
         match self {
             Self::Status {
                 state, attempt_id, ..
@@ -247,6 +262,7 @@ impl Event {
             streaming,
             snapshot: false,
             attempt_id: None,
+            stop_settlement: None,
             active_input,
             active_profile: None,
             buffering: None,
@@ -276,6 +292,7 @@ impl Event {
             streaming,
             snapshot: false,
             attempt_id: None,
+            stop_settlement: None,
             active_input,
             active_profile,
             buffering: None,
@@ -304,6 +321,7 @@ impl Event {
             streaming: true,
             snapshot: false,
             attempt_id: None,
+            stop_settlement: None,
             active_input: None,
             active_profile: None,
             buffering: Some(buffering),
@@ -318,7 +336,7 @@ impl Event {
 
     /// Attach caller correlation sampled with the graph that produced the status.
     #[must_use]
-    pub fn with_attempt(mut self, id: Option<crate::start_attempt::StartAttemptId>) -> Self {
+    pub fn with_attempt(mut self, id: Option<StartAttemptId>) -> Self {
         if let Self::Status {
             attempt_id, state, ..
         } = &mut self
@@ -326,6 +344,17 @@ impl Event {
             if *state != StreamState::Idle {
                 *attempt_id = id;
             }
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_stop_settlement(mut self, settlement: Option<StopSettlement>) -> Self {
+        if let Self::Status {
+            stop_settlement, ..
+        } = &mut self
+        {
+            *stop_settlement = settlement;
         }
         self
     }

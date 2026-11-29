@@ -50,15 +50,19 @@ the engine's `LegControl` adapter returns `device-busy` during retirement.
 
 New program starts remain `AlreadyStreaming`; EDID writes remain capture-active;
 audio-backend reload persists the next-session choice without switching the active
-backend under the old owner. A stop arriving after timeout may still return the
-existing wire Idle result, but cannot clear retirement. Shutdown waits for owned
-retirement, subject to the service's existing process-stop deadline.
+backend under the old owner. For a committed scoped owner retiring through
+ordinary Stop, the bounded reply reports pending until release, and the retained
+owner publishes one matching release or quarantine receipt via
+[lifecycle status](../adr/schema.md#ordinary-stop-retirement-additive-unreleased).
+Its absence from the ordinary heartbeat is not a new lifecycle decision.
+Shutdown waits for owned retirement, subject to the service's existing
+process-stop deadline.
 
 The normal 200 ms supervision loop polls completion with `try_lock` and
 `JoinSet::try_join_next`. It performs no native destruction, join wait or preview
 build. The transaction's own bounded waiter polls the same owner while holding
 lifecycle serialization. An outstanding or failed retirement withholds watchdog
-pings even though the public stream state is Idle; successful reap restores the
+pings even if a config-change path already reports Idle; successful reap restores the
 ordinary idle health policy. Systemd remains the sole restart authority.
 
 ## Regression coverage
@@ -86,7 +90,7 @@ timeout 90s cargo nextest run -p cerastream \
 ## Deliberate limits
 
 The existing 5,000 ms teardown deadline and 65,000 ms declared transaction bound,
-failure vocabulary and normal stop ordering remain unchanged. Ordinary stop's
+config-change failure vocabulary and normal stop ordering remain unchanged. Unscoped stop's
 bounded egress join can still detach a stalled send; that separate trade-off is not
 redefined here. Config-change retirement does not use that escape, since it cannot
 honestly declare a complete release while an old worker still owns its transport.

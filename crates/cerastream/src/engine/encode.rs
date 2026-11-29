@@ -89,6 +89,7 @@ pub(crate) fn streaming_status(
         streaming: true,
         snapshot: false,
         attempt_id: None,
+        stop_settlement: None,
         active_input,
         active_profile: Some(active_profile),
         buffering: None,

@@ -3,6 +3,8 @@ use tokio::sync::oneshot;
 
 use super::*;
 
+#[path = "stop_retirement.rs"]
+mod stop_retirement;
 #[path = "status_subscription_mode.rs"]
 mod subscription_mode;
 
@@ -210,6 +212,7 @@ async fn subscribe_during_stop(scoped: bool) {
         ("idle", None),
     ]) {
         assert_status(event, state, attempt, false);
+        assert_eq!(event.get("stop_settlement"), None);
     }
     assert_eq!(
         unhydrated

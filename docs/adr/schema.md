@@ -1204,13 +1204,14 @@ Numeric JSON-RPC `code` + stable string `data.code`.
 | `cerastream.state.not_owner` | -32007 | no matching Start attempt at its decision point |
 | `cerastream.state.start_cancelled` | -32008 | matching Cancel aborted an admitted Start |
 | `cerastream.state.attempt_capacity` | -32009 | no pending Start reservations are free |
+| `cerastream.state.stop_retiring` | -32010 | ordinary Stop is waiting for its committed scoped stream to release |
 | `cerastream.device.not_found` | -32003 | `switch-input` unknown `input_id` |
 | `cerastream.audio.device_not_found` | -32006 | `switch-audio` unknown `audio_input_id` |
 | `cerastream.bitrate.out_of_range` | -32004 | bitrate outside `[min,max]` |
 | `cerastream.preview.unsupported_tier` | -32005 | preview tier not available |
 | `cerastream.internal` | -32603 | engine-internal failure |
 
-These nine are the `rpcErrorCodeSchema` enum; new members are additive only
+These codes are the `rpcErrorCodeSchema` enum; new members are additive only
 (`audio.device_not_found` was added with `switch-audio`, schema MINOR bump).
 
 #### Protocol-tier codes (reserved range, NOT in the application enum)
@@ -1387,6 +1388,38 @@ new keys and keeps the event or reply.
   covers the Start legs and `get-audio-mix`) are negotiation constants. Gate on
   the running engine's `features`.
 
+### Ordinary Stop retirement (additive, unreleased)
+
+Schema `0.28.0` adds this contract without changing the protocol major.
+
+Ordinary `stop` remains device-wide. It returns the existing `{state:"idle"}`
+result on confirmed release. If the retained release of a committed scoped
+stream is still in progress after the existing teardown wait, Stop instead
+answers `-32010` with
+`error.data: {code:"cerastream.state.stop_retiring", attempt_id}`. This is
+retriable, not success or a teardown failure. Replacement Start stays fenced.
+If a config change or internal transition already ended in Idle while its
+committed owner was still retiring, that transaction's result and status stay
+unchanged. An explicit Stop polls the same owner without another wait or
+teardown, and if the owner is still retiring, publishes scoped Stopping before
+reporting pending. A repeat Stop polls the same release without a new edge.
+Quarantine still returns `cerastream.internal`;
+legacy unscoped Stop and `cancel-start` keep their existing results and errors.
+
+Once Stop has reported pending, exactly one terminal `status` edge carries an
+optional `stop_settlement: {attempt_id, outcome}`. `outcome: "released"` is
+published with Idle after the fence clears. `outcome: "quarantined"` is published
+with Stopping while the fence remains. Stopping without this matching receipt
+does not prove quarantine. Idle still omits the top-level `attempt_id`.
+
+The existing `status-snapshot` opt-in includes the terminal receipt while it is
+current. Ordinary heartbeats do not carry or erase it; a later lifecycle owner
+replaces it, and an engine restart does not retain it. Lifecycle serialization
+records pending before the terminal edge can be published. Across sockets that
+edge can be delivered before the RPC response, so correlate by attempt and the
+subscriber's socket epoch and status sequence. Neither the protocol major nor
+subscription modes change.
+
 ### 0.26.0 — current lifecycle snapshot
 
 `status-snapshot` is runtime support for `subscribe-events.snapshot: true`,
@@ -1403,8 +1436,9 @@ report Idle. The logical scoped attempt follows Starting, Streaming and
 Stopping; Idle and unscoped snapshots omit `attempt_id`. A graph replacement
 does not report a temporary Idle while the same logical stream is recovering.
 The snapshot contains no media telemetry; absent encode, buffering or other
-telemetry stays unknown. It is not a reservation, native-release receipt or
-proof of advancing frames. Without support or a received snapshot, missing
+telemetry stays unknown. It is not a reservation or proof of advancing frames;
+only `stop_settlement` is a correlated Stop release or quarantine receipt.
+Without support or a received snapshot, missing
 status is unknown, not Idle.
 
 The snapshot's status `seq` is the cut's watermark; subsequent live status
@@ -1451,8 +1485,9 @@ decision, even if refused. A validation error encountered after confirming
 the reservation retains its original code and capture details. A request
 without `attempt_id` uses the unchanged Start decoder, including legacy
 positional params. Operator Stop remains device-wide. When it targets a scoped
-graph, it acknowledges Idle only on confirmed release; timeout or quarantine
-returns `cerastream.internal` without an Idle acknowledgement.
+graph, it acknowledges Idle only on confirmed release; see
+[ordinary Stop retirement](#ordinary-stop-retirement-additive-unreleased)
+for the pending and quarantine responses.
 
 Cancel revokes a pending reservation, marks its initial Starting operation for
 cooperative abort, or retires only its matching committed logical stream. It
@@ -1777,6 +1812,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 | Version | Change |
 |---------|--------|
+| `0.28.0` (unreleased) | Scoped ordinary Stop pending error and optional terminal `status.stop_settlement` receipt. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
 | `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |

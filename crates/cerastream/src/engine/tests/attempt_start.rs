@@ -810,11 +810,13 @@ async fn round2_stop_cannot_acknowledge_idle_before_native_release() {
     assert_eq!(closed_before_release, 0);
     assert_eq!(closed.load(Ordering::SeqCst), 1);
     assert_eq!(
-        reply["error"]["data"]["code"], "cerastream.internal",
+        reply["error"]["data"],
+        json!({"code":"cerastream.state.stop_retiring","attempt_id":id}),
         "{reply}"
     );
     assert_eq!(
-        repeated["error"]["data"]["code"], "cerastream.internal",
+        repeated["error"]["data"],
+        json!({"code":"cerastream.state.stop_retiring","attempt_id":id}),
         "{repeated}"
     );
     assert!(

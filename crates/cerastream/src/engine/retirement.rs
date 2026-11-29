@@ -1,13 +1,14 @@
 //! Program-session retirement ownership, independent of the RPC waiter's lifetime.
 
 use std::future::Future;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::{LegControl, PreviewActivation, PreviewSourceFailure};
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::Event;
+use cerastream_ipc::events::{Event, StopOutcome, StopSettlement};
 use cerastream_ipc::messages::StreamState;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
@@ -23,6 +24,7 @@ pub(super) struct SessionRetirement {
     task: JoinSet<Result<Option<AudioBackend>, RetirementFailure>>,
     failure: Option<RetirementFailure>,
     attempt: Option<Arc<AttemptOwner>>,
+    stop_pending: bool,
     restore_audio: bool,
     applied_backend: Option<AudioBackend>,
     idle_reload: Option<IdleReload>,
@@ -76,6 +78,7 @@ impl SessionRetirement {
             task: JoinSet::new(),
             failure: None,
             attempt: None,
+            stop_pending: false,
             restore_audio,
             applied_backend: None,
             idle_reload: None,
@@ -123,6 +126,17 @@ impl SessionRetirement {
 
     pub(super) fn attempt_owner(&self) -> Option<&Arc<AttemptOwner>> {
         self.attempt.as_ref()
+    }
+
+    fn take_stop_settlement(&mut self, outcome: StopOutcome) -> Option<StopSettlement> {
+        if std::mem::take(&mut self.stop_pending) {
+            self.attempt.as_ref().map(|owner| StopSettlement {
+                attempt_id: owner.id.clone(),
+                outcome,
+            })
+        } else {
+            None
+        }
     }
 
     fn poll(&mut self) -> bool {
@@ -303,9 +317,24 @@ impl Engine {
         let Some(mut inner) = self.inner.try_lock() else {
             return false;
         };
+        self.reap_session_retirement(&mut inner)
+    }
+
+    fn reap_session_retirement(&self, inner: &mut Inner) -> bool {
         match inner.retiring.as_mut() {
             Some(retiring) => {
                 if !retiring.poll() {
+                    if retiring.failure.is_some() {
+                        if let Some(settlement) =
+                            retiring.take_stop_settlement(StopOutcome::Quarantined)
+                        {
+                            self.publish_lifecycle(
+                                Event::status(StreamState::Stopping, false, None)
+                                    .with_attempt(Some(settlement.attempt_id.clone()))
+                                    .with_stop_settlement(Some(settlement)),
+                            );
+                        }
+                    }
                     if let (Some(failure), Some(reload)) =
                         (&retiring.failure, retiring.idle_reload.as_mut())
                     {
@@ -340,11 +369,15 @@ impl Engine {
                 if let Some(owner) = retiring.attempt.as_ref() {
                     *owner.settlement.lock() = Settlement::Released;
                 }
+                let settlement = retiring.take_stop_settlement(StopOutcome::Released);
                 let reload = retiring.idle_reload.take();
                 inner.retiring = None;
                 if inner.state == StreamState::Stopping {
                     inner.state = StreamState::Idle;
-                    self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
+                    self.publish_lifecycle(
+                        Event::status(StreamState::Idle, false, None)
+                            .with_stop_settlement(settlement),
+                    );
                 }
                 if let Some(IdleReload::Pending { reply, .. }) = reload {
                     let _caller = reply.send(Ok(()));
@@ -370,6 +403,74 @@ impl Engine {
         }
     }
 
+    /// The caller holds lifecycle, so supervision cannot reap between deciding
+    /// Stop is pending and arming its terminal edge on the retained owner.
+    pub(super) async fn settle_scoped_stop(
+        &self,
+        owner: &Arc<AttemptOwner>,
+        started_retirement: bool,
+    ) -> Result<(), EngineError> {
+        let committed = owner.committed.load(Ordering::Acquire);
+        // A committed owner already in retirement (including after a transition)
+        // has had its bounded wait. Keep the existing partial-Start behavior.
+        let wait = (started_retirement || !committed)
+            && self
+                .inner
+                .lock()
+                .retiring
+                .as_ref()
+                .is_some_and(|retiring| retiring.failure.is_none());
+        if wait {
+            let deadline = self.change_deadlines.lock().teardown();
+            let _outcome = self.teardown_bounded(deadline).await;
+        }
+        let mut inner = self.inner.lock();
+        self.reap_session_retirement(&mut inner);
+        let settlement = *owner.settlement.lock();
+        match settlement {
+            Settlement::Released
+                if inner.retiring.is_none()
+                    && inner.session.is_none()
+                    && inner.state == StreamState::Idle =>
+            {
+                Ok(())
+            }
+            Settlement::Retiring if committed => {
+                if inner.session.is_some()
+                    || inner.attempt_owner.is_some()
+                    || !matches!(inner.state, StreamState::Idle | StreamState::Stopping)
+                {
+                    return Err(inconsistent_stop());
+                }
+                let retiring = inner
+                    .retiring
+                    .as_mut()
+                    .filter(|retiring| {
+                        retiring.failure.is_none()
+                            && retiring
+                                .attempt_owner()
+                                .is_some_and(|current| Arc::ptr_eq(current, owner))
+                    })
+                    .ok_or_else(inconsistent_stop)?;
+                retiring.stop_pending = true;
+                if inner.state == StreamState::Idle {
+                    // Transaction Idle was not a release receipt. Explicit Stop now
+                    // projects the still-fenced owner until its release settles.
+                    inner.state = StreamState::Stopping;
+                    self.publish_lifecycle(
+                        Event::status(StreamState::Stopping, false, None)
+                            .with_attempt(Some(owner.id.clone())),
+                    );
+                }
+                Err(EngineError::StopRetiring(owner.id.clone()))
+            }
+            Settlement::Released => Err(inconsistent_stop()),
+            Settlement::Active | Settlement::Retiring | Settlement::Quarantined => {
+                owner.release_result()
+            }
+        }
+    }
+
     pub(crate) async fn teardown_bounded(&self, deadline: Duration) -> Result<(), TeardownTimeout> {
         self.teardown_until(Instant::now() + deadline).await
     }
@@ -392,6 +493,10 @@ impl Engine {
         };
         self.poll_session_retirement();
     }
+}
+
+fn inconsistent_stop() -> EngineError {
+    EngineError::Internal("Start attempt release disagrees with the current lifecycle".into())
 }
 
 pub(super) struct SessionPreviewControl {
