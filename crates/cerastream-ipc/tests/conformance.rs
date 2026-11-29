@@ -25,12 +25,15 @@ use cerastream_ipc::constants::{
     AUDIO_SILENCE_INPUT_ID, AUDIO_SILENT_SOURCE_INPUT_ID, AUDIO_SOURCE_INPUT_ID,
     PREVIEW_SOCKET_PATH, PROTOCOL_VERSION, SCHEMA_VERSION,
 };
-use cerastream_ipc::error::{CaptureCause, ProcessErrorCode, ProcessErrorSource, RpcErrorCode};
+use cerastream_ipc::error::{
+    CaptureCause, EngineError, ProcessErrorCode, ProcessErrorSource, RpcErrorCode,
+};
 use cerastream_ipc::events::{
     ActiveEncode, ActiveSourceMode, AudioInputLevel, AudioInputMeterState, CaptureState,
     CaptureStatus, CaptureSuspension, CaptureTransition, DegradedInput, DeviceChange, Event,
     EventEnvelope, FailoverRatePolicy, MeterInputState, MeterOwner, MeterSourceIdentity,
-    PreviewEncoderRealized, RetimeCounters, SuspensionKind, TransitionKind,
+    PreviewEncoderRealized, RetimeCounters, StopOutcome, StopSettlement, SuspensionKind,
+    TransitionKind,
 };
 use cerastream_ipc::messages::{
     AppliedBitrate, AudioBackendWire, AudioBackendsCaps, AudioConfig, AudioInputConfig,
@@ -66,7 +69,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn additive_schema_keeps_the_protocol_major() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.27.0");
+    assert_eq!(SCHEMA_VERSION, "0.28.0");
 }
 
 struct Emitter {
@@ -306,6 +309,7 @@ fn emit_events(e: &mut Emitter) {
             streaming: true,
             snapshot: false,
             attempt_id: None,
+            stop_settlement: None,
             active_input: Some("video0".into()),
             active_profile: Some("balanced".into()),
             buffering: None,
@@ -514,6 +518,7 @@ fn emit_capture_statuses(e: &mut Emitter) {
                 streaming: true,
                 snapshot: false,
                 attempt_id: None,
+                stop_settlement: None,
                 active_input: Some("video1".into()),
                 active_profile: None,
                 buffering: None,
@@ -876,7 +881,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_mic_routes(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 70, "fixture corpus count drifted");
+    assert_eq!(count, 73, "fixture corpus count drifted");
 }
 
 fn emit_mic_routes(e: &mut Emitter) {
@@ -952,9 +957,44 @@ fn emit_attempt_methods(e: &mut Emitter) {
         "event.status-scoped",
         json!({"group": "event", "topic": "status"}),
         &EventEnvelope::new(
-            Event::status(StreamState::Streaming, true, None).with_attempt(Some(cancel.attempt_id)),
+            Event::status(StreamState::Streaming, true, None)
+                .with_attempt(Some(cancel.attempt_id.clone())),
         ),
     );
+    let pending = EngineError::StopRetiring(cancel.attempt_id.clone());
+    e.envelope(
+        "envelope.error-stop-retiring",
+        "error",
+        &ErrorResponse::application(
+            Some(RequestId::Number(5)),
+            pending.rpc_code(),
+            pending.to_string(),
+            pending.rpc_data(),
+        ),
+    );
+    for (name, outcome, status) in [
+        (
+            "event.status-stop-released",
+            StopOutcome::Released,
+            Event::status(StreamState::Idle, false, None),
+        ),
+        (
+            "event.status-stop-quarantined-snapshot",
+            StopOutcome::Quarantined,
+            Event::status(StreamState::Stopping, false, None)
+                .with_attempt(Some(cancel.attempt_id.clone()))
+                .as_snapshot(),
+        ),
+    ] {
+        e.emit(
+            name,
+            json!({"group": "event", "topic": "status"}),
+            &EventEnvelope::new(status.with_stop_settlement(Some(StopSettlement {
+                attempt_id: cancel.attempt_id.clone(),
+                outcome,
+            }))),
+        );
+    }
     e.envelope(
         "envelope.error-not-owner",
         "error",

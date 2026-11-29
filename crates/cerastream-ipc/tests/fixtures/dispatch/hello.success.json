@@ -14,7 +14,7 @@
     "result": {
       "engine_version": "2026.6.0",
       "protocol": "cerastream-ipc/1",
-      "schema_version": "0.27.0"
+      "schema_version": "0.28.0"
     }
   }
 }

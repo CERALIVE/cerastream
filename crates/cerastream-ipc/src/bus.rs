@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
 
-use crate::events::{Event, EventEnvelope};
+use crate::events::{Event, EventEnvelope, StopSettlement};
 use crate::messages::{EventTopic, StreamState};
 use crate::start_attempt::StartAttemptId;
 
@@ -38,6 +38,7 @@ struct Inner {
 struct Lifecycle {
     state: StreamState,
     attempt: Option<StartAttemptId>,
+    stop_settlement: Option<StopSettlement>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -87,16 +88,24 @@ impl EventBus {
         *self.lifecycle() = Some(Lifecycle {
             state: StreamState::Idle,
             attempt: None,
+            stop_settlement: None,
         });
     }
 
     /// Publish a lifecycle edge. The engine calls this under its state lock.
     pub fn publish_lifecycle(&self, event: Event) -> u64 {
         let mut lifecycle = self.lifecycle();
-        if let Some((state, attempt)) = event.lifecycle_key() {
+        if let Event::Status {
+            state,
+            attempt_id,
+            stop_settlement,
+            ..
+        } = &event
+        {
             *lifecycle = Some(Lifecycle {
-                state,
-                attempt: attempt.cloned(),
+                state: *state,
+                attempt: attempt_id.clone(),
+                stop_settlement: stop_settlement.clone(),
             });
         }
         self.send(event, EventAudience::Everyone)
@@ -114,6 +123,7 @@ impl EventBus {
             let mut snapshot =
                 Event::status(current.state, current.state == StreamState::Streaming, None)
                     .with_attempt(current.attempt.clone())
+                    .with_stop_settlement(current.stop_settlement.clone())
                     .as_snapshot();
             let seq = &self.inner.seqs[topic_index(EventTopic::Status)];
             // The opted-in view reserves zero without changing legacy numbering.

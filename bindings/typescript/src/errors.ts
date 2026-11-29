@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { startAttemptIdSchema } from './start-attempt.js';
 
 /**
  * Thrown by every contract-stub function body (Task 17). The schema in this
@@ -117,6 +118,7 @@ export const rpcErrorCodeSchema = z.enum([
 	'cerastream.state.not_owner',
 	'cerastream.state.start_cancelled',
 	'cerastream.state.attempt_capacity',
+	'cerastream.state.stop_retiring',
 	'cerastream.device.not_found',
 	'cerastream.audio.device_not_found',
 	'cerastream.bitrate.out_of_range',
@@ -138,12 +140,20 @@ export const RPC_ERROR_NUMERIC: Readonly<Record<RpcErrorCode, number>> = {
 	'cerastream.state.not_owner': -32007,
 	'cerastream.state.start_cancelled': -32008,
 	'cerastream.state.attempt_capacity': -32009,
+	'cerastream.state.stop_retiring': -32010,
 	'cerastream.device.not_found': -32003,
 	'cerastream.audio.device_not_found': -32006,
 	'cerastream.bitrate.out_of_range': -32004,
 	'cerastream.preview.unsupported_tier': -32005,
 	'cerastream.internal': -32603,
 };
+
+/** Detail carried by a Stop that is still waiting for its committed owner. */
+export const stopRetiringDataSchema = z.object({
+	code: z.literal('cerastream.state.stop_retiring'),
+	attempt_id: startAttemptIdSchema,
+});
+export type StopRetiringData = z.infer<typeof stopRetiringDataSchema>;
 
 // ---- Tier 2: asynchronous runtime error-event codes ----
 // Maps 1:1 onto CeraUI's PROCESS_ERROR_CODES (the TRANSITIONAL stderr table) so

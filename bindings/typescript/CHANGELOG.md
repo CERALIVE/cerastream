@@ -31,6 +31,14 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
+## Unreleased (schema 0.28.0)
+
+- Ordinary Stop can report `cerastream.state.stop_retiring` with the committed
+  Start attempt ID rather than failing while release is still pending.
+  `status.stop_settlement` correlates terminal release or quarantine, including
+  on late subscription snapshots. `cerastream-ipc/1` and the Idle success
+  response are unchanged.
+
 ## [2026.11.6] - schema 0.27.0 (unreleased)
 
 - Add `check-mic-routes` and `client.checkMicRoutes()` to check the exact

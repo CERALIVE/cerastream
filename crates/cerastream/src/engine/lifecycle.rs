@@ -603,9 +603,7 @@ impl Engine {
             if active {
                 self.retire_scoped_stream();
             }
-            let deadline = self.change_deadlines.lock().teardown();
-            let _outcome = self.teardown_bounded(deadline).await;
-            owner.release_result()?;
+            self.settle_scoped_stop(&owner, active).await?;
             return Ok(StopResult {
                 state: StreamState::Idle,
             });

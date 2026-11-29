@@ -18,6 +18,7 @@ import { z } from 'zod';
 //                files back in its own round-trip, closing the TS → Rust direction.
 
 import { rpcErrorSchema, rpcRequestSchema, rpcResponseSchema } from '../src/envelope.js';
+import { RPC_ERROR_NUMERIC, stopRetiringDataSchema } from '../src/errors.js';
 import { cerastreamEventSchema, EVENT_TOPICS } from '../src/events.js';
 import {
 	changeConfigParamsSchema,
@@ -169,7 +170,17 @@ describe('Rust IPC fixtures conform to the TS Zod contract', () => {
 	test('manifest is well-formed and protocol-pinned', () => {
 		expect(manifest.protocol).toBe('cerastream-ipc/1');
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
-		expect(manifest.fixtures.length).toBe(70);
+		expect(manifest.fixtures.length).toBe(73);
+	});
+
+	test('pending Stop error decodes a required scoped attempt ID without becoming a success', () => {
+		const raw = loadJson('envelope.error-stop-retiring.json');
+		const { error } = rpcErrorSchema.parse(raw);
+		const data = stopRetiringDataSchema.parse(error.data);
+		expect(error.code).toBe(RPC_ERROR_NUMERIC[data.code]);
+		expect(data).toEqual(error.data);
+		expect(stopRetiringDataSchema.safeParse({ code: data.code }).success).toBe(false);
+		expect(rpcResponseSchema.safeParse(raw).success).toBe(false);
 	});
 
 	test('every fixture parses against its schema and re-encodes stably', () => {

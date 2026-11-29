@@ -19,6 +19,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::start_attempt::StartAttemptId;
+
 /// Tier-1 synchronous RPC error codes (the stable string `error.data.code`).
 ///
 /// Serializes to the dotted `cerastream.<domain>.<reason>` string — the exact
@@ -41,6 +43,8 @@ pub enum RpcErrorCode {
     StateStartCancelled,
     #[serde(rename = "cerastream.state.attempt_capacity")]
     StateAttemptCapacity,
+    #[serde(rename = "cerastream.state.stop_retiring")]
+    StateStopRetiring,
     #[serde(rename = "cerastream.device.not_found")]
     DeviceNotFound,
     #[serde(rename = "cerastream.audio.device_not_found")]
@@ -65,6 +69,7 @@ impl RpcErrorCode {
             Self::StateNotOwner => "cerastream.state.not_owner",
             Self::StateStartCancelled => "cerastream.state.start_cancelled",
             Self::StateAttemptCapacity => "cerastream.state.attempt_capacity",
+            Self::StateStopRetiring => "cerastream.state.stop_retiring",
             Self::DeviceNotFound => "cerastream.device.not_found",
             Self::AudioDeviceNotFound => "cerastream.audio.device_not_found",
             Self::BitrateOutOfRange => "cerastream.bitrate.out_of_range",
@@ -87,6 +92,7 @@ impl RpcErrorCode {
             Self::StateNotOwner => -32007,
             Self::StateStartCancelled => -32008,
             Self::StateAttemptCapacity => -32009,
+            Self::StateStopRetiring => -32010,
             Self::DeviceNotFound => -32003,
             Self::AudioDeviceNotFound => -32006,
             Self::BitrateOutOfRange => -32004,
@@ -96,7 +102,7 @@ impl RpcErrorCode {
     }
 
     /// The Tier-1 codes, in schema.md order (count-assertion source).
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::ProtocolUnsupportedVersion,
         Self::ParamsInvalid,
         Self::StateNotStreaming,
@@ -104,6 +110,7 @@ impl RpcErrorCode {
         Self::StateNotOwner,
         Self::StateStartCancelled,
         Self::StateAttemptCapacity,
+        Self::StateStopRetiring,
         Self::DeviceNotFound,
         Self::AudioDeviceNotFound,
         Self::BitrateOutOfRange,
@@ -280,6 +287,8 @@ pub enum EngineError {
     StartCancelled,
     #[error("no Start attempt reservations available")]
     AttemptCapacity,
+    #[error("Stop is waiting for the committed stream to release")]
+    StopRetiring(StartAttemptId),
     /// A request parameter has no realizable graph mapping (unsupported
     /// resolution/framerate, unknown pipeline id, or a codec the platform cannot
     /// encode — e.g. Generic + H.265). Maps to `cerastream.params.invalid`.
@@ -324,6 +333,7 @@ impl EngineError {
             Self::NotOwner => RpcErrorCode::StateNotOwner,
             Self::StartCancelled => RpcErrorCode::StateStartCancelled,
             Self::AttemptCapacity => RpcErrorCode::StateAttemptCapacity,
+            Self::StopRetiring(_) => RpcErrorCode::StateStopRetiring,
             Self::ParamsInvalid(_) => RpcErrorCode::ParamsInvalid,
             Self::CaptureUnavailable { .. } => RpcErrorCode::ParamsInvalid,
             Self::DeviceNotFound(_) => RpcErrorCode::DeviceNotFound,
@@ -344,6 +354,7 @@ impl EngineError {
             Self::AudioBackendReloadSuperseded => {
                 Some(json!({ "reason": "audio-backend-reload-superseded" }))
             }
+            Self::StopRetiring(attempt_id) => Some(json!({ "attempt_id": attempt_id })),
             Self::NotStreaming
             | Self::AlreadyStreaming
             | Self::NotOwner

@@ -20,6 +20,13 @@ import {
 
 const seq = z.number().int().nonnegative();
 
+/** Terminal evidence for an ordinary Stop that reported retirement. */
+export const stopSettlementSchema = z.object({
+	attempt_id: startAttemptIdSchema,
+	outcome: z.enum(['released', 'quarantined']),
+});
+export type StopSettlement = z.infer<typeof stopSettlementSchema>;
+
 /**
  * The engine's RESOLVED runtime encode state (0.4.0, additive), reported on the
  * `status` event as `active_encode`. Engine = reporter of record: this is the
@@ -91,6 +98,7 @@ export const statusEventSchema = z.object({
 	state: streamStateSchema,
 	streaming: z.boolean(),
 	attempt_id: startAttemptIdSchema.optional(),
+	stop_settlement: stopSettlementSchema.optional(),
 	active_input: z.string().optional(),
 	active_profile: z.string().optional(),
 	buffering: z.boolean().optional(),
