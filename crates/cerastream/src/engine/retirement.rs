@@ -508,17 +508,22 @@ impl Engine {
     /// production and either accepted payload or bounded reconnect progress.
     #[must_use]
     pub fn watchdog_healthy(&self) -> bool {
-        self.watchdog_healthy_at(self.now_ms())
+        self.watchdog_healthy_with_clock(|| self.now_ms())
     }
 
+    #[cfg(test)]
     pub(crate) fn watchdog_healthy_at(&self, now: u64) -> bool {
+        self.watchdog_healthy_with_clock(|| now)
+    }
+
+    fn watchdog_healthy_with_clock(&self, now_ms: impl FnOnce() -> u64) -> bool {
         let inner = self.inner.lock();
         if inner.retiring.is_some() {
             return false;
         }
         match &inner.session {
             None => true,
-            Some(s) => s.watchdog_healthy_at(now),
+            Some(s) => s.watchdog_healthy_at(now_ms()),
         }
     }
 

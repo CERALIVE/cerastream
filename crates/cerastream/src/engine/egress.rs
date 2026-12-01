@@ -65,11 +65,32 @@ pub(crate) struct EgressCtx {
     pub(crate) inner: Arc<Mutex<Inner>>,
     pub(crate) bus: Option<EventBus>,
     pub(crate) origin: Instant,
+    #[cfg(test)]
+    pub(crate) clock: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl EgressCtx {
     pub(crate) fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock.load(Ordering::Relaxed);
+        }
         self.origin.elapsed().as_millis() as u64
+    }
+
+    /// Record positive transport acceptance at completion, not at write entry.
+    pub(super) fn send_media(
+        &self,
+        transport: &dyn Transport,
+        liveness: &FrameLiveness,
+        payload: &[u8],
+    ) -> bool {
+        if transport.send(payload).is_ok_and(|accepted| accepted > 0) {
+            liveness.record(self.now_ms());
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn publish(&self, event: Event) {
@@ -181,6 +202,8 @@ impl Engine {
             inner: Arc::clone(&self.inner),
             bus: self.bus.get().cloned(),
             origin: self.origin,
+            #[cfg(test)]
+            clock: None,
         }
     }
 }
@@ -199,8 +222,19 @@ pub(crate) struct EgressWorker {
 }
 
 impl EgressWorker {
-    pub(crate) fn record_sent(&self, now_ms: u64, resume_pending: &mut bool) {
-        self.liveness.record(now_ms);
+    pub(super) fn send_ring_chunk(&self, payload: &[u8]) -> EgressOutcome {
+        egress_chunk(
+            payload,
+            self.spool.as_deref(),
+            &self.reconnect_request,
+            || {
+                self.ctx
+                    .send_media(self.transport.as_ref(), &self.liveness, payload)
+            },
+        )
+    }
+
+    pub(super) fn on_ring_sent(&self, resume_pending: &mut bool) {
         self.handles.down.store(false, Ordering::Release);
         if std::mem::take(resume_pending) {
             self.ctx.publish_resumed_status(&self.handles.ring);
@@ -407,19 +441,13 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         if pending.discontinuous {
             mark_chunk_discontinuous(&mut buf);
         }
-        let outcome = egress_chunk(
-            &buf,
-            worker.transport.as_ref(),
-            worker.spool.as_deref(),
-            &worker.reconnect_request,
-        );
-        match outcome {
+        match worker.send_ring_chunk(&buf) {
             EgressOutcome::Sent => {
                 worker.handles.ring.commit_sent(pending.seq);
                 log.note_up(now_ms);
                 blocked = false;
                 // §9.3 — a handshake alone never announces resumed delivery.
-                worker.record_sent(now_ms, &mut resume_pending);
+                worker.on_ring_sent(&mut resume_pending);
             }
             // Absorbed by the disk spool behind the ring: the chunk left the
             // ring's responsibility, but nothing was delivered — so no liveness,

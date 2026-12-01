@@ -13,10 +13,10 @@ const SRT_TIMEOUT: i32 = 16;
 const SRT_UNAUTHORIZED: i32 = 1401;
 
 #[derive(Default)]
-struct Manager {
-    clock: AtomicU64,
+pub(super) struct Manager {
+    pub(super) clock: Arc<AtomicU64>,
     schedule: Mutex<WatchdogSchedule>,
-    received: Mutex<Vec<u64>>,
+    pub(super) received: Mutex<Vec<u64>>,
 }
 
 impl Notifier for Manager {
@@ -32,7 +32,7 @@ impl Manager {
         self.clock.load(Ordering::Relaxed)
     }
 
-    fn tick(&self, engine: &Engine, now: u64) {
+    pub(super) fn tick(&self, engine: &Engine, now: u64) {
         self.clock.store(now, Ordering::Relaxed);
         let eligible = engine.watchdog_healthy_at(now);
         if self.schedule.lock().should_attempt(
@@ -50,7 +50,7 @@ fn fail_send(h: &Harness, now: u64) {
     h.ring.push(&ts_chunk(7), now);
     h.link.set_up(false);
     assert_eq!(
-        egress_chunk(&ts_chunk(7), h.link.as_ref(), None, &h.reconnect_request),
+        h.worker().send_ring_chunk(&ts_chunk(7)),
         EgressOutcome::Failed
     );
 }
@@ -59,21 +59,18 @@ fn fail_send(h: &Harness, now: u64) {
 fn watchdog_does_not_end_a_producing_stream_during_bounded_receiver_retries() {
     gst::init().expect("host GStreamer initialization");
     let mut h = Harness::new(true, None, None);
-    let worker = EgressWorker {
-        ctx: h.engine.egress_ctx(),
-        ..h.worker()
-    };
     let manager = Arc::new(Manager::default());
+    let mut ctx = h.engine.egress_ctx();
+    ctx.clock = Some(Arc::clone(&manager.clock));
+    let worker = EgressWorker { ctx, ..h.worker() };
     let mut resume_pending = false;
     let payload = ts_chunk(7);
     h.link.connect_reason.store(SRT_TIMEOUT, Ordering::Relaxed);
     for now in (0..=22_400).step_by(200) {
         h.ring.push(&payload, now);
-        assert_eq!(
-            egress_chunk(&payload, h.link.as_ref(), None, &h.reconnect_request),
-            EgressOutcome::Sent
-        );
-        worker.record_sent(now, &mut resume_pending);
+        manager.clock.store(now, Ordering::Relaxed);
+        assert_eq!(worker.send_ring_chunk(&payload), EgressOutcome::Sent);
+        worker.on_ring_sent(&mut resume_pending);
         manager.tick(&h.engine, now);
     }
     let accepted_before_cut = h.link.sent_len();
@@ -144,12 +141,10 @@ fn watchdog_does_not_end_a_producing_stream_during_bounded_receiver_retries() {
         "handshake is not resumed delivery"
     );
 
-    assert_eq!(
-        egress_chunk(&payload, h.link.as_ref(), None, &h.reconnect_request),
-        EgressOutcome::Sent
-    );
+    manager.clock.store(recovered_at, Ordering::Relaxed);
+    assert_eq!(worker.send_ring_chunk(&payload), EgressOutcome::Sent);
     resume_pending = true;
-    worker.record_sent(recovered_at, &mut resume_pending);
+    worker.on_ring_sent(&mut resume_pending);
     assert_eq!(h.link.sent_len(), accepted_before_cut + 1);
     assert!(matches!(
         h.drain_events().as_slice(),

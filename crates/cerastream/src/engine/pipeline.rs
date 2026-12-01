@@ -252,9 +252,9 @@ impl EgressOutcome {
 /// by any of the three.
 pub(crate) fn egress_chunk(
     chunk: &[u8],
-    transport: &dyn Transport,
     spool: Option<&DiskSpool>,
     reconnect_request: &AtomicBool,
+    send: impl FnOnce() -> bool,
 ) -> EgressOutcome {
     if let Some(s) = spool {
         if s.is_engaged() {
@@ -270,14 +270,13 @@ pub(crate) fn egress_chunk(
             }
         }
     }
-    if let Err(e) = transport.send(chunk) {
+    if !send() {
         reconnect_request.store(true, Ordering::Release);
         if let Some(s) = spool {
             s.set_engaged(true);
             let _ = s.try_spool(chunk);
             return EgressOutcome::Absorbed;
         }
-        let _ = e;
         return EgressOutcome::Failed;
     }
     EgressOutcome::Sent

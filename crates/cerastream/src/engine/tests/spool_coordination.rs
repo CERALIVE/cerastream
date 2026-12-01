@@ -172,7 +172,7 @@ fn uplink_loss_buffers_then_drains_fifo_and_resumes_live() {
     let chunks: Vec<Vec<u8>> = (0..50u8).map(ts_chunk).collect();
     for c in &chunks {
         assert!(
-            egress_chunk(c, &transport, Some(&spool), &rr).disposed(),
+            egress_chunk(c, Some(&spool), &rr, || transport.send(c).is_ok()).disposed(),
             "the pipeline stays alive (Ok) while every link is down"
         );
     }
@@ -213,7 +213,10 @@ fn uplink_loss_buffers_then_drains_fifo_and_resumes_live() {
     }
 
     assert!(
-        egress_chunk(&chunks[0], &transport, Some(&spool), &rr).disposed(),
+        egress_chunk(&chunks[0], Some(&spool), &rr, || transport
+            .send(&chunks[0])
+            .is_ok())
+        .disposed(),
         "post-drain egress is live again"
     );
     assert_eq!(
@@ -239,7 +242,7 @@ fn full_spool_drops_oldest_and_producer_never_blocks() {
     for i in 0..n {
         let chunk = vec![(i & 0xff) as u8; 1024];
         assert!(
-            egress_chunk(&chunk, &transport, Some(&spool), &rr).disposed(),
+            egress_chunk(&chunk, Some(&spool), &rr, || transport.send(&chunk).is_ok()).disposed(),
             "the producer returns immediately under overflow (never blocks)"
         );
     }
@@ -317,7 +320,10 @@ fn low_space_drops_incoming_producer_never_blocks_drain_continues() {
     let rr = AtomicBool::new(false);
 
     for _ in 0..5 {
-        assert!(egress_chunk(&vec![1u8; 256], &transport, Some(&spool), &rr).disposed());
+        let chunk = [1u8; 256];
+        assert!(
+            egress_chunk(&chunk, Some(&spool), &rr, || transport.send(&chunk).is_ok()).disposed()
+        );
     }
     let staged = spool.spooled_bytes();
     assert!(staged > 0);
@@ -327,8 +333,9 @@ fn low_space_drops_incoming_producer_never_blocks_drain_continues() {
 
     let start = Instant::now();
     for _ in 0..5 {
+        let chunk = [9u8; 256];
         assert!(
-            egress_chunk(&vec![9u8; 256], &transport, Some(&spool), &rr).disposed(),
+            egress_chunk(&chunk, Some(&spool), &rr, || transport.send(&chunk).is_ok()).disposed(),
             "the producer never blocks on low-space (drops incoming)"
         );
     }
@@ -350,11 +357,8 @@ fn low_space_drops_incoming_producer_never_blocks_drain_continues() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// Watchdog distinction. The appsink keeps flowing while every link is down (the
-// chunk is disposed of, so the pipeline never dies), but under ADR-0009 §7 that
-// is NOT by itself a frame-liveness tick: only a real successful `transport.send`
-// records one. Frames arriving keep the watchdog alive; a true frame stall — or a
-// link that never comes back — lets liveness lapse and withholds the ping.
+// Compare a manually advanced liveness clock with buffering alone. The production
+// watchdog and replay accounting are exercised by the transport survivability tests.
 #[test]
 fn buffering_keeps_watchdog_alive_only_encode_death_withholds() {
     let dir = temp_dir("watchdog");
@@ -364,8 +368,9 @@ fn buffering_keeps_watchdog_alive_only_encode_death_withholds() {
     let liveness = FrameLiveness::new(DEFAULT_STALL_MS, 0);
 
     for i in 0..20u64 {
+        let chunk = ts_chunk(i as u8);
         assert!(
-            egress_chunk(&ts_chunk(i as u8), &transport, Some(&spool), &rr).disposed(),
+            egress_chunk(&chunk, Some(&spool), &rr, || transport.send(&chunk).is_ok()).disposed(),
             "buffering keeps the appsink flowing (Ok)"
         );
         liveness.record((i + 1) * 100);
@@ -384,8 +389,9 @@ fn buffering_keeps_watchdog_alive_only_encode_death_withholds() {
     // was, so the stall window keeps running — this is the zombie's fuel line cut.
     let retained_before = liveness.count();
     for i in 20..40u64 {
+        let chunk = ts_chunk(i as u8);
         assert!(
-            egress_chunk(&ts_chunk(i as u8), &transport, Some(&spool), &rr).disposed(),
+            egress_chunk(&chunk, Some(&spool), &rr, || transport.send(&chunk).is_ok()).disposed(),
             "buffering keeps the appsink flowing (Ok)"
         );
     }

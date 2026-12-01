@@ -55,6 +55,9 @@ mod skip_to_live;
 #[path = "watchdog_reconnect.rs"]
 mod watchdog_reconnect;
 
+#[path = "watchdog_disk_replay.rs"]
+mod watchdog_disk_replay;
+
 // --------------------------------------------------------------------------
 // Test doubles
 // --------------------------------------------------------------------------
@@ -72,6 +75,7 @@ struct LinkTransport {
     rtt_ms: Mutex<f64>,
     connect_reason: AtomicI32,
     on_start: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_send: Mutex<Option<Box<dyn FnMut() -> bool + Send>>>,
     feedback_active: AtomicBool,
     feedback_counter: AtomicU64,
 }
@@ -88,6 +92,7 @@ impl LinkTransport {
             rtt_ms: Mutex::new(5.0),
             connect_reason: AtomicI32::new(-1),
             on_start: Mutex::new(None),
+            on_send: Mutex::new(None),
             feedback_active: AtomicBool::new(false),
             feedback_counter: AtomicU64::new(0),
         }
@@ -138,7 +143,13 @@ impl Transport for LinkTransport {
         if let Some(block) = block {
             thread::sleep(block);
         }
-        if self.up.load(Ordering::Acquire) {
+        if self.up.load(Ordering::Acquire)
+            && self
+                .on_send
+                .lock()
+                .as_mut()
+                .is_none_or(|before_send| before_send())
+        {
             self.sent.lock().push(payload.to_vec());
             Ok(payload.len())
         } else {
@@ -305,6 +316,7 @@ impl Harness {
                 inner: Arc::clone(&self.engine.inner),
                 bus: None,
                 origin: session.origin,
+                clock: None,
             },
         }
     }
@@ -1116,7 +1128,8 @@ fn dead_during_detector_backoff_still_reconnects() {
 fn a_send_failure_with_no_spool_retains_the_chunk_and_asks_for_a_reconnect() {
     let transport = LinkTransport::new(false);
     let request = AtomicBool::new(false);
-    let outcome = egress_chunk(&ts_chunk(0), &transport, None, &request);
+    let chunk = ts_chunk(0);
+    let outcome = egress_chunk(&chunk, None, &request, || transport.send(&chunk).is_ok());
     assert_eq!(outcome, EgressOutcome::Failed);
     assert!(!outcome.disposed(), "the ring keeps it for replay");
     assert!(request.load(Ordering::Acquire), "a reconnect was requested");
@@ -1128,7 +1141,10 @@ fn a_send_failure_with_a_spool_absorbs_the_chunk_behind_the_ring() {
     let spool = open_spool(dir.clone(), 1 << 20);
     let transport = LinkTransport::new(false);
     let request = AtomicBool::new(false);
-    let outcome = egress_chunk(&ts_chunk(0), &transport, Some(&spool), &request);
+    let chunk = ts_chunk(0);
+    let outcome = egress_chunk(&chunk, Some(&spool), &request, || {
+        transport.send(&chunk).is_ok()
+    });
     assert_eq!(outcome, EgressOutcome::Absorbed);
     assert!(outcome.disposed(), "the disk owns it now");
     assert!(spool.is_engaged());
@@ -1140,8 +1156,9 @@ fn a_send_failure_with_a_spool_absorbs_the_chunk_behind_the_ring() {
 fn a_healthy_send_is_the_only_outcome_that_counts_as_liveness() {
     let transport = LinkTransport::new(true);
     let request = AtomicBool::new(false);
+    let chunk = ts_chunk(0);
     assert_eq!(
-        egress_chunk(&ts_chunk(0), &transport, None, &request),
+        egress_chunk(&chunk, None, &request, || transport.send(&chunk).is_ok()),
         EgressOutcome::Sent
     );
     assert!(!request.load(Ordering::Acquire));
