@@ -82,7 +82,7 @@ pub(crate) fn drain_step(
     slice: Option<Duration>,
     ring: Option<&Arc<super::catchup::CatchUpRing>>,
 ) -> bool {
-    let (transport, spool, mut first_packet, generation) = {
+    let (transport, liveness, spool, mut first_packet, generation) = {
         let inner = ctx.inner.lock();
         let Some(session) = inner.session.as_ref() else {
             return false;
@@ -95,6 +95,7 @@ pub(crate) fn drain_step(
         };
         (
             Arc::clone(&session.transport),
+            Arc::clone(&session.liveness),
             spool,
             session.drain_first_packet,
             inner.counter,
@@ -113,7 +114,7 @@ pub(crate) fn drain_step(
                     mark_chunk_discontinuous(&mut chunk);
                     first_packet = false;
                 }
-                if transport.send(&chunk).is_err() {
+                if !ctx.send_media(transport.as_ref(), &liveness, &chunk) {
                     result = DrainBatch::SendFailed;
                     break;
                 }

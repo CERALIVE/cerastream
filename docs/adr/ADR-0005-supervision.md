@@ -27,11 +27,22 @@ re-issues `subscribe-events`. It **must never respawn** the engine process — t
 re-introduce a dual-restart race where both CeraUI and systemd attempt to bring up the
 engine simultaneously.
 
-The watchdog ping (`WATCHDOG=1`) is **gated on frame liveness** while streaming (the
-zombie-encode detector in `crates/cerastream-core/src/liveness.rs`). When frame
-production stalls mid-stream, the ping is withheld; systemd kills and respawns the
-process after `WatchdogSec=90`. The engine is always healthy while idle (no stream
-running), so idle periods never trigger a watchdog kill.
+For a live session, `WATCHDOG=1` requires recent program output at the appsink-to-ring
+boundary and either recent accepted transport sends or bounded reconnect progress.
+Production and accepted sends are separate evidence; buffering and a handshake alone
+do not record a send. The startup grace for the first output is still finite. Idle is
+healthy unless a session retirement is outstanding.
+
+The egress worker publishes the scheduled retry deadline (plus a 3 s handoff margin)
+or, before starting potentially blocking transport work, a 30 s supervision deadline.
+The latter is not a new socket timeout: it covers the attempt as a whole, including
+retiring the old socket and resolving addresses. Polling an unchanged backoff does
+not renew it. A usable socket gets one 3 s handoff to the first accepted send, and
+further handshakes without an accepted send cannot extend that handoff. Stalled
+production, expired worker progress, and terminal reconnect all withhold pings.
+Systemd restarts the engine once `WatchdogSec=90` elapses from the last accepted ping.
+Retirement invalidates reconnect progress as it cancels the pending handshake;
+an outstanding retirement is never eligible based on the old stream.
 
 The run loop observes watchdog eligibility on every supervision tick. Attempts made
 while unhealthy retain the configured cadence so a stalled stream cannot flood the
@@ -41,51 +52,46 @@ makes the engine healthy by removing the session, but does not otherwise wake a
 cadence anchored to the last withheld attempt. Waiting for that cadence can let
 systemd's unchanged deadline expire while the process is already idle.
 
-### Part 2 — in-process reconnect on transport send failure (robustness pass, 2026-06-19)
+### Part 2: in-process reconnect on transport send failure
 
 **Before:** when the appsink callback's `tx.send()` returned `Err`, the engine returned
 `FlowError::Error` and waited for the watchdog/systemd path. This meant a transient
 transport blip (e.g. a brief network interruption) always required a full process restart
 and a new systemd-managed startup sequence.
 
-**After:** `tx.send()` `Err` raises a non-blocking `Arc<AtomicBool>` reconnect request
-(Release store) in addition to returning `FlowError::Error`. The `run` loop drains it
-each tick via `Engine::reconnect_tick()`, which advances one episode through the existing
-`ReconnectController` (`cerastream-transport::reconnect`) by **at most one attempt per
-tick**:
+**Current:** the appsink pushes into the ring even when the receiver is unreachable
+([ADR-0009](ADR-0009-transport-survivability.md)). A failed send or the egress backlog
+detector raises a non-blocking reconnect request. The session's exclusive egress
+worker drains it via `reconnect_step`, which advances one `ReconnectController`
+episode by **at most one attempt per poll**:
 
 1. Exponential backoff, carried as a *deadline* in `ReconnectSchedule` — the tick returns
    immediately until it comes due
-2. `transport.stop()`
-3. `transport.start(cfg)`
+2. Recheck the original socket when the backlog detector triggered the episode.
+3. If needed, call `transport.reconnect(cfg, cancel)` to replace it.
 
-On `ReconnectOutcome::Reconnected`, `FrameLiveness` is re-armed so the watchdog gets a
-fresh stall window and the resumed flow is not immediately killed.
+On `ReconnectOutcome::Reconnected`, the same session resumes sending. Only an
+accepted payload re-arms egress `FrameLiveness` and announces resumed delivery.
+If retirement wins before socket publication, the candidate closes and no live
+reconnect outcome is published. If the socket was already usable, the retiring
+worker may use it for the final flush without writing back live state.
+See [session retirement](../notes/session-retirement.md#retiring-during-reconnect).
 
-On `Exhausted` or `Permanent` (after the `with_defaults()` 10-attempt window), the
-engine publishes a terminal `Event::Error { SrtConnectionLost }` and leaves liveness
-stalled, deferring to the watchdog/systemd restart backstop.
+On `Permanent` (an explicit rejection) or `Exhausted` (after the unchanged
+`with_defaults()` 10-attempt window), the engine publishes one terminal
+`Event::Error { SrtConnectionLost }`, stops sending and retrying, and immediately
+becomes ineligible for watchdog notifications. It does not exit directly; systemd
+restarts it idle when the remaining watchdog time elapses.
 
-**Concurrency constraint:** `reconnect_tick` must **never block the supervision thread**,
-and must not hold `inner` while working (watchdog pings and IPC calls take `inner`). It
-snapshots `{transport Arc, cfg clone, episode, liveness Arc}` under a short lock, drops
-it, runs at most one connect attempt, then re-acquires briefly to write the advanced
-episode back. `ReconnectEpisode` (the controller + its schedule, which are always advanced
-together) derives `Copy`, making the copy-out/advance/copy-back clean.
-
-Releasing `inner` is necessary but **not sufficient**: the loop that pets the watchdog and
-observes SIGTERM is the *same single thread* that calls `reconnect_tick`, so a blocking
-backoff starves both regardless of who holds the lock. The bounded window's cumulative
-backoff is ~181 s (1+2+4+8+16+30×5) — past `WatchdogSec=90` **and** past the default 90 s
-`TimeoutStopSec`. Sleeping it out inside one call therefore made systemd SIGABRT the
-engine mid-window with no `WATCHDOG withheld` diagnostic (the ping branch was never
-reached) and no `SrtConnectionLost` event, and degraded `systemctl stop` from 0.5 s into a
-90 s stop-sigterm timeout ending in SIGKILL. `ReconnectSchedule` exists to make that
-structurally impossible; `drive_reconnect` retains the blocking form for the pure
-conformance tests only.
+**Concurrency constraint:** `reconnect_step` publishes progress under a short `inner`
+lock, then dials on the egress worker without that lock. The supervision thread never
+performs transport work and expires stale progress independently. The cumulative
+backoff is 181 s (1+2+4+8+16+30×5), plus connect time; the schedule must remain a
+deadline, never a blocking sleep. `drive_reconnect` retains the blocking form for
+pure conformance tests only.
 
 **No infinite loop:** after an episode exhausts, the controller is in `Failed` state.
-`reconnect_tick` short-circuits on `state() == Failed`, so a re-raised flag cannot reset
+`reconnect_step` short-circuits on `state() == Failed`, so a re-raised flag cannot reset
 the bounded window. The 10-attempt cap is the existing `with_defaults()` window; no new
 cap was invented.
 
@@ -107,13 +113,8 @@ cap was invented.
   > addition to returning `FlowError::Error`"*); this Consequences bullet was never
   > reconciled with it.
   >
-  > [ADR-0009](ADR-0009-transport-survivability.md) is the change that makes the
-  > claim true for the shipped default, and it has **landed**: survivability is now
-  > unconditional (the appsink no longer returns `FlowError::Error` for a transport
-  > fault — it only pushes onto a bounded RAM catch-up ring) and egress liveness is
-  > recorded only on a successful `transport.send()`. ADR-0009 binds none of this
-  > ADR's four constraints below — it re-arms liveness on the first successful send
-  > after `Reconnected`, which is a strictly stronger reading of the last one.
+  > [ADR-0009](ADR-0009-transport-survivability.md) subsequently made this true for
+  > the shipped default. The store-and-forward spool remains optional.
 - The watchdog/systemd path remains the backstop for persistent failures. The two layers
   are complementary, not competing.
 - The reconnect logic is testable without GStreamer: `ReconnectArm` is a borrow-struct
@@ -121,11 +122,8 @@ cap was invented.
 
 **Negative / costs (accepted)**
 
-- `reconnect_tick` adds a tick-level check to the `run` loop. The check is a single
-  atomic load when no reconnect is pending — negligible cost.
-- The backoff must stay a deadline, never a sleep, on the supervision thread — and the
-  `inner` lock must not be held while it is pending. Both are load-bearing; violating
-  either starves the watchdog ping.
+- The supervision loop reads reconnect progress, but never drives it or holds
+  `inner` across transport I/O.
 
 ## Constraints this ADR binds on downstream work
 
@@ -145,12 +143,5 @@ cap was invented.
   > this constraint easier to hold, not harder.
 - **The 10-attempt cap is the `with_defaults()` window.** Do not add a separate cap or
   reset the controller on a re-raised flag after exhaustion.
-- **Liveness re-arm is required on `Reconnected`.** Without it, the watchdog kills the
-  process immediately after a successful reconnect (the stall window started at the
-  original `tx.send()` failure and has not been reset).
-
-  > **Read strictly (ADR-0009 §7/§9.5): the re-arm is the first genuinely successful
-  > `transport.send()` after the reconnect, not the connect itself.** That still
-  > satisfies this constraint — the stall window is reset before it can expire on a
-  > link that actually came back — while refusing to buy a watchdog window for a
-  > socket that connected and immediately failed again.
+- **Egress liveness re-arms only on accepted media.** A connection without an
+  accepted payload cannot repeatedly renew watchdog eligibility (ADR-0009 §7).

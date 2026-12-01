@@ -476,6 +476,7 @@ impl Engine {
             transport,
             transport_cfg,
             reconnect: ReconnectEpisode::default(),
+            reconnect_watchdog: Default::default(),
             reconnect_request,
             egress,
             egress_thread: None,

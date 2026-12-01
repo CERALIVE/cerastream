@@ -267,7 +267,7 @@ impl Engine {
         mut session: Session,
         restore_audio: bool,
     ) {
-        session.egress.reconnect_cancel.cancel();
+        session.cancel_reconnect();
         self.install_release(inner, restore_audio, move || {
             if !session.teardown_retained() {
                 return Err(Unreleased::Session {
@@ -504,18 +504,26 @@ impl Engine {
     }
 
     /// Whether the unit is healthy for a WATCHDOG=1 ping: idle is healthy only after
-    /// outstanding session retirement completes; streaming is healthy only while
-    /// frames advance (the zombie-encode gate, ADR-0005).
+    /// outstanding session retirement completes; streaming requires program
+    /// production and either accepted payload or bounded reconnect progress.
     #[must_use]
     pub fn watchdog_healthy(&self) -> bool {
-        let now = self.now_ms();
+        self.watchdog_healthy_with_clock(|| self.now_ms())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watchdog_healthy_at(&self, now: u64) -> bool {
+        self.watchdog_healthy_with_clock(|| now)
+    }
+
+    fn watchdog_healthy_with_clock(&self, now_ms: impl FnOnce() -> u64) -> bool {
         let inner = self.inner.lock();
         if inner.retiring.is_some() {
             return false;
         }
         match &inner.session {
             None => true,
-            Some(s) => s.liveness.advancing_at(now),
+            Some(s) => s.watchdog_healthy_at(now_ms()),
         }
     }
 

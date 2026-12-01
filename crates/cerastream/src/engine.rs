@@ -133,6 +133,7 @@ mod rate_adapt;
 #[cfg(test)]
 #[path = "engine/tests/rate_adapt.rs"]
 mod rate_adapt_tests;
+mod reconnect_watchdog;
 mod reload;
 mod reporting;
 #[cfg(test)]
@@ -379,8 +380,9 @@ pub(crate) struct Session {
     /// reconnect can re-`start` the SAME transport without a config round-trip.
     transport_cfg: TransportConfig,
     /// In-process reconnect policy (ported backoff + bounded attempt window),
-    /// driven by the supervision loop when `reconnect_request` is raised.
+    /// driven by the exclusive egress worker when `reconnect_request` is raised.
     reconnect: ReconnectEpisode,
+    reconnect_watchdog: reconnect_watchdog::ReconnectWatchdog,
     /// Raised (non-blocking) by the egress worker on a send failure or by the
     /// `SRTO_SNDDATA` detector; drained by the SAME worker (ADR-0009 §7.2).
     reconnect_request: Arc<AtomicBool>,
@@ -544,6 +546,7 @@ impl Session {
             transport,
             transport_cfg: TransportConfig::loopback(9000),
             reconnect: ReconnectEpisode::default(),
+            reconnect_watchdog: Default::default(),
             reconnect_request: Arc::new(AtomicBool::new(false)),
             egress: egress::EgressHandles::for_session(2_000, 6_000_000),
             egress_thread: None,

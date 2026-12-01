@@ -41,28 +41,16 @@ Environment=ALSA_CONFIG_UCM2=/usr/share/cerastream/mic-ucm
 ExecStart=/usr/bin/cerastream run --config /etc/cerastream.toml
 
 # systemd is the SOLE process-restart authority (ADR-0005). cerastream's in-process
-# SRT reconnect absorbs transient link blips WITHOUT exiting; only a permanent failure
-# exits non-zero and hands authority here. A watchdog timeout (below) also counts as a
-# failure for Restart=on-failure.
+# SRT reconnect absorbs transient link blips without exiting. A terminal reconnect
+# withholds watchdog pings; the resulting timeout counts as a failure here.
 Restart=on-failure
 RestartSec=5
 
-# Hardware-style watchdog: cerastream pets WATCHDOG=1 on its supervision loop, gated on
-# frame-production liveness (the zombie-encode detector ported from
-# ceracoder/src/gst/frame_liveness.c). If the process hangs or frame production stalls,
-# the ping is withheld, systemd kills the process (Result=watchdog) and Restart=
-# respawns it (boot-parity CHECK 3).
-#
-# 90s = the 30s per-attempt backoff cap + headroom, matching ceracoder.service. The ping
-# cadence is capped to WatchdogSec/2 at runtime.
-#
-# NOTE: this does NOT cover the reconnect window as a whole — the bounded 10-attempt
-# window sums to ~181s, which deliberately outlives WatchdogSec. That is fine ONLY
-# because reconnect is tick-driven (ADR-0005): the supervision loop keeps petting the
-# watchdog and answering SIGTERM between attempts, so the ping reflects frame liveness
-# rather than whether a reconnect happens to be in flight. A reconnect that never
-# restores egress still (correctly) lets liveness lapse and hands over to the restart
-# backstop below.
+# An active stream must produce media and either send it or show progress
+# through a bounded reconnect. The independent egress worker can use all ten
+# attempts even though the total backoff (~181s) exceeds WatchdogSec. Stalled
+# production, expired worker progress, and terminal reconnect withhold pings
+# (ADR-0005). The restart deadline runs from the last accepted notification.
 WatchdogSec=90
 
 # KillMode=process, NOT mixed: the stop signal goes to the main process and to

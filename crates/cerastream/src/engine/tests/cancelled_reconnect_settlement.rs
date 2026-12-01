@@ -8,7 +8,7 @@ async fn cancelled_reconnect_stays_held_until_stop_is_recorded_as_released() {
         cancelled: Notify::new(),
         candidate_closed: AtomicUsize::new(0),
     });
-    let (engine, server, mut operator, id, _) =
+    let (engine, server, mut operator, id, egress) =
         start_disconnected(connector.clone(), 0, &[0x47; 188]).await;
     let mut reader = Peer::connect(&server).await;
 
@@ -21,6 +21,11 @@ async fn cancelled_reconnect_stays_held_until_stop_is_recorded_as_released() {
     timeout(Duration::from_secs(5), connector.entered.notified())
         .await
         .expect("egress did not enter reconnect");
+    // Move only the health sample past the no-send grace; the real connector
+    // is still at its cancellation checkpoint, not advancing wall time.
+    let during_dial = engine.egress_ctx().now_ms() + 6_000;
+    egress.ring.push(&[0x47; 188], during_dial);
+    assert!(engine.watchdog_healthy_at(during_dial));
     let stop = operator.call("stop", Value::Null).await;
     assert_eq!(
         stop["error"]["data"],
@@ -30,6 +35,7 @@ async fn cancelled_reconnect_stays_held_until_stop_is_recorded_as_released() {
     timeout(Duration::from_secs(5), connector.cancelled.notified())
         .await
         .expect("Stop did not cancel the in-flight reconnect");
+    assert!(!engine.watchdog_healthy_at(during_dial));
     let retiring = reader
         .call("stop-settlement", json!({"attempt_id": id}))
         .await;
@@ -50,5 +56,9 @@ async fn cancelled_reconnect_stays_held_until_stop_is_recorded_as_released() {
         settled["result"],
         json!({"attempt_id": id, "outcome": "released", "state": "idle", "held": false}),
         "{settled}"
+    );
+    assert!(
+        engine.watchdog_healthy_at(during_dial),
+        "settled Idle can notify"
     );
 }
