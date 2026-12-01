@@ -88,9 +88,13 @@ impl Peer {
     }
 
     async fn next(&mut self) -> Value {
+        self.next_with_timeout(Duration::from_secs(5)).await
+    }
+
+    async fn next_with_timeout(&mut self, budget: Duration) -> Value {
         let mut line = String::new();
         assert_ne!(
-            timeout(Duration::from_secs(5), self.read.read_line(&mut line))
+            timeout(budget, self.read.read_line(&mut line))
                 .await
                 .expect("control response")
                 .unwrap(),

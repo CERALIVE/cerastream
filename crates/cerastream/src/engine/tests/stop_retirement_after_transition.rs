@@ -2,7 +2,7 @@ use cerastream_ipc::events::TransitionKind;
 
 use super::*;
 
-async fn change_config_timeout(quarantine: bool) -> PendingStop {
+pub(super) async fn change_config_timeout(quarantine: bool) -> PendingStop {
     let mut pending = PendingStop::hold(quarantine).await;
     let mut config_events = Peer::connect(&pending.server).await;
     subscribe(&mut config_events, json!({"topics":["config-change"]})).await;

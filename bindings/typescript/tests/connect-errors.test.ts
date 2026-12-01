@@ -1,5 +1,7 @@
 import { afterAll, describe, expect, test } from 'bun:test';
+import { once } from 'node:events';
 import { existsSync, linkSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,7 +14,12 @@ import { join } from 'node:path';
 // The mock is a hand-rolled Bun.listen unix server, mirroring transport-reconnect.
 
 import { connect } from '../src/client.js';
-import { CerastreamConnectionError, CerastreamRpcError } from '../src/errors.js';
+import { MAX_LINE_BYTES } from '../src/constants.js';
+import {
+	CerastreamConnectionError,
+	CerastreamRpcError,
+	CerastreamTimeoutError,
+} from '../src/errors.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'cerastream-connect-err-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 1 }));
@@ -60,7 +67,8 @@ describe('connect classifies control-socket failures with a machine-readable cod
 
 	test('handshake-reject — an engine that refuses `hello` surfaces a typed RPC code', async () => {
 		const path = join(tmp, 'handshake-reject.sock');
-		const server = startRejectingEngine(path);
+		const closed = Promise.withResolvers<void>();
+		const server = startRejectingEngine(path, closed.resolve);
 
 		try {
 			const err = await expectRejection(connect({ socketPath: path }));
@@ -69,19 +77,71 @@ describe('connect classifies control-socket failures with a machine-readable cod
 			const rpc = err as CerastreamRpcError;
 			expect(rpc.code).toBe(-32000);
 			expect(rpc.dataCode).toBe('cerastream.protocol.unsupported_version');
+			await closed.promise;
 		} finally {
 			server.stop(true);
+		}
+	});
+
+	test('a timed-out Hello closes the socket that the engine accepted', async () => {
+		const path = join(tmp, 'handshake-timeout.sock');
+		const closed = Promise.withResolvers<void>();
+		const server = Bun.listen<undefined>({
+			unix: path,
+			socket: {
+				data() {},
+				close: () => closed.resolve(),
+			},
+		});
+		try {
+			await expect(connect({ socketPath: path, requestTimeoutMs: 100 })).rejects.toBeInstanceOf(
+				CerastreamTimeoutError,
+			);
+			await closed.promise;
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	test('fatal Hello framing preserves the framing error and gives the peer EOF', async () => {
+		const path = join(tmp, 'handshake-framing.sock');
+		const eof = Promise.withResolvers<void>();
+		let peer: Socket | undefined;
+		const server = createServer({ allowHalfOpen: true }, (socket) => {
+			peer = socket;
+			socket.once('end', () => eof.resolve());
+			socket.once('data', () => socket.write(`${'x'.repeat(MAX_LINE_BYTES + 1)}\n`));
+		});
+		const listening = once(server, 'listening');
+		server.listen(path);
+		try {
+			await listening;
+			const error = await expectRejection(connect({ socketPath: path, requestTimeoutMs: 1000 }));
+			if (!(error instanceof CerastreamConnectionError)) throw error;
+			expect(error.code).toBe('lost');
+			expect(error.cause).toBeInstanceOf(Error);
+			expect(error.cause).toHaveProperty('message', expect.stringContaining('framing cap'));
+			await Promise.race([
+				eof.promise,
+				once(server, 'close', { signal: AbortSignal.timeout(1000) }).catch(() => {
+					throw new Error('peer did not receive EOF after the fatal Hello frame');
+				}),
+			]);
+		} finally {
+			peer?.destroy();
+			server.close();
 		}
 	});
 });
 
 // A mock engine that accepts the connection but answers `hello` with a JSON-RPC
 // error — the protocol-version-mismatch handshake rejection.
-function startRejectingEngine(path: string) {
+function startRejectingEngine(path: string, onClose: () => void) {
 	return Bun.listen<undefined>({
 		unix: path,
 		socket: {
 			open() {},
+			close: onClose,
 			data(socket, chunk) {
 				for (const line of chunk.toString('utf8').split('\n')) {
 					if (line.length === 0) continue;

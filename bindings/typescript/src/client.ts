@@ -80,6 +80,12 @@ import {
 	type PrepareStartResult,
 	prepareStartResultSchema,
 } from './start-attempt.js';
+import {
+	type StopSettlementParams,
+	type StopSettlementResult,
+	stopSettlementParamsSchema,
+	stopSettlementResultSchema,
+} from './stop-settlement.js';
 import { LineSocket } from './transport.js';
 
 /** Options for {@link connect}. All optional — `connect({})` is valid. */
@@ -135,6 +141,8 @@ export interface CerastreamClient {
 
 	/** Cancel only this attempt. Success does not imply that the device is Idle. */
 	cancelStart(params: CancelStart): Promise<CancelStart>;
+	/** Read the attempt and current Start fence. Gate on `STOP_SETTLEMENT_FEATURE`. */
+	stopSettlement(params: StopSettlementParams): Promise<StopSettlementResult>;
 
 	/**
 	 * Stop the streaming pipeline. Idempotent. Stops the pipeline, NOT the OS process.
@@ -325,7 +333,12 @@ class ClientImpl implements CerastreamClient {
 
 	async init(): Promise<void> {
 		await this.openSocket();
-		this.hello = await this.handshake();
+		try {
+			this.hello = await this.handshake();
+		} catch (error) {
+			await this.close();
+			throw error;
+		}
 	}
 
 	private async openSocket(): Promise<void> {
@@ -420,6 +433,20 @@ class ClientImpl implements CerastreamClient {
 		if (result.attempt_id !== parsed.attempt_id) {
 			throw new CerastreamConnectionError(
 				'Cancel reply did not echo the attempt ID',
+				undefined,
+				'lost',
+			);
+		}
+		return result;
+	}
+	async stopSettlement(params: StopSettlementParams): Promise<StopSettlementResult> {
+		const parsed = stopSettlementParamsSchema.parse(params);
+		const result = stopSettlementResultSchema.parse(
+			await this.rawRequest('stop-settlement', parsed),
+		);
+		if (result.attempt_id !== parsed.attempt_id) {
+			throw new CerastreamConnectionError(
+				'Stop settlement reply did not echo the attempt ID',
 				undefined,
 				'lost',
 			);

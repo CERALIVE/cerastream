@@ -8,12 +8,15 @@ use crate::engine::change_policy::ChangeDeadlines;
 
 use super::*;
 
+#[path = "cancelled_reconnect_settlement.rs"]
+mod cancelled_reconnect_settlement;
 #[path = "retained_stop_tail.rs"]
 mod retained_stop_tail;
 
 struct HeldConnector {
     starts: AtomicUsize,
     entered: Notify,
+    cancelled: Notify,
     candidate_closed: AtomicUsize,
 }
 
@@ -34,6 +37,7 @@ impl Transport for HeldConnector {
         let result = cancel.wait(Duration::from_secs(3));
         self.candidate_closed.fetch_add(1, Ordering::SeqCst);
         assert_eq!(result, Err(TransportError::ReconnectCancelled));
+        self.cancelled.notify_one();
         result
     }
 
@@ -93,6 +97,7 @@ async fn ordinary_stop_releases_without_waiting_for_a_held_reconnect() {
     let connector = Arc::new(HeldConnector {
         starts: AtomicUsize::new(0),
         entered: Notify::new(),
+        cancelled: Notify::new(),
         candidate_closed: AtomicUsize::new(0),
     });
     let (_engine, _server, mut operator, _, egress) =

@@ -219,6 +219,9 @@ pub struct HelloResult {
     pub schema_version: String,
     /// cerastream CalVer build string.
     pub engine_version: String,
+    /// Identity of this engine process; absent on older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<uuid::Uuid>,
 }
 
 // ---- config sub-schemas (canonical; reused by `start`) ----

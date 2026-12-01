@@ -343,7 +343,14 @@ async fn render(case: &Case) -> String {
     let fixture = match outcome {
         Ok(dispatch) => {
             let result = match dispatch {
-                Dispatch::Reply(v) | Dispatch::Handshake(v) => v,
+                Dispatch::Reply(v) => v,
+                Dispatch::Handshake(mut v) => {
+                    let id: uuid::Uuid = serde_json::from_value(v["instance_id"].clone()).unwrap();
+                    assert_eq!(id.get_version_num(), 4);
+                    // Keep wire shape and UUID validity under test, not the random value.
+                    v["instance_id"] = json!("f40cf49d-8284-4fab-b1b5-91e11b77432b");
+                    v
+                }
                 Dispatch::Subscribe { result, .. } => result,
             };
             let response = Response::new(id, result);

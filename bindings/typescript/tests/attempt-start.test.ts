@@ -110,6 +110,65 @@ test('cancelStart keeps an old engine refusal and never falls back to Stop', asy
 	);
 });
 
+test('stopSettlement queries the requested attempt without a same-socket Start', async () => {
+	await withServer(
+		(request) => {
+			if (request.method === 'hello') return hello(true);
+			expect(request.method).toBe('stop-settlement');
+			expect(request.params).toEqual({ attempt_id: attemptId });
+			return {
+				result: {
+					attempt_id: attemptId,
+					outcome: 'released',
+					state: 'streaming',
+					held: true,
+				},
+			};
+		},
+		async (path) => {
+			const client = await connect({ socketPath: path, requestTimeoutMs: 1000 });
+			try {
+				expect(client.hello.instance_id).toBeUndefined();
+				expect(await client.stopSettlement({ attempt_id: attemptId })).toEqual({
+					attempt_id: attemptId,
+					outcome: 'released',
+					state: 'streaming',
+					held: true,
+				});
+			} finally {
+				await client.close();
+			}
+		},
+	);
+});
+
+test('stopSettlement refuses a final outcome for the wrong attempt', async () => {
+	const unrelated = 'f40cf49d-8284-4fab-b1b5-91e11b77432b';
+	await withServer(
+		(request) =>
+			request.method === 'hello'
+				? hello(true)
+				: {
+						result: {
+							attempt_id: unrelated,
+							outcome: 'released',
+							state: 'idle',
+							held: false,
+						},
+					},
+		async (path) => {
+			const client = await connect({ socketPath: path, requestTimeoutMs: 1000 });
+			try {
+				await expect(client.stopSettlement({ attempt_id: attemptId })).rejects.toMatchObject({
+					code: 'lost',
+				});
+			} finally {
+				await client.close();
+			}
+		},
+	);
+});
+
 test('a legacy scoped engine cannot turn verified microphone recovery into an ordinary Start', async () => {
 	const attempts: string[] = [];
 	const proof = `mic-report-v1:${'a'.repeat(64)}`;

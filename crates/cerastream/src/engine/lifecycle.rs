@@ -57,11 +57,17 @@ fn record_operator_start(inner: &mut Inner, params: &StartParams) {
     inner.rate_adapt_restore_pending = false;
 }
 
-fn check_vacant(inner: &Inner) -> Result<(), EngineError> {
-    if inner.session.is_some() || inner.retiring.is_some() || inner.state != StreamState::Idle {
-        return Err(EngineError::AlreadyStreaming);
+impl Inner {
+    pub(super) fn start_fenced(&self) -> bool {
+        self.session.is_some() || self.retiring.is_some() || self.state != StreamState::Idle
     }
-    Ok(())
+
+    fn check_vacant(&self) -> Result<(), EngineError> {
+        if self.start_fenced() {
+            return Err(EngineError::AlreadyStreaming);
+        }
+        Ok(())
+    }
 }
 
 fn start_degradation_reason(cause: Option<CaptureCause>) -> &'static str {
@@ -181,7 +187,7 @@ impl Engine {
             let mut inner = self.inner.lock();
             inner.reservations.check(&id, connection)?;
             inner.reservations.consume(&id);
-            check_vacant(&inner)?;
+            inner.check_vacant()?;
             let owner = AttemptOwner::new(id, connection);
             inner.attempt_owner = Some(Arc::clone(&owner));
             inner.state = StreamState::Starting;
@@ -211,7 +217,7 @@ impl Engine {
 
     fn claim_start(&self, params: &StartParams, origin: StartOrigin) -> Result<(), EngineError> {
         let mut inner = self.inner.lock();
-        check_vacant(&inner)?;
+        inner.check_vacant()?;
         self.validate_start_encoder(params)?;
         inner.state = StreamState::Starting;
         if origin == StartOrigin::Operator {
