@@ -31,6 +31,15 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
+## [Unreleased] - schema 0.29.0
+
+- `hello` reports an optional process UUID (`instance_id`). Engines advertising
+  `stop-settlement` support `client.stopSettlement()` on a separate connection
+  while Stop is pending. The reply correlates the Start attempt and reports
+  the current Start fence (`held`) separately from the attempt's outcome.
+- A failed or timed-out initial `hello`, including a fatal framing error,
+  closes the opened socket without replacing the original connection error.
+
 ## [2026.11.7] - schema 0.28.0 (unreleased)
 
 - Ordinary Stop can report `cerastream.state.stop_retiring` with the committed

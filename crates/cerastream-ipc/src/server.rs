@@ -115,6 +115,7 @@ impl IpcServer {
     /// Build a server around an engine implementation and an explicit handshake config.
     #[must_use]
     pub fn new(engine: Arc<dyn EngineControl>, handshake: HandshakeConfig) -> Self {
+        crate::instance_id();
         Self {
             engine,
             bus: EventBus::new(),

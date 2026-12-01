@@ -63,6 +63,16 @@ pub trait EngineControl: Send + Sync + 'static {
         Err(EngineError::NotOwner)
     }
 
+    /// Read an attempt and the current program ownership without lifecycle admission.
+    fn stop_settlement(
+        &self,
+        _params: crate::stop_settlement::StopSettlementParams,
+    ) -> Result<crate::stop_settlement::StopSettlementResult, EngineError> {
+        Err(EngineError::Internal(
+            "stop-settlement is not supported by this engine".into(),
+        ))
+    }
+
     /// Change a running mix's gain, mute and delay; refused until mixing is supported.
     async fn set_audio_mix(
         &self,

@@ -12,7 +12,7 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.28.0";
+pub const SCHEMA_VERSION: &str = "0.29.0";
 
 /// Reserved mix limits; runtime support must be negotiated separately.
 pub const AUDIO_MIX_MAX_INPUTS: u8 = 4;
@@ -142,6 +142,8 @@ pub const AUDIO_IDLE_INPUT_METERS_FEATURE: &str = "audio-idle-input-meters";
 pub const AUDIO_MIX_SOURCE_FOLLOW_FEATURE: &str = "audio-mix-source-follow";
 /// A runtime can observe qualified microphone reports before Start.
 pub const MIC_ROUTE_CHECK_FEATURE: &str = "mic-route-check";
+/// Read an attempt's Stop settlement and the current program ownership.
+pub const STOP_SETTLEMENT_FEATURE: &str = "stop-settlement";
 
 /// Reserved `switch-audio.audio_input_id` that binds the addressed leg to silence.
 pub const AUDIO_SILENCE_INPUT_ID: &str = "silence";
@@ -159,7 +161,7 @@ pub const AUDIO_SILENT_SOURCE_INPUT_ID: &str = "silent-source";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 15] = [
+pub const ENGINE_FEATURES: [&str; 16] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
@@ -175,6 +177,7 @@ pub const ENGINE_FEATURES: [&str; 15] = [
     AUDIO_IDLE_INPUT_METERS_FEATURE,
     AUDIO_MIX_SOURCE_FOLLOW_FEATURE,
     MIC_ROUTE_CHECK_FEATURE,
+    STOP_SETTLEMENT_FEATURE,
 ];
 
 #[cfg(test)]

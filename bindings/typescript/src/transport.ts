@@ -110,14 +110,9 @@ export class LineSocket {
 	}
 
 	private fail(err: Error): void {
-		this.fireClose(err);
-		try {
-			this.socket?.end();
-		} catch {
-			// already gone
-		}
-		this.socket = undefined;
-		this.closed = true;
+		const onClose = this.handlers?.onClose;
+		this.close();
+		onClose?.(err);
 	}
 
 	private fireClose(err?: Error): void {

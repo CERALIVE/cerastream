@@ -29,6 +29,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
 thiserror = { workspace = true }
 tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
 # Boxed-future async trait: makes `EngineControl` dyn-safe (`Arc<dyn EngineControl>`)
 # and Send across spawned tasks — neither holds with native AFIT on stable.
 async-trait = "0.1"

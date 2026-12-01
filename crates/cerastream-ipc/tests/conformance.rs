@@ -61,6 +61,9 @@ use cerastream_ipc::session_switch::{
 use cerastream_ipc::start_attempt::{
     AttemptStartResult, CancelStart, PrepareStartResult, StartRequest,
 };
+use cerastream_ipc::stop_settlement::{
+    StopSettlementOutcome, StopSettlementParams, StopSettlementResult,
+};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bindings/typescript/fixtures/ipc")
@@ -69,7 +72,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn additive_schema_keeps_the_protocol_major() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.28.0");
+    assert_eq!(SCHEMA_VERSION, "0.29.0");
 }
 
 struct Emitter {
@@ -570,6 +573,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             protocol: PROTOCOL_VERSION.into(),
             schema_version: SCHEMA_VERSION.into(),
             engine_version: "2026.6.0".into(),
+            instance_id: Some("f40cf49d-8284-4fab-b1b5-91e11b77432b".parse().unwrap()),
         },
     );
 
@@ -881,7 +885,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_mic_routes(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 73, "fixture corpus count drifted");
+    assert_eq!(count, 79, "fixture corpus count drifted");
 }
 
 fn emit_mic_routes(e: &mut Emitter) {
@@ -933,6 +937,31 @@ fn emit_attempt_methods(e: &mut Emitter) {
     let cancel = CancelStart { attempt_id: id };
     e.method_params("cancel-start", &cancel);
     e.method_result("cancel-start", &cancel);
+    e.method_params(
+        "stop-settlement",
+        &StopSettlementParams {
+            attempt_id: cancel.attempt_id.clone(),
+        },
+    );
+    use StopSettlementOutcome::{Held, Quarantined, Released, Retiring, Unknown};
+    for (name, outcome, state, held) in [
+        ("held", Held, StreamState::Streaming, true),
+        ("retiring", Retiring, StreamState::Idle, true),
+        ("released", Released, StreamState::Streaming, true),
+        ("quarantined", Quarantined, StreamState::Stopping, true),
+        ("unknown", Unknown, StreamState::Idle, false),
+    ] {
+        e.emit(
+            &format!("stop-settlement.{name}-result"),
+            json!({"group": "method-result", "method": "stop-settlement"}),
+            &StopSettlementResult {
+                attempt_id: cancel.attempt_id.clone(),
+                outcome,
+                state,
+                held,
+            },
+        );
+    }
     e.emit(
         "start.scoped-params",
         json!({"group": "method-params", "method": "start"}),

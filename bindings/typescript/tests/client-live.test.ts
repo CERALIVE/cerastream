@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Subprocess } from 'bun';
+import { z } from 'zod';
 
 // Live-engine integration: the TS client drives a REAL Rust control server over
 // the wire — handshake, subscribe, start → set-bitrate → switch-input → stop —
@@ -32,6 +33,15 @@ function resolveEngine(): string | undefined {
 	return candidates.find((p) => existsSync(p));
 }
 
+function spawnEngine(binary: string, ipcDir: string): Subprocess {
+	return Bun.spawn([binary], {
+		env: { ...process.env, CERASTREAM_IPC_DIR: ipcDir },
+		stdin: 'ignore',
+		stdout: 'ignore',
+		stderr: 'ignore',
+	});
+}
+
 async function waitForSocket(path: string, timeoutMs: number): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
@@ -53,11 +63,8 @@ run('client drives the live engine', () => {
 
 	beforeAll(async () => {
 		ipcDir = mkdtempSync(join(tmpdir(), 'cerastream-live-'));
-		proc = Bun.spawn([engine as string], {
-			env: { ...process.env, CERASTREAM_IPC_DIR: ipcDir },
-			stdout: 'ignore',
-			stderr: 'ignore',
-		});
+		if (!engine) throw new Error('live test engine was not found');
+		proc = spawnEngine(engine, ipcDir);
 		const sock = join(ipcDir, 'control.sock');
 		await waitForSocket(sock, 10_000);
 		client = await connect({
@@ -79,6 +86,34 @@ run('client drives the live engine', () => {
 		expect(typeof client.hello.engine_version).toBe('string');
 		expect(typeof client.hello.schema_version).toBe('string');
 	});
+
+	test('hello identifies the server process, not the connection or socket path', async () => {
+		if (!engine) throw new Error('live test engine was not found');
+		const id = z.uuidv4().parse(client.hello.instance_id);
+		const sameProcess = await connect({ socketPath: join(ipcDir, 'control.sock') });
+		try {
+			expect(sameProcess.hello.instance_id).toBe(id);
+		} finally {
+			await sameProcess.close();
+		}
+
+		const otherDir = mkdtempSync(join(tmpdir(), 'cerastream-live-'));
+		const otherProcess = spawnEngine(engine, otherDir);
+		try {
+			const socketPath = join(otherDir, 'control.sock');
+			await waitForSocket(socketPath, 10_000);
+			const other = await connect({ socketPath });
+			try {
+				expect(z.uuidv4().parse(other.hello.instance_id)).not.toBe(id);
+			} finally {
+				await other.close();
+			}
+		} finally {
+			otherProcess.kill();
+			await otherProcess.exited;
+			rmSync(otherDir, { recursive: true, force: true });
+		}
+	}, 15_000);
 
 	test('get-capabilities round-trips the additive capability response', async () => {
 		const capabilities = await client.getCapabilities();
