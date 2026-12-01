@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
+use super::apply::OfferFailure;
 use super::ice::{IceCandidate, IceConnState, StunConfig, WebrtcConsumer};
 use super::session::{RemoteSessionManager, ICE_FAILURE_TIMEOUT_MS};
 use super::signaling::{PreviewFailureReason, SignalingAction, SignalingInput};
@@ -49,7 +50,7 @@ pub(in crate::preview) enum SessionEnd {
 /// A `webrtcbin` signal marshalled off its glib thread into the async loop.
 enum FromBin {
     NegotiationNeeded,
-    Offer(String),
+    Offer(Result<String, OfferFailure>),
     LocalIce(IceCandidate),
     IceState(IceConnState),
 }
@@ -140,7 +141,11 @@ where
                     FromBin::NegotiationNeeded => {
                         request_offer(&consumer, &bin_tx, &mut offer_requested);
                     }
-                    FromBin::Offer(sdp) => {
+                    FromBin::Offer(Err(_)) => {
+                        let _ = step(&manager, session_id, SignalingInput::IceFailed);
+                        break signaling_failed(session_id, PreviewFailureReason::IceFailed);
+                    }
+                    FromBin::Offer(Ok(sdp)) => {
                         for action in step(&manager, session_id, SignalingInput::LocalOffer(sdp)) {
                             if let SignalingAction::SendOffer(sdp) = action {
                                 if !write_with_deadline(write.send(Message::text(offer_frame(session_id, &sdp)))).await {
@@ -298,8 +303,8 @@ fn request_offer(
     }
     *offer_requested = true;
     let offer_tx = bin_tx.clone();
-    consumer.create_offer(move |sdp| {
-        let _ = offer_tx.send(FromBin::Offer(sdp));
+    consumer.create_offer(move |offer| {
+        let _ = offer_tx.send(FromBin::Offer(offer));
     });
 }
 

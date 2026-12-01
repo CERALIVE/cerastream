@@ -19,14 +19,21 @@ controls, and scope limits: [`idle-preview-cleanup.md`](../notes/idle-preview-cl
 **WebRTC callback ownership (C2).** `preview/webrtc/ice.rs::WebrtcConsumer`
 retains all three signal-handler IDs and its current offer promise. `detach(self)`
 uses the same `Drop` cleanup as implicit drop: disconnect handlers, interrupt/drop
-the promise, then pipeline NULL. Promise callbacks use weak bin refs; a new offer
+the promise, then pipeline NULL once every offer apply settled, waiting at most 1 s
+and otherwise quarantining the PLAYING graph until the apply settles; never NULL
+under an apply. New viewers are refused once 4 graphs are quarantined
+(`QUARANTINE_LIMIT`). Already-admitted viewers can still add their graphs, so at
+most 3 plus the configured viewer slots can accumulate (5 with the default 2
+slots). Promise callbacks use weak bin refs; a new offer
 interrupts its predecessor outside the mutex. Keep the IDs and cancellation owner:
 NULL alone does not release callback captures while another bin owner survives.
 Host regressions in `webrtc_live` cover connected/unanswered cycles and a retained
 pending promise; `webrtc_ws_lifecycle` traces actual server-created bins and requires
-received RTP on the connected arm. It is explicitly selected in CI. No board or
+received RTP on the connected arm; `webrtc_ws_apply` rejects or never answers the
+server's offer apply. Both are explicitly selected in CI. No board or
 RSS-row closure is implied; unbounded appsrc buffering is a separate follow-up.
-Evidence: [`WebRTC lifecycle`](../notes/webrtc-remote-preview.md#session-callback-ownership-2026-09-18).
+Evidence: [`WebRTC lifecycle`](../notes/webrtc-remote-preview.md#session-callback-ownership-2026-09-18),
+[bounded apply teardown](../notes/webrtc-remote-preview.md#teardown-never-closes-ice-under-an-offer-apply-and-never-waits-unboundedly-2026-12-01).
 
 **Transport-driven bitrate is already wired [EXISTS].** For transcode sessions,
 `engine/lifecycle.rs::spawn_threads` starts `engine/pipeline.rs::bitrate_loop`:

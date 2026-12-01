@@ -229,9 +229,20 @@ non-trickle / SDP-embedded-candidate mode is offered.
   the WS driver's detach-then-close path:
   1. drops the session's `WebrtcConsumer` **exactly once** — consuming
      `detach(self)` delegates to `Drop`, which disconnects all owned signal-handler
-     IDs, interrupts/drops the retained offer promise, then sets the sub-pipeline
-     to `Null`. The offer callback holds only a weak bin reference. A newer offer
-     request interrupts its predecessor, so pending requests do not accumulate.
+     IDs, interrupts/drops the retained offer promise and sets the sub-pipeline to
+     `Null` once every offer apply it started has settled. It waits at most 1 s; an
+     apply still outstanding leaves the graph PLAYING in quarantine, set to `Null`
+     when that apply settles, so the driver reaches steps 2-3 without waiting further
+     ([why](../notes/webrtc-remote-preview.md#teardown-never-closes-ice-under-an-offer-apply-and-never-waits-unboundedly-2026-12-01)).
+     New viewers are refused once 4 graphs are quarantined (`QUARANTINE_LIMIT`).
+     Already-admitted viewers can still add their graphs, so at most 3 plus the
+     configured viewer slots can accumulate (5 with the default 2 slots).
+     The offer callback holds only a weak bin reference and reports the offer only
+     after `webrtcbin` applied it; a rejected or dropped apply reports
+     `OfferFailure`, and the driver sends `webrtc-failed` instead of an offer. A
+     newer offer request interrupts a predecessor whose offer is not created yet, so
+     pending requests do not accumulate; an offer already being applied still
+     reports.
      Because `detach(self)` takes ownership, it is structurally impossible to detach
      twice; `Drop` covers the not-explicitly-detached consumer path too.
   2. calls `RemoteSessionManager::close(id)` to remove the map entry and release

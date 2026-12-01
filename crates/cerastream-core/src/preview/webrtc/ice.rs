@@ -65,6 +65,8 @@ pub use live::{IceConnState, WebrtcConsumer, WebrtcConsumerError, WEBRTC_ELEMENT
 
 #[cfg(feature = "webrtc")]
 mod live {
+    use std::sync::Arc;
+
     use gstreamer as gst;
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
@@ -74,6 +76,7 @@ mod live {
 
     use super::{IceCandidate, StunConfig};
     use crate::preview::framing::AccessUnit;
+    use crate::preview::webrtc::apply::{admit, Applies, OfferDelivery, OfferFailure};
 
     /// The names the consumer's `webrtcbin` sub-pipeline elements carry, so a test
     /// can assert attach (all present) and detach (all gone) by introspection.
@@ -102,6 +105,11 @@ mod live {
         /// A GStreamer build/link/state operation failed.
         #[error("webrtc consumer: {0}")]
         Gst(String),
+        /// [`QUARANTINE_LIMIT`](crate::preview::webrtc::QUARANTINE_LIMIT) earlier
+        /// graphs still wait for an offer apply to settle, so no new `webrtcbin`
+        /// is built.
+        #[error("{0} WebRTC preview graphs still wait for webrtcbin to settle an offer")]
+        Quarantined(usize),
     }
 
     impl From<crate::graph::GraphError> for WebrtcConsumerError {
@@ -124,13 +132,17 @@ mod live {
     /// `appsrc → h264parse → rtph264pay → webrtcbin` sub-pipeline fed by Task 27's
     /// shared access-unit stream (no second encode). cerastream is the offerer.
     /// Dropping the consumer (or [`detach`](Self::detach)) brings the pipeline to
-    /// `Null`, removing every `webrtcbin` element from the running graph.
+    /// `Null`, removing every `webrtcbin` element from the running graph, once
+    /// every offer apply it started has settled. It waits at most one second for
+    /// that; past it the graph stays PLAYING in quarantine and reaches `Null` when
+    /// its last apply settles.
     pub struct WebrtcConsumer {
         pipeline: gst::Pipeline,
         appsrc: gst_app::AppSrc,
         webrtcbin: gst::Element,
         handlers: Mutex<Vec<gst::glib::SignalHandlerId>>,
         offer: Mutex<Option<gst::Promise>>,
+        applies: Arc<Applies>,
     }
 
     impl WebrtcConsumer {
@@ -139,9 +151,12 @@ mod live {
         /// # Errors
         /// [`WebrtcConsumerError::MissingElement`] when `webrtcbin` (or another
         /// element) is absent; [`WebrtcConsumerError::Gst`] on a build/link/state
-        /// failure.
+        /// failure; [`WebrtcConsumerError::Quarantined`] while
+        /// [`QUARANTINE_LIMIT`](crate::preview::webrtc::QUARANTINE_LIMIT) earlier
+        /// graphs wait for an apply to settle.
         pub fn attach(stun: &StunConfig) -> Result<Self, WebrtcConsumerError> {
             use crate::graph::properties::CheckedPropertyExt;
+            admit().map_err(WebrtcConsumerError::Quarantined)?;
             let pipeline = gst::Pipeline::with_name("webrtc_preview");
             let appsrc = make("appsrc", WEBRTC_ELEMENT_NAMES[0])?
                 .dynamic_cast::<gst_app::AppSrc>()
@@ -205,6 +220,7 @@ mod live {
                 webrtcbin,
                 handlers: Mutex::new(Vec::new()),
                 offer: Mutex::new(None),
+                applies: Arc::default(),
             })
         }
 
@@ -274,33 +290,43 @@ mod live {
         }
 
         /// Ask `webrtcbin` for an offer (cerastream is the offerer), set it as the
-        /// local description, and hand the offer SDP text to `on_offer`. This is the
-        /// standard `create-offer → set-local-description` media-producer flow; the
-        /// reply fires on a GStreamer thread, so `on_offer` runs off the caller.
-        /// A new request interrupts any previous outstanding offer request.
+        /// local description, and report to `on_offer` once `webrtcbin` settled
+        /// applying it: the offer SDP, or an [`OfferFailure`] when no offer was
+        /// created or applied. This is the standard
+        /// `create-offer → set-local-description` media-producer flow; the replies
+        /// fire on a GStreamer thread, so `on_offer` runs off the caller. A new
+        /// request interrupts a previous one whose offer is not created yet, which
+        /// then reports nothing; an offer already being applied still reports.
         pub fn create_offer<F>(&self, on_offer: F)
         where
-            F: FnOnce(String) + Send + 'static,
+            F: FnOnce(Result<String, OfferFailure>) + Send + 'static,
         {
             let webrtcbin = self.webrtcbin.downgrade();
+            let applies = Arc::clone(&self.applies);
             let promise = gst::Promise::with_change_func(move |reply| {
-                let Some(offer) = (match reply {
+                let offer = match reply {
+                    Err(gst::PromiseError::Interrupted) => return,
                     Ok(Some(reply)) => reply
                         .value("offer")
                         .ok()
                         .and_then(|v| v.get::<gst_webrtc::WebRTCSessionDescription>().ok()),
                     _ => None,
-                }) else {
+                };
+                let Some((offer, sdp)) =
+                    offer.and_then(|offer| offer.sdp().as_text().ok().map(|sdp| (offer, sdp)))
+                else {
+                    on_offer(Err(OfferFailure::NotCreated));
                     return;
                 };
                 let Some(webrtcbin) = webrtcbin.upgrade() else {
                     return;
                 };
-                webrtcbin
-                    .emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
-                if let Ok(sdp) = offer.sdp().as_text() {
-                    on_offer(sdp);
-                }
+                let Some(apply) = applies.begin() else {
+                    return;
+                };
+                let delivery = OfferDelivery::new(on_offer, sdp, apply);
+                let applied = gst::Promise::with_change_func(move |reply| delivery.settle(reply));
+                webrtcbin.emit_by_name::<()>("set-local-description", &[&offer, &applied]);
             });
             // Interrupt outside the lock: cancellation invokes the change callback.
             let previous = self.offer.lock().replace(promise.clone());
@@ -356,8 +382,8 @@ mod live {
             self.handlers.lock().push(handler);
         }
 
-        /// Bring the sub-pipeline to `Null`, removing every `webrtcbin` element
-        /// from the running graph and releasing all WebRTC resources.
+        /// Tear the consumer down, exactly as dropping it does: its graph reaches
+        /// `Null` now, or from quarantine once its outstanding offer apply settles.
         pub fn detach(self) {
             drop(self);
         }
@@ -371,7 +397,7 @@ mod live {
             if let Some(promise) = self.offer.get_mut().take() {
                 promise.interrupt();
             }
-            let _ = self.pipeline.set_state(gst::State::Null);
+            self.applies.release(&self.pipeline);
         }
     }
 }
