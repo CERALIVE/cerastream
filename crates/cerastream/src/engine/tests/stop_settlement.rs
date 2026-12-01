@@ -65,6 +65,64 @@ async fn settlement_follows_the_attempt_past_stop_and_later_start() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settlement_snapshot_cannot_mix_idle_with_a_successor_start_fence() {
+    let (engine, _, server) = setup();
+    let mut operator = Peer::connect(&server).await;
+    let mut reader = Peer::connect(&server).await;
+    let id = operator.prepare().await;
+    assert_eq!(
+        operator.call("start", start_with(&id)).await["result"]["attempt_id"],
+        id
+    );
+    assert_eq!(
+        operator.call("stop", Value::Null).await["result"]["state"],
+        "idle"
+    );
+
+    let successor = operator.prepare().await;
+    let (entered, at_snapshot) = oneshot::channel();
+    let (resume, parked) = oneshot::channel();
+    *engine.stop_settlement_snapshot_barrier.lock() = Some((entered, parked));
+    reader
+        .send("stop-settlement", json!({"attempt_id": id}))
+        .await;
+    timeout(Duration::from_secs(5), at_snapshot)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let between_locks = engine.inner.try_lock().is_some();
+    operator.send("start", start_with(&successor)).await;
+    // If the reader yielded the state lock, force B to commit in that gap.
+    // Otherwise release the snapshot first so the writer can acquire the lock.
+    let committed_in_gap = if between_locks {
+        let reply = operator.next().await;
+        assert_eq!(reply["result"]["attempt_id"], successor);
+        Some(reply)
+    } else {
+        None
+    };
+    resume.send(()).unwrap();
+    let snapshot = reader.next().await;
+    assert_eq!(snapshot["id"], reader.last);
+    assert_eq!(
+        snapshot["result"],
+        json!({"attempt_id": id, "outcome": "released", "state": "idle", "held": false}),
+        "{snapshot}"
+    );
+    let committed = match committed_in_gap {
+        Some(reply) => reply,
+        None => operator.next().await,
+    };
+    assert_eq!(committed["result"]["attempt_id"], successor);
+    assert_settlement(&mut reader, &id, ("released", "streaming", true)).await;
+    assert_eq!(
+        operator.call("stop", Value::Null).await["result"]["state"],
+        "idle"
+    );
+}
+
 #[tokio::test]
 async fn settlement_reports_held_resources_when_transaction_projects_idle() {
     let pending = after_transition::change_config_timeout(false).await;
@@ -173,7 +231,7 @@ async fn settlement_history_keeps_the_latest_sixteen_reaped_attempts() {
 }
 
 #[tokio::test]
-async fn settlement_answers_on_another_socket_before_the_five_second_stop_budget() {
+async fn settlement_answers_on_another_socket_before_stop_replies() {
     let (engine, probe, server) = setup();
     let (release, held) = oneshot::channel();
     let entered = Arc::new(Notify::new());
@@ -193,17 +251,27 @@ async fn settlement_answers_on_another_socket_before_the_five_second_stop_budget
     let reply = operator.call("start", start_with(&id)).await;
     assert_eq!(reply["result"]["attempt_id"], id);
 
+    // Keep Stop's real five-second budget frozen while comparing the wire
+    // replies. The separate watchdog only fails a deadlocked test.
+    let (done, watchdog) = std::sync::mpsc::channel();
+    let mut watchdog =
+        tokio::task::spawn_blocking(move || watchdog.recv_timeout(Duration::from_secs(5)));
+    tokio::time::pause();
     operator.send("stop", Value::Null).await;
-    timeout(Duration::from_secs(5), entered.notified())
-        .await
-        .expect("Stop never entered retained teardown");
-    timeout(
-        Duration::from_secs(1),
-        assert_settlement(&mut reader, &id, ("retiring", "stopping", true)),
-    )
-    .await
-    .expect("read-only query waited behind Stop");
+    tokio::select! {
+        biased;
+        reply = operator.next() => panic!("Stop replied before the settlement query: {reply}"),
+        () = async {
+            entered.notified().await;
+            assert_settlement(&mut reader, &id, ("retiring", "stopping", true)).await;
+        } => (),
+        result = &mut watchdog => panic!("settlement query did not reply while Stop was in flight: {result:?}"),
+    }
+    done.send(()).unwrap();
+    watchdog.await.unwrap().unwrap();
 
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
     let reply = operator.next_with_timeout(Duration::from_secs(7)).await;
     assert_eq!(reply["error"]["code"], -32010, "{reply}");
     assert_eq!(

@@ -37,8 +37,8 @@ the same gates without the tag-push-only CeraUI refresh notification.
   `stop-settlement` support `client.stopSettlement()` on a separate connection
   while Stop is pending. The reply correlates the Start attempt and reports
   the current Start fence (`held`) separately from the attempt's outcome.
-- A failed or timed-out initial `hello` now closes the opened socket without
-  replacing the original connection error.
+- A failed or timed-out initial `hello`, including a fatal framing error,
+  closes the opened socket without replacing the original connection error.
 
 ## [2026.11.7] - schema 0.28.0 (unreleased)
 

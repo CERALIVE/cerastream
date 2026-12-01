@@ -1,5 +1,7 @@
 import { afterAll, describe, expect, test } from 'bun:test';
+import { once } from 'node:events';
 import { existsSync, linkSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,6 +14,7 @@ import { join } from 'node:path';
 // The mock is a hand-rolled Bun.listen unix server, mirroring transport-reconnect.
 
 import { connect } from '../src/client.js';
+import { MAX_LINE_BYTES } from '../src/constants.js';
 import {
 	CerastreamConnectionError,
 	CerastreamRpcError,
@@ -97,6 +100,36 @@ describe('connect classifies control-socket failures with a machine-readable cod
 			await closed.promise;
 		} finally {
 			server.stop(true);
+		}
+	});
+
+	test('fatal Hello framing preserves the framing error and gives the peer EOF', async () => {
+		const path = join(tmp, 'handshake-framing.sock');
+		const eof = Promise.withResolvers<void>();
+		let peer: Socket | undefined;
+		const server = createServer({ allowHalfOpen: true }, (socket) => {
+			peer = socket;
+			socket.once('end', () => eof.resolve());
+			socket.once('data', () => socket.write(`${'x'.repeat(MAX_LINE_BYTES + 1)}\n`));
+		});
+		const listening = once(server, 'listening');
+		server.listen(path);
+		try {
+			await listening;
+			const error = await expectRejection(connect({ socketPath: path, requestTimeoutMs: 1000 }));
+			if (!(error instanceof CerastreamConnectionError)) throw error;
+			expect(error.code).toBe('lost');
+			expect(error.cause).toBeInstanceOf(Error);
+			expect(error.cause).toHaveProperty('message', expect.stringContaining('framing cap'));
+			await Promise.race([
+				eof.promise,
+				once(server, 'close', { signal: AbortSignal.timeout(1000) }).catch(() => {
+					throw new Error('peer did not receive EOF after the fatal Hello frame');
+				}),
+			]);
+		} finally {
+			peer?.destroy();
+			server.close();
 		}
 	});
 });

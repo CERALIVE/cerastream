@@ -23,7 +23,7 @@ struct State {
 pub(super) struct Permit(Arc<LifecycleJobs>);
 
 #[cfg(test)]
-pub(super) type StartBarrier = (
+pub(super) type TestBarrier = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
 );

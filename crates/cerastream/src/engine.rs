@@ -756,11 +756,13 @@ pub struct Engine {
     lifecycle: tokio::sync::Mutex<()>,
     lifecycle_jobs: Arc<lifecycle_jobs::LifecycleJobs>,
     #[cfg(test)]
-    start_validation_barrier: Mutex<Option<lifecycle_jobs::StartBarrier>>,
+    start_validation_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
-    start_meter_barrier: Mutex<Option<lifecycle_jobs::StartBarrier>>,
+    start_meter_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
-    start_commit_barrier: Mutex<Option<lifecycle_jobs::StartBarrier>>,
+    start_commit_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
+    #[cfg(test)]
+    stop_settlement_snapshot_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     known_good: Mutex<change_policy::KnownGood>,
     /// Per-phase deadlines the config-change transaction runs under. Production
     /// uses [`change_policy::ChangeDeadlines::PRODUCTION`]; tests shrink them so
@@ -852,6 +854,8 @@ impl Engine {
             start_meter_barrier: Mutex::new(None),
             #[cfg(test)]
             start_commit_barrier: Mutex::new(None),
+            #[cfg(test)]
+            stop_settlement_snapshot_barrier: Mutex::new(None),
             known_good: Mutex::new(change_policy::KnownGood::default()),
             change_deadlines: Mutex::new(change_policy::ChangeDeadlines::PRODUCTION),
             #[cfg(test)]
@@ -970,7 +974,7 @@ impl EngineControl for Engine {
         &self,
         params: cerastream_ipc::stop_settlement::StopSettlementParams,
     ) -> Result<cerastream_ipc::stop_settlement::StopSettlementResult, EngineError> {
-        Ok(self.inner.lock().stop_settlement(params.attempt_id))
+        Ok(self.stop_settlement_snapshot(params.attempt_id))
     }
 
     async fn set_audio_mix(
