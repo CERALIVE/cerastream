@@ -153,7 +153,7 @@ chunk size) is reduced to leave room for the FEC extra header
 
 ## Reconnect (ADR-0005, ported from `srt_reconnect.c`)
 
-The reconnect policy sits **above** the trait: the engine drives `stop`/`start`
+The reconnect policy sits **above** the trait: the engine drives `Transport::reconnect`
 between backoffs. [`ReconnectController`] is a faithful port of ceracoder's
 `srt_reconnect.c` — exponential backoff (1s → 2s → … capped at 30s), a bounded
 attempt window that escalates to systemd (`Restart=on-failure`) on exhaustion, and

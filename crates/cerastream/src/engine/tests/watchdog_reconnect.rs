@@ -80,7 +80,7 @@ fn watchdog_does_not_end_a_producing_stream_during_bounded_receiver_retries() {
     fail_send(&h, CUT_MS);
     assert!(worker
         .ctx
-        .reconnect_step(&h.ring, &mut None, || CUT_MS)
+        .reconnect_step(&h.reconnect_cancel, &mut None, || CUT_MS)
         .is_none());
     for now in (22_600..=90_200).step_by(200) {
         if now <= manager.now() {
@@ -101,7 +101,7 @@ fn watchdog_does_not_end_a_producing_stream_during_bounded_receiver_retries() {
         }));
         assert!(worker
             .ctx
-            .reconnect_step(&h.ring, &mut None, || manager.now())
+            .reconnect_step(&h.reconnect_cancel, &mut None, || manager.now())
             .is_none());
         drop(h.link.on_start.lock().take());
         if manager.now() == now {
@@ -129,7 +129,9 @@ fn watchdog_does_not_end_a_producing_stream_during_bounded_receiver_retries() {
         .step_by(200)
         .find(|&now| {
             h.ring.push(&payload, now);
-            worker.ctx.reconnect_step(&h.ring, &mut None, || now)
+            worker
+                .ctx
+                .reconnect_step(&h.reconnect_cancel, &mut None, || now)
                 == Some(EgressReconnectOutcome::Finished(
                     ReconnectOutcome::Reconnected { attempts: 6 },
                 ))
@@ -164,13 +166,15 @@ fn watchdog_withholds_when_production_stops_during_a_progressing_retry() {
     let h = Harness::new(true, None, None);
     let ctx = h.engine.egress_ctx();
     fail_send(&h, CUT_MS);
-    assert!(ctx.reconnect_step(&h.ring, &mut None, || CUT_MS).is_none());
+    assert!(ctx
+        .reconnect_step(&h.reconnect_cancel, &mut None, || CUT_MS)
+        .is_none());
     assert!(h.engine.watchdog_healthy_at(CUT_MS));
     assert!(ctx
-        .reconnect_step(&h.ring, &mut None, || CUT_MS + 1_000)
+        .reconnect_step(&h.reconnect_cancel, &mut None, || CUT_MS + 1_000)
         .is_none());
     assert!(ctx
-        .reconnect_step(&h.ring, &mut None, || CUT_MS + 1_200)
+        .reconnect_step(&h.reconnect_cancel, &mut None, || CUT_MS + 1_200)
         .is_none());
     assert!(!h.engine.watchdog_healthy_at(CUT_MS + 3_000));
     h.ring.push(&ts_chunk(9), CUT_MS + 3_000);
@@ -184,7 +188,9 @@ fn watchdog_expires_a_stuck_attempt_even_while_the_program_keeps_producing() {
     let ctx = h.engine.egress_ctx();
     fail_send(&h, CUT_MS);
     let later = CUT_MS + 1_000;
-    assert!(ctx.reconnect_step(&h.ring, &mut None, || CUT_MS).is_none());
+    assert!(ctx
+        .reconnect_step(&h.reconnect_cancel, &mut None, || CUT_MS)
+        .is_none());
     let (engine, ring) = (Arc::clone(&h.engine), Arc::clone(&h.ring));
     *h.link.on_start.lock() = Some(Box::new(move || {
         let expires = later + RECONNECT_IO_PROGRESS_MS;
@@ -193,7 +199,9 @@ fn watchdog_expires_a_stuck_attempt_even_while_the_program_keeps_producing() {
         ring.push(&ts_chunk(6), expires);
         assert!(!engine.watchdog_healthy_at(expires));
     }));
-    assert!(ctx.reconnect_step(&h.ring, &mut None, || later).is_none());
+    assert!(ctx
+        .reconnect_step(&h.reconnect_cancel, &mut None, || later)
+        .is_none());
     assert_eq!(h.link.starts(), 1);
 }
 
@@ -204,7 +212,9 @@ fn stale_backoff_and_link_down_flag_do_not_keep_the_watchdog_eligible() {
     let ctx = h.engine.egress_ctx();
     fail_send(&h, CUT_MS);
     h.down.store(true, Ordering::Release);
-    assert!(ctx.reconnect_step(&h.ring, &mut None, || CUT_MS).is_none());
+    assert!(ctx
+        .reconnect_step(&h.reconnect_cancel, &mut None, || CUT_MS)
+        .is_none());
     let stale_at = CUT_MS + 4_000;
     h.ring.push(&ts_chunk(9), stale_at);
     assert!(!h.engine.watchdog_healthy_at(stale_at));
@@ -218,10 +228,12 @@ fn a_second_handshake_without_an_accepted_payload_cannot_renew_watchdog_eligibil
     let ctx = h.engine.egress_ctx();
     for at in [CUT_MS, CUT_MS + 1_500] {
         fail_send(&h, at);
-        assert!(ctx.reconnect_step(&h.ring, &mut None, || at).is_none());
+        assert!(ctx
+            .reconnect_step(&h.reconnect_cancel, &mut None, || at)
+            .is_none());
         h.link.set_up(true);
         assert!(matches!(
-            ctx.reconnect_step(&h.ring, &mut None, || at + 1_000),
+            ctx.reconnect_step(&h.reconnect_cancel, &mut None, || at + 1_000),
             Some(EgressReconnectOutcome::Finished(
                 ReconnectOutcome::Reconnected { .. }
             ))
@@ -242,13 +254,15 @@ fn permanent_rejection_and_a_spent_budget_end_watchdog_eligibility_and_retries()
         let ctx = h.engine.egress_ctx();
         h.link.connect_reason.store(reject, Ordering::Relaxed);
         fail_send(&h, CUT_MS);
-        assert!(ctx.reconnect_step(&h.ring, &mut None, || CUT_MS).is_none());
+        assert!(ctx
+            .reconnect_step(&h.reconnect_cancel, &mut None, || CUT_MS)
+            .is_none());
         let outcome = (CUT_MS + TICK_MS..=CUT_MS + 200_000)
             .step_by(200)
             .find_map(|now| {
                 h.ring.push(&ts_chunk(1), now);
                 assert!(h.engine.watchdog_healthy_at(now));
-                ctx.reconnect_step(&h.ring, &mut None, || now)
+                ctx.reconnect_step(&h.reconnect_cancel, &mut None, || now)
                     .map(|outcome| (now, outcome))
             });
         let (ended, outcome) = outcome.expect("terminal reconnect outcome");
@@ -261,7 +275,7 @@ fn permanent_rejection_and_a_spent_budget_end_watchdog_eligibility_and_retries()
         assert!(!h.engine.watchdog_healthy_at(ended));
         h.reconnect_request.store(true, Ordering::Release);
         assert!(ctx
-            .reconnect_step(&h.ring, &mut None, || ended + 200)
+            .reconnect_step(&h.reconnect_cancel, &mut None, || ended + 200)
             .is_none());
         assert_eq!(h.link.starts(), attempts);
         assert!(matches!(
@@ -272,4 +286,36 @@ fn permanent_rejection_and_a_spent_budget_end_watchdog_eligibility_and_retries()
             }]
         ));
     }
+}
+
+#[test]
+fn cancelling_a_dial_revokes_its_watchdog_allowance_before_it_returns() {
+    gst::init().expect("host GStreamer initialization");
+    let mut h = Harness::new(true, None, None);
+    let ctx = h.engine.egress_ctx();
+    fail_send(&h, CUT_MS);
+    let due = CUT_MS + 1_000;
+    let during_dial = due + DIAL_MS;
+    assert!(ctx
+        .reconnect_step(&h.reconnect_cancel, &mut None, || CUT_MS)
+        .is_none());
+    let (engine, ring, cancel) = (
+        Arc::clone(&h.engine),
+        Arc::clone(&h.ring),
+        Arc::clone(&h.reconnect_cancel),
+    );
+    *h.link.on_start.lock() = Some(Box::new(move || {
+        ring.push(&ts_chunk(7), during_dial);
+        assert!(engine.watchdog_healthy_at(during_dial));
+        cancel.cancel();
+        assert!(!engine.watchdog_healthy_at(during_dial));
+    }));
+    assert!(ctx
+        .reconnect_step(&h.reconnect_cancel, &mut None, || due)
+        .is_none());
+    assert!(!h.engine.watchdog_healthy_at(during_dial));
+    assert!(
+        h.drain_events().is_empty(),
+        "cancellation is not terminal rejection"
+    );
 }

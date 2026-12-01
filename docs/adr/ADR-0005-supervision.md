@@ -41,6 +41,8 @@ not renew it. A usable socket gets one 3 s handoff to the first accepted send, a
 further handshakes without an accepted send cannot extend that handoff. Stalled
 production, expired worker progress, and terminal reconnect all withhold pings.
 Systemd restarts the engine once `WatchdogSec=90` elapses from the last accepted ping.
+Retirement invalidates reconnect progress as it cancels the pending handshake;
+an outstanding retirement is never eligible based on the old stream.
 
 The run loop observes watchdog eligibility on every supervision tick. Attempts made
 while unhealthy retain the configured cadence so a stalled stream cannot flood the
@@ -65,11 +67,15 @@ episode by **at most one attempt per poll**:
 
 1. Exponential backoff, carried as a *deadline* in `ReconnectSchedule` — the tick returns
    immediately until it comes due
-2. `transport.stop()`
-3. `transport.start(cfg)`
+2. Recheck the original socket when the backlog detector triggered the episode.
+3. If needed, call `transport.reconnect(cfg, cancel)` to replace it.
 
 On `ReconnectOutcome::Reconnected`, the same session resumes sending. Only an
 accepted payload re-arms egress `FrameLiveness` and announces resumed delivery.
+If retirement wins before socket publication, the candidate closes and no live
+reconnect outcome is published. If the socket was already usable, the retiring
+worker may use it for the final flush without writing back live state.
+See [session retirement](../notes/session-retirement.md#retiring-during-reconnect).
 
 On `Permanent` (an explicit rejection) or `Exhausted` (after the unchanged
 `with_defaults()` 10-attempt window), the engine publishes one terminal
@@ -85,7 +91,7 @@ deadline, never a blocking sleep. `drive_reconnect` retains the blocking form fo
 pure conformance tests only.
 
 **No infinite loop:** after an episode exhausts, the controller is in `Failed` state.
-`reconnect_tick` short-circuits on `state() == Failed`, so a re-raised flag cannot reset
+`reconnect_step` short-circuits on `state() == Failed`, so a re-raised flag cannot reset
 the bounded window. The 10-attempt cap is the existing `with_defaults()` window; no new
 cap was invented.
 

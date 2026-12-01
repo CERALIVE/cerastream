@@ -4,6 +4,9 @@
 //! concrete transport.
 
 use std::fmt;
+use std::time::Duration;
+
+use parking_lot::{Condvar, Mutex};
 
 /// Full SRT payload: 7 MPEG-TS packets (188 × 7). ceracoder's default chunk.
 pub const PAYLOAD_FULL: usize = 1316;
@@ -211,6 +214,48 @@ impl Default for TransportConfig {
     }
 }
 
+/// A session's one-way reconnect cancellation, independent of its final send.
+#[derive(Debug, Default)]
+pub struct ReconnectCancel {
+    cancelled: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl ReconnectCancel {
+    /// Prevent any further reconnect publication and wake a waiting handshake.
+    pub fn cancel(&self) {
+        *self.cancelled.lock() = true;
+        self.wake.notify_all();
+    }
+
+    /// Check for retirement before starting more work.
+    pub fn check(&self) -> Result<(), TransportError> {
+        self.while_active(|| ())
+    }
+
+    /// Wait up to `duration`, returning an error if retirement cancels the wait.
+    pub fn wait(&self, duration: Duration) -> Result<(), TransportError> {
+        let mut cancelled = self.cancelled.lock();
+        if !*cancelled {
+            self.wake.wait_for(&mut cancelled, duration);
+        }
+        if *cancelled {
+            return Err(TransportError::ReconnectCancelled);
+        }
+        Ok(())
+    }
+
+    /// Order a short, nonblocking state change against cancellation. No native
+    /// calls or engine locks may run inside `publish`.
+    pub(crate) fn while_active<T>(&self, publish: impl FnOnce() -> T) -> Result<T, TransportError> {
+        let cancelled = self.cancelled.lock();
+        if *cancelled {
+            return Err(TransportError::ReconnectCancelled);
+        }
+        Ok(publish())
+    }
+}
+
 /// Transport-agnostic egress for the encoded TS stream.
 ///
 /// `send` and `stats` run on SEPARATE threads and MUST be safe to call
@@ -225,6 +270,26 @@ impl Default for TransportConfig {
 pub trait Transport: Send + Sync {
     /// Connect / open the egress. Failure is reported, never panicked.
     fn start(&self, cfg: &TransportConfig) -> Result<(), TransportError>;
+
+    /// Replace a failed connection on the egress worker. Implementations that
+    /// cannot interrupt `start` must finish the call and close any late success.
+    fn reconnect(
+        &self,
+        cfg: &TransportConfig,
+        cancel: &ReconnectCancel,
+    ) -> Result<(), TransportError> {
+        cancel.check()?;
+        self.stop();
+        cancel.check()?;
+        let result = self.start(cfg);
+        if let Err(cancelled) = cancel.check() {
+            if result.is_ok() {
+                self.stop();
+            }
+            return Err(cancelled);
+        }
+        result
+    }
 
     /// Hand one encoded payload to the transport. The impl owns its OWN framing
     /// (SRT → 1316/1128-byte `srt_send` chunks), so the appsink callback stays
@@ -246,6 +311,9 @@ pub trait Transport: Send + Sync {
 /// (see [`crate::reconnect::reason_is_permanent`]).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
+    /// The session retired while a replacement was pending.
+    #[error("reconnect cancelled by session retirement")]
+    ReconnectCancelled,
     #[error("transport property rejected: {0}")]
     Property(String),
     /// Connect/handshake failed; `i32` is the SRT reject reason or a negative

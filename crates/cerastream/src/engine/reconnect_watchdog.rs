@@ -23,6 +23,10 @@ pub(super) struct ReconnectWatchdog {
 }
 
 impl ReconnectWatchdog {
+    pub(super) fn clear(&mut self) {
+        self.allowance = None;
+    }
+
     pub(super) fn observe(&mut self, sends: u64, progress: RetryProgress) {
         // A handshake (or keeping the original socket) buys one finite handoff.
         // Only an accepted payload can earn a new allowance after that point.
@@ -44,6 +48,12 @@ impl ReconnectWatchdog {
 }
 
 impl Session {
+    pub(super) fn cancel_reconnect(&mut self) {
+        self.egress.reconnect_cancel.cancel();
+        self.reconnect.end();
+        self.reconnect_watchdog.clear();
+    }
+
     pub(super) fn watchdog_healthy_at(&self, now_ms: u64) -> bool {
         if self.egress.terminal.load(Ordering::Acquire) {
             return false;
@@ -55,7 +65,9 @@ impl Session {
             None => sending && self.liveness.count() == 0,
             Some(last_ms) => {
                 now_ms.saturating_sub(last_ms) < DEFAULT_STALL_MS
-                    && (sending || self.reconnect_watchdog.progressing_at(now_ms))
+                    && (sending
+                        || (self.reconnect_watchdog.progressing_at(now_ms)
+                            && self.egress.reconnect_cancel.check().is_ok()))
             }
         }
     }

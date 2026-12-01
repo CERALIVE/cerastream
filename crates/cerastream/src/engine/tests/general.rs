@@ -3828,7 +3828,9 @@ mod reconnect {
     use cerastream_transport::reconnect::{
         ReconnectEpisode, ReconnectOutcome, ReconnectStep, RECONNECT_DEFAULT_MAX_ATTEMPTS,
     };
-    use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+    use cerastream_transport::{
+        ReconnectCancel, Transport, TransportConfig, TransportError, TransportStats,
+    };
 
     use crate::engine::ReconnectArm;
 
@@ -3847,6 +3849,7 @@ mod reconnect {
         let mut now = start_ms;
         let mut yields = 0;
         let mut backoff_ms = 1_000;
+        let cancel = ReconnectCancel::default();
         loop {
             match episode.poll(now) {
                 ReconnectStep::Exhausted { attempts } => {
@@ -3863,7 +3866,7 @@ mod reconnect {
                         cfg,
                         episode,
                     };
-                    if let Some(outcome) = arm.attempt() {
+                    if let Some(outcome) = arm.attempt(&cancel) {
                         return (outcome, now, yields);
                     }
                 }
