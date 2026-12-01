@@ -47,7 +47,8 @@
     "capture-selection-clear",
     "attempt-scoped-start",
     "status-snapshot",
-    "audio-idle-input-meters"
+    "audio-idle-input-meters",
+    "stop-settlement"
   ],
   "fec_capable": true,
   "latency_range": {
