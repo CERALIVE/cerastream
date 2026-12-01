@@ -126,21 +126,25 @@ impl DrainOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TeardownTimeout;
 
-/// Poll `done` every [`DRAIN_POLL_MS`] until it holds or `deadline` elapses.
+/// Poll for a drain outcome every [`DRAIN_POLL_MS`] until the budget elapses.
 ///
-/// `done` is checked BEFORE the first sleep, so a condition that is already
+/// The outcome is checked BEFORE the first sleep, so a condition that is already
 /// satisfied costs nothing — which is the common case for all three drains.
-fn wait_until(deadline: Duration, mut done: impl FnMut() -> bool) -> DrainOutcome {
+fn wait_until(
+    deadline: Duration,
+    mut outcome: impl FnMut() -> Option<DrainOutcome>,
+    mut pause: impl FnMut(Duration),
+) -> DrainOutcome {
     let start = Instant::now();
     let poll = Duration::from_millis(DRAIN_POLL_MS);
     loop {
-        if done() {
-            return DrainOutcome::Complete;
+        if let Some(outcome) = outcome() {
+            return outcome;
         }
         if start.elapsed() >= deadline {
             return DrainOutcome::TimedOut;
         }
-        thread::sleep(poll);
+        pause(poll);
     }
 }
 
@@ -171,33 +175,42 @@ pub(crate) fn drain_pipeline_eos(
     if !pipeline.send_event(gst::event::Eos::new()) {
         return DrainOutcome::Skipped("pipeline refused the EOS event");
     }
-    wait_until(deadline, || appsink.is_eos())
+    wait_until(
+        deadline,
+        || appsink.is_eos().then_some(DrainOutcome::Complete),
+        thread::sleep,
+    )
 }
 
 /// Stage 2 — let the egress worker send the chunks the EOS flush just produced,
 /// before [`CatchUpRing::close`](super::catchup::CatchUpRing::close) makes it
 /// abandon them.
 ///
-/// Short-circuited when the reconnect window is spent or when egress is down
-/// with no attempt still resolving. A successful attempt may already own a
-/// usable sender before its worker has cleared `down`.
+/// A pending result can rewind retained bytes, even with zero unsent chunks.
+/// Do not treat the link or the backlog as settled until the worker applies it.
 pub(crate) fn drain_egress_ring(handles: &EgressHandles, deadline: Duration) -> DrainOutcome {
-    if handles.terminal.load(Ordering::Acquire) {
-        return DrainOutcome::Skipped("reconnect window spent");
-    }
-    let link_unavailable = || {
-        // Read the in-flight flag first: clearing it publishes the worker's
-        // decision to keep or clear `down`.
-        !handles.reconnect_in_flight.load(Ordering::Acquire) && handles.down.load(Ordering::Acquire)
-    };
-    if link_unavailable() {
-        return DrainOutcome::Skipped("egress is down");
-    }
-    wait_until(deadline, || {
-        handles.finished.load(Ordering::Acquire)
-            || link_unavailable()
-            || handles.ring.stats().backlog_chunks == 0
-    })
+    wait_until(
+        deadline,
+        || {
+            // Clearing the flag publishes both the link decision and any rewind.
+            if handles.finished.load(Ordering::Acquire) {
+                Some(DrainOutcome::Complete)
+            } else if handles.reconnect_in_flight.load(Ordering::Acquire) {
+                None
+            } else if handles.terminal.load(Ordering::Acquire) {
+                Some(DrainOutcome::Skipped("reconnect window spent"))
+            } else if handles.down.load(Ordering::Acquire) {
+                Some(DrainOutcome::Skipped("egress is down"))
+            } else {
+                (handles.ring.stats().backlog_chunks == 0).then_some(DrainOutcome::Complete)
+            }
+        },
+        |poll| {
+            #[cfg(test)]
+            handles.reach_ring_drain_checkpoint();
+            thread::sleep(poll);
+        },
+    )
 }
 
 /// Stage 3 — wait, bounded, for libsrt to have the peer's acknowledgement for
@@ -208,24 +221,19 @@ pub(crate) fn drain_egress_ring(handles: &EgressHandles, deadline: Duration) -> 
 /// `stats()` means the socket is already gone — both are `Skipped`, never a spent
 /// deadline.
 pub(crate) fn drain_send_buffer(transport: &dyn Transport, deadline: Duration) -> DrainOutcome {
-    let mut skipped = None;
-    let outcome = wait_until(deadline, || match transport.stats() {
-        Ok(stats) => match stats.send_buf_pkts {
-            Some(depth) => depth <= 0,
-            None => {
-                skipped = Some("transport reports no send-buffer depth");
-                true
-            }
+    wait_until(
+        deadline,
+        || match transport.stats() {
+            Ok(stats) => match stats.send_buf_pkts {
+                Some(depth) => (depth <= 0).then_some(DrainOutcome::Complete),
+                None => Some(DrainOutcome::Skipped(
+                    "transport reports no send-buffer depth",
+                )),
+            },
+            Err(_) => Some(DrainOutcome::Skipped("transport stats unavailable")),
         },
-        Err(_) => {
-            skipped = Some("transport stats unavailable");
-            true
-        }
-    });
-    match skipped {
-        Some(reason) => DrainOutcome::Skipped(reason),
-        None => outcome,
-    }
+        thread::sleep,
+    )
 }
 
 impl Session {
@@ -317,6 +325,8 @@ impl Session {
         let ring_ms = ring_started.elapsed().as_millis();
         self.egress.stop.store(true, Ordering::Release);
         self.egress.ring.close();
+        #[cfg(test)]
+        self.egress.reach_ring_drain_checkpoint();
         if let Some(h) = self.egress_thread.take() {
             if retain_egress {
                 released &= h.join().is_ok();

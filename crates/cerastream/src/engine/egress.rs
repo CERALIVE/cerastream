@@ -110,6 +110,8 @@ impl EgressCtx {
 /// `Session` invite exactly one of them being forgotten at a construction site.
 #[derive(Clone)]
 pub(crate) struct EgressHandles {
+    #[cfg(test)]
+    pub(crate) ring_drain_checkpoint: RingDrainCheckpoint,
     /// Closes only the reconnect lane; a healthy worker can still flush media.
     pub(crate) reconnect_cancel: Arc<cerastream_transport::ReconnectCancel>,
     /// The bounded RAM catch-up ring (ADR-0009 §6): the ONE buffer, holding both
@@ -136,6 +138,9 @@ pub(crate) struct EgressHandles {
     pub(crate) snd_buf_pkts: Arc<AtomicI32>,
 }
 
+#[cfg(test)]
+type RingDrainCheckpoint = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 impl EgressHandles {
     /// Sized for one `start` request (ADR-0009 §6.1).
     pub(crate) fn for_start(params: &StartParams) -> Self {
@@ -148,6 +153,8 @@ impl EgressHandles {
     /// Sized for one session from its SRT latency and configured ceiling bitrate.
     pub(crate) fn for_session(srt_latency_ms: u32, max_bitrate_bps: u64) -> Self {
         Self {
+            #[cfg(test)]
+            ring_drain_checkpoint: Arc::default(),
             reconnect_cancel: Arc::default(),
             ring: Arc::new(CatchUpRing::for_session(srt_latency_ms, max_bitrate_bps)),
             terminal: Arc::new(AtomicBool::new(false)),
@@ -156,6 +163,14 @@ impl EgressHandles {
             stop: Arc::new(AtomicBool::new(false)),
             finished: Arc::new(AtomicBool::new(false)),
             snd_buf_pkts: Arc::new(AtomicI32::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reach_ring_drain_checkpoint(&self) {
+        let checkpoint = self.ring_drain_checkpoint.lock().take();
+        if let Some(checkpoint) = checkpoint {
+            checkpoint();
         }
     }
 }

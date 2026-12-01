@@ -92,6 +92,20 @@ link while that result is in flight. The publish-wins regression holds this
 interleaving at the transport boundary and checks the exact tail at a local
 receiver before Stop returns Idle.
 
+The ring drain runs after the producer stops. An empty unsent queue is final
+only once the egress worker has finished applying its reconnect result:
+
+| State at the drain check | Decision |
+| --- | --- |
+| Healthy link, unsent bytes | Wait for the worker to send them. |
+| Healthy link, no unsent bytes | Finish the ring drain. The separate send-buffer drain still waits for peer ACKs. |
+| Retained but unacknowledged bytes, reconnect pending | Wait for the result even if the unsent queue is empty. Transport acceptance is not peer delivery. |
+| Replacement succeeded, result not yet applied | Keep the ring open. A rewind can turn retained bytes back into unsent work. |
+| Success applied, including recovery of the original socket | Recheck the current unsent queue after any rewind. Only a replacement rewinds. |
+| Cancellation or failure not yet applied | Wait for the worker to settle the result, within the same budget. |
+| Cancellation or failure applied, link down, or retry window spent | Stop waiting. No usable sender or unresolved rewind remains. |
+| Egress worker already exited, or ring-drain deadline elapsed | Stop waiting regardless of the backlog. The existing release fence still applies. |
+
 The handshake budget does not bound address resolution, native setup or
 native close. A synchronous connector that cannot be interrupted must return
 before egress can join; the retained path stays fenced even after the Stop reply

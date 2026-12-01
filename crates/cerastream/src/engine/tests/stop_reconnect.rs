@@ -8,6 +8,9 @@ use crate::engine::change_policy::ChangeDeadlines;
 
 use super::*;
 
+#[path = "retained_stop_tail.rs"]
+mod retained_stop_tail;
+
 struct HeldConnector {
     starts: AtomicUsize,
     entered: Notify,
