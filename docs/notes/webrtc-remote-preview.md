@@ -83,33 +83,71 @@ advisory `max-bytes`. A never-answered session can queue media until detach or t
 existing ICE deadline. Queue limits, C1/C3 sidecars/rebuilds, and board-only capture
 paths are unchanged. No RSS acceptance row is closed: ordinary host cycles already
 freed the bin, and the demonstrated promise-retention case is fault-injected.
+The device's GStreamer 1.26.2 stack remains a separate qualification boundary.
 
-### Teardown waits for the offer being applied (2026-12-01)
+### Teardown never closes ICE under an offer apply, and never waits unboundedly (2026-12-01)
 
 Ubuntu 26.04 CI runners (GStreamer 1.28.2, libnice 0.1.23) aborted three different
 WebRTC tests with `double free or corruption (out)`; no failed Ubuntu 24.04 run
 shows it. webrtcbin 1.28 closes its ICE agent in `READY_TO_NULL` before joining the
 thread that applies descriptions. Closing removes the libnice streams, so a host
-candidate that thread emits afterwards is looked up for a missing stream: libnice
-before 0.1.24 reports success without writing the credentials, and GStreamer
-1.28.0-1.28.7 then frees its uninitialized credential pointers. GStreamer 1.28.8 or
-libnice 0.1.24 each reduce this to a warning. webrtcbin 1.26, the device's trixie
-runtime, joins that thread before closing ICE and cannot reach it.
+candidate that thread emits afterwards is looked up for a missing stream, and
+GStreamer 1.28.0-1.28.7 (`gst_webrtc_nice_fill_local_candidate_credentials`) stores
+its uninitialized credential locals in the candidate and frees them. libnice does
+not decide the outcome: 0.1.21-0.1.23 report success without writing the
+credentials, and 0.1.24 reports failure, which 1.28.0-1.28.7 only `g_warn_if_fail`
+before using the same uninitialized locals. Only GStreamer 1.28.8 or later is safe:
+it initializes them and returns on a failed lookup (a `Failed to get local
+credentials` warning, observed on 1.28.9 with libnice 0.1.24). webrtcbin 1.26, the
+device's trixie runtime, joins that thread before closing ICE and cannot crash here.
 
-The consumer used to hand the offer to the caller before webrtcbin applied it, so
-a teardown reacting to the offer landed inside that apply. Now `on_offer` fires
-only after `set-local-description` replies, and `Drop` closes the apply slot and
-waits for an apply still in flight before setting `NULL`. Parking the apply after
-its first host candidate and releasing it on libnice's `streams-removed` reproduced
-the CI abort on the exact 1.28.2/0.1.23 pair; with the change, teardown waits and
-the streams are removed after the last candidate. Host candidates are emitted
-inside the apply; candidates gathered later (server-reflexive with an explicit
-STUN server, never shipped) are outside this ordering.
+`WebrtcConsumer` therefore owns every offer apply it starts until the apply settles,
+that is until its promise is answered or dropped unanswered:
+
+- `on_offer` receives `Ok(sdp)` only after `set-local-description` succeeded, and
+  `OfferFailure` when webrtcbin replies with an `error` structure or drops the
+  request. The WebSocket driver turns a failure into `webrtc-failed` (`ice_failed`),
+  never an offer frame.
+- Teardown refuses new applies and waits at most 1 s for outstanding ones, then sets
+  `NULL`. An apply still outstanding is never closed under: the graph stays PLAYING
+  with no input (handlers disconnected, nothing feeds `appsrc`), and the apply that
+  settles last sets it to `NULL` through `gst_element_call_async`, because it may
+  settle on webrtcbin's own thread, which a `NULL` transition joins. Stop, socket
+  close and the 30 s ICE deadline therefore return within about a second and release
+  the session slot and preview demand.
+- An apply that never settles keeps its graph (one idle webrtcbin graph and its
+  GStreamer threads, no Rust thread) for the life of the process. At most
+  `QUARANTINE_LIMIT` (4) such graphs exist: `attach` refuses new consumers at that
+  count, so the viewer gets `webrtc-failed` and the CeraUI ladder descends, until one
+  is released.
+
+Devices (GStreamer 1.26.2) do not need the wait to avoid this crash. It stays
+unconditional because it is free on the normal path (the offer reaches the caller
+only after its apply settled, so a later teardown finds nothing outstanding) and
+because 1.26's own `NULL` transition joins a stalled apply with no bound; the
+quarantine bounds Stop there too. No board ran this change.
+
+Parking a real apply after its first host candidate reproduced the CI abort on the
+exact 1.28.2/0.1.23 packages under gdb (`nice_candidate_free` from `_on_new_candidate`,
+nice.c:690). That interleaving is now
+`apply::teardown_never_closes_ice_while_the_apply_emits_host_candidates`: it parks
+the apply in a libnice `new-candidate-full` handler and requires teardown to return
+first and `streams-removed` (the ICE close) to follow the last candidate. Setting
+`NULL` at once closes ICE under the parked apply; an unbounded wait only returns when
+the test's 10 s safety release fires. `apply::*` also covers an apply held forever, an
+`error` reply and a dropped request; `webrtc_ws_apply` drives the real preview
+WebSocket with one session slot through a rejection, `QUARANTINE_LIMIT` Stops during
+never-answered applies, the refusal at the limit and the recovery.
+
+Outside this bound, as before: `NULL` still joins webrtcbin's thread, so a stalled
+non-apply task (a remote answer) can still hold teardown; candidates gathered after
+the apply (server-reflexive with an explicit STUN server, never shipped) are outside
+the ordering.
 
 ```sh
-cargo test -p cerastream-core --features webrtc --test webrtc_live -- ownership::offer_reaches_the_caller_only_after_webrtcbin_applies_it
+cargo nextest run -p cerastream-core --features webrtc \
+  -E 'binary(webrtc_ws_apply) | (binary(webrtc_live) & test(/^(apply|ownership)::/))'
 ```
-The device's GStreamer 1.26.2 stack remains a separate qualification boundary.
 
 ## The leg's encoder may be hardware — WebRTC still never encodes (Todo 8/9)
 

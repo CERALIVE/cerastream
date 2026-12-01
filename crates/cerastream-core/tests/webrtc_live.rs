@@ -16,6 +16,8 @@
 
 #![cfg(feature = "webrtc")]
 
+#[path = "webrtc_lifecycle/apply.rs"]
+mod apply;
 #[path = "webrtc_lifecycle/ownership.rs"]
 mod ownership;
 #[path = "webrtc_lifecycle/peer.rs"]
@@ -27,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::preview::framing::AccessUnit;
 use cerastream_core::preview::{
-    IceCandidate, IceConnState, RemoteSessionManager, SignalingAction, SignalingInput,
-    SignalingState, StunConfig, WebrtcConsumer, WEBRTC_ELEMENT_NAMES,
+    IceCandidate, IceConnState, OfferFailure, RemoteSessionManager, SignalingAction,
+    SignalingInput, SignalingState, StunConfig, WebrtcConsumer, WEBRTC_ELEMENT_NAMES,
 };
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -62,7 +64,7 @@ fn synthetic_keyframe() -> Vec<u8> {
 
 /// A `webrtcbin` signal marshalled off its glib thread into the single-threaded pump.
 enum OffererSig {
-    Offer(String),
+    Offer(Result<String, OfferFailure>),
     LocalIce(IceCandidate),
     State(IceConnState),
 }
@@ -97,10 +99,10 @@ fn wire_offerer(
 
 /// Feed keyframes so `h264parse → rtph264pay` caps resolve, then ask `webrtcbin`
 /// for the offer explicitly (cerastream is the offerer).
-fn request_offer(consumer: &WebrtcConsumer, offer_tx: mpsc::Sender<String>) {
+fn request_offer(consumer: &WebrtcConsumer, offer_tx: mpsc::Sender<Result<String, OfferFailure>>) {
     warm_up(consumer, 15);
-    consumer.create_offer(move |sdp| {
-        let _ = offer_tx.send(sdp);
+    consumer.create_offer(move |offer| {
+        let _ = offer_tx.send(offer);
     });
 }
 
@@ -136,8 +138,8 @@ fn drive_loop(
     // Prime caps, then request the offer explicitly (see `wire_offerer`).
     warm_up(consumer, 15);
     let offer_tx = o_tx.clone();
-    consumer.create_offer(move |sdp| {
-        let _ = offer_tx.send(OffererSig::Offer(sdp));
+    consumer.create_offer(move |offer| {
+        let _ = offer_tx.send(OffererSig::Offer(offer));
     });
 
     while Instant::now() < deadline && !connected {
@@ -146,7 +148,8 @@ fn drive_loop(
 
         while let Ok(sig) = o_rx.try_recv() {
             match sig {
-                OffererSig::Offer(sdp) => {
+                OffererSig::Offer(offer) => {
+                    let sdp = offer.expect("webrtcbin applied its offer");
                     offer_seen = true;
                     for action in signal(mgr, id, SignalingInput::LocalOffer(sdp)) {
                         if let SignalingAction::SendOffer(sdp) = action {
@@ -288,6 +291,7 @@ fn webrtcbin_generates_a_real_offer_sdp_not_none() {
     request_offer(&consumer, otx);
     let sdp =
         pump_recv(&consumer, &orx, Duration::from_secs(10)).expect("offer SDP produced (≠ None)");
+    let sdp = sdp.expect("webrtcbin applied its offer");
 
     assert!(!sdp.trim().is_empty(), "offer SDP is non-empty");
     assert!(
@@ -428,7 +432,9 @@ fn drop_mid_negotiation_leaks_nothing() {
     // Produce the offer, register it in the FSM, then drop BEFORE any answer arrives.
     let (otx, orx) = mpsc::channel();
     request_offer(&consumer, otx);
-    let sdp = pump_recv(&consumer, &orx, Duration::from_secs(10)).expect("offer produced");
+    let sdp = pump_recv(&consumer, &orx, Duration::from_secs(10))
+        .expect("offer produced")
+        .expect("webrtcbin applied its offer");
     let _ = mgr.signal(&id, SignalingInput::LocalOffer(sdp));
     assert_eq!(mgr.state(&id), Some(SignalingState::AwaitingAnswer));
 

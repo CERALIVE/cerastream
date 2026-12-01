@@ -78,4 +78,7 @@ pub use leg::PreviewLeg;
 pub use meter_sidecar::MeterSidecarPipeline;
 
 #[cfg(feature = "webrtc")]
-pub use webrtc::{IceConnState, WebrtcConsumer, WebrtcConsumerError, WEBRTC_ELEMENT_NAMES};
+pub use webrtc::{
+    IceConnState, OfferFailure, WebrtcConsumer, WebrtcConsumerError, QUARANTINE_LIMIT,
+    WEBRTC_ELEMENT_NAMES,
+};

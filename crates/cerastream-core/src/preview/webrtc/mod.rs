@@ -31,6 +31,8 @@
 //!   * `signaling` — the [`SignalingMachine`] FSM + its typed events/errors.
 //!   * `session` — the [`RemoteSessionManager`] cap + ICE-deadline registry.
 
+#[cfg(feature = "webrtc")]
+mod apply;
 mod ice;
 mod session;
 mod signaling;
@@ -61,5 +63,7 @@ pub use signaling::{
     SignalingMachine, SignalingState,
 };
 
+#[cfg(feature = "webrtc")]
+pub use apply::{OfferFailure, QUARANTINE_LIMIT};
 #[cfg(feature = "webrtc")]
 pub use ice::{IceConnState, WebrtcConsumer, WebrtcConsumerError, WEBRTC_ELEMENT_NAMES};

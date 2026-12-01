@@ -83,7 +83,10 @@ fn unanswered_cycles_release_bin_and_signal_captures() {
         let probes = tracked_bridges(&consumer);
         let (tx, rx) = mpsc::channel();
         request_offer(&consumer, tx);
-        assert!(pump_recv(&consumer, &rx, Duration::from_secs(10)).is_some());
+        assert!(matches!(
+            pump_recv(&consumer, &rx, Duration::from_secs(10)),
+            Some(Ok(_))
+        ));
         let weak = consumer.webrtcbin().downgrade();
         let observer = consumer.webrtcbin().clone();
         // When the client abandons negotiation.
@@ -114,17 +117,18 @@ fn offer_reaches_the_caller_only_after_webrtcbin_applies_it() {
     let bin = consumer.webrtcbin().downgrade();
     let (tx, rx) = mpsc::channel();
     warm_up(&consumer, 15);
-    consumer.create_offer(move |sdp| {
+    consumer.create_offer(move |offer| {
         let applied = bin
             .upgrade()
             .and_then(|bin| {
                 bin.property::<Option<gst_webrtc::WebRTCSessionDescription>>("local-description")
             })
             .and_then(|local| local.sdp().as_text().ok());
-        let _ = tx.send((sdp, applied));
+        let _ = tx.send((offer, applied));
     });
     // When the offer reaches the caller.
     let (offer, applied) = pump_recv(&consumer, &rx, Duration::from_secs(10)).expect("offer");
+    let offer = offer.expect("webrtcbin applied its offer");
     consumer.detach();
     // Then webrtcbin has already applied it, so that teardown cannot overlap the
     // ICE gathering the local description starts.
