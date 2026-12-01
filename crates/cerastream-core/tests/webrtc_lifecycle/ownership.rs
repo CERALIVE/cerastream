@@ -1,5 +1,7 @@
 use std::sync::{Arc, Mutex};
 
+use gstreamer_webrtc as gst_webrtc;
+
 use super::*;
 
 const CYCLES: usize = 20;
@@ -99,6 +101,34 @@ fn unanswered_cycles_release_bin_and_signal_captures() {
         observations.push((retained, weak.upgrade().is_some()));
     }
     assert_eq!(observations, vec![([0; 3], false); CYCLES]);
+}
+
+#[test]
+fn offer_reaches_the_caller_only_after_webrtcbin_applies_it() {
+    if !media_path_available() {
+        eprintln!("SKIP: WebRTC media path unavailable");
+        return;
+    }
+    // Given a caller that may tear the consumer down as soon as its offer arrives.
+    let consumer = WebrtcConsumer::attach(&StunConfig::default()).unwrap();
+    let bin = consumer.webrtcbin().downgrade();
+    let (tx, rx) = mpsc::channel();
+    warm_up(&consumer, 15);
+    consumer.create_offer(move |sdp| {
+        let applied = bin
+            .upgrade()
+            .and_then(|bin| {
+                bin.property::<Option<gst_webrtc::WebRTCSessionDescription>>("local-description")
+            })
+            .and_then(|local| local.sdp().as_text().ok());
+        let _ = tx.send((sdp, applied));
+    });
+    // When the offer reaches the caller.
+    let (offer, applied) = pump_recv(&consumer, &rx, Duration::from_secs(10)).expect("offer");
+    consumer.detach();
+    // Then webrtcbin has already applied it, so that teardown cannot overlap the
+    // ICE gathering the local description starts.
+    assert_eq!(applied.as_deref(), Some(offer.as_str()));
 }
 
 #[test]

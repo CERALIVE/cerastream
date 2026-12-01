@@ -65,6 +65,8 @@ pub use live::{IceConnState, WebrtcConsumer, WebrtcConsumerError, WEBRTC_ELEMENT
 
 #[cfg(feature = "webrtc")]
 mod live {
+    use std::sync::Arc;
+
     use gstreamer as gst;
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
@@ -123,14 +125,23 @@ mod live {
     /// The live `webrtcbin` consumer: a self-contained
     /// `appsrc → h264parse → rtph264pay → webrtcbin` sub-pipeline fed by Task 27's
     /// shared access-unit stream (no second encode). cerastream is the offerer.
-    /// Dropping the consumer (or [`detach`](Self::detach)) brings the pipeline to
-    /// `Null`, removing every `webrtcbin` element from the running graph.
+    /// Dropping the consumer (or [`detach`](Self::detach)) waits for an offer
+    /// `webrtcbin` is still applying, then brings the pipeline to `Null`, removing
+    /// every `webrtcbin` element from the running graph.
     pub struct WebrtcConsumer {
         pipeline: gst::Pipeline,
         appsrc: gst_app::AppSrc,
         webrtcbin: gst::Element,
         handlers: Mutex<Vec<gst::glib::SignalHandlerId>>,
         offer: Mutex<Option<gst::Promise>>,
+        applying: Arc<Mutex<LocalOffer>>,
+    }
+
+    /// The reply for the offer `webrtcbin` is applying as its local description,
+    /// until teardown closes the slot so no later offer starts applying.
+    enum LocalOffer {
+        Open(Option<gst::Promise>),
+        Closed,
     }
 
     impl WebrtcConsumer {
@@ -205,6 +216,7 @@ mod live {
                 webrtcbin,
                 handlers: Mutex::new(Vec::new()),
                 offer: Mutex::new(None),
+                applying: Arc::new(Mutex::new(LocalOffer::Open(None))),
             })
         }
 
@@ -274,15 +286,17 @@ mod live {
         }
 
         /// Ask `webrtcbin` for an offer (cerastream is the offerer), set it as the
-        /// local description, and hand the offer SDP text to `on_offer`. This is the
-        /// standard `create-offer → set-local-description` media-producer flow; the
-        /// reply fires on a GStreamer thread, so `on_offer` runs off the caller.
+        /// local description, and hand the offer SDP text to `on_offer` once
+        /// `webrtcbin` has applied it. This is the standard
+        /// `create-offer → set-local-description` media-producer flow; the replies
+        /// fire on a GStreamer thread, so `on_offer` runs off the caller.
         /// A new request interrupts any previous outstanding offer request.
         pub fn create_offer<F>(&self, on_offer: F)
         where
             F: FnOnce(String) + Send + 'static,
         {
             let webrtcbin = self.webrtcbin.downgrade();
+            let applying = Arc::clone(&self.applying);
             let promise = gst::Promise::with_change_func(move |reply| {
                 let Some(offer) = (match reply {
                     Ok(Some(reply)) => reply
@@ -296,11 +310,20 @@ mod live {
                 let Some(webrtcbin) = webrtcbin.upgrade() else {
                     return;
                 };
-                webrtcbin
-                    .emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
-                if let Ok(sdp) = offer.sdp().as_text() {
-                    on_offer(sdp);
+                let sdp = offer.sdp().as_text();
+                let applied = gst::Promise::with_change_func(move |applied| {
+                    if let (Ok(_), Ok(sdp)) = (applied, sdp) {
+                        on_offer(sdp);
+                    }
+                });
+                {
+                    let mut slot = applying.lock();
+                    let LocalOffer::Open(pending) = &mut *slot else {
+                        return;
+                    };
+                    *pending = Some(applied.clone());
                 }
+                webrtcbin.emit_by_name::<()>("set-local-description", &[&offer, &applied]);
             });
             // Interrupt outside the lock: cancellation invokes the change callback.
             let previous = self.offer.lock().replace(promise.clone());
@@ -370,6 +393,14 @@ mod live {
             }
             if let Some(promise) = self.offer.get_mut().take() {
                 promise.interrupt();
+            }
+            // webrtcbin 1.28 closes its ICE agent before joining the thread that
+            // applies the offer; a host candidate that thread emits after the close
+            // is freed from uninitialized memory on GStreamer < 1.28.8 with
+            // libnice < 0.1.24, so let the apply finish first.
+            let applying = std::mem::replace(&mut *self.applying.lock(), LocalOffer::Closed);
+            if let LocalOffer::Open(Some(applied)) = applying {
+                applied.wait();
             }
             let _ = self.pipeline.set_state(gst::State::Null);
         }

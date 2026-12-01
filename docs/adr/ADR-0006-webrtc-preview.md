@@ -229,9 +229,12 @@ non-trickle / SDP-embedded-candidate mode is offered.
   the WS driver's detach-then-close path:
   1. drops the session's `WebrtcConsumer` **exactly once** — consuming
      `detach(self)` delegates to `Drop`, which disconnects all owned signal-handler
-     IDs, interrupts/drops the retained offer promise, then sets the sub-pipeline
-     to `Null`. The offer callback holds only a weak bin reference. A newer offer
-     request interrupts its predecessor, so pending requests do not accumulate.
+     IDs, interrupts/drops the retained offer promise, waits for an offer
+     `webrtcbin` is still applying, then sets the sub-pipeline to `Null`. The offer
+     callback holds only a weak bin reference and hands the offer on only after
+     `webrtcbin` applied it ([why](../notes/webrtc-remote-preview.md#teardown-waits-for-the-offer-being-applied-2026-12-01)).
+     A newer offer request interrupts its predecessor, so pending requests do not
+     accumulate.
      Because `detach(self)` takes ownership, it is structurally impossible to detach
      twice; `Drop` covers the not-explicitly-detached consumer path too.
   2. calls `RemoteSessionManager::close(id)` to remove the map entry and release

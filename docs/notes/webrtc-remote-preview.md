@@ -83,6 +83,32 @@ advisory `max-bytes`. A never-answered session can queue media until detach or t
 existing ICE deadline. Queue limits, C1/C3 sidecars/rebuilds, and board-only capture
 paths are unchanged. No RSS acceptance row is closed: ordinary host cycles already
 freed the bin, and the demonstrated promise-retention case is fault-injected.
+
+### Teardown waits for the offer being applied (2026-12-01)
+
+Ubuntu 26.04 CI runners (GStreamer 1.28.2, libnice 0.1.23) aborted three different
+WebRTC tests with `double free or corruption (out)`; no failed Ubuntu 24.04 run
+shows it. webrtcbin 1.28 closes its ICE agent in `READY_TO_NULL` before joining the
+thread that applies descriptions. Closing removes the libnice streams, so a host
+candidate that thread emits afterwards is looked up for a missing stream: libnice
+before 0.1.24 reports success without writing the credentials, and GStreamer
+1.28.0-1.28.7 then frees its uninitialized credential pointers. GStreamer 1.28.8 or
+libnice 0.1.24 each reduce this to a warning. webrtcbin 1.26, the device's trixie
+runtime, joins that thread before closing ICE and cannot reach it.
+
+The consumer used to hand the offer to the caller before webrtcbin applied it, so
+a teardown reacting to the offer landed inside that apply. Now `on_offer` fires
+only after `set-local-description` replies, and `Drop` closes the apply slot and
+waits for an apply still in flight before setting `NULL`. Parking the apply after
+its first host candidate and releasing it on libnice's `streams-removed` reproduced
+the CI abort on the exact 1.28.2/0.1.23 pair; with the change, teardown waits and
+the streams are removed after the last candidate. Host candidates are emitted
+inside the apply; candidates gathered later (server-reflexive with an explicit
+STUN server, never shipped) are outside this ordering.
+
+```sh
+cargo test -p cerastream-core --features webrtc --test webrtc_live -- ownership::offer_reaches_the_caller_only_after_webrtcbin_applies_it
+```
 The device's GStreamer 1.26.2 stack remains a separate qualification boundary.
 
 ## The leg's encoder may be hardware — WebRTC still never encodes (Todo 8/9)
