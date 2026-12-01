@@ -27,6 +27,22 @@ export const stopSettlementSchema = z.object({
 });
 export type StopSettlement = z.infer<typeof stopSettlementSchema>;
 
+/** Why a stream ended (`lifecycle-authority`). The first recorded cause wins. */
+export const stopCauseSchema = z.enum(['operator', 'reconfigure', 'client', 'engine']);
+export type StopCause = z.infer<typeof stopCauseSchema>;
+
+/**
+ * The end of one engine stream identity (`lifecycle-authority`). Lifecycle
+ * frames keep carrying it until the engine creates the next identity.
+ */
+export const streamEndSchema = z.object({
+	stream_id: startAttemptIdSchema,
+	outcome: z.enum(['released', 'quarantined']),
+	cause: stopCauseSchema,
+	live_ms: z.number().int().nonnegative(), // commit to end; 0 if it never went live
+});
+export type StreamEnd = z.infer<typeof streamEndSchema>;
+
 /**
  * The engine's RESOLVED runtime encode state (0.4.0, additive), reported on the
  * `status` event as `active_encode`. Engine = reporter of record: this is the
@@ -99,6 +115,11 @@ export const statusEventSchema = z.object({
 	streaming: z.boolean(),
 	attempt_id: startAttemptIdSchema.optional(),
 	stop_settlement: stopSettlementSchema.optional(),
+	// lifecycle-authority (additive): the engine's own lifecycle facts.
+	stream_id: startAttemptIdSchema.optional(), // the identity this frame describes
+	vacant: z.boolean().optional(), // nothing owns the program, a Start fence or a change
+	stop_cause: stopCauseSchema.optional(), // the cause recorded for the current stream
+	last_end: streamEndSchema.optional(), // the latest stream end
 	active_input: z.string().optional(),
 	active_profile: z.string().optional(),
 	buffering: z.boolean().optional(),

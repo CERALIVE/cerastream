@@ -84,6 +84,10 @@ pub(crate) fn streaming_status(
     session_audio: cerastream_ipc::messages::SessionAudio,
 ) -> Event {
     Event::Status {
+        stream_id: None,
+        vacant: None,
+        stop_cause: None,
+        last_end: None,
         seq: 0,
         state: StreamState::Streaming,
         streaming: true,
@@ -306,16 +310,9 @@ pub(crate) fn clamp_audio_delay_ms(delay_ms: u32) -> u32 {
     delay_ms.min(cerastream_ipc::constants::AUDIO_DELAY_MAX_MS)
 }
 
-/// Apply the A/V-sync audio delay live by shifting running time at the `a_delay`
-/// identity's source pad (in nanoseconds). A no-op when the active graph
-/// has no audio-delay element.
-pub(crate) fn set_audio_delay(pipeline: &gst::Pipeline, delay_ms: u32) -> Result<(), EngineError> {
-    super::audio_mix::set_track_delays(pipeline, i64::from(delay_ms) * 1_000_000)
-}
-
-/// Signed variant of [`set_audio_delay`] for the start-path `AudioConfig.delay_ms`:
-/// a negative source-pad offset (i64 ns) shifts audio earlier. No-op without an
-/// `a_delay` element, same as its sibling.
+/// Apply the A/V-sync audio delay by shifting running time at the `a_delay`
+/// identity's source pad (in nanoseconds); a negative offset shifts audio
+/// earlier. A no-op when the active graph has no audio-delay element.
 pub(crate) fn set_audio_delay_signed(
     pipeline: &gst::Pipeline,
     delay_ms: i32,

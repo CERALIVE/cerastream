@@ -97,11 +97,14 @@ const GATE_POLL_MS: u64 = 20;
 /// "merge base" — not to widen that struct's visibility.
 struct InternalClaim {
     inner: Arc<parking_lot::Mutex<super::Inner>>,
+    bus: Arc<std::sync::OnceLock<cerastream_ipc::EventBus>>,
 }
 
 impl Drop for InternalClaim {
     fn drop(&mut self) {
-        self.inner.lock().change_in_flight = false;
+        let mut inner = self.inner.lock();
+        inner.change_in_flight = false;
+        super::authority::publish_authority(&self.bus, &inner);
     }
 }
 
@@ -247,11 +250,13 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         let cancel = Arc::new(AtomicBool::new(false));
         inner.transition_cancel = Some(Arc::clone(&cancel));
         inner.change_in_flight = true;
+        engine.publish_authority(&inner);
         (
             request,
             cancel,
             InternalClaim {
                 inner: Arc::clone(&engine.inner),
+                bus: Arc::clone(&engine.bus),
             },
         )
     };

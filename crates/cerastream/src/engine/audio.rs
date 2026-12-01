@@ -566,7 +566,7 @@ fn close_capture(
 /// parser → mpegtsmux.sink_%d` from `head` into `mux` using PRE-MADE
 /// `encoder`/`parser` (so a missing factory fails before the pipeline is mutated),
 /// returning the mux request pad. The `a_delay` identity keeps
-/// [`set_audio_delay`]/[`set_audio_delay_signed`] functional on the program
+/// [`set_audio_delay_signed`] functional on the program
 /// pipeline.
 ///
 /// The `level` element is the ACTIVE-state meter source ADR-0007 §4 routes

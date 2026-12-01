@@ -13,7 +13,7 @@ export const PROTOCOL_VERSION = 'cerastream-ipc/1' as const;
  * additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); this value
  * only moves when the wire schema itself does, in lockstep across both languages.
  */
-export const SCHEMA_VERSION = '0.29.0' as const;
+export const SCHEMA_VERSION = '0.30.0' as const;
 
 /** Known session route reasons; the wire schema accepts future strings too. */
 export const ROUTE_REASONS = [
@@ -147,8 +147,12 @@ export const PIPEWIRE_CAPTURE_FEATURE = 'pipewire-capture' as const;
 /** Two-leg RK3588 composition, emitted only after `rgacompositor` passes READY. */
 export const COMPOSITION_FEATURE = 'composition' as const;
 
-/** Read the attempt's Stop settlement and current Start fence. */
-export const STOP_SETTLEMENT_FEATURE = 'stop-settlement' as const;
+/**
+ * Lifecycle frames carry the engine's `stream_id`, `vacant`, `stop_cause` and
+ * `last_end`; `subscribe-events` accepts `authority`, `stop` a target and cause,
+ * and `reload-config` `live_only`.
+ */
+export const LIFECYCLE_AUTHORITY_FEATURE = 'lifecycle-authority' as const;
 
 /**
  * Named engine features `get-capabilities` advertises in `features`. This is the
@@ -177,7 +181,7 @@ export const ENGINE_FEATURES = [
 	AUDIO_IDLE_INPUT_METERS_FEATURE,
 	AUDIO_MIX_SOURCE_FOLLOW_FEATURE,
 	MIC_ROUTE_CHECK_FEATURE,
-	STOP_SETTLEMENT_FEATURE,
+	LIFECYCLE_AUTHORITY_FEATURE,
 ] as const;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */

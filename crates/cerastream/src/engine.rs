@@ -74,6 +74,7 @@ mod audio_backend;
 mod audio_bridge;
 mod audio_meter;
 mod audio_mix;
+mod authority;
 mod bitrate_bounds;
 mod buffering;
 mod build;
@@ -142,7 +143,6 @@ mod retime_watch_tests;
 mod retirement;
 mod start_attempt;
 mod state;
-mod stop_settlement;
 mod teardown;
 mod types;
 pub(crate) use self::preview_leg::SharedPreviewLeg;
@@ -260,7 +260,7 @@ pub(crate) use self::devices::{
 pub(crate) use self::encode::{
     build_composition_tail_spec, build_encode_tail_spec, clamp_audio_delay_ms,
     encoder_bitrate_property, encoder_bitrate_unit, leg_output_caps, make, resolved_encode_wire,
-    set_audio_delay, set_audio_delay_signed, streaming_status, video_codec_label,
+    set_audio_delay_signed, streaming_status, video_codec_label,
 };
 #[cfg(test)]
 pub(crate) use self::hardware::{
@@ -655,7 +655,10 @@ pub(crate) struct Inner {
     session: Option<Session>,
     reservations: start_attempt::Reservations,
     attempt_owner: Option<Arc<start_attempt::AttemptOwner>>,
-    recent_settlements: stop_settlement::RecentSettlements,
+    /// The unscoped (legacy) Start's engine identity, from its claim to its end.
+    legacy_stream: Option<start_attempt::LegacyStream>,
+    /// The latest stream end; cleared only when a new identity is created.
+    last_end: Option<cerastream_ipc::events::StreamEnd>,
     /// The codec slot of the unscoped build being assembled, until it commits or fails.
     assembling: Option<Arc<Mutex<Option<String>>>>,
     retiring: Option<retirement::SessionRetirement>,
@@ -764,8 +767,23 @@ pub struct Engine {
     start_meter_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
     start_commit_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
+    /// Test seam: hold a terminal path once its audio restore settled.
     #[cfg(test)]
-    stop_settlement_snapshot_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
+    terminal_settled: Mutex<Option<lifecycle_jobs::TestBarrier>>,
+    #[cfg(test)]
+    restore_passes: std::sync::atomic::AtomicUsize,
+    /// Test seam: hold a `live_only` reload before its section, then report it.
+    #[cfg(test)]
+    live_reload_barrier: Mutex<Option<reload::LiveReloadBarrier>>,
+    #[cfg(test)]
+    live_reload_done:
+        Mutex<Option<tokio::sync::oneshot::Sender<Option<cerastream_ipc::messages::ReloadLive>>>>,
+    /// Test seam: Stop signals its lock entry and reports what it found there.
+    #[cfg(test)]
+    stop_lock_witness: Mutex<Option<lifecycle::StopLockWitness>>,
+    /// Test seam: a preview capability the host platform's profile does not declare.
+    #[cfg(test)]
+    preview_capability_override: Mutex<Option<cerastream_hal::PreviewEncoderSpec>>,
     known_good: Mutex<change_policy::KnownGood>,
     /// Per-phase deadlines the config-change transaction runs under. Production
     /// uses [`change_policy::ChangeDeadlines::PRODUCTION`]; tests shrink them so
@@ -814,7 +832,8 @@ impl Engine {
                 session: None,
                 reservations: start_attempt::Reservations::default(),
                 attempt_owner: None,
-                recent_settlements: stop_settlement::RecentSettlements::default(),
+                legacy_stream: None,
+                last_end: None,
                 assembling: None,
                 retiring: None,
                 state: StreamState::Idle,
@@ -858,7 +877,17 @@ impl Engine {
             #[cfg(test)]
             start_commit_barrier: Mutex::new(None),
             #[cfg(test)]
-            stop_settlement_snapshot_barrier: Mutex::new(None),
+            terminal_settled: Mutex::new(None),
+            #[cfg(test)]
+            restore_passes: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            live_reload_barrier: Mutex::new(None),
+            #[cfg(test)]
+            live_reload_done: Mutex::new(None),
+            #[cfg(test)]
+            stop_lock_witness: Mutex::new(None),
+            #[cfg(test)]
+            preview_capability_override: Mutex::new(None),
             known_good: Mutex::new(change_policy::KnownGood::default()),
             change_deadlines: Mutex::new(change_policy::ChangeDeadlines::PRODUCTION),
             #[cfg(test)]
@@ -917,9 +946,11 @@ impl Engine {
         }
     }
 
-    fn publish_lifecycle(&self, event: Event) {
+    /// Publish a lifecycle edge stamped with the engine's authority facts. The
+    /// caller holds `inner`, which orders every lifecycle publication.
+    fn publish_lifecycle(&self, inner: &Inner, event: Event) {
         if let Some(bus) = self.bus.get() {
-            bus.publish_lifecycle(event);
+            bus.publish_lifecycle(event.with_authority(&inner.authority()));
         }
     }
 
@@ -971,13 +1002,6 @@ impl EngineControl for Engine {
         params: cerastream_ipc::start_attempt::CancelStart,
     ) -> Result<cerastream_ipc::start_attempt::CancelStart, EngineError> {
         self.cancel_start_impl(params).await
-    }
-
-    fn stop_settlement(
-        &self,
-        params: cerastream_ipc::stop_settlement::StopSettlementParams,
-    ) -> Result<cerastream_ipc::stop_settlement::StopSettlementResult, EngineError> {
-        Ok(self.stop_settlement_snapshot(params.attempt_id))
     }
 
     async fn set_audio_mix(

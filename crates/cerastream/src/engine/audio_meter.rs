@@ -200,6 +200,11 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// engine's own pick when the selector is on Auto (`None`). The preference only
     /// REORDERS candidates — [`Self::reconcile`]'s delivery-confirmation still
     /// demotes it if it cannot produce audio.
+    #[cfg(test)]
+    pub(crate) fn preferred_device(&self) -> Option<&str> {
+        self.preferred.as_deref()
+    }
+
     pub(crate) fn set_preferred_device(&mut self, preferred: Option<String>) {
         if self.preferred == preferred {
             return;

@@ -19,12 +19,13 @@ interface MockServer {
 	path: string;
 	connections: number;
 	subscribeCount: number;
+	subscribes: unknown[];
 	dropActive(): void;
 	stop(): void;
 }
 
 function startMock(path: string, snapshots = false): MockServer {
-	const state = { connections: 0, subscribeCount: 0 };
+	const state = { connections: 0, subscribeCount: 0, subscribes: [] as unknown[] };
 	let active: Socket<undefined> | undefined;
 
 	const server = Bun.listen<undefined>({
@@ -46,6 +47,7 @@ function startMock(path: string, snapshots = false): MockServer {
 						});
 					} else if (msg.method === 'subscribe-events') {
 						state.subscribeCount += 1;
+						state.subscribes.push(msg.params);
 						const params = subscribeEventsParamsSchema.parse(msg.params);
 						const result = JSON.stringify({
 							jsonrpc: '2.0',
@@ -74,6 +76,9 @@ function startMock(path: string, snapshots = false): MockServer {
 		},
 		get subscribeCount() {
 			return state.subscribeCount;
+		},
+		get subscribes() {
+			return state.subscribes;
 		},
 		dropActive() {
 			active?.end();
@@ -118,6 +123,29 @@ test('opt-in receives a coalesced lifecycle receipt on subscribe and reconnect',
 		await reconnected.promise;
 		expect(observed).toEqual([expected, expected]);
 		expect(legacy).toEqual([]);
+	} finally {
+		await client.close();
+		mock.stop();
+	}
+}, 2000);
+
+test('auto-reconnect keeps an authority subscription in its own mode', async () => {
+	const path = join(tmp, 'authority.sock');
+	const mock = startMock(path, true);
+	const client = await connect({
+		socketPath: path,
+		autoReconnect: true,
+		reconnectInitialDelayMs: 1,
+	});
+	const reconnected = Promise.withResolvers<void>();
+	try {
+		const params = { topics: ['status' as const], snapshot: true, authority: true };
+		await client.subscribeEvents(params, () => {
+			if (mock.connections === 2) reconnected.resolve();
+		});
+		mock.dropActive();
+		await reconnected.promise;
+		expect(mock.subscribes).toEqual([params, params]);
 	} finally {
 		await client.close();
 		mock.stop();

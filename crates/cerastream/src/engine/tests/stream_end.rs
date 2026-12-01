@@ -1,75 +1,104 @@
+//! Recorded stream ends on the authority view. These replace the unpublished
+//! `stop-settlement` query: each of its assertions now reads the same fact from
+//! `stream_id`, `vacant` and `last_end`.
+
+use super::lifecycle_authority::{assert_end, assert_view, observe};
 use super::*;
 
 const NEVER_SEEN: &str = "f40cf49d-8284-4fab-b1b5-91e11b77432b";
 
-pub(super) async fn assert_settlement(
-    peer: &mut Peer,
-    id: &Value,
-    (outcome, state, held): (&str, &str, bool),
-) {
-    let reply = peer
-        .call("stop-settlement", json!({"attempt_id": id}))
-        .await;
-    assert_eq!(
-        reply["result"],
-        json!({"attempt_id": id, "outcome": outcome, "state": state, "held": held}),
-        "{reply}"
-    );
+fn names(view: &Value, id: &Value) -> bool {
+    view.get("stream_id") == Some(id) || view["last_end"].get("stream_id") == Some(id)
 }
 
 #[tokio::test]
-async fn advertises_the_query_and_reports_unknown_for_an_unseen_attempt() {
+async fn advertises_lifecycle_authority_and_reports_no_end_for_an_unseen_stream() {
     let (_, _, server) = setup();
     let mut peer = Peer::connect(&server).await;
     let caps = peer.call("get-capabilities", Value::Null).await;
-    assert!(caps["result"]["features"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("stop-settlement")));
-    assert_settlement(&mut peer, &json!(NEVER_SEEN), ("unknown", "idle", false)).await;
+    let features = caps["result"]["features"].as_array().unwrap();
+    assert!(features.contains(&json!("lifecycle-authority")), "{caps}");
+    assert!(!features.contains(&json!("stop-settlement")), "{caps}");
+    let removed = peer
+        .call("stop-settlement", json!({"attempt_id": NEVER_SEEN}))
+        .await;
+    assert_eq!(removed["error"]["code"], -32601, "{removed}");
+    let view = authority_view(&server).await;
+    assert_view(&view, "idle", None, true);
+    assert_eq!(view.get("last_end"), None, "{view}");
+    assert!(!names(&view, &json!(NEVER_SEEN)));
 }
 
 #[tokio::test]
-async fn settlement_requires_a_valid_attempt_id() {
+async fn targeted_requests_require_valid_ids() {
     let (_, _, server) = setup();
     let mut peer = Peer::connect(&server).await;
-    for request in [Value::Null, json!({}), json!({"attempt_id": "invalid"})] {
-        let reply = peer.call("stop-settlement", request).await;
-        assert_eq!(reply["error"]["code"], -32602);
-        assert_eq!(reply["error"]["data"]["code"], "cerastream.params.invalid");
+    for (method, request) in [
+        ("stop", json!({"attempt_id": "invalid"})),
+        ("reload-config", json!({"live_only": true})),
+        (
+            "reload-config",
+            json!({"live_only": true, "stream_id": "invalid"}),
+        ),
+        (
+            "subscribe-events",
+            json!({"topics":["status"],"authority": true}),
+        ),
+    ] {
+        let reply = peer.call(method, request).await;
+        assert_eq!(reply["error"]["code"], -32602, "{method}: {reply}");
+        assert_eq!(
+            reply["error"]["data"]["code"], "cerastream.params.invalid",
+            "{method}: {reply}"
+        );
     }
 }
 
 #[tokio::test]
-async fn settlement_follows_the_attempt_past_stop_and_later_start() {
+async fn the_end_follows_the_stream_past_stop_and_until_the_next_identity() {
     let mut pending = PendingStop::hold(false).await;
-    let mut reader = Peer::connect(&pending.server).await;
-    assert_settlement(&mut reader, &pending.id, ("held", "streaming", true)).await;
+    assert_view(
+        &authority_view(&pending.server).await,
+        "streaming",
+        Some(&pending.id),
+        false,
+    );
     pending.expect_pending(0).await;
-    assert_settlement(&mut reader, &pending.id, ("retiring", "stopping", true)).await;
+    assert_view(
+        &authority_view(&pending.server).await,
+        "stopping",
+        Some(&pending.id),
+        false,
+    );
 
     pending.release.send(()).unwrap();
     let terminal = terminal_edge(&pending.engine, &mut pending.observer).await;
     assert_eq!(terminal["stop_settlement"]["attempt_id"], pending.id);
-    assert_settlement(&mut reader, &pending.id, ("released", "idle", false)).await;
+    let idle = authority_view(&pending.server).await;
+    assert_view(&idle, "idle", None, true);
+    assert_end(&idle, &pending.id, "released", "client");
 
     let mut successor_peer = Peer::connect(&pending.server).await;
     let successor = successor_peer.prepare().await;
     let reply = successor_peer.call("start", start_with(&successor)).await;
     assert_eq!(reply["result"]["attempt_id"], successor, "{reply}");
-    assert_settlement(&mut reader, &pending.id, ("released", "streaming", true)).await;
-    assert_settlement(&mut reader, &successor, ("held", "streaming", true)).await;
+    let live = authority_view(&pending.server).await;
+    assert_view(&live, "streaming", Some(&successor), false);
+    assert_eq!(
+        live.get("last_end"),
+        None,
+        "a new identity clears the end: {live}"
+    );
     assert_eq!(
         pending.operator.call("stop", Value::Null).await["result"]["state"],
         "idle"
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn settlement_snapshot_cannot_mix_idle_with_a_successor_start_fence() {
+#[tokio::test]
+async fn a_snapshot_never_mixes_an_end_with_a_successor_fence() {
     let (engine, _, server) = setup();
     let mut operator = Peer::connect(&server).await;
-    let mut reader = Peer::connect(&server).await;
     let id = operator.prepare().await;
     assert_eq!(
         operator.call("start", start_with(&id)).await["result"]["attempt_id"],
@@ -79,44 +108,28 @@ async fn settlement_snapshot_cannot_mix_idle_with_a_successor_start_fence() {
         operator.call("stop", Value::Null).await["result"]["state"],
         "idle"
     );
+    assert_end(&authority_view(&server).await, &id, "released", "client");
 
     let successor = operator.prepare().await;
-    let (entered, at_snapshot) = oneshot::channel();
-    let (resume, parked) = oneshot::channel();
-    *engine.stop_settlement_snapshot_barrier.lock() = Some((entered, parked));
-    reader
-        .send("stop-settlement", json!({"attempt_id": id}))
-        .await;
-    timeout(Duration::from_secs(5), at_snapshot)
+    let (resume, held) = oneshot::channel();
+    let (entered, observed) = oneshot::channel();
+    *engine.start_commit_barrier.lock() = Some((entered, held));
+    operator.send("start", start_with(&successor)).await;
+    timeout(Duration::from_secs(5), observed)
         .await
         .unwrap()
         .unwrap();
-
-    let between_locks = engine.inner.try_lock().is_some();
-    operator.send("start", start_with(&successor)).await;
-    // If the reader yielded the state lock, force B to commit in that gap.
-    // Otherwise release the snapshot first so the writer can acquire the lock.
-    let committed_in_gap = if between_locks {
-        let reply = operator.next().await;
-        assert_eq!(reply["result"]["attempt_id"], successor);
-        Some(reply)
-    } else {
-        None
-    };
+    let fenced = authority_view(&server).await;
+    assert_view(&fenced, "starting", Some(&successor), false);
+    assert_eq!(fenced.get("last_end"), None, "{fenced}");
     resume.send(()).unwrap();
-    let snapshot = reader.next().await;
-    assert_eq!(snapshot["id"], reader.last);
-    assert_eq!(
-        snapshot["result"],
-        json!({"attempt_id": id, "outcome": "released", "state": "idle", "held": false}),
-        "{snapshot}"
+    assert_eq!(operator.next().await["result"]["attempt_id"], successor);
+    assert_view(
+        &authority_view(&server).await,
+        "streaming",
+        Some(&successor),
+        false,
     );
-    let committed = match committed_in_gap {
-        Some(reply) => reply,
-        None => operator.next().await,
-    };
-    assert_eq!(committed["result"]["attempt_id"], successor);
-    assert_settlement(&mut reader, &id, ("released", "streaming", true)).await;
     assert_eq!(
         operator.call("stop", Value::Null).await["result"]["state"],
         "idle"
@@ -124,11 +137,11 @@ async fn settlement_snapshot_cannot_mix_idle_with_a_successor_start_fence() {
 }
 
 #[tokio::test]
-async fn settlement_reports_held_resources_when_transaction_projects_idle() {
+async fn a_held_owner_stays_named_when_a_transaction_projects_idle() {
     let pending = after_transition::change_config_timeout(false).await;
-    let mut reader = Peer::connect(&pending.server).await;
-    assert_settlement(&mut reader, &json!(NEVER_SEEN), ("unknown", "idle", true)).await;
-    assert_settlement(&mut reader, &pending.id, ("retiring", "idle", true)).await;
+    let view = authority_view(&pending.server).await;
+    assert_view(&view, "idle", Some(&pending.id), false);
+    assert!(!names(&view, &json!(NEVER_SEEN)));
     pending.release.send(()).unwrap();
     timeout(Duration::from_secs(5), pending.engine.shutdown())
         .await
@@ -149,16 +162,15 @@ async fn idle_audio_reload_fences_start_until_its_slot_is_reaped() {
         .unwrap()
         .unwrap();
 
-    let id = json!(NEVER_SEEN);
-    assert_settlement(&mut reader, &id, ("unknown", "idle", true)).await;
+    assert_view(&authority_view(&server).await, "idle", None, false);
     assert_start_fenced(&mut reader).await;
     resume.send(()).unwrap();
     assert_eq!(reload.next().await["result"]["applies"], "next-session");
-    assert_settlement(&mut reader, &id, ("unknown", "idle", false)).await;
+    assert_view(&authority_view(&server).await, "idle", None, true);
 }
 
 #[tokio::test]
-async fn unscoped_start_sets_held_before_the_live_session_is_installed() {
+async fn an_unscoped_start_is_named_before_its_session_is_installed() {
     let (engine, probe, server) = setup();
     let (release, held) = oneshot::channel();
     let entered = Arc::new(Notify::new());
@@ -169,8 +181,6 @@ async fn unscoped_start_sets_held_before_the_live_session_is_installed() {
     });
     engine.set_test_session_factory(Arc::new(move || Ok(Session::fake(transport.clone()))));
     let mut operator = Peer::connect(&server).await;
-    let mut reader = Peer::connect(&server).await;
-    let id = json!(NEVER_SEEN);
     operator
         .send("start", serde_json::to_value(race_start_params()).unwrap())
         .await;
@@ -178,37 +188,53 @@ async fn unscoped_start_sets_held_before_the_live_session_is_installed() {
         .await
         .unwrap();
 
-    assert_settlement(&mut reader, &id, ("unknown", "starting", true)).await;
+    let starting = authority_view(&server).await;
+    let id = starting["stream_id"].clone();
+    assert!(id.is_string(), "{starting}");
+    assert_view(&starting, "starting", Some(&id), false);
     release.send(()).unwrap();
-    assert_eq!(operator.next().await["result"]["state"], "streaming");
+    let started = operator.next().await;
+    assert_eq!(started["result"]["state"], "streaming", "{started}");
+    assert_eq!(
+        started["result"].get("attempt_id"),
+        None,
+        "reply unchanged: {started}"
+    );
+    // The identity named before the session existed is the one that went live.
+    assert_view(
+        &authority_view(&server).await,
+        "streaming",
+        Some(&id),
+        false,
+    );
     assert_eq!(
         operator.call("stop", Value::Null).await["result"]["state"],
         "idle"
     );
-    assert_settlement(&mut reader, &id, ("unknown", "idle", false)).await;
+    let idle = authority_view(&server).await;
+    assert_view(&idle, "idle", None, true);
+    assert_end(&idle, &id, "released", "client");
 }
 
 #[tokio::test]
-async fn settlement_reports_quarantine_from_the_failed_retirement_worker() {
+async fn a_failed_retirement_worker_is_recorded_as_quarantined() {
     let mut pending = PendingStop::hold(true).await;
     pending.expect_pending(0).await;
     pending.release.send(()).unwrap();
     let terminal = terminal_edge(&pending.engine, &mut pending.observer).await;
     assert_eq!(terminal["stop_settlement"]["attempt_id"], pending.id);
-    assert_settlement(
-        &mut pending.operator,
-        &pending.id,
-        ("quarantined", "stopping", true),
-    )
-    .await;
+    let view = authority_view(&pending.server).await;
+    assert_view(&view, "stopping", Some(&pending.id), false);
+    assert_end(&view, &pending.id, "quarantined", "client");
 }
 
 #[tokio::test]
-async fn settlement_history_keeps_the_latest_sixteen_reaped_attempts() {
+async fn every_end_is_recorded_once_and_a_later_reaper_pass_adds_none() {
     let (engine, _, server) = setup();
+    let (mut observer, _) = observe(&server).await;
     let mut peer = Peer::connect(&server).await;
-    let mut ids = Vec::new();
-    for index in 0..17 {
+    let mut last = Value::Null;
+    for _ in 0..17 {
         let id = peer.prepare().await;
         let start = peer.call("start", start_with(&id)).await;
         assert_eq!(start["result"]["attempt_id"], id, "{start}");
@@ -216,22 +242,22 @@ async fn settlement_history_keeps_the_latest_sixteen_reaped_attempts() {
         assert_eq!(stop["result"]["state"], "idle", "{stop}");
         // A later reaper pass over an already-cleared slot must not record it again.
         engine.session_retirement_tick();
-        ids.push(id);
-        if index == 15 {
-            for id in &ids {
-                assert_settlement(&mut peer, id, ("released", "idle", false)).await;
-            }
-        }
+        let frames = statuses(&engine, &mut observer).await;
+        let ends: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["state"] == "idle" && frame["vacant"] == true)
+            .collect();
+        assert_eq!(ends.len(), 1, "one end per stream: {frames:?}");
+        assert_end(ends[0], &id, "released", "client");
+        last = id;
     }
-    let (oldest, retained) = ids.split_first().unwrap();
-    assert_settlement(&mut peer, oldest, ("unknown", "idle", false)).await;
-    for id in retained {
-        assert_settlement(&mut peer, id, ("released", "idle", false)).await;
-    }
+    assert_end(&authority_view(&server).await, &last, "released", "client");
+    engine.session_retirement_tick();
+    assert!(statuses(&engine, &mut observer).await.is_empty());
 }
 
 #[tokio::test]
-async fn settlement_answers_on_another_socket_before_stop_replies() {
+async fn the_view_answers_on_another_socket_before_stop_replies() {
     let (engine, probe, server) = setup();
     let (release, held) = oneshot::channel();
     let entered = Arc::new(Notify::new());
@@ -246,7 +272,6 @@ async fn settlement_answers_on_another_socket_before_stop_replies() {
         ..ChangeDeadlines::PRODUCTION
     });
     let mut operator = Peer::connect(&server).await;
-    let mut reader = Peer::connect(&server).await;
     let id = operator.prepare().await;
     let reply = operator.call("start", start_with(&id)).await;
     assert_eq!(reply["result"]["attempt_id"], id);
@@ -260,12 +285,12 @@ async fn settlement_answers_on_another_socket_before_stop_replies() {
     operator.send("stop", Value::Null).await;
     tokio::select! {
         biased;
-        reply = operator.next() => panic!("Stop replied before the settlement query: {reply}"),
+        reply = operator.next() => panic!("Stop replied before the view was read: {reply}"),
         () = async {
             entered.notified().await;
-            assert_settlement(&mut reader, &id, ("retiring", "stopping", true)).await;
+            assert_view(&authority_view(&server).await, "stopping", Some(&id), false);
         } => (),
-        result = &mut watchdog => panic!("settlement query did not reply while Stop was in flight: {result:?}"),
+        result = &mut watchdog => panic!("the view did not answer while Stop was in flight: {result:?}"),
     }
     done.send(()).unwrap();
     watchdog.await.unwrap().unwrap();

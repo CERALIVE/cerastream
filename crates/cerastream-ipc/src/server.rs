@@ -242,6 +242,10 @@ impl IpcServer {
                         }
                         Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                             warn!(skipped, "subscriber lagged; some events dropped (will resync)");
+                            if subscription.resync(&self.bus, &mut write).await.is_err() {
+                                info!("write failed resyncing a lagged subscriber; closing connection");
+                                break;
+                            }
                         }
                         Some(Err(broadcast::error::RecvError::Closed)) => {
                             subscription.receiver = None;
@@ -326,24 +330,31 @@ impl IpcServer {
                 result,
                 topics: subscribed,
                 status_snapshot,
+                authority,
             }) => {
                 let requested_mode = subscribed
                     .contains(&EventTopic::Status)
-                    .then_some(status_snapshot);
+                    .then_some((status_snapshot, authority));
                 if let (Some(current), Some(requested)) = (subscription.status_mode, requested_mode)
                 {
                     if current != requested {
+                        // An older client's conflict keeps today's exact reply.
+                        let message = if current.1 || requested.1 {
+                            "Changing status snapshot or authority mode requires a new connection"
+                        } else {
+                            "Changing status snapshot mode requires a new connection"
+                        };
                         let error = ErrorResponse::application(
                             Some(id),
                             RpcErrorCode::ParamsInvalid,
-                            "Changing status snapshot mode requires a new connection",
+                            message,
                             None,
                         );
                         return write_line(write, &error).await;
                     }
                 }
                 let (receiver, snapshot) = if status_snapshot {
-                    self.bus.subscribe_with_status()
+                    self.bus.subscribe_with_status(authority)
                 } else {
                     (self.bus.subscribe(), None)
                 };
@@ -351,6 +362,8 @@ impl IpcServer {
                     receiver: Some(receiver),
                     status_mode: requested_mode.or(subscription.status_mode),
                     status_snapshot: snapshot.is_some(),
+                    authority: authority && snapshot.is_some(),
+                    resync_floor: 0,
                     topics: subscribed,
                 };
                 debug!(
@@ -359,7 +372,7 @@ impl IpcServer {
                 );
                 write_line(write, &Response::new(id, result)).await?;
                 if let Some(snapshot) = snapshot {
-                    write_line(write, &snapshot).await?;
+                    write_line(write, &subscription.numbered(snapshot)).await?;
                 }
                 // Hydrate a late audio-level subscriber with one snapshot so
                 // it renders the correct meter state immediately, even if it
@@ -382,15 +395,52 @@ impl IpcServer {
 struct Subscription {
     receiver: Option<broadcast::Receiver<Arc<EventEnvelope>>>,
     topics: Vec<EventTopic>,
-    // The first status subscription fixes the mode even if topics change later.
-    status_mode: Option<bool>,
+    // The first status subscription fixes the mode (snapshot, authority) even if
+    // topics change later, so one socket never mixes sequence spaces.
+    status_mode: Option<(bool, bool)>,
     status_snapshot: bool,
+    /// Receives lifecycle status frames only, and a fresh snapshot after a lag.
+    authority: bool,
+    /// After a lag resync, status frames older than the snapshot are skipped.
+    resync_floor: u64,
 }
 
 impl Subscription {
     fn accepts(&self, event: &EventEnvelope) -> bool {
-        self.topics.contains(&event.params.topic())
+        let topic = event.params.topic();
+        if !self.topics.contains(&topic) {
+            return false;
+        }
+        if topic != EventTopic::Status {
+            return true;
+        }
+        if self.authority {
+            return event.lifecycle && event.authority_seq >= self.resync_floor;
+        }
+        event.audience != EventAudience::Authority
             && (!self.status_snapshot || event.audience == EventAudience::Everyone)
+    }
+
+    /// After a lag, an authority subscriber never misses a lifecycle fact: it
+    /// gets the current lifecycle, then only newer frames. Others just resume.
+    async fn resync(&mut self, bus: &EventBus, write: &mut OwnedWriteHalf) -> std::io::Result<()> {
+        if !self.authority {
+            return Ok(());
+        }
+        let Some(snapshot) = bus.status_snapshot() else {
+            return Ok(());
+        };
+        self.resync_floor = snapshot.authority_seq;
+        write_line(write, &self.numbered(snapshot)).await
+    }
+
+    /// A snapshot in this subscription's numbering: an authority subscriber's
+    /// watermark is its own order of lifecycle facts.
+    fn numbered(&self, mut snapshot: EventEnvelope) -> EventEnvelope {
+        if self.authority {
+            snapshot.params.set_seq(snapshot.authority_seq);
+        }
+        snapshot
     }
 
     async fn write_event(
@@ -400,9 +450,12 @@ impl Subscription {
     ) -> std::io::Result<()> {
         if self.status_snapshot && event.params.topic() == EventTopic::Status {
             let mut opted_in = event.clone();
-            opted_in
-                .params
-                .set_seq(event.params.seq().saturating_add(1));
+            let seq = if self.authority {
+                event.authority_seq
+            } else {
+                event.params.seq()
+            };
+            opted_in.params.set_seq(seq.saturating_add(1));
             return write_line(write, &opted_in).await;
         }
         write_line(write, event).await

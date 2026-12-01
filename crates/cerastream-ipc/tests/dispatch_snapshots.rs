@@ -80,6 +80,8 @@ impl EngineControl for ScriptedEngine {
             return Err(e);
         }
         Ok(StopResult {
+            attempt_id: None,
+            outcome: None,
             state: StreamState::Idle,
         })
     }
@@ -91,6 +93,7 @@ impl EngineControl for ScriptedEngine {
             return Err(e);
         }
         Ok(ReloadConfigResult {
+            live: None,
             applied: p,
             bitrate_control: None,
             reason: None,

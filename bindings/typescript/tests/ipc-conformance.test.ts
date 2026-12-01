@@ -45,14 +45,12 @@ import {
 	listSwitchTargetsResultSchema,
 } from '../src/session-switch.js';
 import { cancelStartSchema, prepareStartResultSchema } from '../src/start-attempt.js';
-import { stopSettlementParamsSchema, stopSettlementResultSchema } from '../src/stop-settlement.js';
 
 // Additive methods (post-V1, deliberately outside the frozen requestSchemas
 // count — mirrors get-capabilities). Their conformance fixtures resolve here.
 const additiveMethodSchemas: Record<string, { params: z.ZodTypeAny; result: z.ZodTypeAny }> = {
 	'prepare-start': { params: z.undefined(), result: prepareStartResultSchema },
 	'cancel-start': { params: cancelStartSchema, result: cancelStartSchema },
-	'stop-settlement': { params: stopSettlementParamsSchema, result: stopSettlementResultSchema },
 	'set-audio-mix': {
 		params: setAudioMixParamsSchema,
 		result: setAudioMixResultSchema,
@@ -172,7 +170,7 @@ describe('Rust IPC fixtures conform to the TS Zod contract', () => {
 	test('manifest is well-formed and protocol-pinned', () => {
 		expect(manifest.protocol).toBe('cerastream-ipc/1');
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
-		expect(manifest.fixtures.length).toBe(79);
+		expect(manifest.fixtures.length).toBe(87);
 	});
 
 	test('pending Stop error decodes a required scoped attempt ID without becoming a success', () => {

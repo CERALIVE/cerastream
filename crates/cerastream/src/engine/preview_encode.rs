@@ -292,11 +292,13 @@ impl Engine {
         } else {
             requested
         };
-        let mut resolution = resolve_preview_encode(
-            preview_capability(self.platform),
-            effective,
-            PreviewLegSpec::default().key_int_max,
-        );
+        #[cfg(test)]
+        let capability = (*self.preview_capability_override.lock())
+            .or_else(|| preview_capability(self.platform));
+        #[cfg(not(test))]
+        let capability = preview_capability(self.platform);
+        let mut resolution =
+            resolve_preview_encode(capability, effective, PreviewLegSpec::default().key_int_max);
         resolution.requested = requested;
         resolution
     }

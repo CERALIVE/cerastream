@@ -296,7 +296,7 @@ fn audio_mix_global_delay_reaches_every_track() {
         );
     }
     for (delay, expected) in [(800, 800_000_000), (0, 0)] {
-        super::encode::set_audio_delay(&h.pipeline, delay).unwrap();
+        super::encode::set_audio_delay_signed(&h.pipeline, delay).unwrap();
         for name in ["a_delay", "a_delay_2"] {
             assert_eq!(
                 h.pipeline

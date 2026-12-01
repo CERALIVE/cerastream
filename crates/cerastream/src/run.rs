@@ -266,6 +266,8 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         }
 
         engine.session_retirement_tick();
+        // Backstop: any authority change no publication site sent yet.
+        engine.authority_tick();
         let stall_engaged = stall.is_engaged();
         let ping_eligible = !stall_engaged && engine.watchdog_healthy();
         if watchdog_schedule.should_attempt(loop_origin.elapsed(), ping_interval, ping_eligible) {

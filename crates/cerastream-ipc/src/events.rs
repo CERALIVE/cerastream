@@ -56,6 +56,47 @@ pub enum StopOutcome {
     Quarantined,
 }
 
+/// Why a stream ended (`lifecycle-authority`). The first recorded cause wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopCause {
+    Operator,
+    Reconfigure,
+    Client,
+    Engine,
+}
+
+/// The end of one engine stream identity. Lifecycle frames keep carrying it until
+/// the engine creates the next identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamEnd {
+    pub stream_id: StartAttemptId,
+    pub outcome: StopOutcome,
+    pub cause: StopCause,
+    /// Time from the stream's commit to its end; zero for a stream that never committed.
+    pub live_ms: u64,
+}
+
+/// The engine's own lifecycle facts, stamped on every lifecycle frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityView {
+    pub stream_id: Option<StartAttemptId>,
+    pub vacant: bool,
+    pub stop_cause: Option<StopCause>,
+    pub last_end: Option<StreamEnd>,
+}
+
+impl Default for AuthorityView {
+    fn default() -> Self {
+        Self {
+            stream_id: None,
+            vacant: true,
+            stop_cause: None,
+            last_end: None,
+        }
+    }
+}
+
 /// The inner `params` of an `event` notification — one variant per topic,
 /// internally tagged by `type` (mirrors `eventParamsSchema`). The `seq` field is
 /// assigned at publish time by the [`crate::EventBus`]; constructors below take
@@ -79,6 +120,18 @@ pub enum Event {
         attempt_id: Option<StartAttemptId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_settlement: Option<StopSettlement>,
+        /// Additive (`lifecycle-authority`): the engine identity the frame describes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<StartAttemptId>,
+        /// Additive (`lifecycle-authority`): nothing owns the program or a Start fence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vacant: Option<bool>,
+        /// Additive (`lifecycle-authority`): the cause recorded for the current stream.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_cause: Option<StopCause>,
+        /// Additive (`lifecycle-authority`): the latest stream end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_end: Option<StreamEnd>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_input: Option<String>,
         /// The active SRT receive profile / config the stream is running under
@@ -263,6 +316,10 @@ impl Event {
             snapshot: false,
             attempt_id: None,
             stop_settlement: None,
+            stream_id: None,
+            vacant: None,
+            stop_cause: None,
+            last_end: None,
             active_input,
             active_profile: None,
             buffering: None,
@@ -293,6 +350,10 @@ impl Event {
             snapshot: false,
             attempt_id: None,
             stop_settlement: None,
+            stream_id: None,
+            vacant: None,
+            stop_cause: None,
+            last_end: None,
             active_input,
             active_profile,
             buffering: None,
@@ -322,6 +383,10 @@ impl Event {
             snapshot: false,
             attempt_id: None,
             stop_settlement: None,
+            stream_id: None,
+            vacant: None,
+            stop_cause: None,
+            last_end: None,
             active_input: None,
             active_profile: None,
             buffering: Some(buffering),
@@ -344,6 +409,25 @@ impl Event {
             if *state != StreamState::Idle {
                 *attempt_id = id;
             }
+        }
+        self
+    }
+
+    /// Stamp the engine's lifecycle facts (`lifecycle-authority`).
+    #[must_use]
+    pub fn with_authority(mut self, view: &AuthorityView) -> Self {
+        if let Self::Status {
+            stream_id,
+            vacant,
+            stop_cause,
+            last_end,
+            ..
+        } = &mut self
+        {
+            stream_id.clone_from(&view.stream_id);
+            *vacant = Some(view.vacant);
+            *stop_cause = view.stop_cause;
+            last_end.clone_from(&view.last_end);
         }
         self
     }
@@ -433,6 +517,14 @@ pub struct EventEnvelope {
     pub params: Event,
     #[serde(skip)]
     pub(crate) audience: crate::bus::EventAudience,
+    /// An engine lifecycle fact (a lifecycle publish, authority frame or snapshot),
+    /// as opposed to a heartbeat. Only these reach an authority subscriber.
+    #[serde(skip)]
+    pub(crate) lifecycle: bool,
+    /// A lifecycle fact's place in the authority view's own order, so an
+    /// authority-only frame never takes a status `seq` another view would see.
+    #[serde(skip)]
+    pub(crate) authority_seq: u64,
 }
 
 /// The literal `"event"` method tag for notifications.
@@ -451,6 +543,8 @@ impl EventEnvelope {
             method: EventMethod::Event,
             params,
             audience: crate::bus::EventAudience::Everyone,
+            lifecycle: false,
+            authority_seq: 0,
         }
     }
 }

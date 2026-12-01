@@ -16,11 +16,11 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
-use cerastream_ipc::bus::EventBus;
+use cerastream_ipc::bus::{EventBus, DEFAULT_BUS_CAPACITY};
 use cerastream_ipc::constants::PREVIEW_SOCKET_PATH;
 use cerastream_ipc::engine::EngineControl;
-use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::Event;
+use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::events::{AuthorityView, Event};
 use cerastream_ipc::messages::{
     AppliedBitrate, BitrateRangeCaps, EncoderCaps, EventTopic, GetCapabilitiesResult,
     ListDevicesParams, ListDevicesResult, PlatformCaps, PreviewSessionParams, PreviewSessionResult,
@@ -45,6 +45,8 @@ impl EngineControl for NoopEngine {
     }
     async fn stop(&self, _p: Option<StopParams>) -> Result<StopResult, EngineError> {
         Ok(StopResult {
+            attempt_id: None,
+            outcome: None,
             state: StreamState::Idle,
         })
     }
@@ -53,6 +55,7 @@ impl EngineControl for NoopEngine {
         p: ReloadConfigParams,
     ) -> Result<ReloadConfigResult, EngineError> {
         Ok(ReloadConfigResult {
+            live: None,
             applied: p,
             bitrate_control: None,
             reason: None,
@@ -215,6 +218,129 @@ impl Client {
         }))
         .await;
         self.recv().await.expect("subscribe response")
+    }
+
+    async fn call(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        self.recv().await.expect("response")
+    }
+}
+
+fn error_event(reason: String) -> Event {
+    Event::Error {
+        seq: 0,
+        code: ProcessErrorCode::CaptureVideoError,
+        source: ProcessErrorSource::Engine,
+        reason: Some(reason),
+        selected: false,
+        capture_cause: None,
+    }
+}
+
+/// An older socket, legacy or snapshot, keeps every frame base queued for it:
+/// its ring holds only today's events, so an authority-only frame published while
+/// it is stalled cannot evict its oldest lifecycle edge.
+#[tokio::test]
+async fn authority_only_frames_cannot_evict_a_stalled_older_subscriber_edge() {
+    for snapshot in [false, true] {
+        let (path, bus) = spawn_server();
+        bus.initialize_lifecycle();
+        let mut client = Client::connect(&path).await;
+        client.hello().await;
+        let params = json!({"topics": ["status", "error"], "snapshot": snapshot});
+        let subscribed = client.call(2, "subscribe-events", params).await;
+        assert!(subscribed.get("result").is_some(), "{subscribed}");
+        if snapshot {
+            assert_eq!(client.recv().await.unwrap()["params"]["snapshot"], true);
+        }
+        // One frame larger than the socket buffer parks the server's writer on it.
+        bus.publish(error_event("x".repeat(512 * 1024)));
+        assert!(!timeout(Duration::from_secs(5), client.reader.fill_buf())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        // The ring is now exactly full of base events, the oldest a lifecycle edge.
+        bus.publish_lifecycle(Event::status(StreamState::Starting, false, None));
+        for _ in 1..DEFAULT_BUS_CAPACITY {
+            bus.publish(error_event("fill".into()));
+        }
+        let changed = AuthorityView {
+            stream_id: None,
+            vacant: false,
+            stop_cause: None,
+            last_end: None,
+        };
+        assert!(bus.publish_authority(changed).is_some());
+
+        assert_eq!(client.recv().await.unwrap()["params"]["type"], "error");
+        let edge = client.recv().await.unwrap();
+        assert_eq!(
+            edge["params"]["state"], "starting",
+            "snapshot={snapshot}: the queued edge was evicted: {edge}"
+        );
+        for _ in 1..DEFAULT_BUS_CAPACITY {
+            assert_eq!(client.recv().await.unwrap()["params"]["reason"], "fill");
+        }
+    }
+}
+
+/// The first status subscription fixes the whole mode, authority included: one
+/// socket never switches between the two sequence spaces.
+#[tokio::test]
+async fn a_socket_keeps_its_first_full_status_mode() {
+    let authority = json!({"topics": ["status"], "snapshot": true, "authority": true});
+    let snapshot = json!({"topics": ["status"], "snapshot": true});
+    for (first, second) in [(&authority, &snapshot), (&snapshot, &authority)] {
+        let (path, bus) = spawn_server();
+        bus.initialize_lifecycle();
+        let mut client = Client::connect(&path).await;
+        client.hello().await;
+        let accepted = client.call(2, "subscribe-events", first.clone()).await;
+        assert!(accepted.get("result").is_some(), "{accepted}");
+        assert_eq!(client.recv().await.unwrap()["params"]["snapshot"], true);
+        let refused = client.call(3, "subscribe-events", second.clone()).await;
+        assert!(
+            refused.get("error").is_some(),
+            "{first} then {second}: {refused}"
+        );
+        assert_eq!(refused.get("result"), None, "{refused}");
+    }
+}
+
+/// EI6: an older client's snapshot-mode conflict keeps today's exact reply; only
+/// a conflict involving `authority` gets the new wording.
+#[tokio::test]
+async fn a_legacy_snapshot_mode_conflict_keeps_its_reply() {
+    let refusal = |id: u64, message: &str| {
+        json!({"jsonrpc": "2.0", "id": id, "error": {
+            "code": -32602,
+            "message": message,
+            "data": {"code": "cerastream.params.invalid"}
+        }})
+    };
+    for (first, second, message) in [
+        (
+            json!({"topics": ["status"], "snapshot": true}),
+            json!({"topics": ["status"]}),
+            "Changing status snapshot mode requires a new connection",
+        ),
+        (
+            json!({"topics": ["status"], "snapshot": true}),
+            json!({"topics": ["status"], "snapshot": true, "authority": true}),
+            "Changing status snapshot or authority mode requires a new connection",
+        ),
+    ] {
+        let (path, bus) = spawn_server();
+        bus.initialize_lifecycle();
+        let mut client = Client::connect(&path).await;
+        client.hello().await;
+        let accepted = client.call(2, "subscribe-events", first).await;
+        assert!(accepted.get("result").is_some(), "{accepted}");
+        assert_eq!(client.recv().await.unwrap()["params"]["snapshot"], true);
+        let refused = client.call(3, "subscribe-events", second).await;
+        assert_eq!(refused, refusal(3, message));
     }
 }
 

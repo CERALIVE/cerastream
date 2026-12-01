@@ -127,11 +127,14 @@ const GATE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 /// claim would refuse every future `change-config` for the life of the process.
 struct ChangeClaim {
     inner: Arc<Mutex<Inner>>,
+    bus: Arc<std::sync::OnceLock<cerastream_ipc::EventBus>>,
 }
 
 impl Drop for ChangeClaim {
     fn drop(&mut self) {
-        self.inner.lock().change_in_flight = false;
+        let mut inner = self.inner.lock();
+        inner.change_in_flight = false;
+        super::authority::publish_authority(&self.bus, &inner);
     }
 }
 
@@ -162,6 +165,7 @@ impl Engine {
             let base = inner.intent.merge_base(running);
             inner.change_counter += 1;
             inner.change_in_flight = true;
+            self.publish_authority(&inner);
             (
                 format!("cc-{}", inner.change_counter),
                 base,
@@ -171,6 +175,7 @@ impl Engine {
         };
         let _claim = ChangeClaim {
             inner: Arc::clone(&self.inner),
+            bus: Arc::clone(&self.bus),
         };
 
         let merged = merge_delta(&base, &delta);
@@ -663,7 +668,6 @@ impl Engine {
             inner.state = StreamState::Idle;
         }
         let native_released = self.settle_terminal_audio(deadline).await;
-        self.inner.lock().finish_attempt();
         self.known_good.lock().forget_candidate();
         // Retirement owns preview release, including after a timeout. Idle is a
         // wire state, not evidence that capture/encoder ownership was released.
@@ -675,8 +679,9 @@ impl Engine {
             ConfigChangePhase::RollbackFailed,
             Some(reason.to_string()),
         ));
-        let _inner = self.inner.lock();
-        self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
+        let inner = self.inner.lock();
+        self.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
+        drop(inner);
         ChangeConfigResult {
             attempt_id: attempt_id.to_string(),
             phase: ConfigChangePhase::RollbackFailed,

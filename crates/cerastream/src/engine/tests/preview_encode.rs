@@ -273,6 +273,8 @@ fn the_shipped_default_requests_hardware_and_portable_profiles_stay_software() {
 
 fn reload(mode: PreviewEncodeMode) -> ReloadConfigParams {
     ReloadConfigParams {
+        live_only: None,
+        stream_id: None,
         bitrate: None,
         srt: None,
         audio: None,

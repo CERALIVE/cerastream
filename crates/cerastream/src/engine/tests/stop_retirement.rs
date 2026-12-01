@@ -4,8 +4,12 @@ use super::*;
 
 #[path = "stop_retirement_after_transition.rs"]
 mod after_transition;
-#[path = "stop_settlement.rs"]
-mod settlement;
+#[path = "lifecycle_authority.rs"]
+mod lifecycle_authority;
+#[path = "live_reload.rs"]
+mod live_reload;
+#[path = "stream_end.rs"]
+mod stream_end;
 
 const TOPICS: [&str; 2] = ["status", "error"];
 
@@ -206,12 +210,12 @@ fn ordinary_stop_reaps_completed_quarantine_without_supervision_tick() {
             .expect("blocking retirement did not finish")
             .expect("blocking worker fence");
         assert_eq!(pending.probe.stopped.load(Ordering::SeqCst), 1);
-        settlement::assert_settlement(
-            &mut pending.operator,
-            &pending.id,
-            ("retiring", "stopping", true),
-        )
-        .await;
+        lifecycle_authority::assert_view(
+            &authority_view(&pending.server).await,
+            "stopping",
+            Some(&pending.id),
+            false,
+        );
         assert!(statuses(&pending.engine, &mut pending.observer)
             .await
             .is_empty());

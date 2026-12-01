@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { failoverRatePolicyInputSchema } from './capture-status.js';
 import { AUDIO_DELAY_MAX_MS } from './constants.js';
 import { helloParamsSchema, helloResultSchema } from './envelope.js';
+import { stopCauseSchema } from './events.js';
 import { micRouteProofsSchema } from './mic-routes.js';
 import { startAttemptIdSchema } from './start-attempt.js';
 import {
@@ -44,12 +45,27 @@ export type StartResult = z.infer<typeof startResultSchema>;
 export const stopParamsSchema = z
 	.object({
 		reason: z.string().optional(),
+		// lifecycle-authority (additive): stop only this engine identity, and why.
+		attempt_id: startAttemptIdSchema.optional(),
+		cause: stopCauseSchema.optional(),
 	})
 	.optional();
 export type StopParams = z.infer<typeof stopParamsSchema>;
 
+/** What a targeted `stop` found for its identity (`lifecycle-authority`). */
+export const targetedStopOutcomeSchema = z.enum([
+	'released',
+	'retiring',
+	'quarantined',
+	'not_started',
+	'not_target',
+]);
+export type TargetedStopOutcome = z.infer<typeof targetedStopOutcomeSchema>;
+
 export const stopResultSchema = z.object({
 	state: streamStateSchema, // "idle"
+	attempt_id: startAttemptIdSchema.optional(), // a targeted Stop echoes its identity
+	outcome: targetedStopOutcomeSchema.optional(),
 });
 export type StopResult = z.infer<typeof stopResultSchema>;
 
@@ -85,8 +101,16 @@ export const reloadConfigParamsSchema = z.object({
 	// stream to change a preview setting.
 	preview_encode: previewEncodeModeSchema.optional(),
 	failover_rate_policy: failoverRatePolicyInputSchema.optional(),
+	// lifecycle-authority (additive): apply only to the live stream `stream_id`,
+	// all or nothing; never install an idle reload. `stream_id` is required with it.
+	live_only: z.boolean().optional(),
+	stream_id: startAttemptIdSchema.optional(),
 });
 export type ReloadConfigParams = z.infer<typeof reloadConfigParamsSchema>;
+
+/** What a `live_only` reload did (`lifecycle-authority`). */
+export const reloadLiveSchema = z.enum(['applied', 'next_only', 'not_live']);
+export type ReloadLive = z.infer<typeof reloadLiveSchema>;
 
 export const reloadConfigResultSchema = z.object({
 	applied: reloadConfigParamsSchema, // post-clamp values actually applied
@@ -95,6 +119,7 @@ export const reloadConfigResultSchema = z.object({
 	bitrate_control: bitrateControlSchema.optional(),
 	reason: z.string().optional(),
 	applies: z.literal('next-session').optional(),
+	live: reloadLiveSchema.optional(), // lifecycle-authority: a live_only reload's outcome
 });
 export type ReloadConfigResult = z.infer<typeof reloadConfigResultSchema>;
 
@@ -261,6 +286,9 @@ export type EventTopic = z.infer<typeof eventTopicSchema>;
 export const subscribeEventsParamsSchema = z.object({
 	topics: z.array(eventTopicSchema).optional(), // default: all topics
 	snapshot: z.boolean().optional(),
+	// lifecycle-authority (additive): only lifecycle status frames, and a fresh
+	// snapshot after any loss. Valid only with `snapshot` on a status subscription.
+	authority: z.boolean().optional(),
 });
 export type SubscribeEventsParams = z.infer<typeof subscribeEventsParamsSchema>;
 

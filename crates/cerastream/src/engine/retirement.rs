@@ -8,16 +8,16 @@ use std::time::Duration;
 use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::{LegControl, PreviewActivation, PreviewSourceFailure};
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::{Event, StopOutcome, StopSettlement};
+use cerastream_ipc::events::{Event, StopCause, StopOutcome, StopSettlement, StreamEnd};
 use cerastream_ipc::messages::StreamState;
-use cerastream_ipc::stop_settlement::StopSettlementOutcome;
+use cerastream_ipc::start_attempt::StartAttemptId;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::mic_routes::CaptureRelease;
-use super::start_attempt::{AttemptOwner, Settlement};
+use super::start_attempt::{AttemptOwner, LegacyStream, Settlement};
 use super::teardown::TeardownTimeout;
 use super::{Engine, Inner, Session, SharedPreviewLeg};
 
@@ -25,6 +25,10 @@ pub(super) struct SessionRetirement {
     task: JoinSet<Result<Option<AudioBackend>, RetirementFailure>>,
     failure: Option<RetirementFailure>,
     attempt: Option<Arc<AttemptOwner>>,
+    /// A legacy identity this slot retired; it keeps the stream named until release.
+    legacy: Option<LegacyStream>,
+    /// This slot's stream end is already recorded.
+    ended: bool,
     stop_pending: bool,
     restore_audio: bool,
     applied_backend: Option<AudioBackend>,
@@ -79,6 +83,8 @@ impl SessionRetirement {
             task: JoinSet::new(),
             failure: None,
             attempt: None,
+            legacy: None,
+            ended: false,
             stop_pending: false,
             restore_audio,
             applied_backend: None,
@@ -129,12 +135,60 @@ impl SessionRetirement {
         self.attempt.as_ref()
     }
 
-    pub(super) fn stop_settlement_outcome(&self) -> StopSettlementOutcome {
-        if self.failure.is_some() {
-            StopSettlementOutcome::Quarantined
-        } else {
-            StopSettlementOutcome::Retiring
+    pub(super) fn track_legacy(&mut self, legacy: LegacyStream) {
+        self.legacy = Some(legacy);
+    }
+
+    pub(super) fn retained_legacy(&mut self) -> Option<&mut LegacyStream> {
+        self.legacy.as_mut()
+    }
+
+    pub(super) fn retained_legacy_id(&self) -> Option<&StartAttemptId> {
+        self.legacy.as_ref().map(|legacy| &legacy.id)
+    }
+
+    /// The stream this slot still holds, borrowed.
+    pub(super) fn retained_id(&self) -> Option<&StartAttemptId> {
+        self.attempt
+            .as_ref()
+            .map(|owner| &owner.id)
+            .or_else(|| self.retained_legacy_id())
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.failure.is_some()
+    }
+
+    /// The stream this slot still holds, if any.
+    pub(super) fn retained_identity(&self) -> Option<(StartAttemptId, Option<StopCause>)> {
+        if let Some(owner) = self.attempt.as_ref() {
+            return Some((owner.id.clone(), owner.cause()));
         }
+        self.legacy
+            .as_ref()
+            .map(|legacy| (legacy.id.clone(), legacy.cause()))
+    }
+
+    pub(super) fn record_cause(&mut self, cause: StopCause) {
+        if let Some(owner) = self.attempt.as_ref() {
+            owner.record_cause(cause);
+        } else if let Some(legacy) = self.legacy.as_mut() {
+            legacy.record_cause(cause);
+        }
+    }
+
+    /// This slot's stream end, recorded once.
+    fn end(&mut self, outcome: StopOutcome) -> Option<StreamEnd> {
+        if self.ended {
+            return None;
+        }
+        let end = self
+            .attempt
+            .as_ref()
+            .map(|owner| owner.end(outcome))
+            .or_else(|| self.legacy.as_mut().map(|legacy| legacy.end(outcome)))?;
+        self.ended = true;
+        Some(end)
     }
 
     fn take_stop_settlement(&mut self, outcome: StopOutcome) -> Option<StopSettlement> {
@@ -234,16 +288,33 @@ impl Engine {
         let mut inner = self.inner.lock();
         owner.apply_backend(self, backend, before_commit);
         inner.retiring = Some(owner);
+        self.publish_authority(&inner);
         receipt
     }
 
     /// Called under lifecycle, which also orders idle backend owner installation.
-    /// Clean terminals can settle before replying, but restoration only gets
-    /// the time left in teardown. A late release keeps the request on its slot.
+    /// The terminal stream moves into the restore slot in the section that requests
+    /// the restore, so it ends only when the reaper's final backend comparison
+    /// matches. Clean terminals can settle before replying, but restoration only
+    /// gets the time left in teardown. A late release keeps the request on its slot.
     pub(super) async fn settle_terminal_audio(&self, deadline: Option<Instant>) -> bool {
-        let native_released = self.inner.lock().request_terminal_audio_restore();
+        let native_released = {
+            let mut inner = self.inner.lock();
+            let native_released = inner.request_terminal_audio_restore();
+            inner.finish_attempt();
+            self.publish_authority(&inner);
+            native_released
+        };
         if let Some(deadline) = deadline.filter(|_| native_released) {
             let _settlement = self.teardown_until(deadline).await;
+        }
+        #[cfg(test)]
+        {
+            let barrier = self.terminal_settled.lock().take();
+            if let Some((entered, resume)) = barrier {
+                entered.send(()).expect("terminal observer");
+                resume.await.expect("resume terminal");
+            }
         }
         native_released
     }
@@ -331,79 +402,89 @@ impl Engine {
     }
 
     fn reap_session_retirement(&self, inner: &mut Inner) -> bool {
-        match inner.retiring.as_mut() {
-            Some(retiring) => {
-                if !retiring.poll() {
-                    if retiring.failure.is_some() {
-                        if let Some(settlement) =
-                            retiring.take_stop_settlement(StopOutcome::Quarantined)
-                        {
-                            self.publish_lifecycle(
-                                Event::status(StreamState::Stopping, false, None)
-                                    .with_attempt(Some(settlement.attempt_id.clone()))
-                                    .with_stop_settlement(Some(settlement)),
-                            );
+        let reaped = self.reap_slot(inner);
+        // Vacancy and the recorded end change here without a lifecycle edge.
+        self.publish_authority(inner);
+        reaped
+    }
+
+    fn reap_slot(&self, inner: &mut Inner) -> bool {
+        let Some(retiring) = inner.retiring.as_mut() else {
+            return true;
+        };
+        if !retiring.poll() {
+            let failed = retiring.failure.is_some();
+            let end = failed
+                .then(|| retiring.end(StopOutcome::Quarantined))
+                .flatten();
+            let settlement = failed
+                .then(|| retiring.take_stop_settlement(StopOutcome::Quarantined))
+                .flatten();
+            let dropped = match (&retiring.failure, retiring.idle_reload.as_mut()) {
+                (Some(failure), Some(reload)) => {
+                    let (error, agreement) = match failure {
+                        RetirementFailure::BackendApply { error, agreement } => {
+                            (error.clone(), *agreement)
                         }
-                    }
-                    if let (Some(failure), Some(reload)) =
-                        (&retiring.failure, retiring.idle_reload.as_mut())
-                    {
-                        let (error, agreement) = match failure {
-                            RetirementFailure::BackendApply { error, agreement } => {
-                                (error.clone(), *agreement)
-                            }
-                            _ => (
-                                EngineError::Internal("idle audio backend worker failed".into()),
-                                None,
-                            ),
-                        };
-                        reload.fail_request(error);
-                        if agreement == Some(self.cfg.lock().audio.backend) {
-                            if let Some(owner) = retiring.attempt_owner() {
-                                inner
-                                    .recent_settlements
-                                    .record(owner.id.clone(), StopOutcome::Quarantined);
-                            }
-                            inner.retiring = None;
-                            return true;
-                        }
-                    }
-                    return false;
+                        _ => (
+                            EngineError::Internal("idle audio backend worker failed".into()),
+                            None,
+                        ),
+                    };
+                    reload.fail_request(error);
+                    agreement == Some(self.cfg.lock().audio.backend)
                 }
-                if let Some(IdleReload::Pending { backend, .. }) = &retiring.idle_reload {
-                    self.cfg.lock().audio.backend = *backend;
-                }
-                if retiring.restore_audio {
-                    let backend = self.cfg.lock().audio.backend;
-                    // A newer accepted choice keeps the slot until applied.
-                    if retiring.applied_backend != Some(backend) {
-                        retiring.apply_backend(self, backend, std::future::ready(()));
-                        return false;
-                    }
-                }
-                if let Some(owner) = retiring.attempt.as_ref() {
-                    *owner.settlement.lock() = Settlement::Released;
-                    inner
-                        .recent_settlements
-                        .record(owner.id.clone(), StopOutcome::Released);
-                }
-                let settlement = retiring.take_stop_settlement(StopOutcome::Released);
-                let reload = retiring.idle_reload.take();
-                inner.retiring = None;
-                if inner.state == StreamState::Stopping {
-                    inner.state = StreamState::Idle;
-                    self.publish_lifecycle(
-                        Event::status(StreamState::Idle, false, None)
-                            .with_stop_settlement(settlement),
-                    );
-                }
-                if let Some(IdleReload::Pending { reply, .. }) = reload {
-                    let _caller = reply.send(Ok(()));
-                }
-                true
+                _ => false,
+            };
+            if let Some(end) = end {
+                inner.last_end = Some(end);
             }
-            None => true,
+            if let Some(settlement) = settlement {
+                self.publish_lifecycle(
+                    inner,
+                    Event::status(StreamState::Stopping, false, None)
+                        .with_attempt(Some(settlement.attempt_id.clone()))
+                        .with_stop_settlement(Some(settlement)),
+                );
+            }
+            if dropped {
+                inner.retiring = None;
+                return true;
+            }
+            return false;
         }
+        if let Some(IdleReload::Pending { backend, .. }) = &retiring.idle_reload {
+            self.cfg.lock().audio.backend = *backend;
+        }
+        if retiring.restore_audio {
+            let backend = self.cfg.lock().audio.backend;
+            // A newer accepted choice keeps the slot until applied.
+            if retiring.applied_backend != Some(backend) {
+                retiring.apply_backend(self, backend, std::future::ready(()));
+                return false;
+            }
+        }
+        if let Some(owner) = retiring.attempt.as_ref() {
+            *owner.settlement.lock() = Settlement::Released;
+        }
+        let end = retiring.end(StopOutcome::Released);
+        let settlement = retiring.take_stop_settlement(StopOutcome::Released);
+        let reload = retiring.idle_reload.take();
+        inner.retiring = None;
+        if let Some(end) = end {
+            inner.last_end = Some(end);
+        }
+        if inner.state == StreamState::Stopping {
+            inner.state = StreamState::Idle;
+            self.publish_lifecycle(
+                inner,
+                Event::status(StreamState::Idle, false, None).with_stop_settlement(settlement),
+            );
+        }
+        if let Some(IdleReload::Pending { reply, .. }) = reload {
+            let _caller = reply.send(Ok(()));
+        }
+        true
     }
 
     pub(super) async fn await_session_retirement(&self) {
@@ -476,6 +557,7 @@ impl Engine {
                     // projects the still-fenced owner until its release settles.
                     inner.state = StreamState::Stopping;
                     self.publish_lifecycle(
+                        &inner,
                         Event::status(StreamState::Stopping, false, None)
                             .with_attempt(Some(owner.id.clone())),
                     );

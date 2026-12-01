@@ -440,6 +440,12 @@ pub struct StopParams {
     /// Optional human-readable reason recorded for the stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Additive (`lifecycle-authority`): stop only this engine stream identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<crate::start_attempt::StartAttemptId>,
+    /// Additive (`lifecycle-authority`): why the caller stops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<crate::events::StopCause>,
 }
 
 /// `stop` result (`stopResultSchema`).
@@ -447,6 +453,40 @@ pub struct StopParams {
 pub struct StopResult {
     /// Stream state after `stop` (`idle`).
     pub state: StreamState,
+    /// Additive (`lifecycle-authority`): the targeted identity, echoed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<crate::start_attempt::StartAttemptId>,
+    /// Additive (`lifecycle-authority`): what a targeted Stop found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<TargetedStopOutcome>,
+}
+
+impl StopResult {
+    /// An untargeted Stop's reply.
+    #[must_use]
+    pub fn idle() -> Self {
+        Self {
+            state: StreamState::Idle,
+            attempt_id: None,
+            outcome: None,
+        }
+    }
+}
+
+/// What a targeted `stop` found for its identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetedStopOutcome {
+    /// Released; nothing of the stream is left.
+    Released,
+    /// Stopped, but its release is still settling.
+    Retiring,
+    /// Its release failed; the slot stays fenced.
+    Quarantined,
+    /// A prepared id that never started; the reservation is removed.
+    NotStarted,
+    /// Not a stream this engine has; nothing changed.
+    NotTarget,
 }
 
 // ---- 4. set-bitrate ----
@@ -655,6 +695,10 @@ pub struct SubscribeEventsParams {
     /// Request one current lifecycle status when subscribing to `status`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<bool>,
+    /// Additive (`lifecycle-authority`): receive only lifecycle status frames, and
+    /// a fresh snapshot after any loss. Valid only with `snapshot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<bool>,
 }
 
 /// `subscribe-events` result (`subscribeEventsResultSchema`).
@@ -724,7 +768,7 @@ pub use preview_encode::{PreviewEncodeFallback, PreviewEncodeMode};
 mod reload_config;
 pub use reload_config::{
     ReloadApplies, ReloadAudioConfig, ReloadBitrate, ReloadConfigParams, ReloadConfigResult,
-    ReloadSrt,
+    ReloadLive, ReloadSrt,
 };
 
 #[cfg(test)]
