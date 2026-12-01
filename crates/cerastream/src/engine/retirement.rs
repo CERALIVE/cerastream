@@ -258,6 +258,7 @@ impl Engine {
         mut session: Session,
         restore_audio: bool,
     ) {
+        session.egress.reconnect_cancel.cancel();
         self.install_release(inner, restore_audio, move || {
             if !session.teardown_retained() {
                 return Err(Unreleased::Session {

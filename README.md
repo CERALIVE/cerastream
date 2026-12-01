@@ -445,6 +445,12 @@ candidate; an earlier H.265 hour's separate 17-packet late-drop remains recorded
 The board was restored after validation. See the
 [recovery policy and regression evidence](docs/notes/egress-reconnect-recovery.md).
 
+**Stop during reconnect:** retiring a stream cancels pending SRT/SRTLA retries
+without waiting for an unanswered handshake. A healthy connection can still send
+the final media, and Start still waits for capture release.
+See [session retirement](docs/notes/session-retirement.md#retiring-during-reconnect)
+for the remaining reasons Stop can wait.
+
 **SRT connect timeout (2026-07-27):** `srt::connect` now sets `SRTO_CONNTIMEO`
 explicitly instead of inheriting libsrt's 3000 ms caller default, as a **per-role**
 budget (`SrtRole::connect_timeout_ms`: `Direct` 3000 ms, `SrtlaFeed` 6000 ms). The

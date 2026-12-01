@@ -232,6 +232,7 @@ impl Session {
     /// Each of the three discard points is preceded by its bounded drain, so the
     /// stream ends on an access-unit boundary (see the module header).
     pub(crate) fn teardown(&mut self) {
+        self.egress.reconnect_cancel.cancel();
         let _ = self.unwind(false);
     }
 

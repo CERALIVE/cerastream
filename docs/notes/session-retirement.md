@@ -65,6 +65,34 @@ lifecycle serialization. An outstanding or failed retirement withholds watchdog
 pings even if a config-change path already reports Idle; successful reap restores the
 ordinary idle health policy. Systemd remains the sole restart authority.
 
+## Retiring during reconnect
+
+Previously, a committed stream could reach `stop_retiring` because its egress
+worker was still inside a reconnect handshake for an unreachable peer. The Stop
+deadline did not interrupt that worker. The synthetic IPC regression holds the
+real egress worker in reconnect with a fake connector and drives ordinary Stop
+from a second connection. Before the fix the first Stop returns
+`stop_retiring`; with cancellation it returns `idle` after the candidate has
+closed and egress has finished.
+
+The session cancels reconnect at the retained handoff, separately from closing the
+egress ring. Future backoffs cannot dial, and a pending SRT/SRTLA handshake wakes
+and closes its unpublished socket. Reconnect uses nonblocking libsrt connect
+and samples readiness every 20 ms; cancellation wakes the wait without having
+to spend that interval or the 3 s (SRT) / 6 s (SRTLA) per-address handshake budget.
+Candidate publication and cancellation are ordered by the same lock, which is
+never held across native calls. Already-published sockets still use the existing
+reaper. The initial Start handshake and the healthy EOS, ring and send-buffer
+drains are unchanged.
+
+The handshake budget does not bound address resolution, native setup or
+native close. A synchronous connector that cannot be interrupted must return
+before egress can join; the retained path stays fenced even after the Stop reply
+deadline and discards any late successful connection. GStreamer/driver release,
+audio or preview handback, an in-flight send, spool I/O and socket reaping can
+also still delay release. A real native failure still quarantines the owner.
+This is host regression and libsrt loopback evidence, not a board timing result.
+
 ## Regression coverage
 
 `engine/tests/session_retirement.rs` and its child modules cover persistent native

@@ -110,6 +110,8 @@ impl EgressCtx {
 /// `Session` invite exactly one of them being forgotten at a construction site.
 #[derive(Clone)]
 pub(crate) struct EgressHandles {
+    /// Closes only the reconnect lane; a healthy worker can still flush media.
+    pub(crate) reconnect_cancel: Arc<cerastream_transport::ReconnectCancel>,
     /// The bounded RAM catch-up ring (ADR-0009 §6): the ONE buffer, holding both
     /// already-sent chunks retained for replay and chunks not yet sent, in one
     /// FIFO. The appsink pushes; the egress worker consumes.
@@ -144,6 +146,7 @@ impl EgressHandles {
     /// Sized for one session from its SRT latency and configured ceiling bitrate.
     pub(crate) fn for_session(srt_latency_ms: u32, max_bitrate_bps: u64) -> Self {
         Self {
+            reconnect_cancel: Arc::default(),
             ring: Arc::new(CatchUpRing::for_session(srt_latency_ms, max_bitrate_bps)),
             terminal: Arc::new(AtomicBool::new(false)),
             down: Arc::new(AtomicBool::new(false)),
@@ -283,7 +286,11 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         }
         if reconnecting && (blocked || last_reconnect_poll.elapsed() >= reconnect_poll) {
             last_reconnect_poll = Instant::now();
-            match reconnect_step(&worker.ctx, &mut alarm_depth) {
+            match reconnect_step(
+                &worker.ctx,
+                &mut alarm_depth,
+                &worker.handles.reconnect_cancel,
+            ) {
                 Some(EgressReconnectOutcome::Recovered) => {
                     // The original socket kept its queued data: only send the
                     // unsent tail, never rewind already-accepted media into it.

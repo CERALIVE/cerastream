@@ -47,12 +47,12 @@ that deadline would make the CLIENT time out first on every failed connect, repl
 the real SRT reject reason with an opaque RPC timeout — strictly worse observability
 than the bug being fixed. 6000 ms clears the floor and stays ~4 s inside the ceiling.
 
-**Supervision cost is bounded.** `reconnect_tick` runs `Transport::start` synchronously
-on the supervision thread (`crates/cerastream/src/run.rs`), so a dead sender can now
-block that loop for up to 6 s instead of 3 s. That delays the watchdog ping (30 s
-cadence) and SIGTERM observation by at most 6 s — far inside the unit's `WatchdogSec=90`.
-The initial start path is unaffected: it already runs the connect on
-`tokio::task::spawn_blocking` (`crates/cerastream/src/engine/lifecycle.rs`).
+**Retirement cancels reconnect only.** The exclusive egress worker uses the same
+per-address budget with a nonblocking SRT handshake. Retiring the session wakes
+that wait and prevents installation of its candidate if cancellation wins.
+Initial Start still uses blocking connect on `tokio::task::spawn_blocking`.
+See [session retirement](../notes/session-retirement.md#retiring-during-reconnect)
+for the ownership and timeout limits.
 
 Regression lock: `connect_timeout_tests` in `srt_transport.rs` asserts both bounds on
 the `SrtlaFeed` budget, that `Direct` still fails fast, and — via a real in-process
