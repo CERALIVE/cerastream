@@ -25,7 +25,9 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::ffi;
 use crate::srt;
-use crate::transport::{Transport, TransportConfig, TransportError, TransportStats};
+use crate::transport::{
+    ReconnectCancel, Transport, TransportConfig, TransportError, TransportStats,
+};
 
 /// How long the reaper sleeps between strong-count polls while waiting for the last
 /// send/stats clone of a retired socket to drop. A send is a handful of synchronous
@@ -70,8 +72,8 @@ const DIRECT_CONNECT_TIMEOUT_MS: i32 = 3_000;
 ///
 /// The only cost is on failure, and it stays inside both limits: an unreachable
 /// `srtla_send` is reported in 6 s instead of 3 s, still ~4 s inside CeraUI's
-/// deadline. On the reconnect path this blocks the supervision thread for up to 6 s,
-/// far inside the unit's `WatchdogSec=90`.
+/// deadline. The egress worker uses the same handshake budget on reconnect
+/// unless session retirement cancels it.
 const SRTLA_FEED_CONNECT_TIMEOUT_MS: i32 = 6_000;
 
 /// Which named configuration of [`SrtTransport`] this is. Behaviourally identical
@@ -332,9 +334,21 @@ impl SrtTransport {
     fn start_inner(
         &self,
         build: impl FnOnce() -> Result<SrtHandle, TransportError>,
+        cancel: Option<&ReconnectCancel>,
     ) -> Result<(), TransportError> {
         let handle = Arc::new(build()?);
-        let old = self.state.write().replace(handle);
+        let old = match cancel {
+            Some(cancel) => {
+                match cancel.while_active(|| self.state.write().replace(Arc::clone(&handle))) {
+                    Ok(old) => old,
+                    Err(error) => {
+                        self.reaper.retire(handle);
+                        return Err(error);
+                    }
+                }
+            }
+            None => self.state.write().replace(handle),
+        };
         if let Some(old) = old {
             self.reaper.retire(old);
         }
@@ -349,13 +363,38 @@ impl Transport for SrtTransport {
         // FEC off this is the configured `payload_size` unchanged.
         let payload_size = cfg.effective_payload_size();
         let connect_timeout_ms = self.role.connect_timeout_ms();
-        self.start_inner(|| {
-            let socket = srt::connect(cfg, connect_timeout_ms)?;
-            Ok(SrtHandle::Live {
-                socket,
-                payload_size,
-            })
-        })
+        self.start_inner(
+            || {
+                let socket = srt::connect(cfg, connect_timeout_ms)?;
+                Ok(SrtHandle::Live {
+                    socket,
+                    payload_size,
+                })
+            },
+            None,
+        )
+    }
+
+    fn reconnect(
+        &self,
+        cfg: &TransportConfig,
+        cancel: &ReconnectCancel,
+    ) -> Result<(), TransportError> {
+        // Don't remove the old socket if retirement won before this attempt.
+        let old = cancel.while_active(|| self.state.write().take())?;
+        if let Some(old) = old {
+            self.reaper.retire(old);
+        }
+        self.start_inner(
+            || {
+                let socket = srt::connect_replacement(cfg, self.role.connect_timeout_ms(), cancel)?;
+                Ok(SrtHandle::Live {
+                    socket,
+                    payload_size: cfg.effective_payload_size(),
+                })
+            },
+            Some(cancel),
+        )
     }
 
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
@@ -493,10 +532,13 @@ impl SrtTransport {
         ctx: Arc<TestSock>,
         block: impl FnOnce(),
     ) -> Result<(), TransportError> {
-        self.start_inner(|| {
-            block();
-            Ok(SrtHandle::Test(ctx))
-        })
+        self.start_inner(
+            || {
+                block();
+                Ok(SrtHandle::Test(ctx))
+            },
+            None,
+        )
     }
 
     fn reaper_thread_id(&self) -> ThreadId {
@@ -602,6 +644,39 @@ mod lifecycle_tests {
     use super::*;
     use std::sync::Barrier;
     use std::time::Duration;
+
+    #[test]
+    fn retirement_winning_after_the_dial_reaps_the_unpublished_handle() {
+        let transport = SrtTransport::srt_direct().unwrap();
+        let reaper = transport.reaper_thread_id();
+        let candidate = TestSock::new();
+        let cancel = ReconnectCancel::default();
+        let result = transport.start_inner(
+            || {
+                // Cancellation arrives at the last possible point before the swap.
+                cancel.cancel();
+                Ok(SrtHandle::Test(Arc::clone(&candidate)))
+            },
+            Some(&cancel),
+        );
+        assert_eq!(result, Err(TransportError::ReconnectCancelled));
+        assert!(!transport.is_connected());
+        drop(transport);
+        assert_eq!(candidate.destroy_thread(), Some(reaper));
+    }
+
+    #[test]
+    fn srtla_reconnect_publishes_a_working_sender_when_not_cancelled() {
+        let listener = crate::srt::test_listener::Listener::bind();
+        let transport = SrtTransport::srtla_feed().unwrap();
+        let cfg = TransportConfig::loopback(listener.port).with_latency_ms(200);
+        let result = transport
+            .reconnect(&cfg, &ReconnectCancel::default())
+            .and_then(|()| transport.send(&[0x47; 188]));
+        drop(transport);
+        drop(listener);
+        assert_eq!(result, Ok(188));
+    }
 
     /// Deterministic proof that `start`'s `srt_connect` runs OUTSIDE the write
     /// guard: with a live handle already installed, a reconnect whose connect blocks

@@ -4,7 +4,9 @@ use std::sync::Arc;
 use crate::engine::egress_signals::{SendBufferDetector, RTT_STALE_SAMPLES};
 use crate::engine::transport::{EgressReconnectOutcome, ReconnectArm};
 use cerastream_transport::reconnect::{ReconnectEpisode, ReconnectOutcome, ReconnectStep};
-use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
+use cerastream_transport::{
+    ReconnectCancel, Transport, TransportConfig, TransportError, TransportStats,
+};
 
 #[test]
 fn peer_loss_reports_keep_a_live_recovery_from_becoming_a_backlog_alarm() {
@@ -115,6 +117,7 @@ fn check_deadline(snapshot: Result<TransportStats, TransportError>, recovered: b
     let mut episode = ReconnectEpisode::default();
     let mut detector = SendBufferDetector::default();
     let mut alarm_depth = None;
+    let cancel = ReconnectCancel::default();
     for _ in 0..=RTT_STALE_SAMPLES {
         if detector.observe(264, 5.0) {
             alarm_depth = Some(264);
@@ -129,7 +132,7 @@ fn check_deadline(snapshot: Result<TransportStats, TransportError>, recovered: b
                 cfg: &cfg,
                 episode: &mut episode
             })
-            .poll(now_ms, &mut alarm_depth),
+            .poll(now_ms, &mut alarm_depth, &cancel),
             None
         );
     }
@@ -142,7 +145,7 @@ fn check_deadline(snapshot: Result<TransportStats, TransportError>, recovered: b
         cfg: &cfg,
         episode: &mut episode,
     }
-    .poll(1000, &mut alarm_depth);
+    .poll(1000, &mut alarm_depth, &cancel);
 
     // Then: one fresh observation either retains the socket or replaces it now.
     let expected = if recovered {
@@ -215,7 +218,7 @@ fn send_failure_without_detector_evidence_still_replaces_the_socket() {
         cfg: &cfg,
         episode: &mut episode,
     }
-    .poll(1000, &mut None);
+    .poll(1000, &mut None, &ReconnectCancel::default());
 
     // Then: detector-only cancellation cannot suppress a hard-failure reconnect.
     assert_eq!(
@@ -227,4 +230,33 @@ fn send_failure_without_detector_evidence_still_replaces_the_socket() {
     assert_eq!(spy.reads.load(Ordering::SeqCst), 0);
     assert_eq!(spy.stops.load(Ordering::SeqCst), 1);
     assert_eq!(spy.starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn retirement_cancels_backoff_without_touching_the_original_socket() {
+    let spy = Arc::new(DeadlineTransport {
+        snapshot: Err(TransportError::NotConnected),
+        reads: AtomicUsize::new(0),
+        starts: AtomicUsize::new(0),
+        stops: AtomicUsize::new(0),
+    });
+    let transport: Arc<dyn Transport> = spy.clone();
+    let cfg = TransportConfig::loopback(9000);
+    let mut episode = ReconnectEpisode::default();
+    episode.begin();
+    assert_eq!(episode.poll(0), ReconnectStep::Wait);
+
+    let cancel = ReconnectCancel::default();
+    cancel.cancel();
+    let outcome = ReconnectArm {
+        transport: &transport,
+        cfg: &cfg,
+        episode: &mut episode,
+    }
+    .poll(1000, &mut Some(264), &cancel);
+    assert_eq!(outcome, None);
+    assert!(!episode.is_active());
+    assert_eq!(spy.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(spy.starts.load(Ordering::SeqCst), 0);
 }

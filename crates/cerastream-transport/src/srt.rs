@@ -17,6 +17,9 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use crate::ffi;
 use crate::transport::{TransportConfig, TransportError};
 
+mod reconnect;
+pub(super) use reconnect::connect_replacement;
+
 /// ceracoder's `SRT_MAX_OHEAD` — retransmission overhead budget (%).
 const SRT_MAX_OHEAD: i32 = 20;
 /// `srt_send` / `srt_getsockflag` failure sentinel (`#define SRT_ERROR (-1)`).
@@ -213,27 +216,53 @@ fn set_fec_filter(
 /// owns no policy for it — the caller's `SrtRole::connect_timeout_ms` does.
 pub fn connect(cfg: &TransportConfig, timeout_ms: i32) -> Result<ffi::SRTSOCKET, TransportError> {
     ensure_startup()?;
+    let addrs = resolve(cfg)?;
+    let socket = Candidate::new(cfg, timeout_ms)?;
+    let mut reject = TransportError::Connect(-3);
+    for addr in addrs {
+        match socket.dial(&addr) {
+            Ok(()) => return Ok(socket.into_raw()),
+            Err(error) => reject = error,
+        }
+    }
+    Err(reject)
+}
 
+fn resolve(cfg: &TransportConfig) -> Result<impl Iterator<Item = SocketAddr>, TransportError> {
     // Resolve host:port (getaddrinfo under the hood), like ceracoder's AF_UNSPEC
     // lookup. An empty result set is a resolve failure (local code -1).
-    let addrs: Vec<SocketAddr> = (cfg.host.as_str(), cfg.port)
+    let mut addrs = (cfg.host.as_str(), cfg.port)
         .to_socket_addrs()
         .map_err(|_| TransportError::Connect(-1))?
-        .collect();
-    if addrs.is_empty() {
+        .peekable();
+    if addrs.peek().is_none() {
         return Err(TransportError::Connect(-1));
     }
+    Ok(addrs)
+}
 
-    // SAFETY: each FFI call is checked; the socket is closed on any setup failure.
-    unsafe {
-        let sock = ffi::srt_create_socket();
+/// Owns an unpublished socket; failure cannot leave it in the transport slot.
+struct Candidate(ffi::SRTSOCKET);
+
+impl Candidate {
+    fn new(cfg: &TransportConfig, timeout_ms: i32) -> Result<Self, TransportError> {
+        // SAFETY: the caller has initialized libsrt; a valid result has one owner.
+        let sock = unsafe { ffi::srt_create_socket() };
         if sock == ffi::SRT_INVALID_SOCK {
             return Err(TransportError::Connect(-2));
         }
+        let socket = Self(sock);
+        socket.configure(cfg, timeout_ms)?;
+        Ok(socket)
+    }
 
+    fn configure(&self, cfg: &TransportConfig, timeout_ms: i32) -> Result<(), TransportError> {
+        let sock = self.0;
         // SRTO_MAXBW = 0 (auto, input-rate based) + SRTO_OHEADBW overhead, guarded
         // by SRT_MAX_OHEAD > 0 exactly as the C `#if`.
-        let setup = (|| -> Result<(), i32> {
+        // SAFETY: the candidate owns the live socket; each option gets its
+        // matching scalar or a byte pointer valid for the given length.
+        let setup = || unsafe {
             // Never left at libsrt's 3000 ms default: the srtla path cannot make it
             // (the far-side SRT socket appears only ~2.7 s in), so the default failed
             // roughly half of all stream starts on SRT_REJ_TIMEOUT.
@@ -277,29 +306,44 @@ pub fn connect(cfg: &TransportConfig, timeout_ms: i32) -> Result<ffi::SRTSOCKET,
                 },
             )?;
             Ok(())
-        })();
-        if setup.is_err() {
-            ffi::srt_close(sock);
-            return Err(TransportError::Connect(-4));
-        }
+        };
+        setup().map_err(|_: i32| TransportError::Connect(-4))
+    }
 
-        // Try each resolved address; on the first success, return. On total
-        // failure, surface the SRT reject reason.
-        let mut reject = -3;
-        for addr in &addrs {
-            let (storage, len) = to_sockaddr(addr);
-            let rc = ffi::srt_connect(
-                sock,
+    fn dial(&self, addr: &SocketAddr) -> Result<(), TransportError> {
+        let (storage, len) = to_sockaddr(addr);
+        // SAFETY: self owns the socket and storage is initialized for this family.
+        let rc = unsafe {
+            ffi::srt_connect(
+                self.0,
                 std::ptr::addr_of!(storage).cast::<ffi::sockaddr>(),
                 len as c_int,
-            );
-            if rc == 0 {
-                return Ok(sock);
-            }
-            reject = ffi::srt_getrejectreason(sock);
+            )
+        };
+        if rc != 0 {
+            return Err(self.rejection());
         }
-        ffi::srt_close(sock);
-        Err(TransportError::Connect(reject))
+        Ok(())
+    }
+
+    fn rejection(&self) -> TransportError {
+        // SAFETY: the socket is owned by self and has not been closed.
+        TransportError::Connect(unsafe { ffi::srt_getrejectreason(self.0) })
+    }
+
+    fn into_raw(self) -> ffi::SRTSOCKET {
+        let sock = self.0;
+        std::mem::forget(self);
+        sock
+    }
+}
+
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        // SAFETY: no send/stats caller can access an unpublished socket.
+        if let Err(code) = unsafe { close(self.0) } {
+            cerastream_core::jlog!(Warning, "SRT candidate close failed: {code}");
+        }
     }
 }
 

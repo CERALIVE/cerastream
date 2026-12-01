@@ -8,8 +8,8 @@
 //! like the cmocka suite, and [`drive_reconnect`] layers an injectable [`Clock`]
 //! on top so backoff *timing* is assertable without real sleeps.
 //!
-//! Reconnect sits ABOVE the [`Transport`](crate::Transport) trait: the engine
-//! drives `stop`/`start` between backoffs; the trait is not aware of it.
+//! Retry policy sits above [`Transport`](crate::Transport): the engine drives
+//! one `reconnect` operation between backoffs.
 
 use std::time::Duration;
 

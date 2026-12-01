@@ -21,6 +21,8 @@ use crate::engine::probe::NetworkCodecCell;
 mod idle_backend_reload;
 #[path = "status_snapshot.rs"]
 mod status_snapshot;
+#[path = "stop_reconnect.rs"]
+mod stop_reconnect;
 #[path = "verified_graph.rs"]
 mod verified_graph;
 

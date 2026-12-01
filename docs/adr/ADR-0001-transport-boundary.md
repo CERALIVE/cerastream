@@ -328,6 +328,9 @@ mpsc thread. Pattern mirrors RIST:
 - `send()` / `stats()`: read guard → `Arc::clone` → release guard → FFI through clone.
   (`stats()` polls `srt_bstats` + `SRTO_SNDDATA` through the clone.)
 - `start()` / `srt_connect`: runs with **no guard held**.
+- `reconnect()`: the egress worker owns the unpublished candidate during the
+  nonblocking handshake. The session's retirement signal orders cancellation
+  against publication; a candidate that loses is closed without publishing it.
 - `stop()` / `Drop`: write guard to swap, old `Arc` to reaper; reaper calls `srt_close`
   once `strong_count == 1`.
 
@@ -336,10 +339,10 @@ mpsc thread. Pattern mirrors RIST:
 ### Constraint added by this fix
 
 `stats()` was already required to be non-blocking (Oracle caution 1, above). The
-lifecycle fix adds a second constraint: **`rist_destroy` and `srt_close` MUST run on the
-reaper thread, never on the streaming thread or the caller of `stop()`**. The reaper
-pattern enforces this structurally — there is no code path that calls the destroy
-functions outside the reaper.
+lifecycle fix adds a second constraint: a **published** handle is destroyed by
+the reaper, never on the streaming thread or the caller of `stop()`. A failed
+or cancelled handshake can close its exclusively owned candidate directly:
+no send or stats caller has ever seen that socket.
 
 ## Consequences
 

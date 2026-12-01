@@ -15,7 +15,8 @@ pub(crate) fn reconnect_reject_reason(err: &TransportError) -> i32 {
         | TransportError::Resolve(_)
         | TransportError::Property(_)
         | TransportError::NotConnected
-        | TransportError::NotImplemented(_) => -1,
+        | TransportError::NotImplemented(_)
+        | TransportError::ReconnectCancelled => -1,
     }
 }
 

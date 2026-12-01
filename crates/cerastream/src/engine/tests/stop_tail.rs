@@ -243,6 +243,19 @@ fn a_stop_during_an_outage_is_not_slowed_by_the_ring_drain() {
     }
 }
 
+#[test]
+fn the_ring_drain_does_not_skip_a_pending_reconnect_result() {
+    let handles = EgressHandles::for_session(2_000, 6_000_000);
+    handles.ring.push(&[0u8; 512], 0);
+    handles.down.store(true, Ordering::Release);
+    handles.reconnect_in_flight.store(true, Ordering::Release);
+    assert_eq!(
+        drain_egress_ring(&handles, Duration::ZERO),
+        DrainOutcome::TimedOut,
+        "a socket can already be usable while egress still reports down"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Stage 1 — the EOS flush
 // ---------------------------------------------------------------------------

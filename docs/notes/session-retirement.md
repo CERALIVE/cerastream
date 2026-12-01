@@ -65,6 +65,55 @@ lifecycle serialization. An outstanding or failed retirement withholds watchdog
 pings even if a config-change path already reports Idle; successful reap restores the
 ordinary idle health policy. Systemd remains the sole restart authority.
 
+## Retiring during reconnect
+
+Previously, a committed stream could reach `stop_retiring` because its egress
+worker was still inside a reconnect handshake for an unreachable peer. The Stop
+deadline did not interrupt that worker. The synthetic IPC regression holds the
+real egress worker in reconnect with a fake connector and drives ordinary Stop
+from a second connection. Before the fix the first Stop returns
+`stop_retiring`; with cancellation it returns `idle` after the candidate has
+closed and egress has finished.
+
+The session cancels reconnect at the retained handoff, separately from closing the
+egress ring. Future backoffs cannot dial, and a pending SRT/SRTLA handshake wakes
+and closes its unpublished socket. Reconnect uses nonblocking libsrt connect
+and samples readiness every 20 ms; cancellation wakes the wait without having
+to spend that interval or the 3 s (SRT) / 6 s (SRTLA) per-address handshake budget.
+Candidate publication and cancellation are ordered by the same lock, which is
+never held across native calls. Already-published sockets still use the existing
+reaper. The initial Start handshake and the healthy EOS, ring and send-buffer
+drains are unchanged.
+
+If a replacement is already usable when Stop takes the session, its own egress
+worker keeps the success for the final send. It cannot write back live state or
+announce a resumed stream. The existing 150 ms ring drain does not skip a down
+link while that result is in flight. The publish-wins regression holds this
+interleaving at the transport boundary and checks the exact tail at a local
+receiver before Stop returns Idle.
+
+The ring drain runs after the producer stops. An empty unsent queue is final
+only once the egress worker has finished applying its reconnect result:
+
+| State at the drain check | Decision |
+| --- | --- |
+| Healthy link, unsent bytes | Wait for the worker to send them. |
+| Healthy link, no unsent bytes | Finish the ring drain. The separate send-buffer drain still waits for peer ACKs. |
+| Retained but unacknowledged bytes, reconnect pending | Wait for the result even if the unsent queue is empty. Transport acceptance is not peer delivery. |
+| Replacement succeeded, result not yet applied | Keep the ring open. A rewind can turn retained bytes back into unsent work. |
+| Success applied, including recovery of the original socket | Recheck the current unsent queue after any rewind. Only a replacement rewinds. |
+| Cancellation or failure not yet applied | Wait for the worker to settle the result, within the same budget. |
+| Cancellation or failure applied, link down, or retry window spent | Stop waiting. No usable sender or unresolved rewind remains. |
+| Egress worker already exited, or ring-drain deadline elapsed | Stop waiting regardless of the backlog. The existing release fence still applies. |
+
+The handshake budget does not bound address resolution, native setup or
+native close. A synchronous connector that cannot be interrupted must return
+before egress can join; the retained path stays fenced even after the Stop reply
+deadline and discards any late successful connection. GStreamer/driver release,
+audio or preview handback, an in-flight send, spool I/O and socket reaping can
+also still delay release. A real native failure still quarantines the owner.
+This is host regression and libsrt loopback evidence, not a board timing result.
+
 ## Regression coverage
 
 `engine/tests/session_retirement.rs` and its child modules cover persistent native

@@ -110,6 +110,10 @@ impl EgressCtx {
 /// `Session` invite exactly one of them being forgotten at a construction site.
 #[derive(Clone)]
 pub(crate) struct EgressHandles {
+    #[cfg(test)]
+    pub(crate) ring_drain_checkpoint: RingDrainCheckpoint,
+    /// Closes only the reconnect lane; a healthy worker can still flush media.
+    pub(crate) reconnect_cancel: Arc<cerastream_transport::ReconnectCancel>,
     /// The bounded RAM catch-up ring (ADR-0009 §6): the ONE buffer, holding both
     /// already-sent chunks retained for replay and chunks not yet sent, in one
     /// FIFO. The appsink pushes; the egress worker consumes.
@@ -123,6 +127,8 @@ pub(crate) struct EgressHandles {
     /// an egress-induced pipeline error is not misdiagnosed as a capture fault
     /// (§9.4), and by the buffering telemetry.
     pub(crate) down: Arc<AtomicBool>,
+    /// Kept until the worker applies the connect result to its own send state.
+    pub(crate) reconnect_in_flight: Arc<AtomicBool>,
     pub(crate) stop: Arc<AtomicBool>,
     /// Flipped by the worker as its LAST act, so shutdown can join it under a
     /// deadline instead of parking on a blocking `srt_send` (§7.5).
@@ -131,6 +137,9 @@ pub(crate) struct EgressHandles {
     /// rewinds to after a reconnect (§6.4).
     pub(crate) snd_buf_pkts: Arc<AtomicI32>,
 }
+
+#[cfg(test)]
+type RingDrainCheckpoint = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 impl EgressHandles {
     /// Sized for one `start` request (ADR-0009 §6.1).
@@ -144,12 +153,24 @@ impl EgressHandles {
     /// Sized for one session from its SRT latency and configured ceiling bitrate.
     pub(crate) fn for_session(srt_latency_ms: u32, max_bitrate_bps: u64) -> Self {
         Self {
+            #[cfg(test)]
+            ring_drain_checkpoint: Arc::default(),
+            reconnect_cancel: Arc::default(),
             ring: Arc::new(CatchUpRing::for_session(srt_latency_ms, max_bitrate_bps)),
             terminal: Arc::new(AtomicBool::new(false)),
             down: Arc::new(AtomicBool::new(false)),
+            reconnect_in_flight: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
             finished: Arc::new(AtomicBool::new(false)),
             snd_buf_pkts: Arc::new(AtomicI32::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reach_ring_drain_checkpoint(&self) {
+        let checkpoint = self.ring_drain_checkpoint.lock().take();
+        if let Some(checkpoint) = checkpoint {
+            checkpoint();
         }
     }
 }
@@ -281,15 +302,27 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         if worker.reconnect_request.load(Ordering::Acquire) {
             reconnecting = true;
         }
-        if reconnecting && (blocked || last_reconnect_poll.elapsed() >= reconnect_poll) {
+        if reconnecting
+            && (blocked || last_reconnect_poll.elapsed() >= reconnect_poll)
+            && worker.handles.reconnect_cancel.check().is_ok()
+        {
             last_reconnect_poll = Instant::now();
-            match reconnect_step(&worker.ctx, &mut alarm_depth) {
+            worker
+                .handles
+                .reconnect_in_flight
+                .store(true, Ordering::Release);
+            match reconnect_step(
+                &worker.ctx,
+                &mut alarm_depth,
+                &worker.handles.reconnect_cancel,
+            ) {
                 Some(EgressReconnectOutcome::Recovered) => {
                     // The original socket kept its queued data: only send the
                     // unsent tail, never rewind already-accepted media into it.
                     detector.rearm();
                     reconnecting = false;
                     blocked = false;
+                    worker.handles.down.store(false, Ordering::Release);
                     resume_pending = true;
                     drain_spool(&worker, &mut buf);
                 }
@@ -320,9 +353,15 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 )) => {
                     reconnecting = false;
                     blocked = false;
-                    continue;
                 }
                 None => {}
+            }
+            worker
+                .handles
+                .reconnect_in_flight
+                .store(false, Ordering::Release);
+            if worker.handles.terminal.load(Ordering::Acquire) {
+                continue;
             }
         }
         if blocked {
