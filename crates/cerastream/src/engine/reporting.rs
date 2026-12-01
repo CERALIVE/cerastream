@@ -124,8 +124,8 @@ impl Session {
     /// does NOT change element state, so `current_state()` alone reported `true`
     /// on a functionally dead pipeline while `frames_emitted` silently stopped —
     /// the operator's one "is it alive?" flag lying at exactly the moment it
-    /// matters. It is now the same predicate `watchdog_healthy()` uses, so the two
-    /// surfaces can never disagree.
+    /// matters. This keeps the shipped egress-liveness gate; unlike supervision,
+    /// it does not treat a progressing reconnect as accepted media.
     fn is_producing(&self) -> bool {
         self.pipeline.current_state() == gst::State::Playing
             && self

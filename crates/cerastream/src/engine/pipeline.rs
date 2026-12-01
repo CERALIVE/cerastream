@@ -161,7 +161,7 @@ pub(crate) fn attach_switch_metrics(
 ///
 /// ADR-0009 §5: the callback does ONE thing — a non-blocking bounded push onto
 /// the ring — and always reports `Ok`. It never calls `transport.send`, never
-/// observes a transport error, and never decides liveness, so a transport fault
+/// observes a transport error, and never decides watchdog eligibility, so a transport fault
 /// can no longer pause the streaming task, kill the pipeline, or trigger the 3 s
 /// `audio_actuator_loop` rebuild storm that came with it. Survivability is now
 /// unconditional rather than a property of whether a disk spool happened to
@@ -170,8 +170,8 @@ pub(crate) fn attach_switch_metrics(
 /// `produced` is the session's PRODUCTION counter, and this boundary is the only
 /// place it can honestly be taken: everything downstream of here has already been
 /// filtered by whether the link happened to be up. It is deliberately NOT
-/// [`cerastream_core::liveness::FrameLiveness`], which stays exclusively the
-/// ADR-0009 egress/watchdog signal that only a delivered chunk advances.
+/// [`cerastream_core::liveness::FrameLiveness`], the ADR-0009 egress signal.
+/// The ring also timestamps the producer push for watchdog supervision.
 pub(crate) fn attach_appsink(
     sink: &gst::Element,
     ring: Arc<CatchUpRing>,
@@ -215,8 +215,7 @@ pub(crate) enum EgressOutcome {
     /// Delivered to the transport. The one outcome that records egress liveness.
     Sent,
     /// Absorbed by the disk spool sitting behind the RAM ring. The chunk left the
-    /// ring's responsibility, but nothing reached the receiver — so it is NOT
-    /// liveness, and the watchdog window keeps running.
+    /// ring's responsibility, but no transport accepted it, so it is not egress liveness.
     Absorbed,
     /// Neither delivered nor absorbed: the chunk stays retained in the ring and is
     /// replayed once the reconnect lands.
@@ -253,9 +252,9 @@ impl EgressOutcome {
 /// by any of the three.
 pub(crate) fn egress_chunk(
     chunk: &[u8],
-    transport: &dyn Transport,
     spool: Option<&DiskSpool>,
     reconnect_request: &AtomicBool,
+    send: impl FnOnce() -> bool,
 ) -> EgressOutcome {
     if let Some(s) = spool {
         if s.is_engaged() {
@@ -271,14 +270,13 @@ pub(crate) fn egress_chunk(
             }
         }
     }
-    if let Err(e) = transport.send(chunk) {
+    if !send() {
         reconnect_request.store(true, Ordering::Release);
         if let Some(s) = spool {
             s.set_engaged(true);
             let _ = s.try_spool(chunk);
             return EgressOutcome::Absorbed;
         }
-        let _ = e;
         return EgressOutcome::Failed;
     }
     EgressOutcome::Sent

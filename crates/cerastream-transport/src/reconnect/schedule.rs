@@ -1,11 +1,9 @@
 //! Tick-driven reconnect scheduling — the non-blocking twin of
 //! [`drive_reconnect`](super::drive_reconnect).
 //!
-//! cerastream drives reconnect from its ONE supervision thread, which is also the
-//! thread that pets the systemd watchdog (`WatchdogSec=90`) and observes SIGTERM.
-//! The bounded window's cumulative backoff (~181 s) outlives both deadlines, so
-//! the backoff has to be a deadline the loop polls rather than a sleep it sits in
-//! (ADR-0005).
+//! Cerastream's exclusive egress worker drives reconnect. Backoff uses deadlines
+//! so that worker can handle buffered media and Stop between attempts. The
+//! separate supervision thread pets the watchdog and observes SIGTERM (ADR-0005).
 
 use super::{ReconnectController, ReconnectState};
 
@@ -28,12 +26,9 @@ pub enum ReconnectStep {
 /// schedule as *deadlines* rather than sleeps.
 ///
 /// [`drive_reconnect`] runs an entire episode inside a single call, parking its
-/// caller in `clock.sleep` for the whole window — ~181 s with the shipped defaults
-/// ([`RECONNECT_DEFAULT_MAX_ATTEMPTS`]). cerastream drives reconnect from its ONE
-/// supervision thread, which is also the thread that pets the systemd watchdog
-/// (`WatchdogSec=90`) and observes SIGTERM, so a blocking episode outlives both
-/// deadlines: the watchdog SIGABRTs the process mid-window and a clean stop
-/// degrades into a `stop-sigterm` timeout + SIGKILL.
+/// caller in `clock.sleep` for the whole window (~181 s of backoff with the
+/// shipped defaults). The egress worker instead polls this schedule so each
+/// waiting period has a deadline the separate watchdog supervisor can observe.
 ///
 /// Polling this schedule yields the thread between attempts while reproducing the
 /// exact same exponential sequence — [`drive_reconnect`] is itself implemented on
@@ -147,6 +142,12 @@ impl ReconnectEpisode {
     #[must_use]
     pub fn attempt_count(&self) -> i32 {
         self.controller.attempt_count()
+    }
+
+    /// The scheduled retry deadline, if the worker is between attempts.
+    #[must_use]
+    pub fn next_attempt_at_ms(&self) -> Option<u64> {
+        self.schedule.next_attempt_at_ms()
     }
 
     /// Open an episode; idempotent while one is already running.

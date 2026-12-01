@@ -18,7 +18,7 @@ Keep this table and that unit in lockstep.
 | `NotifyAccess` | `main` | Only the main PID may notify. |
 | `Restart` | `on-failure` | systemd respawns on a non-zero exit **or** a watchdog timeout. A clean exit (code 0) is NOT restarted. |
 | `RestartSec` | `5` s | Delay between a failure and the respawn. The control socket is **absent or stale for ~5 s** across a crash-restart. |
-| `WatchdogSec` | `90` s | Liveness deadline. A withheld `WATCHDOG=1` ping past this kills the process (`Result=watchdog`) and `Restart=` respawns it. |
+| `WatchdogSec` | `90` s | Time since the last accepted `WATCHDOG=1` notification before systemd kills the process (`Result=watchdog`) and `Restart=` respawns it. |
 | `StartLimitIntervalSec` | `60` s | Crash-loop measurement window. |
 | `StartLimitBurst` | `5` | ≥ 5 failures within `StartLimitIntervalSec` ⇒ systemd STOPS respawning and parks the unit `failed` — a terminal, operator-visible state. |
 | `RuntimeDirectory` | `cerastream` | `/run/cerastream` (0750) provisioned per-start; holds `control.sock` + `preview.sock`. |
@@ -28,15 +28,29 @@ Keep this table and that unit in lockstep.
 ## The READY contract (what "active" means)
 
 `READY=1` is sent as soon as the **control plane (the IPC control socket) is bound
-and the daemon is healthy** — see `crate::watchdog::ready`, `crate::run`, and
-ADR-0005. **An idle daemon is fully ready.** Readiness deliberately does NOT wait
+and initial device enumeration has settled or reached its bounded wait**. See
+`crate::run` and ADR-0005. **An idle daemon is fully ready.** Readiness does not wait
 for a live stream: a non-streaming device must reach `active` at boot so systemd
 ordering (`After=network-online.target srtla-send.service`) and the control socket
-come up. `WATCHDOG=1` is a separate, streaming-stall signal (frame-liveness gated);
-it does not affect readiness and an idle daemon is always watchdog-healthy. Withheld
-attempts stay on the configured cadence, but the first unhealthy→healthy transition
-bypasses that cadence and notifies immediately. An acknowledged stop therefore cannot
-reach idle and still lose to the stalled stream's existing systemd deadline.
+come up.
+
+## The WATCHDOG contract
+
+Readiness and watchdog eligibility are separate. A live session needs recent
+program output and either recent accepted media sends or progress within a
+bounded reconnect. Live and retained RAM sends and disk replay all count when
+the transport accepts bytes, not when the receiver acknowledges them. Buffering,
+failed writes and a handshake without media do not count as sends. The exclusive
+egress worker performs reconnect and replay; the supervision loop does not wait
+for them. See [ADR-0005](adr/ADR-0005-supervision.md) for the retry and handoff
+deadlines.
+
+Stalled production, stalled egress without retry progress, permanent rejection,
+and exhausted retries suppress notifications. Idle is eligible only after any
+outstanding retirement is reaped. The live loop's `frames-not-advancing` log
+label also covers egress and retirement failures; it is not proof of an encoder
+stall. Withheld attempts follow the configured cadence; the first transition
+back to eligible notifies immediately.
 
 ## Connect-error codes → which window is in play
 

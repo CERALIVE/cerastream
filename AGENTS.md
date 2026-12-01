@@ -78,6 +78,7 @@ and read the contract for the subsystem you touch. This index routes every prese
 | UVC deliverable modes | [DELIVERABLE MODES (UVC cameras)](docs/agents/deliverable-modes-uvc-cameras.md) |
 | Passthrough | [SAME-CODEC PASSTHROUGH (Todo 16) [EXISTS]](docs/agents/same-codec-passthrough-todo-16.md) |
 | SRT connection budget | [SRT CONNECT TIMEOUT (per-role `SRTO_CONNTIMEO`) [EXISTS]](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md) |
+| Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](docs/adr/ADR-0005-supervision.md) |
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |
 | Capture-leg degradation / recovery / live startup order | [CAPTURE-LEG BUS ERRORS (post-splice degrade, 2026-07-27) [EXISTS]](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
 | RK3588 normalization | [RK3588 CAPTURE NORMALIZATION REQUIRES THE ISLAND [EXISTS]](docs/agents/rk3588-capture-normalization-requires-the-island.md) |

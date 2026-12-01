@@ -18,11 +18,14 @@
 //! so the steady state allocates nothing on the egress hot path (§6.1).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
 use cerastream_transport::PAYLOAD_FULL;
+
+const NO_PRODUCTION: u64 = u64::MAX;
 
 /// ADR-0009 §6.1 ABSOLUTE CAP on the window, whatever the formula yields. It is a
 /// safety net, not an operating limit: it binds only above ≈53.7 Mbps, far
@@ -171,6 +174,7 @@ impl RingInner {
 pub(crate) struct CatchUpRing {
     capacity_bytes: u64,
     window_ms: u64,
+    last_produced_ms: AtomicU64,
     inner: Mutex<RingInner>,
     ready: Condvar,
 }
@@ -188,6 +192,7 @@ impl CatchUpRing {
         Self {
             capacity_bytes,
             window_ms,
+            last_produced_ms: AtomicU64::new(NO_PRODUCTION),
             inner: Mutex::new(RingInner {
                 chunks: VecDeque::with_capacity(slots),
                 free,
@@ -220,6 +225,12 @@ impl CatchUpRing {
         self.capacity_bytes
     }
 
+    /// Producer evidence survives draining or discarding the backlog.
+    pub(crate) fn last_produced_ms(&self) -> Option<u64> {
+        let last = self.last_produced_ms.load(Ordering::Relaxed);
+        (last != NO_PRODUCTION).then_some(last)
+    }
+
     /// Producer side (the appsink streaming thread): retain one chunk. Never
     /// blocks, never fails; at capacity it drops the oldest and continues.
     pub(crate) fn push(&self, chunk: &[u8], now_ms: u64) {
@@ -228,6 +239,7 @@ impl CatchUpRing {
         if inner.closed {
             return;
         }
+        self.last_produced_ms.store(now_ms, Ordering::Relaxed);
         while inner.front_is_stale(now_ms, self.window_ms) {
             inner.evict_front();
         }

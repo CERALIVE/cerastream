@@ -1,7 +1,7 @@
 //! Transport concern extracted from the engine facade (E4).
 //!
 //! Owns SRT transport resolution/config and the in-process reconnect episode the
-//! exclusive egress worker drives after a send failure ([`reconnect_step`]). As a
+//! exclusive egress worker drives after a send failure ([`EgressCtx::reconnect_step`]). As a
 //! child module it reaches the engine's private session state directly; the
 //! backoff/attempt policy itself stays in [`cerastream_transport::reconnect`].
 
@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use cerastream_core::config::RelayProtocol;
+use cerastream_core::liveness::DEFAULT_STALL_MS;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::StartParams;
@@ -21,6 +22,7 @@ use cerastream_transport::{
 };
 
 use super::egress::EgressCtx;
+use super::reconnect_watchdog::{RetryProgress, RECONNECT_IO_PROGRESS_MS};
 use super::{reconnect_reject_reason, Engine};
 
 // === FREE ITEMS ===
@@ -35,7 +37,7 @@ pub(crate) fn map_protocol(protocol: RelayProtocol) -> TransportProtocol {
 }
 
 /// The transport-reconnect arm the egress worker drives after a send failure: it
-/// borrows exactly what one `stop`→`start` attempt needs. The backoff/attempt
+/// borrows exactly what one replacement attempt needs. The backoff/attempt
 /// policy itself stays in `cerastream_transport::reconnect` (the ported
 /// [`ReconnectEpisode`]).
 pub(crate) struct ReconnectArm<'a> {
@@ -51,6 +53,7 @@ pub(crate) enum EgressReconnectOutcome {
 }
 
 impl ReconnectArm<'_> {
+    #[cfg(test)]
     pub(crate) fn poll(
         self,
         now_ms: u64,
@@ -69,31 +72,41 @@ impl ReconnectArm<'_> {
                     ReconnectOutcome::Exhausted { attempts },
                 ))
             }
-            ReconnectStep::Attempt => {
-                // Only the detector's original socket gets this one deadline check.
-                // SRT bstats rejects disconnected/broken sockets; an absent depth
-                // is unknown, never an empty buffer. Reduction is not proof of ACKs.
-                if let Some(depth_at_alarm) = alarm_depth.take() {
-                    if let Ok(stats) = self.transport.stats() {
-                        if stats
-                            .send_buf_pkts
-                            .is_some_and(|depth| depth >= 0 && depth < depth_at_alarm)
-                        {
-                            self.episode.succeeded();
-                            cerastream_core::jlog!(
-                                Info,
-                                "egress reconnect cancelled: original socket connected and \
-                                 backlog reduced; alarm_depth={depth_at_alarm} \
-                                 deadline_depth={:?}",
-                                stats.send_buf_pkts
-                            );
-                            return Some(EgressReconnectOutcome::Recovered);
-                        }
-                    }
+            ReconnectStep::Attempt => self.recheck_or_attempt(alarm_depth, cancel),
+        }
+    }
+
+    fn recheck_or_attempt(
+        self,
+        alarm_depth: &mut Option<i32>,
+        cancel: &ReconnectCancel,
+    ) -> Option<EgressReconnectOutcome> {
+        if cancel.check().is_err() {
+            self.episode.end();
+            return None;
+        }
+        // Only the detector's original socket gets this one deadline check.
+        // SRT bstats rejects disconnected/broken sockets; an absent depth
+        // is unknown, never an empty buffer. Reduction is not proof of ACKs.
+        if let Some(depth_at_alarm) = alarm_depth.take() {
+            if let Ok(stats) = self.transport.stats() {
+                if stats
+                    .send_buf_pkts
+                    .is_some_and(|depth| depth >= 0 && depth < depth_at_alarm)
+                {
+                    self.episode.succeeded();
+                    cerastream_core::jlog!(
+                        Info,
+                        "egress reconnect cancelled: original socket connected and \
+                         backlog reduced; alarm_depth={depth_at_alarm} \
+                         deadline_depth={:?}",
+                        stats.send_buf_pkts
+                    );
+                    return Some(EgressReconnectOutcome::Recovered);
                 }
-                self.attempt(cancel).map(EgressReconnectOutcome::Finished)
             }
         }
+        self.attempt(cancel).map(EgressReconnectOutcome::Finished)
     }
 
     /// Run exactly ONE transport reconnect attempt. Returns `Some` when the
@@ -132,112 +145,148 @@ impl ReconnectArm<'_> {
     }
 }
 
-/// Advance the in-process transport reconnect by AT MOST ONE connect attempt.
-///
-/// Runs on the exclusive egress worker (ADR-0009 §7.2 — nothing else in the
-/// process may replace a live session's transport). Backoff is a deadline in
-/// [`ReconnectEpisode`], never a sleep; dialing runs outside the engine lock.
-///
-/// Two ADR-0009 corrections live here:
-///
-/// * §9.3 — a `Reconnected` outcome publishes NOTHING. The resume is announced by
-///   the worker's first genuinely successful `transport.send`, so the event means
-///   what CeraUI already renders it to mean.
-/// * §9.1 — an `Exhausted`/`Permanent` outcome latches `egress_terminal`. The
-///   `Failed` short-circuit itself is untouched (an ADR-0005 constraint); the
-///   escalation is added BESIDE it, and it is what stops the zombie: with the
-///   worker no longer sending and no longer recording liveness, the stall window
-///   runs out and the watchdog/systemd backstop fires for real.
-pub(crate) fn reconnect_step(
-    ctx: &EgressCtx,
-    alarm_depth: &mut Option<i32>,
-    cancel: &Arc<ReconnectCancel>,
-) -> Option<EgressReconnectOutcome> {
-    let now_ms = ctx.now_ms();
-    let (transport, cfg, mut episode, spool) = {
-        let mut inner = ctx.inner.lock();
-        let session = inner.session.as_mut()?;
-        if !Arc::ptr_eq(&session.egress.reconnect_cancel, cancel) {
-            return None;
+impl EgressCtx {
+    /// Advance one reconnect poll for this worker's session. Backoff never sleeps;
+    /// the transport attempt runs outside `inner` so supervision can expire it.
+    pub(crate) fn reconnect_step(
+        &self,
+        cancel: &Arc<ReconnectCancel>,
+        alarm_depth: &mut Option<i32>,
+        now_ms: impl Fn() -> u64,
+    ) -> Option<EgressReconnectOutcome> {
+        let (transport, cfg, mut episode, spool) = {
+            let mut inner = self.inner.lock();
+            let session = inner
+                .session
+                .as_mut()
+                .filter(|s| Arc::ptr_eq(&s.egress.reconnect_cancel, cancel))?;
+            if cancel.check().is_err() {
+                session.reconnect.end();
+                session.reconnect_watchdog.clear();
+                return None;
+            }
+            let requested = session.reconnect_request.swap(false, Ordering::AcqRel);
+            // A prior episode already exhausted the window: the backstop owns
+            // recovery from here, and re-arming would reset it (begin()).
+            if session.reconnect.state() == ReconnectState::Failed {
+                session.egress.terminal.store(true, Ordering::Release);
+                return None;
+            }
+            if session.egress.terminal.load(Ordering::Acquire) {
+                return None;
+            }
+            if requested {
+                session.reconnect.begin();
+            }
+            if !session.reconnect.is_active() {
+                return None;
+            }
+            let now_ms = now_ms();
+            let step = session.reconnect.poll(now_ms);
+            let until_ms = match step {
+                ReconnectStep::Wait => {
+                    // Repeated polls cannot extend an unchanged backoff.
+                    let due_ms = session.reconnect.next_attempt_at_ms()?;
+                    session.reconnect_watchdog.observe(
+                        session.liveness.count(),
+                        RetryProgress::RetryUntil(due_ms.saturating_add(DEFAULT_STALL_MS)),
+                    );
+                    return None;
+                }
+                ReconnectStep::Attempt => now_ms.saturating_add(RECONNECT_IO_PROGRESS_MS),
+                ReconnectStep::Exhausted { attempts } => {
+                    let outcome = ReconnectOutcome::Exhausted { attempts };
+                    session.egress.terminal.store(true, Ordering::Release);
+                    alarm_depth.take();
+                    self.publish_reconnect_terminal();
+                    return Some(EgressReconnectOutcome::Finished(outcome));
+                }
+            };
+            session.reconnect_watchdog.observe(
+                session.liveness.count(),
+                RetryProgress::RetryUntil(until_ms),
+            );
+            (
+                Arc::clone(&session.transport),
+                session.transport_cfg.clone(),
+                session.reconnect,
+                session.spool.clone(),
+            )
+        };
+
+        let outcome = ReconnectArm {
+            transport: &transport,
+            cfg: &cfg,
+            episode: &mut episode,
         }
-        let requested = session.reconnect_request.swap(false, Ordering::AcqRel);
-        // A prior episode already exhausted the window: the backstop owns
-        // recovery from here, and re-arming would reset it (begin()).
-        if session.reconnect.state() == ReconnectState::Failed {
+        .recheck_or_attempt(alarm_depth, cancel);
+
+        // A successful reconnect with a disk spool that engaged BEHIND the ring opens
+        // a drain session: that tier holds the older content, so the worker replays it
+        // before the ring's. The spool stays engaged until it catches up, preserving
+        // FIFO order against anything still arriving.
+        let sender_ready = matches!(
+            outcome,
+            Some(EgressReconnectOutcome::Recovered)
+                | Some(EgressReconnectOutcome::Finished(
+                    ReconnectOutcome::Reconnected { .. }
+                ))
+        );
+        let start_drain = sender_ready && spool.as_ref().is_some_and(|s| s.is_engaged());
+        let mut inner = self.inner.lock();
+        let Some(session) = inner
+            .session
+            .as_mut()
+            .filter(|s| Arc::ptr_eq(&s.egress.reconnect_cancel, cancel))
+        else {
+            // Stop may have taken ownership after publication. The old worker
+            // still needs that sender for the tail, but may not update live state.
+            return outcome.filter(|_| sender_ready);
+        };
+        if cancel.check().is_err() || (outcome.is_none() && !episode.is_active()) {
+            session.reconnect.end();
+            session.reconnect_watchdog.clear();
+            return outcome.filter(|_| sender_ready);
+        }
+        session.reconnect = episode;
+        if sender_ready {
+            session.reconnect_watchdog.observe(
+                session.liveness.count(),
+                RetryProgress::FirstSendUntil(now_ms().saturating_add(DEFAULT_STALL_MS)),
+            );
+        }
+        if start_drain {
+            session.draining = true;
+            session.drain_first_packet = true;
+        }
+
+        let outcome = outcome?;
+        if matches!(
+            outcome,
+            EgressReconnectOutcome::Finished(
+                ReconnectOutcome::Exhausted { .. } | ReconnectOutcome::Permanent { .. }
+            )
+        ) {
             session.egress.terminal.store(true, Ordering::Release);
-            return None;
+            self.publish_reconnect_terminal();
         }
-        if requested {
-            session.reconnect.begin();
-        }
-        if !session.reconnect.is_active() {
-            return None;
-        }
-        (
-            Arc::clone(&session.transport),
-            session.transport_cfg.clone(),
-            session.reconnect,
-            session.spool.clone(),
-        )
-    };
-
-    let outcome = ReconnectArm {
-        transport: &transport,
-        cfg: &cfg,
-        episode: &mut episode,
-    }
-    .poll(now_ms, alarm_depth, cancel);
-
-    // A successful reconnect with a disk spool that engaged BEHIND the ring opens
-    // a drain session: that tier holds the older content, so the worker replays it
-    // before the ring's. The spool stays engaged until it catches up, preserving
-    // FIFO order against anything still arriving.
-    let sender_ready = matches!(
-        outcome,
-        Some(EgressReconnectOutcome::Recovered)
-            | Some(EgressReconnectOutcome::Finished(
-                ReconnectOutcome::Reconnected { .. }
-            ))
-    );
-    let start_drain = sender_ready && spool.as_ref().is_some_and(|s| s.is_engaged());
-    let mut inner = ctx.inner.lock();
-    let Some(session) = inner
-        .session
-        .as_mut()
-        .filter(|session| Arc::ptr_eq(&session.egress.reconnect_cancel, cancel))
-    else {
-        // Stop can take the session after the socket became usable. Only its
-        // own worker gets that success, so it can flush without a live writeback.
-        return outcome.filter(|_| sender_ready);
-    };
-    session.reconnect = episode;
-    if start_drain {
-        session.draining = true;
-        session.drain_first_packet = true;
+        Some(outcome)
     }
 
-    let outcome = outcome?;
-    if matches!(
-        outcome,
-        EgressReconnectOutcome::Finished(
-            ReconnectOutcome::Exhausted { .. } | ReconnectOutcome::Permanent { .. }
-        )
-    ) {
-        session.egress.terminal.store(true, Ordering::Release);
-        ctx.publish(Event::Error {
+    fn publish_reconnect_terminal(&self) {
+        self.publish(Event::Error {
             seq: 0,
             code: ProcessErrorCode::SrtConnectionLost,
             source: ProcessErrorSource::Engine,
             reason: Some(
                 "transport reconnect exhausted; egress is terminal and no longer records \
-                 liveness — deferring to the watchdog restart"
+             liveness — deferring to the watchdog restart"
                     .to_string(),
             ),
             selected: false,
             capture_cause: None,
         });
     }
-    Some(outcome)
 }
 
 // === IMPL ENGINE (methods) ===
@@ -289,13 +338,14 @@ impl Engine {
     /// Drive ONE reconnect step against the live session.
     ///
     /// ADR-0009 §7.6 took every egress action off the `run` supervision loop, so
-    /// production reaches [`reconnect_step`] from the egress worker instead. This
+    /// production reaches [`EgressCtx::reconnect_step`] from the egress worker instead. This
     /// shim carries no logic of its own; it exists so a caller holding only an
     /// `Engine` — the coordination tests — drives byte-for-byte the same code.
     #[cfg(test)]
     pub fn reconnect_tick(&self) -> Option<ReconnectOutcome> {
+        let ctx = self.egress_ctx();
         let cancel = Arc::clone(&self.inner.lock().session.as_ref()?.egress.reconnect_cancel);
-        match reconnect_step(&self.egress_ctx(), &mut None, &cancel) {
+        match ctx.reconnect_step(&cancel, &mut None, || ctx.now_ms()) {
             Some(EgressReconnectOutcome::Finished(outcome)) => Some(outcome),
             Some(EgressReconnectOutcome::Recovered) | None => None,
         }

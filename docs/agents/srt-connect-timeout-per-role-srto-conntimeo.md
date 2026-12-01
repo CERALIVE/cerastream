@@ -49,10 +49,17 @@ than the bug being fixed. 6000 ms clears the floor and stays ~4 s inside the cei
 
 **Retirement cancels reconnect only.** The exclusive egress worker uses the same
 per-address budget with a nonblocking SRT handshake. Retiring the session wakes
-that wait and prevents installation of its candidate if cancellation wins.
-Initial Start still uses blocking connect on `tokio::task::spawn_blocking`.
+that wait and prevents installation of its candidate if cancellation wins. An
+already-published sender can still flush the tail. Initial Start still uses
+blocking connect on `tokio::task::spawn_blocking`.
 See [session retirement](../notes/session-retirement.md#retiring-during-reconnect)
 for the ownership and timeout limits.
+
+**Supervision is independent.** Reconnect dials outside the engine lock. The
+watchdog can keep notifying while the pipeline produces and the in-flight
+attempt is within its fixed supervision deadline. Cancellation revokes that
+progress immediately; handshake polls do not renew it. The supervision deadline
+is distinct from the socket timeout; see [ADR-0005](../adr/ADR-0005-supervision.md).
 
 Regression lock: `connect_timeout_tests` in `srt_transport.rs` asserts both bounds on
 the `SrtlaFeed` budget, that `Direct` still fails fast, and — via a real in-process
