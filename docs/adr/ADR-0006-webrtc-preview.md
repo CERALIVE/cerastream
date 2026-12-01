@@ -231,10 +231,12 @@ non-trickle / SDP-embedded-candidate mode is offered.
      `detach(self)` delegates to `Drop`, which disconnects all owned signal-handler
      IDs, interrupts/drops the retained offer promise and sets the sub-pipeline to
      `Null` once every offer apply it started has settled. It waits at most 1 s; an
-     apply still outstanding leaves the graph PLAYING in a quarantine of at most
-     `QUARANTINE_LIMIT` graphs, set to `Null` when that apply settles, so the driver
-     always reaches steps 2-3
+     apply still outstanding leaves the graph PLAYING in quarantine, set to `Null`
+     when that apply settles, so the driver reaches steps 2-3 without waiting further
      ([why](../notes/webrtc-remote-preview.md#teardown-never-closes-ice-under-an-offer-apply-and-never-waits-unboundedly-2026-12-01)).
+     New viewers are refused once 4 graphs are quarantined (`QUARANTINE_LIMIT`).
+     Already-admitted viewers can still add their graphs, so at most 3 plus the
+     configured viewer slots can accumulate (5 with the default 2 slots).
      The offer callback holds only a weak bin reference and reports the offer only
      after `webrtcbin` applied it; a rejected or dropped apply reports
      `OfferFailure`, and the driver sends `webrtc-failed` instead of an offer. A

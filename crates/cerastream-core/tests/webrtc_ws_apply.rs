@@ -165,6 +165,29 @@ fn assert_failed_without_offer(frames: &[serde_json::Value]) {
     );
 }
 
+async fn start_with_held_apply(
+    addr: SocketAddr,
+    held: &mut mpsc::UnboundedReceiver<gst::Promise>,
+) -> (Ws, gst::Promise) {
+    let ws = start(addr).await;
+    let apply = tokio::time::timeout(Duration::from_secs(10), held.recv())
+        .await
+        .expect("the viewer's offer is being applied")
+        .unwrap();
+    (ws, apply)
+}
+
+async fn stop_without_offer(mut ws: Ws) {
+    ws.send(Message::text(r#"{"action":"webrtc-stop"}"#))
+        .await
+        .unwrap();
+    let frames = frames_until_end(&mut ws).await;
+    assert!(
+        frames.iter().all(|frame| frame["type"] != "webrtc-offer"),
+        "{frames:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unapplied_offers_fail_and_unanswered_applies_never_pin_the_socket() {
     gst::init().unwrap();
@@ -183,9 +206,8 @@ async fn unapplied_offers_fail_and_unanswered_applies_never_pin_the_socket() {
     let fault: ApplyFault = glib::Object::new();
     let (held_tx, mut held_rx) = mpsc::unbounded_channel();
     *fault.imp().held.lock() = Some(held_tx);
-    // One session slot, so every admitted viewer proves the previous slot was freed.
     let server =
-        Arc::new(PreviewServer::new(320, 180).with_remote_preview(1, StunConfig::disabled()));
+        Arc::new(PreviewServer::new(320, 180).with_remote_preview(2, StunConfig::disabled()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut tasks = tokio::task::JoinSet::new();
@@ -204,35 +226,31 @@ async fn unapplied_offers_fail_and_unanswered_applies_never_pin_the_socket() {
     // When a viewer starts WebRTC, then it is told the session failed and gets no SDP.
     assert_failed_without_offer(&frames_until_end(&mut start(addr).await).await);
 
-    // Given applies webrtcbin never answers.
+    // Given three quarantined graphs and two viewers admitted before the threshold.
     *fault.imp().answer.lock() = Answer::Hold;
     let mut held = Vec::new();
-    for _ in 0..QUARANTINE_LIMIT {
-        let mut ws = start(addr).await;
-        let apply = tokio::time::timeout(Duration::from_secs(10), held_rx.recv())
-            .await
-            .expect("the viewer's offer is being applied")
-            .unwrap();
+    for _ in 0..QUARANTINE_LIMIT - 1 {
+        let (ws, apply) = start_with_held_apply(addr, &mut held_rx).await;
+        stop_without_offer(ws).await;
         held.push(apply);
-        // When the viewer stops, then its socket closes without an offer.
-        ws.send(Message::text(r#"{"action":"webrtc-stop"}"#))
-            .await
-            .unwrap();
-        let frames = frames_until_end(&mut ws).await;
-        assert!(
-            frames.iter().all(|frame| frame["type"] != "webrtc-offer"),
-            "{frames:?}"
+    }
+    let (first, apply) = start_with_held_apply(addr, &mut held_rx).await;
+    held.push(apply);
+    let (second, apply) = start_with_held_apply(addr, &mut held_rx).await;
+    held.push(apply);
+
+    // When those two viewers stop, each frees its slot before the socket ends,
+    // so both refusals exercise quarantine admission, not the viewer-slot cap.
+    let built = fault.imp().bins.lock().len();
+    for (ws, expected) in [(first, 4), (second, 5)] {
+        stop_without_offer(ws).await;
+        assert_failed_without_offer(&frames_until_end(&mut start(addr).await).await);
+        assert_eq!(
+            fault.imp().bins.lock().len(),
+            built,
+            "no webrtcbin after stopping viewer at {expected} quarantined graphs"
         );
     }
-    // Given every quarantine place is taken, when one more viewer starts, then it
-    // fails before any webrtcbin is built.
-    let built = fault.imp().bins.lock().len();
-    assert_failed_without_offer(&frames_until_end(&mut start(addr).await).await);
-    assert_eq!(
-        fault.imp().bins.lock().len(),
-        built,
-        "no webrtcbin while quarantine is full"
-    );
 
     // When the held applies settle, then their graphs are released and the next
     // viewer is offered SDP again.
@@ -252,8 +270,8 @@ async fn unapplied_offers_fail_and_unanswered_applies_never_pin_the_socket() {
         quarantined += 1;
     }
     assert_eq!(
-        quarantined, QUARANTINE_LIMIT,
-        "only the held graphs are still alive"
+        quarantined, 5,
+        "three quarantined graphs plus both already-admitted viewers"
     );
     for apply in held {
         apply.interrupt();

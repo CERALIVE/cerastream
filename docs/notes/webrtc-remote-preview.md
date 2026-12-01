@@ -116,10 +116,11 @@ that is until its promise is answered or dropped unanswered:
   close and the 30 s ICE deadline therefore return within about a second and release
   the session slot and preview demand.
 - An apply that never settles keeps its graph (one idle webrtcbin graph and its
-  GStreamer threads, no Rust thread) for the life of the process. At most
-  `QUARANTINE_LIMIT` (4) such graphs exist: `attach` refuses new consumers at that
-  count, so the viewer gets `webrtc-failed` and the CeraUI ladder descends, until one
-  is released.
+  GStreamer threads, no Rust thread) for the life of the process. New viewers are
+  refused once 4 graphs are quarantined (`QUARANTINE_LIMIT`), so they get
+  `webrtc-failed` and the CeraUI ladder descends. Already-admitted viewers can
+  still add their graphs, so at most 3 plus the configured viewer slots can
+  accumulate (5 with the default 2 slots).
 
 Devices (GStreamer 1.26.2) do not need the wait to avoid this crash. It stays
 unconditional because it is free on the normal path (the offer reaches the caller
@@ -136,8 +137,9 @@ first and `streams-removed` (the ICE close) to follow the last candidate. Settin
 `NULL` at once closes ICE under the parked apply; an unbounded wait only returns when
 the test's 10 s safety release fires. `apply::*` also covers an apply held forever, an
 `error` reply and a dropped request; `webrtc_ws_apply` drives the real preview
-WebSocket with one session slot through a rejection, `QUARANTINE_LIMIT` Stops during
-never-answered applies, the refusal at the limit and the recovery.
+WebSocket with two session slots through an apply rejection, three quarantines
+followed by two admitted viewers with held applies, refusal at both four and
+five quarantined graphs, and recovery after those applies settle.
 
 Outside this bound, as before: `NULL` still joins webrtcbin's thread, so a stalled
 non-apply task (a remote answer) can still hold teardown; candidates gathered after

@@ -19,9 +19,9 @@ use parking_lot::{Condvar, Mutex};
 /// quarantines the consumer's graph instead.
 const APPLY_SETTLE_BOUND: Duration = Duration::from_secs(1);
 
-/// The most consumer graphs that may wait in quarantine for an offer apply to
-/// settle; [`WebrtcConsumer::attach`](super::WebrtcConsumer::attach) refuses new
-/// consumers at this count.
+/// New viewers are refused once this many graphs (4) are quarantined.
+/// Already-admitted viewers can still add their graphs, so at most 3 plus the
+/// configured viewer slots can accumulate (5 with the default 2 slots).
 pub const QUARANTINE_LIMIT: usize = 4;
 
 static QUARANTINED: AtomicUsize = AtomicUsize::new(0);

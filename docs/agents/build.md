@@ -20,8 +20,11 @@ controls, and scope limits: [`idle-preview-cleanup.md`](../notes/idle-preview-cl
 retains all three signal-handler IDs and its current offer promise. `detach(self)`
 uses the same `Drop` cleanup as implicit drop: disconnect handlers, interrupt/drop
 the promise, then pipeline NULL once every offer apply settled, waiting at most 1 s
-and otherwise quarantining the PLAYING graph (at most `QUARANTINE_LIMIT`) until it
-does; never NULL under an apply. Promise callbacks use weak bin refs; a new offer
+and otherwise quarantining the PLAYING graph until the apply settles; never NULL
+under an apply. New viewers are refused once 4 graphs are quarantined
+(`QUARANTINE_LIMIT`). Already-admitted viewers can still add their graphs, so at
+most 3 plus the configured viewer slots can accumulate (5 with the default 2
+slots). Promise callbacks use weak bin refs; a new offer
 interrupts its predecessor outside the mutex. Keep the IDs and cancellation owner:
 NULL alone does not release callback captures while another bin owner survives.
 Host regressions in `webrtc_live` cover connected/unanswered cycles and a retained
