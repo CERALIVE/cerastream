@@ -55,7 +55,9 @@ fn heartbeat_reports_skips_that_happened_before_subscription() {
     assert!(harness.ring.skip_to_live(2_001));
     let bus = harness.engine.bus.get().unwrap();
     let mut subscriber = bus.subscribe();
-    harness.engine.origin = Instant::now().checked_sub(Duration::from_secs(3)).unwrap();
+    Arc::get_mut(&mut harness.engine)
+        .expect("unshared fixture")
+        .origin = Instant::now().checked_sub(Duration::from_secs(3)).unwrap();
     // When the existing heartbeat publishes, then the late client gets the total.
     harness.engine.liveness_status_tick();
     let envelope = subscriber.try_recv().unwrap();

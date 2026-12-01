@@ -47,10 +47,10 @@ that deadline would make the CLIENT time out first on every failed connect, repl
 the real SRT reject reason with an opaque RPC timeout — strictly worse observability
 than the bug being fixed. 6000 ms clears the floor and stays ~4 s inside the ceiling.
 
-**Supervision cost is bounded.** `reconnect_tick` runs `Transport::start` synchronously
-on the supervision thread (`crates/cerastream/src/run.rs`), so a dead sender can now
-block that loop for up to 6 s instead of 3 s. That delays the watchdog ping (30 s
-cadence) and SIGTERM observation by at most 6 s — far inside the unit's `WatchdogSec=90`.
+**Supervision is independent.** The egress worker dials outside the engine lock,
+and the supervisor checks its progress deadline without waiting for the dial.
+The socket timeout and the supervision deadline are distinct; see
+[ADR-0005](../adr/ADR-0005-supervision.md).
 The initial start path is unaffected: it already runs the connect on
 `tokio::task::spawn_blocking` (`crates/cerastream/src/engine/lifecycle.rs`).
 

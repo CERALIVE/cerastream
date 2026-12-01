@@ -503,18 +503,21 @@ impl Engine {
     }
 
     /// Whether the unit is healthy for a WATCHDOG=1 ping: idle is healthy only after
-    /// outstanding session retirement completes; streaming is healthy only while
-    /// frames advance (the zombie-encode gate, ADR-0005).
+    /// outstanding session retirement completes; streaming requires program
+    /// production and either accepted payload or bounded reconnect progress.
     #[must_use]
     pub fn watchdog_healthy(&self) -> bool {
-        let now = self.now_ms();
+        self.watchdog_healthy_at(self.now_ms())
+    }
+
+    pub(crate) fn watchdog_healthy_at(&self, now: u64) -> bool {
         let inner = self.inner.lock();
         if inner.retiring.is_some() {
             return false;
         }
         match &inner.session {
             None => true,
-            Some(s) => s.liveness.advancing_at(now),
+            Some(s) => s.watchdog_healthy_at(now),
         }
     }
 

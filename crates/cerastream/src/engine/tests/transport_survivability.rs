@@ -52,6 +52,9 @@ mod reconnect_deadline;
 #[path = "skip_to_live.rs"]
 mod skip_to_live;
 
+#[path = "watchdog_reconnect.rs"]
+mod watchdog_reconnect;
+
 // --------------------------------------------------------------------------
 // Test doubles
 // --------------------------------------------------------------------------
@@ -68,6 +71,7 @@ struct LinkTransport {
     snd_buf_pkts: AtomicI32,
     rtt_ms: Mutex<f64>,
     connect_reason: AtomicI32,
+    on_start: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     feedback_active: AtomicBool,
     feedback_counter: AtomicU64,
 }
@@ -83,6 +87,7 @@ impl LinkTransport {
             snd_buf_pkts: AtomicI32::new(0),
             rtt_ms: Mutex::new(5.0),
             connect_reason: AtomicI32::new(-1),
+            on_start: Mutex::new(None),
             feedback_active: AtomicBool::new(false),
             feedback_counter: AtomicU64::new(0),
         }
@@ -116,6 +121,10 @@ impl LinkTransport {
 impl Transport for LinkTransport {
     fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
+        let on_start = self.on_start.lock().take();
+        if let Some(on_start) = on_start {
+            on_start();
+        }
         if self.up.load(Ordering::Acquire) {
             Ok(())
         } else {
@@ -233,7 +242,7 @@ fn failed_episode() -> ReconnectEpisode {
 
 /// A live engine holding a fake session, with every worker handle the tests need.
 struct Harness {
-    engine: Engine,
+    engine: Arc<Engine>,
     link: Arc<LinkTransport>,
     ring: Arc<CatchUpRing>,
     liveness: Arc<FrameLiveness>,
@@ -267,7 +276,7 @@ impl Harness {
             stop: Arc::clone(&session.egress.stop),
             finished: Arc::clone(&session.egress.finished),
             link,
-            engine,
+            engine: Arc::new(engine),
             events,
         };
         {

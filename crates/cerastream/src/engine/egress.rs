@@ -37,7 +37,7 @@ use super::egress_signals::{
 };
 use super::encode::streaming_status;
 use super::pipeline::{egress_chunk, EgressOutcome};
-use super::transport::{reconnect_step, EgressReconnectOutcome};
+use super::transport::EgressReconnectOutcome;
 use super::{mark_chunk_discontinuous, Engine, Inner};
 
 /// Upper bound on the shutdown join of the egress worker. It must clear ONE
@@ -114,10 +114,8 @@ pub(crate) struct EgressHandles {
     /// already-sent chunks retained for replay and chunks not yet sent, in one
     /// FIFO. The appsink pushes; the egress worker consumes.
     pub(crate) ring: Arc<CatchUpRing>,
-    /// Set once the reconnect window is spent (§9.1). While it is set the worker
-    /// attempts no sends and records no liveness, so the stall window runs out and
-    /// the watchdog/systemd backstop fires instead of a zombie living forever
-    /// behind a dead transport.
+    /// Set when reconnect terminates (§9.1); the worker stops sending and the
+    /// supervisor withholds watchdog pings.
     pub(crate) terminal: Arc<AtomicBool>,
     /// Whether egress is currently known-down. Read by the bus-error classifier so
     /// an egress-induced pipeline error is not misdiagnosed as a capture fault
@@ -177,6 +175,16 @@ pub(crate) struct EgressWorker {
     pub(crate) max_bitrate_bps: u64,
     pub(crate) payload_size: usize,
     pub(crate) ctx: EgressCtx,
+}
+
+impl EgressWorker {
+    pub(crate) fn record_sent(&self, now_ms: u64, resume_pending: &mut bool) {
+        self.liveness.record(now_ms);
+        self.handles.down.store(false, Ordering::Release);
+        if std::mem::take(resume_pending) {
+            self.ctx.publish_resumed_status(&self.handles.ring);
+        }
+    }
 }
 
 /// The worker body. Event-driven throughout: there is deliberately NO per-tick
@@ -269,10 +277,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             );
         }
 
-        // §9.1 — the reconnect window is spent. Stop attempting sends and stop
-        // touching liveness so the stall window actually runs out and the
-        // watchdog/systemd backstop fires for real instead of a zombie sitting
-        // forever with a dead transport.
+        // §9.1 — terminal reconnect leaves recovery to the watchdog.
         if worker.handles.terminal.load(Ordering::Acquire) {
             thread::sleep(idle);
             continue;
@@ -283,7 +288,11 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         }
         if reconnecting && (blocked || last_reconnect_poll.elapsed() >= reconnect_poll) {
             last_reconnect_poll = Instant::now();
-            match reconnect_step(&worker.ctx, &mut alarm_depth) {
+            match worker
+                .ctx
+                .reconnect_step(&worker.handles.ring, &mut alarm_depth, || {
+                    worker.ctx.now_ms()
+                }) {
                 Some(EgressReconnectOutcome::Recovered) => {
                     // The original socket kept its queued data: only send the
                     // unsent tail, never rewind already-accepted media into it.
@@ -372,17 +381,10 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         match outcome {
             EgressOutcome::Sent => {
                 worker.handles.ring.commit_sent(pending.seq);
-                // §7 — the ONLY place egress liveness is recorded.
-                worker.liveness.record(now_ms);
                 log.note_up(now_ms);
                 blocked = false;
-                worker.handles.down.store(false, Ordering::Release);
-                if resume_pending {
-                    // §9.3 — the resume is announced by a delivered byte, never
-                    // by a socket that merely connected.
-                    worker.ctx.publish_resumed_status(&worker.handles.ring);
-                    resume_pending = false;
-                }
+                // §9.3 — a handshake alone never announces resumed delivery.
+                worker.record_sent(now_ms, &mut resume_pending);
             }
             // Absorbed by the disk spool behind the ring: the chunk left the
             // ring's responsibility, but nothing was delivered — so no liveness,

@@ -149,6 +149,12 @@ impl ReconnectEpisode {
         self.controller.attempt_count()
     }
 
+    /// The scheduled retry deadline, if the worker is between attempts.
+    #[must_use]
+    pub fn next_attempt_at_ms(&self) -> Option<u64> {
+        self.schedule.next_attempt_at_ms()
+    }
+
     /// Open an episode; idempotent while one is already running.
     pub fn begin(&mut self) {
         self.schedule.begin(&mut self.controller);

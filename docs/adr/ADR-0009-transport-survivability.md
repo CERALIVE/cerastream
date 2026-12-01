@@ -791,11 +791,12 @@ Non-negotiable, and validated by the spike (the harness is built this way):
 > **ONLY a successful `transport.send()` — live or replay — records egress
 > liveness. Retained bytes and dropped bytes NEVER do.**
 
-The watchdog backstop is therefore not weakened by any of this; it is what bounds
-the outage, exactly as it does today. If the link never comes back, liveness lapses
-after `DEFAULT_STALL_MS = 3000` (`cerastream-core/src/liveness.rs:43`), the ping is
-withheld at the next cadence tick (`run.rs:219-229`), and systemd restarts on
-`WatchdogSec = 90` precisely as it does now.
+**Supervision follow-up:** [ADR-0005](ADR-0005-supervision.md) now gates watchdog
+eligibility on recent program output plus either recent accepted sends or
+independently expiring reconnect progress. The send-only eligibility used for the
+historical drills below let systemd end a producing stream before its retry budget
+was spent. Terminal reconnect still withholds pings; buffering still never records
+an accepted send.
 
 ---
 
@@ -1124,9 +1125,9 @@ the flag reports `true` on a functionally dead pipeline while `frames_emitted`
 silently stops.
 
 **Fix design.** `pipeline_playing` must mean "this pipeline is producing", i.e.
-`current_state() == Playing` **AND** frame liveness is advancing
-(`liveness.advancing_at(now)`) — the same predicate `watchdog_healthy()`
-(`engine.rs:632-639`) already uses. `frames_emitted` stays exactly as it is; the
+`current_state() == Playing` **AND** egress liveness is advancing
+(`liveness.advancing_at(now)`). This reporting gate is unchanged by the later
+watchdog eligibility split (§7). `frames_emitted` stays exactly as it is; the
 documented two-read advancement check keeps working. This is a *semantic correction
 to an existing field*, not a new one (§10).
 
