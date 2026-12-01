@@ -10,6 +10,7 @@ use cerastream_core::preview::{LegControl, PreviewActivation, PreviewSourceFailu
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::{Event, StopOutcome, StopSettlement};
 use cerastream_ipc::messages::StreamState;
+use cerastream_ipc::stop_settlement::StopSettlementOutcome;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -126,6 +127,14 @@ impl SessionRetirement {
 
     pub(super) fn attempt_owner(&self) -> Option<&Arc<AttemptOwner>> {
         self.attempt.as_ref()
+    }
+
+    pub(super) fn stop_settlement_outcome(&self) -> StopSettlementOutcome {
+        if self.failure.is_some() {
+            StopSettlementOutcome::Quarantined
+        } else {
+            StopSettlementOutcome::Retiring
+        }
     }
 
     fn take_stop_settlement(&mut self, outcome: StopOutcome) -> Option<StopSettlement> {
@@ -349,6 +358,11 @@ impl Engine {
                         };
                         reload.fail_request(error);
                         if agreement == Some(self.cfg.lock().audio.backend) {
+                            if let Some(owner) = retiring.attempt_owner() {
+                                inner
+                                    .recent_settlements
+                                    .record(owner.id.clone(), StopOutcome::Quarantined);
+                            }
                             inner.retiring = None;
                             return true;
                         }
@@ -368,6 +382,9 @@ impl Engine {
                 }
                 if let Some(owner) = retiring.attempt.as_ref() {
                     *owner.settlement.lock() = Settlement::Released;
+                    inner
+                        .recent_settlements
+                        .record(owner.id.clone(), StopOutcome::Released);
                 }
                 let settlement = retiring.take_stop_settlement(StopOutcome::Released);
                 let reload = retiring.idle_reload.take();
@@ -483,6 +500,22 @@ impl Engine {
             return Err(TeardownTimeout);
         }
         Ok(())
+    }
+
+    /// Whether the unit is healthy for a WATCHDOG=1 ping: idle is healthy only after
+    /// outstanding session retirement completes; streaming is healthy only while
+    /// frames advance (the zombie-encode gate, ADR-0005).
+    #[must_use]
+    pub fn watchdog_healthy(&self) -> bool {
+        let now = self.now_ms();
+        let inner = self.inner.lock();
+        if inner.retiring.is_some() {
+            return false;
+        }
+        match &inner.session {
+            None => true,
+            Some(s) => s.liveness.advancing_at(now),
+        }
     }
 
     /// Reap only completed ownership; native teardown and preview rearm run on the

@@ -50,7 +50,7 @@ impl AudioMonitorFactory for Monitor {
     }
 }
 
-fn hold_monitor(engine: &Engine) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+pub(super) fn hold_monitor(engine: &Engine) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
     hold_monitor_with_failure(engine, false, false)
 }
 

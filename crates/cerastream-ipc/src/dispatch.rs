@@ -320,6 +320,12 @@ pub(crate) async fn handle_connected_method(
                 .map_err(engine_fail)?;
             to_value(result).map(Dispatch::Reply)
         }
+        "stop-settlement" => {
+            let result = engine
+                .stop_settlement(required(params)?)
+                .map_err(engine_fail)?;
+            to_value(result).map(Dispatch::Reply)
+        }
         "stop" => {
             let p: Option<StopParams> = optional(params)?;
             engine
@@ -547,6 +553,7 @@ fn handle_hello(
         protocol: handshake.protocol.clone(),
         schema_version: handshake.schema_version.clone(),
         engine_version: handshake.engine_version.clone(),
+        instance_id: Some(crate::instance_id()),
     };
     Ok(Dispatch::Handshake(to_value(result)?))
 }

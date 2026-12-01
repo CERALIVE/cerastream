@@ -141,6 +141,7 @@ mod retime_watch_tests;
 mod retirement;
 mod start_attempt;
 mod state;
+mod stop_settlement;
 mod teardown;
 mod types;
 pub(crate) use self::preview_leg::SharedPreviewLeg;
@@ -651,6 +652,7 @@ pub(crate) struct Inner {
     session: Option<Session>,
     reservations: start_attempt::Reservations,
     attempt_owner: Option<Arc<start_attempt::AttemptOwner>>,
+    recent_settlements: stop_settlement::RecentSettlements,
     /// The codec slot of the unscoped build being assembled, until it commits or fails.
     assembling: Option<Arc<Mutex<Option<String>>>>,
     retiring: Option<retirement::SessionRetirement>,
@@ -807,6 +809,7 @@ impl Engine {
                 session: None,
                 reservations: start_attempt::Reservations::default(),
                 attempt_owner: None,
+                recent_settlements: stop_settlement::RecentSettlements::default(),
                 assembling: None,
                 retiring: None,
                 state: StreamState::Idle,
@@ -916,22 +919,6 @@ impl Engine {
     fn now_ms(&self) -> u64 {
         self.origin.elapsed().as_millis() as u64
     }
-
-    /// Whether the unit is healthy for a WATCHDOG=1 ping: idle is healthy only after
-    /// outstanding session retirement completes; streaming is healthy only while
-    /// frames advance (the zombie-encode gate, ADR-0005).
-    #[must_use]
-    pub fn watchdog_healthy(&self) -> bool {
-        let now = self.now_ms();
-        let inner = self.inner.lock();
-        if inner.retiring.is_some() {
-            return false;
-        }
-        match &inner.session {
-            None => true,
-            Some(s) => s.liveness.advancing_at(now),
-        }
-    }
 }
 
 #[async_trait]
@@ -977,6 +964,13 @@ impl EngineControl for Engine {
         params: cerastream_ipc::start_attempt::CancelStart,
     ) -> Result<cerastream_ipc::start_attempt::CancelStart, EngineError> {
         self.cancel_start_impl(params).await
+    }
+
+    fn stop_settlement(
+        &self,
+        params: cerastream_ipc::stop_settlement::StopSettlementParams,
+    ) -> Result<cerastream_ipc::stop_settlement::StopSettlementResult, EngineError> {
+        Ok(self.inner.lock().stop_settlement(params.attempt_id))
     }
 
     async fn set_audio_mix(

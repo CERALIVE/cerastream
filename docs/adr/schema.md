@@ -146,6 +146,7 @@ export const helloResultSchema = z.object({
   protocol: z.literal("cerastream-ipc/1"),
   schema_version: z.string(),             // @ceralive/cerastream semver
   engine_version: z.string(),             // cerastream CalVer build
+  instance_id: z.uuidv4().optional(),     // lifetime of the engine process (0.29.0+)
 });
 ```
 
@@ -1420,6 +1421,45 @@ edge can be delivered before the RPC response, so correlate by attempt and the
 subscriber's socket epoch and status sequence. Neither the protocol major nor
 subscription modes change.
 
+#### Settlement query (0.29.0)
+
+`hello` adds optional `instance_id`, a UUID v4 fixed for the engine process.
+Compare it across physical connections to distinguish a reconnect from an
+engine restart. It says nothing about whether the device is idle or released.
+Older Hello replies omit it; the protocol remains `cerastream-ipc/1`.
+
+Gate `stop-settlement` on the running engine's `get-capabilities.features`
+token `stop-settlement`. On any handshaked connection, send
+`{attempt_id}` (a Start attempt UUID v4). The reply is
+`{attempt_id, outcome, state, held}`, echoing that ID and reporting the
+current Start fence and lifecycle independently of the historical outcome.
+
+| `outcome` | Meaning for the requested attempt |
+| --- | --- |
+| `held` | The attempt is the current Start owner. |
+| `retiring` | The retained release is still outstanding. |
+| `quarantined` | The release failed. A native failure keeps the fence in place. |
+| `released` | The retained release was reaped successfully. |
+| `unknown` | No current owner, retained owner, or recorded release matches. |
+
+`held` is true exactly when Start's vacancy check would refuse: a program
+session exists, a retirement slot exists (including idle audio reload), or
+the lifecycle is not Idle. Attempt A can be `released` while a later B holds
+the fence, and a failed transition can project `idle` with the fence still
+held. For a pending Stop on the same process, require `released` and
+`held: false`. After a verified process replacement, require `held: false`;
+`unknown` there is expected for the old ID. This is a point-in-time
+observation, not an admission reservation or proof of device-wide vacancy.
+
+The query reads a single snapshot under the engine state mutex; it does not
+take the lifecycle serialization lock, reap, or publish events. Use a
+separate connection while a lifecycle RPC is outstanding: a single connection
+still processes one request at a time. The last 16 reaped terminal outcomes are
+kept in process memory, independent of the current status projection. An
+evicted or never-seen attempt may return `unknown`, which is not release
+confirmation. A restart clears the history. The query neither changes Stop
+semantics nor replaces the existing optional receipt for clients that use it.
+
 ### 0.26.0 — current lifecycle snapshot
 
 `status-snapshot` is runtime support for `subscribe-events.snapshot: true`,
@@ -1813,6 +1853,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 | Version | Change |
 |---------|--------|
 | `0.28.0` (unreleased) | Scoped ordinary Stop pending error and optional terminal `status.stop_settlement` receipt. |
+| `0.29.0` (unreleased) | Optional process identity in `hello` and the capability-gated `stop-settlement` query. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
 | `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |

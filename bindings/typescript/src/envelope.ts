@@ -63,5 +63,6 @@ export const helloResultSchema = z.object({
 	protocol: z.literal(PROTOCOL_VERSION),
 	schema_version: z.string(), // @ceralive/cerastream semver
 	engine_version: z.string(), // cerastream CalVer build
+	instance_id: z.uuidv4().optional(),
 });
 export type HelloResult = z.infer<typeof helloResultSchema>;

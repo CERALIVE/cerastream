@@ -12,7 +12,11 @@ import { join } from 'node:path';
 // The mock is a hand-rolled Bun.listen unix server, mirroring transport-reconnect.
 
 import { connect } from '../src/client.js';
-import { CerastreamConnectionError, CerastreamRpcError } from '../src/errors.js';
+import {
+	CerastreamConnectionError,
+	CerastreamRpcError,
+	CerastreamTimeoutError,
+} from '../src/errors.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'cerastream-connect-err-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 1 }));
@@ -60,7 +64,8 @@ describe('connect classifies control-socket failures with a machine-readable cod
 
 	test('handshake-reject — an engine that refuses `hello` surfaces a typed RPC code', async () => {
 		const path = join(tmp, 'handshake-reject.sock');
-		const server = startRejectingEngine(path);
+		const closed = Promise.withResolvers<void>();
+		const server = startRejectingEngine(path, closed.resolve);
 
 		try {
 			const err = await expectRejection(connect({ socketPath: path }));
@@ -69,6 +74,27 @@ describe('connect classifies control-socket failures with a machine-readable cod
 			const rpc = err as CerastreamRpcError;
 			expect(rpc.code).toBe(-32000);
 			expect(rpc.dataCode).toBe('cerastream.protocol.unsupported_version');
+			await closed.promise;
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	test('a timed-out Hello closes the socket that the engine accepted', async () => {
+		const path = join(tmp, 'handshake-timeout.sock');
+		const closed = Promise.withResolvers<void>();
+		const server = Bun.listen<undefined>({
+			unix: path,
+			socket: {
+				data() {},
+				close: () => closed.resolve(),
+			},
+		});
+		try {
+			await expect(connect({ socketPath: path, requestTimeoutMs: 100 })).rejects.toBeInstanceOf(
+				CerastreamTimeoutError,
+			);
+			await closed.promise;
 		} finally {
 			server.stop(true);
 		}
@@ -77,11 +103,12 @@ describe('connect classifies control-socket failures with a machine-readable cod
 
 // A mock engine that accepts the connection but answers `hello` with a JSON-RPC
 // error — the protocol-version-mismatch handshake rejection.
-function startRejectingEngine(path: string) {
+function startRejectingEngine(path: string, onClose: () => void) {
 	return Bun.listen<undefined>({
 		unix: path,
 		socket: {
 			open() {},
+			close: onClose,
 			data(socket, chunk) {
 				for (const line of chunk.toString('utf8').split('\n')) {
 					if (line.length === 0) continue;
