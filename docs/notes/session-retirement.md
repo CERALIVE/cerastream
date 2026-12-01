@@ -85,6 +85,13 @@ never held across native calls. Already-published sockets still use the existing
 reaper. The initial Start handshake and the healthy EOS, ring and send-buffer
 drains are unchanged.
 
+If a replacement is already usable when Stop takes the session, its own egress
+worker keeps the success for the final send. It cannot write back live state or
+announce a resumed stream. The existing 150 ms ring drain does not skip a down
+link while that result is in flight. The publish-wins regression holds this
+interleaving at the transport boundary and checks the exact tail at a local
+receiver before Stop returns Idle.
+
 The handshake budget does not bound address resolution, native setup or
 native close. A synchronous connector that cannot be interrupted must return
 before egress can join; the retained path stays fenced even after the Stop reply

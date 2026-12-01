@@ -1,5 +1,8 @@
+use std::os::unix::net::UnixDatagram;
+
 use cerastream_transport::reconnect::{ReconnectStep, RECONNECT_DEFAULT_BASE_MS};
 use cerastream_transport::ReconnectCancel;
+use tokio::sync::oneshot;
 
 use crate::engine::change_policy::ChangeDeadlines;
 
@@ -45,6 +48,7 @@ impl Transport for HeldConnector {
 async fn start_disconnected(
     connector: Arc<dyn Transport>,
     teardown_ms: u64,
+    tail: &[u8],
 ) -> (
     Arc<Engine>,
     Server,
@@ -75,10 +79,7 @@ async fn start_disconnected(
         let session = inner.session.as_mut().unwrap();
         session.reconnect.begin();
         assert_eq!(session.reconnect.poll(0), ReconnectStep::Wait);
-        session
-            .egress
-            .ring
-            .push(&[0x47; 188], engine.egress_ctx().now_ms());
+        session.egress.ring.push(tail, engine.egress_ctx().now_ms());
         session.egress.clone()
     };
     (engine, server, operator, id, egress)
@@ -92,7 +93,7 @@ async fn ordinary_stop_releases_without_waiting_for_a_held_reconnect() {
         candidate_closed: AtomicUsize::new(0),
     });
     let (_engine, _server, mut operator, _, egress) =
-        start_disconnected(connector.clone(), 1_500).await;
+        start_disconnected(connector.clone(), 1_500, &[0x47; 188]).await;
     timeout(Duration::from_secs(5), connector.entered.notified())
         .await
         .expect("egress did not enter reconnect");
@@ -148,7 +149,7 @@ async fn ordinary_stop_keeps_start_fenced_during_a_noncancellable_connect() {
         release: parking_lot::Mutex::new(held),
     });
     let (engine, _server, mut operator, id, egress) =
-        start_disconnected(connector.clone(), 0).await;
+        start_disconnected(connector.clone(), 0, &[0x47; 188]).await;
     timeout(Duration::from_secs(5), connector.entered.notified())
         .await
         .expect("connect did not enter its noncancellable call");
@@ -179,4 +180,98 @@ async fn ordinary_stop_keeps_start_fenced_during_a_noncancellable_connect() {
     );
     assert!(egress.finished.load(Ordering::Acquire));
     assert!(!connector.connected.load(Ordering::SeqCst));
+}
+
+struct PublishedSender {
+    wire: UnixDatagram,
+    published: Notify,
+    usable: AtomicBool,
+}
+
+impl Transport for PublishedSender {
+    fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn reconnect(
+        &self,
+        _: &TransportConfig,
+        cancel: &ReconnectCancel,
+    ) -> Result<(), TransportError> {
+        cancel.check()?;
+        self.usable.store(true, Ordering::Release);
+        self.published.notify_one();
+        // Stop signals cancellation after taking Inner.session. Only then let
+        // the already-published success reach the engine's reconnect writeback.
+        assert_eq!(
+            cancel.wait(Duration::from_secs(5)),
+            Err(TransportError::ReconnectCancelled)
+        );
+        Ok(())
+    }
+
+    fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        if !self.usable.load(Ordering::Acquire) {
+            return Err(TransportError::NotConnected);
+        }
+        Ok(self.wire.send(payload).expect("write to local receiver"))
+    }
+
+    fn stats(&self) -> Result<TransportStats, TransportError> {
+        Err(TransportError::NotConnected)
+    }
+
+    fn stop(&self) {
+        self.usable.store(false, Ordering::Release);
+    }
+}
+
+#[tokio::test]
+async fn ordinary_stop_delivers_tail_when_reconnect_published_before_retirement() {
+    let (wire, receiver) = UnixDatagram::pair().unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    let receiver = tokio::net::UnixDatagram::from_std(receiver).unwrap();
+    let connector = Arc::new(PublishedSender {
+        wire,
+        published: Notify::new(),
+        usable: AtomicBool::new(false),
+    });
+    let mut tail = [0x47; 188];
+    tail[4..14].copy_from_slice(b"final-tail");
+    let (engine, server, mut operator, id, _) =
+        start_disconnected(connector.clone(), 4_000, &tail).await;
+    let mut observer = Peer::connect(&server).await;
+    let topics = json!(["status"]);
+    let subscribed = observer
+        .call(
+            "subscribe-events",
+            json!({"topics":topics,"snapshot":false}),
+        )
+        .await;
+    assert_eq!(subscribed["result"]["subscribed"], topics);
+
+    // Hold an existing joined worker so teardown cannot close the ring before
+    // the receiver observes the tail. The Stop handoff itself remains real.
+    let (release_unwind, held) = oneshot::channel();
+    engine.inner.lock().session.as_mut().unwrap().audio_thread =
+        Some(std::thread::spawn(move || {
+            let _released = held.blocking_recv();
+        }));
+    timeout(Duration::from_secs(5), connector.published.notified())
+        .await
+        .expect("replacement sender was not published");
+    operator.send("stop", Value::Null).await;
+    let stopping = observer.next().await;
+    assert_eq!(stopping["params"]["state"], "stopping");
+    assert_eq!(stopping["params"]["attempt_id"], id);
+
+    let mut received = [0; 189];
+    let len = timeout(Duration::from_secs(2), receiver.recv(&mut received)).await;
+    release_unwind.send(()).unwrap();
+    assert_eq!(operator.next().await["result"], json!({"state":"idle"}));
+    assert_eq!(observer.next().await["params"]["state"], "idle");
+    let len = len
+        .expect("Stop returned Idle but the receiver missed the final media")
+        .unwrap();
+    assert_eq!(&received[..len], &tail);
 }

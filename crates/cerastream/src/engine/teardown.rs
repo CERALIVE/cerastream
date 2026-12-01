@@ -178,20 +178,24 @@ pub(crate) fn drain_pipeline_eos(
 /// before [`CatchUpRing::close`](super::catchup::CatchUpRing::close) makes it
 /// abandon them.
 ///
-/// Short-circuited when egress is already known-down or the reconnect window is
-/// spent: nothing is leaving the socket in either state, so waiting only spends
-/// the budget. That check is also what keeps a stop during an outage as fast as
-/// it was before this existed.
+/// Short-circuited when the reconnect window is spent or when egress is down
+/// with no attempt still resolving. A successful attempt may already own a
+/// usable sender before its worker has cleared `down`.
 pub(crate) fn drain_egress_ring(handles: &EgressHandles, deadline: Duration) -> DrainOutcome {
     if handles.terminal.load(Ordering::Acquire) {
         return DrainOutcome::Skipped("reconnect window spent");
     }
-    if handles.down.load(Ordering::Acquire) {
+    let link_unavailable = || {
+        // Read the in-flight flag first: clearing it publishes the worker's
+        // decision to keep or clear `down`.
+        !handles.reconnect_in_flight.load(Ordering::Acquire) && handles.down.load(Ordering::Acquire)
+    };
+    if link_unavailable() {
         return DrainOutcome::Skipped("egress is down");
     }
     wait_until(deadline, || {
         handles.finished.load(Ordering::Acquire)
-            || handles.down.load(Ordering::Acquire)
+            || link_unavailable()
             || handles.ring.stats().backlog_chunks == 0
     })
 }

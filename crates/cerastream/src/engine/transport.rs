@@ -96,7 +96,7 @@ impl ReconnectArm<'_> {
         }
     }
 
-    /// Run exactly ONE `stop`→`start` connect attempt. Returns `Some` when the
+    /// Run exactly ONE transport reconnect attempt. Returns `Some` when the
     /// episode ended, `None` to retry on a later worker iteration.
     ///
     /// It deliberately does NOT touch frame liveness. ADR-0009 §7 makes a real
@@ -105,7 +105,7 @@ impl ReconnectArm<'_> {
     /// a socket that connects and then immediately fails again must not buy the
     /// stream another watchdog window.
     ///
-    /// `transport.stop()` here DISCARDS whatever libsrt had buffered (the live
+    /// Starting a replacement DISCARDS whatever the original SRT socket had buffered (the live
     /// transtype sets `SRTO_LINGER = 0`); the catch-up ring is what makes that
     /// survivable, because it still holds those chunks and replays them.
     pub(crate) fn attempt(self, cancel: &ReconnectCancel) -> Option<ReconnectOutcome> {
@@ -192,18 +192,24 @@ pub(crate) fn reconnect_step(
     // a drain session: that tier holds the older content, so the worker replays it
     // before the ring's. The spool stays engaged until it catches up, preserving
     // FIFO order against anything still arriving.
-    let start_drain = matches!(
+    let sender_ready = matches!(
         outcome,
         Some(EgressReconnectOutcome::Recovered)
             | Some(EgressReconnectOutcome::Finished(
                 ReconnectOutcome::Reconnected { .. }
             ))
-    ) && spool.as_ref().is_some_and(|s| s.is_engaged());
+    );
+    let start_drain = sender_ready && spool.as_ref().is_some_and(|s| s.is_engaged());
     let mut inner = ctx.inner.lock();
-    let session = inner.session.as_mut()?;
-    if !Arc::ptr_eq(&session.egress.reconnect_cancel, cancel) {
-        return None;
-    }
+    let Some(session) = inner
+        .session
+        .as_mut()
+        .filter(|session| Arc::ptr_eq(&session.egress.reconnect_cancel, cancel))
+    else {
+        // Stop can take the session after the socket became usable. Only its
+        // own worker gets that success, so it can flush without a live writeback.
+        return outcome.filter(|_| sender_ready);
+    };
     session.reconnect = episode;
     if start_drain {
         session.draining = true;
