@@ -69,7 +69,13 @@ bash ci/enforce-actions-cache-quota.sh
 The command requires `GH_TOKEN`/`gh` authorization with Actions write permission. It
 fails before deletion when retained plus incoming budgets exceed quota, deletes oldest
 cache IDs until the retained ceiling is met, then re-inventories and fails closed if the
-verified total is still too high.
+verified total is still too high. GitHub's cache list lags behind deletions, so after an
+eviction it re-reads up to `CERASTREAM_CACHE_VERIFY_ATTEMPTS` times (1-6, default 6),
+waiting `CERASTREAM_CACHE_VERIFY_DELAY_SECONDS` (0-10, default 10) in between, and prints
+each total. The waits add up to at most 50 seconds of the 10 minute job. Values outside
+those ranges, and budgets longer than 15 digits, are refused before the first `gh` call.
+Every read must return one JSON array whose entries have a whole `id` and `sizeInBytes`;
+anything else fails closed, while `[]` counts as zero bytes.
 
 The release workflow is `workflow_dispatch`-only: it has no `pull_request` or push
 trigger. Workflow-level permissions are exactly `contents: read`. Job-level
