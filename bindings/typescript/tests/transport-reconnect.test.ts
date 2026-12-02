@@ -101,6 +101,8 @@ afterAll(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 1 }));
 test('opt-in receives a coalesced lifecycle receipt on subscribe and reconnect', async () => {
 	const path = join(tmp, 'snapshot.sock');
 	const mock = startMock(path, true);
+	// One connection has one status mode, so each mode has its own client.
+	const legacyClient = await connect({ socketPath: path });
 	const client = await connect({
 		socketPath: path,
 		autoReconnect: true,
@@ -110,12 +112,10 @@ test('opt-in receives a coalesced lifecycle receipt on subscribe and reconnect',
 	const legacy: EventParams[] = [];
 	const reconnected = Promise.withResolvers<void>();
 	try {
-		// The mock allows mixed modes to test defensive local routing; the real
-		// server rejects the second status mode on a physical socket.
-		await client.subscribeEvents({ topics: ['status'] }, (event) => legacy.push(event));
+		await legacyClient.subscribeEvents({ topics: ['status'] }, (event) => legacy.push(event));
 		await client.subscribeEvents({ topics: ['status'], snapshot: true }, (event) => {
 			observed.push(event);
-			if (mock.connections === 2) reconnected.resolve();
+			if (mock.connections === 3) reconnected.resolve();
 		});
 		const expected = { type: 'status', seq: 0, state: 'idle', streaming: false, snapshot: true };
 		expect(observed).toEqual([expected]);
@@ -124,6 +124,7 @@ test('opt-in receives a coalesced lifecycle receipt on subscribe and reconnect',
 		expect(observed).toEqual([expected, expected]);
 		expect(legacy).toEqual([]);
 	} finally {
+		await legacyClient.close();
 		await client.close();
 		mock.stop();
 	}

@@ -8,22 +8,27 @@ import {
 	type HelloResult,
 	helloResultSchema,
 	type RequestId,
+	type RpcError,
 	rpcErrorSchema,
 	rpcResponseSchema,
 } from './envelope.js';
 import {
 	type CerastreamConnectErrorCode,
 	CerastreamConnectionError,
+	CerastreamProtocolError,
 	CerastreamRpcError,
 	CerastreamTimeoutError,
+	RPC_ERROR_NUMERIC,
+	type SocketDiscardReason,
 } from './errors.js';
-import { type EventParams, eventParamsSchema } from './events.js';
+import { type EventParams, eventParamsSchema, type StatusEvent } from './events.js';
 import {
 	type ChangeConfigParams,
 	type ChangeConfigResult,
 	changeConfigParamsSchema,
 	changeConfigResultSchema,
 	type EventTopic,
+	eventTopicSchema,
 	type GetAudioMixResult,
 	type GetCapabilitiesResult,
 	getAudioMixResultSchema,
@@ -101,6 +106,37 @@ export interface ConnectOptions {
 /** Handler invoked for each server-pushed `event` after `subscribeEvents`. */
 export type EventHandler = (event: EventParams) => void;
 
+/**
+ * Invoked when the connection carrying a subscription closes.
+ * @param error Code `lost`; `cause` is the transport error, when there was one, and
+ * `discardReason` says why if the client closed the connection itself.
+ */
+export type DisconnectHandler = (error: CerastreamConnectionError) => void | Promise<void>;
+
+/** Per-subscription options for {@link CerastreamClient.subscribeEvents}. */
+export interface SubscribeOptions {
+	/**
+	 * Called once per closure of the connection this subscription is on, even when
+	 * nothing else is in flight: after every event already received from it, before
+	 * any pending request's rejection is observed and before any reconnect attempt.
+	 * What the subscription last reported is stale from here on.
+	 *
+	 * With `autoReconnect`, failed attempts do not call it again. The subscription
+	 * gets no event and no further call until a reconnect acknowledges all of its
+	 * topics (one with no topics is never re-subscribed). Its next `status` is then
+	 * the fresh snapshot if it asked for `snapshot`, with `client.hello` already that
+	 * connection's; if the connection closes first, this is called again instead. An
+	 * engine without snapshot support sends none, and without `snapshot` no event
+	 * marks the recovery: stay stale until a snapshot arrives. Without
+	 * `autoReconnect` the subscription is over: connect and subscribe again.
+	 *
+	 * Never called for `client.close()`, nor after this subscription's `close()`.
+	 * Not awaited. A throw or rejection is logged and affects neither other
+	 * subscriptions nor reconnection.
+	 */
+	onDisconnect?: DisconnectHandler;
+}
+
 /** Subscription handle returned by {@link CerastreamClient.subscribeEvents}. */
 export interface Subscription {
 	/** The topics actually subscribed to. */
@@ -116,7 +152,8 @@ export interface Subscription {
  * Every request method rejects with a {@link CerastreamRpcError} when the engine
  * returns a typed error, a {@link CerastreamTimeoutError} when no reply arrives
  * within the per-request timeout, or a {@link CerastreamConnectionError} when the
- * control socket is not open.
+ * control socket is not open or is lost. A subscribe request that includes `status`
+ * rejects with the latter on a timeout too.
  */
 export interface CerastreamClient {
 	/** Negotiated handshake result (protocol + schema/engine versions). */
@@ -249,11 +286,26 @@ export interface CerastreamClient {
 
 	/**
 	 * Subscribe to the live event stream; `handler` fires for each pushed event.
+	 * The engine keeps one topic set per connection, so a later subscription asks
+	 * for its topics and those already subscribed; each handler still gets only its
+	 * own. The first status subscription fixes a connection's status mode: one whose
+	 * `snapshot` or `authority` differs is refused, as the engine would, without a
+	 * request.
+	 * While a reconnected socket is being restored this joins that restore, or
+	 * follows it once it was sent, and rejects with `lost` if it is abandoned.
 	 * @param params The topics to subscribe to (absent ⇒ all topics).
 	 * @param handler Invoked for every matching server-pushed event.
+	 * @param options Optional notification that the subscribed connection closed.
 	 * @returns A {@link Subscription} whose `close()` stops delivery.
+	 * @throws {CerastreamRpcError} `cerastream.params.invalid` for such a mode.
+	 * @throws {CerastreamConnectionError} `lost` when a request that includes `status`
+	 * gets no usable reply: the connection is then discarded, with all that is in flight.
 	 */
-	subscribeEvents(params: SubscribeEventsParams, handler: EventHandler): Promise<Subscription>;
+	subscribeEvents(
+		params: SubscribeEventsParams,
+		handler: EventHandler,
+		options?: SubscribeOptions,
+	): Promise<Subscription>;
 
 	/**
 	 * Control a local preview session (WebCodecs binary tier / WebRTC signaling).
@@ -273,16 +325,34 @@ export interface CerastreamClient {
 interface Pending {
 	method: string;
 	proof?: { socket: LineSocket; deadline: number };
+	socket: LineSocket;
+	subscribe: SubscribeRequest | undefined;
 	resolve(value: unknown): void;
 	reject(err: Error): void;
 	timer: ReturnType<typeof setTimeout>;
 }
 
-interface ActiveSubscription extends Subscription {
-	readonly handler: EventHandler;
+/** Topics, and the status mode they are wanted in when they include `status`. */
+interface Interest {
 	readonly topics: EventTopic[];
 	readonly snapshot: boolean;
 	readonly authority: boolean;
+}
+
+/** What a subscribe request's caller wants, and the union it asks the engine for. */
+interface SubscribeRequest {
+	readonly wanted: Interest;
+	readonly asked: Interest;
+}
+
+interface ActiveSubscription extends Subscription, Interest {
+	readonly handler: EventHandler;
+	readonly onDisconnect: DisconnectHandler | undefined;
+	/** The connection that acknowledged it: the source of its events and its loss. */
+	socket: LineSocket | undefined;
+	lastStatus: StatusEvent | undefined;
+	/** The engine owes a snapshot that only another subscription's topics caused. */
+	resent: boolean;
 }
 
 const DEFAULTS = {
@@ -304,8 +374,16 @@ class ClientImpl implements CerastreamClient {
 	private nextId = 1;
 	private readonly pending = new Map<RequestId, Pending>();
 	private readonly subscriptions = new Set<ActiveSubscription>();
+	/** Made during a restore that asks for what they need, not yet acknowledged. */
+	private readonly joining = new Set<ActiveSubscription>();
 	private intentionalClose = false;
 	private reconnecting = false;
+	/** The reconnect attempt in progress. */
+	private restoring: Promise<void> | undefined;
+	/** The status mode the engine fixed for this socket. */
+	private statusMode: Interest | undefined;
+	/** What ended each lost socket, for a waiter that resumes after it is gone. */
+	private readonly losses = new WeakMap<LineSocket, CerastreamConnectionError>();
 
 	private readonly socketPath: string;
 	private readonly clientName: string;
@@ -339,7 +417,7 @@ class ClientImpl implements CerastreamClient {
 		try {
 			await socket.open({
 				onLine: (line) => this.onLine(socket, line),
-				onClose: (err) => this.onClose(err),
+				onClose: (err) => this.lose(socket, lostError(err)),
 			});
 		} catch (err) {
 			throw new CerastreamConnectionError(
@@ -347,6 +425,10 @@ class ClientImpl implements CerastreamClient {
 				err,
 				classifyConnectError(err, this.socketPath),
 			);
+		}
+		if (this.intentionalClose) {
+			socket.close();
+			throw closedError();
 		}
 		this.socket = socket;
 	}
@@ -519,36 +601,111 @@ class ClientImpl implements CerastreamClient {
 	async subscribeEvents(
 		params: SubscribeEventsParams,
 		handler: EventHandler,
+		options: SubscribeOptions = {},
 	): Promise<Subscription> {
 		const parsed = subscribeEventsParamsSchema.parse(params);
-		return this.request('subscribe-events', parsed, (value) => {
-			// The next NDJSON line may already be in this same socket read.
-			const result = subscribeEventsResultSchema.parse(value);
-			const snapshot = parsed.snapshot === true && result.subscribed.includes('status');
-			const sub: ActiveSubscription = {
-				result,
-				handler,
-				topics: result.subscribed,
-				snapshot,
-				authority: snapshot && parsed.authority === true,
-				close: () => {
-					this.subscriptions.delete(sub);
-				},
-			};
-			this.subscriptions.add(sub);
-			return sub;
-		});
+		const topics = parsed.topics ?? [...eventTopicSchema.options];
+		const wanted = interest(topics, parsed);
+		const socket = this.socket;
+		if (!socket) throw notOpenError();
+		const { restoring } = this;
+		if (restoring) {
+			const restored = merge([...this.subscriptions, ...this.joining]);
+			refuseConflict(this.claimedMode() ?? restored, wanted, parsed);
+			const sub = this.subscription({ subscribed: topics }, parsed, handler, options);
+			this.joining.add(sub);
+			try {
+				await restoring;
+			} catch (err) {
+				this.joining.delete(sub);
+				throw err;
+			}
+			// Still joining means the acknowledgement left it out: ask for it now.
+			const joined = !this.joining.delete(sub);
+			this.requireSocket(socket, sub);
+			if (joined) return sub;
+		}
+		const attached = (): ActiveSubscription[] =>
+			[...this.subscriptions].filter((sub) => sub.socket === socket);
+		const inFlight = [...this.pending.values()].flatMap(({ subscribe }) => subscribe?.wanted ?? []);
+		const others = merge([...attached(), ...inFlight]);
+		refuseConflict(this.claimedMode(), wanted, parsed);
+		const alone = others.topics.length === 0;
+		const asked = merge([others, wanted]);
+		const sub = await this.request(
+			'subscribe-events',
+			alone ? parsed : subscribeParams(asked),
+			(value) => {
+				// The next NDJSON line may already be in this same socket read.
+				const { subscribed } = value as SubscribeEventsResult;
+				const result = {
+					subscribed: alone ? subscribed : subscribed.filter((topic) => topics.includes(topic)),
+				};
+				const acknowledged = this.subscription(result, parsed, handler, options);
+				acknowledged.socket = socket;
+				if (restoring || !acknowledged.snapshot) {
+					for (const other of attached()) other.resent = true;
+				}
+				this.subscriptions.add(acknowledged);
+				return acknowledged;
+			},
+			{ wanted, asked },
+		);
+		if (restoring) this.requireSocket(socket, sub);
+		return sub;
+	}
+
+	/** The mode the engine fixed, else the one a request in flight may fix. */
+	private claimedMode(): Interest | undefined {
+		if (this.statusMode) return this.statusMode;
+		for (const { subscribe } of this.pending.values()) {
+			if (subscribe?.asked.topics.includes('status')) return subscribe.asked;
+		}
+		return undefined;
+	}
+
+	/** Drop `sub` and throw when the socket its caller waited on is gone. */
+	private requireSocket(socket: LineSocket, sub: ActiveSubscription): void {
+		if (this.socket === socket) return;
+		sub.close();
+		const loss = this.intentionalClose ? undefined : this.losses.get(socket);
+		throw loss ?? closedError();
+	}
+
+	private subscription(
+		result: SubscribeEventsResult,
+		params: SubscribeEventsParams,
+		handler: EventHandler,
+		options: SubscribeOptions,
+	): ActiveSubscription {
+		const sub: ActiveSubscription = {
+			...interest(result.subscribed, params),
+			result,
+			handler,
+			onDisconnect: options.onDisconnect,
+			socket: undefined,
+			lastStatus: undefined,
+			resent: false,
+			close: () => {
+				this.subscriptions.delete(sub);
+			},
+		};
+		return sub;
 	}
 
 	async close(): Promise<void> {
 		this.intentionalClose = true;
+		for (const sub of this.subscriptions) sub.close();
+		this.rejectAllPending(closedError());
+		this.socket?.close();
+		this.dropSocket();
+	}
+
+	private dropSocket(): void {
+		this.socket = undefined;
 		this.scopedSocket = undefined;
 		this.prepared.clear();
-		for (const sub of this.subscriptions) sub.close();
-		const conn = new CerastreamConnectionError('client closed', undefined, 'closed');
-		this.rejectAllPending(conn);
-		this.socket?.close();
-		this.socket = undefined;
+		this.statusMode = undefined;
 	}
 
 	// Typed request: validate params, send, validate the result against the
@@ -567,12 +724,15 @@ class ClientImpl implements CerastreamClient {
 		return this.request(method, params, (value) => value);
 	}
 
-	private request<T>(method: string, params: unknown, decode: (value: unknown) => T): Promise<T> {
+	private request<T>(
+		method: string,
+		params: unknown,
+		decode: (value: unknown) => T,
+		subscribe?: SubscribeRequest,
+	): Promise<T> {
 		const socket = this.socket;
 		if (!socket) {
-			return Promise.reject(
-				new CerastreamConnectionError('control connection is not open', undefined, 'closed'),
-			);
+			return Promise.reject(notOpenError());
 		}
 		const id = this.nextId++;
 		const envelope: Record<string, unknown> = {
@@ -584,11 +744,18 @@ class ClientImpl implements CerastreamClient {
 
 		return new Promise<T>((resolve, reject) => {
 			const timer = setTimeout(() => {
+				const timeout = new CerastreamTimeoutError(method, this.requestTimeoutMs);
+				if (subscribe?.asked.topics.includes('status')) {
+					this.discard(socket, 'timeout', timeout);
+					return;
+				}
 				this.pending.delete(id);
-				reject(new CerastreamTimeoutError(method, this.requestTimeoutMs));
+				reject(timeout);
 			}, this.requestTimeoutMs);
 			this.pending.set(id, {
 				method,
+				socket,
+				subscribe,
 				...(method === 'check-mic-routes' || method === 'start-verified'
 					? { proof: { socket, deadline: performance.now() + this.requestTimeoutMs } }
 					: {}),
@@ -651,8 +818,13 @@ class ClientImpl implements CerastreamClient {
 			return;
 		}
 
-		if (msg.method === 'event') {
-			this.dispatchEvent(msg.params);
+		if (msg.method === 'event' && !('id' in msg)) {
+			this.dispatchEvent(socket, msg.params);
+			return;
+		}
+
+		if (pending?.subscribe) {
+			if (pending.socket === socket) this.settleSubscribe(pending, pending.subscribe, msg);
 			return;
 		}
 
@@ -674,43 +846,101 @@ class ClientImpl implements CerastreamClient {
 		}
 	}
 
+	// A reply to a subscribe request has one of three outcomes, decided before the next
+	// frame: a result alone acknowledges it and an error alone refuses it. After anything
+	// else, as after no reply, nobody can tell which status mode and topics the engine
+	// gave this socket, so a status request's socket is discarded.
+	private settleSubscribe(
+		pending: Pending,
+		{ asked }: SubscribeRequest,
+		msg: Record<string, unknown>,
+	): void {
+		const reply = 'method' in msg ? {} : msg;
+		const response = rpcResponseSchema.safeParse('error' in reply ? undefined : reply);
+		const result = subscribeEventsResultSchema.safeParse(response.data?.result);
+		const refusal = rpcErrorSchema.safeParse('result' in reply ? undefined : reply);
+		const status = asked.topics.includes('status');
+		if (!result.success && !refusal.success && status) {
+			this.discard(pending.socket, 'unusable-reply');
+			return;
+		}
+		this.pending.delete(msg.id as RequestId);
+		clearTimeout(pending.timer);
+		if (result.success) {
+			if (status) this.statusMode ??= asked;
+			pending.resolve(result.data);
+		} else if (refusal.success) {
+			pending.reject(rpcError(refusal.data));
+		} else {
+			pending.reject(
+				new CerastreamConnectionError(
+					'invalid subscribe response',
+					new CerastreamProtocolError('subscribe-events'),
+					'lost',
+				),
+			);
+		}
+	}
+
 	private settleError(msg: object): void {
 		const parsed = rpcErrorSchema.safeParse(msg);
 		if (!parsed.success) return;
-		const { id, error } = parsed.data;
-		const rpcErr = new CerastreamRpcError(
-			error.code,
-			error.message,
-			error.data?.code,
-			id,
-			error.data,
-		);
+		const { id } = parsed.data;
 		if (id == null) return; // parse error with null id — no request to settle.
 		const pending = this.pending.get(id);
 		if (!pending) return;
 		this.pending.delete(id);
 		clearTimeout(pending.timer);
-		pending.reject(rpcErr);
+		pending.reject(rpcError(parsed.data));
 	}
 
-	private dispatchEvent(params: unknown): void {
+	private dispatchEvent(socket: LineSocket, params: unknown): void {
 		const parsed = eventParamsSchema.safeParse(params);
 		if (!parsed.success) return;
 		const event = parsed.data;
-		const snapshot = event.type === 'status' && event.snapshot === true;
 		for (const sub of this.subscriptions) {
-			if (sub.topics.includes(event.type) && (!snapshot || sub.snapshot)) sub.handler(event);
+			if (sub.socket !== socket || !sub.topics.includes(event.type)) continue;
+			if (event.type === 'status' && !takesStatus(sub, event)) continue;
+			sub.handler(event);
 		}
 	}
 
-	private onClose(err?: Error): void {
-		this.socket = undefined;
-		this.scopedSocket = undefined;
-		this.prepared.clear();
+	/** Close a socket that cannot be used any more, with the same effects as losing it. */
+	private discard(
+		socket: LineSocket,
+		reason: SocketDiscardReason,
+		cause?: unknown,
+	): CerastreamConnectionError {
+		const error = new CerastreamConnectionError(
+			`control connection discarded (${reason})`,
+			cause,
+			'lost',
+			reason,
+		);
+		socket.close();
+		this.lose(socket, error);
+		return error;
+	}
+
+	private lose(socket: LineSocket, error: CerastreamConnectionError): void {
+		this.dropSocket();
 		if (this.intentionalClose) return;
-		const conn = new CerastreamConnectionError('control connection lost', err, 'lost');
-		this.rejectAllPending(conn);
+		this.losses.set(socket, error);
+		this.rejectAllPending(error);
 		if (this.autoReconnect) void this.reconnectLoop();
+		this.notifyDisconnected(socket, error);
+		if (!this.autoReconnect) this.subscriptions.clear();
+	}
+
+	private notifyDisconnected(socket: LineSocket, error: CerastreamConnectionError): void {
+		for (const sub of this.subscriptions) {
+			if (sub.socket !== socket) continue;
+			sub.socket = undefined;
+			// Runs the callback now; a throw and a rejection both reach the catch.
+			(async () => sub.onDisconnect?.(error))().catch((err: unknown) => {
+				console.error('cerastream: onDisconnect callback failed', err);
+			});
+		}
 	}
 
 	private rejectAllPending(err: Error): void {
@@ -728,38 +958,132 @@ class ClientImpl implements CerastreamClient {
 		while (!this.intentionalClose) {
 			await sleep(delay);
 			if (this.intentionalClose) break;
+			this.restoring = this.restore();
 			try {
-				await this.openSocket();
-				this.hello = await this.handshake();
-				await this.resubscribe();
+				await this.restoring;
+			} catch {
+				// restore() has already given its socket up.
+			}
+			this.restoring = undefined;
+			// A restored socket can already be gone, such as when a handler threw.
+			if (this.socket) {
 				this.reconnecting = false;
 				return;
-			} catch {
-				this.socket?.close();
-				this.socket = undefined;
-				delay = Math.min(delay * 2, this.reconnectMaxDelayMs);
 			}
+			delay = Math.min(delay * 2, this.reconnectMaxDelayMs);
 		}
 		this.reconnecting = false;
 	}
 
-	private async resubscribe(): Promise<void> {
-		const topics = new Set<EventTopic>();
-		let snapshot = false;
-		let authority = false;
-		for (const sub of this.subscriptions) {
-			for (const topic of sub.topics) topics.add(topic);
-			snapshot ||= sub.snapshot;
-			authority ||= sub.authority;
+	private async restore(): Promise<void> {
+		await this.openSocket();
+		try {
+			this.hello = await this.handshake();
+			await this.resubscribe();
+		} catch (err) {
+			throw this.socket ? this.discard(this.socket, 'failed-restore', err) : err;
 		}
-		if (topics.size === 0) return;
-		// The reconnected socket keeps the subscription's own status mode.
-		await this.rawRequest('subscribe-events', {
-			topics: [...topics],
-			...(snapshot ? { snapshot } : {}),
-			...(authority ? { authority } : {}),
-		});
 	}
+
+	private async resubscribe(): Promise<void> {
+		// The reconnected socket keeps the subscriptions' own status mode.
+		const restored = merge([...this.subscriptions, ...this.joining]);
+		if (restored.topics.length === 0) return;
+		const socket = this.socket;
+		await this.request(
+			'subscribe-events',
+			subscribeParams(restored),
+			(value) => {
+				const { subscribed } = value as SubscribeEventsResult;
+				for (const sub of [...this.subscriptions, ...this.joining]) {
+					if (sub.topics.length === 0) continue;
+					if (!sub.topics.every((topic) => subscribed.includes(topic))) continue;
+					sub.socket = socket;
+					sub.resent = false;
+					this.joining.delete(sub);
+					this.subscriptions.add(sub);
+				}
+			},
+			{ wanted: restored, asked: restored },
+		);
+	}
+}
+
+function interest(topics: EventTopic[], params: SubscribeEventsParams): Interest {
+	const snapshot = params.snapshot === true && topics.includes('status');
+	return { topics, snapshot, authority: snapshot && params.authority === true };
+}
+
+function merge(interests: Interest[]): Interest {
+	return {
+		topics: [...new Set(interests.flatMap(({ topics }) => topics))],
+		snapshot: interests.some(({ snapshot }) => snapshot),
+		authority: interests.some(({ authority }) => authority),
+	};
+}
+
+function subscribeParams({ topics, snapshot, authority }: Interest): SubscribeEventsParams {
+	return {
+		topics,
+		...(snapshot ? { snapshot } : {}),
+		...(authority ? { authority } : {}),
+	};
+}
+
+function sameMode(current: Interest, wanted: Interest): boolean {
+	if (!current.topics.includes('status') || !wanted.topics.includes('status')) return true;
+	return current.snapshot === wanted.snapshot && current.authority === wanted.authority;
+}
+
+// The engine's own refusals, made here so that no request can put a socket's existing
+// subscriptions into another status mode.
+function refuseConflict(
+	current: Interest | undefined,
+	wanted: Interest,
+	params: SubscribeEventsParams,
+): void {
+	if (params.authority === true && !wanted.authority) {
+		throw invalidParams('authority requires snapshot on a status subscription');
+	}
+	if (!current || sameMode(current, wanted)) return;
+	throw invalidParams(
+		current.authority || wanted.authority
+			? 'Changing status snapshot or authority mode requires a new connection'
+			: 'Changing status snapshot mode requires a new connection',
+	);
+}
+
+function invalidParams(message: string): CerastreamRpcError {
+	const code = 'cerastream.params.invalid';
+	return new CerastreamRpcError(RPC_ERROR_NUMERIC[code], message, code, null);
+}
+
+function rpcError({ id, error }: RpcError): CerastreamRpcError {
+	return new CerastreamRpcError(error.code, error.message, error.data?.code, id, error.data);
+}
+
+function notOpenError(): CerastreamConnectionError {
+	return new CerastreamConnectionError('control connection is not open', undefined, 'closed');
+}
+
+function lostError(cause: unknown): CerastreamConnectionError {
+	return new CerastreamConnectionError('control connection lost', cause, 'lost');
+}
+
+function closedError(): CerastreamConnectionError {
+	return new CerastreamConnectionError('client closed', undefined, 'closed');
+}
+
+// Whether `sub` wants this status frame; a snapshot resent for another subscription's
+// topics is skipped when it repeats what this one already has.
+function takesStatus(sub: ActiveSubscription, event: StatusEvent): boolean {
+	const snapshot = event.snapshot === true;
+	if (snapshot && !sub.snapshot) return false;
+	const { lastStatus, resent } = sub;
+	sub.lastStatus = event;
+	sub.resent = false;
+	if (!snapshot || !resent) return true;
+	return !Bun.deepEquals({ ...lastStatus, seq: 0, snapshot }, { ...event, seq: 0 });
 }
 
 function safeControlSocketPath(): string {

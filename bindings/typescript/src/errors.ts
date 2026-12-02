@@ -82,6 +82,16 @@ export const CERASTREAM_CONNECT_ERROR_CODES = [
 export type CerastreamConnectErrorCode = (typeof CERASTREAM_CONNECT_ERROR_CODES)[number];
 
 /**
+ * Why the client closed a connection itself:
+ *
+ * - `timeout`        — a subscribe request that includes `status` got no reply in time.
+ * - `unusable-reply` — its reply was neither a result alone nor an error alone.
+ * - `failed-restore` — a reconnect attempt failed before its subscriptions were
+ *                      restored. Only calls in flight on that attempt see it.
+ */
+export type SocketDiscardReason = 'timeout' | 'unusable-reply' | 'failed-restore';
+
+/**
  * Thrown when the control connection is lost (socket closed/errored) while a
  * request was in flight, or when {@link connect} cannot reach the engine and
  * auto-reconnect is disabled. The {@link code} field classifies the failure —
@@ -92,15 +102,45 @@ export class CerastreamConnectionError extends Error {
 	readonly code: CerastreamConnectErrorCode;
 	/** The underlying transport error, when there was one. */
 	readonly cause: unknown;
-	constructor(message: string, cause?: unknown, code: CerastreamConnectErrorCode = 'unreachable') {
+	/**
+	 * Set on a `lost` connection that the client closed itself, on rejections and on
+	 * `onDisconnect` alike. Absent when the other side or the transport ended it, and
+	 * when the connection is still open (a {@link CerastreamProtocolError} `cause`).
+	 */
+	readonly discardReason: SocketDiscardReason | undefined;
+	constructor(
+		message: string,
+		cause?: unknown,
+		code: CerastreamConnectErrorCode = 'unreachable',
+		discardReason?: SocketDiscardReason,
+	) {
 		super(message);
 		this.name = 'CerastreamConnectionError';
 		this.code = code;
 		this.cause = cause;
+		this.discardReason = discardReason;
 	}
 }
 
-/** Thrown when a request exceeds the configured per-request timeout. */
+/**
+ * The `cause` of a `lost` {@link CerastreamConnectionError} for a reply that cannot
+ * be used on a connection that stays open: a subscribe request that does not include
+ * `status`. That error has no `discardReason`, because nothing was discarded.
+ */
+export class CerastreamProtocolError extends Error {
+	/** The method whose reply could not be used. */
+	readonly method: string;
+	constructor(method: string) {
+		super(`unusable reply to \`${method}\``);
+		this.name = 'CerastreamProtocolError';
+		this.method = method;
+	}
+}
+
+/**
+ * Thrown when a request exceeds the configured per-request timeout. A subscribe
+ * request that includes `status` carries it as the `cause` of its `lost` error.
+ */
 export class CerastreamTimeoutError extends Error {
 	constructor(method: string, timeoutMs: number) {
 		super(`request \`${method}\` timed out after ${timeoutMs}ms`);
