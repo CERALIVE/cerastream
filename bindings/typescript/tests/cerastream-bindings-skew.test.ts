@@ -61,8 +61,8 @@ describe('cerastream bindings version-skew guard', () => {
 		expect(PREVIEW_SOCKET_PATH).toBe('/run/cerastream/preview.sock');
 	});
 
-	test('schema version is at the additive 0.29.0 contract line', () => {
-		expect(SCHEMA_VERSION).toBe('0.29.0');
+	test('schema version is at the additive 0.30.0 contract line', () => {
+		expect(SCHEMA_VERSION).toBe('0.30.0');
 	});
 
 	test('idle input meter and mix source-follow tokens are defined at their wire values', () => {

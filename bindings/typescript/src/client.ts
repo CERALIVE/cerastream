@@ -80,12 +80,6 @@ import {
 	type PrepareStartResult,
 	prepareStartResultSchema,
 } from './start-attempt.js';
-import {
-	type StopSettlementParams,
-	type StopSettlementResult,
-	stopSettlementParamsSchema,
-	stopSettlementResultSchema,
-} from './stop-settlement.js';
 import { LineSocket } from './transport.js';
 
 /** Options for {@link connect}. All optional — `connect({})` is valid. */
@@ -141,8 +135,6 @@ export interface CerastreamClient {
 
 	/** Cancel only this attempt. Success does not imply that the device is Idle. */
 	cancelStart(params: CancelStart): Promise<CancelStart>;
-	/** Read the attempt and current Start fence. Gate on `STOP_SETTLEMENT_FEATURE`. */
-	stopSettlement(params: StopSettlementParams): Promise<StopSettlementResult>;
 
 	/**
 	 * Stop the streaming pipeline. Idempotent. Stops the pipeline, NOT the OS process.
@@ -290,6 +282,7 @@ interface ActiveSubscription extends Subscription {
 	readonly handler: EventHandler;
 	readonly topics: EventTopic[];
 	readonly snapshot: boolean;
+	readonly authority: boolean;
 }
 
 const DEFAULTS = {
@@ -439,22 +432,17 @@ class ClientImpl implements CerastreamClient {
 		}
 		return result;
 	}
-	async stopSettlement(params: StopSettlementParams): Promise<StopSettlementResult> {
-		const parsed = stopSettlementParamsSchema.parse(params);
-		const result = stopSettlementResultSchema.parse(
-			await this.rawRequest('stop-settlement', parsed),
-		);
-		if (result.attempt_id !== parsed.attempt_id) {
+	async stop(params?: StopParams): Promise<StopResult> {
+		const result = await this.call('stop', params);
+		// A targeted Stop's reply must be about the identity it named.
+		if (params?.attempt_id !== undefined && result.attempt_id !== params.attempt_id) {
 			throw new CerastreamConnectionError(
-				'Stop settlement reply did not echo the attempt ID',
+				'Stop reply did not echo the attempt ID',
 				undefined,
 				'lost',
 			);
 		}
 		return result;
-	}
-	stop(params?: StopParams): Promise<StopResult> {
-		return this.call('stop', params);
 	}
 	reloadConfig(params: ReloadConfigParams): Promise<ReloadConfigResult> {
 		return this.call('reload-config', params);
@@ -536,11 +524,13 @@ class ClientImpl implements CerastreamClient {
 		return this.request('subscribe-events', parsed, (value) => {
 			// The next NDJSON line may already be in this same socket read.
 			const result = subscribeEventsResultSchema.parse(value);
+			const snapshot = parsed.snapshot === true && result.subscribed.includes('status');
 			const sub: ActiveSubscription = {
 				result,
 				handler,
 				topics: result.subscribed,
-				snapshot: parsed.snapshot === true && result.subscribed.includes('status'),
+				snapshot,
+				authority: snapshot && parsed.authority === true,
 				close: () => {
 					this.subscriptions.delete(sub);
 				},
@@ -756,14 +746,18 @@ class ClientImpl implements CerastreamClient {
 	private async resubscribe(): Promise<void> {
 		const topics = new Set<EventTopic>();
 		let snapshot = false;
+		let authority = false;
 		for (const sub of this.subscriptions) {
 			for (const topic of sub.topics) topics.add(topic);
 			snapshot ||= sub.snapshot;
+			authority ||= sub.authority;
 		}
 		if (topics.size === 0) return;
+		// The reconnected socket keeps the subscription's own status mode.
 		await this.rawRequest('subscribe-events', {
 			topics: [...topics],
 			...(snapshot ? { snapshot } : {}),
+			...(authority ? { authority } : {}),
 		});
 	}
 }

@@ -100,6 +100,24 @@ pub struct ReloadConfigParams {
     /// Absent leaves the selected failover policy unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover_rate_policy: Option<FailoverRatePolicy>,
+    /// Additive (`lifecycle-authority`): apply only to the live stream named by
+    /// `stream_id`, all or nothing; never install an idle reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_only: Option<bool>,
+    /// The stream a `live_only` reload is for. Required with `live_only`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<crate::start_attempt::StartAttemptId>,
+}
+
+impl ReloadConfigParams {
+    /// The stream a `live_only` reload is for. Dispatch refuses the flag without
+    /// one, so the engine reads the target here instead of re-checking it.
+    #[must_use]
+    pub fn live_target(&self) -> Option<&crate::start_attempt::StartAttemptId> {
+        self.stream_id
+            .as_ref()
+            .filter(|_| self.live_only == Some(true))
+    }
 }
 
 /// `reload-config` result (`reloadConfigResultSchema`) — the post-clamp values
@@ -124,6 +142,22 @@ pub struct ReloadConfigResult {
     /// Additive application timing for graph-bound settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applies: Option<ReloadApplies>,
+    /// Additive (`lifecycle-authority`): the outcome of a `live_only` reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<ReloadLive>,
+}
+
+/// What a `live_only` reload did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadLive {
+    /// Every field was applied to the named live stream.
+    Applied,
+    /// The stream is not live but still owns its Start, rebuild or retained slot;
+    /// only the audio backend preference was saved.
+    NextOnly,
+    /// Nothing was written.
+    NotLive,
 }
 
 /// When a graph-bound reload becomes visible to a stream.
@@ -170,6 +204,7 @@ mod tests {
         );
 
         let result = ReloadConfigResult {
+            live: None,
             applied: params,
             bitrate_control: None,
             reason: None,

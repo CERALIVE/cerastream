@@ -110,30 +110,22 @@ test('cancelStart keeps an old engine refusal and never falls back to Stop', asy
 	);
 });
 
-test('stopSettlement queries the requested attempt without a same-socket Start', async () => {
+test('a targeted stop names its identity and cause without a same-socket Start', async () => {
 	await withServer(
 		(request) => {
 			if (request.method === 'hello') return hello(true);
-			expect(request.method).toBe('stop-settlement');
-			expect(request.params).toEqual({ attempt_id: attemptId });
-			return {
-				result: {
-					attempt_id: attemptId,
-					outcome: 'released',
-					state: 'streaming',
-					held: true,
-				},
-			};
+			expect(request.method).toBe('stop');
+			expect(request.params).toEqual({ attempt_id: attemptId, cause: 'operator' });
+			return { result: { state: 'idle', attempt_id: attemptId, outcome: 'released' } };
 		},
 		async (path) => {
 			const client = await connect({ socketPath: path, requestTimeoutMs: 1000 });
 			try {
 				expect(client.hello.instance_id).toBeUndefined();
-				expect(await client.stopSettlement({ attempt_id: attemptId })).toEqual({
+				expect(await client.stop({ attempt_id: attemptId, cause: 'operator' })).toEqual({
+					state: 'idle',
 					attempt_id: attemptId,
 					outcome: 'released',
-					state: 'streaming',
-					held: true,
 				});
 			} finally {
 				await client.close();
@@ -142,24 +134,17 @@ test('stopSettlement queries the requested attempt without a same-socket Start',
 	);
 });
 
-test('stopSettlement refuses a final outcome for the wrong attempt', async () => {
+test('a targeted stop refuses an outcome for another identity', async () => {
 	const unrelated = 'f40cf49d-8284-4fab-b1b5-91e11b77432b';
 	await withServer(
 		(request) =>
 			request.method === 'hello'
 				? hello(true)
-				: {
-						result: {
-							attempt_id: unrelated,
-							outcome: 'released',
-							state: 'idle',
-							held: false,
-						},
-					},
+				: { result: { state: 'idle', attempt_id: unrelated, outcome: 'released' } },
 		async (path) => {
 			const client = await connect({ socketPath: path, requestTimeoutMs: 1000 });
 			try {
-				await expect(client.stopSettlement({ attempt_id: attemptId })).rejects.toMatchObject({
+				await expect(client.stop({ attempt_id: attemptId })).rejects.toMatchObject({
 					code: 'lost',
 				});
 			} finally {

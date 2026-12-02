@@ -49,7 +49,7 @@
     "attempt-scoped-start",
     "status-snapshot",
     "audio-idle-input-meters",
-    "stop-settlement"
+    "lifecycle-authority"
   ],
   "fec_capable": true,
   "latency_range": {

@@ -62,6 +62,8 @@ impl EngineControl for DemoEngine {
     async fn stop(&self, _p: Option<StopParams>) -> Result<StopResult, EngineError> {
         self.streaming.store(false, Ordering::SeqCst);
         Ok(StopResult {
+            attempt_id: None,
+            outcome: None,
             state: StreamState::Idle,
         })
     }
@@ -71,6 +73,7 @@ impl EngineControl for DemoEngine {
         p: ReloadConfigParams,
     ) -> Result<ReloadConfigResult, EngineError> {
         Ok(ReloadConfigResult {
+            live: None,
             applied: p,
             bitrate_control: None,
             reason: None,

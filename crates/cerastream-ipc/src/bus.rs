@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
 
-use crate::events::{Event, EventEnvelope, StopSettlement};
+use crate::events::{AuthorityView, Event, EventEnvelope, StopSettlement};
 use crate::messages::{EventTopic, StreamState};
 use crate::start_attempt::StartAttemptId;
 
@@ -27,8 +27,14 @@ pub const DEFAULT_BUS_CAPACITY: usize = 1024;
 
 #[derive(Debug)]
 struct Inner {
+    /// Today's events, never an authority-only frame: [`EventBus::subscribe`] and
+    /// every non-authority socket, so their ring holds exactly what base queued.
     sender: broadcast::Sender<Arc<EventEnvelope>>,
+    /// Every event plus authority-only frames, for authority subscriptions alone.
+    authority: broadcast::Sender<Arc<EventEnvelope>>,
     seqs: [AtomicU64; EventTopic::ALL.len()],
+    /// The authority view's order: one number per lifecycle fact.
+    authority_seq: AtomicU64,
     /// Per topic, the first `seq` a subscriber may still be given; see [`EventBus::fence`].
     floors: [AtomicU64; EventTopic::ALL.len()],
     lifecycle: Mutex<Option<Lifecycle>>,
@@ -39,6 +45,7 @@ struct Lifecycle {
     state: StreamState,
     attempt: Option<StartAttemptId>,
     stop_settlement: Option<StopSettlement>,
+    authority: AuthorityView,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -46,6 +53,8 @@ pub(crate) enum EventAudience {
     #[default]
     Everyone,
     LegacyStatus,
+    /// Authority subscribers only: a frame whose only change is an authority fact.
+    Authority,
 }
 
 /// A cloneable handle to the event broadcast channel. The engine publishes; each
@@ -66,10 +75,13 @@ impl EventBus {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         let (sender, _rx) = broadcast::channel(capacity);
+        let (authority, _rx) = broadcast::channel(capacity);
         Self {
             inner: Arc::new(Inner {
                 sender,
+                authority,
                 seqs: std::array::from_fn(|_| AtomicU64::new(0)),
+                authority_seq: AtomicU64::new(0),
                 floors: std::array::from_fn(|_| AtomicU64::new(0)),
                 lifecycle: Mutex::new(None),
             }),
@@ -89,6 +101,7 @@ impl EventBus {
             state: StreamState::Idle,
             attempt: None,
             stop_settlement: None,
+            authority: AuthorityView::default(),
         });
     }
 
@@ -99,38 +112,90 @@ impl EventBus {
             state,
             attempt_id,
             stop_settlement,
+            stream_id,
+            vacant,
+            stop_cause,
+            last_end,
             ..
         } = &event
         {
+            let authority = match vacant {
+                Some(vacant) => AuthorityView {
+                    stream_id: stream_id.clone(),
+                    vacant: *vacant,
+                    stop_cause: *stop_cause,
+                    last_end: last_end.clone(),
+                },
+                None => lifecycle
+                    .as_ref()
+                    .map(|current| current.authority.clone())
+                    .unwrap_or_default(),
+            };
             *lifecycle = Some(Lifecycle {
                 state: *state,
                 attempt: attempt_id.clone(),
                 stop_settlement: stop_settlement.clone(),
+                authority,
             });
         }
-        self.send(event, EventAudience::Everyone)
+        self.send(event, EventAudience::Everyone, true)
     }
 
+    /// Publish the engine's authority facts when they changed without a lifecycle
+    /// edge. The engine calls this under its state lock; an unchanged view sends
+    /// nothing. Only authority subscribers receive the frame.
+    pub fn publish_authority(&self, view: AuthorityView) -> Option<u64> {
+        let mut lifecycle = self.lifecycle();
+        let current = lifecycle.as_mut()?;
+        if current.authority == view {
+            return None;
+        }
+        let event = Event::status(current.state, current.state == StreamState::Streaming, None)
+            .with_attempt(current.attempt.clone())
+            .with_authority(&view);
+        current.authority = view;
+        Some(self.send(event, EventAudience::Authority, true))
+    }
+
+    /// A status snapshot and the ring after it: an authority subscription reads
+    /// the ring that also carries authority-only frames, every other the base ring.
     pub(crate) fn subscribe_with_status(
         &self,
+        authority: bool,
     ) -> (
         broadcast::Receiver<Arc<EventEnvelope>>,
         Option<EventEnvelope>,
     ) {
         let lifecycle = self.lifecycle();
-        let receiver = self.subscribe();
-        let snapshot = lifecycle.as_ref().map(|current| {
-            let mut snapshot =
-                Event::status(current.state, current.state == StreamState::Streaming, None)
-                    .with_attempt(current.attempt.clone())
-                    .with_stop_settlement(current.stop_settlement.clone())
-                    .as_snapshot();
-            let seq = &self.inner.seqs[topic_index(EventTopic::Status)];
-            // The opted-in view reserves zero without changing legacy numbering.
-            snapshot.set_seq(seq.load(Ordering::Relaxed));
-            EventEnvelope::new(snapshot)
-        });
+        let receiver = if authority && lifecycle.is_some() {
+            self.inner.authority.subscribe()
+        } else {
+            self.subscribe()
+        };
+        let snapshot = lifecycle.as_ref().map(|current| self.snapshot(current));
         (receiver, snapshot)
+    }
+
+    /// The current lifecycle as a fresh snapshot, for a subscriber that lost frames.
+    pub(crate) fn status_snapshot(&self) -> Option<EventEnvelope> {
+        let lifecycle = self.lifecycle();
+        lifecycle.as_ref().map(|current| self.snapshot(current))
+    }
+
+    fn snapshot(&self, current: &Lifecycle) -> EventEnvelope {
+        let mut snapshot =
+            Event::status(current.state, current.state == StreamState::Streaming, None)
+                .with_attempt(current.attempt.clone())
+                .with_stop_settlement(current.stop_settlement.clone())
+                .with_authority(&current.authority)
+                .as_snapshot();
+        let seq = &self.inner.seqs[topic_index(EventTopic::Status)];
+        // The opted-in view reserves zero without changing legacy numbering.
+        snapshot.set_seq(seq.load(Ordering::Relaxed));
+        let mut envelope = EventEnvelope::new(snapshot);
+        envelope.lifecycle = true;
+        envelope.authority_seq = self.inner.authority_seq.load(Ordering::Relaxed);
+        envelope
     }
 
     fn lifecycle(&self) -> std::sync::MutexGuard<'_, Option<Lifecycle>> {
@@ -156,10 +221,10 @@ impl EventBus {
         event.params.seq() < floor.load(Ordering::SeqCst)
     }
 
-    /// Current number of active subscribers.
+    /// Current number of active subscribers, in-process and socket.
     #[must_use]
     pub fn subscriber_count(&self) -> usize {
-        self.inner.sender.receiver_count()
+        self.inner.sender.receiver_count() + self.inner.authority.receiver_count()
     }
 
     /// Assign the next per-topic `seq` to `event`, wrap it in its notification
@@ -175,18 +240,33 @@ impl EventBus {
                 }
                 _ => EventAudience::Everyone,
             };
-            return self.send(event, audience);
+            return self.send(event, audience, false);
         }
-        self.send(event, EventAudience::Everyone)
+        self.send(event, EventAudience::Everyone, false)
     }
 
-    fn send(&self, mut event: Event, audience: EventAudience) -> u64 {
-        let idx = topic_index(event.topic());
-        let seq = self.inner.seqs[idx].fetch_add(1, Ordering::Relaxed);
+    fn send(&self, mut event: Event, audience: EventAudience, lifecycle: bool) -> u64 {
+        let counter = &self.inner.seqs[topic_index(event.topic())];
+        // An authority-only frame takes no status `seq`, so every other view
+        // numbers its frames exactly as before; it is ordered by `authority_seq`.
+        let authority_only = audience == EventAudience::Authority;
+        let seq = if authority_only {
+            counter.load(Ordering::Relaxed)
+        } else {
+            counter.fetch_add(1, Ordering::Relaxed)
+        };
         event.set_seq(seq);
         let mut envelope = EventEnvelope::new(event);
         envelope.audience = audience;
-        let _ = self.inner.sender.send(Arc::new(envelope));
+        envelope.lifecycle = lifecycle;
+        if lifecycle {
+            envelope.authority_seq = self.inner.authority_seq.fetch_add(1, Ordering::Relaxed);
+        }
+        let envelope = Arc::new(envelope);
+        if !authority_only {
+            let _ = self.inner.sender.send(Arc::clone(&envelope));
+        }
+        let _ = self.inner.authority.send(envelope);
         seq
     }
 }

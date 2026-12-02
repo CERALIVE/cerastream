@@ -3,17 +3,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cerastream_core::config::Config;
+use cerastream_core::config::{AudioBackend, Config};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::messages::{
-    ChangeConfigParams, ConfigChangePhase, ReloadAudioConfig, ReloadConfigParams, StartParams,
-    StreamState,
+    ChangeConfigParams, ConfigChangePhase, ReloadAudioConfig, ReloadConfigParams, ReloadLive,
+    StartParams, StreamState,
 };
 use gst::prelude::*;
 use gstreamer as gst;
 
-use super::{set_audio_delay, set_audio_delay_signed, Engine, Session, AUDIO_DELAY_ELEMENT};
+use super::{set_audio_delay_signed, Engine, Session, AUDIO_DELAY_ELEMENT};
 
 #[path = "audio_delay/harness.rs"]
 mod harness;
@@ -61,6 +61,67 @@ async fn audio_delay_live_reload_moves_and_resets_without_replacing_pipeline() {
     }
 }
 
+/// A `live_only` reload of CeraUI's real settings payload: the signed delay reaches
+/// the live graph and the saved stream state, and `applied` names only what was
+/// applied. `srt` and `bitrate.balancer` are not live-reloadable and are left out.
+#[tokio::test]
+async fn a_live_only_reload_applies_the_signed_delay_and_reports_only_what_it_applied() {
+    let h = Harness::tail();
+    let engine = engine_for_pipeline(&h.pipeline, params("test", 0));
+    let legacy = super::start_attempt::LegacyStream::new().unwrap();
+    let id = legacy.id.clone();
+    engine.inner.lock().legacy_stream = Some(legacy);
+    let initial = engine.cfg.lock().audio.backend;
+    let other = match initial {
+        AudioBackend::Alsa => AudioBackend::Pipewire,
+        AudioBackend::Pipewire => AudioBackend::Alsa,
+    };
+    h.play();
+    h.wait_delay(0, Duration::from_secs(5));
+    h.drain();
+    let request: ReloadConfigParams = serde_json::from_value(serde_json::json!({
+        "live_only": true,
+        "stream_id": id,
+        "failover_rate_policy": "adapt",
+        "bitrate": {"min_bitrate": 500, "max_bitrate": 1000, "balancer": "adaptive"},
+        "srt": {"latency_ms": 2000},
+        "audio": {"backend": other, "delay_ms_signed": -120}
+    }))
+    .unwrap();
+    let result = engine.reload_config_impl(request).await.unwrap();
+    assert_eq!(result.live, Some(ReloadLive::Applied), "{result:?}");
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert_eq!(
+            *session.audio_delay_ms.lock(),
+            -120,
+            "the live stream's delay"
+        );
+        for saved in [
+            inner.current_params.as_ref(),
+            inner.intent.intended.as_ref(),
+        ] {
+            assert_eq!(saved.unwrap().audio.as_ref().unwrap().delay_ms, Some(-120));
+        }
+    }
+    h.wait_segment_delay(-120);
+    assert_eq!(
+        engine.inner.lock().session.as_ref().unwrap().pipeline,
+        h.pipeline
+    );
+    assert_eq!(engine.cfg.lock().audio.backend, other);
+    assert_eq!(
+        serde_json::to_value(&result.applied).unwrap(),
+        serde_json::json!({
+            "failover_rate_policy": "adapt",
+            "bitrate": {"min_bitrate": 500, "max_bitrate": 1000},
+            "audio": {"backend": other, "delay_ms_signed": -120}
+        })
+    );
+    h.assert_no_error();
+}
+
 #[test]
 fn audio_delay_muxed_packets_and_decoded_ticks_follow_signed_start() {
     let zero = capture(0, None);
@@ -100,7 +161,7 @@ fn audio_delay_embedded_start_and_live_use_the_same_running_time_shift() {
     h.play();
     h.wait_delay(300, Duration::from_secs(5));
     h.drain();
-    set_audio_delay(&h.pipeline, 800).unwrap();
+    set_audio_delay_signed(&h.pipeline, 800).unwrap();
     h.wait_segment_delay(800);
     h.assert_no_error();
 }

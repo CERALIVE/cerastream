@@ -10,7 +10,6 @@ async fn cancelled_reconnect_stays_held_until_stop_is_recorded_as_released() {
     });
     let (engine, server, mut operator, id, egress) =
         start_disconnected(connector.clone(), 0, &[0x47; 188]).await;
-    let mut reader = Peer::connect(&server).await;
 
     // Keep the session owned even after the dial observes cancellation.
     let (release, held) = oneshot::channel();
@@ -36,27 +35,21 @@ async fn cancelled_reconnect_stays_held_until_stop_is_recorded_as_released() {
         .await
         .expect("Stop did not cancel the in-flight reconnect");
     assert!(!engine.watchdog_healthy_at(during_dial));
-    let retiring = reader
-        .call("stop-settlement", json!({"attempt_id": id}))
-        .await;
-    assert_eq!(
-        retiring["result"],
-        json!({"attempt_id": id, "outcome": "retiring", "state": "stopping", "held": true}),
-        "{retiring}"
-    );
+    let retiring = authority_view(&server).await;
+    assert_eq!(retiring["state"], "stopping", "{retiring}");
+    assert_eq!(retiring["stream_id"], id, "{retiring}");
+    assert_eq!(retiring["vacant"], false, "held: {retiring}");
 
     release.send(()).unwrap();
     timeout(Duration::from_secs(5), engine.await_session_retirement())
         .await
         .expect("retirement did not settle after release");
-    let settled = reader
-        .call("stop-settlement", json!({"attempt_id": id}))
-        .await;
-    assert_eq!(
-        settled["result"],
-        json!({"attempt_id": id, "outcome": "released", "state": "idle", "held": false}),
-        "{settled}"
-    );
+    let settled = authority_view(&server).await;
+    assert_eq!(settled["state"], "idle", "{settled}");
+    assert_eq!(settled["vacant"], true, "released: {settled}");
+    assert_eq!(settled["last_end"]["stream_id"], id, "{settled}");
+    assert_eq!(settled["last_end"]["outcome"], "released", "{settled}");
+    assert_eq!(settled["last_end"]["cause"], "client", "{settled}");
     assert!(
         engine.watchdog_healthy_at(during_dial),
         "settled Idle can notify"

@@ -125,6 +125,21 @@ impl Peer {
     }
 }
 
+/// The engine's lifecycle facts right now, through a fresh authority snapshot.
+async fn authority_view(server: &Server) -> Value {
+    let mut peer = Peer::connect(server).await;
+    let reply = peer
+        .call(
+            "subscribe-events",
+            json!({"topics":["status"],"snapshot":true,"authority":true}),
+        )
+        .await;
+    assert_eq!(reply["result"]["subscribed"], json!(["status"]), "{reply}");
+    let snapshot = peer.next().await["params"].clone();
+    assert_eq!(snapshot["snapshot"], true, "{snapshot}");
+    snapshot
+}
+
 fn setup() -> (Arc<Engine>, LifecycleProbe, Server) {
     gstreamer::init().unwrap();
     let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));

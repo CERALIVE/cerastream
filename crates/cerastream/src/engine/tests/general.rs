@@ -2313,13 +2313,13 @@ fn audio_delay_sets_ts_offset_and_clamps_on_a_delay() {
         .expect("identity");
     pipeline.add(&a_delay).expect("add a_delay");
 
-    super::set_audio_delay(&pipeline, 120).expect("audio delay");
+    super::set_audio_delay_signed(&pipeline, 120).expect("audio delay");
     assert_eq!(a_delay.static_pad("src").unwrap().offset(), 120 * 1_000_000);
 
     let max = cerastream_ipc::constants::AUDIO_DELAY_MAX_MS;
     let clamped = super::clamp_audio_delay_ms(max + 5_000);
     assert_eq!(clamped, max);
-    super::set_audio_delay(&pipeline, clamped).expect("audio delay");
+    super::set_audio_delay_signed(&pipeline, i32::try_from(clamped).unwrap()).expect("audio delay");
     assert_eq!(
         a_delay.static_pad("src").unwrap().offset(),
         i64::from(max) * 1_000_000
@@ -2330,7 +2330,7 @@ fn audio_delay_sets_ts_offset_and_clamps_on_a_delay() {
 fn audio_delay_is_a_noop_without_a_delay_element() {
     gstreamer::init().expect("gst init");
     let pipeline = gstreamer::Pipeline::new();
-    super::set_audio_delay(&pipeline, 120).expect("absent delay is a no-op");
+    super::set_audio_delay_signed(&pipeline, 120).expect("absent delay is a no-op");
 }
 
 #[tokio::test]
@@ -2339,6 +2339,8 @@ async fn reload_config_clamps_audio_delay_in_applied() {
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     let res = engine
         .reload_config(ReloadConfigParams {
+            live_only: None,
+            stream_id: None,
             bitrate: None,
             srt: None,
             audio: Some(ReloadAudioConfig {
@@ -2364,6 +2366,8 @@ async fn reload_config_preserves_in_range_audio_delay() {
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     let res = engine
         .reload_config(ReloadConfigParams {
+            live_only: None,
+            stream_id: None,
             bitrate: None,
             srt: None,
             audio: Some(ReloadAudioConfig {
@@ -2390,6 +2394,8 @@ async fn reload_config_accepts_the_idle_meter_device_preference() {
     for wanted in [None, Some(Some("hw:CARD=usbaudio".to_string())), Some(None)] {
         let res = engine
             .reload_config(ReloadConfigParams {
+                live_only: None,
+                stream_id: None,
                 bitrate: None,
                 srt: None,
                 audio: Some(ReloadAudioConfig {
@@ -3428,6 +3434,8 @@ async fn set_bitrate_during_passthrough_is_typed_no_op() {
 async fn reload_config_bitrate_during_passthrough_is_typed_no_op() {
     let engine = started_passthrough_engine().await;
     let params = ReloadConfigParams {
+        live_only: None,
+        stream_id: None,
         bitrate: Some(cerastream_ipc::messages::ReloadBitrate {
             min_bitrate: None,
             max_bitrate: Some(5000),

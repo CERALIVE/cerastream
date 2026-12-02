@@ -35,6 +35,7 @@ use cerastream_ipc::events::{
     PreviewEncoderRealized, RetimeCounters, StopOutcome, StopSettlement, SuspensionKind,
     TransitionKind,
 };
+use cerastream_ipc::events::{AuthorityView, StopCause, StreamEnd};
 use cerastream_ipc::messages::{
     AppliedBitrate, AudioBackendWire, AudioBackendsCaps, AudioConfig, AudioInputConfig,
     AudioLaunch, AudioMixCaps, AudioMixState, AudioMixUpdate, AudioMode, BalancerAlgorithm,
@@ -53,6 +54,7 @@ use cerastream_ipc::messages::{
     SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough,
     VideoSourceCap,
 };
+use cerastream_ipc::messages::{ReloadLive, TargetedStopOutcome};
 use cerastream_ipc::mic_routes::{CheckMicRoutesParams, CheckMicRoutesResult, MicRouteOperation};
 use cerastream_ipc::protocol::{ErrorResponse, JsonRpcV2, Request, RequestId, Response};
 use cerastream_ipc::session_switch::{
@@ -60,9 +62,6 @@ use cerastream_ipc::session_switch::{
 };
 use cerastream_ipc::start_attempt::{
     AttemptStartResult, CancelStart, PrepareStartResult, StartRequest,
-};
-use cerastream_ipc::stop_settlement::{
-    StopSettlementOutcome, StopSettlementParams, StopSettlementResult,
 };
 
 fn fixtures_dir() -> PathBuf {
@@ -72,7 +71,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn additive_schema_keeps_the_protocol_major() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.29.0");
+    assert_eq!(SCHEMA_VERSION, "0.30.0");
 }
 
 struct Emitter {
@@ -307,6 +306,10 @@ fn emit_events(e: &mut Emitter) {
     e.event(
         EventTopic::Status,
         &EventEnvelope::new(Event::Status {
+            stream_id: None,
+            vacant: None,
+            stop_cause: None,
+            last_end: None,
             seq: 1,
             state: StreamState::Streaming,
             streaming: true,
@@ -516,6 +519,10 @@ fn emit_capture_statuses(e: &mut Emitter) {
             name,
             json!({ "group": "event", "topic": "status" }),
             &EventEnvelope::new(Event::Status {
+                stream_id: None,
+                vacant: None,
+                stop_cause: None,
+                last_end: None,
                 seq: 10,
                 state: StreamState::Streaming,
                 streaming: true,
@@ -592,18 +599,24 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     e.method_params(
         "stop",
         &StopParams {
+            attempt_id: None,
+            cause: None,
             reason: Some("user requested".into()),
         },
     );
     e.method_result(
         "stop",
         &StopResult {
+            attempt_id: None,
+            outcome: None,
             state: StreamState::Idle,
         },
     );
 
     // ---- 3. reload-config ----
     let reload = ReloadConfigParams {
+        live_only: None,
+        stream_id: None,
         bitrate: Some(ReloadBitrate {
             min_bitrate: None,
             max_bitrate: Some(8000),
@@ -623,6 +636,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     e.method_result(
         "reload-config",
         &ReloadConfigResult {
+            live: None,
             applied: reload.clone(),
             bitrate_control: Some(BitrateControl::Encoder),
             reason: None,
@@ -725,32 +739,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     );
 
     // ---- 7. subscribe-events ----
-    e.method_params(
-        "subscribe-events",
-        &SubscribeEventsParams {
-            topics: Some(vec![EventTopic::Status, EventTopic::Error]),
-            snapshot: None,
-        },
-    );
-    e.emit(
-        "method.subscribe-events.params-snapshot",
-        json!({ "group": "method-params", "method": "subscribe-events" }),
-        &SubscribeEventsParams {
-            topics: Some(vec![EventTopic::Status]),
-            snapshot: Some(true),
-        },
-    );
-    e.emit(
-        "event.status-snapshot",
-        json!({ "group": "event", "topic": "status" }),
-        &EventEnvelope::new(Event::status(StreamState::Idle, false, None).as_snapshot()),
-    );
-    e.method_result(
-        "subscribe-events",
-        &SubscribeEventsResult {
-            subscribed: vec![EventTopic::Status, EventTopic::Error],
-        },
-    );
+    emit_subscribe_events(&mut e);
 
     // ---- 8. preview-session ----
     e.method_params(
@@ -885,7 +874,38 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_mic_routes(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 79, "fixture corpus count drifted");
+    assert_eq!(count, 87, "fixture corpus count drifted");
+}
+
+fn emit_subscribe_events(e: &mut Emitter) {
+    e.method_params(
+        "subscribe-events",
+        &SubscribeEventsParams {
+            authority: None,
+            topics: Some(vec![EventTopic::Status, EventTopic::Error]),
+            snapshot: None,
+        },
+    );
+    e.emit(
+        "method.subscribe-events.params-snapshot",
+        json!({ "group": "method-params", "method": "subscribe-events" }),
+        &SubscribeEventsParams {
+            authority: None,
+            topics: Some(vec![EventTopic::Status]),
+            snapshot: Some(true),
+        },
+    );
+    e.emit(
+        "event.status-snapshot",
+        json!({ "group": "event", "topic": "status" }),
+        &EventEnvelope::new(Event::status(StreamState::Idle, false, None).as_snapshot()),
+    );
+    e.method_result(
+        "subscribe-events",
+        &SubscribeEventsResult {
+            subscribed: vec![EventTopic::Status, EventTopic::Error],
+        },
+    );
 }
 
 fn emit_mic_routes(e: &mut Emitter) {
@@ -937,29 +957,146 @@ fn emit_attempt_methods(e: &mut Emitter) {
     let cancel = CancelStart { attempt_id: id };
     e.method_params("cancel-start", &cancel);
     e.method_result("cancel-start", &cancel);
-    e.method_params(
-        "stop-settlement",
-        &StopSettlementParams {
-            attempt_id: cancel.attempt_id.clone(),
+    // ---- lifecycle-authority ----
+    e.emit(
+        "stop.targeted-params",
+        json!({"group": "method-params", "method": "stop"}),
+        &StopParams {
+            reason: None,
+            attempt_id: Some(cancel.attempt_id.clone()),
+            cause: Some(StopCause::Operator),
         },
     );
-    use StopSettlementOutcome::{Held, Quarantined, Released, Retiring, Unknown};
-    for (name, outcome, state, held) in [
-        ("held", Held, StreamState::Streaming, true),
-        ("retiring", Retiring, StreamState::Idle, true),
-        ("released", Released, StreamState::Streaming, true),
-        ("quarantined", Quarantined, StreamState::Stopping, true),
-        ("unknown", Unknown, StreamState::Idle, false),
+    use TargetedStopOutcome::{NotStarted, NotTarget, Quarantined, Released, Retiring};
+    for (name, outcome, state) in [
+        ("released", Released, StreamState::Idle),
+        ("retiring", Retiring, StreamState::Stopping),
+        ("quarantined", Quarantined, StreamState::Stopping),
+        ("not-started", NotStarted, StreamState::Idle),
+        ("not-target", NotTarget, StreamState::Streaming),
     ] {
         e.emit(
-            &format!("stop-settlement.{name}-result"),
-            json!({"group": "method-result", "method": "stop-settlement"}),
-            &StopSettlementResult {
-                attempt_id: cancel.attempt_id.clone(),
-                outcome,
+            &format!("stop.targeted-{name}-result"),
+            json!({"group": "method-result", "method": "stop"}),
+            &StopResult {
                 state,
-                held,
+                attempt_id: Some(cancel.attempt_id.clone()),
+                outcome: Some(outcome),
             },
+        );
+    }
+    e.emit(
+        "method.subscribe-events.params-authority",
+        json!({"group": "method-params", "method": "subscribe-events"}),
+        &SubscribeEventsParams {
+            topics: Some(vec![EventTopic::Status]),
+            snapshot: Some(true),
+            authority: Some(true),
+        },
+    );
+    let live_only = ReloadConfigParams {
+        live_only: Some(true),
+        stream_id: Some(cancel.attempt_id.clone()),
+        bitrate: Some(ReloadBitrate {
+            min_bitrate: Some(500),
+            max_bitrate: Some(4000),
+            balancer: None,
+        }),
+        audio: Some(ReloadAudioConfig {
+            backend: Some(AudioBackendWire::Alsa),
+            delay_ms: None,
+            delay_ms_signed: None,
+            meter_device: None,
+        }),
+        ..ReloadConfigParams::default()
+    };
+    e.emit(
+        "reload-config.live-only-params",
+        json!({"group": "method-params", "method": "reload-config"}),
+        &live_only,
+    );
+    let backend_only = ReloadConfigParams {
+        audio: live_only.audio.clone(),
+        ..ReloadConfigParams::default()
+    };
+    for (name, live, applied, control, applies) in [
+        (
+            "applied",
+            ReloadLive::Applied,
+            ReloadConfigParams {
+                live_only: None,
+                stream_id: None,
+                ..live_only.clone()
+            },
+            Some(BitrateControl::Encoder),
+            Some(ReloadApplies::NextSession),
+        ),
+        (
+            "next-only",
+            ReloadLive::NextOnly,
+            backend_only,
+            None,
+            Some(ReloadApplies::NextSession),
+        ),
+        (
+            "not-live",
+            ReloadLive::NotLive,
+            ReloadConfigParams::default(),
+            None,
+            None,
+        ),
+    ] {
+        e.emit(
+            &format!("reload-config.live-{name}-result"),
+            json!({"group": "method-result", "method": "reload-config"}),
+            &ReloadConfigResult {
+                live: Some(live),
+                applied,
+                bitrate_control: control,
+                reason: None,
+                applies,
+            },
+        );
+    }
+    let live = AuthorityView {
+        stream_id: Some(cancel.attempt_id.clone()),
+        vacant: false,
+        stop_cause: Some(StopCause::Operator),
+        last_end: None,
+    };
+    let ended = AuthorityView {
+        stream_id: None,
+        vacant: true,
+        stop_cause: None,
+        last_end: Some(StreamEnd {
+            stream_id: cancel.attempt_id.clone(),
+            outcome: StopOutcome::Released,
+            cause: StopCause::Operator,
+            live_ms: 61_000,
+        }),
+    };
+    for (name, status) in [
+        (
+            "event.status-authority-live",
+            Event::status(StreamState::Stopping, false, None)
+                .with_attempt(Some(cancel.attempt_id.clone()))
+                .with_authority(&live),
+        ),
+        (
+            "event.status-authority-ended",
+            Event::status(StreamState::Idle, false, None).with_authority(&ended),
+        ),
+        (
+            "event.status-authority-snapshot",
+            Event::status(StreamState::Idle, false, None)
+                .with_authority(&ended)
+                .as_snapshot(),
+        ),
+    ] {
+        e.emit(
+            name,
+            json!({"group": "event", "topic": "status"}),
+            &EventEnvelope::new(status),
         );
     }
     e.emit(

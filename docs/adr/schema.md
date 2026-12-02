@@ -1421,44 +1421,78 @@ edge can be delivered before the RPC response, so correlate by attempt and the
 subscriber's socket epoch and status sequence. Neither the protocol major nor
 subscription modes change.
 
-#### Settlement query (0.29.0)
+#### Process identity (0.29.0)
 
 `hello` adds optional `instance_id`, a UUID v4 fixed for the engine process.
 Compare it across physical connections to distinguish a reconnect from an
 engine restart. It says nothing about whether the device is idle or released.
 Older Hello replies omit it; the protocol remains `cerastream-ipc/1`.
 
-Gate `stop-settlement` on the running engine's `get-capabilities.features`
-token `stop-settlement`. On any handshaked connection, send
-`{attempt_id}` (a Start attempt UUID v4). The reply is
-`{attempt_id, outcome, state, held}`, echoing that ID and reporting the
-current Start fence and lifecycle independently of the historical outcome.
+#### Lifecycle authority (0.30.0)
 
-| `outcome` | Meaning for the requested attempt |
+Gate on the `get-capabilities.features` token `lifecycle-authority`. It is
+additive within `cerastream-ipc/1`. A client that sends none of the new
+parameters gets today's replies and frames (lifecycle edges gain the optional
+fields below, which strict readers strip) and no extra frame. The unreleased
+0.29.0 `stop-settlement` query is removed; `status.stop_settlement` is unchanged.
+
+Every lifecycle `status` edge and every snapshot carries four engine facts:
+
+| Field | Meaning |
 | --- | --- |
-| `held` | The attempt is the current Start owner. |
-| `retiring` | The retained release is still outstanding. |
-| `quarantined` | The release failed. A native failure keeps the fence in place. |
-| `released` | The retained release was reaped successfully. |
-| `unknown` | No current owner, retained owner, or recorded release matches. |
+| `stream_id` | The identity the frame describes: the current owner, else the legacy identity, else the retained owner. |
+| `vacant` | `true` only when nothing owns the program: Idle, no session, no retained slot (including an idle audio reload), no Start owner or legacy identity, and no config change in flight. |
+| `stop_cause` | The cause recorded for the current stream: `operator`, `reconfigure`, `client` or `engine`. The first recorded cause wins, and it is fixed when the end is recorded. |
+| `last_end` | `{stream_id, outcome, cause, live_ms}` for the latest end; `outcome` is `released` or `quarantined`, `live_ms` counts from commit (`0` if it never went live). It stays until the next identity is created. |
 
-`held` is true exactly when Start's vacancy check would refuse: a program
-session exists, a retirement slot exists (including idle audio reload), or
-the lifecycle is not Idle. Attempt A can be `released` while a later B holds
-the fence, and a failed transition can project `idle` with the fence still
-held. For a pending Stop on the same process, require `released` and
-`held: false`. After a verified process replacement, require `held: false`;
-`unknown` there is expected for the old ID. This is a point-in-time
-observation, not an admission reservation or proof of device-wide vacancy.
+Every Start creates an identity: a scoped Start uses its prepared attempt ID, a
+legacy `start` gets an engine UUID, seen as `stream_id` (its reply is unchanged).
+A `change-config` rebuild keeps it. An end nobody asked for records `engine`; an
+untargeted `stop` records `client` on the stream it ends, including one that
+started while that Stop waited. A terminal rebuild or transition keeps the
+identity until its audio restore has settled.
 
-The query reads a single snapshot under the engine state mutex; it does not
-take the lifecycle serialization lock, reap, or publish events. Use a
-separate connection while a lifecycle RPC is outstanding: a single connection
-still processes one request at a time. The last 16 reaped terminal outcomes are
-kept in process memory, independent of the current status projection. An
-evicted or never-seen attempt may return `unknown`, which is not release
-confirmation. A restart clears the history. The query neither changes Stop
-semantics nor replaces the existing optional receipt for clients that use it.
+`subscribe-events` accepts `authority: true`, valid only with `snapshot: true`
+on a subscription that includes `status`. That subscriber gets the snapshot,
+then only lifecycle `status` frames, including frames whose only change is one
+of the four facts (other subscribers never receive those, and their status
+`seq` numbering is unchanged). It numbers its status frames in their own
+strictly increasing order, starting above its snapshot's watermark; do not
+compare them with another mode's. Its other topics are unchanged. After it lags
+behind the event ring, the server writes it a fresh snapshot and skips older
+status frames. Other subscriptions read today's ring, which never holds an
+authority-only frame, so their delivery under lag is unchanged. A socket's first
+status subscription fixes both `snapshot` and `authority`; changing either
+needs a new connection.
+
+`stop` accepts `attempt_id` and `cause`. Without `attempt_id` it is today's
+device-wide Stop. With one, the engine matches the identity before any effect
+and replies `{state, attempt_id, outcome}`:
+
+| `outcome` | Meaning |
+| --- | --- |
+| `not_started` | A prepared ID that never started; its reservation is removed. |
+| `released` | The identity ended and its resources were released. |
+| `retiring` | Its retained release is outstanding, or a Stop for it is already in progress. |
+| `quarantined` | Its release failed; the Start fence stays. |
+| `not_target` | Nothing matches; nothing changed. |
+
+A repeated Stop for the same identity replies at once with its current outcome
+and no further effect.
+
+`reload-config` accepts `live_only: true` with a required `stream_id`. A flagged
+request never installs an idle reload and never waits for the lifecycle lock.
+It answers `live`:
+
+| `live` | Meaning |
+| --- | --- |
+| `applied` | The live session belongs to `stream_id`; every field was validated, then all were applied, the next-stream audio backend included. A signed `delay_ms_signed` wins over `delay_ms`. `srt` and `bitrate.balancer` are not live-reloadable: they are not applied and `applied` leaves them out. On a passthrough graph the bitrate bounds are not applied either: `applied` leaves them out and the reply keeps `bitrate_control: "source-fixed"` with `reason: "passthrough"` (an unflagged reply still echoes them). |
+| `next_only` | No live session, but `stream_id` still owns the engine (Start, rebuild or retained slot) and the request carried `audio.backend`; only that preference was saved. |
+| `not_live` | Anything else; nothing was written. |
+
+Unflagged `reload-config` is unchanged. A Stop or failed Start that restores the
+saved audio backend rechecks the preference after each restore, so a
+`next_only` write during the restore is restored too.
 
 ### 0.26.0 — current lifecycle snapshot
 
@@ -1477,7 +1511,8 @@ Stopping; Idle and unscoped snapshots omit `attempt_id`. A graph replacement
 does not report a temporary Idle while the same logical stream is recovering.
 The snapshot contains no media telemetry; absent encode, buffering or other
 telemetry stays unknown. It is not a reservation or proof of advancing frames;
-only `stop_settlement` is a correlated Stop release or quarantine receipt.
+only `stop_settlement` (or, with `lifecycle-authority`, `last_end`) is a
+correlated Stop release or quarantine receipt.
 Without support or a received snapshot, missing
 status is unknown, not Idle.
 
@@ -1853,7 +1888,8 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 | Version | Change |
 |---------|--------|
 | `0.28.0` (unreleased) | Scoped ordinary Stop pending error and optional terminal `status.stop_settlement` receipt. |
-| `0.29.0` (unreleased) | Optional process identity in `hello` and the capability-gated `stop-settlement` query. |
+| `0.29.0` (unreleased) | Optional process identity in `hello`. |
+| `0.30.0` (unreleased) | `lifecycle-authority`: identity, vacancy, cause and end on lifecycle frames; authority subscription; targeted `stop`; `reload-config` `live_only`. Removes the unreleased `stop-settlement` query. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
 | `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |

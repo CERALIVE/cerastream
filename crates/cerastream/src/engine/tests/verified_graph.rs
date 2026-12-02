@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use tokio::sync::{oneshot, Notify};
 
 #[derive(Default)]
-struct Output(Notify);
+pub(super) struct Output(Notify);
 
 impl Transport for Output {
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
@@ -24,7 +24,7 @@ impl Transport for Output {
     fn stop(&self) {}
 }
 
-fn test_engine(fixture: &Fixture, backend: AudioBackend) -> (Engine, Arc<Output>) {
+pub(super) fn test_engine(fixture: &Fixture, backend: AudioBackend) -> (Engine, Arc<Output>) {
     gst::init().unwrap();
     let mut engine = fixture.routed_engine(backend);
     let output = Arc::new(Output::default());
@@ -32,14 +32,14 @@ fn test_engine(fixture: &Fixture, backend: AudioBackend) -> (Engine, Arc<Output>
     (engine, output)
 }
 
-fn tone() -> gst::Element {
+pub(super) fn tone() -> gst::Element {
     gst::ElementFactory::make("audiotestsrc")
         .property("is-live", true)
         .build()
         .unwrap()
 }
 
-async fn launch(peer: &mut Peer, audio: Value, proof: &str) -> Value {
+pub(super) async fn launch(peer: &mut Peer, audio: Value, proof: &str) -> Value {
     launch_proofs(peer, audio, &[proof]).await
 }
 
@@ -54,7 +54,7 @@ async fn launch_proofs(peer: &mut Peer, audio: Value, proofs: &[&str]) -> Value 
     peer.call("start-verified", args).await
 }
 
-fn started(value: &Value) {
+pub(super) fn started(value: &Value) {
     assert_eq!(value["result"]["state"], "streaming", "{value}");
 }
 

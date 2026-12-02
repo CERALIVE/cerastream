@@ -57,6 +57,8 @@ pub enum Dispatch {
         result: Value,
         topics: Vec<EventTopic>,
         status_snapshot: bool,
+        /// Only lifecycle status frames, resynced after any loss.
+        authority: bool,
     },
 }
 
@@ -139,6 +141,9 @@ fn validate_start_params(p: &StartParams) -> Result<(), DispatchError> {
 /// only against the bounds the live session is under, which this layer cannot
 /// see — the engine resolves and rejects that pair before it mutates anything.
 fn validate_reload_config(p: &ReloadConfigParams) -> Result<(), DispatchError> {
+    if p.live_only == Some(true) && p.stream_id.is_none() {
+        return Err(invalid_params("live_only requires stream_id"));
+    }
     if let Some(delay) = p.audio.as_ref().and_then(|a| a.delay_ms) {
         let max = crate::constants::AUDIO_DELAY_MAX_MS;
         if delay > max {
@@ -317,12 +322,6 @@ pub(crate) async fn handle_connected_method(
             let result = engine
                 .cancel_start(required(params)?)
                 .await
-                .map_err(engine_fail)?;
-            to_value(result).map(Dispatch::Reply)
-        }
-        "stop-settlement" => {
-            let result = engine
-                .stop_settlement(required(params)?)
                 .map_err(engine_fail)?;
             to_value(result).map(Dispatch::Reply)
         }
@@ -565,10 +564,17 @@ fn handle_subscribe(params: Option<Value>) -> Result<Dispatch, DispatchError> {
         subscribed: topics.clone(),
     })?;
     let status_snapshot = p.snapshot == Some(true) && topics.contains(&EventTopic::Status);
+    let authority = p.authority == Some(true);
+    if authority && !status_snapshot {
+        return Err(invalid_params(
+            "authority requires snapshot on a status subscription",
+        ));
+    }
     Ok(Dispatch::Subscribe {
         result,
         topics,
         status_snapshot,
+        authority,
     })
 }
 
@@ -607,6 +613,8 @@ mod tests {
         async fn stop(&self, _p: Option<StopParams>) -> Result<StopResult, EngineError> {
             self.stops.fetch_add(1, Ordering::SeqCst);
             Ok(StopResult {
+                attempt_id: None,
+                outcome: None,
                 state: StreamState::Idle,
             })
         }
@@ -615,6 +623,7 @@ mod tests {
             p: ReloadConfigParams,
         ) -> Result<ReloadConfigResult, EngineError> {
             Ok(ReloadConfigResult {
+                live: None,
                 applied: p,
                 bitrate_control: None,
                 reason: None,

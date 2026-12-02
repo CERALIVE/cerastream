@@ -17,7 +17,7 @@ use cerastream_bitrate::BalancerRunner;
 use cerastream_core::graph::VideoCodec;
 use cerastream_hal::{platform::Slot, Codec};
 use cerastream_ipc::error::{CaptureCause, EngineError};
-use cerastream_ipc::events::Event;
+use cerastream_ipc::events::{Event, StopCause};
 use cerastream_ipc::messages::{
     BalancerAlgorithm, StartParams, StartResult, StopParams, StopResult, StreamState,
 };
@@ -36,6 +36,7 @@ use super::mic_routes::BoundAudio;
 use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
 use super::preview_leg::CaptureLeaseError;
 use super::start_attempt::AttemptOwner;
+
 use super::{teardown_off_worker, Engine, Inner, Session};
 
 pub(super) fn preview_lease_error(error: CaptureLeaseError) -> EngineError {
@@ -142,9 +143,10 @@ impl Engine {
             }
         }
         self.validate_start_config(&params, StartOrigin::Operator, None)?;
-        self.lifecycle_jobs
+        let created = self
+            .lifecycle_jobs
             .while_open(|| self.claim_start(&params, StartOrigin::Operator))?;
-        self.launch_graph(params, StartOrigin::Operator, None, None)
+        self.launch_graph(params, StartOrigin::Operator, None, None, created)
             .await
     }
 
@@ -190,13 +192,16 @@ impl Engine {
             inner.check_vacant()?;
             let owner = AttemptOwner::new(id, connection);
             inner.attempt_owner = Some(Arc::clone(&owner));
+            // A new identity clears the previous stream's end.
+            inner.last_end = None;
             inner.state = StreamState::Starting;
             self.publish_lifecycle(
+                &inner,
                 Event::status(StreamState::Starting, false, None).with_attempt(inner.attempt_id()),
             );
             Ok(owner)
         })?;
-        self.launch_graph(params, StartOrigin::Operator, Some(owner), binding)
+        self.launch_graph(params, StartOrigin::Operator, Some(owner), binding, false)
             .await
     }
 
@@ -211,21 +216,32 @@ impl Engine {
         binding: Option<Arc<BoundAudio>>,
     ) -> Result<StartResult, EngineError> {
         self.validate_start_config(&params, origin, binding.as_deref())?;
-        self.claim_start(&params, origin)?;
-        self.launch_graph(params, origin, None, binding).await
+        let created = self.claim_start(&params, origin)?;
+        self.launch_graph(params, origin, None, binding, created)
+            .await
     }
 
-    fn claim_start(&self, params: &StartParams, origin: StartOrigin) -> Result<(), EngineError> {
+    /// Returns whether this claim created a legacy identity: an operator Start with
+    /// no owner and no identity yet. A rebuild keeps the identity it already has.
+    fn claim_start(&self, params: &StartParams, origin: StartOrigin) -> Result<bool, EngineError> {
         let mut inner = self.inner.lock();
         inner.check_vacant()?;
         self.validate_start_encoder(params)?;
+        let created = origin == StartOrigin::Operator
+            && inner.attempt_owner.is_none()
+            && inner.legacy_stream.is_none();
+        if created {
+            inner.legacy_stream = Some(super::start_attempt::LegacyStream::new()?);
+            inner.last_end = None;
+        }
         inner.state = StreamState::Starting;
         if origin == StartOrigin::Operator {
             self.publish_lifecycle(
+                &inner,
                 Event::status(StreamState::Starting, false, None).with_attempt(inner.attempt_id()),
             );
         }
-        Ok(())
+        Ok(created)
     }
 
     fn validate_start_config(
@@ -275,6 +291,7 @@ impl Engine {
         origin: StartOrigin,
         initial: Option<Arc<AttemptOwner>>,
         binding: Option<Arc<BoundAudio>>,
+        created_legacy: bool,
     ) -> Result<StartResult, EngineError> {
         let attempt_id = self.inner.lock().attempt_id();
         let cancelled = || {
@@ -298,20 +315,20 @@ impl Engine {
                 // preference. Idle reloads wait for the lifecycle owner.
                 inner.state = StreamState::Idle;
             }
-            if origin == StartOrigin::Operator {
-                if let Err(restore) = engine.restore_persisted_audio_backend() {
-                    cerastream_core::jlog!(
-                        Error,
-                        "audio backend restore after failed start: {restore}"
-                    );
-                }
-            }
-            let mut inner = engine.inner.lock();
+            let mut inner = if origin == StartOrigin::Operator {
+                engine.restore_until_stable("after failed start")
+            } else {
+                engine.inner.lock()
+            };
             if initial.is_some() {
                 inner.finish_attempt();
             }
+            // A launch whose claim created the legacy identity ends it on every error.
+            if created_legacy {
+                inner.finish_legacy();
+            }
             if origin == StartOrigin::Operator && (attempt_id.is_none() || initial.is_some()) {
-                engine.publish_lifecycle(Event::status(StreamState::Idle, false, None));
+                engine.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
             }
             err
         };
@@ -525,8 +542,12 @@ impl Engine {
             inner.current_params = Some(params.clone());
             if let Some(owner) = initial.as_ref() {
                 owner.committed.store(true, Ordering::Relaxed);
+                owner.mark_committed();
             }
-            self.publish_lifecycle(status);
+            if let Some(legacy) = inner.legacy_stream.as_mut() {
+                legacy.mark_committed();
+            }
+            self.publish_lifecycle(&inner, status);
         }
         // The committed params are a CANDIDATE, not yet a rollback target: they
         // become known-good only once the run loop sees this session satisfy the
@@ -575,15 +596,37 @@ impl Engine {
     }
     pub(crate) async fn stop_impl(
         &self,
-        _params: Option<StopParams>,
+        params: Option<StopParams>,
     ) -> Result<StopResult, EngineError> {
+        match params {
+            Some(StopParams {
+                attempt_id: Some(target),
+                cause,
+                ..
+            }) => {
+                self.stop_targeted(target, cause.unwrap_or(StopCause::Client))
+                    .await
+            }
+            _ => self.stop_untargeted().await,
+        }
+    }
+
+    async fn stop_untargeted(&self) -> Result<StopResult, EngineError> {
         {
+            #[cfg(test)]
+            let witness = self.stop_lock_entry_for_test();
             let mut inner = self.inner.lock();
+            #[cfg(test)]
+            if let Some(witness) = witness {
+                witness.report(self, &inner);
+            }
             inner.intent.clear_transaction();
             inner.intent.projection_diverged = false;
             if let Some(cancel) = &inner.transition_cancel {
                 cancel.store(true, Ordering::SeqCst);
             }
+            inner.record_untargeted_stop();
+            self.publish_authority(&inner);
         }
         // Serialize against an in-flight start() for this whole call so we never
         // no-op on the transient Starting/session:None state and orphan the late
@@ -592,7 +635,11 @@ impl Engine {
         // behind it and resolves within the declared worst-case bound.
         let _lifecycle = self.lifecycle.lock().await;
         let (owner, active) = {
-            let inner = self.inner.lock();
+            // Name the stream this Stop actually ends: one may have claimed the
+            // engine while it waited. The first recorded cause still wins.
+            let mut inner = self.inner.lock();
+            inner.record_untargeted_stop();
+            self.publish_authority(&inner);
             match inner.attempt_owner.as_ref() {
                 Some(owner) => (Some(Arc::clone(owner)), true),
                 None => (
@@ -610,9 +657,7 @@ impl Engine {
                 self.retire_scoped_stream();
             }
             self.settle_scoped_stop(&owner, active).await?;
-            return Ok(StopResult {
-                state: StreamState::Idle,
-            });
+            return Ok(StopResult::idle());
         }
         self.stop_locked().await
     }
@@ -624,7 +669,7 @@ impl Engine {
         self.install_retirement(&mut inner, session, finish);
         if finish {
             inner.finish_attempt();
-            self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
+            self.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
         }
     }
 
@@ -641,7 +686,7 @@ impl Engine {
         self.install_capture_retirement(&mut inner, release, terminal);
         if finish {
             inner.finish_attempt();
-            self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
+            self.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
         }
     }
 
@@ -654,6 +699,7 @@ impl Engine {
             if inner.session.is_some() {
                 inner.state = StreamState::Stopping;
                 self.publish_lifecycle(
+                    &inner,
                     Event::status(StreamState::Stopping, false, None)
                         .with_attempt(inner.attempt_id()),
                 );
@@ -677,7 +723,9 @@ impl Engine {
             inner.state = state;
             inner.finish_attempt();
             if state == StreamState::Idle {
-                self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
+                self.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
+            } else {
+                self.publish_authority(&inner);
             }
         }
         self.known_good.lock().forget_candidate();
@@ -698,19 +746,17 @@ impl Engine {
             self.teardown_bounded(deadline).await.map_err(|_| {
                 EngineError::Internal("verified microphone release unconfirmed".into())
             })?;
-            return Ok(StopResult {
-                state: StreamState::Idle,
-            });
+            return Ok(StopResult::idle());
         }
         {
             let mut inner = self.inner.lock();
             if inner.session.is_none() {
-                return Ok(StopResult {
-                    state: StreamState::Idle,
-                });
+                inner.finish_legacy();
+                self.publish_authority(&inner);
+                return Ok(StopResult::idle());
             }
             inner.state = StreamState::Stopping;
-            self.publish_lifecycle(Event::status(StreamState::Stopping, false, None));
+            self.publish_lifecycle(&inner, Event::status(StreamState::Stopping, false, None));
         }
         // Take the session OUT from under the lock before tearing it down:
         // teardown blocks on thread joins and a GStreamer NULL transition
@@ -731,21 +777,38 @@ impl Engine {
             teardown_off_worker(session).await;
         }
         self.audio_meter_stream_released();
-        if let Err(error) = self.restore_persisted_audio_backend() {
-            cerastream_core::jlog!(Error, "audio backend restore after stop: {error}");
-        }
         // Drop the now-dead program preview leg and leave session mode: the teardown
         // has run, so re-arm the idle preview pipeline if a consumer is still
-        // connected (Todo 58). The desired-active flag survives the transition.
+        // connected (Todo 58). The desired-active flag survives the transition. It
+        // runs before the restore so no native work follows the final comparison.
         self.preview_leg.leave_session();
-        {
-            let mut inner = self.inner.lock();
-            inner.state = StreamState::Idle;
-            self.publish_lifecycle(Event::status(StreamState::Idle, false, None));
+        let mut inner = self.restore_until_stable("after stop");
+        inner.state = StreamState::Idle;
+        inner.finish_legacy();
+        self.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
+        Ok(StopResult::idle())
+    }
+
+    /// Restore the saved audio backend without `inner` (the restore takes the
+    /// monitor, registry and meter locks), then confirm it under `inner`; a preference saved meanwhile (a `next_only` reload) is
+    /// restored too. The caller ends the stream under the returned guard, so a
+    /// later save finds no identity.
+    fn restore_until_stable(&self, context: &str) -> parking_lot::MutexGuard<'_, Inner> {
+        let mut restored = self.cfg.lock().audio.backend;
+        loop {
+            if let Err(error) = self.apply_audio_backend(restored) {
+                cerastream_core::jlog!(Error, "audio backend restore {context}: {error}");
+            }
+            #[cfg(test)]
+            self.restore_pass_for_test();
+            let inner = self.inner.lock();
+            let current = self.cfg.lock().audio.backend;
+            if current == restored {
+                return inner;
+            }
+            drop(inner);
+            restored = current;
         }
-        Ok(StopResult {
-            state: StreamState::Idle,
-        })
     }
 
     /// Start the per-session control threads. The BUS watch (error propagation +
@@ -835,5 +898,48 @@ impl Engine {
             ctx: self.egress_ctx(),
         };
         session.egress_thread = Some(thread::spawn(move || egress_loop(worker)));
+    }
+}
+
+/// Test seam: Stop signals its lock entry, then reports the saved backend and
+/// the live bitrate ceiling it found once it held `inner`, before any change.
+#[cfg(test)]
+pub(super) struct StopLockWitness {
+    pub(super) entering: std::sync::mpsc::Sender<()>,
+    pub(super) found: std::sync::mpsc::Sender<(cerastream_core::config::AudioBackend, Option<u32>)>,
+}
+
+#[cfg(test)]
+impl StopLockWitness {
+    fn report(self, engine: &Engine, inner: &Inner) {
+        let ceiling = inner.session.as_ref().map(|s| s.bounds.get().max_kbps);
+        let backend = engine.cfg.lock().audio.backend;
+        self.found.send((backend, ceiling)).expect("stop witness");
+    }
+}
+
+#[cfg(test)]
+impl Engine {
+    /// Count one one-shot restore pass.
+    fn restore_pass_for_test(&self) {
+        self.restore_passes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Signal an armed witness that this Stop is about to take `inner`.
+    fn stop_lock_entry_for_test(&self) -> Option<StopLockWitness> {
+        let witness = self.stop_lock_witness.lock().take()?;
+        witness.entering.send(()).expect("stop witness");
+        Some(witness)
+    }
+
+    /// Publish `frames` lifecycle frames of the current state, as fast as possible.
+    pub(crate) fn flood_lifecycle_for_test(&self, frames: usize) {
+        let inner = self.inner.lock();
+        for _ in 0..frames {
+            self.publish_lifecycle(
+                &inner,
+                Event::status(inner.state, inner.state == StreamState::Streaming, None),
+            );
+        }
     }
 }

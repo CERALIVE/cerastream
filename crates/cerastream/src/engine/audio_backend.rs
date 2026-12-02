@@ -193,11 +193,6 @@ impl super::Engine {
         Ok(backend)
     }
 
-    pub(crate) fn restore_persisted_audio_backend(&self) -> Result<(), EngineError> {
-        let backend = self.cfg.lock().audio.backend;
-        self.apply_audio_backend(backend)
-    }
-
     pub(crate) fn apply_audio_backend(&self, backend: AudioBackend) -> Result<(), EngineError> {
         apply_audio_backend(&self.audio_monitor, &self.audio_meter, backend)
     }

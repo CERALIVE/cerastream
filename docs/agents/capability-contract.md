@@ -27,6 +27,15 @@ the engine's own `features` array, not on the package version, the schema
 version alone, or an RPC error. Installing the bindings does not update the
 engine. See [the wire contract](../adr/schema.md), schema 0.27.0.
 
+**Lifecycle authority (schema 0.30.0) [EXISTS; host tests only].** Require the
+running engine's `LIFECYCLE_AUTHORITY_FEATURE` (`lifecycle-authority`) before
+sending `subscribe-events` `authority`, a targeted `stop` or `reload-config`
+`live_only`. Lifecycle frames then carry the engine's `stream_id`, `vacant`,
+`stop_cause` and `last_end`; a targeted Stop matches its identity before any
+effect, and a flagged reload writes nothing for another stream. Without those
+parameters every reply and frame is unchanged. See
+[the wire contract](../adr/schema.md#lifecycle-authority-0300).
+
 **Current lifecycle snapshot (schema 0.26.0).** Require the running engine's
 `STATUS_SNAPSHOT_FEATURE` (`status-snapshot`), then subscribe to `status` with
 `snapshot: true`. The one marked status is current lifecycle evidence, not a

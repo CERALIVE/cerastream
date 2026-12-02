@@ -35,6 +35,10 @@ pub(super) fn transition_status_event(
     capture.transition = Some(CaptureTransition { kind, since_ms });
     active_encode.capture = Some(capture);
     Some(Event::Status {
+        stream_id: None,
+        vacant: None,
+        stop_cause: None,
+        last_end: None,
         seq: 0,
         state: StreamState::Streaming,
         streaming: true,
@@ -70,6 +74,5 @@ pub(super) fn publish_terminal_idle(engine: &Engine) {
     inner.current_params = None;
     inner.transition_cancel = None;
     inner.intent.projection_diverged = false;
-    inner.finish_attempt();
-    engine.publish_lifecycle(Event::status(StreamState::Idle, false, None));
+    engine.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
 }

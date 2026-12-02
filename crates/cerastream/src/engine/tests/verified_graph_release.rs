@@ -46,6 +46,105 @@ mod imp {
     }
 }
 
+/// G11: a real native release failure (the verified capture refuses NULL, so
+/// its release reports `Unreleased`) is recorded as a quarantined end, and the
+/// slot stays fenced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_release_failure_is_recorded_as_quarantined_and_keeps_the_fence() {
+    use cerastream_ipc::events::TransitionKind;
+
+    let fixture = Fixture::new();
+    let (engine, _) = test_engine(&fixture, AudioBackend::Alsa);
+    fixture.open_with(&engine, |_| Ok(tone()));
+    let engine = Arc::new(engine);
+    let server = Server::new(engine.clone());
+    let mut peer = Peer::connect(&server).await;
+    let launched = launch(
+        &mut peer,
+        json!({"device":"hw:4,0","backend":"alsa","codec":"opus"}),
+        FIRST,
+    )
+    .await;
+    started(&launched);
+    let id = launched["result"]["attempt_id"].clone();
+    let mut observer = Peer::connect(&server).await;
+    let subscribed = observer
+        .call(
+            "subscribe-events",
+            json!({"topics":["status"],"snapshot":true,"authority":true}),
+        )
+        .await;
+    assert_eq!(subscribed["result"]["subscribed"], json!(["status"]));
+    observer.next().await;
+
+    let native = glib::Object::new::<UnlinkableSource>();
+    native.set_state(gst::State::Ready).unwrap();
+    native.imp().refuse_null.store(true, Ordering::Release);
+    let (closing, entered) = oneshot::channel();
+    let (resume, blocked) = mpsc::channel();
+    *native.imp().close.lock() = Some(CloseGate {
+        entered: closing,
+        resume: blocked,
+    });
+    {
+        let mut inner = engine.inner.lock();
+        inner
+            .session
+            .as_ref()
+            .unwrap()
+            .mic_release
+            .as_ref()
+            .unwrap()
+            .retain(&native);
+        let projection = inner.current_params.clone().unwrap();
+        Engine::request_internal_transition(&mut inner, TransitionKind::Suspend, projection);
+    }
+    engine.change_deadlines.lock().teardown_ms = 400;
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+    timeout(Duration::from_secs(3), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    resume.send(()).unwrap();
+
+    let quarantined = async {
+        loop {
+            let frame = observer.next().await["params"].clone();
+            if frame["last_end"]["outcome"] == "quarantined" {
+                return frame;
+            }
+        }
+    };
+    tokio::pin!(quarantined);
+    let mut tick = tokio::time::interval(Duration::from_millis(2));
+    let quarantined = timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                frame = &mut quarantined => return frame,
+                _ = tick.tick() => engine.session_retirement_tick(),
+            }
+        }
+    })
+    .await
+    .expect("no quarantined end was published");
+    assert_eq!(quarantined["stream_id"], id, "{quarantined}");
+    assert_eq!(
+        quarantined["vacant"], false,
+        "the slot stays fenced: {quarantined}"
+    );
+    assert_eq!(quarantined["last_end"]["stream_id"], id, "{quarantined}");
+    assert_eq!(quarantined["last_end"]["cause"], "engine", "{quarantined}");
+    let refused = peer
+        .call("start", serde_json::to_value(race_start_params()).unwrap())
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["code"], "cerastream.state.already_streaming",
+        "{refused}"
+    );
+    native.imp().refuse_null.store(false, Ordering::Release);
+    native.set_state(gst::State::Null).unwrap();
+}
+
 #[tokio::test]
 async fn internal_timeout_restores_opposed_backend_only_on_late_native_ack() {
     for refuse_null in [false, true] {

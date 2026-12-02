@@ -31,12 +31,21 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
-## [2026.12.0] - schema 0.29.0 (unreleased)
+## [2026.12.0] - schema 0.30.0 (unreleased)
 
-- `hello` reports an optional process UUID (`instance_id`). Engines advertising
-  `stop-settlement` support `client.stopSettlement()` on a separate connection
-  while Stop is pending. The reply correlates the Start attempt and reports
-  the current Start fence (`held`) separately from the attempt's outcome.
+- `hello` reports an optional process UUID (`instance_id`).
+- Engines advertising `lifecycle-authority` (`LIFECYCLE_AUTHORITY_FEATURE`) add
+  `stream_id`, `vacant`, `stop_cause` and `last_end` to lifecycle `status`
+  frames, accept `subscribe-events` `authority: true`, a targeted
+  `stop({attempt_id, cause})` replying `{state, attempt_id, outcome}`, and
+  `reload-config` `live_only` with `stream_id` replying `live`. Without these
+  parameters replies, frames and status `seq` numbering are unchanged. An
+  `authority` subscription keeps that mode across the client's opt-in
+  auto-reconnect.
+  `client.stop()` rejects a targeted
+  reply for another identity. The unreleased `stop-settlement` method,
+  `client.stopSettlement()` and `STOP_SETTLEMENT_FEATURE` are removed before
+  release; `status.stop_settlement` is unchanged.
 - A failed or timed-out initial `hello`, including a fatal framing error,
   closes the opened socket without replacing the original connection error.
 
