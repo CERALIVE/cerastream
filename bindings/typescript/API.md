@@ -54,20 +54,22 @@ Both root exports and `dist/session-switch.js` are generated from this module.
 
 ## `errors.ts`
 
-| Export                                | Kind          | Notes                                                                                                                                      |
-| ------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `NotImplementedError`                 | class         | Frozen marker (no longer thrown by any path)                                                                                               |
-| `CerastreamRpcError`                  | class         | Thrown on a JSON-RPC error response: `.code` (numeric), `.dataCode` (string), `.requestId`, additive `.data`, and typed `.captureCauses()` |
-| `CerastreamConnectionError`           | class         | Thrown when the control connection can't be reached / is lost; `.cause`                                                                    |
-| `CerastreamTimeoutError`              | class         | Thrown when a request exceeds `requestTimeoutMs`                                                                                           |
-| `rpcErrorCodeSchema`                  | Zod enum      | Tier 1 string codes (9; `audio.device_not_found` added with `switch-audio`)                                                                |
-| `RpcErrorCode`                        | type          | `z.infer<typeof rpcErrorCodeSchema>`                                                                                                       |
-| `RPC_ERROR_NUMERIC`                   | const record  | `RpcErrorCode → number` (JSON-RPC numeric)                                                                                                 |
-| `processErrorCodeSchema`              | Zod enum      | Tier 2 runtime codes (7) — 1:1 with CeraUI `PROCESS_ERROR_CODES`                                                                           |
-| `ProcessErrorCode`                    | type          | `z.infer<typeof processErrorCodeSchema>`                                                                                                   |
-| `captureCauseSchema` / `CaptureCause` | schema + type | Capture refusal detail, including `composition-unsupported` and `secondary-unavailable`                                                    |
-| `processErrorSourceSchema`            | Zod enum      | `"srtla" \| "engine"`                                                                                                                      |
-| `ProcessErrorSource`                  | type          | inferred                                                                                                                                   |
+| Export                                | Kind          | Notes                                                                                                                                                                      |
+| ------------------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NotImplementedError`                 | class         | Frozen marker (no longer thrown by any path)                                                                                                                               |
+| `CerastreamRpcError`                  | class         | Thrown on a JSON-RPC error response: `.code` (numeric), `.dataCode` (string), `.requestId`, additive `.data`, and typed `.captureCauses()`                                 |
+| `CerastreamConnectionError`           | class         | Thrown when the control connection can't be reached / is lost; `.cause`, and `.discardReason` when the client closed it itself                                             |
+| `SocketDiscardReason`                 | type          | `'timeout' \| 'unusable-reply' \| 'failed-restore'`                                                                                                                        |
+| `CerastreamProtocolError`             | class         | `cause` of a `lost` error for an unusable reply on a connection that stays; `.method`                                                                                      |
+| `CerastreamTimeoutError`              | class         | Thrown when a request exceeds `requestTimeoutMs`; a subscribe request that includes `status` rejects with `CerastreamConnectionError` `lost` instead, with this as `cause` |
+| `rpcErrorCodeSchema`                  | Zod enum      | Tier 1 string codes (9; `audio.device_not_found` added with `switch-audio`)                                                                                                |
+| `RpcErrorCode`                        | type          | `z.infer<typeof rpcErrorCodeSchema>`                                                                                                                                       |
+| `RPC_ERROR_NUMERIC`                   | const record  | `RpcErrorCode → number` (JSON-RPC numeric)                                                                                                                                 |
+| `processErrorCodeSchema`              | Zod enum      | Tier 2 runtime codes (7) — 1:1 with CeraUI `PROCESS_ERROR_CODES`                                                                                                           |
+| `ProcessErrorCode`                    | type          | `z.infer<typeof processErrorCodeSchema>`                                                                                                                                   |
+| `captureCauseSchema` / `CaptureCause` | schema + type | Capture refusal detail, including `composition-unsupported` and `secondary-unavailable`                                                                                    |
+| `processErrorSourceSchema`            | Zod enum      | `"srtla" \| "engine"`                                                                                                                                                      |
+| `ProcessErrorSource`                  | type          | inferred                                                                                                                                                                   |
 
 ## `envelope.ts`
 
@@ -205,14 +207,98 @@ what `client.start()` accepts.
 
 ## `client.ts` — IPC client surface
 
-| Export             | Kind      | Notes                                                                                                                                                       |
-| ------------------ | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ConnectOptions`   | interface | all fields optional (`connect({})` is valid): `socketPath`, `client`, `requestTimeoutMs`, `autoReconnect`, `reconnectInitialDelayMs`, `reconnectMaxDelayMs` |
-| `EventHandler`     | type      | `(event: EventParams) => void`                                                                                                                              |
-| `Subscription`     | interface | `{ result, close() }`                                                                                                                                       |
-| `CerastreamClient` | interface | the settled method surface                                                                                                                                  |
-| `connect`          | function  | `(options?: ConnectOptions) => Promise<CerastreamClient>` — opens the UDS, runs `hello`, returns a live client                                              |
+| Export              | Kind      | Notes                                                                                                                                                       |
+| ------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ConnectOptions`    | interface | all fields optional (`connect({})` is valid): `socketPath`, `client`, `requestTimeoutMs`, `autoReconnect`, `reconnectInitialDelayMs`, `reconnectMaxDelayMs` |
+| `DisconnectHandler` | type      | `(error: CerastreamConnectionError) => void \| Promise<void>`                                                                                               |
+| `SubscribeOptions`  | interface | `{ onDisconnect? }`, the optional third argument of `subscribeEvents`                                                                                       |
+| `EventHandler`      | type      | `(event: EventParams) => void`                                                                                                                              |
+| `Subscription`      | interface | `{ result, close() }`                                                                                                                                       |
+| `CerastreamClient`  | interface | the settled method surface                                                                                                                                  |
+| `connect`           | function  | `(options?: ConnectOptions) => Promise<CerastreamClient>` — opens the UDS, runs `hello`, returns a live client                                              |
 
 `CerastreamClient` members: `hello` (readonly), `start`, `stop`, `reloadConfig`,
 `setBitrate`, `requestKeyframe`, `setEdidProfile`, `switchInput`, `listDevices`,
 `getCapabilities`, `changeConfig`, `subscribeEvents`, `previewSession`, `close`.
+
+### `onDisconnect` contract
+
+A subscription belongs to the connection that acknowledged it. Its events and its
+loss come from that connection only.
+
+| Situation                                                                          | `onDisconnect`                                                                                                                   |
+| ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Peer closes, transport error or fatal framing error                                | once, code `lost`: after events already received, before a pending request's rejection is observed, before any reconnect attempt |
+| `autoReconnect`, an attempt ends without a valid acknowledgement of all its topics | not repeated, and no event is delivered                                                                                          |
+| `autoReconnect`, re-subscribed, then closed again                                  | once more, even if the fresh snapshot had not arrived                                                                            |
+| `autoReconnect`, subscription with no topics                                       | once; a reconnect never re-subscribes it                                                                                         |
+| No `autoReconnect`                                                                 | once; the subscription is over and released, so connect and subscribe again                                                      |
+| `client.close()`, or after the subscription's `close()`                            | never                                                                                                                            |
+
+After a successful reconnect, a `snapshot` subscription's next `status` is the fresh
+snapshot (`snapshot: true`), with `client.hello` already that connection's. A
+reconnect can reach another engine process or build: compare `hello.instance_id`.
+An engine without snapshot support sends none, and without `snapshot` no event marks
+the recovery. The callback is not awaited; a throw or rejection is logged and affects
+neither other subscriptions nor reconnection.
+
+### Several subscriptions on one client
+
+The engine keeps one topic set and one status mode per connection, and each
+`subscribe-events` replaces the topic set. A later `subscribeEvents` therefore asks
+for its topics and those already subscribed, in the mode already set. Each handler
+still gets only its own topics, and `result` lists only those. An unchanged snapshot
+that only another subscription's topics caused is not delivered again; a changed one
+is. Frames of other topics queued in the engine at that moment can be lost.
+
+The first status subscription fixes a connection's status mode, even after it closes.
+A status subscription whose `snapshot` or `authority` differs is refused without a
+request, as is `authority` without a status `snapshot`: `CerastreamRpcError`,
+`cerastream.params.invalid`. Use another client.
+
+A subscribe request has one of three outcomes, decided before the next frame is read:
+
+| Reply, from the connection that was asked        | Outcome                                                                                                                                                                                                                                                                                |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A valid response with only a `result`            | subscribed; a status request fixes the mode                                                                                                                                                                                                                                            |
+| A valid response with only an `error`            | refused; only this request's claim on the mode ends                                                                                                                                                                                                                                    |
+| Anything else, or none within `requestTimeoutMs` | a request that includes `status` rejects with code `lost` and the connection is discarded; a direct call that does not include it rejects and leaves the connection as it was. An unusable reply to it has code `lost`, no `discardReason`, and a `CerastreamProtocolError` as `cause` |
+
+A request includes `status` when the caller or an existing subscription asked for it. An
+event is a frame without an `id`; one that carries a subscribe request's `id` is its
+reply, and unusable if it also has a `method`.
+
+A restore that is refused or gets no usable reply always ends its attempt, with or
+without `status`: that connection is discarded, other calls in flight on it reject with
+code `lost`, and the client tries again.
+
+Discarding has the effects of losing the connection: every call in flight rejects with
+code `lost`, `onDisconnect` runs, and an auto-reconnecting client connects again. All of
+them, and any call that waited for a restore, get the same `CerastreamConnectionError`,
+whose `discardReason` tells it apart:
+
+| `discardReason`  | Who ended the connection                                                                                                                                                                            |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeout`        | the client: a subscribe request that includes `status` got no reply in time (`cause` is the `CerastreamTimeoutError`)                                                                               |
+| `unusable-reply` | the client: its reply was neither a result alone nor an error alone                                                                                                                                 |
+| `failed-restore` | the client: a reconnect attempt failed before its subscriptions were restored (`cause` says how); only calls in flight on that attempt see it, never `onDisconnect`                                 |
+| `undefined`      | not the client: the engine or the transport (end of stream, error, framing error), or an event handler that threw; unless `cause` is a `CerastreamProtocolError`, when the connection is still open |
+
+Discarding is intentional. Nobody can tell which mode and topics the engine gave such a
+socket, and a late reply could change them. It includes a subscribe that times out on a
+slow engine. As closing any connection does, it cancels a scoped Start on that connection
+that is prepared or still starting, so await the subscription before Start, or use another
+client. A Start call that timed out first may still be starting in the engine, and the
+reset then cancels it.
+
+While a reconnected socket is being restored, a new subscription joins that restore.
+Once the restore was sent, only one it already covers joins; another follows it. Both
+reject with code `lost` if the attempt is abandoned or the socket dies first, and
+`closed` after `client.close()`; a rejected subscription is not restored, even if it
+was told of that loss first. A call made outside a restore whose socket dies with its
+acknowledgement resolves, after `onDisconnect`. With no socket open, `subscribeEvents`
+still rejects with code `closed`, whatever mode it asks for. A failed write rejects with
+code `lost`, claims no mode and leaves the connection as it was.
+
+These rules, and the reconnect rules above, also apply to subscriptions without
+`onDisconnect`.

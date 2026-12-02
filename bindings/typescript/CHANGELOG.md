@@ -46,6 +46,37 @@ the same gates without the tag-push-only CeraUI refresh notification.
   reply for another identity. The unreleased `stop-settlement` method,
   `client.stopSettlement()` and `STOP_SETTLEMENT_FEATURE` are removed before
   release; `status.stop_settlement` is unchanged.
+- `subscribeEvents(params, handler, { onDisconnect })` reports, once per closure,
+  that the subscription's connection closed, even when nothing else is in flight.
+  It runs after the events already received and before any reconnect attempt.
+  Failed attempts don't repeat it. After a successful auto-reconnect a `snapshot`
+  subscription's next `status` is the fresh snapshot; a client without
+  `autoReconnect` must connect and subscribe again. Library-only and optional: the
+  wire schema stays 0.30.0.
+- With or without that callback, events reach a subscription only from the
+  connection that acknowledged it, and an invalid acknowledgement, including an
+  invalid JSON-RPC envelope, does not count. On reconnect it is a failed attempt. A
+  `subscribeEvents` call made while a reconnected socket is being restored joins
+  that restore or follows it, instead of racing it. Reconnection continues when an
+  event handler throws on the replacement snapshot, and `client.close()` while a
+  reconnect opens its socket no longer leaves it connected.
+- A `subscribeEvents` request that includes `status` and times out, or gets anything
+  but a valid result-only or error-only reply, now rejects with code `lost` (a timeout
+  is its `cause`, where it used to be the error) and discards the connection, as the
+  engine may have changed its topics and status mode. Calls in flight reject with
+  `lost`, and auto-reconnect connects again. A failed restore discards its connection
+  the same way. Closing a connection cancels a scoped Start that is prepared or still
+  starting on it, even one whose call already timed out.
+- `CerastreamConnectionError.discardReason` (`SocketDiscardReason`: `timeout`,
+  `unusable-reply` or `failed-restore`) is set when the client closed the connection
+  itself, on rejections and on `onDisconnect`, and `undefined` when the engine or the
+  transport ended it. An unusable reply to a subscribe without `status` keeps the
+  connection: its `lost` error has no `discardReason` and a `CerastreamProtocolError`
+  (`method`) as `cause`.
+- A second `subscribeEvents` on one client no longer silences the first: it asks for
+  both topic sets. A status mode other than the one the connection already has, and
+  `authority` without a status `snapshot`, are refused before the request with the
+  engine's own `cerastream.params.invalid` error.
 - A failed or timed-out initial `hello`, including a fatal framing error,
   closes the opened socket without replacing the original connection error.
 

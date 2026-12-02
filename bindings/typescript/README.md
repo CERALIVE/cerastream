@@ -147,7 +147,18 @@ await client.close(); // closes the connection; never spawns the engine
 ```
 
 `connect()` honours `socketPath`, `requestTimeoutMs`, and `autoReconnect`
-(capped backoff + re-handshake + re-subscribe). The engine runs as a
+(capped backoff + re-handshake + re-subscribe). Pass
+`subscribeEvents(params, handler, { onDisconnect })` to learn at once that a
+subscription's connection closed; the [contract](API.md#ondisconnect-contract)
+covers both reconnect modes. The reconnect rules there also apply to auto-reconnect
+clients without the callback: events come only from a connection that validly
+acknowledged the subscription, and a subscription made during a reconnect joins or
+follows the restore. A status subscribe that times out or gets an unusable reply rejects
+with code `lost` and, intentionally, resets the connection. The error's `discardReason`
+(`timeout`, `unusable-reply` or `failed-restore`) tells such a reset from an engine that
+went away, where it is `undefined`. A `lost` error whose `cause` is a
+`CerastreamProtocolError` is neither: a subscribe without `status` got an unusable reply
+and the connection is still open. The engine runs as a
 systemd-owned service — the client connects to it and never spawns it.
 
 ## Versioning
