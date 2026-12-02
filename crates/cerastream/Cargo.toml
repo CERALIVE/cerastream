@@ -65,6 +65,7 @@ parking_lot = { version = "0.12", features = ["send_guard"] }
 libc = "0.2"
 libloading = "0.8"
 rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
+tempfile = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
@@ -85,7 +86,5 @@ cerastream-core.workspace = true
 # Process-exit notification, signaling, and tool access for the Linux test harnesses.
 # `net` is for the `MSG_TRUNC` notify-socket reads in `tests/common/mod.rs`.
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "process"] }
-tempfile = "3"
-
 [lints]
 workspace = true

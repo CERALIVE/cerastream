@@ -269,6 +269,7 @@ fn handshake() -> HandshakeConfig {
         protocol: cerastream_ipc::constants::PROTOCOL_VERSION.to_owned(),
         schema_version: cerastream_ipc::constants::SCHEMA_VERSION.to_owned(),
         engine_version: "2026.6.0".to_owned(),
+        previous_stream: None,
     }
 }
 

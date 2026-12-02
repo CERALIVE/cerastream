@@ -21,6 +21,8 @@ mod common;
 pub mod graph;
 #[path = "restart_completeness/plugins.rs"]
 mod plugins;
+#[path = "restart_completeness/previous_stream.rs"]
+mod previous_stream;
 #[path = "real_pipewire/session.rs"]
 pub mod session;
 #[path = "restart_completeness/settlement.rs"]

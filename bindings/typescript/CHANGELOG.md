@@ -34,6 +34,8 @@ the same gates without the tag-push-only CeraUI refresh notification.
 ## [2026.12.0] - schema 0.30.0 (unreleased)
 
 - `hello` reports an optional process UUID (`instance_id`).
+- After a service restart, `hello.previous_stream` can report the last recorded
+  Stop cause and its actual outcome, without delaying Stop or service readiness.
 - Engines advertising `lifecycle-authority` (`LIFECYCLE_AUTHORITY_FEATURE`) add
   `stream_id`, `vacant`, `stop_cause` and `last_end` to lifecycle `status`
   frames, accept `subscribe-events` `authority: true`, a targeted

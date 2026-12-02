@@ -102,7 +102,7 @@ impl Engine {
         }
         let _lifecycle = self.lifecycle.lock().await;
         if self.inner.lock().attempt_owner.is_some() {
-            self.retire_scoped_stream();
+            self.retire_current_stream(true);
         }
         let idle_reload = self
             .inner

@@ -147,6 +147,7 @@ export const helloResultSchema = z.object({
   schema_version: z.string(),             // @ceralive/cerastream semver
   engine_version: z.string(),             // cerastream CalVer build
   instance_id: z.uuidv4().optional(),     // lifetime of the engine process (0.29.0+)
+  previous_stream: previousStreamSchema.optional().catch(undefined),
 });
 ```
 
@@ -1427,6 +1428,28 @@ subscription modes change.
 Compare it across physical connections to distinguish a reconnect from an
 engine restart. It says nothing about whether the device is idle or released.
 Older Hello replies omit it; the protocol remains `cerastream-ipc/1`.
+
+#### Previous stream history (0.30.0)
+
+`hello.previous_stream`, when present, is a best-effort record from a prior
+engine process: `{instance_id, stream_id, cause, end?: {outcome, live_ms}}`.
+Both IDs are UUIDv4. `cause` and `outcome` use the same enums as `last_end`;
+a quarantined end remains quarantined. `live_ms` is the unsigned duration from
+commit to end (zero if uncommitted). Without `end` the engine recorded a cause
+but no terminal outcome. Compare **both** IDs to the tracked stream; this is
+not current lifecycle, vacancy or restoration evidence. No capability token
+is needed. Older clients ignore the field; malformed history does not invalidate
+`hello`.
+
+The packaged service keeps `last-stream.json` in `/var/lib/cerastream`
+(`StateDirectory=cerastream`). A single detached writer atomically replaces the
+record from ordered authority publications; shutdown gives it up to 500 ms to
+drain without joining it. Shutdown-only retirement does not overwrite history.
+The detached startup reader accepts a regular file of at most 4 KiB. Before
+constructing the IPC server, startup uses only what remains of the reader's
+250 ms budget. The server returns the same result to every connection; `hello`
+never waits for a read. Absence means no usable evidence, not a successful Stop.
+There is no guarantee for power loss or for a process killed before the rename.
 
 #### Lifecycle authority (0.30.0)
 

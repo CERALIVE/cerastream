@@ -21,6 +21,7 @@ mod notify;
 mod probe_encoder;
 mod run;
 mod spool;
+mod stream_history;
 mod supervise;
 mod watchdog;
 

@@ -19,6 +19,7 @@ use tokio::sync::broadcast;
 use crate::events::{AuthorityView, Event, EventEnvelope, StopSettlement};
 use crate::messages::{EventTopic, StreamState};
 use crate::start_attempt::StartAttemptId;
+use crate::stream_history::StreamHistoryPublisher;
 
 /// Default ring-buffer depth for the broadcast channel. Large enough that a
 /// briefly-slow subscriber resyncs instead of stalling; small enough to bound
@@ -38,6 +39,7 @@ struct Inner {
     /// Per topic, the first `seq` a subscriber may still be given; see [`EventBus::fence`].
     floors: [AtomicU64; EventTopic::ALL.len()],
     lifecycle: Mutex<Option<Lifecycle>>,
+    history: Mutex<Option<StreamHistoryPublisher>>,
 }
 
 #[derive(Debug)]
@@ -84,6 +86,7 @@ impl EventBus {
                 authority_seq: AtomicU64::new(0),
                 floors: std::array::from_fn(|_| AtomicU64::new(0)),
                 lifecycle: Mutex::new(None),
+                history: Mutex::new(None),
             }),
         }
     }
@@ -103,6 +106,35 @@ impl EventBus {
             stop_settlement: None,
             authority: AuthorityView::default(),
         });
+    }
+
+    pub fn set_stream_history(&self, publisher: StreamHistoryPublisher) {
+        *self.history() = Some(publisher);
+    }
+
+    pub fn close_stream_history(&self) {
+        self.history().take();
+    }
+
+    /// Called only by shutdown in the section actually retiring this owner.
+    pub fn suppress_shutdown_end(&self, stream: StartAttemptId) {
+        if let Some(history) = self.history().as_mut() {
+            history.suppress_shutdown_end(stream);
+        }
+    }
+
+    fn history(&self) -> std::sync::MutexGuard<'_, Option<StreamHistoryPublisher>> {
+        self.inner
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn persist_authority(&self, before: Option<&Lifecycle>, after: &AuthorityView) {
+        if let Some(history) = self.history().as_ref() {
+            let vacant = AuthorityView::default();
+            history.publish(before.map_or(&vacant, |current| &current.authority), after);
+        }
     }
 
     /// Publish a lifecycle edge. The engine calls this under its state lock.
@@ -131,12 +163,16 @@ impl EventBus {
                     .map(|current| current.authority.clone())
                     .unwrap_or_default(),
             };
-            *lifecycle = Some(Lifecycle {
+            let next = Lifecycle {
                 state: *state,
                 attempt: attempt_id.clone(),
                 stop_settlement: stop_settlement.clone(),
                 authority,
-            });
+            };
+            let seq = self.send(event, EventAudience::Everyone, true);
+            self.persist_authority(lifecycle.as_ref(), &next.authority);
+            *lifecycle = Some(next);
+            return seq;
         }
         self.send(event, EventAudience::Everyone, true)
     }
@@ -153,8 +189,10 @@ impl EventBus {
         let event = Event::status(current.state, current.state == StreamState::Streaming, None)
             .with_attempt(current.attempt.clone())
             .with_authority(&view);
+        let seq = self.send(event, EventAudience::Authority, true);
+        self.persist_authority(Some(current), &view);
         current.authority = view;
-        Some(self.send(event, EventAudience::Authority, true))
+        Some(seq)
     }
 
     /// A status snapshot and the ring after it: an authority subscription reads

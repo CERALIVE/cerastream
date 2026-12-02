@@ -21,6 +21,7 @@ use crate::messages::{
     SwitchAudioParams, SwitchInputParams,
 };
 use crate::protocol::{ErrorResponse, RequestId};
+use crate::stream_history::PreviousStream;
 
 /// Static handshake reply values the server presents on `hello`.
 #[derive(Debug, Clone)]
@@ -31,6 +32,7 @@ pub struct HandshakeConfig {
     pub schema_version: String,
     /// cerastream engine CalVer build string.
     pub engine_version: String,
+    pub previous_stream: Option<PreviousStream>,
 }
 
 impl Default for HandshakeConfig {
@@ -39,6 +41,7 @@ impl Default for HandshakeConfig {
             protocol: crate::constants::PROTOCOL_VERSION.to_owned(),
             schema_version: crate::constants::SCHEMA_VERSION.to_owned(),
             engine_version: crate::version().to_owned(),
+            previous_stream: None,
         }
     }
 }
@@ -553,6 +556,7 @@ fn handle_hello(
         schema_version: handshake.schema_version.clone(),
         engine_version: handshake.engine_version.clone(),
         instance_id: Some(crate::instance_id()),
+        previous_stream: handshake.previous_stream.clone(),
     };
     Ok(Dispatch::Handshake(to_value(result)?))
 }

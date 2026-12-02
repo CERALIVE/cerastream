@@ -574,13 +574,30 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             client: "ceraui-backend/2026.6.0".into(),
         },
     );
-    e.method_result(
-        "hello",
+    let hello = HelloResult {
+        protocol: PROTOCOL_VERSION.into(),
+        schema_version: SCHEMA_VERSION.into(),
+        engine_version: "2026.6.0".into(),
+        instance_id: Some("f40cf49d-8284-4fab-b1b5-91e11b77432b".parse().unwrap()),
+        previous_stream: None,
+    };
+    e.method_result("hello", &hello);
+    e.emit(
+        "hello.result-previous-stream",
+        json!({ "group": "method-result", "method": "hello" }),
         &HelloResult {
-            protocol: PROTOCOL_VERSION.into(),
-            schema_version: SCHEMA_VERSION.into(),
-            engine_version: "2026.6.0".into(),
-            instance_id: Some("f40cf49d-8284-4fab-b1b5-91e11b77432b".parse().unwrap()),
+            previous_stream: Some(cerastream_ipc::messages::PreviousStream {
+                instance_id: "b44641cc-1709-4c46-a523-154de9f87148".parse().unwrap(),
+                stream_id: String::from("08359e22-118b-47cc-860c-8535c31faeed")
+                    .try_into()
+                    .unwrap(),
+                cause: cerastream_ipc::events::StopCause::Operator,
+                end: Some(cerastream_ipc::messages::PreviousStreamEnd {
+                    outcome: cerastream_ipc::events::StopOutcome::Released,
+                    live_ms: 1550,
+                }),
+            }),
+            ..hello
         },
     );
 
@@ -874,7 +891,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_mic_routes(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 87, "fixture corpus count drifted");
+    assert_eq!(count, 88, "fixture corpus count drifted");
 }
 
 fn emit_subscribe_events(e: &mut Emitter) {

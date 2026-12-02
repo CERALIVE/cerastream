@@ -201,6 +201,8 @@ pub enum PreviewTier {
 
 // ---- hello handshake (mandatory first call) ----
 
+pub use crate::stream_history::{PreviousStream, PreviousStreamEnd};
+
 /// `hello` params (`helloParamsSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HelloParams {
@@ -222,6 +224,9 @@ pub struct HelloResult {
     /// Identity of this engine process; absent on older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<uuid::Uuid>,
+    /// Last published Stop evidence loaded at startup, never live state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_stream: Option<PreviousStream>,
 }
 
 // ---- config sub-schemas (canonical; reused by `start`) ----

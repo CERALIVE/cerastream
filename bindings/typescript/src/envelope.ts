@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { PROTOCOL_VERSION } from './constants.js';
+import { stopCauseSchema, streamEndSchema } from './events.js';
+import { startAttemptIdSchema } from './start-attempt.js';
 
 // JSON-RPC 2.0 envelope, newline-delimited over the control UDS (ADR-0002 §2,
 // schema.md "Envelope"). The JSON shape on the wire is the contract — not any
@@ -59,10 +61,20 @@ export const helloParamsSchema = z.object({
 });
 export type HelloParams = z.infer<typeof helloParamsSchema>;
 
+/** Evidence from a dead engine process, not the current lifecycle. */
+export const previousStreamSchema = z.strictObject({
+	instance_id: z.uuidv4(),
+	stream_id: startAttemptIdSchema,
+	cause: stopCauseSchema,
+	end: z.strictObject(streamEndSchema.pick({ outcome: true, live_ms: true }).shape).optional(),
+});
+export type PreviousStream = z.infer<typeof previousStreamSchema>;
+
 export const helloResultSchema = z.object({
 	protocol: z.literal(PROTOCOL_VERSION),
 	schema_version: z.string(), // @ceralive/cerastream semver
 	engine_version: z.string(), // cerastream CalVer build
 	instance_id: z.uuidv4().optional(),
+	previous_stream: previousStreamSchema.optional().catch(undefined),
 });
 export type HelloResult = z.infer<typeof helloResultSchema>;
