@@ -36,6 +36,11 @@ effect, and a flagged reload writes nothing for another stream. Without those
 parameters every reply and frame is unchanged. See
 [the wire contract](../adr/schema.md#lifecycle-authority-0300).
 
+**Previous stream history (schema 0.30.0) [EXISTS; host tests only].** The
+packaged service can recover its last published Stop evidence in the additive
+`hello.previous_stream` field. It never gates current authority or reports
+shutdown-only retirement as a Stop. See the same wire contract.
+
 **Current lifecycle snapshot (schema 0.26.0).** Require the running engine's
 `STATUS_SNAPSHOT_FEATURE` (`status-snapshot`), then subscribe to `status` with
 `snapshot: true`. The one marked status is current lifecycle evidence, not a

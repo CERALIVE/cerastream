@@ -32,12 +32,14 @@ use cerastream_core::preview::{
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::messages::PreviewAvailability;
 use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
+use cerastream_ipc::HandshakeConfig;
 use tokio::net::TcpListener;
 
 use crate::engine::{
     hardware_override_warning, resolve_board, resolve_hardware_kind, Engine, HardwareProbes,
 };
 use crate::notify::{self, Notifier, State};
+use crate::stream_history;
 use crate::watchdog;
 
 fn env_u64(key: &str, default: u64) -> u64 {
@@ -54,6 +56,8 @@ fn preview_listen_addr(port: u16) -> SocketAddr {
 /// Run the engine + control plane until `SIGTERM`. Generic over [`Notifier`] so the
 /// e2e test can drive the real binary against a fake `$NOTIFY_SOCKET`.
 pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
+    let history_path = stream_history::path();
+    let previous_stream = history_path.clone().and_then(stream_history::start_read);
     let cfg = match Config::load(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -121,13 +125,24 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         let path = path.clone();
         runtime.block_on(async move {
             let listener = bind_at(&path)?;
-            let server =
-                IpcServer::with_default_handshake(engine.clone() as Arc<dyn EngineControl>);
-            engine.set_bus(server.event_bus());
-            Ok::<_, std::io::Error>(tokio::spawn(server.serve(listener)))
+            let previous_stream = match previous_stream {
+                Some(history) => history.resolve().await,
+                None => None,
+            };
+            let server = IpcServer::new(
+                engine.clone() as Arc<dyn EngineControl>,
+                HandshakeConfig {
+                    previous_stream,
+                    ..HandshakeConfig::default()
+                },
+            );
+            let bus = server.event_bus();
+            let writer = history_path.and_then(|path| stream_history::Writer::attach(&bus, path));
+            engine.set_bus(bus.clone());
+            Ok::<_, std::io::Error>((tokio::spawn(server.serve(listener)), bus, writer))
         })
     };
-    let serve = match serve {
+    let (serve, bus, writer) = match serve {
         Ok(handle) => handle,
         Err(e) => {
             cerastream_core::jlog!(
@@ -268,23 +283,16 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         engine.session_retirement_tick();
         // Backstop: any authority change no publication site sent yet.
         engine.authority_tick();
-        let stall_engaged = stall.is_engaged();
-        let ping_eligible = !stall_engaged && engine.watchdog_healthy();
-        if watchdog_schedule.should_attempt(loop_origin.elapsed(), ping_interval, ping_eligible) {
-            if stall_engaged {
-                cerastream_core::jlog!(
-                    Info,
-                    "WATCHDOG withheld: stall-injected (boot-parity CHECK 3 test hook)"
-                );
-            } else if ping_eligible {
-                let _ = notifier.notify(State::Watchdog);
-            } else {
-                cerastream_core::jlog!(
-                    Info,
-                    "WATCHDOG withheld: frames-not-advancing (streaming stalled)"
-                );
-            }
-        }
+        pet_watchdog(
+            &engine,
+            notifier,
+            &mut watchdog_schedule,
+            WatchdogTick {
+                elapsed: loop_origin.elapsed(),
+                interval: ping_interval,
+                stalled: stall.is_engaged(),
+            },
+        );
         // No egress work runs here (ADR-0009 §7.6): reconnect and replay live on
         // the session's exclusive egress worker, so this thread never sits behind
         // a blocking `srt_send` while it owes systemd a watchdog ping.
@@ -312,6 +320,9 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     // cancelled and remains covered by the existing runtime shutdown timeout.
     drop(allocator_maintenance);
     runtime.block_on(engine.shutdown());
+    if let Some(writer) = writer {
+        writer.finish(&bus);
+    }
     if let Some(preview_serve) = preview_serve {
         preview_serve.abort();
     }
@@ -321,6 +332,36 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     let _ = notifier.notify(State::Stopping);
     cerastream_core::jlog!(Info, "STOPPING=1 (SIGTERM received, shut down cleanly)");
     ExitCode::SUCCESS
+}
+
+pub(crate) struct WatchdogTick {
+    pub elapsed: Duration,
+    pub interval: Duration,
+    pub stalled: bool,
+}
+
+pub(crate) fn pet_watchdog(
+    engine: &Engine,
+    notifier: &impl Notifier,
+    schedule: &mut watchdog::WatchdogSchedule,
+    tick: WatchdogTick,
+) {
+    let ping_eligible = !tick.stalled && engine.watchdog_healthy();
+    if schedule.should_attempt(tick.elapsed, tick.interval, ping_eligible) {
+        if tick.stalled {
+            cerastream_core::jlog!(
+                Info,
+                "WATCHDOG withheld: stall-injected (boot-parity CHECK 3 test hook)"
+            );
+        } else if ping_eligible {
+            let _ = notifier.notify(State::Watchdog);
+        } else {
+            cerastream_core::jlog!(
+                Info,
+                "WATCHDOG withheld: frames-not-advancing (streaming stalled)"
+            );
+        }
+    }
 }
 
 fn install_signals(term: &Arc<AtomicBool>, stall: &watchdog::StallHook) {

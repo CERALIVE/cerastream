@@ -29,6 +29,7 @@ pub mod protocol;
 pub mod server;
 pub mod session_switch;
 pub mod start_attempt;
+pub mod stream_history;
 
 pub use audio_level::{
     AudioInputLevel, MeterOwner, MeterSourceIdentity, MeterUnavailableReason, AUDIO_LEVEL_FLOOR_DB,
@@ -46,7 +47,9 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-pub(crate) fn instance_id() -> uuid::Uuid {
+/// Identity shared by this process's hello replies and persisted authority facts.
+#[must_use]
+pub fn instance_id() -> uuid::Uuid {
     static ID: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
     *ID.get_or_init(uuid::Uuid::new_v4)
 }

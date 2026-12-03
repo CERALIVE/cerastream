@@ -438,7 +438,14 @@ class ClientImpl implements CerastreamClient {
 			protocol: PROTOCOL_VERSION,
 			client: this.clientName,
 		});
-		return helloResultSchema.parse(raw);
+		const result = helloResultSchema.parse(raw);
+		if (
+			result.previous_stream &&
+			result.previous_stream.instance_id.toLowerCase() === result.instance_id?.toLowerCase()
+		) {
+			delete result.previous_stream;
+		}
+		return result;
 	}
 
 	async start(params: StartParams): Promise<StartResult> {

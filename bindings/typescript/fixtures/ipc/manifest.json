@@ -13,6 +13,12 @@
       "name": "hello.result"
     },
     {
+      "file": "hello.result-previous-stream.json",
+      "group": "method-result",
+      "method": "hello",
+      "name": "hello.result-previous-stream"
+    },
+    {
       "file": "start.params.json",
       "group": "method-params",
       "method": "start",

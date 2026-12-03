@@ -692,6 +692,12 @@ impl Engine {
 
     /// Called with lifecycle held, after comparing the logical owner for scoped Cancel.
     pub(super) fn retire_scoped_stream(&self) {
+        self.retire_current_stream(false);
+    }
+
+    /// Only shutdown's own retirement (not an accepted job or retained end)
+    /// may mark the exact no-cause owner for omission from restart history.
+    pub(super) fn retire_current_stream(&self, shutdown: bool) {
         let had_session = {
             let mut inner = self.inner.lock();
             inner.intent.clear_transaction();
@@ -711,6 +717,17 @@ impl Engine {
         }
         {
             let mut inner = self.inner.lock();
+            if shutdown {
+                if let Some(owner) = inner
+                    .attempt_owner
+                    .as_ref()
+                    .filter(|owner| owner.cause().is_none())
+                {
+                    if let Some(bus) = self.bus.get() {
+                        bus.suppress_shutdown_end(owner.id.clone());
+                    }
+                }
+            }
             inner.current_params = None;
             if let Some(session) = inner.session.take() {
                 self.install_retirement(&mut inner, session, true);
