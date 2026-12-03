@@ -86,6 +86,7 @@ pub(crate) fn streaming_status(
     Event::Status {
         stream_id: None,
         vacant: None,
+        capture_transition_active: None,
         stop_cause: None,
         last_end: None,
         seq: 0,

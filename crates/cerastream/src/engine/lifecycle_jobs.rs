@@ -1,4 +1,4 @@
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::Arc;
 
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::StreamState;
@@ -96,9 +96,7 @@ impl Engine {
             inner.intent.clear_transaction();
             inner.intent.projection_diverged = false;
             inner.transition_scheduled = false;
-            if let Some(cancel) = &inner.transition_cancel {
-                cancel.store(true, Ordering::SeqCst);
-            }
+            inner.cancel_capture_transition();
         }
         let _lifecycle = self.lifecycle.lock().await;
         if self.inner.lock().attempt_owner.is_some() {

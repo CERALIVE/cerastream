@@ -39,8 +39,7 @@
 //! - **success**: the projection reached PLAYING and satisfied the outcome
 //!   gate. `suspension` is updated from the requested `kind`
 //!   ([`super::intent::suspension_after_success`]) and the queued transition
-//!   marker is cleared. No extra status frame beyond what `start_locked`'s own
-//!   commit already publishes.
+//!   marker is cleared. Only authority subscribers get an additional edge.
 //! - **gate failure → safe harbor**: the projection failed (build, connect,
 //!   the PLAYING wait, or the outcome gate). The failed candidate is retired
 //!   FIRST (a committed-but-ungated session still holds a live pipeline), then
@@ -71,12 +70,13 @@ use std::sync::Arc;
 
 use cerastream_ipc::events::TransitionKind;
 use cerastream_ipc::messages::{StartParams, StreamState};
+use cerastream_ipc::start_attempt::StartAttemptId;
 use tokio::time::Instant;
 
 use super::capture_resilience::StartOrigin;
 use super::change_policy::ChangeDeadlines;
 use super::intent::{standby_only_projection, suspension_after_success};
-use super::{Engine, Session};
+use super::{Engine, Inner, Session};
 
 mod status;
 use status::{internal_transition_failed_error, publish_terminal_idle, transition_status_event};
@@ -88,6 +88,26 @@ use status::{internal_transition_failed_error, publish_terminal_idle, transition
 /// machinery (see the module doc).
 const GATE_POLL_MS: u64 = 20;
 
+pub(super) struct ActiveTransition {
+    stream_id: Option<StartAttemptId>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Inner {
+    pub(super) fn capture_transition_for(&self, id: &StartAttemptId) -> bool {
+        self.capture_transition
+            .as_ref()
+            .and_then(|transition| transition.stream_id.as_ref())
+            == Some(id)
+    }
+
+    pub(super) fn cancel_capture_transition(&self) {
+        if let Some(transition) = &self.capture_transition {
+            transition.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Releases the in-flight claim on EVERY exit path, including a panic —
 /// mirrors `config_change.rs::ChangeClaim` exactly: same `Inner.change_in_flight`
 /// field, same all-paths-release contract, so a concurrent operator
@@ -95,16 +115,40 @@ const GATE_POLL_MS: u64 = 20;
 /// transaction claimed first. A distinct type only because `ChangeClaim` itself
 /// is private to `config_change.rs`, which this todo may only touch for its
 /// "merge base" — not to widen that struct's visibility.
-struct InternalClaim {
+struct InternalClaim<'a> {
     inner: Arc<parking_lot::Mutex<super::Inner>>,
     bus: Arc<std::sync::OnceLock<cerastream_ipc::EventBus>>,
+    lifecycle: Option<tokio::sync::MutexGuard<'a, ()>>,
+    #[cfg(test)]
+    clear_barrier: Option<RecoveryClearBarrier>,
 }
 
-impl Drop for InternalClaim {
+#[cfg(test)]
+pub(super) type RecoveryClearBarrier = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+impl Drop for InternalClaim<'_> {
     fn drop(&mut self) {
         let mut inner = self.inner.lock();
+        // A queued lifecycle holder can wake here, but cannot change the
+        // owner under inner until this claim's ordered clear is published.
+        drop(self.lifecycle.take());
+        inner.capture_transition = None;
         inner.change_in_flight = false;
         super::authority::publish_authority(&self.bus, &inner);
+        #[cfg(test)]
+        {
+            drop(inner);
+            if let Some((published, resume)) = self.clear_barrier.take() {
+                if published.send(()).is_ok() {
+                    tokio::task::block_in_place(|| {
+                        let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -238,7 +282,7 @@ async fn finish_terminal(engine: &Engine, deadline: Option<Instant>) {
 
 /// The spawned execution task. See the module doc for the full outcome table.
 async fn run_internal_transition(engine: Arc<Engine>) {
-    let (request, cancel, claim) = {
+    let (request, cancel, mut claim) = {
         let mut inner = engine.inner.lock();
         inner.transition_scheduled = false;
         if inner.change_in_flight || inner.retiring.is_some() {
@@ -248,7 +292,19 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        inner.transition_cancel = Some(Arc::clone(&cancel));
+        // Do not attribute a queued request from an earlier graph to a successor.
+        let stream_id = if inner.counter == request.generation
+            && inner.state == StreamState::Streaming
+            && inner.session.is_some()
+        {
+            inner.current_stream().map(|(id, _)| id)
+        } else {
+            None
+        };
+        inner.capture_transition = Some(ActiveTransition {
+            stream_id,
+            cancel: Arc::clone(&cancel),
+        });
         inner.change_in_flight = true;
         engine.publish_authority(&inner);
         (
@@ -257,12 +313,14 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             InternalClaim {
                 inner: Arc::clone(&engine.inner),
                 bus: Arc::clone(&engine.bus),
+                lifecycle: None,
+                #[cfg(test)]
+                clear_barrier: engine.recovery_clear_barrier.lock().take(),
             },
         )
     };
-    let _lifecycle = engine.lifecycle.lock().await;
+    claim.lifecycle = Some(engine.lifecycle.lock().await);
     if cancel.load(Ordering::SeqCst) || engine.lifecycle_jobs.check_open().is_err() {
-        engine.inner.lock().transition_cancel = None;
         return;
     }
     // A stop() may have won the lifecycle race while we waited for it.
@@ -272,9 +330,6 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             || inner.state != StreamState::Streaming
             || inner.counter != request.generation
         {
-            drop(inner);
-            engine.inner.lock().transition_cancel = None;
-            drop(claim);
             return;
         }
     }
@@ -290,7 +345,6 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     let Some(teardown_end) = retire_and_wait(&engine, deadlines).await else {
         finish_terminal(&engine, None).await;
         engine.publish(internal_transition_failed_error("teardown_timeout"));
-        drop(claim);
         return;
     };
 
@@ -298,7 +352,6 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     // attempt — the checkpoint the fast stop-during-transition path reaches.
     if cancel.load(Ordering::SeqCst) {
         finish_terminal(&engine, Some(teardown_end)).await;
-        drop(claim);
         return;
     }
 
@@ -324,7 +377,6 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         // A bounded wait cannot grant release if retirement still owns it.
         let teardown_end = retire_and_wait(&engine, deadlines).await;
         finish_terminal(&engine, teardown_end).await;
-        drop(claim);
         return;
     }
 
@@ -348,9 +400,6 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             .as_ref()
             .zip(inner.intent.intended.as_ref())
             .is_some_and(|(running, intended)| running != intended);
-        inner.transition_cancel = None;
-        drop(inner);
-        drop(claim);
         return;
     }
 
@@ -360,12 +409,10 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     let Some(teardown_end) = retire_and_wait(&engine, deadlines).await else {
         finish_terminal(&engine, None).await;
         engine.publish(internal_transition_failed_error("teardown_timeout"));
-        drop(claim);
         return;
     };
     if cancel.load(Ordering::SeqCst) {
         finish_terminal(&engine, Some(teardown_end)).await;
-        drop(claim);
         return;
     }
 
@@ -375,7 +422,6 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         engine.publish(internal_transition_failed_error(
             "no operator intent recorded",
         ));
-        drop(claim);
         return;
     };
     let harbor_params = standby_only_projection(&intended);
@@ -384,7 +430,6 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     if cancel.load(Ordering::SeqCst) {
         let teardown_end = retire_and_wait(&engine, deadlines).await;
         finish_terminal(&engine, teardown_end).await;
-        drop(claim);
         return;
     }
 
@@ -415,9 +460,6 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             .as_ref()
             .zip(inner.intent.intended.as_ref())
             .is_some_and(|(running, intended)| running != intended);
-        inner.transition_cancel = None;
-        drop(inner);
-        drop(claim);
         return;
     }
 
@@ -430,5 +472,4 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     } else {
         "teardown_timeout"
     }));
-    drop(claim);
 }

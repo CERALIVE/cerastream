@@ -118,6 +118,7 @@ export const statusEventSchema = z.object({
 	// lifecycle-authority (additive): the engine's own lifecycle facts.
 	stream_id: startAttemptIdSchema.optional(), // the identity this frame describes
 	vacant: z.boolean().optional(), // nothing owns the program, a Start fence or a change
+	capture_transition_active: z.boolean().optional(), // recovery for stream_id on authority status only
 	stop_cause: stopCauseSchema.optional(), // the cause recorded for the current stream
 	last_end: streamEndSchema.optional(), // the latest stream end
 	active_input: z.string().optional(),

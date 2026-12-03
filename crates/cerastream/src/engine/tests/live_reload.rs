@@ -638,7 +638,7 @@ async fn g13_policy_and_settings_reply_while_a_rebuild_is_held() {
     assert_eq!(settings["live"], "next_only", "{settings}");
 
     gate.release.send(()).unwrap();
-    let rebuilt = until(&mut observer, |frame| frame["state"] == "streaming").await;
+    let rebuilt = until(&mut observer, |frame| frame["session_seq"].is_u64()).await;
     assert_view(&rebuilt, "streaming", Some(&id), false);
     assert_eq!(
         engine
@@ -666,7 +666,7 @@ async fn g14_a_rebuilt_stream_takes_the_reloaded_cap() {
     );
     let (mut observer, _) = observe(&server).await;
     request_transition(&engine, TransitionKind::Suspend);
-    until(&mut observer, |frame| frame["state"] == "streaming").await;
+    until(&mut observer, |frame| frame["session_seq"].is_u64()).await;
     assert_eq!(
         live_max(&engine),
         6000,

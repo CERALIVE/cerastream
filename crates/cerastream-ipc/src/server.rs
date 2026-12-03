@@ -447,6 +447,7 @@ impl Subscription {
     /// watermark is its own order of lifecycle facts.
     fn numbered(&self, mut snapshot: EventEnvelope) -> EventEnvelope {
         if self.authority {
+            snapshot.stamp_authority_capture_transition();
             snapshot.params.set_seq(snapshot.authority_seq);
         }
         snapshot
@@ -460,6 +461,7 @@ impl Subscription {
         if self.status_snapshot && event.params.topic() == EventTopic::Status {
             let mut opted_in = event.clone();
             let seq = if self.authority {
+                opted_in.stamp_authority_capture_transition();
                 event.authority_seq
             } else {
                 event.params.seq()

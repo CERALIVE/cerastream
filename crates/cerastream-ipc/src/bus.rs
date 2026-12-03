@@ -156,6 +156,7 @@ impl EventBus {
             stop_settlement,
             stream_id,
             vacant,
+            capture_transition_active,
             stop_cause,
             last_end,
             ..
@@ -165,6 +166,7 @@ impl EventBus {
                 Some(vacant) => AuthorityView {
                     stream_id: stream_id.clone(),
                     vacant: *vacant,
+                    capture_transition_active: capture_transition_active.unwrap_or_default(),
                     stop_cause: *stop_cause,
                     last_end: last_end.clone(),
                 },
@@ -240,6 +242,7 @@ impl EventBus {
         snapshot.set_seq(seq.load(Ordering::Relaxed));
         let mut envelope = EventEnvelope::new(snapshot);
         envelope.lifecycle = true;
+        envelope.take_authority_capture_transition();
         envelope.authority_seq = self.inner.authority_seq.load(Ordering::Relaxed);
         envelope
     }
@@ -312,20 +315,26 @@ impl EventBus {
         envelope.audience = audience;
         envelope.lifecycle = lifecycle;
         if lifecycle {
+            envelope.take_authority_capture_transition();
             envelope.authority_seq = self.inner.authority_seq.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Event::Status { active_encode, .. } = &mut envelope.params {
+            if let Some(encode) = provisional.then(|| active_encode.take()).flatten() {
+                // Clone the edge without cloning the encode we must withhold.
+                let authority = Arc::new(envelope.clone());
+                if let Event::Status { active_encode, .. } = &mut envelope.params {
+                    *active_encode = Some(encode);
+                }
+                let _ = self.inner.sender.send(Arc::new(envelope));
+                let _ = self.inner.authority.send(authority);
+                return seq;
+            }
         }
         let envelope = Arc::new(envelope);
         if !authority_only {
             let _ = self.inner.sender.send(Arc::clone(&envelope));
         }
-        let authority = if provisional {
-            let mut copy = (*envelope).clone();
-            copy.params = copy.params.with_active_encode(None);
-            Arc::new(copy)
-        } else {
-            envelope
-        };
-        let _ = self.inner.authority.send(authority);
+        let _ = self.inner.authority.send(envelope);
         seq
     }
 }

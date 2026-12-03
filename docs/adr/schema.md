@@ -1488,6 +1488,20 @@ authority-only frame, so their delivery under lag is unchanged. A socket's first
 status subscription fixes both `snapshot` and `authority`; changing either
 needs a new connection.
 
+Every authority `status` edge and snapshot includes the optional boolean
+`capture_transition_active` on supporting engines. It is `true` only for the
+frame's `stream_id`, from the internal recovery claim (before ordinary
+transition telemetry) through graph replacement and its outcome gate,
+including a safe-harbor attempt. The authority view publishes the clear when
+recovery releases its lifecycle lock or that identity ends. A terminal Idle
+edge still reports `true` if recovery owns the lock and the same stream remains
+retained. An operator Apply is not a capture transition. The state and its
+watermark share the lifecycle ordering lock.
+The field is absent on ordinary status and on older producers. In authority
+mode, use it with the owner and `seq` on the observer; never join ordinary
+`active_encode.capture.transition` to an authority frame to decide whether to
+release a parked Stop. Absence is unknown, not a clearance.
+
 On initial subscribe, same-mode resubscribe and lag resync, an authority
 snapshot may carry `active_encode` for the live `stream_id` in that frame.
 The engine samples the resolved graph and its liveness (`pipeline_playing`,
@@ -1927,7 +1941,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 |---------|--------|
 | `0.28.0` (unreleased) | Scoped ordinary Stop pending error and optional terminal `status.stop_settlement` receipt. |
 | `0.29.0` (unreleased) | Optional process identity in `hello`. |
-| `0.30.0` (unreleased) | `lifecycle-authority`: identity, vacancy, cause and end on lifecycle frames; authority subscription with optional settled `active_encode` on snapshots; targeted `stop`; `reload-config` `live_only`. Removes the unreleased `stop-settlement` query. |
+| `0.30.0` (unreleased) | `lifecycle-authority`: identity, vacancy, cause and end on lifecycle frames; authority subscription with ordered `capture_transition_active` and optional settled `active_encode` on snapshots; targeted `stop`; `reload-config` `live_only`. Removes the unreleased `stop-settlement` query. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
 | `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |
