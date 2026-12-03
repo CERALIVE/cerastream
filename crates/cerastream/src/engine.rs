@@ -664,6 +664,8 @@ pub(crate) struct Inner {
     retiring: Option<retirement::SessionRetirement>,
     state: StreamState,
     counter: u64,
+    /// Session generation whose encode may be used as settled authority evidence.
+    settled_encode_generation: u64,
     /// The `StartParams` the live session was built from, so a `change-config`
     /// delta has something to merge onto. `None` whenever `session` is `None`.
     current_params: Option<StartParams>,
@@ -838,6 +840,7 @@ impl Engine {
                 retiring: None,
                 state: StreamState::Idle,
                 counter: 0,
+                settled_encode_generation: 0,
                 current_params: None,
                 change_counter: 0,
                 change_in_flight: false,
@@ -946,14 +949,6 @@ impl Engine {
         }
     }
 
-    /// Publish a lifecycle edge stamped with the engine's authority facts. The
-    /// caller holds `inner`, which orders every lifecycle publication.
-    fn publish_lifecycle(&self, inner: &Inner, event: Event) {
-        if let Some(bus) = self.bus.get() {
-            bus.publish_lifecycle(event.with_authority(&inner.authority()));
-        }
-    }
-
     fn now_ms(&self) -> u64 {
         self.origin.elapsed().as_millis() as u64
     }
@@ -961,6 +956,10 @@ impl Engine {
 
 #[async_trait]
 impl EngineControl for Engine {
+    fn authority_snapshot(&self, bus: &EventBus) -> Option<cerastream_ipc::events::EventEnvelope> {
+        self.sample_authority_snapshot(bus)
+    }
+
     fn lifecycle_permit(&self) -> Result<Option<Box<dyn Send>>, EngineError> {
         let permit = self.lifecycle_jobs.admit()?;
         Ok(Some(Box::new(permit)))

@@ -48,6 +48,10 @@ the same gates without the tag-push-only CeraUI refresh notification.
   reply for another identity. The unreleased `stop-settlement` method,
   `client.stopSettlement()` and `STOP_SETTLEMENT_FEATURE` are removed before
   release; `status.stop_settlement` is unchanged.
+- Authority snapshots can carry optional `active_encode` sampled with the
+  snapshot's live `stream_id`, including the frame counter and liveness.
+  Authority hides provisional encode during Apply and internal recovery;
+  ordinary status delivery is unchanged.
 - `subscribeEvents(params, handler, { onDisconnect })` reports, once per closure,
   that the subscription's connection closed, even when nothing else is in flight.
   It runs after the events already received and before any reconnect attempt.

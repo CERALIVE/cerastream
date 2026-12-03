@@ -368,6 +368,7 @@ impl Engine {
                     // What the operator changed on the candidate while it was proving itself.
                     inner.intent.carry_live(retired.as_ref(), &mut intended);
                     inner.intent.set_intended(intended, &projection);
+                    inner.settled_encode_generation = inner.counter;
                 }
                 self.publish(Event::config_change(
                     attempt_id,
@@ -455,6 +456,7 @@ impl Engine {
                         .intended
                         .as_ref()
                         .is_some_and(|intended| intended != &good.params);
+                    inner.settled_encode_generation = inner.counter;
                 }
                 let reason = cause.to_string();
                 self.publish(Event::config_change(

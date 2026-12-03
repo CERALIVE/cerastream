@@ -277,6 +277,12 @@
       "name": "reload-config.live-not-live-result"
     },
     {
+      "file": "event.status-authority-encode-snapshot.json",
+      "group": "event",
+      "name": "event.status-authority-encode-snapshot",
+      "topic": "status"
+    },
+    {
       "file": "event.status-authority-live.json",
       "group": "event",
       "name": "event.status-authority-live",

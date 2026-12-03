@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::StopCause;
-use cerastream_ipc::messages::{StopResult, TargetedStopOutcome};
+use cerastream_ipc::events::{Event, EventEnvelope, StopCause};
+use cerastream_ipc::messages::{StopResult, StreamState, TargetedStopOutcome};
 use cerastream_ipc::start_attempt::StartAttemptId;
 use cerastream_ipc::EventBus;
 
@@ -21,6 +21,40 @@ enum TargetedStop {
 }
 
 impl Engine {
+    /// Publish a lifecycle edge under the state lock that orders authority facts.
+    pub(super) fn publish_lifecycle(&self, inner: &Inner, event: Event) {
+        if let Some(bus) = self.bus.get() {
+            let event = event.with_authority(&inner.authority());
+            if inner.change_in_flight && inner.state == StreamState::Streaming {
+                bus.publish_provisional_lifecycle(event);
+            } else {
+                bus.publish_lifecycle(event);
+            }
+        }
+    }
+
+    pub(super) fn sample_authority_snapshot(&self, bus: &EventBus) -> Option<EventEnvelope> {
+        // Engine state precedes the bus lifecycle lock on both reads and publishes.
+        let inner = self.inner.lock();
+        let mut snapshot = bus.status_snapshot()?;
+        if let Event::Status {
+            state: StreamState::Streaming,
+            stream_id: Some(id),
+            active_encode,
+            ..
+        } = &mut snapshot.params
+        {
+            if inner.state == StreamState::Streaming
+                && !inner.change_in_flight
+                && inner.settled_encode_generation == inner.counter
+                && inner.is_current_stream(id)
+            {
+                *active_encode = inner.session.as_ref().map(|s| Box::new(s.active_encode()));
+            }
+        }
+        Some(snapshot)
+    }
+
     /// Publish the authority facts if they changed without a lifecycle edge.
     pub(super) fn publish_authority(&self, inner: &Inner) {
         publish_authority(&self.bus, inner);

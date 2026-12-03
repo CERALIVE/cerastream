@@ -1488,6 +1488,21 @@ authority-only frame, so their delivery under lag is unchanged. A socket's first
 status subscription fixes both `snapshot` and `authority`; changing either
 needs a new connection.
 
+On initial subscribe, same-mode resubscribe and lag resync, an authority
+snapshot may carry `active_encode` for the live `stream_id` in that frame.
+The engine samples the resolved graph and its liveness (`pipeline_playing`,
+`frames_emitted`) under the same state lock as the snapshot's stream identity
+and sequence cut. An explicit refresh can have the same `seq` but newer
+encode readings. A snapshot omits encode if no current graph has settled,
+including throughout Apply (and its rollback) or an internal recovery. A
+rebuild's interim Streaming edge also omits encode on the authority socket.
+Ordinary snapshots and ordinary telemetry are unchanged.
+
+To reconcile a saved Apply, use only the encode on a fresh authority snapshot
+for the exact pair of `hello.instance_id` and snapshot `stream_id`. Missing
+encode is no evidence of the outcome; do not substitute earlier status or
+ordinary telemetry. A snapshot does not change Stop's ordering or targeting.
+
 `stop` accepts `attempt_id` and `cause`. Without `attempt_id` it is today's
 device-wide Stop. With one, the engine matches the identity before any effect
 and replies `{state, attempt_id, outcome}`:
@@ -1912,7 +1927,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 |---------|--------|
 | `0.28.0` (unreleased) | Scoped ordinary Stop pending error and optional terminal `status.stop_settlement` receipt. |
 | `0.29.0` (unreleased) | Optional process identity in `hello`. |
-| `0.30.0` (unreleased) | `lifecycle-authority`: identity, vacancy, cause and end on lifecycle frames; authority subscription; targeted `stop`; `reload-config` `live_only`. Removes the unreleased `stop-settlement` query. |
+| `0.30.0` (unreleased) | `lifecycle-authority`: identity, vacancy, cause and end on lifecycle frames; authority subscription with optional settled `active_encode` on snapshots; targeted `stop`; `reload-config` `live_only`. Removes the unreleased `stop-settlement` query. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
 | `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |

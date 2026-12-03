@@ -524,6 +524,9 @@ impl Engine {
             }
             session.failover_rate_policy = inner.failover_rate_policy;
             inner.counter += 1;
+            if initial.is_some() || created_legacy {
+                inner.settled_encode_generation = inner.counter;
+            }
             session_id = format!("cs-{}", inner.counter);
             session.session_id = session_id.clone();
             session.launch.seq = inner.counter;

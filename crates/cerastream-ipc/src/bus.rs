@@ -139,6 +139,16 @@ impl EventBus {
 
     /// Publish a lifecycle edge. The engine calls this under its state lock.
     pub fn publish_lifecycle(&self, event: Event) -> u64 {
+        self.publish_lifecycle_edge(event, false)
+    }
+
+    /// A rebuild can reach Streaming before its outcome gate passes. Keep its
+    /// telemetry on the ordinary ring, but do not offer it as authority evidence.
+    pub fn publish_provisional_lifecycle(&self, event: Event) -> u64 {
+        self.publish_lifecycle_edge(event, true)
+    }
+
+    fn publish_lifecycle_edge(&self, event: Event, provisional: bool) -> u64 {
         let mut lifecycle = self.lifecycle();
         if let Event::Status {
             state,
@@ -169,12 +179,12 @@ impl EventBus {
                 stop_settlement: stop_settlement.clone(),
                 authority,
             };
-            let seq = self.send(event, EventAudience::Everyone, true);
+            let seq = self.send(event, EventAudience::Everyone, true, provisional);
             self.persist_authority(lifecycle.as_ref(), &next.authority);
             *lifecycle = Some(next);
             return seq;
         }
-        self.send(event, EventAudience::Everyone, true)
+        self.send(event, EventAudience::Everyone, true, provisional)
     }
 
     /// Publish the engine's authority facts when they changed without a lifecycle
@@ -189,33 +199,31 @@ impl EventBus {
         let event = Event::status(current.state, current.state == StreamState::Streaming, None)
             .with_attempt(current.attempt.clone())
             .with_authority(&view);
-        let seq = self.send(event, EventAudience::Authority, true);
+        let seq = self.send(event, EventAudience::Authority, true, false);
         self.persist_authority(Some(current), &view);
         current.authority = view;
         Some(seq)
     }
 
-    /// A status snapshot and the ring after it: an authority subscription reads
-    /// the ring that also carries authority-only frames, every other the base ring.
+    pub(crate) fn subscribe_authority(&self) -> broadcast::Receiver<Arc<EventEnvelope>> {
+        self.inner.authority.subscribe()
+    }
+
+    /// An ordinary status snapshot and the ring after it.
     pub(crate) fn subscribe_with_status(
         &self,
-        authority: bool,
     ) -> (
         broadcast::Receiver<Arc<EventEnvelope>>,
         Option<EventEnvelope>,
     ) {
         let lifecycle = self.lifecycle();
-        let receiver = if authority && lifecycle.is_some() {
-            self.inner.authority.subscribe()
-        } else {
-            self.subscribe()
-        };
+        let receiver = self.subscribe();
         let snapshot = lifecycle.as_ref().map(|current| self.snapshot(current));
         (receiver, snapshot)
     }
 
     /// The current lifecycle as a fresh snapshot, for a subscriber that lost frames.
-    pub(crate) fn status_snapshot(&self) -> Option<EventEnvelope> {
+    pub fn status_snapshot(&self) -> Option<EventEnvelope> {
         let lifecycle = self.lifecycle();
         lifecycle.as_ref().map(|current| self.snapshot(current))
     }
@@ -278,12 +286,18 @@ impl EventBus {
                 }
                 _ => EventAudience::Everyone,
             };
-            return self.send(event, audience, false);
+            return self.send(event, audience, false, false);
         }
-        self.send(event, EventAudience::Everyone, false)
+        self.send(event, EventAudience::Everyone, false, false)
     }
 
-    fn send(&self, mut event: Event, audience: EventAudience, lifecycle: bool) -> u64 {
+    fn send(
+        &self,
+        mut event: Event,
+        audience: EventAudience,
+        lifecycle: bool,
+        provisional: bool,
+    ) -> u64 {
         let counter = &self.inner.seqs[topic_index(event.topic())];
         // An authority-only frame takes no status `seq`, so every other view
         // numbers its frames exactly as before; it is ordered by `authority_seq`.
@@ -304,7 +318,14 @@ impl EventBus {
         if !authority_only {
             let _ = self.inner.sender.send(Arc::clone(&envelope));
         }
-        let _ = self.inner.authority.send(envelope);
+        let authority = if provisional {
+            let mut copy = (*envelope).clone();
+            copy.params = copy.params.with_active_encode(None);
+            Arc::new(copy)
+        } else {
+            envelope
+        };
+        let _ = self.inner.authority.send(authority);
         seq
     }
 }

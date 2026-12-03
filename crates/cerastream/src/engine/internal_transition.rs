@@ -330,6 +330,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
 
     if primary_ok {
         let mut inner = engine.inner.lock();
+        inner.settled_encode_generation = inner.counter;
         if request.kind == TransitionKind::Resume {
             inner.intent.suspended_input_id = None;
         }
@@ -389,6 +390,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
 
     if harbor_ok {
         let mut inner = engine.inner.lock();
+        inner.settled_encode_generation = inner.counter;
         let previous_cause = inner.intent.suspension.map(|s| s.suspension_kind);
         inner.intent.suspension = suspension_after_success(
             TransitionKind::SafeHarbor,
