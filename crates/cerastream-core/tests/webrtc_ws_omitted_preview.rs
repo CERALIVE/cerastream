@@ -145,12 +145,13 @@ async fn start_socket(addr: std::net::SocketAddr) -> ClientSocket {
     ws
 }
 
-/// Dial, answer the offer, and return only once real RTP buffers arrived — the
-/// precondition the defect needs (an ALREADY-PLAYING viewer), without a sleep.
-async fn play_webrtc(addr: std::net::SocketAddr) -> ClientSocket {
+/// Dial and wait for real RTP. Hold one actual connected notification across
+/// the handoff so the established-viewer test always sees in-flight signaling.
+async fn play_webrtc(addr: std::net::SocketAddr) -> (ClientSocket, serde_json::Value) {
     let mut ws = start_socket(addr).await;
     let peer = Answerer::new();
     let mut tick = tokio::time::interval(Duration::from_millis(5));
+    let mut pending_connected = None;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             tokio::select! {
@@ -163,7 +164,7 @@ async fn play_webrtc(addr: std::net::SocketAddr) -> ClientSocket {
                             u32::try_from(frame["sdpMLineIndex"].as_u64().unwrap()).unwrap(),
                             frame["candidate"].as_str().unwrap(),
                         ),
-                        "webrtc-connected" => {}
+                        "webrtc-connected" => { pending_connected.get_or_insert(frame); }
                         other => panic!("unexpected WebRTC frame: {other}: {frame}"),
                     }
                 }
@@ -176,7 +177,7 @@ async fn play_webrtc(addr: std::net::SocketAddr) -> ClientSocket {
                         };
                         ws.send(Message::text(frame.to_string())).await.unwrap();
                     }
-                    if peer.received.load(Ordering::Relaxed) >= 60 { break; }
+                    if pending_connected.is_some() && peer.received.load(Ordering::Relaxed) >= 60 { break; }
                 }
             }
         }
@@ -184,7 +185,7 @@ async fn play_webrtc(addr: std::net::SocketAddr) -> ClientSocket {
     .await
     .expect("webrtc media deadline");
     drop(peer);
-    ws
+    (ws, pending_connected.expect("connected notification"))
 }
 
 async fn next_text_frame(ws: &mut ClientSocket) -> serde_json::Value {
@@ -197,11 +198,25 @@ async fn next_text_frame(ws: &mut ClientSocket) -> serde_json::Value {
     }
 }
 
-async fn assert_pipeline_failed(ws: &mut ClientSocket, allow_inflight_ice: bool) {
+async fn assert_pipeline_failed(
+    ws: &mut ClientSocket,
+    mut pending_connected: Option<serde_json::Value>,
+) {
+    let established = pending_connected.is_some();
     let event = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let event = next_text_frame(ws).await;
-            if allow_inflight_ice && event["type"] == "webrtc-ice" {
+            let event = match pending_connected.take() {
+                Some(frame) => frame,
+                None => next_text_frame(ws).await,
+            };
+            // Media and signaling arrive independently. Only an established
+            // viewer can have ICE candidates or connected notifications queued.
+            if established
+                && matches!(
+                    event["type"].as_str(),
+                    Some("webrtc-ice" | "webrtc-connected")
+                )
+            {
                 continue;
             }
             break event;
@@ -270,7 +285,7 @@ async fn assert_stop_releases(server: &PreviewServer, ws: &mut ClientSocket) {
 async fn omitted_live_preview_reports_failure_to_established_webrtc() {
     let leg = Arc::new(OmissibleLeg::default());
     let mut fx = fixture(Arc::clone(&leg)).await;
-    let mut ws = play_webrtc(fx.addr).await;
+    let (mut ws, pending_connected) = play_webrtc(fx.addr).await;
 
     fx.stop_producer.send(()).unwrap();
     fx.tasks.join_next().await.unwrap().unwrap();
@@ -282,7 +297,7 @@ async fn omitted_live_preview_reports_failure_to_established_webrtc() {
         ))
         .expect("established viewer subscribed before omission");
 
-    assert_pipeline_failed(&mut ws, true).await;
+    assert_pipeline_failed(&mut ws, Some(pending_connected)).await;
     assert_pong(&mut ws).await;
     assert_eq!(
         fx.server.publisher().receiver_count(),
@@ -297,7 +312,7 @@ async fn omitted_live_preview_reports_failure_to_established_webrtc() {
 async fn omitted_live_preview_reports_failure_on_warm_webrtc_reconnect() {
     let leg = Arc::new(OmissibleLeg::default());
     let mut fx = fixture(Arc::clone(&leg)).await;
-    let mut ws = play_webrtc(fx.addr).await;
+    let (mut ws, _) = play_webrtc(fx.addr).await;
     assert_stop_releases(&fx.server, &mut ws).await;
     drop(ws);
 
@@ -306,7 +321,7 @@ async fn omitted_live_preview_reports_failure_on_warm_webrtc_reconnect() {
     leg.omitted.store(true, Ordering::Release);
     let mut rejoin = start_socket(fx.addr).await;
 
-    assert_pipeline_failed(&mut rejoin, false).await;
+    assert_pipeline_failed(&mut rejoin, None).await;
     assert_pong(&mut rejoin).await;
     assert_eq!(
         fx.server.publisher().receiver_count(),
@@ -341,7 +356,7 @@ async fn failed_webrtc_control_socket_evicts_silent_viewer() {
     tasks.spawn(server.serve(listener));
 
     let mut ws = start_socket(addr).await;
-    assert_pipeline_failed(&mut ws, false).await;
+    assert_pipeline_failed(&mut ws, None).await;
     // Keep TCP open but bypass tungstenite, which would automatically pong.
     let MaybeTlsStream::Plain(mut tcp) = ws.into_inner() else {
         panic!("expected a plain TCP socket");
