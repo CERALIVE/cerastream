@@ -36,7 +36,7 @@ use super::egress_signals::{
     resume_rewind_chunks, LinkEdgeLog, SendBufferDetector, RECONNECT_POLL_MS, STATS_POLL_MS,
 };
 use super::encode::streaming_status;
-use super::pipeline::{egress_chunk, EgressOutcome};
+use super::pipeline::{egress_chunk_guarded, EgressOutcome};
 use super::transport::EgressReconnectOutcome;
 use super::{mark_chunk_discontinuous, Engine, Inner};
 
@@ -84,7 +84,11 @@ impl EgressCtx {
         transport: &dyn Transport,
         liveness: &FrameLiveness,
         payload: &[u8],
+        closed: &AtomicBool,
     ) -> bool {
+        if closed.load(Ordering::Acquire) {
+            return false;
+        }
         if transport.send(payload).is_ok_and(|accepted| accepted > 0) {
             liveness.record(self.now_ms());
             true
@@ -149,6 +153,7 @@ pub(crate) struct EgressHandles {
     /// Kept until the worker applies the connect result to its own send state.
     pub(crate) reconnect_in_flight: Arc<AtomicBool>,
     pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) sends_closed: Arc<AtomicBool>,
     /// Flipped by the worker as its LAST act, so shutdown can join it under a
     /// deadline instead of parking on a blocking `srt_send` (§7.5).
     pub(crate) finished: Arc<AtomicBool>,
@@ -180,6 +185,7 @@ impl EgressHandles {
             down: Arc::new(AtomicBool::new(false)),
             reconnect_in_flight: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
+            sends_closed: Arc::new(AtomicBool::new(false)),
             finished: Arc::new(AtomicBool::new(false)),
             snd_buf_pkts: Arc::new(AtomicI32::new(0)),
         }
@@ -223,13 +229,18 @@ pub(crate) struct EgressWorker {
 
 impl EgressWorker {
     pub(super) fn send_ring_chunk(&self, payload: &[u8]) -> EgressOutcome {
-        egress_chunk(
+        egress_chunk_guarded(
             payload,
             self.spool.as_deref(),
             &self.reconnect_request,
+            &self.handles.sends_closed,
             || {
-                self.ctx
-                    .send_media(self.transport.as_ref(), &self.liveness, payload)
+                self.ctx.send_media(
+                    self.transport.as_ref(),
+                    &self.liveness,
+                    payload,
+                    &self.handles.sends_closed,
+                )
             },
         )
     }
@@ -268,7 +279,9 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
     let idle = Duration::from_millis(WORKER_IDLE_MS);
     let reconnect_poll = Duration::from_millis(RECONNECT_POLL_MS);
 
-    while !worker.handles.stop.load(Ordering::Acquire) {
+    while !worker.handles.stop.load(Ordering::Acquire)
+        && !worker.handles.sends_closed.load(Ordering::Acquire)
+    {
         let now_ms = worker.ctx.now_ms();
 
         // A disk spool engaged behind the ring changes what the ring IS: a hand-off
@@ -321,7 +334,9 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             }
         }
         if let (true, Some(spool)) = (spool_absorbing, worker.spool.as_ref()) {
-            absorb_into_spool_tail(&worker, spool, &mut buf);
+            if !absorb_into_spool_tail(&worker, spool, &mut buf) {
+                break;
+            }
         }
 
         // §6.5 — evaluated on EVERY iteration, never on a timer.
@@ -399,6 +414,9 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 .handles
                 .reconnect_in_flight
                 .store(false, Ordering::Release);
+            if worker.handles.sends_closed.load(Ordering::Acquire) {
+                break;
+            }
             if worker.handles.terminal.load(Ordering::Acquire) {
                 continue;
             }
@@ -426,6 +444,9 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                     // the outage in 450 ms and then waits forever on an episode
                     // nobody opened — measured on the board as a 30 s outage that
                     // never recovered and died to the watchdog 73 s later.
+                    if worker.handles.sends_closed.load(Ordering::Acquire) {
+                        break;
+                    }
                     worker.reconnect_request.store(true, Ordering::Release);
                     alarm_depth = Some(depth);
                     reconnecting = true;
@@ -467,6 +488,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 reconnecting = true;
                 blocked = blocks_on_failure;
             }
+            EgressOutcome::Stopped => break,
         }
     }
     worker.handles.finished.store(true, Ordering::Release);
@@ -487,7 +509,9 @@ fn drain_spool(worker: &EgressWorker, buf: &mut Vec<u8>) {
     };
     let slice = Duration::from_millis(DRAIN_SLICE_MS);
     while spool.is_engaged() && !worker.handles.stop.load(Ordering::Acquire) {
-        absorb_into_spool_tail(worker, spool, buf);
+        if !absorb_into_spool_tail(worker, spool, buf) {
+            return;
+        }
         if !drain_step(
             &worker.ctx,
             &worker.handles.stop,
@@ -502,20 +526,29 @@ fn drain_spool(worker: &EgressWorker, buf: &mut Vec<u8>) {
 /// Move every chunk the ring currently holds unsent onto the engaged spool's
 /// tail, preserving FIFO. Non-blocking: it stops as soon as the ring is caught up
 /// or the spool disengages under it.
-fn absorb_into_spool_tail(worker: &EgressWorker, spool: &DiskSpool, buf: &mut Vec<u8>) {
+fn absorb_into_spool_tail(worker: &EgressWorker, spool: &DiskSpool, buf: &mut Vec<u8>) -> bool {
+    let admit = || !worker.handles.sends_closed.load(Ordering::Acquire);
     while let Some(pending) = worker.handles.ring.next_unsent(buf, Duration::ZERO) {
+        if !admit() {
+            return false;
+        }
         if pending.discontinuous {
             mark_chunk_discontinuous(buf);
         }
-        match spool.try_spool(buf) {
+        let result = spool.try_spool_while(buf, admit);
+        if !admit() {
+            return false;
+        }
+        match result {
             Ok(Some(_)) => worker.handles.ring.commit_absorbed(pending.seq),
-            Ok(None) => return,
+            Ok(None) => return true,
             Err(e) => {
                 cerastream_core::jlog!(Error, "spool write failed: {e}");
                 worker.handles.ring.commit_absorbed(pending.seq);
             }
         }
     }
+    admit()
 }
 
 /// Join `handle` but never past `deadline`; `false` when the deadline expired and

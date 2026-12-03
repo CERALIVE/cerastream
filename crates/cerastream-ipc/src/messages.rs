@@ -451,6 +451,9 @@ pub struct StopParams {
     /// Additive (`lifecycle-authority`): why the caller stops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<crate::events::StopCause>,
+    /// Restore idle preview settings if this exact change was not accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discard_change: Option<crate::config_change::ChangeAttemptId>,
 }
 
 /// `stop` result (`stopResultSchema`).

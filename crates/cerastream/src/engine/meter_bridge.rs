@@ -88,6 +88,16 @@ impl Engine {
         // The tap and graph locks are already released. Keep the session fence through
         // publication so Stop cannot overtake a current delivery.
         let inner = self.inner.lock();
+        if inner.state == StreamState::Stopping
+            || inner.operator_stop_matched()
+            || (inner.session.is_none()
+                && inner
+                    .retiring
+                    .as_ref()
+                    .is_some_and(|slot| !slot.has_idle_reload()))
+        {
+            return;
+        }
         let current = inner.state != StreamState::Stopping
             && inner
                 .session

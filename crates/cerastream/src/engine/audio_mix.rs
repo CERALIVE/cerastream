@@ -26,8 +26,8 @@ use parking_lot::Mutex;
 use super::audio::{
     build_audio_leg_chain, build_audio_leg_chain_named, build_program_audio_tail_named,
     can_reprobe, fix_program_clock, initial_audio_delay_ms, make_audio_encode_pair,
-    make_silence_source, probe_audio_open, probe_audio_open_with_timeout, realize_audio_source,
-    resolve_selected_audio, AudioSourceFactory, ProgramAudioBranch, AUDIO_SILENCE_LEG_ID,
+    make_silence_source, probe_program_audio, realize_audio_source, resolve_selected_audio,
+    AudioSafety, AudioSourceFactory, ProgramAudioBranch, AUDIO_SILENCE_LEG_ID,
 };
 use super::audio_meter::mode::MeterMode;
 use super::capture_resilience::StartOrigin;
@@ -43,7 +43,7 @@ pub(super) mod levels;
 mod live;
 pub(super) mod rebind;
 
-use fence::Fence;
+pub(super) use fence::Fence;
 use graph::{CaptureOpen, Leg, MixGraph};
 
 #[derive(Clone)]
@@ -58,6 +58,7 @@ pub(super) struct ProgramAudioMix {
     /// One re-bind at a time, in request order.
     rebinding: Arc<tokio::sync::Mutex<()>>,
     fence: Arc<Fence>,
+    safety: AudioSafety,
     /// Steps where a test holds the next re-bind that gets there.
     #[cfg(test)]
     holds: Arc<Mutex<Vec<RebindHold>>>,
@@ -71,6 +72,9 @@ type RebindHold = (
 );
 
 impl ProgramAudioMix {
+    pub(super) fn admission(&self) -> Arc<Fence> {
+        Arc::clone(&self.fence)
+    }
     /// Device captures in open order, for the actuator that drives their switches.
     pub(super) fn device_branches(&self) -> Vec<(u64, Arc<Mutex<ProgramAudioBranch>>)> {
         let graph = self.graph.lock();
@@ -123,7 +127,7 @@ impl ProgramAudioMix {
             branch.lock().release();
         }
         for capture in live {
-            graph::discard(pipeline, &capture);
+            graph::discard(pipeline, &capture, &self.safety);
         }
     }
 
@@ -285,6 +289,7 @@ pub(super) struct ProgramAudioBuild<'a> {
     pub backend: AudioBackend,
     pub origin: StartOrigin,
     pub bound: Option<&'a Arc<BoundAudio>>,
+    pub safety: &'a AudioSafety,
 }
 
 pub(super) struct SessionAudio {
@@ -423,6 +428,7 @@ impl Engine {
     ) -> Result<SessionAudio, EngineError> {
         let backend = build.backend;
         let registry = &self.device_registry;
+        let safety = build.safety.clone();
         self.build_session_audio_with(
             build,
             &|input_id| {
@@ -432,10 +438,7 @@ impl Engine {
                 })
             },
             Arc::new(move |spec, target, budget| {
-                match budget {
-                    Some(budget) => probe_audio_open_with_timeout(backend, target, budget)?,
-                    None => probe_audio_open(backend, target)?,
-                }
+                probe_program_audio(backend, target, budget, &safety)?;
                 realize_audio_source(spec)
             }),
         )
@@ -486,6 +489,7 @@ impl Engine {
                     && input.silent != Some(true)
                     && self.device_registry_guard().pipewire_target(key).is_none();
                 if missing {
+                    build.safety.admit()?;
                     if let Some(Ok((target, remaining))) = recover(key) {
                         recovery_deadlines.insert(target, Instant::now() + remaining);
                         recovered.insert(key.to_string());
@@ -520,6 +524,7 @@ impl Engine {
             &self.device_registry,
             factory,
             build.bound,
+            build.safety.clone(),
         )?;
         Ok(SessionAudio {
             legacy: None,
@@ -539,7 +544,7 @@ pub(super) fn build_program_mix_with_factory(
     registry: &std::sync::Mutex<DeviceRegistry>,
     factory: Arc<AudioSourceFactory>,
 ) -> Result<ProgramAudioMix, EngineError> {
-    build_program_mix(build, registry, factory, None)
+    build_program_mix(build, registry, factory, None, AudioSafety::default())
 }
 
 fn build_program_mix(
@@ -547,6 +552,7 @@ fn build_program_mix(
     registry: &std::sync::Mutex<DeviceRegistry>,
     factory: Arc<AudioSourceFactory>,
     bound: Option<&Arc<BoundAudio>>,
+    safety: AudioSafety,
 ) -> Result<ProgramAudioMix, EngineError> {
     let inputs = build
         .audio
@@ -616,6 +622,7 @@ fn build_program_mix(
         origin: build.origin,
         factory: &factory,
         bound: bound.map(Arc::as_ref),
+        safety: &safety,
     };
     for (index, input) in inputs.iter().enumerate() {
         input_ids.push(input.input_id.clone());
@@ -709,6 +716,7 @@ fn build_program_mix(
         bound: bound.cloned(),
         rebinding: Arc::default(),
         fence: Arc::default(),
+        safety,
         #[cfg(test)]
         holds: Arc::default(),
     })

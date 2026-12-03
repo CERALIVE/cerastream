@@ -92,6 +92,8 @@ pub(crate) struct ResolvedEncode {
     pub(crate) intent: CaptureIntent,
     pub(crate) audio_backend: AudioBackend,
     pub(super) bound_audio: Option<Arc<BoundAudio>>,
+    pub(super) safety: super::audio::AudioSafety,
+    probe_admission: Option<super::mic_routes::CaptureRelease>,
 }
 
 impl ResolvedEncode {
@@ -100,6 +102,7 @@ impl ResolvedEncode {
             .as_deref()
             .and_then(BoundAudio::capture_release)
             .map(Arc::as_ref)
+            .or(self.probe_admission.as_ref())
     }
 }
 
@@ -141,6 +144,8 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
         intent,
         audio_backend,
         bound_audio: None,
+        safety: super::audio::AudioSafety::default(),
+        probe_admission: None,
     })
 }
 
@@ -162,6 +167,7 @@ impl Engine {
             backend: resolved.audio_backend,
             origin,
             bound: resolved.bound_audio.as_ref(),
+            safety: &resolved.safety,
         })
     }
 
@@ -174,6 +180,7 @@ impl Engine {
         audio_backend: AudioBackend,
         origin: StartOrigin,
         bound_audio: Option<Arc<BoundAudio>>,
+        safety: super::audio::AudioSafety,
     ) -> Result<Session, EngineError> {
         #[cfg(test)]
         {
@@ -182,7 +189,7 @@ impl Engine {
                 return factory();
             }
         }
-        self.build_session_bound(params, audio_backend, origin, bound_audio)
+        self.build_session_bound(params, audio_backend, origin, bound_audio, safety)
     }
 
     #[cfg(test)]
@@ -209,7 +216,13 @@ impl Engine {
         audio_backend: AudioBackend,
         origin: StartOrigin,
     ) -> Result<Session, EngineError> {
-        self.build_session_bound(params, audio_backend, origin, None)
+        self.build_session_bound(
+            params,
+            audio_backend,
+            origin,
+            None,
+            super::audio::AudioSafety::default(),
+        )
     }
 
     fn build_session_bound(
@@ -218,11 +231,18 @@ impl Engine {
         audio_backend: AudioBackend,
         origin: StartOrigin,
         bound_audio: Option<Arc<BoundAudio>>,
+        safety: super::audio::AudioSafety,
     ) -> Result<Session, EngineError> {
         let mut resolved =
             resolve_session_encode_with_audio_backend(self.platform, params, audio_backend)?;
         resolved.bound_audio = bound_audio;
+        resolved.probe_admission = safety
+            .cancel
+            .clone()
+            .map(super::mic_routes::CaptureRelease::with_admission);
+        resolved.safety = safety;
         let preflight_encoder = || {
+            resolved.safety.admit()?;
             ensure_encoder_survives(
                 self.plan,
                 EncoderProbeRequest {
@@ -238,7 +258,7 @@ impl Engine {
         // — rather than after a successful start — is what lets the idle preview
         // follow the configuration even when the stream itself never connects, and
         // it leaves no second fallible resolve for a later caller to swallow.
-        if origin == StartOrigin::Operator {
+        if origin == StartOrigin::Operator && !self.inner.lock().change_in_flight {
             self.preview_leg
                 .capture_geometry()
                 .record(&resolved.overrides);
@@ -252,6 +272,7 @@ impl Engine {
                 ));
             }
             preflight_encoder()?;
+            resolved.safety.admit()?;
             return self.build_transcode_session(
                 params,
                 resolved,
@@ -261,6 +282,7 @@ impl Engine {
                 origin,
             );
         }
+        resolved.safety.admit()?;
         match self.resolve_passthrough_decision(params, &resolved)? {
             PassthroughDecision::Passthrough { kind, gop_probe_ms } => {
                 self.build_passthrough_session(params, &resolved, kind, gop_probe_ms, origin)

@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use cerastream_core::config::AudioBackend;
@@ -31,6 +31,9 @@ pub(super) struct SessionRetirement {
     ended: bool,
     stop_pending: bool,
     restore_audio: bool,
+    deadline: Instant,
+    media: Option<super::authority::StopMedia>,
+    native_released: Option<Arc<OnceLock<bool>>>,
     applied_backend: Option<AudioBackend>,
     idle_reload: Option<IdleReload>,
     runtime: tokio::runtime::Handle,
@@ -78,7 +81,7 @@ impl SessionRetirement {
             && matches!(self.failure, Some(RetirementFailure::BackendApply { .. }))
     }
 
-    fn new(restore_audio: bool) -> Self {
+    fn new(restore_audio: bool, deadline: Instant) -> Self {
         Self {
             task: JoinSet::new(),
             failure: None,
@@ -87,6 +90,9 @@ impl SessionRetirement {
             ended: false,
             stop_pending: false,
             restore_audio,
+            deadline,
+            media: None,
+            native_released: None,
             applied_backend: None,
             idle_reload: None,
             runtime: tokio::runtime::Handle::current(),
@@ -101,6 +107,8 @@ impl SessionRetirement {
     ) {
         let monitor = Arc::clone(&engine.audio_monitor);
         let meter = Arc::clone(&engine.audio_meter);
+        #[cfg(test)]
+        let passes = Arc::clone(&engine.restore_passes);
         self.task.spawn_on(
             async move {
                 tokio::task::spawn_blocking(move || {
@@ -115,6 +123,8 @@ impl SessionRetirement {
                 })
                 .await
                 .map_err(RetirementFailure::Worker)??;
+                #[cfg(test)]
+                passes.fetch_add(1, Ordering::SeqCst);
                 before_commit.await;
                 Ok(Some(backend))
             },
@@ -157,6 +167,12 @@ impl SessionRetirement {
 
     pub(super) fn failed(&self) -> bool {
         self.failure.is_some()
+    }
+
+    pub(super) fn cut_in_media(&self) {
+        if let Some(media) = &self.media {
+            media.close();
+        }
     }
 
     /// The stream this slot still holds, if any.
@@ -208,8 +224,10 @@ impl SessionRetirement {
         }
         let failure = match self.task.try_join_next() {
             Some(Ok(Ok(applied))) => {
-                self.applied_backend = applied;
-                return true;
+                if let Some(applied) = applied {
+                    self.applied_backend = Some(applied);
+                }
+                return self.task.is_empty();
             }
             Some(Ok(Err(failure))) => failure,
             Some(Err(error)) => RetirementFailure::Worker(error),
@@ -236,22 +254,70 @@ impl SessionRetirement {
     }
 }
 
-impl Inner {
+impl Engine {
     /// Terminal paths restore the current preference; an intermediate graph
     /// replacement only waits for native release and keeps its bound backend.
     /// Returns true when native release has already settled and only restore is owed.
-    fn request_terminal_audio_restore(&mut self) -> bool {
-        if let Some(retiring) = self.retiring.as_mut() {
-            retiring.restore_audio = true;
-            false
-        } else {
-            self.retiring = Some(SessionRetirement::new(true));
-            true
+    fn request_terminal_audio_restore(&self, inner: &mut Inner, deadline: Instant) -> bool {
+        let restore_only = inner.retiring.is_none();
+        let retiring = inner
+            .retiring
+            .get_or_insert_with(|| SessionRetirement::new(false, deadline));
+        self.start_handback(retiring);
+        restore_only
+    }
+
+    fn start_handback(&self, retiring: &mut SessionRetirement) {
+        if std::mem::replace(&mut retiring.restore_audio, true) || retiring.failure.is_some() {
+            return;
+        }
+        let native = retiring.native_released.clone();
+        let kept = Arc::clone(&self.kept_capture);
+        let preview = Arc::clone(&self.preview_leg);
+        let meter = Arc::clone(&self.audio_meter);
+        let bus = Arc::clone(&self.bus);
+        retiring.task.spawn_blocking_on(
+            move || {
+                if native.is_some_and(|released| !*released.wait()) {
+                    // The native job itself reports the failure, retaining its resources.
+                    return Ok(None);
+                }
+                kept.wait_jobs();
+                if !kept.release_all() {
+                    return Err(RetirementFailure::Native {
+                        _held: Unreleased::Capture { _capture: kept },
+                    });
+                }
+                super::meter_bridge::release_stream_meter(&meter, &bus);
+                preview.leave_session();
+                Ok(None)
+            },
+            &retiring.runtime,
+        );
+    }
+
+    pub(super) fn leave_to_operator_stop(&self, inner: &mut Inner) {
+        inner.rebuild_cancel = None;
+        if inner.session.is_none() {
+            let deadline = inner
+                .last_release_deadline
+                .unwrap_or_else(|| Instant::now() + self.change_deadlines.lock().teardown());
+            self.request_terminal_audio_restore(inner, deadline);
+            inner.assembling = None;
+            if inner.state != StreamState::Stopping {
+                inner.state = StreamState::Stopping;
+                self.publish_lifecycle(inner, Event::status(StreamState::Stopping, false, None));
+            }
         }
     }
-}
 
-impl Engine {
+    pub(super) fn retirement_deadline(&self) -> Option<Instant> {
+        self.inner
+            .lock()
+            .retiring
+            .as_ref()
+            .map(|slot| slot.deadline)
+    }
     /// Save without applying when a launch or retirement already owns audio.
     pub(super) fn save_next_audio_backend(&self, backend: AudioBackend) -> bool {
         let mut inner = self.inner.lock();
@@ -283,7 +349,10 @@ impl Engine {
         before_commit: impl Future<Output = ()> + Send + 'static,
     ) -> oneshot::Receiver<Result<(), EngineError>> {
         let (reply, receipt) = oneshot::channel();
-        let mut owner = SessionRetirement::new(true);
+        let mut owner = SessionRetirement::new(
+            true,
+            Instant::now() + self.change_deadlines.lock().teardown(),
+        );
         owner.idle_reload = Some(IdleReload::Pending { backend, reply });
         let mut inner = self.inner.lock();
         owner.apply_backend(self, backend, before_commit);
@@ -300,7 +369,11 @@ impl Engine {
     pub(super) async fn settle_terminal_audio(&self, deadline: Option<Instant>) -> bool {
         let native_released = {
             let mut inner = self.inner.lock();
-            let native_released = inner.request_terminal_audio_restore();
+            let native_released = self.request_terminal_audio_restore(
+                &mut inner,
+                deadline
+                    .unwrap_or_else(|| Instant::now() + self.change_deadlines.lock().teardown()),
+            );
             inner.finish_attempt();
             self.publish_authority(&inner);
             native_released
@@ -338,6 +411,7 @@ impl Engine {
         mut session: Session,
         restore_audio: bool,
     ) {
+        let media = super::authority::StopMedia::from_session(&session);
         session.cancel_reconnect();
         self.install_release(inner, restore_audio, move || {
             if !session.teardown_retained() {
@@ -356,8 +430,12 @@ impl Engine {
                 }
             }
             drop(session);
+            crate::memory_policy::after_session_drop();
             Ok(())
         });
+        if let Some(slot) = &mut inner.retiring {
+            slot.media = Some(media);
+        }
     }
 
     pub(super) fn install_capture_retirement(
@@ -381,16 +459,27 @@ impl Engine {
         restore_audio: bool,
         release: impl FnOnce() -> Result<(), Unreleased> + Send + 'static,
     ) {
-        let preview = Arc::clone(&self.preview_leg);
-        let meter = Arc::clone(&self.audio_meter);
-        let bus = Arc::clone(&self.bus);
-        let mut retiring = SessionRetirement::new(restore_audio);
+        struct NativeReceipt(Arc<OnceLock<bool>>);
+        impl Drop for NativeReceipt {
+            fn drop(&mut self) {
+                self.0.get_or_init(|| false);
+            }
+        }
+        let deadline = Instant::now() + self.change_deadlines.lock().teardown();
+        inner.last_release_deadline = Some(deadline);
+        let mut retiring = SessionRetirement::new(false, deadline);
+        let native = Arc::new(OnceLock::new());
+        retiring.native_released = Some(Arc::clone(&native));
+        let receipt = NativeReceipt(native);
         retiring.task.spawn_blocking(move || {
+            let receipt = receipt;
             release().map_err(|held| RetirementFailure::Native { _held: held })?;
-            super::meter_bridge::release_stream_meter(&meter, &bus);
-            preview.leave_session();
+            receipt.0.get_or_init(|| true);
             Ok(None)
         });
+        if restore_audio {
+            self.start_handback(&mut retiring);
+        }
         inner.retiring = Some(retiring);
     }
 
@@ -512,16 +601,15 @@ impl Engine {
         let committed = owner.committed.load(Ordering::Acquire);
         // A committed owner already in retirement (including after a transition)
         // has had its bounded wait. Keep the existing partial-Start behavior.
-        let wait = (started_retirement || !committed)
+        let wait = (started_retirement || !committed || owner.cause() == Some(StopCause::Operator))
             && self
                 .inner
                 .lock()
                 .retiring
                 .as_ref()
                 .is_some_and(|retiring| retiring.failure.is_none());
-        if wait {
-            let deadline = self.change_deadlines.lock().teardown();
-            let _outcome = self.teardown_bounded(deadline).await;
+        if let Some(deadline) = self.retirement_deadline().filter(|_| wait) {
+            let _outcome = self.teardown_until(deadline).await;
         }
         let mut inner = self.inner.lock();
         self.reap_session_retirement(&mut inner);

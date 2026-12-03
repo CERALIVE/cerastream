@@ -39,13 +39,12 @@ use super::mic_routes::CaptureRelease;
 use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 
+pub(super) use preflight::probe_program_audio;
 pub(super) use preflight::probe_verified_audio;
-pub(crate) use preflight::{
-    audio_device_unavailable, can_reprobe, probe_audio_open, probe_audio_open_with_timeout,
-    resolve_selected_audio,
-};
+pub(crate) use preflight::{audio_device_unavailable, can_reprobe, resolve_selected_audio};
 #[cfg(test)]
 pub(crate) use preflight::{resolve_with_reprobe, Reprobe};
+pub(super) use target::AudioSafety;
 pub(crate) use target::{resolve_audio_device, ResolvedAudioDevice};
 
 /// Switch-pad id of the silence companion leg (`switch-audio` targets it, and the
@@ -313,8 +312,9 @@ impl ProgramAudioBranch {
             .static_pad("sink")
             .ok_or_else(|| EngineError::Internal("audio device leg head has no sink pad".into()))?;
         let _blocked_device_leg = BlockedPad::install(device_head_sink)?;
-        close_capture(&self.source, self.device.release())?;
+        close_capture(&self.source, self.device.release(), &self.device.safety)?;
         let _ = self.container.remove(&self.source);
+        self.device.safety.admit()?;
         let raw = (self.source_factory)(&self.source_spec)?;
         let held = self.device.release().map(|release| release.guard(&raw));
         let src = super::alsa_drift::source(raw)?;
@@ -323,14 +323,17 @@ impl ProgramAudioBranch {
             .add(&src)
             .map_err(|e| EngineError::Internal(format!("re-add audio source: {e}")))?;
         link(&src, &self.device_head)?;
+        let safety = self.device.safety.clone();
         let synced = if let Some(release) = self.device.release() {
-            release.transition(&src, PIPEWIRE_BRIDGE_OPEN_TIMEOUT, |src| {
-                src.sync_state_with_parent().is_ok()
+            release.transition(&src, PIPEWIRE_BRIDGE_OPEN_TIMEOUT, move |src| {
+                safety.admit().is_ok() && src.sync_state_with_parent().is_ok()
             }) == Some(true)
         } else {
-            src.sync_state_with_parent().is_ok()
+            safety.admit().is_ok() && src.sync_state_with_parent().is_ok()
         };
         if !synced {
+            let _ = close_capture(&src, self.device.release(), &self.device.safety);
+            let _ = self.container.remove(&src);
             return Err(EngineError::Internal("sync rebuilt audio source".into()));
         }
         for guard in [held, wrapped].into_iter().flatten() {
@@ -347,7 +350,7 @@ impl ProgramAudioBranch {
             return Ok(());
         }
         if let Some(bridge) = self.capture_bridge.as_ref() {
-            close_capture(bridge, self.device.release())?;
+            close_capture(bridge, self.device.release(), &self.device.safety)?;
             self.capture_bridge = None;
         }
         let bridge = build_pipewire_capture_bridge(
@@ -388,9 +391,9 @@ impl ProgramAudioBranch {
     /// Close the capture for good: neither `select` nor `rebuild` reopens it.
     pub(super) fn release(&mut self) {
         self.released = true;
-        let _ = close_capture(&self.source, self.device.release());
+        let _ = close_capture(&self.source, self.device.release(), &self.device.safety);
         if let Some(bridge) = self.capture_bridge.take() {
-            let _ = close_capture(&bridge, self.device.release());
+            let _ = close_capture(&bridge, self.device.release(), &self.device.safety);
         }
     }
 }
@@ -490,10 +493,15 @@ fn build_pipewire_capture_bridge<'a>(
     source_factory: Arc<AudioSourceFactory>,
     input: &gst::Element,
 ) -> Result<OpenBridge<'a>, EngineError> {
+    device.safety.admit()?;
     let pipeline = gst::Pipeline::new();
     let source = source_factory(source_spec)?;
     let leaf = device.release().map(|release| release.guard(&source));
-    let bridge = OpenBridge(Some(pipeline.clone()), device.release());
+    let bridge = OpenBridge(
+        Some(pipeline.clone()),
+        device.release(),
+        device.safety.clone(),
+    );
     let sink = attach_capture(&pipeline, &source, input)?;
     if let Some(release) = device.release() {
         release.retain(&pipeline);
@@ -502,7 +510,10 @@ fn build_pipewire_capture_bridge<'a>(
         leaf.transfer();
     }
     let delivered_buffers = watch_audio_delivery(&sink)?;
-    let playing = |element: &gst::Element| element.set_state(gst::State::Playing).is_ok();
+    let safety = device.safety.clone();
+    let playing = move |element: &gst::Element| {
+        safety.admit().is_ok() && element.set_state(gst::State::Playing).is_ok()
+    };
     let started = match device.release() {
         None => playing(pipeline.upcast_ref()),
         Some(release) => {
@@ -530,7 +541,11 @@ fn build_pipewire_capture_bridge<'a>(
 
 /// A capture bridge until a branch owns it: an open that fails later stops it.
 #[derive(Default)]
-struct OpenBridge<'a>(Option<gst::Pipeline>, Option<&'a CaptureRelease>);
+struct OpenBridge<'a>(
+    Option<gst::Pipeline>,
+    Option<&'a CaptureRelease>,
+    AudioSafety,
+);
 
 impl OpenBridge<'_> {
     fn into_owned(mut self) -> Option<gst::Pipeline> {
@@ -541,7 +556,7 @@ impl OpenBridge<'_> {
 impl Drop for OpenBridge<'_> {
     fn drop(&mut self) {
         if let Some(bridge) = self.0.take() {
-            let _ = close_capture(&bridge, self.1);
+            let _ = close_capture(&bridge, self.1, &self.2);
         }
     }
 }
@@ -549,6 +564,7 @@ impl Drop for OpenBridge<'_> {
 fn close_capture(
     element: &impl IsA<gst::Element>,
     release: Option<&CaptureRelease>,
+    safety: &AudioSafety,
 ) -> Result<(), EngineError> {
     if let Some(release) = release {
         if !release.close(element) {
@@ -557,7 +573,11 @@ fn close_capture(
             ));
         }
     } else {
-        let _ = element.set_state(gst::State::Null);
+        if !safety.close(element.upcast_ref()) {
+            return Err(EngineError::Internal(
+                "microphone release unconfirmed".into(),
+            ));
+        }
     }
     Ok(())
 }

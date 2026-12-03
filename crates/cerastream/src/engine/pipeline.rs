@@ -220,6 +220,8 @@ pub(crate) enum EgressOutcome {
     /// Neither delivered nor absorbed: the chunk stays retained in the ring and is
     /// replayed once the reconnect lands.
     Failed,
+    /// Stop closed admission; this is not a link outage.
+    Stopped,
 }
 
 impl EgressOutcome {
@@ -230,7 +232,7 @@ impl EgressOutcome {
     /// only `Sent` is liveness.
     #[cfg(test)]
     pub(crate) fn disposed(self) -> bool {
-        !matches!(self, Self::Failed)
+        matches!(self, Self::Sent | Self::Absorbed)
     }
 }
 
@@ -250,15 +252,24 @@ impl EgressOutcome {
 /// The caller (never the GStreamer streaming thread any more) decides what a
 /// [`EgressOutcome::Failed`] means for retention; the pipeline is unaffected
 /// by any of the three.
-pub(crate) fn egress_chunk(
+pub(crate) fn egress_chunk_guarded(
     chunk: &[u8],
     spool: Option<&DiskSpool>,
     reconnect_request: &AtomicBool,
+    closed: &AtomicBool,
     send: impl FnOnce() -> bool,
 ) -> EgressOutcome {
+    let admit = || !closed.load(Ordering::Acquire);
+    if !admit() {
+        return EgressOutcome::Stopped;
+    }
     if let Some(s) = spool {
         if s.is_engaged() {
-            match s.try_spool(chunk) {
+            let stored = s.try_spool_while(chunk, admit);
+            if !admit() {
+                return EgressOutcome::Stopped;
+            }
+            match stored {
                 Ok(Some(_)) => return EgressOutcome::Absorbed,
                 // Disengaged between the fast-path load and the lock (a drain just
                 // caught up): the ring is empty, so fall through and send live.
@@ -270,16 +281,45 @@ pub(crate) fn egress_chunk(
             }
         }
     }
+    if !admit() {
+        return EgressOutcome::Stopped;
+    }
     if !send() {
-        reconnect_request.store(true, Ordering::Release);
+        if !admit() {
+            return EgressOutcome::Stopped;
+        }
         if let Some(s) = spool {
             s.set_engaged(true);
-            let _ = s.try_spool(chunk);
+            let result = s.try_spool_while(chunk, admit);
+            if !admit() {
+                return EgressOutcome::Stopped;
+            }
+            if let Err(e) = result {
+                cerastream_core::jlog!(Error, "spool write failed: {e}");
+            }
+            reconnect_request.store(true, Ordering::Release);
             return EgressOutcome::Absorbed;
         }
+        reconnect_request.store(true, Ordering::Release);
         return EgressOutcome::Failed;
     }
     EgressOutcome::Sent
+}
+
+#[cfg(test)]
+pub(crate) fn egress_chunk(
+    chunk: &[u8],
+    spool: Option<&DiskSpool>,
+    reconnect_request: &AtomicBool,
+    send: impl FnOnce() -> bool,
+) -> EgressOutcome {
+    egress_chunk_guarded(
+        chunk,
+        spool,
+        reconnect_request,
+        &AtomicBool::new(false),
+        send,
+    )
 }
 /// Wait briefly for the post-switch buffer so the switch gap is measured before
 /// the IPC reply returns (the gap is reported on stderr for the E2E gate).

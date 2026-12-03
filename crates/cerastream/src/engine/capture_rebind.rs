@@ -76,6 +76,8 @@ pub(super) enum CaptureProbe<'a> {
     Start(Option<&'a CaptureRelease>),
     Rebind,
 }
+
+mod secondary;
 const REBIND_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(super) enum ProbedCaptureLeg {
@@ -328,10 +330,23 @@ impl Engine {
             CaptureProbe::Start(owner) => (START_PROBE_TIMEOUT, owner),
             CaptureProbe::Rebind => (REBIND_PROBE_TIMEOUT, None),
         };
+        if let Some(owner) = owner {
+            owner.admit()?;
+        }
         match probe_capture_leg_spec(&spec, timeout, owner)? {
             LegReadiness::Unavailable(cause) => Ok(ProbedCaptureLeg::Unavailable(cause)),
-            LegReadiness::Playable => realize_capture_leg_into(pipeline, target, &spec, index)
-                .map(ProbedCaptureLeg::Playable),
+            LegReadiness::Playable => {
+                if let Some(owner) = owner {
+                    owner.admit()?;
+                }
+                if matches!(probe, CaptureProbe::Rebind)
+                    && self.inner.lock().operator_stop_matched()
+                {
+                    return Err(EngineError::StartCancelled);
+                }
+                realize_capture_leg_into(pipeline, target, &spec, index)
+                    .map(ProbedCaptureLeg::Playable)
+            }
         }
     }
 
@@ -447,74 +462,6 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn set_test_leg_realizer(&self, realizer: std::sync::Arc<super::LegRealizer>) {
         *self.test_leg_realizer.lock() = Some(realizer);
-    }
-
-    pub(super) fn rebind_composition_secondary(
-        &self,
-        input_id: &str,
-        alpha: Option<f64>,
-    ) -> Result<(), EngineError> {
-        let registry = capture_video_devices(&self.device_registry_guard());
-        let device = registry
-            .into_iter()
-            .find(|device| device.id == input_id)
-            .ok_or_else(|| super::composition::secondary_unavailable(input_id))?;
-        let job = {
-            let mut inner = self.inner.lock();
-            let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
-            let composition = session.composition.as_ref().ok_or_else(|| {
-                EngineError::ParamsInvalid("composition is not active".to_string())
-            })?;
-            if composition.secondary_input_id == input_id {
-                return Ok(());
-            }
-            let route_id = composition.secondary_input_id.clone();
-            let build = session
-                .rebind
-                .as_ref()
-                .and_then(|context| context.snapshot_build(&route_id))
-                .ok_or_else(|| {
-                    EngineError::Internal("composition secondary has no rebind route".to_string())
-                })?
-                .with_selected(input_id.to_string());
-            let target = CaptureLegTarget::Compositor {
-                element: composition.element.clone(),
-                pad_index: super::composition::SECONDARY_PAD_INDEX,
-                alpha,
-                rectangle: session
-                    .capture_targets
-                    .get(&route_id)
-                    .and_then(|target| match target {
-                        CaptureLegTarget::Compositor { rectangle, .. } => *rectangle,
-                        CaptureLegTarget::Switch(_) => None,
-                    }),
-            };
-            session.degrade_capture_leg(&route_id);
-            RebindJob {
-                session_id: session.session_id.clone(),
-                device,
-                pipeline: session.pipeline.clone(),
-                target,
-                build,
-                source_mode: None,
-                route_id,
-                index: super::composition::SECONDARY_PAD_INDEX as usize,
-            }
-        };
-
-        let leg = match self.realize_rebind_job_result(&job)? {
-            ProbedCaptureLeg::Playable(leg) => leg,
-            ProbedCaptureLeg::Unavailable(cause) => {
-                return Err(super::composition::secondary_capture_unavailable(
-                    &job.device.id,
-                    cause,
-                ));
-            }
-        };
-        for notice in self.commit_rebind_job(&job, Some(leg)) {
-            self.publish(notice);
-        }
-        Ok(())
     }
 
     /// Reconcile the live session's capture legs against the hotplug registry:
@@ -766,10 +713,11 @@ impl Engine {
     fn commit_rebind_job(&self, job: &RebindJob, leg: Option<RealizedCaptureLeg>) -> Vec<Event> {
         let mut notices = Vec::new();
         let mut inner = self.inner.lock();
-        let stale = inner
-            .session
-            .as_ref()
-            .is_none_or(|session| session.session_id != job.session_id);
+        let stale = inner.operator_stop_matched()
+            || inner
+                .session
+                .as_ref()
+                .is_none_or(|session| session.session_id != job.session_id);
         if stale {
             drop(inner);
             discard_realized_leg(&job.pipeline, &job.target, leg);
@@ -788,95 +736,108 @@ impl Engine {
             }
             return notices;
         };
-        let attached = if session.switch_engine.state(&job.device.id).is_some() {
-            session.switch_engine.source_reattached(&job.device.id)
-        } else {
-            session.switch_engine.add_source(&job.device.id)
-        };
-        // The playable probe authorizes pre-roll for known IDs as well as new ones.
-        if let Err(error) = attached.and_then(|_| session.switch_engine.pre_rolled(&job.device.id))
-        {
-            cerastream_core::jlog!(
-                Error,
-                "capture rebind FSM refused '{}': {error}",
-                job.device.id
-            );
-            if let Some(ctx) = session.rebind.as_mut() {
-                let now = ctx.now();
-                ctx.lanes
-                    .entry(job.route_id.clone())
-                    .or_default()
-                    .on_failed_probe(now);
+        match commit_attached(&mut notices, session, job, leg) {
+            Ok(()) => {}
+            Err(leg) => {
+                drop(inner);
+                discard_realized_leg(&job.pipeline, &job.target, Some(leg));
             }
-            drop(inner);
-            discard_realized_leg(&job.pipeline, &job.target, Some(leg));
-            return notices;
-        }
-        session.legs.push(Leg {
-            id: job.device.id.clone(),
-            sink_pad: leg.sink_pad,
-            elements: leg.elements,
-            is_capture: true,
-            held_device: held_for(&job.build.leg_build(), &job.device),
-            source_mode: job.source_mode,
-        });
-        session
-            .capture_targets
-            .insert(job.device.id.clone(), job.target.clone());
-        session.degraded_inputs.retain(|d| d != &job.device.id);
-        session.degraded_inputs.retain(|d| d != &job.route_id);
-        if let Some(ctx) = session.rebind.as_mut() {
-            let now = ctx.now();
-            ctx.committed_at.insert(job.device.id.clone(), now);
-            if job.route_id == job.device.id {
-                ctx.lanes.entry(job.device.id.clone()).or_default().reset();
-                ctx.capture_causes.remove(&job.device.id);
-                ctx.identities
-                    .insert(job.device.id.clone(), stable_identity(&job.device));
-            } else {
-                ctx.replace_route(&job.route_id, &job.device, job.build.clone());
-                session.capture_targets.remove(&job.route_id);
-                // Legal only in this branch: a same-id return needs the `Lost`
-                // entry teardown leaves behind, and this route has moved to a
-                // different id.
-                if let Err(error) = session.switch_engine.remove_source(&job.route_id) {
-                    cerastream_core::jlog!(
-                        Error,
-                        "capture rebind kept '{}' in the switch engine: {error}",
-                        job.route_id
-                    );
-                }
-            }
-        }
-        session.resume_composition(&job.device.id);
-        notices.push(capture_rejoined_notice(&job.device.id));
-        // Standby exit is the ONE re-promotion case with no dwell (Todo 7): a
-        // real camera returning while the program is on the passive standby leg
-        // re-promotes IMMEDIATELY, unlike the general re-promotion dwell todo 8
-        // adds elsewhere. Reuses the EXISTING promoted notice — never a second
-        // notice type — naming whichever leg the ranked selector actually chose,
-        // which need not be this rejoin's own device if a higher-ranked backup
-        // also rejoined earlier this tick.
-        if session.active == STANDBY_LEG_ID {
-            session.standby_since = None;
-            session.exit_standby_bitrate_floor();
-            session.repoint_active_to_first_leg();
-            if session.active != STANDBY_LEG_ID {
-                let promoted = session.active.clone();
-                notices.push(capture_promoted_notice(&promoted));
-            }
-        } else if session.maybe_promote_operator_active(
-            &job.device,
-            session
-                .rebind
-                .as_ref()
-                .map(CaptureRebindCtx::now)
-                .unwrap_or_else(Instant::now),
-        ) {
-            notices.push(capture_promoted_notice(&job.device.id));
         }
         notices
     }
+}
+
+fn commit_attached(
+    notices: &mut Vec<Event>,
+    session: &mut Session,
+    job: &RebindJob,
+    leg: RealizedCaptureLeg,
+) -> Result<(), RealizedCaptureLeg> {
+    let attached = if session.switch_engine.state(&job.device.id).is_some() {
+        session.switch_engine.source_reattached(&job.device.id)
+    } else {
+        session.switch_engine.add_source(&job.device.id)
+    };
+    // The playable probe authorizes pre-roll for known IDs as well as new ones.
+    if let Err(error) = attached.and_then(|_| session.switch_engine.pre_rolled(&job.device.id)) {
+        cerastream_core::jlog!(
+            Error,
+            "capture rebind FSM refused '{}': {error}",
+            job.device.id
+        );
+        if let Some(ctx) = session.rebind.as_mut() {
+            let now = ctx.now();
+            ctx.lanes
+                .entry(job.route_id.clone())
+                .or_default()
+                .on_failed_probe(now);
+        }
+        return Err(leg);
+    }
+    session.legs.push(Leg {
+        id: job.device.id.clone(),
+        sink_pad: leg.sink_pad,
+        elements: leg.elements,
+        is_capture: true,
+        held_device: held_for(&job.build.leg_build(), &job.device),
+        source_mode: job.source_mode,
+    });
+    session
+        .capture_targets
+        .insert(job.device.id.clone(), job.target.clone());
+    session.degraded_inputs.retain(|d| d != &job.device.id);
+    session.degraded_inputs.retain(|d| d != &job.route_id);
+    if let Some(ctx) = session.rebind.as_mut() {
+        let now = ctx.now();
+        ctx.committed_at.insert(job.device.id.clone(), now);
+        if job.route_id == job.device.id {
+            ctx.lanes.entry(job.device.id.clone()).or_default().reset();
+            ctx.capture_causes.remove(&job.device.id);
+            ctx.identities
+                .insert(job.device.id.clone(), stable_identity(&job.device));
+        } else {
+            ctx.replace_route(&job.route_id, &job.device, job.build.clone());
+            session.capture_targets.remove(&job.route_id);
+            // Legal only in this branch: a same-id return needs the `Lost`
+            // entry teardown leaves behind, and this route has moved to a
+            // different id.
+            if let Err(error) = session.switch_engine.remove_source(&job.route_id) {
+                cerastream_core::jlog!(
+                    Error,
+                    "capture rebind kept '{}' in the switch engine: {error}",
+                    job.route_id
+                );
+            }
+        }
+    }
+    session.resume_composition(&job.device.id);
+    notices.push(capture_rejoined_notice(&job.device.id));
+    // Standby exit is the ONE re-promotion case with no dwell (Todo 7): a
+    // real camera returning while the program is on the passive standby leg
+    // re-promotes IMMEDIATELY, unlike the general re-promotion dwell todo 8
+    // adds elsewhere. Reuses the EXISTING promoted notice — never a second
+    // notice type — naming whichever leg the ranked selector actually chose,
+    // which need not be this rejoin's own device if a higher-ranked backup
+    // also rejoined earlier this tick.
+    if session.active == STANDBY_LEG_ID {
+        session.standby_since = None;
+        session.exit_standby_bitrate_floor();
+        session.repoint_active_to_first_leg();
+        if session.active != STANDBY_LEG_ID {
+            let promoted = session.active.clone();
+            notices.push(capture_promoted_notice(&promoted));
+        }
+    } else if session.maybe_promote_operator_active(
+        &job.device,
+        session
+            .rebind
+            .as_ref()
+            .map(CaptureRebindCtx::now)
+            .unwrap_or_else(Instant::now),
+    ) {
+        notices.push(capture_promoted_notice(&job.device.id));
+    }
+    Ok(())
 }
 
 /// One returned device's rebind, hoisted out of the engine mutex.

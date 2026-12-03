@@ -34,6 +34,7 @@ use std::path::PathBuf;
 use parking_lot::Mutex;
 
 use cerastream_core::graph::{config_mapping, Overrides};
+use cerastream_ipc::start_attempt::StartAttemptId;
 
 /// Overridden by tests (and available as an escape hatch on a device whose unit
 /// has no `StateDirectory`).
@@ -49,10 +50,23 @@ const STATE_FILE: &str = "capture-geometry.json";
 /// across stop and across restart so the idle preview follows the operator's
 /// configuration instead of the camera's maximum mode.
 pub(crate) struct CaptureGeometryStore {
-    current: Mutex<Overrides>,
+    current: Mutex<Geometry>,
+    writer: Mutex<()>,
     /// `None` disables persistence entirely (no writable state directory); the
     /// store still works, it just forgets on restart.
     path: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct Geometry {
+    value: Overrides,
+    apply: Option<((StartAttemptId, String), Apply)>,
+}
+
+enum Apply {
+    Pending,
+    Applied(Overrides),
+    Discarded,
 }
 
 impl CaptureGeometryStore {
@@ -66,7 +80,11 @@ impl CaptureGeometryStore {
         let path = state_path();
         let current = path.as_ref().map(read_geometry).unwrap_or_default();
         Self {
-            current: Mutex::new(current),
+            current: Mutex::new(Geometry {
+                value: current,
+                apply: None,
+            }),
+            writer: Mutex::new(()),
             path,
         }
     }
@@ -75,7 +93,8 @@ impl CaptureGeometryStore {
     /// state directory.
     pub(crate) fn in_memory() -> Self {
         Self {
-            current: Mutex::new(Overrides::default()),
+            current: Mutex::default(),
+            writer: Mutex::new(()),
             path: None,
         }
     }
@@ -84,27 +103,77 @@ impl CaptureGeometryStore {
     /// value means "nothing configured yet" and preserves device-driven mode
     /// selection.
     pub(crate) fn current(&self) -> Overrides {
-        self.current.lock().clone()
+        self.current.lock().value.clone()
     }
 
     /// Record the geometry resolved for a session build. Writing the file is
     /// skipped when nothing changed, so a reconnect storm does not hammer /var.
     pub(crate) fn record(&self, resolved: &Overrides) {
-        let geometry = Overrides {
-            resolution: resolved.resolution,
-            framerate: resolved.framerate,
-            ..Default::default()
+        let mut current = self.current.lock();
+        current.apply = None;
+        let value = geometry_only(resolved);
+        if current.value == value {
+            return;
+        }
+        current.value = value;
+        drop(current);
+        self.persist();
+    }
+
+    /// Register, apply and discard in sections ordered by Engine.inner. These
+    /// methods update memory only; persistence never holds Engine.inner.
+    pub(in crate::engine) fn register(&self, stream: StartAttemptId, id: String) {
+        self.current.lock().apply = Some(((stream, id), Apply::Pending));
+    }
+
+    pub(in crate::engine) fn forget_undo(&self) {
+        self.current.lock().apply = None;
+    }
+
+    pub(in crate::engine) fn apply(&self, resolved: &Overrides) {
+        let mut current = self.current.lock();
+        let value = geometry_only(resolved);
+        if let Some((_, Apply::Discarded)) = current.apply {
+            return;
+        }
+        let previous = std::mem::replace(&mut current.value, value);
+        if let Some((_, state @ Apply::Pending)) = current.apply.as_mut() {
+            *state = Apply::Applied(previous);
+        }
+    }
+
+    pub(in crate::engine) fn discard(&self, stream: &StartAttemptId, id: &str) -> bool {
+        let mut current = self.current.lock();
+        let Some(((owner, attempt), state)) = current.apply.as_mut() else {
+            return false;
         };
-        {
-            let mut current = self.current.lock();
-            if *current == geometry {
-                return;
+        if owner != stream || attempt != id {
+            return false;
+        }
+        match std::mem::replace(state, Apply::Discarded) {
+            Apply::Applied(previous) => {
+                current.value = previous;
+                true
             }
-            *current = geometry.clone();
+            Apply::Pending | Apply::Discarded => false,
         }
+    }
+
+    pub(in crate::engine) fn persist(&self) {
         if let Some(path) = &self.path {
-            write_geometry(path, &geometry);
+            // Read the most recent value after taking the writer lane. A delayed
+            // caller must not write its stale snapshot after a newer mutation.
+            let _writer = self.writer.lock();
+            write_geometry(path, &self.current());
         }
+    }
+}
+
+fn geometry_only(resolved: &Overrides) -> Overrides {
+    Overrides {
+        resolution: resolved.resolution,
+        framerate: resolved.framerate,
+        ..Default::default()
     }
 }
 

@@ -223,6 +223,7 @@ pub(super) struct CaptureOpen<'a> {
     pub origin: StartOrigin,
     pub factory: &'a Arc<AudioSourceFactory>,
     pub bound: Option<&'a super::BoundAudio>,
+    pub safety: &'a super::AudioSafety,
 }
 
 impl CaptureOpen<'_> {
@@ -252,7 +253,7 @@ impl CaptureOpen<'_> {
         };
         let opened = self.fill(&mut capture, key, registry, program_eos);
         if opened.is_err() {
-            discard(self.pipeline, &capture);
+            discard(self.pipeline, &capture, self.safety);
         }
         opened.map(|()| capture)
     }
@@ -310,13 +311,14 @@ impl CaptureOpen<'_> {
         serial: u64,
         registry: &std::sync::Mutex<DeviceRegistry>,
     ) -> Result<ProgramAudioBranch, EngineError> {
+        self.safety.admit()?;
         if let Some(bound) = self.bound {
             let (resolved, source, initially_lost) =
                 bound.source(self.backend, device, self.origin)?;
             return build_device_audio_source(
                 bin,
                 device,
-                &resolved,
+                &resolved.with_safety(self.safety.clone()),
                 source,
                 initially_lost,
                 &format!("cerastream-program-audio-{serial}"),
@@ -338,7 +340,7 @@ impl CaptureOpen<'_> {
         build_device_audio_source(
             bin,
             device,
-            &resolved,
+            &resolved.with_safety(self.safety.clone()),
             Arc::clone(self.factory),
             lost,
             &format!("cerastream-program-audio-{serial}"),
@@ -493,29 +495,34 @@ pub(super) fn running_span(pad: &gst::Pad, buffer: &gst::BufferRef) -> Option<(u
 
 /// Bring a capture opened on a running pipeline up downstream first, so no source
 /// pushes into an element that is not yet running; one that does not start is taken out.
-pub(super) fn start(pipeline: &gst::Pipeline, capture: Capture) -> Result<Capture, EngineError> {
+pub(super) fn start(
+    pipeline: &gst::Pipeline,
+    capture: Capture,
+    safety: &super::AudioSafety,
+) -> Result<Capture, EngineError> {
     let started = capture.elements().try_for_each(|element| {
+        safety.admit()?;
         element
             .sync_state_with_parent()
             .map_err(|e| EngineError::Internal(format!("start audio capture: {e}")))
     });
     if started.is_err() {
-        discard(pipeline, &capture);
+        discard(pipeline, &capture, safety);
     }
     started.map(|()| capture)
 }
 
 /// Take what a failed open added out again, and nothing else.
-pub(super) fn discard(pipeline: &gst::Pipeline, capture: &Capture) {
+pub(super) fn discard(pipeline: &gst::Pipeline, capture: &Capture, safety: &super::AudioSafety) {
     for element in capture.elements().filter(|e| e.parent().is_some()) {
-        remove(pipeline, element);
+        remove(pipeline, element, safety);
     }
 }
 
 /// Close a capture no leg reads. Its thread may still be inside a leg behind a stalled
 /// encoder, where only Stop frees it, so this waits for that thread before it takes
 /// anything Stop takes: an element's state lock, or the branch.
-pub(super) fn release(pipeline: &gst::Pipeline, capture: Capture) {
+pub(super) fn release(pipeline: &gst::Pipeline, capture: Capture, safety: &super::AudioSafety) {
     park(&capture.tee);
     {
         let mut branch = capture.branch.as_ref().map(|branch| branch.lock());
@@ -526,14 +533,14 @@ pub(super) fn release(pipeline: &gst::Pipeline, capture: Capture) {
         // the source waiting behind it, and an unlinked source reports an error.
         for element in capture.elements() {
             // `remove` reports an element that would not stop.
-            let _ = element.set_state(gst::State::Null);
+            safety.close(element);
         }
         if let Some(branch) = branch.as_mut() {
             branch.release();
         }
     }
     for element in capture.elements() {
-        remove(pipeline, element);
+        remove(pipeline, element, safety);
     }
 }
 
@@ -562,9 +569,13 @@ fn park(tee: &gst::Element) {
 
 /// Stop `element` and take it out of `pipeline`, state-locked: the pipeline's own state
 /// change could otherwise start it again before it leaves, and free it running.
-pub(super) fn remove(pipeline: &gst::Pipeline, element: &gst::Element) {
+pub(super) fn remove(
+    pipeline: &gst::Pipeline,
+    element: &gst::Element,
+    safety: &super::AudioSafety,
+) {
     element.set_locked_state(true);
-    if element.set_state(gst::State::Null).is_err() || pipeline.remove(element).is_err() {
+    if !safety.close(element) || pipeline.remove(element).is_err() {
         cerastream_core::jlog!(
             Error,
             "audio capture element {} did not leave the pipeline",

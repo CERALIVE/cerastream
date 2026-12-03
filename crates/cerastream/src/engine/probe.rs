@@ -147,12 +147,16 @@ pub(super) fn run_video_probe<T: Send + 'static>(
     owner: Option<&CaptureRelease>,
     observe: impl FnOnce(&gst::Element) -> T + Send + 'static,
 ) -> Result<T, EngineError> {
+    if let Some(owner) = owner {
+        owner.admit()?;
+    }
     if let Some((owner, end)) =
         owner.and_then(|owner| owner.build_deadline().map(|end| (owner, end)))
     {
         owner.retain(pipeline);
         let result = owner.transition_until(pipeline, end, observe);
         let released = owner.close(pipeline);
+        owner.admit()?;
         if Instant::now() >= end {
             return Err(super::change_policy::build_timeout());
         }

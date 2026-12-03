@@ -82,7 +82,7 @@ pub(crate) fn drain_step(
     slice: Option<Duration>,
     ring: Option<&Arc<super::catchup::CatchUpRing>>,
 ) -> bool {
-    let (transport, liveness, spool, mut first_packet, generation) = {
+    let (transport, liveness, spool, mut first_packet, generation, closed) = {
         let inner = ctx.inner.lock();
         let Some(session) = inner.session.as_ref() else {
             return false;
@@ -99,12 +99,13 @@ pub(crate) fn drain_step(
             spool,
             session.drain_first_packet,
             inner.counter,
+            Arc::clone(&session.egress.sends_closed),
         )
     };
 
     let deadline = slice.map(|slice| Instant::now() + slice);
     let mut result = DrainBatch::More;
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && !closed.load(Ordering::Acquire) {
         if deadline.is_some_and(|at| Instant::now() >= at) {
             break;
         }
@@ -114,7 +115,7 @@ pub(crate) fn drain_step(
                     mark_chunk_discontinuous(&mut chunk);
                     first_packet = false;
                 }
-                if !ctx.send_media(transport.as_ref(), &liveness, &chunk) {
+                if !ctx.send_media(transport.as_ref(), &liveness, &chunk, &closed) {
                     result = DrainBatch::SendFailed;
                     break;
                 }
@@ -131,16 +132,17 @@ pub(crate) fn drain_step(
         }
     }
 
-    if matches!(result, DrainBatch::ReadFailed) {
-        spool.set_engaged(false);
-    }
     {
         let mut inner = ctx.inner.lock();
-        if inner.counter != generation
+        if closed.load(Ordering::Acquire)
+            || inner.counter != generation
             || (inner.attempt_owner.is_some()
                 && inner.state != cerastream_ipc::messages::StreamState::Streaming)
         {
             return false;
+        }
+        if matches!(result, DrainBatch::ReadFailed) {
+            spool.set_engaged(false);
         }
         let attempt_id = inner.attempt_id();
         if let Some(session) = inner.session.as_mut() {

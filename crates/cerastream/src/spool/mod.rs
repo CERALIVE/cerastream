@@ -134,13 +134,25 @@ impl DiskSpool {
     ///
     /// # Errors
     /// I/O error writing the segment file.
+    #[allow(
+        dead_code,
+        reason = "standalone spool integration tests use the unconditional writer"
+    )]
     pub fn try_spool(&self, chunk: &[u8]) -> io::Result<Option<WriteOutcome>> {
+        self.try_spool_while(chunk, || true)
+    }
+
+    pub(crate) fn try_spool_while(
+        &self,
+        chunk: &[u8],
+        admit: impl Fn() -> bool,
+    ) -> io::Result<Option<WriteOutcome>> {
         let budget = self.effective_budget();
         let mut ring = self.ring.lock();
-        if !self.engaged.load(Ordering::Acquire) {
+        if !self.engaged.load(Ordering::Acquire) || !admit() {
             return Ok(None);
         }
-        Self::append_within_budget(&mut ring, chunk, budget).map(Some)
+        Self::append_while(&mut ring, chunk, budget, admit)
     }
 
     /// Drain the next spooled chunk for replay (FIFO). When the ring has caught
@@ -165,25 +177,32 @@ impl DiskSpool {
     /// stay within `budget` (drop-oldest ring overwrite). A breached reserve
     /// (`budget == 0`) drops the incoming chunk; a single chunk larger than the
     /// whole budget is dropped rather than wiping the ring for one record.
-    fn append_within_budget(
+    fn append_while(
         ring: &mut Ring,
         chunk: &[u8],
         budget: u64,
-    ) -> io::Result<WriteOutcome> {
+        admit: impl Fn() -> bool,
+    ) -> io::Result<Option<WriteOutcome>> {
         if budget == 0 {
-            return Ok(WriteOutcome::DroppedLowSpace);
+            return Ok(Some(WriteOutcome::DroppedLowSpace));
         }
         let need = Ring::record_len(chunk);
         if need > budget {
-            return Ok(WriteOutcome::DroppedTooLarge);
+            return Ok(Some(WriteOutcome::DroppedTooLarge));
         }
         while ring.total_bytes() + need > budget {
+            if !admit() {
+                return Ok(None);
+            }
             if !ring.evict_oldest()? {
                 break;
             }
         }
+        if !admit() {
+            return Ok(None);
+        }
         ring.append(chunk)?;
-        Ok(WriteOutcome::Accepted)
+        Ok(Some(WriteOutcome::Accepted))
     }
 }
 
@@ -200,7 +219,8 @@ impl DiskSpool {
     pub fn write_chunk(&self, chunk: &[u8]) -> io::Result<WriteOutcome> {
         let budget = self.effective_budget();
         let mut ring = self.ring.lock();
-        Self::append_within_budget(&mut ring, chunk, budget)
+        Self::append_while(&mut ring, chunk, budget, || true)
+            .map(|outcome| outcome.unwrap_or(WriteOutcome::DroppedLowSpace))
     }
 
     /// Pop the oldest undrained chunk for re-egress (FIFO); `None` when empty.

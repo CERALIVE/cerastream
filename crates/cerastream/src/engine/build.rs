@@ -33,9 +33,9 @@ use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
 
 use super::audio::{
     attach_device_audio, attach_device_audio_initial, attach_lost_device_audio,
-    attach_silence_audio, audio_device_unavailable, initial_audio_delay_ms,
-    probe_audio_open_with_timeout, resolve_selected_audio, DeviceAudioAttach, ProgramAudioBranch,
-    ResolvedAudioDevice, AUDIO_SILENCE_LEG_ID,
+    attach_silence_audio, audio_device_unavailable, initial_audio_delay_ms, probe_program_audio,
+    resolve_selected_audio, DeviceAudioAttach, ProgramAudioBranch, ResolvedAudioDevice,
+    AUDIO_SILENCE_LEG_ID,
 };
 use super::audio_mix::ProgramAudioBuild;
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
@@ -663,6 +663,7 @@ impl Engine {
             backend,
             origin,
             bound: None,
+            safety: &super::audio::AudioSafety::default(),
         })
     }
 
@@ -678,6 +679,7 @@ impl Engine {
             backend,
             origin,
             bound,
+            safety,
         } = *build;
         let plan = resolve_audio_plan(
             audio.and_then(|a| a.mode),
@@ -704,6 +706,7 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
+                safety.admit()?;
                 let device_id = audio
                     .and_then(|a| a.device.as_deref())
                     .map(str::trim)
@@ -713,6 +716,7 @@ impl Engine {
                 if let Some(bound) = bound {
                     let (resolved, factory, initially_lost) =
                         bound.source(backend, &device, origin)?;
+                    let resolved = resolved.with_safety(safety.clone());
                     let branch = attach_device_audio_initial(
                         pipeline,
                         mux,
@@ -732,14 +736,16 @@ impl Engine {
                     resolve_selected_audio(backend, &device, &self.device_registry);
                 let missing = resolved_result.is_err()
                     || resolved_result.as_ref().is_ok_and(|(resolved, timeout)| {
-                        probe_audio_open_with_timeout(backend, resolved.target(), *timeout).is_err()
+                        probe_program_audio(backend, resolved.target(), Some(*timeout), safety)
+                            .is_err()
                     });
                 if missing && origin == StartOrigin::Operator {
                     return Err(audio_device_unavailable(backend, &device));
                 }
                 let resolved = resolved_result
                     .map(|(resolved, _)| resolved)
-                    .unwrap_or_else(|_| ResolvedAudioDevice::new(backend, &device, &device));
+                    .unwrap_or_else(|_| ResolvedAudioDevice::new(backend, &device, &device))
+                    .with_safety(safety.clone());
                 let branch = if missing {
                     attach_lost_device_audio(pipeline, mux, &device_id, &resolved, &enc, delay_ms)?
                 } else {

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gst::prelude::*;
 use gstreamer as gst;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 pub(in crate::engine) const RELEASE_WAIT: Duration = Duration::from_millis(250);
 
@@ -17,6 +17,18 @@ pub(in crate::engine) struct CaptureRelease {
     pending: Mutex<Vec<Pending>>,
     quarantined: AtomicBool,
     build_until: Mutex<Option<Instant>>,
+    jobs: Mutex<usize>,
+    jobs_changed: Condvar,
+    cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
+}
+
+pub(in crate::engine) struct CaptureJob(Arc<CaptureRelease>);
+
+impl Drop for CaptureJob {
+    fn drop(&mut self) {
+        *self.0.jobs.lock() -= 1;
+        self.0.jobs_changed.notify_all();
+    }
 }
 
 #[derive(Debug)]
@@ -50,11 +62,51 @@ impl NativeWorker {
 }
 
 impl CaptureRelease {
-    pub(in crate::engine) fn building(until: Instant) -> Self {
+    pub(in crate::engine) fn hold_job(self: &Arc<Self>) -> CaptureJob {
+        *self.jobs.lock() += 1;
+        CaptureJob(Arc::clone(self))
+    }
+
+    pub(in crate::engine) fn wait_jobs(&self) {
+        let mut jobs = self.jobs.lock();
+        while *jobs != 0 {
+            self.jobs_changed.wait(&mut jobs);
+        }
+    }
+
+    pub(in crate::engine) fn building(
+        until: Instant,
+        cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
+    ) -> Self {
         Self {
             build_until: Mutex::new(Some(until)),
+            cancel,
             ..Self::default()
         }
+    }
+
+    pub(in crate::engine) fn with_admission(
+        cancel: Arc<cerastream_transport::ReconnectCancel>,
+    ) -> Self {
+        Self {
+            cancel: Some(cancel),
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::engine) fn cancel(&self) -> Option<Arc<cerastream_transport::ReconnectCancel>> {
+        self.cancel.clone()
+    }
+
+    pub(in crate::engine) fn admit(&self) -> Result<(), cerastream_ipc::EngineError> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.check().is_err())
+        {
+            return Err(cerastream_ipc::EngineError::StartCancelled);
+        }
+        Ok(())
     }
 
     pub(in crate::engine) fn finish_build(&self) -> bool {
@@ -107,8 +159,10 @@ impl CaptureRelease {
         if Instant::now() >= until {
             return None;
         }
+        let cancel = self.cancel();
         self.run_native(element, until, move |element| {
-            (Instant::now() < until).then(|| step(element))
+            (Instant::now() < until && cancel.as_ref().is_none_or(|cancel| cancel.check().is_ok()))
+                .then(|| step(element))
         })
         .flatten()
     }
@@ -229,7 +283,7 @@ impl CaptureRelease {
             .retain(|child| child != root && !child.has_as_ancestor(root));
     }
 
-    fn retain_unconfirmed_close(&self, element: &gst::Element) {
+    pub(in crate::engine) fn retain_unconfirmed_close(&self, element: &gst::Element) {
         self.retain(element);
         let mut pending = self.pending.lock();
         if !pending
@@ -343,6 +397,6 @@ fn at_null(element: &gst::Element) -> bool {
         })
 }
 
-fn request_null(element: &gst::Element) -> bool {
+pub(in crate::engine) fn request_null(element: &gst::Element) -> bool {
     element.set_state(gst::State::Null).is_ok() && at_null(element)
 }

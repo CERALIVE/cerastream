@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::{Event, EventEnvelope, StopCause};
-use cerastream_ipc::messages::{StopResult, StreamState, TargetedStopOutcome};
+use cerastream_ipc::messages::{StopParams, StopResult, StreamState, TargetedStopOutcome};
 use cerastream_ipc::start_attempt::StartAttemptId;
 use cerastream_ipc::EventBus;
 
@@ -21,6 +21,41 @@ enum TargetedStop {
 }
 
 impl Engine {
+    pub(super) fn claim_graph_admission(
+        &self,
+    ) -> Result<Arc<cerastream_transport::ReconnectCancel>, EngineError> {
+        let mut inner = self.inner.lock();
+        if inner.operator_stop_matched() {
+            return Err(EngineError::StartCancelled);
+        }
+        let token = Arc::new(cerastream_transport::ReconnectCancel::default());
+        inner.rebuild_cancel = Some(Arc::clone(&token));
+        Ok(token)
+    }
+
+    pub(crate) async fn stop_impl(
+        &self,
+        params: Option<StopParams>,
+    ) -> Result<StopResult, EngineError> {
+        let Some(params) = params else {
+            return self.stop_untargeted().await;
+        };
+        if let Some(target) = params.attempt_id {
+            self.stop_targeted(
+                target,
+                params.cause.unwrap_or(StopCause::Client),
+                params.discard_change,
+            )
+            .await
+        } else if params.discard_change.is_some() {
+            Err(EngineError::ParamsInvalid(
+                "discard_change requires a targeted stop".into(),
+            ))
+        } else {
+            self.stop_untargeted().await
+        }
+    }
+
     /// Publish a lifecycle edge under the state lock that orders authority facts.
     pub(super) fn publish_lifecycle(&self, inner: &Inner, event: Event) {
         if let Some(bus) = self.bus.get() {
@@ -72,17 +107,32 @@ impl Engine {
         &self,
         target: StartAttemptId,
         cause: StopCause,
+        discard: Option<cerastream_ipc::config_change::ChangeAttemptId>,
     ) -> Result<StopResult, EngineError> {
+        #[cfg(test)]
+        {
+            let barrier = self.stop_match_barrier.lock().take();
+            if let Some((entered, resume)) = barrier {
+                let _ = entered.send(());
+                let _ = resume.await;
+            }
+        }
         let reply = |state, outcome| StopResult {
             state,
             attempt_id: Some(target.clone()),
             outcome: Some(outcome),
         };
-        let matched = {
+        let preview = self.preview_leg.capture_geometry();
+        let discard = discard.map(String::from);
+        let mut undo = false;
+        let matched = (|| {
             let mut inner = self.inner.lock();
+            if let Some(id) = discard.as_deref() {
+                undo = preview.discard(&target, id);
+            }
             inner.reservations.prune_now();
             if inner.reservations.remove(&target) {
-                return Ok(reply(inner.state, TargetedStopOutcome::NotStarted));
+                return Err(reply(inner.state, TargetedStopOutcome::NotStarted));
             }
             let retained = inner
                 .retiring
@@ -97,9 +147,10 @@ impl Engine {
                 .or(retained)
             {
                 if owner.stop_requested.swap(true, Ordering::AcqRel) {
-                    return Ok(reply(inner.state, owner.stop_outcome()));
+                    return Err(reply(inner.state, owner.stop_outcome()));
                 }
                 owner.record_cause(cause);
+                inner.cut_in_media(cause);
                 if inner
                     .attempt_owner
                     .as_ref()
@@ -111,21 +162,22 @@ impl Engine {
                     inner.cancel_capture_transition();
                 }
                 self.publish_authority(&inner);
-                TargetedStop::Owner(owner)
+                Ok(TargetedStop::Owner(owner))
             } else if let Some(legacy) = inner
                 .legacy_stream
                 .as_mut()
                 .filter(|legacy| legacy.id == target)
             {
                 if std::mem::replace(&mut legacy.stop_requested, true) {
-                    return Ok(reply(inner.state, TargetedStopOutcome::Retiring));
+                    return Err(reply(inner.state, TargetedStopOutcome::Retiring));
                 }
                 legacy.record_cause(cause);
                 inner.intent.clear_transaction();
                 inner.intent.projection_diverged = false;
                 inner.cancel_capture_transition();
+                inner.cut_in_media(cause);
                 self.publish_authority(&inner);
-                TargetedStop::Legacy
+                Ok(TargetedStop::Legacy)
             } else if let Some(legacy) = inner
                 .retiring
                 .as_mut()
@@ -134,14 +186,28 @@ impl Engine {
             {
                 let duplicate = std::mem::replace(&mut legacy.stop_requested, true);
                 if duplicate {
-                    return Ok(reply(inner.state, legacy_outcome(&inner, &target)));
+                    return Err(reply(inner.state, legacy_outcome(&inner, &target)));
                 }
                 legacy.record_cause(cause);
+                inner.cut_in_media(cause);
                 self.publish_authority(&inner);
-                TargetedStop::Legacy
+                Ok(TargetedStop::Legacy)
             } else {
-                return Ok(reply(inner.state, TargetedStopOutcome::NotTarget));
+                Err(reply(inner.state, TargetedStopOutcome::NotTarget))
             }
+        })();
+        if undo {
+            let director = Arc::clone(&self.preview_leg);
+            tokio::task::spawn_blocking(move || {
+                preview.persist();
+                director.refresh_idle();
+            })
+            .await
+            .map_err(|err| EngineError::Internal(format!("preview undo worker: {err}")))?;
+        }
+        let matched = match matched {
+            Ok(matched) => matched,
+            Err(reply) => return Ok(reply),
         };
 
         let _lifecycle = self.lifecycle.lock().await;
@@ -191,18 +257,76 @@ impl Engine {
                     )
                 };
                 if current {
-                    self.stop_locked().await?;
+                    if cause == StopCause::Operator {
+                        self.retire_scoped_stream();
+                        if let Some(deadline) = self.retirement_deadline() {
+                            let _settled = self.teardown_until(deadline).await;
+                        }
+                    } else {
+                        self.stop_locked().await?;
+                    }
                 } else if retained {
                     // No slot is installed without the lifecycle lock this Stop
                     // holds, so the bounded wait settles only the matched slot.
-                    let deadline = self.change_deadlines.lock().teardown();
-                    let _settled = self.teardown_bounded(deadline).await;
+                    if let Some(deadline) = self.retirement_deadline() {
+                        let _settled = self.teardown_until(deadline).await;
+                    }
                 }
                 legacy_outcome(&self.inner.lock(), &target)
             }
         };
         let state = self.inner.lock().state;
         Ok(reply(state, outcome))
+    }
+}
+
+impl Inner {
+    pub(super) fn operator_stop_matched(&self) -> bool {
+        self.current_stream()
+            .is_some_and(|(_, cause)| cause == Some(StopCause::Operator))
+    }
+
+    pub(super) fn cut_in_media(&mut self, cause: StopCause) {
+        if cause != StopCause::Operator {
+            return;
+        }
+        if let Some(token) = &self.rebuild_cancel {
+            token.cancel();
+        }
+        if let Some(session) = &self.session {
+            StopMedia::from_session(session).close();
+        }
+        if let Some(slot) = &self.retiring {
+            slot.cut_in_media();
+        }
+    }
+}
+
+pub(super) struct StopMedia {
+    egress: super::egress::EgressHandles,
+    audio_stop: Arc<std::sync::atomic::AtomicBool>,
+    mix: Option<Arc<super::audio_mix::Fence>>,
+}
+
+impl StopMedia {
+    pub(super) fn from_session(session: &super::Session) -> Self {
+        Self {
+            egress: session.egress.clone(),
+            audio_stop: Arc::clone(&session.audio_stop),
+            mix: session
+                .audio_mix
+                .as_ref()
+                .map(super::audio_mix::ProgramAudioMix::admission),
+        }
+    }
+
+    pub(super) fn close(&self) {
+        self.egress.sends_closed.store(true, Ordering::Release);
+        self.egress.reconnect_cancel.cancel();
+        self.audio_stop.store(true, Ordering::Release);
+        if let Some(mix) = &self.mix {
+            mix.retire();
+        }
     }
 }
 

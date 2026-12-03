@@ -130,7 +130,8 @@ fn recorded_change(
             ..Default::default()
         },
     );
-    let result = engine.run_live_composition_change("geometry", merged, next.clone());
+    let result =
+        engine.run_live_composition_change("geometry", merged.clone(), merged, next.clone());
     assert_eq!(result.phase, ConfigChangePhase::Applied);
     {
         let inner = engine.inner.lock();

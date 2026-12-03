@@ -153,6 +153,14 @@ impl Engine {
         // orchestrator sizes on, so a concurrent change is refused, not delayed.
         let (attempt_id, base, claimed, generation) = {
             let mut inner = self.inner.lock();
+            if inner.operator_stop_matched()
+                || delta
+                    .stream_id
+                    .as_ref()
+                    .is_some_and(|id| !inner.is_current_stream(id))
+            {
+                return Err(EngineError::NotStreaming);
+            }
             if inner.change_in_flight {
                 return Err(EngineError::AlreadyStreaming);
             }
@@ -165,13 +173,17 @@ impl Engine {
             let base = inner.intent.merge_base(running);
             inner.change_counter += 1;
             inner.change_in_flight = true;
+            let attempt = delta
+                .attempt_id
+                .clone()
+                .map_or_else(|| format!("cc-{}", inner.change_counter), String::from);
+            if let Some((stream, _)) = inner.current_stream() {
+                self.preview_leg
+                    .capture_geometry()
+                    .register(stream, attempt.clone());
+            }
             self.publish_authority(&inner);
-            (
-                format!("cc-{}", inner.change_counter),
-                base,
-                inner.intent.intended.clone(),
-                inner.counter,
-            )
+            (attempt, base, inner.intent.intended.clone(), inner.counter)
         };
         let _claim = ChangeClaim {
             inner: Arc::clone(&self.inner),
@@ -197,7 +209,19 @@ impl Engine {
         } else {
             projection.input_id.clone()
         };
-        self.resolve_composition(primary_input_id.as_deref(), projection.composition.as_ref())?;
+        if live_composition {
+            if let Some(config) = projection.composition.as_ref() {
+                super::composition::validate_request_with(
+                    self.plan,
+                    primary_input_id.as_deref(),
+                    config,
+                    &super::devices::capture_video_devices(&self.device_registry_guard()),
+                    true, // the existing live compositor already passed READY
+                )?;
+            }
+        } else {
+            self.resolve_composition(primary_input_id.as_deref(), projection.composition.as_ref())?;
+        }
 
         let deadlines = *self.change_deadlines.lock();
         let _lifecycle = self.lifecycle.lock().await;
@@ -208,6 +232,7 @@ impl Engine {
             if inner.session.is_none()
                 || inner.state != StreamState::Streaming
                 || inner.counter != generation
+                || inner.operator_stop_matched()
             {
                 return Err(EngineError::NotStreaming);
             }
@@ -219,13 +244,16 @@ impl Engine {
         ));
         if live_composition {
             if let Some(Some(composition)) = delta.composition {
-                let result =
-                    self.run_live_composition_change(&attempt_id, projection.clone(), composition);
-                if result.phase == ConfigChangePhase::Applied {
-                    self.inner.lock().failover_rate_policy =
-                        merged.failover_rate_policy.unwrap_or_default();
-                    self.inner.lock().intent.set_intended(merged, &projection);
-                }
+                let live = || {
+                    self.run_live_composition_change(&attempt_id, projection, merged, composition)
+                };
+                let result = if tokio::runtime::Handle::current().runtime_flavor()
+                    == tokio::runtime::RuntimeFlavor::MultiThread
+                {
+                    tokio::task::block_in_place(live)
+                } else {
+                    live()
+                };
                 return Ok(result);
             }
         }
@@ -247,13 +275,11 @@ impl Engine {
         &self,
         attempt_id: &str,
         merged: StartParams,
+        intended: StartParams,
         composition: cerastream_ipc::messages::CompositionConfig,
     ) -> ChangeConfigResult {
-        match self.apply_live_composition(composition, &merged) {
+        match self.apply_live_composition(composition, merged, intended) {
             Ok(()) => {
-                if let Some(current) = self.inner.lock().current_params.as_mut() {
-                    *current = merged;
-                }
                 self.publish(Event::config_change(
                     attempt_id,
                     ConfigChangePhase::Applied,
@@ -267,6 +293,9 @@ impl Engine {
                 }
             }
             Err(error) => {
+                if let Some(stopped) = self.change_stopped(attempt_id) {
+                    return stopped;
+                }
                 let reason = error.to_string();
                 self.publish(Event::config_change(
                     attempt_id,
@@ -298,10 +327,16 @@ impl Engine {
         // still identifiable: after the teardown the leg is gone and with it the
         // only record of which physical unit was being held.
         let mut barrier = self.pending_mode_barrier(&projection);
+        if let Some(stopped) = self.change_stopped(attempt_id) {
+            return stopped;
+        }
         if self.teardown_for_change(deadlines).await.is_err() {
             return self
                 .terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT, None)
                 .await;
+        }
+        if let Some(stopped) = self.change_stopped(attempt_id) {
+            return stopped;
         }
         // The old session is retired, so this is all that was changed on it live.
         let retired = {
@@ -318,6 +353,9 @@ impl Engine {
         // v4l2 leg must not open ANYTHING until the device is proven back.
         if let Some(identity) = barrier {
             let outcome = self.await_change_barrier(identity.clone()).await;
+            if let Some(stopped) = self.change_stopped(attempt_id) {
+                return stopped;
+            }
             match outcome {
                 BarrierOutcome::Resolved { node } => {
                     // Use discovery's node -> id owner; never alias the stale path.
@@ -355,26 +393,37 @@ impl Engine {
         {
             Ok(()) => {
                 let input_identity = self.capture_input_identity(&projection);
-                self.known_good
-                    .lock()
-                    .confirm(super::change_policy::KnownGoodTarget {
-                        params: projection.clone(),
-                        input_identity,
-                        bound_audio: binding,
-                    });
+                let geometry = super::session::resolve_overrides(&projection);
                 {
                     let mut inner = self.inner.lock();
+                    if let Some(stopped) = self.change_stopped_locked(&mut inner, attempt_id) {
+                        return stopped;
+                    }
+                    self.known_good
+                        .lock()
+                        .confirm(super::change_policy::KnownGoodTarget {
+                            params: projection.clone(),
+                            input_identity,
+                            bound_audio: binding,
+                        });
+                    if let Ok(geometry) = geometry {
+                        self.preview_leg.capture_geometry().apply(&geometry);
+                    }
                     inner.failover_rate_policy = intended.failover_rate_policy.unwrap_or_default();
                     // What the operator changed on the candidate while it was proving itself.
                     inner.intent.carry_live(retired.as_ref(), &mut intended);
                     inner.intent.set_intended(intended, &projection);
                     inner.settled_encode_generation = inner.counter;
+                    self.publish(Event::config_change(
+                        attempt_id,
+                        ConfigChangePhase::Applied,
+                        None,
+                    ));
                 }
-                self.publish(Event::config_change(
-                    attempt_id,
-                    ConfigChangePhase::Applied,
-                    None,
-                ));
+                let preview = self.preview_leg.capture_geometry();
+                if let Err(error) = tokio::task::spawn_blocking(move || preview.persist()).await {
+                    cerastream_core::jlog!(Error, "preview persistence worker: {error}");
+                }
                 ChangeConfigResult {
                     attempt_id: attempt_id.to_string(),
                     phase: ConfigChangePhase::Applied,
@@ -395,11 +444,17 @@ impl Engine {
         cause: &str,
         deadlines: ChangeDeadlines,
     ) -> ChangeConfigResult {
+        if let Some(stopped) = self.change_stopped(attempt_id) {
+            return stopped;
+        }
         let Ok(teardown_end) = self.teardown_for_change(deadlines).await else {
             return self
                 .terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT, None)
                 .await;
         };
+        if let Some(stopped) = self.change_stopped(attempt_id) {
+            return stopped;
+        }
         let confirmed = self.known_good.lock().confirmed_target();
         let Some(mut good) = confirmed else {
             return self
@@ -430,9 +485,12 @@ impl Engine {
             .await
         {
             Ok(()) => {
-                self.known_good.lock().confirm(good.clone());
                 {
                     let mut inner = self.inner.lock();
+                    if let Some(stopped) = self.change_stopped_locked(&mut inner, attempt_id) {
+                        return stopped;
+                    }
+                    self.known_good.lock().confirm(good.clone());
                     let inner = &mut *inner;
                     inner.intent.bound_audio.clone_from(&good.bound_audio);
                     if let Some(intended) = inner.intent.intended.as_mut() {
@@ -472,6 +530,9 @@ impl Engine {
                 }
             }
             Err(rollback_cause) => {
+                if let Some(stopped) = self.change_stopped(attempt_id) {
+                    return stopped;
+                }
                 let Ok(teardown_end) = self.teardown_for_change(deadlines).await else {
                     return self
                         .terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT, None)
@@ -572,9 +633,18 @@ impl Engine {
         if let Some(io) = self.test_change_io.lock().as_ref() {
             return io.outcome.clone();
         }
-        tokio::task::spawn_blocking(move || await_mode_switch_node(&identity))
-            .await
-            .unwrap_or(BarrierOutcome::Timeout)
+        let mut wait = tokio::task::spawn_blocking(move || await_mode_switch_node(&identity));
+        loop {
+            tokio::select! {
+                outcome = &mut wait => return outcome.unwrap_or(BarrierOutcome::Timeout),
+                () = tokio::time::sleep(GATE_POLL) => {
+                    if self.inner.lock().operator_stop_matched() {
+                        // This task only polls sysfs and holds no capture.
+                        return BarrierOutcome::Timeout;
+                    }
+                }
+            }
+        }
     }
 
     /// Release the live session under the teardown deadline. Mirrors `stop`'s
@@ -639,7 +709,13 @@ impl Engine {
     async fn await_gate(&self, deadlines: ChangeDeadlines) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + deadlines.gate();
         loop {
-            let sample = self.inner.lock().session.as_ref().map(Session::gate_sample);
+            let sample = {
+                let inner = self.inner.lock();
+                if inner.operator_stop_matched() {
+                    return Err("stopped".into());
+                }
+                inner.session.as_ref().map(Session::gate_sample)
+            };
             match sample {
                 None => return Err(REASON_SESSION_VANISHED.to_string()),
                 Some(sample) if sample.satisfied() => return Ok(()),
@@ -665,17 +741,18 @@ impl Engine {
     ) -> ChangeConfigResult {
         {
             let mut inner = self.inner.lock();
+            if let Some(mut stopped) = self.change_stopped_locked(&mut inner, attempt_id) {
+                if reason == REASON_TEARDOWN_TIMEOUT {
+                    stopped.reason = Some(reason.into());
+                }
+                return stopped;
+            }
             inner.session = None;
             inner.current_params = None;
             inner.state = StreamState::Idle;
         }
-        let native_released = self.settle_terminal_audio(deadline).await;
+        self.settle_terminal_audio(deadline).await;
         self.known_good.lock().forget_candidate();
-        // Retirement owns preview release, including after a timeout. Idle is a
-        // wire state, not evidence that capture/encoder ownership was released.
-        if native_released {
-            self.preview_leg.leave_session();
-        }
         self.publish(Event::config_change(
             attempt_id,
             ConfigChangePhase::RollbackFailed,
@@ -690,6 +767,27 @@ impl Engine {
             state: StreamState::Idle,
             reason: Some(reason.to_string()),
         }
+    }
+
+    fn change_stopped(&self, attempt: &str) -> Option<ChangeConfigResult> {
+        self.change_stopped_locked(&mut self.inner.lock(), attempt)
+    }
+
+    fn change_stopped_locked(
+        &self,
+        inner: &mut super::Inner,
+        attempt: &str,
+    ) -> Option<ChangeConfigResult> {
+        if !inner.operator_stop_matched() {
+            return None;
+        }
+        self.leave_to_operator_stop(inner);
+        Some(ChangeConfigResult {
+            attempt_id: attempt.into(),
+            phase: ConfigChangePhase::RollbackFailed,
+            state: inner.state,
+            reason: Some("stopped".into()),
+        })
     }
 
     /// Run-loop tick: promote a pending candidate once the LIVE session has

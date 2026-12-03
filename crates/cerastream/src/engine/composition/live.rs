@@ -40,10 +40,11 @@ impl Engine {
     pub(in crate::engine) fn apply_live_composition(
         &self,
         next: CompositionConfig,
-        params: &StartParams,
+        params: StartParams,
+        intended: StartParams,
     ) -> Result<(), EngineError> {
         super::validate_geometry_support(&next)?;
-        let overrides = crate::engine::session::resolve_overrides(params)?;
+        let overrides = crate::engine::session::resolve_overrides(&params)?;
         let frame = overrides.resolution.map_or((640, 480), Resolution::dims);
         let current = self
             .inner
@@ -57,6 +58,7 @@ impl Engine {
             })
             .ok_or_else(|| EngineError::ParamsInvalid("composition is not active".to_string()))??;
         let mut properties = Vec::with_capacity(8);
+        let mut secondary = None;
         apply_live_change_with(
             &current,
             &next,
@@ -68,10 +70,19 @@ impl Engine {
                 }
                 properties.push(property);
             },
-            |input_id, alpha| self.rebind_composition_secondary(input_id, alpha),
+            |input_id, alpha| {
+                secondary = self.prepare_composition_secondary(input_id, alpha)?;
+                Ok(())
+            },
         )?;
         let mut inner = self.inner.lock();
+        if inner.operator_stop_matched() {
+            return Err(EngineError::StartCancelled);
+        }
         let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
+        let notices = secondary
+            .map(|secondary| secondary.commit(session))
+            .transpose()?;
         let alpha = next.alpha;
         let (secondary_input_id, target) = {
             let composition = session.composition.as_mut().ok_or_else(|| {
@@ -103,6 +114,13 @@ impl Engine {
                     rectangle: super::geometry::pad_rectangle(composition.config(), 0, frame),
                 },
             );
+        }
+        inner.current_params = Some(params.clone());
+        inner.failover_rate_policy = intended.failover_rate_policy.unwrap_or_default();
+        inner.intent.set_intended(intended, &params);
+        drop(inner);
+        for notice in notices.into_iter().flatten() {
+            self.publish(notice);
         }
         Ok(())
     }

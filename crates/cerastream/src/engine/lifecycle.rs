@@ -17,9 +17,9 @@ use cerastream_bitrate::BalancerRunner;
 use cerastream_core::graph::VideoCodec;
 use cerastream_hal::{platform::Slot, Codec};
 use cerastream_ipc::error::{CaptureCause, EngineError};
-use cerastream_ipc::events::{Event, StopCause};
+use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
-    BalancerAlgorithm, StartParams, StartResult, StopParams, StopResult, StreamState,
+    BalancerAlgorithm, StartParams, StartResult, StopResult, StreamState,
 };
 use cerastream_ipc::start_attempt::{StartAttemptId, StartConnection};
 use cerastream_transport::PAYLOAD_FULL;
@@ -90,18 +90,27 @@ fn start_degradation_reason(cause: Option<CaptureCause>) -> &'static str {
 async fn play_graph(
     pipeline: gst::Pipeline,
     verified: Option<Arc<super::mic_routes::CaptureRelease>>,
+    cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
 ) -> Result<(), EngineError> {
     tokio::task::spawn_blocking(move || {
         let Some(verified) = verified else {
-            return super::play_state::start(&pipeline, gst::ClockTime::from_seconds(5));
+            return super::play_state::start(
+                &pipeline,
+                gst::ClockTime::from_seconds(5),
+                cancel.as_deref(),
+            );
         };
         verified.retain(&pipeline);
         verified
-            .transition(&pipeline, Duration::from_secs(5), |pipeline| {
+            .transition(&pipeline, Duration::from_secs(5), move |pipeline| {
                 let pipeline = pipeline.downcast_ref::<gst::Pipeline>().ok_or_else(|| {
                     EngineError::Internal("verified program is not a pipeline".into())
                 })?;
-                super::play_state::start(pipeline, gst::ClockTime::from_seconds(5))
+                super::play_state::start(
+                    pipeline,
+                    gst::ClockTime::from_seconds(5),
+                    cancel.as_deref(),
+                )
             })
             .unwrap_or_else(|| Err(super::mic_routes::unavailable()))
     })
@@ -192,6 +201,8 @@ impl Engine {
             inner.check_vacant()?;
             let owner = AttemptOwner::new(id, connection);
             inner.attempt_owner = Some(Arc::clone(&owner));
+            inner.last_release_deadline = None;
+            self.preview_leg.capture_geometry().forget_undo();
             // A new identity clears the previous stream's end.
             inner.last_end = None;
             inner.state = StreamState::Starting;
@@ -232,6 +243,8 @@ impl Engine {
             && inner.legacy_stream.is_none();
         if created {
             inner.legacy_stream = Some(super::start_attempt::LegacyStream::new()?);
+            inner.last_release_deadline = None;
+            self.preview_leg.capture_geometry().forget_undo();
             inner.last_end = None;
         }
         inner.state = StreamState::Starting;
@@ -294,13 +307,30 @@ impl Engine {
         created_legacy: bool,
     ) -> Result<StartResult, EngineError> {
         let attempt_id = self.inner.lock().attempt_id();
+        let rebuilding = initial.is_none() && !created_legacy;
+        let cancel = Some(self.claim_graph_admission()?);
         let cancelled = || {
             initial
                 .as_ref()
                 .is_some_and(|owner| owner.cancelled.load(Ordering::Acquire))
+                || cancel.as_ref().is_some_and(|token| token.check().is_err())
         };
         let algo = params.bitrate.balancer;
         let fail_idle = |engine: &Self, err: EngineError| {
+            {
+                let mut inner = engine.inner.lock();
+                if inner.operator_stop_matched() {
+                    engine.leave_to_operator_stop(&mut inner);
+                    return EngineError::StartCancelled;
+                }
+                inner.assembling = None;
+                inner.rebuild_cancel = None;
+                inner.state = StreamState::Idle;
+            }
+            if rebuilding {
+                // Terminal retirement or the replacement launch owns handback.
+                return err;
+            }
             // Re-arm the idle preview (leave_session rebuilds it if a consumer is still
             // connected) on every start-failure path, mirroring the stop teardown. Here
             // too nothing verified that a failed graph released its devices.
@@ -308,13 +338,6 @@ impl Engine {
             // Return the audio-meter sidecar to the device on every post-handoff
             // failure (a no-op/fenced when the handoff never advanced past idle).
             engine.audio_meter_confirm_stream(false);
-            {
-                let mut inner = engine.inner.lock();
-                inner.assembling = None;
-                // End next-session saves for this launch before reading the
-                // preference. Idle reloads wait for the lifecycle owner.
-                inner.state = StreamState::Idle;
-            }
             let mut inner = if origin == StartOrigin::Operator {
                 engine.restore_until_stable("after failed start")
             } else {
@@ -365,6 +388,9 @@ impl Engine {
                 resume.await.expect("resume meter handoff");
             }
         }
+        if cancelled() {
+            return Err(fail_idle(self, EngineError::StartCancelled));
+        }
         // Before the program opens its cards, every meter capture that cannot share them
         // is released and barred (ADR-0007 §14); a PipeWire capture keeps running beside a
         // PipeWire program (ADR-0010). The meter is told the program's own backend: a
@@ -379,10 +405,33 @@ impl Engine {
         // Start the graph's budget before video preflight, not at its first
         // audio open. Candidate and rollback each reach this same boundary.
         let capture = binding.as_ref().map(|plan| {
-            plan.for_graph(std::time::Instant::now() + self.change_deadlines.lock().build())
+            plan.for_graph(
+                std::time::Instant::now() + self.change_deadlines.lock().build(),
+                cancel.clone(),
+            )
         });
         let release = capture.as_ref().and_then(|plan| plan.capture_owner());
-        let mut session = match self.make_session(&params, audio_backend, origin, capture) {
+        let build = || {
+            self.make_session(
+                &params,
+                audio_backend,
+                origin,
+                capture,
+                super::audio::AudioSafety {
+                    cancel: cancel.clone(),
+                    kept: Some(Arc::clone(&self.kept_capture)),
+                },
+            )
+        };
+        let result = if rebuilding
+            && tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            tokio::task::block_in_place(build)
+        } else {
+            build()
+        };
+        let mut session = match result {
             Ok(s) => s,
             Err(error) => {
                 if let Some(release) = release {
@@ -392,6 +441,9 @@ impl Engine {
                 return Err(fail_idle(self, error));
             }
         };
+        if let Some(token) = &cancel {
+            session.egress.reconnect_cancel = Arc::clone(token);
+        }
         if release.as_ref().is_some_and(|owner| !owner.finish_build()) {
             self.retire_failed_start(session, initial.is_some());
             return Err(super::mic_routes::unavailable());
@@ -406,10 +458,14 @@ impl Engine {
         // call (and the watchdog ping) must stay answerable meanwhile. The
         // unconnected transport was made in build_session; we connect it here.
         if let Err(e) = self
-            .connect_graph(&params, Arc::clone(&session.transport))
+            .connect_graph(
+                &params,
+                Arc::clone(&session.transport),
+                cancel.clone().filter(|_| rebuilding),
+            )
             .await
         {
-            if attempt_id.is_some() || session.mic_release.is_some() {
+            if rebuilding || attempt_id.is_some() || session.mic_release.is_some() {
                 self.retire_failed_start(session, initial.is_some());
                 return Err(e);
             }
@@ -421,8 +477,14 @@ impl Engine {
         }
 
         // Offload the PLAYING transition + its up-to-5 s state wait the same way.
-        if let Err(e) = play_graph(session.pipeline.clone(), session.mic_release.clone()).await {
-            if attempt_id.is_some() || session.mic_release.is_some() {
+        if let Err(e) = play_graph(
+            session.pipeline.clone(),
+            session.mic_release.clone(),
+            cancel.clone(),
+        )
+        .await
+        {
+            if rebuilding || attempt_id.is_some() || session.mic_release.is_some() {
                 self.retire_failed_start(session, initial.is_some());
                 return Err(e);
             }
@@ -483,8 +545,6 @@ impl Engine {
         );
         self.audio_meter_confirm_stream(true);
 
-        self.spawn_threads(&mut session, algo);
-
         // A signal-less leg degraded at start: the stream reached PLAYING on the
         // remaining legs, so surface each dropped input as a non-fatal notice
         // (degraded, not dead) once the streaming status is out.
@@ -539,6 +599,7 @@ impl Engine {
                 session_audio.clone(),
             )
             .with_attempt(attempt_id);
+            self.spawn_threads(&mut session, algo);
             inner.assembling = None;
             inner.session = Some(session);
             inner.state = StreamState::Streaming;
@@ -550,6 +611,7 @@ impl Engine {
             if let Some(legacy) = inner.legacy_stream.as_mut() {
                 legacy.mark_committed();
             }
+            inner.rebuild_cancel = None;
             self.publish_lifecycle(&inner, status);
         }
         // The committed params are a CANDIDATE, not yet a rollback target: they
@@ -590,32 +652,19 @@ impl Engine {
         &self,
         params: &StartParams,
         transport: Arc<dyn cerastream_transport::Transport>,
+        cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
     ) -> Result<(), EngineError> {
         let tcfg = self.transport_config(params);
-        tokio::task::spawn_blocking(move || transport.start(&tcfg))
-            .await
-            .map_err(|error| EngineError::Internal(format!("connect task failed: {error}")))?
-            .map_err(|error| EngineError::Internal(format!("transport connect: {error}")))
+        tokio::task::spawn_blocking(move || match cancel.as_deref() {
+            Some(cancel) => transport.start_cancellable(&tcfg, cancel),
+            None => transport.start(&tcfg),
+        })
+        .await
+        .map_err(|error| EngineError::Internal(format!("connect task failed: {error}")))?
+        .map_err(|error| EngineError::Internal(format!("transport connect: {error}")))
     }
-    pub(crate) async fn stop_impl(
-        &self,
-        params: Option<StopParams>,
-    ) -> Result<StopResult, EngineError> {
-        match params {
-            Some(StopParams {
-                attempt_id: Some(target),
-                cause,
-                ..
-            }) => {
-                self.stop_targeted(target, cause.unwrap_or(StopCause::Client))
-                    .await
-            }
-            _ => self.stop_untargeted().await,
-        }
-    }
-
-    async fn stop_untargeted(&self) -> Result<StopResult, EngineError> {
-        {
+    pub(super) async fn stop_untargeted(&self) -> Result<StopResult, EngineError> {
+        let target = {
             #[cfg(test)]
             let witness = self.stop_lock_entry_for_test();
             let mut inner = self.inner.lock();
@@ -626,9 +675,11 @@ impl Engine {
             inner.intent.clear_transaction();
             inner.intent.projection_diverged = false;
             inner.cancel_capture_transition();
+            let target = inner.current_stream().map(|(id, _)| id);
             inner.record_untargeted_stop();
             self.publish_authority(&inner);
-        }
+            target
+        };
         // Serialize against an in-flight start() for this whole call so we never
         // no-op on the transient Starting/session:None state and orphan the late
         // start's session (C2). Held until stop returns. A config change holds the
@@ -639,6 +690,16 @@ impl Engine {
             // Name the stream this Stop actually ends: one may have claimed the
             // engine while it waited. The first recorded cause still wins.
             let mut inner = self.inner.lock();
+            if target
+                .as_ref()
+                .is_some_and(|id| !inner.is_current_stream(id))
+            {
+                return Ok(StopResult {
+                    state: inner.state,
+                    attempt_id: None,
+                    outcome: None,
+                });
+            }
             inner.record_untargeted_stop();
             self.publish_authority(&inner);
             match inner.attempt_owner.as_ref() {
@@ -732,6 +793,8 @@ impl Engine {
             inner.current_params = None;
             if let Some(session) = inner.session.take() {
                 self.install_retirement(&mut inner, session, true);
+            } else if inner.operator_stop_matched() {
+                self.leave_to_operator_stop(&mut inner);
             }
             let state = if inner.retiring.is_some() {
                 StreamState::Stopping
@@ -752,12 +815,23 @@ impl Engine {
     /// The `stop` body, with the caller ALREADY holding `lifecycle` (see
     /// [`Self::start_locked`] for why the split exists).
     pub(crate) async fn stop_locked(&self) -> Result<StopResult, EngineError> {
-        let guarded = self
-            .inner
-            .lock()
-            .session
-            .as_ref()
-            .is_some_and(|s| s.mic_release.is_some());
+        let (legacy, guarded) = {
+            let inner = self.inner.lock();
+            (
+                inner.session.is_some() && inner.legacy_stream.is_some(),
+                inner
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.mic_release.is_some()),
+            )
+        };
+        if legacy {
+            self.retire_scoped_stream();
+            if let Some(deadline) = self.retirement_deadline() {
+                let _settled = self.teardown_until(deadline).await;
+            }
+            return Ok(StopResult::idle());
+        }
         if guarded {
             self.retire_scoped_stream();
             let deadline = self.change_deadlines.lock().teardown();

@@ -989,8 +989,27 @@ the capture device hostage and destroy the bound below.
 **DECLARED WORST-CASE TRANSACTION BOUND — 65 000 ms.** Every phase carries a
 deadline, including teardown (previously unbounded), so the whole transaction is
 bounded and a client can size its own timeout from a published number rather than
-guessing. A `stop` issued mid-change shares the lifecycle mutex, so it queues
-BEHIND the transaction and resolves within this same bound.
+guessing. A targeted operator `stop` records its match before it waits for
+the lifecycle mutex. An in-flight Apply or capture rebuild hands off at the
+next safe point instead of committing or rolling back. An admitted native
+call can finish; camera shutdown can still block in its driver and ordinary
+camera replug is unchanged. The same operator Stop closes new video-piece
+and microphone-retry admission even on a settled graph. A video piece
+already handed to the transport can finish all its native sends. A legacy
+unscoped Stop keeps its existing drain behavior.
+
+With `lifecycle-authority`, `change-config` accepts optional `stream_id`
+(the authority stream UUID) and `attempt_id` (1 to 64 ASCII letters, digits,
+hyphens or underscores). These are not settings. A stale `stream_id` is
+`cerastream.state.not_streaming`. The reply and every change event echo the
+supplied attempt id; otherwise the engine produces `cc-N`.
+
+Targeted `stop` can include `discard_change` with the same syntax as a change
+attempt id. It undoes the unaccepted Apply's idle preview geometry for that
+exact stream, even if release already completed. Duplicate or stale delivery
+cannot undo a replacement stream. An admitted Apply overtaken by Stop returns
+`rollback_failed` with `stopped` or `teardown_timeout` and the current engine
+state.
 
 | phase | ms | bounded by | dominates |
 |-------|---:|------------|-----------|

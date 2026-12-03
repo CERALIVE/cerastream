@@ -33,6 +33,9 @@ the same gates without the tag-push-only CeraUI refresh notification.
 
 ## [2026.12.0] - schema 0.30.0 (unreleased)
 
+- Targeted operator Stop cuts into Apply and capture rebuilds. `change-config`
+  accepts `stream_id` and echoes the caller's `attempt_id` in replies and events.
+  Targeted `stop` accepts `discard_change` to restore the last accepted preview.
 - `hello` reports an optional process UUID (`instance_id`).
 - After a service restart, `hello.previous_stream` can report the last recorded
   Stop cause and its actual outcome, without delaying Stop or service readiness.
