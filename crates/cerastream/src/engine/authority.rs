@@ -146,11 +146,12 @@ impl Engine {
                 .filter(|owner| owner.id == target)
                 .or(retained)
             {
-                if owner.stop_requested.swap(true, Ordering::AcqRel) {
+                let duplicate = owner.stop_requested.swap(true, Ordering::AcqRel);
+                inner.cut_in_media(&target, cause);
+                if duplicate {
                     return Err(reply(inner.state, owner.stop_outcome()));
                 }
                 owner.record_cause(cause);
-                inner.cut_in_media(cause);
                 if inner
                     .attempt_owner
                     .as_ref()
@@ -168,14 +169,17 @@ impl Engine {
                 .as_mut()
                 .filter(|legacy| legacy.id == target)
             {
-                if std::mem::replace(&mut legacy.stop_requested, true) {
+                let duplicate = std::mem::replace(&mut legacy.stop_requested, true);
+                if !duplicate {
+                    legacy.record_cause(cause);
+                }
+                inner.cut_in_media(&target, cause);
+                if duplicate {
                     return Err(reply(inner.state, TargetedStopOutcome::Retiring));
                 }
-                legacy.record_cause(cause);
                 inner.intent.clear_transaction();
                 inner.intent.projection_diverged = false;
                 inner.cancel_capture_transition();
-                inner.cut_in_media(cause);
                 self.publish_authority(&inner);
                 Ok(TargetedStop::Legacy)
             } else if let Some(legacy) = inner
@@ -189,7 +193,7 @@ impl Engine {
                     return Err(reply(inner.state, legacy_outcome(&inner, &target)));
                 }
                 legacy.record_cause(cause);
-                inner.cut_in_media(cause);
+                inner.cut_in_media(&target, cause);
                 self.publish_authority(&inner);
                 Ok(TargetedStop::Legacy)
             } else {
@@ -282,14 +286,16 @@ impl Engine {
 
 impl Inner {
     pub(super) fn operator_stop_matched(&self) -> bool {
-        self.current_stream()
-            .is_some_and(|(_, cause)| cause == Some(StopCause::Operator))
+        self.operator_stop_id
+            .as_ref()
+            .is_some_and(|id| self.is_current_stream(id))
     }
 
-    pub(super) fn cut_in_media(&mut self, cause: StopCause) {
+    fn cut_in_media(&mut self, target: &StartAttemptId, cause: StopCause) {
         if cause != StopCause::Operator {
             return;
         }
+        self.operator_stop_id = Some(target.clone());
         if let Some(token) = &self.rebuild_cancel {
             token.cancel();
         }

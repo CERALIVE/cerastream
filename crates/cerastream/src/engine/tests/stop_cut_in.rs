@@ -100,6 +100,15 @@ async fn stop_cut_in_real_rpc_closes_a_candidate_with_a_piece_in_flight() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn stop_cut_in_during_layout_probe_preserves_the_old_link() {
+    layout_replacement(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn review_cut_in_failed_live_attach_keeps_the_old_camera_link() {
+    layout_replacement(true).await;
+}
+
+async fn layout_replacement(fail_live_attach: bool) {
     use crate::engine::capture::CaptureLegBuild;
     use crate::engine::capture_rebind::CaptureRebindCtx;
     use crate::engine::capture_resilience::OwnedCaptureLegBuild;
@@ -134,7 +143,14 @@ async fn stop_cut_in_during_layout_probe_preserves_the_old_link() {
     params.composition = Some(current);
     let mut session = Session::fake(Arc::new(BuildTransport { fail: false }));
     let src = gst::ElementFactory::make("fakesrc").build().unwrap();
-    let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+    let sink = if fail_live_attach {
+        gst::ElementFactory::make("capsfilter")
+            .property("caps", gst::Caps::builder("audio/x-raw").build())
+            .build()
+            .unwrap()
+    } else {
+        gst::ElementFactory::make("fakesink").build().unwrap()
+    };
     session.pipeline.add_many([&src, &sink]).unwrap();
     src.link(&sink).unwrap();
     let old_pad = sink.static_pad("sink").unwrap();
@@ -180,6 +196,28 @@ async fn stop_cut_in_during_layout_probe_preserves_the_old_link() {
         engine.publish_lifecycle(&inner, Event::status(StreamState::Streaming, false, None));
     }
 
+    if fail_live_attach {
+        use cerastream_core::graph::{ElementSpec, GraphSpec};
+        let mut spec = GraphSpec::new();
+        spec.push(ElementSpec::new("videotestsrc").prop("num-buffers", "1"));
+        *engine.layout_test_spec.lock() = Some(spec);
+        let reply = apply
+            .call(
+                "change-config",
+                json!({"stream_id":stream,"attempt_id":"replacement",
+            "composition":{"secondary_input_id":new.id,"layout":"pbp-left-right"}}),
+            )
+            .await;
+        assert_eq!(reply["result"]["phase"], "reverted", "{reply}");
+        let inner = engine.inner.lock();
+        assert!(
+            old_pad.is_linked(),
+            "failed live attach disconnected the old camera: {reply}"
+        );
+        assert_eq!(inner.current_params.as_ref(), Some(&params));
+        assert!(writes.lock().is_empty());
+        return;
+    }
     let (mut observer, _) = observe(&server).await;
     let (entered, in_probe) = oneshot::channel();
     let (resume, wait) = mpsc::channel();

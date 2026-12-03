@@ -85,15 +85,6 @@ impl CaptureRelease {
         }
     }
 
-    pub(in crate::engine) fn with_admission(
-        cancel: Arc<cerastream_transport::ReconnectCancel>,
-    ) -> Self {
-        Self {
-            cancel: Some(cancel),
-            ..Self::default()
-        }
-    }
-
     pub(in crate::engine) fn cancel(&self) -> Option<Arc<cerastream_transport::ReconnectCancel>> {
         self.cancel.clone()
     }

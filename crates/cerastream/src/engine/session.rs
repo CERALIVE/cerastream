@@ -93,7 +93,6 @@ pub(crate) struct ResolvedEncode {
     pub(crate) audio_backend: AudioBackend,
     pub(super) bound_audio: Option<Arc<BoundAudio>>,
     pub(super) safety: super::audio::AudioSafety,
-    probe_admission: Option<super::mic_routes::CaptureRelease>,
 }
 
 impl ResolvedEncode {
@@ -102,7 +101,7 @@ impl ResolvedEncode {
             .as_deref()
             .and_then(BoundAudio::capture_release)
             .map(Arc::as_ref)
-            .or(self.probe_admission.as_ref())
+            .or(self.safety.kept.as_deref())
     }
 }
 
@@ -145,7 +144,6 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
         audio_backend,
         bound_audio: None,
         safety: super::audio::AudioSafety::default(),
-        probe_admission: None,
     })
 }
 
@@ -236,10 +234,6 @@ impl Engine {
         let mut resolved =
             resolve_session_encode_with_audio_backend(self.platform, params, audio_backend)?;
         resolved.bound_audio = bound_audio;
-        resolved.probe_admission = safety
-            .cancel
-            .clone()
-            .map(super::mic_routes::CaptureRelease::with_admission);
         resolved.safety = safety;
         let preflight_encoder = || {
             resolved.safety.admit()?;

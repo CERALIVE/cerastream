@@ -165,8 +165,17 @@ pub(super) fn run_video_probe<T: Send + 'static>(
         });
     }
     let result = observe(pipeline.upcast_ref());
-    let _ = pipeline.set_state(gst::State::Null);
-    Ok(result)
+    let released = owner.map_or_else(
+        || super::mic_routes::request_null(pipeline.upcast_ref()),
+        |owner| owner.close(pipeline),
+    );
+    if released {
+        Ok(result)
+    } else {
+        Err(EngineError::Internal(
+            "video probe release unconfirmed".into(),
+        ))
+    }
 }
 
 /// Classify observed keyframe timestamps into a [`GopProbe`] (pure, so the cadence

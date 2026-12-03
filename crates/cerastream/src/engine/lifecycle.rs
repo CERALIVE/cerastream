@@ -201,6 +201,8 @@ impl Engine {
             inner.check_vacant()?;
             let owner = AttemptOwner::new(id, connection);
             inner.attempt_owner = Some(Arc::clone(&owner));
+            inner.operator_stop_id = None;
+            *self.known_good.lock() = Default::default();
             inner.last_release_deadline = None;
             self.preview_leg.capture_geometry().forget_undo();
             // A new identity clears the previous stream's end.
@@ -243,6 +245,8 @@ impl Engine {
             && inner.legacy_stream.is_none();
         if created {
             inner.legacy_stream = Some(super::start_attempt::LegacyStream::new()?);
+            inner.operator_stop_id = None;
+            *self.known_good.lock() = Default::default();
             inner.last_release_deadline = None;
             self.preview_leg.capture_geometry().forget_undo();
             inner.last_end = None;
@@ -369,11 +373,11 @@ impl Engine {
         if cancelled() {
             return Err(fail_idle(self, EngineError::StartCancelled));
         }
-        let prepared = match binding.as_ref().and_then(|plan| plan.backend()) {
-            Some(backend) => self.apply_audio_backend(backend).map(|()| backend),
-            None => self.prepare_audio_backend(params.audio.as_ref()),
-        };
-        let audio_backend = match prepared {
+        let bound = binding.as_ref().and_then(|plan| plan.backend());
+        let audio_backend = match self
+            .prepare_audio_backend(params.audio.as_ref(), bound)
+            .await
+        {
             Ok(backend) => backend,
             Err(error) => return Err(fail_idle(self, error)),
         };
@@ -434,7 +438,9 @@ impl Engine {
         let mut session = match result {
             Ok(s) => s,
             Err(error) => {
-                if let Some(release) = release {
+                if let Some(release) = release.or_else(|| {
+                    (!self.kept_capture.can_open()).then(|| Arc::clone(&self.kept_capture))
+                }) {
                     self.retire_failed_capture(release, origin, initial.is_some());
                     return Err(error);
                 }
@@ -818,19 +824,25 @@ impl Engine {
         let (legacy, guarded) = {
             let inner = self.inner.lock();
             (
-                inner.session.is_some() && inner.legacy_stream.is_some(),
+                inner
+                    .legacy_stream
+                    .as_ref()
+                    .map(|legacy| legacy.id.clone())
+                    .or_else(|| {
+                        inner
+                            .retiring
+                            .as_ref()
+                            .and_then(|slot| slot.retained_legacy_id().cloned())
+                    }),
                 inner
                     .session
                     .as_ref()
                     .is_some_and(|s| s.mic_release.is_some()),
             )
         };
-        if legacy {
+        if let Some(target) = legacy {
             self.retire_scoped_stream();
-            if let Some(deadline) = self.retirement_deadline() {
-                let _settled = self.teardown_until(deadline).await;
-            }
-            return Ok(StopResult::idle());
+            return self.settle_legacy_stop(target).await;
         }
         if guarded {
             self.retire_scoped_stream();

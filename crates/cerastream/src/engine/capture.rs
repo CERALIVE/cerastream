@@ -382,6 +382,23 @@ impl PreparedCaptureLeg {
         target: &CaptureLegTarget,
         index: usize,
     ) -> Result<RealizedCaptureLeg, EngineError> {
+        self.attach_with(pipeline, |tail| {
+            let sink = target.request_pad(index)?;
+            if let Err(error) = tail.link(&sink) {
+                target.release_pad(&sink);
+                return Err(EngineError::Internal(format!(
+                    "link capture leg into target: {error}"
+                )));
+            }
+            Ok(sink)
+        })
+    }
+
+    pub(super) fn attach_with(
+        self,
+        pipeline: &gst::Pipeline,
+        link_tail: impl FnOnce(&gst::Pad) -> Result<gst::Pad, EngineError>,
+    ) -> Result<RealizedCaptureLeg, EngineError> {
         let Self { elements, links } = self;
         let tail = elements
             .last()
@@ -398,14 +415,7 @@ impl PreparedCaptureLeg {
             for (from, to) in links {
                 link(&elements[from], &elements[to])?;
             }
-            let sink_pad = target.request_pad(index)?;
-            if let Err(error) = tail_src.link(&sink_pad) {
-                target.release_pad(&sink_pad);
-                return Err(EngineError::Internal(format!(
-                    "link capture leg into target: {error}"
-                )));
-            }
-            Ok(sink_pad)
+            link_tail(&tail_src)
         })();
         match attached {
             Ok(sink_pad) => Ok(RealizedCaptureLeg { sink_pad, elements }),

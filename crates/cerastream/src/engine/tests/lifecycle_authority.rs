@@ -18,6 +18,8 @@ mod recovery_unlock;
 mod snapshot_encode;
 #[path = "stop_cut_in.rs"]
 mod stop_cut_in;
+#[path = "stop_cut_in_review.rs"]
+mod stop_cut_in_review;
 
 const AUTHORITY: [&str; 2] = ["status", "error"];
 const NEVER_SEEN: &str = "f40cf49d-8284-4fab-b1b5-91e11b77432b";

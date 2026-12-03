@@ -668,6 +668,7 @@ pub(crate) struct Inner {
     /// Session generation whose encode may be used as settled authority evidence.
     settled_encode_generation: u64,
     rebuild_cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
+    operator_stop_id: Option<cerastream_ipc::start_attempt::StartAttemptId>,
     /// The `StartParams` the live session was built from, so a `change-config`
     /// delta has something to merge onto. `None` whenever `session` is `None`.
     current_params: Option<StartParams>,
@@ -810,6 +811,8 @@ pub struct Engine {
     #[cfg(test)]
     layout_probe_barrier: Mutex<Option<internal_transition::RecoveryClearBarrier>>,
     #[cfg(test)]
+    layout_test_spec: Mutex<Option<cerastream_core::graph::GraphSpec>>,
+    #[cfg(test)]
     test_change_io: Mutex<Option<Arc<config_change::TestChangeIo>>>,
 }
 
@@ -849,6 +852,7 @@ impl Engine {
                 counter: 0,
                 settled_encode_generation: 0,
                 rebuild_cancel: None,
+                operator_stop_id: None,
                 current_params: None,
                 change_counter: 0,
                 change_in_flight: false,
@@ -912,6 +916,8 @@ impl Engine {
             test_leg_realizer: Mutex::new(None),
             #[cfg(test)]
             layout_probe_barrier: Mutex::new(None),
+            #[cfg(test)]
+            layout_test_spec: Mutex::new(None),
             #[cfg(test)]
             test_change_io: Mutex::new(None),
         }

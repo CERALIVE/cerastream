@@ -996,7 +996,11 @@ call can finish; camera shutdown can still block in its driver and ordinary
 camera replug is unchanged. The same operator Stop closes new video-piece
 and microphone-retry admission even on a settled graph. A video piece
 already handed to the transport can finish all its native sends. A legacy
-unscoped Stop keeps its existing drain behavior.
+unscoped Stop keeps its existing drain behavior. If native release is still
+pending, it returns `cerastream.state.stop_retiring` with the held stream's
+`attempt_id`; successful Idle is not returned for an unconfirmed release.
+Authority `stop_cause` still names the first recorded cause, even when a
+later operator Stop interrupts the change.
 
 With `lifecycle-authority`, `change-config` accepts optional `stream_id`
 (the authority stream UUID) and `attempt_id` (1 to 64 ASCII letters, digits,

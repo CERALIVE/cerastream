@@ -274,18 +274,28 @@ impl Session {
     /// pipeline, and forget the leg. Best-effort — a vanished device's elements
     /// may already be in an error state.
     fn teardown_capture_leg(&mut self, id: &str) {
+        self.remove_capture_leg(id, true, None);
+    }
+
+    fn remove_capture_leg(&mut self, id: &str, release_pad: bool, kept: Option<&CaptureRelease>) {
         let Some(pos) = self.legs.iter().position(|l| l.id == id) else {
             return;
         };
         let leg = self.legs.remove(pos);
-        if let Some(peer) = leg.sink_pad.peer() {
-            let _ = peer.unlink(&leg.sink_pad);
-        }
-        if let Some(target) = self.capture_targets.get(id) {
-            target.release_pad(&leg.sink_pad);
+        if release_pad {
+            if let Some(peer) = leg.sink_pad.peer() {
+                let _ = peer.unlink(&leg.sink_pad);
+            }
+            if let Some(target) = self.capture_targets.get(id) {
+                target.release_pad(&leg.sink_pad);
+            }
         }
         for element in &leg.elements {
-            let _ = element.set_state(gst::State::Null);
+            if let Some(kept) = kept {
+                kept.close(element);
+            } else {
+                let _ = element.set_state(gst::State::Null);
+            }
             let _ = self.pipeline.remove(element);
         }
         let _ = self.switch_engine.source_lost(id);
@@ -328,10 +338,13 @@ impl Engine {
         };
         let (timeout, owner) = match probe {
             CaptureProbe::Start(owner) => (START_PROBE_TIMEOUT, owner),
-            CaptureProbe::Rebind => (REBIND_PROBE_TIMEOUT, None),
+            CaptureProbe::Rebind => (REBIND_PROBE_TIMEOUT, Some(self.kept_capture.as_ref())),
         };
         if let Some(owner) = owner {
             owner.admit()?;
+        }
+        if self.inner.lock().operator_stop_matched() {
+            return Err(EngineError::StartCancelled);
         }
         match probe_capture_leg_spec(&spec, timeout, owner)? {
             LegReadiness::Unavailable(cause) => Ok(ProbedCaptureLeg::Unavailable(cause)),
@@ -339,9 +352,7 @@ impl Engine {
                 if let Some(owner) = owner {
                     owner.admit()?;
                 }
-                if matches!(probe, CaptureProbe::Rebind)
-                    && self.inner.lock().operator_stop_matched()
-                {
+                if self.inner.lock().operator_stop_matched() {
                     return Err(EngineError::StartCancelled);
                 }
                 realize_capture_leg_into(pipeline, target, &spec, index)
@@ -482,6 +493,18 @@ impl Engine {
 
         let (mut notices, work) = self.plan_rebind_tick(registry);
         for job in work {
+            let _release_owner = {
+                let inner = self.inner.lock();
+                if inner.operator_stop_matched()
+                    || inner
+                        .session
+                        .as_ref()
+                        .is_none_or(|session| session.session_id != job.session_id)
+                {
+                    continue;
+                }
+                self.kept_capture.hold_job()
+            };
             let outcome = self.realize_rebind_job(&job);
             notices.extend(self.commit_rebind_job(&job, outcome));
         }
@@ -720,7 +743,7 @@ impl Engine {
                 .is_none_or(|session| session.session_id != job.session_id);
         if stale {
             drop(inner);
-            discard_realized_leg(&job.pipeline, &job.target, leg);
+            discard_realized_leg(&job.pipeline, &job.target, leg, &self.kept_capture);
             return notices;
         }
         let Some(session) = inner.session.as_mut() else {
@@ -740,7 +763,7 @@ impl Engine {
             Ok(()) => {}
             Err(leg) => {
                 drop(inner);
-                discard_realized_leg(&job.pipeline, &job.target, Some(leg));
+                discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
             }
         }
         notices
@@ -753,27 +776,48 @@ fn commit_attached(
     job: &RebindJob,
     leg: RealizedCaptureLeg,
 ) -> Result<(), RealizedCaptureLeg> {
-    let attached = if session.switch_engine.state(&job.device.id).is_some() {
-        session.switch_engine.source_reattached(&job.device.id)
-    } else {
-        session.switch_engine.add_source(&job.device.id)
-    };
-    // The playable probe authorizes pre-roll for known IDs as well as new ones.
-    if let Err(error) = attached.and_then(|_| session.switch_engine.pre_rolled(&job.device.id)) {
-        cerastream_core::jlog!(
-            Error,
-            "capture rebind FSM refused '{}': {error}",
-            job.device.id
-        );
-        if let Some(ctx) = session.rebind.as_mut() {
-            let now = ctx.now();
-            ctx.lanes
-                .entry(job.route_id.clone())
-                .or_default()
-                .on_failed_probe(now);
+    match prepare_switch(session, job) {
+        Ok(switch) => session.switch_engine = switch,
+        Err(error) => {
+            cerastream_core::jlog!(
+                Error,
+                "capture rebind FSM refused '{}': {error}",
+                job.device.id
+            );
+            if let Some(ctx) = session.rebind.as_mut() {
+                let now = ctx.now();
+                ctx.lanes
+                    .entry(job.route_id.clone())
+                    .or_default()
+                    .on_failed_probe(now);
+            }
+            return Err(leg);
         }
-        return Err(leg);
     }
+    record_attached(notices, session, job, leg);
+    Ok(())
+}
+
+fn prepare_switch(
+    session: &Session,
+    job: &RebindJob,
+) -> Result<cerastream_core::switching::SwitchEngine, cerastream_core::switching::SwitchError> {
+    let mut switch = session.switch_engine.clone();
+    if switch.state(&job.device.id).is_some() {
+        switch.source_reattached(&job.device.id)?;
+    } else {
+        switch.add_source(&job.device.id)?;
+    }
+    switch.pre_rolled(&job.device.id)?;
+    Ok(switch)
+}
+
+fn record_attached(
+    notices: &mut Vec<Event>,
+    session: &mut Session,
+    job: &RebindJob,
+    leg: RealizedCaptureLeg,
+) {
     session.legs.push(Leg {
         id: job.device.id.clone(),
         sink_pad: leg.sink_pad,
@@ -837,7 +881,6 @@ fn commit_attached(
     ) {
         notices.push(capture_promoted_notice(&job.device.id));
     }
-    Ok(())
 }
 
 /// One returned device's rebind, hoisted out of the engine mutex.
@@ -864,6 +907,7 @@ fn discard_realized_leg(
     pipeline: &gst::Pipeline,
     target: &CaptureLegTarget,
     leg: Option<RealizedCaptureLeg>,
+    kept: &CaptureRelease,
 ) {
     let Some(leg) = leg else {
         return;
@@ -873,7 +917,7 @@ fn discard_realized_leg(
     }
     target.release_pad(&leg.sink_pad);
     for element in &leg.elements {
-        let _ = element.set_state(gst::State::Null);
+        kept.close(element);
         let _ = pipeline.remove(element);
     }
 }

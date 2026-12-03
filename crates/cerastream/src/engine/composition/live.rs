@@ -80,18 +80,28 @@ impl Engine {
             return Err(EngineError::StartCancelled);
         }
         let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
-        let notices = secondary
-            .map(|secondary| secondary.commit(session))
-            .transpose()?;
+        let write_layout = |session: &mut crate::engine::Session| {
+            let composition = session
+                .composition
+                .as_mut()
+                .ok_or(EngineError::NotStreaming)?;
+            composition.check_properties_writable()?;
+            for property in properties {
+                composition.write_property(property)?;
+            }
+            Ok(())
+        };
+        let notices = if let Some(secondary) = secondary {
+            secondary.commit(session, &self.kept_capture, write_layout)?
+        } else {
+            write_layout(session)?;
+            Vec::new()
+        };
         let alpha = next.alpha;
         let (secondary_input_id, target) = {
             let composition = session.composition.as_mut().ok_or_else(|| {
                 EngineError::ParamsInvalid("composition is not active".to_string())
             })?;
-            composition.check_properties_writable()?;
-            for property in properties {
-                composition.write_property(property)?;
-            }
             composition.commit(next);
             (
                 composition.secondary_input_id.clone(),
@@ -119,7 +129,7 @@ impl Engine {
         inner.failover_rate_policy = intended.failover_rate_policy.unwrap_or_default();
         inner.intent.set_intended(intended, &params);
         drop(inner);
-        for notice in notices.into_iter().flatten() {
+        for notice in notices {
             self.publish(notice);
         }
         Ok(())

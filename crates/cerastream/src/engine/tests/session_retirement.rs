@@ -179,7 +179,9 @@ impl Fixture {
 
     async fn cleanup(&self) {
         self.wedges.lock().releases.clear();
-        self.engine.stop(None).await.unwrap();
+        if let Err(error) = self.engine.stop(None).await {
+            assert!(matches!(error, EngineError::StopRetiring(_)), "{error}");
+        }
         {
             let wedges = self.wedges.lock();
             for done in &wedges.finalized {

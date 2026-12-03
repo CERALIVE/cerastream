@@ -353,10 +353,13 @@ async fn queued_start_stop_and_preview_cannot_clear_pending_retirement() {
         .activate(Some("camera"));
     let changed = change.await.unwrap().unwrap();
     let started = start.await.unwrap();
-    stop.await.unwrap().unwrap();
+    assert!(matches!(
+        stop.await.unwrap(),
+        Err(EngineError::StopRetiring(_))
+    ));
     let retained = fixture.engine.inner.lock().retiring.is_some();
     fixture.cleanup().await;
-    // Then stop's idempotent Idle result is not a release acknowledgement.
+    // Stop reports the retained owner rather than acknowledging release.
     assert_eq!(changed.reason.as_deref(), Some(REASON_TEARDOWN_TIMEOUT));
     assert!(matches!(started, Err(EngineError::AlreadyStreaming)));
     assert!(retained);

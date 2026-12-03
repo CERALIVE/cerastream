@@ -255,6 +255,29 @@ impl SessionRetirement {
 }
 
 impl Engine {
+    pub(super) async fn settle_legacy_stop(
+        &self,
+        target: StartAttemptId,
+    ) -> Result<cerastream_ipc::messages::StopResult, EngineError> {
+        if let Some(deadline) = self.retirement_deadline() {
+            let _settled = self.teardown_until(deadline).await;
+        }
+        let mut inner = self.inner.lock();
+        self.reap_session_retirement(&mut inner);
+        if let Some(slot) = inner
+            .retiring
+            .as_ref()
+            .filter(|slot| slot.retained_legacy_id() == Some(&target))
+        {
+            return Err(if slot.failed() {
+                EngineError::Internal("legacy stream release unconfirmed".into())
+            } else {
+                EngineError::StopRetiring(target)
+            });
+        }
+        Ok(cerastream_ipc::messages::StopResult::idle())
+    }
+
     /// Terminal paths restore the current preference; an intermediate graph
     /// replacement only waits for native release and keeps its bound backend.
     /// Returns true when native release has already settled and only restore is owed.
