@@ -242,7 +242,7 @@ impl IpcServer {
                         }
                         Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                             warn!(skipped, "subscriber lagged; some events dropped (will resync)");
-                            if subscription.resync(&self.bus, &mut write).await.is_err() {
+                            if subscription.resync(&self, &mut write).await.is_err() {
                                 info!("write failed resyncing a lagged subscriber; closing connection");
                                 break;
                             }
@@ -353,8 +353,13 @@ impl IpcServer {
                         return write_line(write, &error).await;
                     }
                 }
-                let (receiver, snapshot) = if status_snapshot {
-                    self.bus.subscribe_with_status(authority)
+                let (receiver, snapshot) = if authority {
+                    // Join first so nothing after the engine's snapshot cut can
+                    // be missed. The watermark filters any already queued status.
+                    let receiver = self.bus.subscribe_authority();
+                    (receiver, self.engine.authority_snapshot(&self.bus))
+                } else if status_snapshot {
+                    self.bus.subscribe_with_status()
                 } else {
                     (self.bus.subscribe(), None)
                 };
@@ -363,7 +368,7 @@ impl IpcServer {
                     status_mode: requested_mode.or(subscription.status_mode),
                     status_snapshot: snapshot.is_some(),
                     authority: authority && snapshot.is_some(),
-                    resync_floor: 0,
+                    resync_floor: snapshot.as_ref().map_or(0, |frame| frame.authority_seq),
                     topics: subscribed,
                 };
                 debug!(
@@ -423,11 +428,15 @@ impl Subscription {
 
     /// After a lag, an authority subscriber never misses a lifecycle fact: it
     /// gets the current lifecycle, then only newer frames. Others just resume.
-    async fn resync(&mut self, bus: &EventBus, write: &mut OwnedWriteHalf) -> std::io::Result<()> {
+    async fn resync(
+        &mut self,
+        server: &IpcServer,
+        write: &mut OwnedWriteHalf,
+    ) -> std::io::Result<()> {
         if !self.authority {
             return Ok(());
         }
-        let Some(snapshot) = bus.status_snapshot() else {
+        let Some(snapshot) = server.engine.authority_snapshot(&server.bus) else {
             return Ok(());
         };
         self.resync_floor = snapshot.authority_seq;

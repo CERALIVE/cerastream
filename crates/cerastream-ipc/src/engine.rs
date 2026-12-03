@@ -30,6 +30,12 @@ use crate::messages::{
 /// corresponding Tier-1 RPC error (`error.rpc_code`).
 #[async_trait]
 pub trait EngineControl: Send + Sync + 'static {
+    /// Read the ordered authority projection. Engines can attach live evidence
+    /// while holding the same lock that orders their lifecycle publications.
+    fn authority_snapshot(&self, bus: &crate::EventBus) -> Option<crate::events::EventEnvelope> {
+        bus.status_snapshot()
+    }
+
     /// Keep a graph-changing dispatch admitted until its independent job exits.
     /// Engines without native lifecycle ownership need no permit.
     fn lifecycle_permit(&self) -> Result<Option<Box<dyn Send>>, EngineError> {

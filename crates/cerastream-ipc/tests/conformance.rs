@@ -891,7 +891,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_mic_routes(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 88, "fixture corpus count drifted");
+    assert_eq!(count, 89, "fixture corpus count drifted");
 }
 
 fn emit_subscribe_events(e: &mut Emitter) {
@@ -1092,7 +1092,18 @@ fn emit_attempt_methods(e: &mut Emitter) {
             live_ms: 61_000,
         }),
     };
+    let mut encode = ActiveEncode::new("h264".into(), "1920x1080".into(), 59.94);
+    encode.pipeline_playing = Some(true);
+    encode.frames_emitted = Some(17);
+    let snapshot = Event::status(StreamState::Streaming, true, None)
+        .with_authority(&AuthorityView {
+            stop_cause: None,
+            ..live.clone()
+        })
+        .as_snapshot()
+        .with_active_encode(Some(encode));
     for (name, status) in [
+        ("event.status-authority-encode-snapshot", snapshot),
         (
             "event.status-authority-live",
             Event::status(StreamState::Stopping, false, None)

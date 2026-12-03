@@ -242,6 +242,12 @@ An engine without snapshot support sends none, and without `snapshot` no event m
 the recovery. The callback is not awaited; a throw or rejection is logged and affects
 neither other subscriptions nor reconnection.
 
+An authority snapshot may include `status.active_encode` for the settled live
+`stream_id` in that same frame. For reconciliation, use the snapshot's encode and
+`stream_id` together with `hello.instance_id` from that connection. Missing
+encode is not a negative result: request a fresh authority snapshot when needed
+and never fill it from ordinary telemetry or an earlier frame.
+
 ### Several subscriptions on one client
 
 The engine keeps one topic set and one status mode per connection, and each

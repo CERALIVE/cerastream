@@ -432,6 +432,15 @@ impl Event {
         self
     }
 
+    /// Set or clear the resolved encode carried by a status event.
+    #[must_use]
+    pub fn with_active_encode(mut self, encode: Option<ActiveEncode>) -> Self {
+        if let Self::Status { active_encode, .. } = &mut self {
+            *active_encode = encode.map(Box::new);
+        }
+        self
+    }
+
     #[must_use]
     pub fn with_stop_settlement(mut self, settlement: Option<StopSettlement>) -> Self {
         if let Self::Status {

@@ -126,6 +126,8 @@ export const statusEventSchema = z.object({
 	spooled_bytes: z.number().int().nonnegative().optional(),
 	data_headroom_bytes: z.number().int().nonnegative().optional(),
 	disk_warning: z.boolean().optional(),
+	// On authority snapshots, freshly sampled for this frame's stream_id;
+	// absent while a change or internal recovery is unsettled.
 	active_encode: activeEncodeSchema.optional(),
 	preview_encoder_realized: previewEncoderRealizedSchema.optional(),
 	...sessionAudioSchema.shape, // 0.27.0: the running session's audio launch

@@ -12,6 +12,9 @@ use cerastream_ipc::start_attempt::StartAttemptId;
 
 use super::*;
 
+#[path = "authority_snapshot_encode.rs"]
+mod snapshot_encode;
+
 const AUTHORITY: [&str; 2] = ["status", "error"];
 const NEVER_SEEN: &str = "f40cf49d-8284-4fab-b1b5-91e11b77432b";
 
