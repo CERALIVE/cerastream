@@ -52,6 +52,8 @@ the same gates without the tag-push-only CeraUI refresh notification.
   snapshot's live `stream_id`, including the frame counter and liveness.
   Authority hides provisional encode during Apply and internal recovery;
   ordinary status delivery is unchanged.
+- Authority status edges and snapshots carry optional `capture_transition_active`,
+  ordered with the current stream identity through internal capture recovery.
 - `subscribeEvents(params, handler, { onDisconnect })` reports, once per closure,
   that the subscription's connection closed, even when nothing else is in flight.
   It runs after the events already received and before any reconnect attempt.

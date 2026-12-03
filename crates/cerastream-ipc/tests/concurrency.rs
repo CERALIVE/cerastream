@@ -269,6 +269,7 @@ async fn authority_only_frames_cannot_evict_a_stalled_older_subscriber_edge() {
         let changed = AuthorityView {
             stream_id: None,
             vacant: false,
+            capture_transition_active: false,
             stop_cause: None,
             last_end: None,
         };

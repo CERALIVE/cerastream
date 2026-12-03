@@ -12,6 +12,8 @@ use cerastream_ipc::start_attempt::StartAttemptId;
 
 use super::*;
 
+#[path = "authority_recovery_unlock.rs"]
+mod recovery_unlock;
 #[path = "authority_snapshot_encode.rs"]
 mod snapshot_encode;
 
@@ -489,7 +491,7 @@ async fn g4_a_stop_for_another_stream_changes_nothing_mid_transition() {
     );
 
     gate.release.send(()).unwrap();
-    let rebuilt = until(&mut observer, |frame| frame["state"] == "streaming").await;
+    let rebuilt = until(&mut observer, |frame| frame["session_seq"].is_u64()).await;
     assert_view(&rebuilt, "streaming", Some(&live), false);
     assert_eq!(
         serde_json::to_value(engine.inner.lock().attempt_id()).unwrap(),
@@ -886,8 +888,12 @@ async fn g8_a_failed_rebuild_keeps_the_identity_and_a_terminal_one_clears_it() {
     let id = start_legacy(&server, &mut operator).await;
     let (mut observer, _) = observe(&server).await;
     request_transition(&engine, TransitionKind::Suspend);
-    let harbor = until(&mut observer, |frame| frame["state"] == "streaming").await;
+    let harbor = until(&mut observer, |frame| frame["session_seq"].is_u64()).await;
     assert_view(&harbor, "streaming", Some(&id), false);
+    until(&mut observer, |frame| {
+        frame["capture_transition_active"] == false
+    })
+    .await;
 
     // Builds 4 and 5 fail: the terminal path clears it.
     request_transition(&engine, TransitionKind::Suspend);

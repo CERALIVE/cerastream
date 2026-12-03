@@ -303,6 +303,9 @@ impl Inner {
     pub(super) fn authority(&self) -> AuthorityView {
         let (stream_id, stop_cause) = self.current_stream().unzip();
         AuthorityView {
+            capture_transition_active: stream_id
+                .as_ref()
+                .is_some_and(|id| self.capture_transition_for(id)),
             stream_id,
             vacant: self.vacant(),
             stop_cause: stop_cause.flatten(),

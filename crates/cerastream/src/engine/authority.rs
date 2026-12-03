@@ -108,9 +108,7 @@ impl Engine {
                     owner.cancel_initial();
                     inner.intent.clear_transaction();
                     inner.intent.projection_diverged = false;
-                    if let Some(cancel) = &inner.transition_cancel {
-                        cancel.store(true, Ordering::SeqCst);
-                    }
+                    inner.cancel_capture_transition();
                 }
                 self.publish_authority(&inner);
                 TargetedStop::Owner(owner)
@@ -125,9 +123,7 @@ impl Engine {
                 legacy.record_cause(cause);
                 inner.intent.clear_transaction();
                 inner.intent.projection_diverged = false;
-                if let Some(cancel) = &inner.transition_cancel {
-                    cancel.store(true, Ordering::SeqCst);
-                }
+                inner.cancel_capture_transition();
                 self.publish_authority(&inner);
                 TargetedStop::Legacy
             } else if let Some(legacy) = inner

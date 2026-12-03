@@ -308,6 +308,7 @@ fn emit_events(e: &mut Emitter) {
         &EventEnvelope::new(Event::Status {
             stream_id: None,
             vacant: None,
+            capture_transition_active: None,
             stop_cause: None,
             last_end: None,
             seq: 1,
@@ -521,6 +522,7 @@ fn emit_capture_statuses(e: &mut Emitter) {
             &EventEnvelope::new(Event::Status {
                 stream_id: None,
                 vacant: None,
+                capture_transition_active: None,
                 stop_cause: None,
                 last_end: None,
                 seq: 10,
@@ -891,7 +893,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_mic_routes(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 89, "fixture corpus count drifted");
+    assert_eq!(count, 90, "fixture corpus count drifted");
 }
 
 fn emit_subscribe_events(e: &mut Emitter) {
@@ -1078,12 +1080,14 @@ fn emit_attempt_methods(e: &mut Emitter) {
     let live = AuthorityView {
         stream_id: Some(cancel.attempt_id.clone()),
         vacant: false,
+        capture_transition_active: false,
         stop_cause: Some(StopCause::Operator),
         last_end: None,
     };
     let ended = AuthorityView {
         stream_id: None,
         vacant: true,
+        capture_transition_active: false,
         stop_cause: None,
         last_end: Some(StreamEnd {
             stream_id: cancel.attempt_id.clone(),
@@ -1104,6 +1108,16 @@ fn emit_attempt_methods(e: &mut Emitter) {
         .with_active_encode(Some(encode));
     for (name, status) in [
         ("event.status-authority-encode-snapshot", snapshot),
+        (
+            "event.status-authority-recovery-snapshot",
+            Event::status(StreamState::Streaming, true, None)
+                .with_authority(&AuthorityView {
+                    capture_transition_active: true,
+                    stop_cause: None,
+                    ..live.clone()
+                })
+                .as_snapshot(),
+        ),
         (
             "event.status-authority-live",
             Event::status(StreamState::Stopping, false, None)

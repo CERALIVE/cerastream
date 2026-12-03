@@ -248,6 +248,11 @@ An authority snapshot may include `status.active_encode` for the settled live
 encode is not a negative result: request a fresh authority snapshot when needed
 and never fill it from ordinary telemetry or an earlier frame.
 
+An authority edge or snapshot can also report `capture_transition_active`.
+Read it on the same ordered observer as `stream_id`: `true` parks a Stop for
+that owner until an ordered clear or owner end. Absence is not a clear.
+Ordinary status and its diagnostic transition telemetry are unchanged.
+
 ### Several subscriptions on one client
 
 The engine keeps one topic set and one status mode per connection, and each

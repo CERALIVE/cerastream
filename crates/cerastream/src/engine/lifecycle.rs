@@ -625,9 +625,7 @@ impl Engine {
             }
             inner.intent.clear_transaction();
             inner.intent.projection_diverged = false;
-            if let Some(cancel) = &inner.transition_cancel {
-                cancel.store(true, Ordering::SeqCst);
-            }
+            inner.cancel_capture_transition();
             inner.record_untargeted_stop();
             self.publish_authority(&inner);
         }

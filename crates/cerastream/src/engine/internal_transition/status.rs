@@ -37,6 +37,7 @@ pub(super) fn transition_status_event(
     Some(Event::Status {
         stream_id: None,
         vacant: None,
+        capture_transition_active: None,
         stop_cause: None,
         last_end: None,
         seq: 0,
@@ -72,7 +73,6 @@ pub(super) fn publish_terminal_idle(engine: &Engine) {
     let mut inner = engine.inner.lock();
     inner.state = StreamState::Idle;
     inner.current_params = None;
-    inner.transition_cancel = None;
     inner.intent.projection_diverged = false;
     engine.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
 }

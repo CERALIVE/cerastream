@@ -283,6 +283,12 @@
       "topic": "status"
     },
     {
+      "file": "event.status-authority-recovery-snapshot.json",
+      "group": "event",
+      "name": "event.status-authority-recovery-snapshot",
+      "topic": "status"
+    },
+    {
       "file": "event.status-authority-live.json",
       "group": "event",
       "name": "event.status-authority-live",

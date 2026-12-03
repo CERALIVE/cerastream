@@ -82,6 +82,7 @@ pub struct StreamEnd {
 pub struct AuthorityView {
     pub stream_id: Option<StartAttemptId>,
     pub vacant: bool,
+    pub capture_transition_active: bool,
     pub stop_cause: Option<StopCause>,
     pub last_end: Option<StreamEnd>,
 }
@@ -91,6 +92,7 @@ impl Default for AuthorityView {
         Self {
             stream_id: None,
             vacant: true,
+            capture_transition_active: false,
             stop_cause: None,
             last_end: None,
         }
@@ -126,6 +128,9 @@ pub enum Event {
         /// Additive (`lifecycle-authority`): nothing owns the program or a Start fence.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vacant: Option<bool>,
+        /// Additive: a capture recovery is active for this authority stream.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_transition_active: Option<bool>,
         /// Additive (`lifecycle-authority`): the cause recorded for the current stream.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_cause: Option<StopCause>,
@@ -318,6 +323,7 @@ impl Event {
             stop_settlement: None,
             stream_id: None,
             vacant: None,
+            capture_transition_active: None,
             stop_cause: None,
             last_end: None,
             active_input,
@@ -352,6 +358,7 @@ impl Event {
             stop_settlement: None,
             stream_id: None,
             vacant: None,
+            capture_transition_active: None,
             stop_cause: None,
             last_end: None,
             active_input,
@@ -385,6 +392,7 @@ impl Event {
             stop_settlement: None,
             stream_id: None,
             vacant: None,
+            capture_transition_active: None,
             stop_cause: None,
             last_end: None,
             active_input: None,
@@ -419,6 +427,7 @@ impl Event {
         if let Self::Status {
             stream_id,
             vacant,
+            capture_transition_active,
             stop_cause,
             last_end,
             ..
@@ -426,6 +435,7 @@ impl Event {
         {
             stream_id.clone_from(&view.stream_id);
             *vacant = Some(view.vacant);
+            *capture_transition_active = Some(view.capture_transition_active);
             *stop_cause = view.stop_cause;
             last_end.clone_from(&view.last_end);
         }
@@ -534,6 +544,9 @@ pub struct EventEnvelope {
     /// authority-only frame never takes a status `seq` another view would see.
     #[serde(skip)]
     pub(crate) authority_seq: u64,
+    /// Kept out of the shared payload so ordinary subscribers never receive it.
+    #[serde(skip)]
+    pub(crate) authority_capture_transition_active: bool,
 }
 
 /// The literal `"event"` method tag for notifications.
@@ -554,6 +567,28 @@ impl EventEnvelope {
             audience: crate::bus::EventAudience::Everyone,
             lifecycle: false,
             authority_seq: 0,
+            authority_capture_transition_active: false,
+        }
+    }
+
+    pub(crate) fn take_authority_capture_transition(&mut self) {
+        if let Event::Status {
+            capture_transition_active,
+            ..
+        } = &mut self.params
+        {
+            self.authority_capture_transition_active =
+                capture_transition_active.take().unwrap_or_default();
+        }
+    }
+
+    pub(crate) fn stamp_authority_capture_transition(&mut self) {
+        if let Event::Status {
+            capture_transition_active,
+            ..
+        } = &mut self.params
+        {
+            *capture_transition_active = Some(self.authority_capture_transition_active);
         }
     }
 }

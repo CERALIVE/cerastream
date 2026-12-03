@@ -170,7 +170,7 @@ describe('Rust IPC fixtures conform to the TS Zod contract', () => {
 	test('manifest is well-formed and protocol-pinned', () => {
 		expect(manifest.protocol).toBe('cerastream-ipc/1');
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
-		expect(manifest.fixtures.length).toBe(89);
+		expect(manifest.fixtures.length).toBe(90);
 	});
 
 	test('pending Stop error decodes a required scoped attempt ID without becoming a success', () => {

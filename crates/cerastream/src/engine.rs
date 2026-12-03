@@ -685,11 +685,8 @@ pub(crate) struct Inner {
     rate_adapt_projection: Option<StartParams>,
     rate_adapt_origin: Option<capture_resilience::ActiveIntent>,
     rate_adapt_restore_pending: bool,
-    /// The in-flight internal transition's cancellation flag, set by `stop`
-    /// BEFORE it waits on `lifecycle` so the transition halts at its next
-    /// phase boundary instead of racing a teardown against a fresh build.
-    /// `None` whenever no internal transition is executing.
-    transition_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The recovery claim and the stream it belongs to, across graph rebuilds.
+    capture_transition: Option<internal_transition::ActiveTransition>,
     /// A tick already dispatched the pending request but its task has not yet
     /// claimed `change_in_flight`; prevents duplicate tasks in that gap.
     transition_scheduled: bool,
@@ -773,6 +770,8 @@ pub struct Engine {
     #[cfg(test)]
     terminal_settled: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
+    recovery_clear_barrier: Mutex<Option<internal_transition::RecoveryClearBarrier>>,
+    #[cfg(test)]
     restore_passes: std::sync::atomic::AtomicUsize,
     /// Test seam: hold a `live_only` reload before its section, then report it.
     #[cfg(test)]
@@ -850,7 +849,7 @@ impl Engine {
                 rate_adapt_projection: None,
                 rate_adapt_origin: None,
                 rate_adapt_restore_pending: false,
-                transition_cancel: None,
+                capture_transition: None,
                 transition_scheduled: false,
             })),
             bus: Arc::clone(&bus),
@@ -881,6 +880,8 @@ impl Engine {
             start_commit_barrier: Mutex::new(None),
             #[cfg(test)]
             terminal_settled: Mutex::new(None),
+            #[cfg(test)]
+            recovery_clear_barrier: Mutex::new(None),
             #[cfg(test)]
             restore_passes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
