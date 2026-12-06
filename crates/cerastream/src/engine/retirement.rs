@@ -414,6 +414,10 @@ impl Engine {
     /// A matched identity whose graph is gone moves into the slot that proves its
     /// release: the slot already holding its old graph, or a new handback slot.
     pub(super) fn transfer_graphless(&self, inner: &mut Inner) {
+        // Once per identity: a second call after the move (or the reap) has nothing to move.
+        if inner.current_record().is_none() {
+            return;
+        }
         let deadline = inner
             .last_release_deadline
             .unwrap_or_else(|| Instant::now() + self.change_deadlines.lock().teardown());

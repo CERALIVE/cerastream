@@ -25,10 +25,21 @@ use super::platform_plan::PlatformPlan;
 use super::{Engine, Leg, SwitchMetrics};
 use cerastream_core::switching::SwitchEngine;
 
+use super::authority::CutIn;
+
 mod build;
+mod compensation;
 pub(crate) mod geometry;
+mod layout_admission;
 mod live;
 mod readiness;
+pub(in crate::engine) use compensation::{ChangeFailure, Restoration};
+pub(super) use layout_admission::NativeOwner;
+#[cfg(test)]
+pub(super) use live::INSTALLED_HELD;
+#[cfg(test)]
+#[path = "tests/ready_admission.rs"]
+mod ready_admission_tests;
 #[cfg(test)]
 pub(crate) use live::apply_live_change_with;
 pub(crate) use live::CompositionProperty;
@@ -174,9 +185,47 @@ impl CompositionSession {
         Ok(())
     }
 
-    pub(super) fn write_property(&self, property: CompositionProperty) -> Result<(), EngineError> {
+    /// The compositor's layout writer, usable once `inner` is released.
+    pub(super) fn writer(&self) -> LayoutWriter {
+        LayoutWriter {
+            element: self.element.clone(),
+            #[cfg(test)]
+            property_writes: self.property_writes.clone(),
+        }
+    }
+}
+
+/// The compositor's live layout properties. It holds no engine lock, so a setter
+/// that waits on the compositor's allocator can run outside `inner`.
+pub(in crate::engine) struct LayoutWriter {
+    element: gst::Element,
+    #[cfg(test)]
+    property_writes: Option<Arc<Mutex<Vec<CompositionProperty>>>>,
+}
+
+impl LayoutWriter {
+    #[cfg(test)]
+    pub(in crate::engine) fn is_for(&self, element: &gst::Element) -> bool {
+        self.element == *element
+    }
+
+    pub(in crate::engine) fn write(
+        &self,
+        property: CompositionProperty,
+    ) -> Result<(), EngineError> {
         #[cfg(test)]
         if let Some(writes) = &self.property_writes {
+            hold_write(&self.element);
+            panic_write(&self.element);
+            let refused = WRITE_REFUSED
+                .lock()
+                .iter()
+                .any(|(at, refused)| at == &self.element && *refused == property);
+            if refused {
+                return Err(EngineError::Internal(
+                    "injected compositor property refusal".into(),
+                ));
+            }
             writes.lock().push(property);
             return Ok(());
         }
@@ -217,6 +266,109 @@ impl CompositionSession {
     }
 }
 
+/// How long a held test seam waits to be resumed: longer than any test's own
+/// bound, so a red is the test's assertion, never the seam timing out.
+#[cfg(test)]
+pub(crate) const SEAM_RESUME: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Test seam: refuse every recorded write of exactly this property value on a
+/// compositor.
+#[cfg(test)]
+pub(crate) static WRITE_REFUSED: Mutex<Vec<(gst::Element, CompositionProperty)>> =
+    Mutex::new(Vec::new());
+
+/// Test seam: let this many more recorded writes on a compositor through, then
+/// panic the next one, once.
+#[cfg(test)]
+pub(crate) static WRITE_PANIC: Mutex<Vec<(gst::Element, usize)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn panic_write(element: &gst::Element) {
+    let due = {
+        let mut armed = WRITE_PANIC.lock();
+        match armed.iter().position(|(at, _)| at == element) {
+            Some(index) if armed[index].1 == 0 => {
+                armed.remove(index);
+                true
+            }
+            Some(index) => {
+                armed[index].1 -= 1;
+                false
+            }
+            None => false,
+        }
+    };
+    assert!(!due, "injected compositor write panic");
+}
+
+/// Test seam: hold the next recorded property write on a compositor, once.
+#[cfg(test)]
+pub(crate) static WRITE_HELD: Mutex<
+    Vec<(
+        gst::Element,
+        super::internal_transition::RecoveryClearBarrier,
+    )>,
+> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn hold_write(element: &gst::Element) {
+    let held = {
+        let mut held = WRITE_HELD.lock();
+        held.iter()
+            .position(|(at, _)| at == element)
+            .map(|index| held.remove(index).1)
+    };
+    if let Some((entered, resume)) = held {
+        let _ = entered.send(());
+        let _ = resume.recv_timeout(SEAM_RESUME);
+    }
+}
+
+/// Test seam: refuse the next relink of an old secondary camera onto this
+/// compositor-side element, once.
+#[cfg(test)]
+pub(crate) static RELINK_REFUSED: Mutex<Vec<gst::Element>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(in crate::engine) fn relink_refused(sink: &gst::Pad) -> bool {
+    let Some(element) = sink.parent_element() else {
+        return false;
+    };
+    let mut refused = RELINK_REFUSED.lock();
+    refused
+        .iter()
+        .position(|at| *at == element)
+        .map(|index| refused.remove(index))
+        .is_some()
+}
+
+/// Test seam: this engine's READY trials use `spec` instead of the compositor.
+#[cfg(test)]
+pub(crate) static READY_TRIAL_SPEC: Mutex<Vec<(usize, ElementSpec)>> = Mutex::new(Vec::new());
+
+/// Test seam: hold this engine's next build just before its READY trial, once.
+#[cfg(test)]
+pub(crate) static READY_TRIAL_HELD: Mutex<
+    Vec<(usize, super::internal_transition::RecoveryClearBarrier)>,
+> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(in crate::engine) fn reach_ready_trial(engine: &Engine) {
+    let key = std::ptr::from_ref(engine) as usize;
+    let held = {
+        let mut held = READY_TRIAL_HELD.lock();
+        held.iter()
+            .position(|(at, _)| *at == key)
+            .map(|index| held.remove(index).1)
+    };
+    if let Some((entered, resume)) = held {
+        let _ = entered.send(());
+        tokio::task::block_in_place(|| {
+            let _ = resume.recv_timeout(SEAM_RESUME);
+        });
+    }
+}
+
 pub(crate) fn composition_caps(overrides: &Overrides, format: &str) -> String {
     let (width, height) = overrides.resolution.map_or((640, 480), Resolution::dims);
     let framerate = overrides.framerate.map_or("30/1", Framerate::fraction);
@@ -252,26 +404,84 @@ pub(crate) fn available_with(
     plan.provider(Slot::Compose).is_ok() && ready_trial(&ElementSpec::new(COMPOSITOR_FACTORY))
 }
 
-pub(super) fn validate_request(
+/// [`available`] for a caller bound to a stream: the compositor's READY trial
+/// runs only once `admit` allows it, and what `admit` returns is held until the
+/// probe is back at NULL.
+#[cfg(test)]
+pub(super) fn available_admitted<A>(
     plan: PlatformPlan,
-    primary_input_id: Option<&str>,
-    config: &CompositionConfig,
-    devices: &[DiscoveredDevice],
-) -> Result<CompositionSelection, EngineError> {
-    validate_request_with(plan, primary_input_id, config, devices, available(plan))
+    admit: impl FnOnce(&gst::Element) -> Result<A, EngineError>,
+) -> Result<bool, EngineError> {
+    available_admitted_with(plan, &ElementSpec::new(COMPOSITOR_FACTORY), admit)
+}
+
+/// A refusal is the caller's own error, never `composition-unsupported`; a trial
+/// that fails (`GraphError`) is.
+pub(crate) fn available_admitted_with<A>(
+    plan: PlatformPlan,
+    spec: &ElementSpec,
+    admit: impl FnOnce(&gst::Element) -> Result<A, EngineError>,
+) -> Result<bool, EngineError> {
+    if plan.provider(Slot::Compose).is_err() || gst::init().is_err() {
+        return Ok(false);
+    }
+    Ok(cerastream_core::graph::properties::preflight_element_admitted(spec, admit)?.is_ok())
+}
+
+/// A launch's READY trial gate (r18 B5 site 2): the path its admission section
+/// registered with the launch's cancel. The trial is refused once a Stop
+/// accepted on the identity cuts into that path.
+pub(in crate::engine) struct ReadyGate {
+    path: Option<CutIn>,
+}
+
+impl ReadyGate {
+    pub(in crate::engine) fn of(inner: &super::Inner) -> Self {
+        Self {
+            path: inner.rebuild_cancel.as_ref().map(|(_, path)| *path),
+        }
+    }
+
+    pub(in crate::engine) fn admit(&self, inner: &super::Inner) -> Result<(), EngineError> {
+        if self.path.is_some_and(|path| inner.stop_cuts_in(path)) {
+            return Err(EngineError::StartCancelled);
+        }
+        Ok(())
+    }
 }
 
 impl Engine {
-    pub(super) fn resolve_composition(
+    /// The READY trial's element: the compositor, or a test's stand-in.
+    fn ready_trial_spec(&self) -> ElementSpec {
+        #[cfg(test)]
+        {
+            let key = std::ptr::from_ref(self) as usize;
+            let spec = READY_TRIAL_SPEC
+                .lock()
+                .iter()
+                .find(|(engine, _)| *engine == key)
+                .map(|(_, spec)| spec.clone());
+            if let Some(spec) = spec {
+                return spec;
+            }
+        }
+        ElementSpec::new(COMPOSITOR_FACTORY)
+    }
+
+    /// The composition a stream-bound build or Apply asks for. Its READY trial
+    /// runs first, once `admit` allows it; a refusal is the caller's error.
+    pub(super) fn resolve_composition<A>(
         &self,
         primary_input_id: Option<&str>,
         config: Option<&CompositionConfig>,
+        admit: impl FnOnce(&gst::Element) -> Result<A, EngineError>,
     ) -> Result<Option<CompositionSelection>, EngineError> {
         let Some(config) = config else {
             return Ok(None);
         };
+        let ready = available_admitted_with(self.plan, &self.ready_trial_spec(), admit)?;
         let devices = super::devices::capture_video_devices(&self.device_registry_guard());
-        validate_request(self.plan, primary_input_id, config, &devices).map(Some)
+        validate_request_with(self.plan, primary_input_id, config, &devices, ready).map(Some)
     }
 }
 

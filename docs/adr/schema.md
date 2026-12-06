@@ -920,8 +920,12 @@ exception. Repeating `secondary_input_id` writes `layout` on the running
 secondary id releases and realizes that one capture leg through the existing
 bounded rebind seam. It still emits `applying` then one terminal phase; `applied`
 means the property write/rebind completed, while `reverted` leaves the primary
-program running and the old secondary eligible for the normal rejoin loop. Any
-delta carrying another field follows the full transaction below.
+program running and the old secondary eligible for the normal rejoin loop.
+`reverted` requires that nothing on the graph changed, or that every link and
+layout property the change touched was proven put back. A refused relink or
+layout write-back ends the change `rollback_failed` with the reason the graph
+was not put back, and the stream ends. Any delta carrying another field follows
+the full transaction below.
 
 Explicit `composition: null` disables composition through that full transaction:
 teardown, rebuild the ordinary switching graph, then the PLAYING/production gate.
@@ -1003,13 +1007,12 @@ the same deadline, for the preview undo to persist and the idle preview to
 refresh, whatever its outcome. The runner that retires the stream waits for the
 lifecycle mutex separately. An accepted Stop cuts into an in-flight Start,
 Apply or live layout write before it commits. Once the Apply published
-`applying`, its `change-config` reply is `rollback_failed` with reason
-`stopped`, or `teardown_timeout` when its teardown ran out of budget (a client
-Stop used to let it end `applied` or `reverted`). No `config-change` event
-follows `applying` for that attempt: subscribers see the stream's `stopping`
-and then, once released, `idle`, and on an authority subscription its
-`last_end`. Before `applying`, `change-config` fails with
-`cerastream.state.not_streaming`. A Start the Stop cut
+`applying`, its `change-config` reply and its one `config-change` terminal are
+`rollback_failed` with reason `stopped` (a client Stop used to let it end
+`applied` or `reverted`); the `discard_change` paragraph below gives the
+terminal's order. Before `applying`, it publishes no `config-change` event and
+fails with `cerastream.state.not_streaming` or an earlier error of its own.
+A Start the Stop cut
 into returns `cerastream.state.start_cancelled`; a real launch failure (build,
 connect, PLAYING or audit) that races the Stop returns its own error, except
 that a failure with no graph built yet, which the Stop beats to its first exit
@@ -1042,9 +1045,27 @@ supplied attempt id; otherwise the engine produces `cc-N`.
 Targeted `stop` can include `discard_change` with the same syntax as a change
 attempt id. It undoes the unaccepted Apply's idle preview geometry for that
 exact stream, even if release already completed. Duplicate or stale delivery
-cannot undo a replacement stream. An admitted Apply overtaken by Stop returns
-`rollback_failed` with `stopped` or `teardown_timeout` and the current engine
-state.
+cannot undo a replacement stream. An Apply that an accepted targeted Stop of
+any cause cuts into after it published `applying` returns `rollback_failed`
+with reason `stopped` and the current engine state; that same
+`rollback_failed`/`stopped` is its one `config-change` terminal. An Apply the
+Stop cuts into before it published `applying` publishes no `config-change`
+event. It fails with `cerastream.state.not_streaming`, unless a check that does
+not depend on the Stop refuses it first with its own error: an encode, device
+or composition validation error, or the engine shutting down. A Stop accepted
+after the Apply installed or reverted its change does not change that result;
+the Stop then ends the stream. `teardown_timeout` remains the reason only for a
+teardown that ran out of budget with no Stop cutting into the change. The early
+terminal is published in the section that accepts the Stop, before that Stop's
+`stopping` status edge. That is publication order on the bus, not receipt
+order. On the accepting Stop's own connection no event line starts until that
+Stop's reply has started (**Reply order** below), so a subscriber there reads
+the reply first; a first Stop's reply also waits for the stream's published
+settlement or its own deadline. The server does not order the Apply's own reply
+against its terminal event. The early terminal never proves native release;
+only the Stop's settlement with outcome `released` does (a `quarantined`
+settlement does not). A consumer maps reason `stopped` to no failure toast and
+no failed-change row.
 
 | phase | ms | bounded by | dominates |
 |-------|---:|------------|-----------|
@@ -1075,6 +1096,10 @@ published as `phase:"rollback_failed"` with the distinct `reason:"teardown_timeo
 The engine could not prove the old session released its devices, so it refuses to
 build a replacement (which would race the first for the same capture hardware) and
 goes Idle instead.
+
+A change whose own work after `applying` unwinds before its outcome is decided
+ends `rollback_failed` with reason `internal_error`, in its reply and in its one
+`config-change` terminal, and the stream ends.
 
 ---
 
@@ -1221,8 +1246,10 @@ export const audioLevelEventSchema = z.object({
 The additive (Todo 9) `config-change` topic reports one `change-config`
 transaction. Exactly one `applying` is published at entry, then exactly ONE
 terminal phase for the same `attempt_id` — which the RPC result also echoes, so a
-caller that missed an event can still correlate. A terminal phase is published
-only after the outcome gate resolved, so `applied` means "PLAYING and frames
+caller that missed an event can still correlate. A Stop that cuts in after
+`applying` publishes the `rollback_failed`/`stopped` terminal when it is
+accepted (see the transaction bound above). An `applied` or `reverted` terminal is published only
+after the outcome gate resolved, so `applied` means "PLAYING and frames
 actually advancing", never merely "PLAYING":
 
 ```ts
@@ -1232,7 +1259,9 @@ export const configChangeEventSchema = z.object({
   attempt_id: z.string(),                 // same id the change-config result carries
   phase: configChangePhaseSchema,
   reason: z.string().optional(),          // absent on applying/applied; "teardown_timeout"
-});                                       // marks the terminal supervisor escalation
+});                                       // marks the terminal supervisor escalation,
+                                          // "stopped" a Stop that cut in, "internal_error"
+                                          // a change whose own work unwound
 ```
 
 A level event carries `source`/`channels`/`rms_db`/`peak_db`/`floor_db` and omits

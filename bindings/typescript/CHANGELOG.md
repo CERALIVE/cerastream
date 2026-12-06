@@ -37,6 +37,16 @@ the same gates without the tag-push-only CeraUI refresh notification.
   write; a capture recovery still yields only to an operator Stop. `change-config`
   accepts `stream_id` and echoes the caller's `attempt_id` in replies and events.
   Targeted `stop` accepts `discard_change` to restore the last accepted preview.
+- A `change-config` that a targeted Stop cuts into after `applying` publishes
+  its one `config-change` terminal, `rollback_failed` with reason `stopped`, in
+  the section that accepts the Stop, before that Stop's `stopping` edge; its
+  reply carries the same `stopped`. That event never proves native release: wait
+  for the Stop's `released` settlement, and show no failure for reason
+  `stopped`. A live composition change reads `reverted` only when nothing on the
+  graph changed or every touched link and layout property was proven put back;
+  otherwise it ends `rollback_failed` and the stream ends. A change whose own
+  work unwinds after `applying` ends `rollback_failed` with the new reason
+  `internal_error`.
 - The engine holds event lines on a connection until an owed Stop reply has
   started, closes a connection that makes no write progress for 5 s while a Stop
   reply is owed (the Stop still completes), and closes an authority subscription

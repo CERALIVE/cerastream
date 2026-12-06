@@ -2,7 +2,8 @@ use gstreamer::prelude::*;
 
 use crate::engine::capture::{prepare_capture_leg, CaptureLegSpecError, PreparedCaptureLeg};
 use crate::engine::composition::{
-    secondary_capture_unavailable, secondary_unavailable, SECONDARY_PAD_INDEX,
+    secondary_capture_unavailable, secondary_unavailable, ChangeFailure, Restoration,
+    SECONDARY_PAD_INDEX,
 };
 
 use super::{
@@ -109,15 +110,18 @@ impl Engine {
 }
 
 impl PreparedSecondary {
+    /// Enrol the replacement in the old secondary's place, then `write_layout`.
+    /// A failure says what it left of the old camera's link: never moved,
+    /// relinked, or not relinked.
     pub(in crate::engine) fn commit(
         self,
         session: &mut Session,
         kept: &crate::engine::mic_routes::CaptureRelease,
         write_layout: impl FnOnce(&mut Session) -> Result<(), EngineError>,
-    ) -> Result<Vec<Event>, EngineError> {
+    ) -> Result<Vec<Event>, ChangeFailure> {
         let Self { job, leg } = self;
         if session.session_id != job.session_id {
-            return Err(EngineError::NotStreaming);
+            return Err(EngineError::NotStreaming.into());
         }
         let mut switch = prepare_switch(session, &job)
             .map_err(|e| EngineError::Internal(format!("composition secondary refused: {e}")))?;
@@ -131,23 +135,28 @@ impl PreparedSecondary {
         // An unlinked push would stop the old camera's streaming task before
         // rollback had a chance to restore the peer.
         let old_stream = old_peer.as_ref().map(PadExtManual::stream_lock);
-        let leg = if let Some(pad) = &old_pad {
+        let mut relinked = Restoration::NeverChanged;
+        let attached = if let Some(pad) = &old_pad {
             leg.attach_with(&job.pipeline, |tail| {
                 if let Some(old) = &old_peer {
                     old.unlink(pad)
                         .map_err(|e| EngineError::Internal(format!("unlink old secondary: {e}")))?;
                 }
                 if let Err(error) = tail.link(pad) {
-                    restore_link(old_peer.as_ref(), pad)?;
+                    relinked = relink(old_peer.as_ref(), pad);
                     return Err(EngineError::Internal(format!(
                         "link replacement secondary: {error}"
                     )));
                 }
                 Ok(pad.clone())
-            })?
+            })
         } else {
-            leg.attach(&job.pipeline, &job.target, job.index)?
+            leg.attach(&job.pipeline, &job.target, job.index)
         };
+        let leg = attached.map_err(|error| ChangeFailure {
+            reason: error.to_string(),
+            restoration: relinked,
+        })?;
         let started = leg
             .elements
             .iter()
@@ -165,14 +174,16 @@ impl PreparedSecondary {
             if !reused {
                 job.target.release_pad(&leg.sink_pad);
             }
-            let restored = restore_link(old_peer.as_ref(), &leg.sink_pad);
+            let restoration = relink(old_peer.as_ref(), &leg.sink_pad);
             drop(old_stream);
             for element in &leg.elements {
                 kept.close(element);
                 let _ = job.pipeline.remove(element);
             }
-            restored?;
-            return Err(error);
+            return Err(ChangeFailure {
+                reason: error.to_string(),
+                restoration,
+            });
         }
         drop(old_stream);
         session.remove_capture_leg(&job.route_id, !reused, Some(kept));
@@ -184,10 +195,18 @@ impl PreparedSecondary {
     }
 }
 
-fn restore_link(old: Option<&gstreamer::Pad>, sink: &gstreamer::Pad) -> Result<(), EngineError> {
-    if let Some(old) = old {
-        old.link(sink)
-            .map_err(|e| EngineError::Internal(format!("restore old secondary link: {e}")))?;
+/// Put the old secondary's link back; only a link that succeeded is restored.
+fn relink(old: Option<&gstreamer::Pad>, sink: &gstreamer::Pad) -> Restoration {
+    #[cfg(test)]
+    if crate::engine::composition::relink_refused(sink) {
+        return Restoration::NotRestored(
+            "composition secondary link not restored: injected relink refusal".into(),
+        );
     }
-    Ok(())
+    match old.map(|old| old.link(sink)) {
+        Some(Err(error)) => {
+            Restoration::NotRestored(format!("composition secondary link not restored: {error}"))
+        }
+        Some(Ok(_)) | None => Restoration::Restored,
+    }
 }

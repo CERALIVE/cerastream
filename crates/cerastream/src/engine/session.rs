@@ -257,9 +257,14 @@ impl Engine {
                 .capture_geometry()
                 .record(&resolved.overrides);
         }
-        if let Some(selection) =
-            self.resolve_composition(params.input_id.as_deref(), params.composition.as_ref())?
-        {
+        #[cfg(test)]
+        super::composition::reach_ready_trial(self);
+        let gate = super::composition::ReadyGate::of(&self.inner.lock());
+        if let Some(selection) = self.resolve_composition(
+            params.input_id.as_deref(),
+            params.composition.as_ref(),
+            |_| gate.admit(&self.inner.lock()),
+        )? {
             if params.video_passthrough == Some(VideoPassthrough::Force) {
                 return Err(EngineError::ParamsInvalid(
                     "video_passthrough=force cannot be combined with composition".to_string(),
@@ -480,6 +485,7 @@ impl Engine {
             mode: SessionMode::Passthrough,
             switch: None,
             composition: None,
+            native: Default::default(),
             encoder: None,
             encoder_health: None,
             retime: None,

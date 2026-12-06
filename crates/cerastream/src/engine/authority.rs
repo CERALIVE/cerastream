@@ -110,10 +110,6 @@ impl Engine {
 
     /// Publish the authority facts if they changed without a lifecycle edge.
     pub(super) fn publish_authority(&self, inner: &Inner) {
-        #[cfg(test)]
-        if inner.change_in_flight {
-            self.runner.seams.claim_published();
-        }
         publish_authority(&self.bus, inner);
     }
 
@@ -254,6 +250,10 @@ impl Engine {
                     Held::Retained => {}
                 }
             }
+            // The Apply verdict, then what it owes, before this section's edge
+            // (r18 B2.4 rule 4): every held acceptance, the first or not.
+            inner.stop_ledger.change.stop_accepted(&found);
+            self.announce_owed_locked(inner);
             // Every acceptance re-derives the projection, so the first one that
             // cuts the step holding the identity (an operator upgrade included)
             // projects Stopping from Idle, Starting or a stale Streaming in this
